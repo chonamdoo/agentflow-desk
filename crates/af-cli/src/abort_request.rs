@@ -24,6 +24,8 @@ pub fn run_with_deadline(
     opts: &AbortOpts,
     budget_deadline: Instant,
 ) -> Result<(String, u8), (String, u8)> {
+    #[cfg(target_os = "macos")]
+    principal::refuse_joined_control_abort()?;
     let w = crate::lifecycle::here()?;
     let common = w.common.clone();
     let leader = w.leader.clone();
@@ -69,7 +71,7 @@ pub fn run_with_deadline(
         LockError::Io(ioe) => (format!("control lock: {ioe}"), 1),
     })?;
 
-    let ctl_state = match control::read(&common) {
+    let ctl_state = match control::read_control_records(&common) {
         Ok(Some(s)) => s,
         Ok(None) => {
             return Err((
@@ -225,13 +227,16 @@ pub fn run_with_deadline(
     );
     if !confirmed_out_of_scope_initial || !matches!(scope_after, Ok(false)) {
         let pending = control::pending_for_request(&common, &req, true, false);
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "request_id": req.request_id,
             "run": req.run,
             "pending": pending,
             "recovery": ["next_af_call"],
         });
+        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+            body["guarantee"] = json!("best_effort");
+        }
         return Ok((crate::line(&body), 4));
     }
 
@@ -260,12 +265,15 @@ pub fn run_with_deadline(
     }
 
     if pending.is_empty() {
-        let body = json!({
+        let mut body = json!({
             "aborted_request": req.request_id,
             "run": req.run,
             "tombstoned": true,
             "converged": true,
         });
+        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+            body["guarantee"] = json!("best_effort");
+        }
         Ok((crate::line(&body), 0))
     } else {
         let mut recovery = Vec::new();
@@ -273,13 +281,16 @@ pub fn run_with_deadline(
             recovery.push("guard");
         }
         recovery.push("next_af_call");
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "request_id": req.request_id,
             "run": req.run,
             "pending": pending,
             "recovery": recovery,
         });
+        if crate::scope::run_is_best_effort(&common, Some(&req.run)) {
+            body["guarantee"] = json!("best_effort");
+        }
         Ok((crate::line(&body), 4))
     }
 }

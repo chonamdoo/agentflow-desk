@@ -1045,8 +1045,16 @@ pub fn run(refresh: bool) -> Outcome {
                 vec![json!({"pending": ["control_ledger"], "error": msg})]
             }
         };
+        let gate_openers = collect_gate_openers(&common, &mut checks);
         let (mut body, code) = body(false, hosts, checks);
-        attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+        attach_scope_fields(
+            &mut body,
+            &leader,
+            &common,
+            &cwd,
+            pending_cleanup,
+            gate_openers,
+        );
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1091,9 +1099,66 @@ pub fn run(refresh: bool) -> Outcome {
             vec![json!({"pending": ["control_ledger"], "error": msg})]
         }
     };
+    let gate_openers = collect_gate_openers(&common, &mut checks);
     let (mut body, code) = body(true, hosts, checks);
-    attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+    attach_scope_fields(
+        &mut body,
+        &leader,
+        &common,
+        &cwd,
+        pending_cleanup,
+        gate_openers,
+    );
     Ok((line(&body), code))
+}
+
+#[cfg(target_os = "macos")]
+fn collect_gate_openers(common: &Path, checks: &mut Vec<Check>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let runs_dir = common.join("agent-flow").join("runs");
+    let Ok(entries) = std::fs::read_dir(&runs_dir) else {
+        return out;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let gates: Vec<_> = names
+        .iter()
+        .map(|run| runs_dir.join(run).join("commit.gate"))
+        .collect();
+    let Ok(mut openers) = af_sandbox::groups::find_gate_openers(&gates) else {
+        return out;
+    };
+    for (run_id, gate_path) in names.into_iter().zip(gates) {
+        if let Some(pids) = openers.remove(&gate_path) {
+            let pids_str = pids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            checks.push(check(
+                "scope.gate_openers",
+                Warning,
+                &run_id,
+                format!("commit.gate is held open by process(es): {pids_str}"),
+                format!("inspect or stop holding process(es) ({pids_str}), then re-run `af abort --run {run_id}`"),
+            ));
+            out.push(json!({
+                "run": run_id,
+                "gate": gate_path.display().to_string(),
+                "pids": pids,
+            }));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn collect_gate_openers(_common: &Path, _checks: &mut Vec<Check>) -> Vec<Value> {
+    Vec::new()
 }
 
 fn attach_scope_fields(
@@ -1102,6 +1167,7 @@ fn attach_scope_fields(
     common: &Path,
     cwd: &Path,
     mut req_pending: Vec<Value>,
+    gate_openers: Vec<Value>,
 ) {
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
@@ -1162,6 +1228,10 @@ fn attach_scope_fields(
         doc.insert("self".to_owned(), self_info);
         doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
+        #[cfg(target_os = "macos")]
+        doc.insert("gate_openers".to_owned(), Value::Array(gate_openers));
+        #[cfg(not(target_os = "macos"))]
+        let _ = gate_openers;
     }
 }
 

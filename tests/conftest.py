@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
+
+collect_ignore = ["afdesk/test_grade_d.py"] if sys.platform != "darwin" else []
 
 BUILD_OUTPUTS = (
     REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "af",

@@ -230,6 +230,7 @@ struct LeafInfo {
     name: String,
     members: usize,
     populated: bool,
+    membership_complete: bool,
     supervisor_alive: bool,
     owner_alive: bool,
 }
@@ -239,24 +240,44 @@ struct RunScopeView {
     leaves: Vec<LeafInfo>,
     scope_exists: bool,
     scope_error: bool,
+    membership_complete: bool,
     unscoped: bool,
     has_members: bool,
     state_root: Option<PathBuf>,
+    grade: Option<String>,
+    is_grade_d: bool,
 }
 
-fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScopeView {
+enum ScopeInspection {
+    Board,
+    Cleanup,
+}
+
+fn inspect_run_scope_ro(
+    common: &Path,
+    run_dir: &Path,
+    run_id: &str,
+    inspection: ScopeInspection,
+) -> RunScopeView {
+    #[cfg(not(target_os = "macos"))]
+    let _ = inspection;
     let mut view = RunScopeView {
         frozen: false,
         leaves: Vec::new(),
         scope_exists: false,
         scope_error: false,
+        membership_complete: true,
         unscoped: false,
         has_members: false,
         state_root: None,
+        grade: None,
+        is_grade_d: false,
     };
     let mut no_scope_json = false;
     match af_sandbox::cgroup::read_scope_json(run_dir) {
         Ok(Some(sj)) => {
+            view.is_grade_d = cfg!(target_os = "macos") && sj.grade == af_sandbox::cgroup::GRADE_D;
+            view.grade = Some(sj.grade);
             if let Some(sr) = sj.state_root
                 && !sr.as_os_str().is_empty()
             {
@@ -270,6 +291,66 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
             view.scope_error = true;
             return view;
         }
+    }
+    #[cfg(target_os = "macos")]
+    if view.is_grade_d {
+        let Ok(leaf_names) = scope::list_receipt_names(common, run_id) else {
+            view.scope_error = true;
+            return view;
+        };
+        let allow_partial = matches!(inspection, ScopeInspection::Board);
+        let mut all_frozen = true;
+        for leaf_name in leaf_names {
+            match scope::read_receipt_checked(common, run_id, &leaf_name) {
+                Ok(Some(r)) => {
+                    let observation = if allow_partial {
+                        scope::observe_grade_d_leaf_members_ro(&r)
+                    } else {
+                        scope::grade_d_leaf_members(&r).map(|members| (members, true))
+                    };
+                    let Ok((members_vec, membership_complete)) = observation else {
+                        view.scope_error = true;
+                        if !allow_partial {
+                            return view;
+                        }
+                        continue;
+                    };
+                    view.membership_complete &= membership_complete;
+                    let members = members_vec.len();
+                    let populated = !members_vec.is_empty();
+                    if populated {
+                        view.has_members = true;
+                        if r.role != "control"
+                            && !members_vec
+                                .iter()
+                                .all(|&pid| af_sandbox::groups::proc_is_stopped(pid))
+                        {
+                            all_frozen = false;
+                        }
+                    }
+                    let supervisor_alive = leaf_supervisor_alive_ro(common, run_id, &leaf_name);
+                    let owner_alive = scope::receipt_supervisor_alive(&r);
+                    view.leaves.push(LeafInfo {
+                        name: leaf_name,
+                        members,
+                        populated,
+                        membership_complete,
+                        supervisor_alive,
+                        owner_alive,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    view.scope_error = true;
+                }
+            }
+        }
+        view.scope_exists = !view.leaves.is_empty();
+        view.frozen = view.has_members
+            && all_frozen
+            && view.membership_complete
+            && (!allow_partial || !view.scope_error);
+        return view;
     }
     let root = match Root::from_run(run_dir) {
         Ok(Some(r)) => r,
@@ -317,6 +398,7 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
             name,
             members,
             populated,
+            membership_complete: true,
             supervisor_alive,
             owner_alive,
         });
@@ -655,12 +737,12 @@ fn run_cleanup_ro(
             }
             let mut any_populated_leaf = false;
             for leaf in &scope_view.leaves {
-                if leaf.populated {
+                if leaf.populated || !leaf.membership_complete {
                     any_populated_leaf = true;
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
-            if scope_view.scope_exists && !any_populated_leaf {
+            if scope_view.scope_exists && !any_populated_leaf && !scope_view.is_grade_d {
                 pending.push("rmdir".to_owned());
             }
             if !matches!(crate::claim::exists_checked(leader, run_id), Ok(false)) {
@@ -698,7 +780,8 @@ fn run_cleanup_ro(
                 }
             }
             if force_all {
-                if scope_view.scope_exists && scope_view.leaves.is_empty() {
+                if scope_view.scope_exists && scope_view.leaves.is_empty() && !scope_view.is_grade_d
+                {
                     pending.push("rmdir".to_owned());
                 }
                 if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
@@ -778,10 +861,15 @@ fn template_scope_ro() -> Value {
     let Ok(Some(root)) = Root::from_template(&state) else {
         return Value::Null;
     };
-    json!({
-        "grade": root.grade(),
+    let grade = root.grade();
+    let mut obj = json!({
+        "grade": grade,
         "root": root.path().to_string_lossy(),
-    })
+    });
+    if grade == af_sandbox::cgroup::GRADE_D || grade == "C" {
+        obj["guarantee"] = json!("best_effort");
+    }
+    obj
 }
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
@@ -843,7 +931,7 @@ pub fn pending_run_cleanups_ro_with_budget(
             None
         };
         let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None);
-        let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
+        let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id, ScopeInspection::Cleanup);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
         let (pending, recovery) = run_cleanup_ro(
@@ -988,7 +1076,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             fallback_origin,
             fallback_request,
         );
-        let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id);
+        let scope_view = inspect_run_scope_ro(&common, &run_dir, run_id, ScopeInspection::Board);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let lock_held = lock["held"].as_bool() == Some(true);
@@ -1025,13 +1113,31 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 .leaves
                 .iter()
                 .map(|l| {
-                    json!({
+                    let mut leaf = json!({
                         "leaf": l.name,
                         "members": l.members,
                         "supervisor_alive": l.supervisor_alive,
-                    })
+                    });
+                    if scope_view.is_grade_d {
+                        leaf["membership_complete"] = json!(l.membership_complete);
+                    }
+                    leaf
                 })
                 .collect();
+            let mut run_scope_obj = json!({
+                "frozen": scope_view.frozen,
+                "leaves": leaves_json,
+            });
+            if scope_view.is_grade_d {
+                run_scope_obj["membership_complete"] =
+                    json!(scope_view.membership_complete && !scope_view.scope_error);
+            }
+            if let Some(ref g) = scope_view.grade {
+                run_scope_obj["grade"] = json!(g);
+                if g == af_sandbox::cgroup::GRADE_D || g == "C" {
+                    run_scope_obj["guarantee"] = json!("best_effort");
+                }
+            }
             runs_json.push(json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -1040,10 +1146,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
                 "request_id": analysis.request_id,
                 "attempt": analysis.attempt,
                 "waiting_on": analysis.waiting_on,
-                "scope": {
-                    "frozen": scope_view.frozen,
-                    "leaves": leaves_json,
-                },
+                "scope": run_scope_obj,
                 "cleanup": {
                     "pending": pending,
                     "recovery": recovery,

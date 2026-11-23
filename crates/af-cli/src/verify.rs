@@ -1161,7 +1161,7 @@ impl Sandbox<'_> {
         if self.has_refused() || af_sandbox::interrupted() {
             return false;
         }
-        let crate::scope::WorkScopeContext::OutsideScoped { .. } = self.scope_ctx else {
+        let crate::scope::WorkScopeContext::PerInvocation { .. } = self.scope_ctx else {
             return true;
         };
         if crate::seams::disabled("spawn_gate") {
@@ -1268,7 +1268,7 @@ impl Sandbox<'_> {
             output_limit: OUTPUT_LIMIT,
         };
         let exec_res = match self.scope_ctx {
-            crate::scope::WorkScopeContext::OutsideScoped {
+            crate::scope::WorkScopeContext::PerInvocation {
                 resolved,
                 in_control_leaf,
                 takeover_on_drop,
@@ -4382,7 +4382,10 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         );
         let is_outside_scoped = matches!(
             scope_ctx.as_ref(),
-            Some(crate::scope::WorkScopeContext::OutsideScoped { .. })
+            Some(crate::scope::WorkScopeContext::PerInvocation {
+                in_worker_leaf: false,
+                ..
+            })
         );
         let stack_ids: Vec<String> = members.iter().map(|m| m.pin.id.clone()).collect();
         let job_ts = crate::now_rfc3339();

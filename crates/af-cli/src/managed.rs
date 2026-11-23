@@ -3245,7 +3245,7 @@ pub fn run(opts: &Options) -> Outcome {
                 };
             drop(lock);
             let resolved = match &scope {
-                crate::scope::WorkScopeContext::OutsideScoped { resolved, .. } => {
+                crate::scope::WorkScopeContext::PerInvocation { resolved, .. } => {
                     Some(resolved.as_ref())
                 }
                 _ => None,

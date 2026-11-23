@@ -25,9 +25,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 /// SIGTERM → SIGKILL grace (§6).
@@ -1414,7 +1412,21 @@ where
 
 /// # Safety
 /// Same `pre_exec` async-signal-safety requirements as the Linux implementation.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub unsafe fn run_admitted_in_leaf_confined<F>(
+    command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    confine_extra: F,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_leaf_macos(command, limits, opts, confine_extra, admit)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub unsafe fn run_admitted_in_leaf_confined<F>(
     _command: Command,
     _limits: Limits,
@@ -2012,7 +2024,7 @@ fn check_no_cgroup2_stdio() -> io::Result<()> {
 }
 
 /// SAFETY helper for `libc::getppid()` (always safe, never fails on Linux).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 fn current_ppid() -> libc::pid_t {
     // SAFETY: `getppid(2)` has no preconditions and never fails.
@@ -2246,10 +2258,10 @@ fn reap_child_bounded(
 /// RAII guard that unconditionally flips `spawn_done = true` when dropped,
 /// ensuring even an unwind inside `Command::spawn()` wakes `admit_thread`
 /// before `std::thread::scope` joins it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct SpawnDoneGuard<'a>(&'a AtomicBool);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for SpawnDoneGuard<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
@@ -2302,7 +2314,7 @@ impl Drop for SpawnUnblockGuard<'_> {
 /// vs [`LeafPostCleanup::Verified`] (CONTRACTS.md §4.5). Never falls back to
 /// blind `leaf.kill()`/`leaf.remove()` if a `Verified` hook refuses, errors, or
 /// panics.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PostCleanupRunner<'a> {
     leaf: &'a crate::cgroup::Leaf,
     was_direct: AtomicBool,
@@ -2310,7 +2322,7 @@ struct PostCleanupRunner<'a> {
     result: std::sync::Mutex<Option<io::Result<LeafCleanupStatus>>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<'a> PostCleanupRunner<'a> {
     fn new(leaf: &'a crate::cgroup::Leaf, policy: LeafPostCleanup<'a>) -> Self {
         let was_direct = matches!(policy, LeafPostCleanup::Direct);
@@ -2332,6 +2344,7 @@ impl<'a> PostCleanupRunner<'a> {
     ///   If `spawn_done` is still false after the budget, sends `SIGKILL` ONLY
     ///   to our own verified direct child PID (`exact_pid`, never the leaf!) so
     ///   `Command::spawn()` never deadlocks while respecting §4.5 ownership.
+    #[cfg(target_os = "linux")]
     fn run_for_phase2(
         &self,
         reason: PostCleanupReason,
@@ -2537,6 +2550,7 @@ impl<'a> PostCleanupRunner<'a> {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn cached_result(&self) -> io::Result<LeafCleanupStatus> {
         let guard = self
             .result
@@ -2657,7 +2671,7 @@ struct LeafSpawnParams<'a> {
     boot_epoch: crate::epoch::BootEpoch,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const INHERIT_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
@@ -2917,7 +2931,7 @@ fn spawn_admitted_in_leaf(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reap_direct_child(pid: libc::pid_t, status: &mut Option<libc::c_int>) {
     if status.is_some() {
         return;
@@ -3450,11 +3464,14 @@ where
         }
         wait_readable(&[&out, &err], POLL_INTERVAL_MS);
     }
+    #[cfg(target_os = "linux")]
     let (gone, escaped) = if use_subreaper {
         kill_remaining_children(KILL_REAP_LIMIT)
     } else {
         (group.status.is_some() && group.empty(), false)
     };
+    #[cfg(not(target_os = "linux"))]
+    let (gone, escaped) = (group.status.is_some() && group.empty(), false);
     if !gone {
         unreaped = true;
     }
@@ -3487,6 +3504,552 @@ where
         interrupted: was_interrupted,
         leftover_output_pipes,
         quiescent: gone && group.status.is_some() && (!use_subreaper || no_children()),
+        stdout: out.kept,
+        stderr: err.kept,
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct TtyForegroundGuard {
+    tty: std::fs::File,
+    supervisor_pgid: libc::pid_t,
+    child_pgid: libc::pid_t,
+    old_ttou: Option<libc::sigaction>,
+}
+
+#[cfg(target_os = "macos")]
+impl TtyForegroundGuard {
+    fn transfer(
+        tty: std::fs::File,
+        supervisor_pgid: libc::pid_t,
+        child_pgid: libc::pid_t,
+    ) -> io::Result<Self> {
+        // SAFETY: tty owns an open descriptor for the controlling terminal.
+        if unsafe { libc::tcgetpgrp(tty.as_raw_fd()) } != supervisor_pgid {
+            return Err(io::Error::other(
+                "supervisor no longer owns the terminal foreground",
+            ));
+        }
+        // SAFETY: Zero is valid for the Darwin sigaction fields and represents an empty signal mask.
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        let mut old_ttou = std::mem::MaybeUninit::uninit();
+        // SAFETY: ignore is initialized and old_ttou points to writable sigaction storage.
+        if unsafe { libc::sigaction(libc::SIGTTOU, &ignore, old_ttou.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = Self {
+            tty,
+            supervisor_pgid,
+            child_pgid,
+            // SAFETY: Successful sigaction above initialized old_ttou.
+            old_ttou: Some(unsafe { old_ttou.assume_init() }),
+        };
+        guard.set_foreground(child_pgid)?;
+        Ok(guard)
+    }
+
+    fn set_foreground(&self, pgid: libc::pid_t) -> io::Result<()> {
+        let fd = self.tty.as_raw_fd();
+        loop {
+            // SAFETY: self.tty keeps fd open and pgid is the saved supervisor or worker group.
+            if unsafe { libc::tcsetpgrp(fd, pgid) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // SAFETY: self.tty still owns the open terminal descriptor.
+        if unsafe { libc::tcgetpgrp(fd) } != pgid {
+            return Err(io::Error::other(
+                "terminal foreground change did not persist",
+            ));
+        }
+        Ok(())
+    }
+
+    fn confirm_worker_foreground(&self) -> io::Result<()> {
+        // SAFETY: self.tty owns the terminal descriptor throughout the query.
+        if unsafe { libc::tcgetpgrp(self.tty.as_raw_fd()) } != self.child_pgid {
+            return Err(io::Error::other(
+                "worker no longer owns the terminal foreground",
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let Some(old_ttou) = self.old_ttou.take() else {
+            return Ok(());
+        };
+        // SAFETY: self.tty owns the terminal descriptor throughout the query.
+        let foreground = unsafe { libc::tcgetpgrp(self.tty.as_raw_fd()) };
+        let restored = match foreground {
+            pgid if pgid == self.supervisor_pgid => Ok(()),
+            pgid if pgid == self.child_pgid || pgid == 0 || pgid == libc::pid_t::MAX => {
+                self.set_foreground(self.supervisor_pgid)
+            }
+            -1 => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other(
+                "another group owns the terminal foreground",
+            )),
+        };
+        // SAFETY: old_ttou is an initialized saved action and no output action is needed.
+        let rc = unsafe { libc::sigaction(libc::SIGTTOU, &old_ttou, std::ptr::null_mut()) };
+        restored?;
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TtyForegroundGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_exact_child_pid_macos(
+    channel_fd: RawFd,
+    initial_ppid: libc::pid_t,
+    spawn_done: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<u32> {
+    let mut buf = [0_u8; 4];
+    let mut off = 0usize;
+    while off < buf.len() {
+        if interrupted() || current_ppid() != initial_ppid {
+            return Err(io::Error::from_raw_os_error(libc::EINTR));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for child pid on admission channel",
+            ));
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, 5) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: channel_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd points to a single initialized pollfd descriptor.
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if prc == 0 {
+            if spawn_done.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "child exited before reporting pid on admission channel",
+                ));
+            }
+            continue;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            // SAFETY: channel_fd is open and buf[off..] has buf.len() - off writable bytes.
+            let n =
+                unsafe { libc::read(channel_fd, buf[off..].as_mut_ptr().cast(), buf.len() - off) };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "admission channel closed before 4-byte child pid completed",
+                ));
+            }
+            if errno() == libc::EINTR {
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "child exited before reporting pid on admission channel",
+            ));
+        }
+    }
+    let pid = u32::from_ne_bytes(buf);
+    if pid == 0 {
+        return Err(io::Error::other("invalid child pid 0 on admission channel"));
+    }
+    Ok(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn run_leaf_macos<F>(
+    mut command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    mut confine_extra: F,
+    admit: Admission<'_>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    const MAX_DRAIN_PER_TICK: usize = 64 * 1024;
+    const FINAL_DRAIN_TIME: Duration = Duration::from_millis(200);
+    const FINAL_DRAIN_BYTES_EACH: usize = 256 * 1024;
+
+    let observed_ppid = current_ppid();
+    let initial_ppid = opts
+        .expected_ppid
+        .map(|p| p as libc::pid_t)
+        .unwrap_or(observed_ppid);
+    if observed_ppid != initial_ppid {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
+    let boot_epoch = crate::epoch::current()?;
+    let started = Instant::now();
+    let overall_deadline = started + limits.timeout;
+    let join_deadline = (started + opts.join_timeout).min(overall_deadline);
+
+    let inherit_stdio = opts.stdio == StdioMode::Inherit;
+    if inherit_stdio {
+        command
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    let (parent, child_gate) = UnixStream::pair()?;
+    let parent = above_stdio(parent)?;
+    let child_gate = above_stdio(child_gate)?;
+    let parent_fd = parent.as_raw_fd();
+    let mut sweep = FdSweep::new()?;
+
+    command.env("AF_SCOPE_LEAF", opts.leaf.name());
+    let dedicated_pgrp = !crate::seam_disabled_checked("worker_dedicated_pgrp")?;
+    let parent_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+
+    // SAFETY: 자식 승인과 사전 할당된 FD 정리는 async-signal-safe이고, 호출자가 confine_extra에도 이를 보장한다.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::getppid() != parent_pid {
+                libc::_exit(127);
+            }
+            if dedicated_pgrp && libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            child_admission(child_gate.as_raw_fd(), parent_fd)?;
+            confine_extra()?;
+            sweep.inherit_only_standard_streams()
+        });
+    };
+
+    // SAFETY: getpgrp has no preconditions and returns the caller's process group id.
+    let supervisor_pgid = unsafe { libc::getpgrp() };
+    let tty = if inherit_stdio && dedicated_pgrp {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        {
+            // SAFETY: tty owns the just-opened controlling terminal descriptor.
+            Ok(tty) => match unsafe { libc::tcgetpgrp(tty.as_raw_fd()) } {
+                -1 => return Err(io::Error::last_os_error()),
+                fg if fg == supervisor_pgid => Some(tty),
+                _ => None,
+            },
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    let mut after_admit_byte = opts.after_admit_byte;
+    let post_cleanup = PostCleanupRunner::new(opts.leaf, opts.post_cleanup);
+    let spawn_done = AtomicBool::new(false);
+    let spawn_done_ref = &spawn_done;
+
+    struct AdmittedChild {
+        pid: u32,
+        start_time: u64,
+        unique_id: Option<u64>,
+        tty_guard: Option<TtyForegroundGuard>,
+    }
+
+    let (mut child, admitted) = {
+        use std::io::Write;
+        let res: Result<(std::process::Child, AdmittedChild), SpawnFailure> =
+            std::thread::scope(|scope| {
+                let admit_thread = scope.spawn(move || -> (bool, io::Result<AdmittedChild>) {
+                    let mut channel = parent;
+                    let mut callback_ran = false;
+                    let mut local_tty_guard: Option<TtyForegroundGuard> = None;
+                    let res = (|| -> io::Result<AdmittedChild> {
+                        let pid = read_exact_child_pid_macos(
+                            channel.as_raw_fd(),
+                            initial_ppid,
+                            spawn_done_ref,
+                            join_deadline,
+                        )?;
+                        let start_time = start_time_of(pid)
+                            .ok_or_else(|| io::Error::other("child identity unavailable"))?;
+                        let raw_pid = libc::pid_t::try_from(pid)
+                            .map_err(|_| io::Error::other("child identity invalid"))?;
+                        if dedicated_pgrp {
+                            // SAFETY: raw_pid is a checked child PID from the admission channel.
+                            if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
+                                return Err(io::Error::other("child process group unavailable"));
+                            }
+                        }
+                        if interrupted() || current_ppid() != initial_ppid {
+                            return Err(io::Error::from_raw_os_error(libc::EINTR));
+                        }
+                        if Instant::now() >= overall_deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "overall execution timeout elapsed before admission callback",
+                            ));
+                        }
+                        let unique_id = crate::groups::child_unique_id(raw_pid, start_time);
+                        callback_ran = true;
+                        if let Some(tty) = tty {
+                            local_tty_guard =
+                                Some(TtyForegroundGuard::transfer(tty, supervisor_pgid, raw_pid)?);
+                        }
+                        admit(ProcessIdentity {
+                            boot_epoch,
+                            pid,
+                            start_time,
+                            pgid: if dedicated_pgrp {
+                                pid
+                            } else {
+                                supervisor_pgid as u32
+                            },
+                        })?;
+                        if interrupted() || current_ppid() != initial_ppid {
+                            return Err(io::Error::from_raw_os_error(libc::EINTR));
+                        }
+                        if Instant::now() >= overall_deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "overall execution timeout elapsed during admission callback",
+                            ));
+                        }
+                        if let Some(tty_guard) = &local_tty_guard {
+                            tty_guard.confirm_worker_foreground()?;
+                        }
+                        channel.write_all(&[1])?;
+                        drop(channel);
+                        if let Some(cb) = after_admit_byte.as_mut() {
+                            cb();
+                        }
+                        Ok(AdmittedChild {
+                            pid,
+                            start_time,
+                            unique_id,
+                            tty_guard: local_tty_guard.take(),
+                        })
+                    })();
+                    drop(local_tty_guard);
+                    (callback_ran, res)
+                });
+
+                let spawned = {
+                    let _done_guard = SpawnDoneGuard(spawn_done_ref);
+                    let r = command.spawn();
+                    drop(command);
+                    r
+                };
+
+                let (callback_ran, accepted) = match admit_thread.join() {
+                    Ok(pair) => pair,
+                    Err(payload) => {
+                        if let Ok(mut child) = spawned {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        std::panic::resume_unwind(payload);
+                    }
+                };
+
+                if let Err(error) = accepted {
+                    match spawned {
+                        Ok(mut child) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(SpawnFailure::Admission(error));
+                        }
+                        Err(child_err) => {
+                            if callback_ran || child_err.raw_os_error() == Some(libc::ECANCELED) {
+                                return Err(SpawnFailure::Admission(error));
+                            }
+                            return Err(SpawnFailure::Spawn(child_err));
+                        }
+                    }
+                }
+                let admitted = accepted.map_err(SpawnFailure::Admission)?;
+                let child = spawned.map_err(SpawnFailure::Spawn)?;
+                Ok((child, admitted))
+            });
+        match res {
+            Ok(tuple) => tuple,
+            Err(SpawnFailure::Admission(e)) => return Err(e),
+            Err(SpawnFailure::Spawn(e)) => {
+                if let Some(errno) = e.raw_os_error() {
+                    return Ok(Outcome {
+                        spawn_errno: Some(errno),
+                        ..Outcome::default()
+                    });
+                }
+                return Err(e);
+            }
+        }
+    };
+
+    let AdmittedChild {
+        pid: exact_pid,
+        start_time,
+        unique_id,
+        tty_guard,
+    } = admitted;
+    let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
+    let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
+    for stream in [&out, &err] {
+        if let Some(fd) = &stream.fd {
+            set_nonblocking(fd.as_raw_fd())?;
+        }
+    }
+
+    let raw_pid = libc::pid_t::try_from(exact_pid).unwrap_or(libc::pid_t::MAX);
+    let pgid = if dedicated_pgrp {
+        exact_pid
+    } else {
+        supervisor_pgid as u32
+    };
+    let mut child_status: Option<libc::c_int> = None;
+    let mut timed_out = false;
+    let mut was_interrupted = false;
+    let mut inherit_grace_deadline: Option<Instant> = None;
+
+    let cleanup_reason = loop {
+        let (_, out_more) = out.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
+        let (_, err_more) = err.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
+        reap_direct_child(raw_pid, &mut child_status);
+        let now = Instant::now();
+        if current_ppid() != initial_ppid {
+            was_interrupted = true;
+            break PostCleanupReason::ParentDied;
+        }
+        if interrupted() {
+            was_interrupted = true;
+            if opts.stdio == StdioMode::Inherit {
+                if child_status.is_some() {
+                    break PostCleanupReason::Interrupted;
+                }
+                let dl = *inherit_grace_deadline.get_or_insert(now + INHERIT_INTERRUPT_GRACE);
+                if now >= dl {
+                    break PostCleanupReason::Interrupted;
+                }
+            } else {
+                break PostCleanupReason::Interrupted;
+            }
+        } else if child_status.is_some() {
+            break PostCleanupReason::ChildExited;
+        } else if now >= overall_deadline {
+            timed_out = true;
+            break PostCleanupReason::TimedOut;
+        }
+        if !out_more && !err_more {
+            wait_readable(&[&out, &err], POLL_INTERVAL_MS);
+        }
+    };
+
+    let tty_restored = tty_guard.map_or(Ok(()), |mut guard| guard.restore());
+
+    let cleanup_status = post_cleanup.run_once(cleanup_reason, Some(raw_pid), &mut child_status)?;
+    let was_direct = post_cleanup.was_direct.load(Ordering::Acquire);
+    let direct_emptied = if was_direct {
+        if dedicated_pgrp {
+            let group = crate::groups::WorkerGroup {
+                pgid: raw_pid,
+                child: raw_pid,
+                child_start: start_time,
+                group_start: Some(start_time),
+                child_unique_id: unique_id,
+                worktree: None,
+            };
+            let emptied = group.kill(Instant::now() + KILL_REAP_LIMIT)?;
+            reap_direct_child(raw_pid, &mut child_status);
+            emptied
+        } else {
+            if still_running(exact_pid, start_time) {
+                // SAFETY: raw_pid was verified running at start_time as our direct child.
+                unsafe {
+                    libc::kill(raw_pid, libc::SIGKILL);
+                }
+            }
+            let reap_dl = Instant::now() + Duration::from_secs(2);
+            while child_status.is_none() && Instant::now() < reap_dl {
+                reap_direct_child(raw_pid, &mut child_status);
+                if child_status.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            !still_running(exact_pid, start_time)
+        }
+    } else {
+        cleanup_status.emptied
+    };
+
+    tty_restored?;
+
+    drain_final_bounded(
+        &mut out,
+        &mut err,
+        limits.output_limit,
+        FINAL_DRAIN_TIME,
+        FINAL_DRAIN_BYTES_EACH,
+    );
+    drop(child);
+
+    let (exit_code, signal) = match child_status {
+        Some(status) if libc::WIFEXITED(status) => (Some(libc::WEXITSTATUS(status)), None),
+        Some(status) if libc::WIFSIGNALED(status) => (None, Some(libc::WTERMSIG(status))),
+        _ => (None, None),
+    };
+
+    Ok(Outcome {
+        pid: Some(exact_pid),
+        pgid: Some(pgid),
+        start_time: Some(start_time),
+        exit_code,
+        signal,
+        timed_out,
+        output_truncated: out.truncated || err.truncated,
+        spawn_errno: None,
+        unreaped: !direct_emptied,
+        escaped: false,
+        interrupted: was_interrupted,
+        leftover_output_pipes: false,
+        quiescent: direct_emptied
+            && (was_direct || cleanup_status.removed)
+            && child_status.is_some(),
         stdout: out.kept,
         stderr: err.kept,
     })
@@ -3577,6 +4140,39 @@ mod tests {
         quiet.drain_bounded(7, 8);
         assert_eq!(quiet.kept, b"short");
         assert!(!quiet.truncated);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_admitted_leaf_runs_in_dedicated_pgrp_and_captures_stdout() {
+        let dir = std::env::temp_dir().join(format!("af-leaf-macos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = crate::cgroup::Root::init(&dir, None).unwrap();
+        let scope = root.scope("01960000-0000-7000-8000-000000000001").unwrap();
+        let leaf = scope.leaf("worker-1").unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo ok"]);
+        let limits = Limits {
+            timeout: Duration::from_secs(10),
+            grace: Duration::from_secs(1),
+            output_limit: 4096,
+        };
+        let opts = LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5));
+        let mut admitted_id = None;
+        let outcome = run_admitted_in_leaf(cmd, limits, opts, &mut |id| {
+            admitted_id = Some(id);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+        assert_eq!(String::from_utf8_lossy(&outcome.stdout).trim(), "ok");
+        let id = admitted_id.expect("admitted identity");
+        assert_eq!(outcome.pid, Some(id.pid));
+        assert_eq!(outcome.pgid, Some(id.pid));
+        let self_pgrp = unsafe { libc::getpgrp() } as u32;
+        assert_ne!(id.pgid, self_pgrp);
     }
 
     #[cfg(target_os = "linux")]

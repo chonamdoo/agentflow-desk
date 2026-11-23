@@ -1704,7 +1704,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
                         }
                         let out = match &scope_ctx {
-                            crate::scope::WorkScopeContext::OutsideScoped {
+                            crate::scope::WorkScopeContext::PerInvocation {
                                 resolved,
                                 in_control_leaf,
                                 takeover_on_drop,

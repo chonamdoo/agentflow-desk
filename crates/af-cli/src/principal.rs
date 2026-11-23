@@ -67,6 +67,164 @@ pub enum CallerScope {
     UnownedOrError,
 }
 
+#[cfg(target_os = "macos")]
+struct ControlIdentity {
+    common: PathBuf,
+    run: String,
+    process: crate::scope::ProcessStamp,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static JOINED_CONTROL: std::cell::RefCell<Option<ControlIdentity>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct JoinedControl(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn refuse_joined_control_abort() -> Result<(), (String, u8)> {
+    if JOINED_CONTROL.with_borrow(Option::is_some) {
+        return Err((
+            "conflict_state: joined control leaf cannot abort; nothing was written".to_owned(),
+            2,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl JoinedControl {
+    pub(crate) fn enter(
+        common: &Path,
+        run: &str,
+        process: crate::scope::ProcessStamp,
+    ) -> io::Result<Self> {
+        let identity = ControlIdentity {
+            common: common.canonicalize()?,
+            run: run.to_owned(),
+            process,
+        };
+        if !identity.verified(Some(common), Some(run)) {
+            return Err(io::Error::other("unverified Grade D control receipt"));
+        }
+        JOINED_CONTROL.with_borrow_mut(|joined| {
+            if joined.is_some() {
+                return Err(io::Error::other("Grade D control is already joined"));
+            }
+            *joined = Some(identity);
+            Ok(Self(std::marker::PhantomData))
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for JoinedControl {
+    fn drop(&mut self) {
+        JOINED_CONTROL.with_borrow_mut(|joined| *joined = None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ControlIdentity {
+    fn verified(&self, common: Option<&Path>, run: Option<&str>) -> bool {
+        if self.process.pid != std::process::id()
+            || self.process.start_time == 0
+            || run.is_some_and(|run| run != self.run)
+            || common
+                .is_some_and(|common| common.canonicalize().ok().as_ref() != Some(&self.common))
+        {
+            return false;
+        }
+        let leaf = format!("control-{}", self.process.pid);
+        let boot = crate::scope::current_boot_id();
+        boot != "unknown"
+            && af_sandbox::supervise::start_time_of(self.process.pid)
+                == Some(self.process.start_time)
+            && crate::scope::read_receipt_checked(&self.common, &self.run, &leaf).is_ok_and(
+                |receipt| {
+                    receipt.is_some_and(|receipt| {
+                        receipt.role == "control"
+                            && receipt.state == "admitted"
+                            && receipt.boot_id == boot
+                            && receipt.supervisor == self.process
+                            && receipt.child == Some(self.process)
+                    })
+                },
+            )
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_grade_d_caller(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> Option<(ScopeClass, CallerScope, Option<String>)> {
+    JOINED_CONTROL
+        .with_borrow(|joined| {
+            joined.as_ref().map(|joined| {
+                if joined.verified(common, run) {
+                    (
+                        ScopeClass::ControlOrTaskLeaf,
+                        CallerScope::Run(joined.run.clone()),
+                        None,
+                    )
+                } else {
+                    grade_d_scope_error("unverified Grade D control leaf")
+                }
+            })
+        })
+        .or_else(|| {
+            let leaf = std::env::var_os("AF_SCOPE_LEAF")?;
+            Some(inspect_grade_d_leaf(
+                &leaf,
+                std::env::var_os("AF_RUN").as_deref(),
+            ))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn grade_d_scope_error(detail: &str) -> (ScopeClass, CallerScope, Option<String>) {
+    (
+        ScopeClass::Error,
+        CallerScope::UnownedOrError,
+        Some(detail.to_owned()),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_grade_d_leaf(
+    leaf: &std::ffi::OsStr,
+    run: Option<&std::ffi::OsStr>,
+) -> (ScopeClass, CallerScope, Option<String>) {
+    let Some(leaf) = leaf
+        .to_str()
+        .filter(|leaf| !leaf.is_empty() && !leaf.contains('/'))
+    else {
+        return grade_d_scope_error("invalid AF_SCOPE_LEAF");
+    };
+    if leaf.starts_with("role-pm-") || leaf.starts_with("role-orchestrator-") {
+        return (ScopeClass::RoleScope, CallerScope::UnownedOrError, None);
+    }
+    let owner = match run {
+        Some(run) => match run.to_str().filter(|run| crate::runsel::is_uuidv7(run)) {
+            Some(run) => CallerScope::Run(run.to_owned()),
+            None => return grade_d_scope_error("invalid AF_RUN in scope"),
+        },
+        None => CallerScope::UnownedOrError,
+    };
+    let class = match leaf.split_once('-') {
+        Some(("worker" | "task", name)) if !name.is_empty() => ScopeClass::WorkerLeaf,
+        Some(("verify" | "provision" | "review", name)) if !name.is_empty() => {
+            ScopeClass::ControlOrTaskLeaf
+        }
+        _ => return grade_d_scope_error("unrecognized Grade D leaf"),
+    };
+    (class, owner, None)
+}
+
 fn set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
@@ -168,6 +326,11 @@ fn inspect_scope_detailed(
     run: Option<&str>,
     ignore_corrupt_template: bool,
 ) -> (ScopeClass, CallerScope, Option<String>) {
+    #[cfg(target_os = "macos")]
+    if let Some(inspected) = inspect_grade_d_caller(common, run) {
+        return inspected;
+    }
+
     // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
     // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
     // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).

@@ -3576,6 +3576,12 @@ fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'stat
     r
 }
 
+fn attach_guarantee(body: &mut Value, common: &Path, run: &str) {
+    if crate::scope::run_is_best_effort(common, Some(run)) {
+        body["guarantee"] = json!("best_effort");
+    }
+}
+
 fn accepted_pending_outcome(
     common: &Path,
     run: &str,
@@ -3600,6 +3606,7 @@ fn accepted_pending_outcome(
     if let Some(rel) = claim_released {
         body["claim_released"] = json!(rel);
     }
+    attach_guarantee(&mut body, common, run);
     Ok((line(&body), 4))
 }
 
@@ -3833,6 +3840,7 @@ fn abort_replaced(
             budget_dl,
         );
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 
@@ -3854,6 +3862,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
                           "replaced": replaced.path.to_string_lossy(), "link_target": link_target});
     if replaced.scope.shared() && other_claims(&w.leader, run) {
         body["action"] = json!("replaced_released");
+        attach_guarantee(&mut body, &w.common, run);
         return Ok((line(&body), 0));
     }
     let (dest, prefix) = match replaced.scope {
@@ -3888,6 +3897,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
             ));
         }
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 
@@ -3984,6 +3994,8 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     deadline: Option<std::time::Instant>,
     allow_owned_start: bool,
 ) -> Outcome {
+    #[cfg(target_os = "macos")]
+    principal::refuse_joined_control_abort()?;
     // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
     // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
     af_sandbox::ignore_sigpipe_and_sighup();
@@ -4010,12 +4022,23 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     {
         return foreign();
     }
-    let map_intent_err = |e: io::Error| -> (String, u8) {
-        if e.kind() == io::ErrorKind::TimedOut {
-            (format!("busy: {e}"), 3)
-        } else {
-            (format!("cannot publish abort.intent: {e}"), 1)
+    let intent_error = |e: io::Error| -> Outcome {
+        if e.kind() != io::ErrorKind::TimedOut {
+            return Err((format!("cannot publish abort.intent: {e}"), 1));
         }
+        if !crate::scope::run_is_best_effort(&w.common, Some(&run)) {
+            return Err((format!("busy: {e}"), 3));
+        }
+        Ok((
+            line(&json!({
+                "accepted": false,
+                "run": run,
+                "error": "busy",
+                "message": e.to_string(),
+                "guarantee": "best_effort",
+            })),
+            3,
+        ))
     };
     let caller_by = principal::derive_scoped(Some(&w.common), Some(&run))
         .kind()
@@ -4061,14 +4084,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         }
         let mut pending = vec!["promote"];
         if !crate::seams::disabled("intent") {
-            let pub_res = crate::scope::publish_abort_intent_with_opts_status(
+            let pub_res = match crate::scope::publish_abort_intent_with_opts_status(
                 &w.common,
                 &run,
                 abort_cause,
                 Some(&caller_by),
                 Some(budget_dl),
-            )
-            .map_err(map_intent_err)?;
+            ) {
+                Ok(result) => result,
+                Err(error) => return intent_error(error),
+            };
             if !pub_res.durable {
                 pending.push("intent_durability");
             }
@@ -4078,12 +4103,13 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         } else {
             vec!["next_af_call"]
         };
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "run": run,
             "pending": pending,
             "recovery": recovery,
         });
+        attach_guarantee(&mut body, &w.common, &run);
         return Ok((line(&body), 4));
     }
 
@@ -4135,7 +4161,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         // run still writing finishes first; if it committed, the run is
         // aborted below like any other.
         if let Some(body) = close_start_journal(&w, &run, budget_dl)? {
+            let mut body = body;
             if body["action"].as_str() == Some("start_journal_closed") {
+                attach_guarantee(&mut body, &w.common, &run);
                 return Ok((line(&body), 0));
             }
             return accepted_pending_outcome(
@@ -4160,12 +4188,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             }
             let released = claim::release(&w.leader, &run)
                 .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-            return Ok((
-                line(
-                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
-                ),
-                0,
-            ));
+            let mut body = json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released});
+            attach_guarantee(&mut body, &w.common, &run);
+            return Ok((line(&body), 0));
         }
         Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
     };
@@ -4188,14 +4213,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
 
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
-        let pub_res = crate::scope::publish_abort_intent_with_opts_status(
+        let pub_res = match crate::scope::publish_abort_intent_with_opts_status(
             &w.common,
             &run,
             abort_cause,
             Some(&caller_by),
             Some(budget_dl),
-        )
-        .map_err(map_intent_err)?;
+        ) {
+            Ok(result) => result,
+            Err(error) => return intent_error(error),
+        };
         if !pub_res.durable {
             pending.push("intent_durability".to_owned());
         }
@@ -4238,12 +4265,13 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
                 );
             }
             if all_pending.is_empty() && final_desired == "aborted" {
-                let body = json!({
+                let mut body = json!({
                     "run": run,
                     "action": "already_ended",
                     "appended": Vec::<u64>::new(),
                     "claim_released": !claim::exists(&w.leader, &run),
                 });
+                attach_guarantee(&mut body, &w.common, &run);
                 return Ok((line(&body), 0));
             } else if !all_pending.iter().any(|p| {
                 p.as_str() == Some(reason_item)
@@ -4285,12 +4313,12 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         && let crate::scope::RunScopeLookup::Active { scope: pre_sc, .. } =
             crate::scope::lookup_run_scope(&w.common, &run)
     {
-        let _ = pre_sc.freeze_nowait();
+        let _ = crate::scope::freeze_scope(&pre_sc, &w.common, &run);
         if let Err((msg, code)) = crate::seams::fault("abort.frozen") {
             return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
         }
         if !intent_published {
-            let _ = pre_sc.thaw();
+            let _ = crate::scope::thaw_scope(&pre_sc, &w.common, &run);
         } else if std::time::Instant::now() < budget_dl {
             let kill_dl =
                 budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
@@ -4729,7 +4757,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &mut all_pending,
     );
     if !all_pending.is_empty() {
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "run": run,
             "action": action,
@@ -4738,10 +4766,13 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             "pending": all_pending,
             "recovery": recovery_list(&w.common, &run, budget_dl),
         });
+        attach_guarantee(&mut body, &w.common, &run);
         return Ok((line(&body), 4));
     }
     if action == "already_done" {
-        return Ok((line(&json!({"already": "done"})), 0));
+        let mut body = json!({"already": "done"});
+        attach_guarantee(&mut body, &w.common, &run);
+        return Ok((line(&body), 0));
     }
     let mut body = json!({
         "run": run,
@@ -4756,6 +4787,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
+    attach_guarantee(&mut body, &w.common, &run);
     Ok((line(&body), 0))
 }
 
@@ -5049,11 +5081,13 @@ fn abort_unreadable_ledger(
         body["accepted"] = json!(true);
         body["pending"] = json!(all_pending);
         body["recovery"] = json!(recovery_list(&w.common, run, budget_dl));
+        attach_guarantee(&mut body, &w.common, run);
         return Ok((line(&body), 4));
     }
     if action == "marker_written" {
         body["archive"] = Value::Null;
     }
+    attach_guarantee(&mut body, &w.common, run);
     Ok((line(&body), 0))
 }
 

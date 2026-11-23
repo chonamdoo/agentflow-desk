@@ -411,7 +411,7 @@ pub struct Origin<'a> {
 
 /// A minimal static ELF of this target that only exits 0 (no interpreter,
 /// no libc): the install probe (§15 v2.10.15 R1).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PROBE_ELF: &[u8] = &[
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x02, 0x00, 0x3e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -423,7 +423,7 @@ const PROBE_ELF: &[u8] = &[
     0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f,
     0x05,
 ];
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const PROBE_ELF: &[u8] = &[
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x02, 0x00, 0xb7, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -444,12 +444,18 @@ const PROBE_ELF: &[u8] = &[
 /// binary's own bytes. The binary that later runs is still verified before
 /// every exec (§13 (i)).
 fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), String> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     let (bytes, args): (&[u8], &[&str]) = {
         let _ = origin;
         (PROBE_ELF, &[])
     };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     let (bytes, args): (&[u8], &[&str]) = (origin.bytes, &["--version"]);
     let dir = binary.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;

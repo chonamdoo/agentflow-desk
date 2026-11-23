@@ -718,6 +718,7 @@ def assert_p4_x19_post_abort(
     attempt: int = 1,
     duration_s: float = 60.0,
     interval_s: float = 2.0,
+    run_dir: Path | None = None,
 ) -> None:
     """M0.md §6.3 P4 + §6.4 X19: for 60s every 2s fire refused stimuli and prove P4 + P5."""
     expected_len = len(harness.ledger_records(cell.repo.common, run_id))
@@ -820,6 +821,7 @@ def assert_p4_x19_post_abort(
         duration_s=duration_s,
         interval_s=interval_s,
         stimulate=_stimulate,
+        run_dir=run_dir,
     )
     assert ok, f"P4 failed: {why}"
 

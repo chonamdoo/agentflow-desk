@@ -93,6 +93,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "reexec",
     "worker_env",
     "fixed_root",
+    "worker_dedicated_pgrp",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -667,7 +668,8 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 36);
+        assert_eq!(devices.len(), 37);
+        assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));
