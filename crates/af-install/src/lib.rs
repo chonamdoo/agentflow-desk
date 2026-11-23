@@ -102,7 +102,7 @@ pub enum Relay {
         path: PathBuf,
         common: PathBuf,
         stale: Option<String>,
-        start_checks_hold: bool,
+        hold_protocol: bool,
         start_args_m0: bool,
     },
     /// No installation was found (outside a repository, or not installed).
@@ -135,13 +135,40 @@ fn self_moved(record: &KitRecord) -> bool {
 /// `kit.stale_origin` uses the same judgement).
 pub fn stale_origin(record: &KitRecord) -> Option<(String, String)> {
     let installed = record.str_at("kit", "artifact_digest")?;
-    let bytes = std::fs::read(self_exe().ok()?).ok()?;
-    let here = fsutil::sha256_hex(&bytes);
-    (here != installed).then(|| (installed.to_owned(), here))
+    let here = self_digest()?;
+    (here != installed).then(|| (installed.to_owned(), here.to_owned()))
 }
 
-/// The stale-installation warning (§32.x 1b-install-maint): this origin's
-/// bytes are not the installed kit's `kit.artifact_digest`.
+pub(crate) fn self_digest() -> Option<&'static str> {
+    static SHA256: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SHA256
+        .get_or_init(|| {
+            self_exe()
+                .and_then(std::fs::read)
+                .ok()
+                .map(|b| fsutil::sha256_hex(&b))
+        })
+        .as_deref()
+}
+
+fn same_hold_protocol(record: &KitRecord, layout: &Layout) -> bool {
+    cfg!(target_os = "linux")
+        && record.binary_path() == layout.binary()
+        && record.str_at("root", "common_dir").map(Path::new) == Some(layout.common.as_path())
+        && self_digest() == Some(record.binary_sha256())
+}
+
+/// 실제 실행 중인 K11 바이너리와 검증된 저장소 설치본의 digest를 대조한다.
+pub fn verified_hold_protocol(leader: &Path, common: &Path) -> bool {
+    let layout = Layout::new(leader, common);
+    let Installed::Present(record) = kitjson::read(&layout) else {
+        return false;
+    };
+    record.moved_from(&layout).is_none()
+        && same_hold_protocol(&record, &layout)
+        && launcher::verify_binary(&record).is_ok()
+}
+
 fn stale_warning(record: &KitRecord) -> Option<String> {
     let (installed, here) = stale_origin(record)?;
     Some(format!(
@@ -235,11 +262,12 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
             common.display()
         ));
     };
-    match kitjson::read(&Layout::new(&leader, &common)) {
+    let layout = Layout::new(&leader, &common);
+    match kitjson::read(&layout) {
         Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
         Installed::Damaged(why) => Relay::Unverified(why),
         Installed::Present(record) => {
-            if let Some(from) = record.moved_from(&Layout::new(&leader, &common)) {
+            if let Some(from) = record.moved_from(&layout) {
                 return Relay::Unverified(status::moved(&from));
             }
             match launcher::verify_binary(&record) {
@@ -260,10 +288,9 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                     Relay::Exec {
                         file,
                         path: record.binary_path(),
+                        hold_protocol: same_hold_protocol(&record, &layout),
                         common,
                         stale: stale_warning(&record),
-                        start_checks_hold: record.value["kit"]["start_checks_hold"].as_bool()
-                            == Some(true),
                         start_args_m0: !record.has_capability("afdesk/2"),
                     }
                 }

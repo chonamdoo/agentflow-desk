@@ -1253,6 +1253,21 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(l) => l,
         Err(e) => return out.refuse(e),
     };
+    #[cfg(target_os = "linux")]
+    let _replaced_executable =
+        match root.fence_executable_replacement(Path::new(BINARY), Some(origin.bytes)) {
+            Ok(fence) => fence,
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) => {
+                out = out.refuse("busy: installed kit is executing; retry after its command exits");
+                out.code = 3;
+                return out;
+            }
+            Err(e) => {
+                return out.refuse(format!(
+                    "cannot verify the installed executable for replacement: {e}"
+                ));
+            }
+        };
     let runs = match active::runs(&leader, &layout.runtime()) {
         Ok(r) => r,
         Err(e) => return out.refuse(format!("cannot judge active runs: {e}")),

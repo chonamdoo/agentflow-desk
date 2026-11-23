@@ -13,17 +13,12 @@ use std::time::{Duration, Instant};
 
 use af_core::ledger::{GENESIS, canonical, sha256_hex};
 use af_core::record::Payload;
-use rustix::fs::{
-    AtFlags, FlockOperation, Mode, OFlags, fcntl_lock, fstat, fsync, linkat, openat, renameat,
-    statat, unlinkat,
-};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub const CONTROL_LEDGER: &str = "control.jsonl";
 pub const CONTROL_LOCK: &str = "control.lock";
-const LEGACY_START_LOCK: &str = "start-relay.lock";
-const LEGACY_START_LOCK_ANCHOR: &str = "start-relay.lock.anchor";
 pub const REQUESTS_GUARD_LOCK: &str = "requests.guard.lock";
 pub const REQUESTS_GUARD_PID: &str = "requests.guard.pid";
 pub const DEFAULT_LOCK_SECS: u64 = 60;
@@ -1005,55 +1000,6 @@ fn ensure_pinned_lock_names(
     Err(io::Error::other(format!(
         "{lock_name} lock names keep changing"
     )))
-}
-
-pub(crate) fn lock_legacy_start(
-    common: &Path,
-    operation: FlockOperation,
-    deadline: Instant,
-) -> Result<OwnedFd, LockError> {
-    let dir = open_runtime_dir_fd(common, true).map_err(LockError::Io)?;
-    ensure_pinned_lock_names(&dir, LEGACY_START_LOCK, LEGACY_START_LOCK_ANCHOR)
-        .map_err(LockError::Io)?;
-    let file = openat(
-        &dir,
-        LEGACY_START_LOCK,
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| LockError::Io(e.into()))?;
-    let held = fstat(&file).map_err(|e| LockError::Io(e.into()))?;
-    if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
-        return Err(LockError::Io(lock_replaced(
-            LEGACY_START_LOCK,
-            "is not a regular file",
-        )));
-    }
-
-    while Instant::now() < deadline {
-        match fcntl_lock(&file, operation) {
-            Ok(()) => {
-                for name in [LEGACY_START_LOCK, LEGACY_START_LOCK_ANCHOR] {
-                    let same_inode = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
-                        .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino);
-                    if !same_inode {
-                        return Err(LockError::Io(lock_replaced(name, "changed while locking")));
-                    }
-                }
-                return Ok(file);
-            }
-            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::ACCESS) => {
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(20)),
-                );
-            }
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(LockError::Io(e.into())),
-        }
-    }
-    Err(LockError::Busy(format!("{LEGACY_START_LOCK} is busy")))
 }
 
 /// Holder identity combining `/proc/locks` PID, `/proc/<pid>/stat` start_time, and verified
@@ -3255,8 +3201,15 @@ fn request_cleanups(
             continue;
         };
         let pending = if reconcile_deadline.is_none() {
-            let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-            pending_for_request(common, req, cancelled, true)
+            if ctl_state.cancelled_by_id.contains_key(req_id) {
+                pending_for_request(common, req, true, true)
+            } else if crate::board::probe_genesis_ro(common, &req.run)
+                == crate::board::GenesisProbe::Absent
+            {
+                pending_start_cleanup(common, req, true)
+            } else {
+                Vec::new()
+            }
         } else if !ledger_exists(common, &req.run) {
             pending_start_cleanup(common, req, true)
         } else if !matches!(open_recorded_start_leaf(req), Ok(None)) {

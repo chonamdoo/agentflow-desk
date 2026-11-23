@@ -696,6 +696,36 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
     Err((format!("cannot run the kit origin {path}: {error}"), 1))
 }
 
+fn legacy_relay_uses_local_status(common: &Path, verb: &str) -> Result<bool, (String, u8)> {
+    let _publication =
+        if cfg!(target_os = "linux") && matches!(verb, "start" | "continue" | "run-tasks") {
+            // 구형 위임은 호환 kit의 보류 기록이 공개되기 전후 어느 쪽인지 확정한다.
+            Some(
+                control::TimedLock::acquire(
+                    &control::control_lock_path(common),
+                    "legacy-relay",
+                    std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+                    control::HolderKillPolicy::Never,
+                )
+                .map_err(|e| match e {
+                    control::LockError::Busy(why) => (format!("busy: {why}"), 3),
+                    control::LockError::Io(e) => (format!("control.lock: {e}"), 1),
+                })?,
+            )
+        } else {
+            None
+        };
+    match control::read(common) {
+        Ok(state) if state.as_ref().is_none_or(|state| state.latest_hold_gen == 0) => Ok(false),
+        _ if verb == "status" => Ok(true),
+        Ok(_) => Err((
+            "kit_too_old: the installed kit cannot process hold history; use af abort or af reconcile for recovery".to_owned(),
+            78,
+        )),
+        Err(e) => Err((format!("control ledger read: {e}"), 1)),
+    }
+}
+
 /// `af install` (packaging r1 §5.1). Its stdout/stderr come from the
 /// transaction report.
 fn install(args: &[String]) -> Outcome {
@@ -1032,35 +1062,63 @@ fn main() -> ExitCode {
                 path,
                 common,
                 stale,
-                start_checks_hold,
+                hold_protocol,
                 start_args_m0,
             } => {
-                let _admission = if args[0] == "start"
-                    && (!start_checks_hold || cfg!(not(target_os = "linux")))
-                {
-                    match start::admit_legacy_relay(&common, start_args_m0.then_some(&args[1..])) {
-                        Ok(lock) => Some(lock),
-                        Err(r) => {
+                let mut recover_status_here = false;
+                if !hold_protocol || seams::disabled("hold_protocol") {
+                    if args[0] == "start"
+                        && start_args_m0
+                        && let Err(r) = start::validate_legacy_relay(&args[1..])
+                    {
+                        return write_all(
+                            &line(&json!({"refused": r.code, "message": r.message})),
+                            &format!("af: {}: {}\n", r.code, r.message),
+                            r.rc,
+                        );
+                    }
+                    match legacy_relay_uses_local_status(&common, &args[0]) {
+                        Ok(local_status) => recover_status_here = local_status,
+                        Err((why, _)) if args[0] == "hook" => {
                             return write_all(
-                                &line(&json!({"refused": r.code, "message": r.message})),
-                                &format!("af: {}: {}\n", r.code, r.message),
-                                r.rc,
+                                "",
+                                &format!("af hook: {why}; no judgement made\n"),
+                                0,
                             );
                         }
+                        Err((why, code)) => {
+                            return write_all("", &format!("af: {why}\n"), code);
+                        }
                     }
-                } else {
-                    None
-                };
-                if let Some(warning) = stale {
-                    let _ = writeln!(io::stderr().lock(), "{warning}");
                 }
-                let error = exec_fd(&file, &argv0, &raw[1..]);
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "af: cannot run {}: {error}",
-                    path.display()
-                );
-                return ExitCode::from(1);
+                if recover_status_here {
+                    ("", String::new())
+                } else {
+                    if let Some(warning) = stale {
+                        let _ = writeln!(io::stderr().lock(), "{warning}");
+                    }
+                    let error = exec_fd(&file, &argv0, &raw[1..]);
+                    if error.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) {
+                        if args[0] == "hook" {
+                            return write_all(
+                                "",
+                                "af hook: busy: installed kit replacement is in progress; no judgement made\n",
+                                0,
+                            );
+                        }
+                        return write_all(
+                            "",
+                            "af: busy: installed kit replacement is in progress; retry the command\n",
+                            3,
+                        );
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "af: cannot run {}: {error}",
+                        path.display()
+                    );
+                    return ExitCode::from(1);
+                }
             }
             af_install::Relay::KitTooOld {
                 required,

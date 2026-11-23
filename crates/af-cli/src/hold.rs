@@ -131,6 +131,9 @@ fn prepare_hold(
         ));
     }
 
+    let verify_protocol = || verify_hold_protocol(&here.leader, &here.common);
+    verify_protocol().map_err(|e| (e.to_string(), 78))?;
+
     reconcile::sweep_repo_until(
         &here.leader,
         &here.common,
@@ -138,7 +141,8 @@ fn prepare_hold(
         deadline.min(Instant::now() + Duration::from_secs(2)),
     );
     if opts.clear {
-        return run_hold_clear(&here.leader, &here.common, deadline).map(HoldResult::Complete);
+        return run_hold_clear(&here.leader, &here.common, deadline, verify_protocol)
+            .map(HoldResult::Complete);
     }
     let mode = if opts.pause {
         "pause"
@@ -158,7 +162,31 @@ fn prepare_hold(
         mode,
         deadline,
         installation,
+        verify_protocol,
     )
+}
+
+const HOLD_PROTOCOL_REQUIRED: &str = "kit_too_old: the installed kit does not verify as hold-capable; install a compatible kit after active runs end";
+
+fn verify_hold_protocol(leader: &Path, common: &Path) -> io::Result<()> {
+    if !seams::disabled("hold_protocol") && af_install::verified_hold_protocol(leader, common) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            HOLD_PROTOCOL_REQUIRED,
+        ))
+    }
+}
+
+fn hold_append_error(e: control::ControlError) -> (String, u8) {
+    if let control::ControlError::Io(ref source) = e
+        && source.kind() == io::ErrorKind::Unsupported
+        && source.to_string() == HOLD_PROTOCOL_REQUIRED
+    {
+        return (HOLD_PROTOCOL_REQUIRED.to_owned(), 78);
+    }
+    (format!("control append: {e}"), 1)
 }
 
 const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -181,17 +209,9 @@ fn record_hold(
     mode: &'static str,
     deadline: Instant,
     installation: &Mutex<Option<HoldInstallation>>,
+    verify_protocol: impl FnOnce() -> io::Result<()>,
 ) -> Result<HoldResult, (String, u8)> {
     let lock_deadline = deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT));
-    let _legacy = control::lock_legacy_start(
-        common,
-        rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        lock_deadline,
-    )
-    .map_err(|e| match e {
-        control::LockError::Busy(m) => (format!("busy: {m}"), 3),
-        control::LockError::Io(ioe) => (format!("start-relay.lock: {ioe}"), 1),
-    })?;
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-set",
@@ -209,6 +229,7 @@ fn record_hold(
 
     if let Some(active) = ctl.active_hold() {
         if active.mode == mode {
+            verify_protocol().map_err(|e| (e.to_string(), 78))?;
             let hold = RecordedHold {
                 leader: leader.to_path_buf(),
                 common: common.to_path_buf(),
@@ -253,6 +274,7 @@ fn record_hold(
         "hold.set",
         json!({"gen": generation, "mode": mode, "by": by}),
         || {
+            verify_protocol()?;
             ctl_lock.verify_lock_inode()?;
             let candidate = hold.clone();
             let mut installation = installation.lock().unwrap_or_else(|e| e.into_inner());
@@ -279,7 +301,7 @@ fn record_hold(
             }
         },
     )
-    .map_err(|e| (format!("control append: {e}"), 1))?;
+    .map_err(hold_append_error)?;
     Ok(HoldResult::Recorded(hold))
 }
 
@@ -697,7 +719,12 @@ fn rollback_queued_start(
     Ok(())
 }
 
-fn run_hold_clear(leader: &Path, common: &Path, deadline: Instant) -> Outcome {
+fn run_hold_clear(
+    leader: &Path,
+    common: &Path,
+    deadline: Instant,
+    verify_protocol: impl FnOnce() -> io::Result<()>,
+) -> Outcome {
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-clear",
@@ -716,6 +743,7 @@ fn run_hold_clear(leader: &Path, common: &Path, deadline: Instant) -> Outcome {
         .unwrap_or_default();
 
     let Some(active) = ctl.active_hold() else {
+        verify_protocol().map_err(|e| (e.to_string(), 78))?;
         if ctl.latest_hold_gen != 0 {
             ctl_lock
                 .verify_lock_inode()
@@ -740,8 +768,19 @@ fn run_hold_clear(leader: &Path, common: &Path, deadline: Instant) -> Outcome {
     let payload = json!({
         "gen": active.r#gen,
     });
-    control::append_under_lock(common, &ctl_lock, "hold.cleared", payload)
-        .map_err(|e| (format!("control append: {e}"), 1))?;
+    control::append_under_lock_observing_rename(
+        common,
+        &ctl_lock,
+        "hold.cleared",
+        payload,
+        || {
+            verify_protocol()?;
+            ctl_lock.verify_lock_inode()?;
+            ensure_hold_budget(deadline).map_err(|(why, _)| io::Error::other(why))
+        },
+        |_| {},
+    )
+    .map_err(hold_append_error)?;
     drop(ctl_lock);
 
     seams::fault("hold.recorded")?;
@@ -760,7 +799,7 @@ mod tests {
     use super::*;
 
     fn clear_hold_for_test(common: &Path) -> Outcome {
-        run_hold_clear(common, common, Instant::now() + STOP_LOCK_WAIT)
+        run_hold_clear(common, common, Instant::now() + STOP_LOCK_WAIT, || Ok(()))
     }
 
     #[test]
@@ -883,9 +922,16 @@ mod tests {
 
         let deadline = Instant::now() + STOP_LOCK_WAIT;
         let publication = Mutex::new(None);
-        let HoldResult::Recorded(hold) =
-            record_hold(&common, &common, "human", "pause", deadline, &publication).unwrap()
-        else {
+        let HoldResult::Recorded(hold) = record_hold(
+            &common,
+            &common,
+            "human",
+            "pause",
+            deadline,
+            &publication,
+            || Ok(()),
+        )
+        .unwrap() else {
             panic!("new hold was not recorded");
         };
         let install = publication.into_inner().unwrap().unwrap();

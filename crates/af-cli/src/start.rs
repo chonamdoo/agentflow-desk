@@ -190,37 +190,12 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
     }
 }
 
-pub(crate) fn admit_legacy_relay(
-    common: &Path,
-    m0_args: Option<&[String]>,
-) -> R<std::os::fd::OwnedFd> {
-    use crate::control;
-    use rustix::fs::FlockOperation;
-
-    if let Some(args) = m0_args {
-        let mut opts = parse(args).map_err(|e| refuse("invalid_args", e))?;
-        validate_start_fields(&mut opts)?;
-    }
-    let deadline = std::time::Instant::now()
-        + crate::seams::lock_deadline(std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS));
-    let lock = control::lock_legacy_start(common, FlockOperation::NonBlockingLockShared, deadline)
-        .map_err(|e| match e {
-            control::LockError::Busy(why) => Refusal {
-                rc: 3,
-                ..refuse("busy", why)
-            },
-            control::LockError::Io(e) => fail("io", format!("start-relay.lock: {e}")),
-        })?;
-    if control::check_held(common)
-        .map_err(|e| fail("io", e.to_string()))?
-        .is_some()
-    {
-        return Err(refuse("on_hold", "repository is on hold"));
-    }
-    // POSIX record locks survive exec but aren't inherited by forked children.
-    rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::empty())
-        .map_err(|e| fail("io", format!("start-relay.lock: {e}")))?;
-    Ok(lock)
+pub(crate) fn validate_legacy_relay(args: &[String]) -> R<()> {
+    let mut opts = parse(args).map_err(|e| refuse("invalid_args", e))?;
+    validate_start_fields(&mut opts).map_err(|mut refusal| {
+        scrub_report(&mut refusal);
+        refusal
+    })
 }
 
 fn decl_refusal(e: DeclError) -> Refusal {
@@ -4706,6 +4681,9 @@ fn validate_step0(opts: &mut Options, ctx: &Ctx) -> R<()> {
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
     // before seal_all secret check in `tests/test_auto_assemble.py`).
+    if opts.request_id.is_none() && opts.origin.is_none() && !opts.models.is_empty() {
+        providers(opts)?;
+    }
     if opts.request_id.is_some() || opts.origin.is_some() {
         let decls = declarations(ctx).map_err(decl_refusal)?;
         let route = match (&opts.route, &opts.flow, &opts.reason) {

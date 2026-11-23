@@ -264,6 +264,43 @@ impl Root {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fence_executable_replacement(
+        &self,
+        rel: &Path,
+        replacement: Option<&[u8]>,
+    ) -> io::Result<Option<OwnedFd>> {
+        let (parent, name) = name_of(rel)?;
+        let dir = match self.dir(&parent, None) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(bytes) = Self::read_in(&dir, &name)? else {
+            return Ok(None);
+        };
+        if replacement == Some(bytes.as_slice()) {
+            return Ok(None);
+        }
+        // Linux는 실행 중인 inode의 write-open과 write-open된 inode의 exec를 거부한다.
+        let fd = openat(
+            &dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let open = fstat(&fd)?;
+        let named = rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if !rustix::fs::FileType::from_raw_mode(open.st_mode).is_file()
+            || (open.st_dev, open.st_ino) != (named.st_dev, named.st_ino)
+        {
+            return Err(io::Error::other(
+                "installed executable changed while opening the replacement fence",
+            ));
+        }
+        Ok(Some(fd))
+    }
+
     fn staging(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<(String, OwnedFd)> {
         loop {
             let staging = format!(
