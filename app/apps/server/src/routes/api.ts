@@ -27,7 +27,7 @@ import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
-import { afProjectView } from "../services/projects/af-projects";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { type AfRouteDeps, afRoutes } from "./af";
@@ -67,7 +67,7 @@ export interface ApiContext {
   inboxState?: AfInboxState;
   projectionStatus?: () => "pending" | "unavailable" | "ready";
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
-  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>;
+  prepareProjectGit?: PrepareProjectGit;
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);

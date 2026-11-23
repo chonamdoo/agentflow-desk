@@ -88,9 +88,10 @@ export function createLiveAfLegacyGuard(
   });
 
   const afInboxIdsForFilter = (filter: InboxDismissFilter): readonly string[] => {
+    if (!worktreesReady()) return [];
     const items = computeAfInboxItems(projectionDb, filter, {
       state: inboxState,
-      attachLoop: worktreesReady() ? getAttachLoop() : undefined,
+      attachLoop: getAttachLoop(),
     });
     return items
       .filter((item) => !filter.kinds || filter.kinds.includes(item.kind))

@@ -1,17 +1,25 @@
 import type { Project, Snapshot } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { snapshotKey } from "@/lib/queries";
 
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.clearAllMocks();
+});
+
 describe("ProjectSourcePicker", () => {
-  it.each(["folder", "clone"] as const)(
-    "%s waits for the authoritative AF project before navigating",
-    async (source) => {
+  it.each(["folder", "clone", "projection timeout", "registration failure"] as const)(
+    "reports AF registration independently of the project list (%s)",
+    async (scenario) => {
       const mockClient = createMockClient();
       const baseSnapshot = await mockClient.getSnapshot();
       const createdProj: Project = {
@@ -22,22 +30,35 @@ describe("ProjectSourcePicker", () => {
       };
 
       const sqliteProject = { ...createdProj, id: "sqlite-project" };
-      let getSnapshotCalls = 0;
+      const projectedSnapshot: Snapshot = {
+        ...baseSnapshot,
+        projects: [createdProj],
+        af: {
+          projects: [{ id: createdProj.id, path: createdProj.path, cards: [], runs: [] }],
+          cards: [],
+          runs: [],
+        },
+      };
+      let registeredAt = 0;
       const client: CodeDenClient = {
         ...mockClient,
         kind: "http",
         cloneProject: vi.fn(async () => ({ path: createdProj.path })),
-        afOp: vi.fn(async () => ({
-          code: 0,
-          stdout: "",
-          stderr: "",
-          timedOut: false,
-          registration: {
-            project: { id: createdProj.id, path: createdProj.path },
-            added: true,
-            kit: { action: "installed" as const, version: "0.2.0", capabilities: [] },
-          },
-        })),
+        afOp: vi.fn(async () => {
+          if (scenario === "registration failure") throw new Error("project moved");
+          registeredAt = Date.now();
+          return {
+            code: 0,
+            stdout: "",
+            stderr: "",
+            timedOut: false,
+            registration: {
+              project: { id: createdProj.id, path: createdProj.path },
+              added: true,
+              kit: { action: "installed" as const, version: "0.2.0", capabilities: [] },
+            },
+          };
+        }),
         createProject: vi.fn(async () => ({
           project: sqliteProject,
           detected: {
@@ -52,19 +73,9 @@ describe("ProjectSourcePicker", () => {
           },
         })),
         getSnapshot: vi.fn(async (): Promise<Snapshot> => {
-          getSnapshotCalls += 1;
-          if (getSnapshotCalls === 1) {
-            return { ...baseSnapshot, projects: [sqliteProject] };
-          }
-          return {
-            ...baseSnapshot,
-            projects: [createdProj],
-            af: {
-              projects: [{ id: createdProj.id, path: createdProj.path, cards: [], runs: [] }],
-              cards: [],
-              runs: [],
-            },
-          };
+          if (scenario === "projection timeout") throw new Error("snapshot unavailable");
+          if (Date.now() - registeredAt >= 6000) return projectedSnapshot;
+          return { ...baseSnapshot, projects: [sqliteProject] };
         }),
         listDirectory: vi.fn(async () => ({
           path: "/work",
@@ -93,7 +104,7 @@ describe("ProjectSourcePicker", () => {
         </ClientProvider>,
       );
 
-      if (source === "folder") {
+      if (scenario === "folder") {
         const folderInput = await screen.findByLabelText("Folder path");
         fireEvent.change(folderInput, { target: { value: createdProj.path } });
         const form = folderInput.closest("form");
@@ -108,20 +119,50 @@ describe("ProjectSourcePicker", () => {
 
       const submitBtn = screen.getByTestId("add-project-submit");
       await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
-      fireEvent.click(submitBtn);
+      vi.useFakeTimers();
+      await act(async () => fireEvent.click(submitBtn));
+      await act(() => vi.advanceTimersByTimeAsync(0));
 
-      await waitFor(() => {
-        expect(onCreated).toHaveBeenCalledWith("p-delayed");
-      });
-      expect(getSnapshotCalls).toBeGreaterThanOrEqual(2);
       expect(client.createProject).not.toHaveBeenCalled();
-      if (source === "clone") {
+      if (scenario !== "folder") {
         expect(client.cloneProject).toHaveBeenCalledExactlyOnceWith({ url: "owner/repo" });
       } else {
         expect(client.cloneProject).not.toHaveBeenCalled();
       }
-      expect(client.afOp).toHaveBeenCalledWith("project-add", { path: createdProj.path });
-      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([createdProj]);
+      expect(client.afOp).toHaveBeenCalledExactlyOnceWith("project-add", {
+        path: createdProj.path,
+      });
+      if (scenario === "registration failure") {
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't add the project", {
+          description: "project moved",
+        });
+        expect(toast.success).not.toHaveBeenCalled();
+        expect(onCreated).not.toHaveBeenCalled();
+        return;
+      }
+
+      expect(toast.success).toHaveBeenCalledExactlyOnceWith("Added delayed-proj");
+      expect(toast.info).toHaveBeenCalledWith("Kit: installed");
+      expect(screen.getByRole("status").textContent).toMatch(/waiting/i);
+      await act(() => vi.advanceTimersByTimeAsync(5500));
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+
+      if (scenario === "projection timeout") {
+        await act(() => vi.advanceTimersByTimeAsync(15_000));
+        expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
+        const snapshotCalls = vi.mocked(client.getSnapshot).mock.calls.length;
+        await act(() => vi.advanceTimersByTimeAsync(5000));
+        expect(client.getSnapshot).toHaveBeenCalledTimes(snapshotCalls);
+        await act(async () => queryClient.setQueryData(snapshotKey, projectedSnapshot));
+        expect(onCreated).not.toHaveBeenCalled();
+      } else {
+        expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([sqliteProject]);
+        await act(() => vi.advanceTimersByTimeAsync(1500));
+        expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id);
+        expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([createdProj]);
+      }
+      expect(toast.error).not.toHaveBeenCalled();
     },
   );
 });

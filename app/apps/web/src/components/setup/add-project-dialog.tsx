@@ -1,8 +1,8 @@
-import type { ProjectSource, Snapshot } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import type { ProjectSource } from "@codeden/contracts";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { FolderOpen, GitBranch } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,11 +16,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { platform } from "@/lib/platform";
-import { snapshotKey, snapshotQuery } from "@/lib/snapshot-query";
+import { snapshotQuery } from "@/lib/snapshot-query";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui";
 import { FolderBrowser } from "./folder-browser";
 import { NativeFolderField } from "./native-folder-field";
+
+const PROJECT_PROJECTION_WAIT_MS = 15_000;
 
 /** Pick a local folder (server-side picker) or clone a GitHub repo. Shared by setup and the sidebar. */
 export function ProjectSourcePicker({
@@ -31,39 +33,53 @@ export function ProjectSourcePicker({
   submitLabel?: string;
 }) {
   const client = useClient();
-  const queryClient = useQueryClient();
   const [source, setSource] = useState<"folder" | "clone">("folder");
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
+  const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
+  const { data: projectedProjectId } = useQuery({
+    ...snapshotQuery(client),
+    enabled: pendingProjectId !== null,
+    refetchInterval: pendingProjectId !== null ? 500 : false,
+    select: (snapshot) =>
+      pendingProjectId &&
+      snapshot.projects.some((project) => project.id === pendingProjectId) &&
+      snapshot.af?.projects.some((project) => project.id === pendingProjectId)
+        ? pendingProjectId
+        : null,
+  });
   const create = useMutation({
     mutationFn: async (input: ProjectSource) => {
       const path =
         input.type === "local" ? input.path : (await client.cloneProject({ url: input.url })).path;
       const { registration } = await client.afOp("project-add", { path });
       if (!registration) throw new Error("AgentFlow did not return project registration");
-      const { project: registered, kit } = registration;
-      if (kit.action === "blocked") {
+      if (registration.kit.action === "blocked") {
         throw new Error("Kit upgrade is blocked: unresolved runs exist");
       }
-      toast.info(`Kit: ${kit.action}`);
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        await queryClient.fetchQuery({ ...snapshotQuery(client), staleTime: 0 });
-        const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
-        const project = snapshot?.projects.find((entry) => entry.id === registered.id);
-        if (project && snapshot?.af?.projects.some((entry) => entry.id === registered.id)) {
-          return project;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-      throw new Error("Project was registered but not found in server snapshot");
+      return registration;
     },
-    onSuccess: (project) => {
-      toast.success(`Added ${project.name}`);
-      onCreated(project.id);
+    onSuccess: ({ project, kit }) => {
+      const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
+      toast.success(`Added ${name}`);
+      toast.info(`Kit: ${kit.action}`);
+      setPendingProjectId(project.id);
     },
     onError: (e) => toast.error("Couldn't add the project", { description: e.message }),
   });
+  useEffect(() => {
+    if (!pendingProjectId) return;
+    const timer = setTimeout(() => {
+      setPendingProjectId(null);
+      toast.info("The project will appear after the list refreshes");
+    }, PROJECT_PROJECTION_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [pendingProjectId]);
+  useEffect(() => {
+    if (!projectedProjectId) return;
+    setPendingProjectId(null);
+    onCreated(projectedProjectId);
+  }, [projectedProjectId, onCreated]);
   const valid =
     source === "folder"
       ? Boolean(folder)
@@ -120,9 +136,14 @@ export function ProjectSourcePicker({
           autoFocus
         />
       )}
-      <div className="flex justify-end">
+      <div className="flex items-center justify-end gap-3">
+        {pendingProjectId ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            Waiting for the project list to refresh…
+          </p>
+        ) : null}
         <Button
-          disabled={!valid || create.isPending}
+          disabled={!valid || create.isPending || pendingProjectId !== null}
           data-testid="add-project-submit"
           onClick={() =>
             create.mutate(

@@ -17,6 +17,16 @@ import { EventStore } from "../../events/store";
 import { notFound, ServiceError } from "../errors";
 import { slugify } from "./project-service";
 
+export interface ProjectGitProbe {
+  path: string;
+  github: GitHubRepo | null;
+  defaultBranch: string | null;
+}
+
+export type PrepareProjectGit = (
+  project: ProjectionProjectRecord,
+) => Promise<ProjectGitProbe | undefined>;
+
 export function afProjectDefaults(
   af: ProjectionProjectRecord,
   storedProjects: Project[],
@@ -175,14 +185,19 @@ export function afProjectView(
           ? [{ id: af.id, github: git.github ?? null, defaultBranch: git.defaultBranch ?? null }]
           : [];
       }),
-    projectForStorage(id: string, assertAllowed?: (path: string) => void) {
+    projectForStorage(
+      id: string,
+      git: ProjectGitProbe | undefined,
+      assertAllowed?: (path: string) => void,
+    ) {
       const af = byId.get(id);
-      if (!af) throw notFound(`No project ${id}`, "project_not_found");
-      assertAllowed?.(af.path);
-      const existing = storedForAf.get(af.id)?.project;
-      if (existing) return { project: { ...existing, path: af.path }, materialize: false };
-      const git = cachedGit(af);
-      if (!git?.ready) {
+      if (active && !af) throw notFound(`No project ${id}`, "project_not_found");
+      if (af) {
+        assertAllowed?.(af.path);
+        const existing = storedForAf.get(af.id)?.project;
+        if (existing) return { project: { ...existing, path: af.path }, materialize: false };
+      }
+      if (!af || !git || git.path !== canonicalPath(af.path)) {
         throw new ServiceError(
           503,
           "project_git_unavailable",

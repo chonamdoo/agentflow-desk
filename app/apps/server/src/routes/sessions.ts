@@ -29,7 +29,7 @@ import {
 import type { ProjectionProjectRecord } from "../af/projection-db";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
-import { afProjectView } from "../services/projects/af-projects";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -43,7 +43,7 @@ export function sessionRoutes(
   s: AppServices,
   installToken: string,
   guard?: AfLegacyRouteGuard,
-  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>,
+  prepareProjectGit?: PrepareProjectGit,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const projectView = () =>
@@ -88,9 +88,10 @@ export function sessionRoutes(
           if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
         }
         if (projectToMaterialize) {
-          await prepareProjectGit?.(projectToMaterialize);
+          const git = await prepareProjectGit?.(projectToMaterialize);
           const { project, materialize } = projectView().projectForStorage(
             projectToMaterialize.id,
+            git,
             (path) => afGuard.assertCreateSessionAllowed(req, path),
           );
           req.projectId = project.id;

@@ -3,7 +3,11 @@ import { isAbsolute } from "node:path";
 import type { Session } from "@codeden/contracts";
 import type { StartServerOptions } from "../server-types";
 import { errorMessage } from "../services/errors";
-import type { afProjectView } from "../services/projects/af-projects";
+import type {
+  afProjectView,
+  PrepareProjectGit,
+  ProjectGitProbe,
+} from "../services/projects/af-projects";
 import type { RegisteredProjectGit } from "../services/projects/detect";
 import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
@@ -115,14 +119,10 @@ function projectGitRefresh(
   notifyDisplayUpdated: () => void,
   signal: AbortSignal,
 ) {
-  const inFlight = new Map<string, Promise<void>>();
-  return (project: ProjectionProjectRecord, requireReady = false) => {
+  const inFlight = new Map<string, Promise<ProjectGitProbe | undefined>>();
+  return (project: ProjectionProjectRecord) => {
     if (signal.aborted || !isAbsolute(project.path)) return;
     const path = canonicalPath(project.path);
-    const refresh = requireReady
-      ? !projection.getProjectGit(project.id, path)?.ready
-      : projection.needsProjectGitRefresh(project.id, path);
-    if (!refresh) return;
     const key = JSON.stringify([project.id, project.path, path]);
     const pending = inFlight.get(key);
     if (pending) return pending;
@@ -132,9 +132,13 @@ function projectGitRefresh(
         if (signal.aborted || canonicalPath(project.path) !== path) return;
         projection.rememberProjectGit(project, path, display);
         notifyDisplayUpdated();
+        if (display?.github !== undefined && display.defaultBranch !== undefined) {
+          return { path, github: display.github, defaultBranch: display.defaultBranch };
+        }
       })
       .catch((error) => {
         callbacks.log(`Failed to refresh registered project Git metadata: ${errorMessage(error)}`);
+        return undefined;
       })
       .finally(() => inFlight.delete(key));
     inFlight.set(key, probe);
@@ -170,11 +174,15 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const refreshProjectDisplay = (project?: ProjectionProjectRecord) => {
     if (!projectionDb || !refreshProjectGit || projectionStatus() !== "ready") return;
     for (const entry of project ? [project] : projectionDb.getProjects()) {
-      void refreshProjectGit(entry);
+      if (projectionDb.needsProjectGitRefresh(entry.id, canonicalPath(entry.path))) {
+        void refreshProjectGit(entry);
+      }
     }
   };
-  const prepareProjectGit = async (project: ProjectionProjectRecord) => {
-    if (projectionStatus() === "ready") await refreshProjectGit?.(project, true);
+  const prepareProjectGit: PrepareProjectGit = async (project) => {
+    if (projectionStatus() !== "ready") return;
+    const git = await refreshProjectGit?.(project);
+    return projectionStatus() === "ready" ? git : undefined;
   };
   let lastSnapshotJson: string | undefined;
   let lastCleanupFailedJson: string | undefined;
@@ -235,7 +243,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           invoke,
           home,
           callbacks.workerIsActive,
-          () => projector?.isWorktreeProjectionReady() ?? false,
+          () => projectionStatus() === "ready",
           callbacks.getAttachLoop,
           inboxState,
         )

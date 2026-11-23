@@ -32,9 +32,12 @@ it("resyncs an open inbox once when an unchanged aborting card passes 30 seconds
   run.cleanup = { pending: ["workers"], recovery: [recovery] };
   const stdout = JSON.stringify(board);
   const ok = { code: 0, stdout: "", stderr: "", timedOut: false };
+  let boardAvailable = true;
   const invoke = vi.fn<AfInvokeFn>(async ({ argv }) => {
     if (argv.includes("--watch")) return new Promise(() => {});
-    if (argv.includes("--board")) return { ...ok, stdout };
+    if (argv.includes("--board")) {
+      return boardAvailable ? { ...ok, stdout } : { ...ok, code: 124, timedOut: true };
+    }
     return ok;
   });
   const exec: Exec = async () => ({ ...ok, code: 128, notFound: false, path: "git" });
@@ -101,6 +104,38 @@ it("resyncs an open inbox once when an unchanged aborting card passes 30 seconds
     await vi.advanceTimersByTimeAsync(20_000);
     expect(wiring.projector?.getStats().refreshCount).toBe(7);
     expect(sent).toEqual([resync]);
+
+    const id = `af:p1:${card.key}:cleanup_failed`;
+    const list = async () => (await app.request("/api/inbox")).json();
+    const bulk = (operation: "dismiss" | "restore", body: object) =>
+      app.request(`/api/inbox/${operation}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const filter = { filter: { projectId: "p1", kinds: ["cleanup_failed"] } };
+    expect(await list()).toMatchObject([{ id }]);
+    expect(await (await bulk("dismiss", filter)).json()).toMatchObject({ skippedAfIds: [id] });
+
+    boardAvailable = false;
+    await wiring.projector?.refresh();
+    expect(wiring.projectionStatus()).toBe("unavailable");
+    expect(projection.isInitialized()).toBe(true);
+    expect(await list()).toEqual([]);
+    expect(await (await bulk("dismiss", filter)).json()).not.toHaveProperty("skippedAfIds");
+    expect(await (await bulk("dismiss", { ids: [id] })).json()).toMatchObject({
+      dismissed: 0,
+      skippedAfIds: [id],
+    });
+    expect(await (await bulk("restore", { ids: [id] })).json()).toMatchObject({
+      restored: 0,
+      skippedAfIds: [id],
+    });
+
+    boardAvailable = true;
+    await wiring.projector?.refresh();
+    expect(await list()).toMatchObject([{ id }]);
+    expect(await (await bulk("dismiss", filter)).json()).toMatchObject({ skippedAfIds: [id] });
     expect(services.store.headSeq()).toBe(seq);
   } finally {
     wiring.stop();

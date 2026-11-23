@@ -18,7 +18,7 @@ import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { AppServices } from "../services/container";
 import { notFound } from "../services/errors";
 import { listFolderFiles } from "../services/files/session-files";
-import { afProjectView } from "../services/projects/af-projects";
+import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { readProjectConfig } from "../services/projects/project-config";
 import { archivedSessionsPage } from "../services/sessions/archived";
 import { featureDisabledResponse } from "./feature-guard";
@@ -38,7 +38,7 @@ export function projectRoutes(
   guard?: AfLegacyRouteGuard,
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void,
-  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>,
+  prepareProjectGit?: PrepareProjectGit,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const view = () =>
@@ -93,10 +93,14 @@ export function projectRoutes(
       const af = projects.projected(id);
       const stored = projects.storageProject(id) ?? (af && projects.storageProject(af.id));
       const projectToMaterialize = stored ? undefined : af;
-      if (projectToMaterialize) await prepareProjectGit?.(projectToMaterialize);
+      const git = projectToMaterialize
+        ? await prepareProjectGit?.(projectToMaterialize)
+        : undefined;
       const projectForUpdate = () => {
         const current = view();
-        if (projectToMaterialize) return current.projectForStorage(projectToMaterialize.id).project;
+        if (projectToMaterialize) {
+          return current.projectForStorage(projectToMaterialize.id, git).project;
+        }
         const existing =
           current.storageProject(af?.id ?? id) ?? (stored && current.storageProject(stored.id));
         if (!existing) throw notFound(`No project ${id}`, "project_not_found");
