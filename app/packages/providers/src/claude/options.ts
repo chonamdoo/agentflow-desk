@@ -208,6 +208,9 @@ export function toSdkUserMessage(input: UserInput): SDKUserMessage {
   const blocks: ContentBlock[] = [];
   const fileRefs: string[] = [];
   for (const attachment of input.attachments) {
+    if (attachment.source?.type === "artifact") {
+      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
+    }
     if (attachment.type === "file") {
       fileRefs.push(attachment.path);
       continue;
@@ -218,14 +221,12 @@ export function toSdkUserMessage(input: UserInput): SDKUserMessage {
         type: "image",
         source: { type: "base64", media_type: attachment.mediaType, data: source.data },
       });
-    } else if (source.type === "path") {
+    } else {
       const data = readFileSync(source.path).toString("base64");
       blocks.push({
         type: "image",
         source: { type: "base64", media_type: attachment.mediaType, data },
       });
-    } else {
-      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
     }
   }
   const text = fileRefs.length

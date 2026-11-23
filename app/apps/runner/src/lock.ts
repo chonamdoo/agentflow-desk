@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -22,6 +22,33 @@ import { getProcessStartTime, isAlive, killTree, waitForExit } from "./process/t
 
 /** Lock files owned by runners in this process (several embedded runners in tests). */
 const activeLocks = new Set<string>();
+
+function shutdownFile(lockFile: string): string {
+  return `${lockFile}.shutdown`;
+}
+
+function shutdownGeneration(lock: RunnerLock): string {
+  return createHash("sha256").update(lock.token).digest("hex");
+}
+
+/** Read the shutdown deadline published by this lock generation, even when health stalls. */
+export function readShutdownDeadline(lockFile: string, lock: RunnerLock): number | undefined {
+  try {
+    const { generation, deadline } = JSON.parse(readFileSync(shutdownFile(lockFile), "utf8")) as {
+      generation?: unknown;
+      deadline?: unknown;
+    };
+    if (
+      generation === shutdownGeneration(lock) &&
+      typeof deadline === "number" &&
+      Number.isSafeInteger(deadline)
+    ) {
+      return deadline;
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 export function readLock(lockFile: string): RunnerLock | undefined {
   try {
@@ -458,6 +485,7 @@ class RunnerOwnership {
       const tmp = `${this.guard.lockFile}.${process.pid}.tmp`;
       writeFileSync(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
       renameSync(tmp, this.guard.lockFile);
+      rmSync(shutdownFile(this.guard.lockFile), { force: true });
       this.published = readIdentity(this.guard.lockFile);
       const initialized = initialize();
       this.releaseWhileGuarded();
@@ -478,6 +506,18 @@ class RunnerOwnership {
     });
   }
 
+  /** Publish the grace period before cleanup can block the runner's HTTP and WebSocket replies. */
+  markShuttingDown(lock: RunnerLock, deadline: number): void {
+    this.withOwner(() => {
+      const file = shutdownFile(this.guard.lockFile);
+      const temp = `${file}.${process.pid}.tmp`;
+      writeFileSync(temp, JSON.stringify({ generation: shutdownGeneration(lock), deadline }), {
+        mode: 0o600,
+      });
+      renameSync(temp, file);
+    });
+  }
+
   /** Remove the lock file if it still belongs to this process. */
   release(): void {
     try {
@@ -488,6 +528,7 @@ class RunnerOwnership {
           return;
         if (activeClaim) return;
         rmSync(this.guard.lockFile);
+        rmSync(shutdownFile(this.guard.lockFile), { force: true });
       });
     } finally {
       activeLocks.delete(this.guard.lockFile);
@@ -547,26 +588,35 @@ export async function assertSingleInstance(
     let staleClaim: FileIdentity | undefined;
     let shutdownToken: string | undefined;
     let shutdownDeadline = 0;
-    let lock: RunnerLock | undefined;
     for (;;) {
       const attempt = claim.tryAcquire(selfStartedAt, staleClaim);
       staleClaim = undefined;
       if (attempt.acquired) {
-        lock = readLock(lockFile);
+        const lock = readLock(lockFile);
         if (!lock || lock.pid === process.pid || !isAlive(lock.pid)) break;
-        if (shutdownToken === lock.token && Date.now() >= shutdownDeadline) break;
-        const health = await probeRunner(lock, 10_000);
-        if (health === "ready") {
-          throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
+        if (
+          readShutdownDeadline(lockFile, lock) === undefined &&
+          !(shutdownToken === lock.token && Date.now() >= shutdownDeadline)
+        ) {
+          const health = await probeRunner(lock, 10_000);
+          if (health === "ready" && readShutdownDeadline(lockFile, lock) === undefined) {
+            throw new Error(`Another runner (pid ${lock.pid}) is already running for this home`);
+          }
+          if (health === "shuttingDown" && shutdownToken !== lock.token) {
+            shutdownToken = lock.token;
+            shutdownDeadline = Date.now() + shutdownGraceMs;
+          }
         }
-        if (health !== "shuttingDown" && shutdownToken !== lock.token) break;
-        if (shutdownToken !== lock.token) {
-          shutdownToken = lock.token;
-          shutdownDeadline = Date.now() + shutdownGraceMs;
-        }
-        if (Date.now() >= shutdownDeadline) break;
+        const knownDeadline =
+          readShutdownDeadline(lockFile, lock) ??
+          (shutdownToken === lock.token ? shutdownDeadline : 0);
+        const activeDeadline =
+          knownDeadline > Date.now()
+            ? knownDeadline
+            : await stopUnresponsiveRunner(lockFile, lock, home, claim, log);
+        if (activeDeadline === undefined) break;
         claim.yieldClaim();
-        await waitForShutdownRelease(lockFile, lock, shutdownDeadline, healthPollMs);
+        await waitForShutdownRelease(lockFile, lock, activeDeadline, healthPollMs);
         deadline = Date.now() + 5_000;
         continue;
       }
@@ -586,43 +636,58 @@ export async function assertSingleInstance(
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    if (lock && lock.pid !== process.pid && isAlive(lock.pid)) {
-      const rows = await processTable().catch(() => [] as ProcessRow[]);
-      const target = rows.find((row) => row.pid === lock.pid);
-      if (isAlive(lock.pid)) {
-        if (!target || target.startedAt === null) {
-          throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
-        }
-        if (target.startedAt <= Date.parse(lock.startedAt)) {
-          if (!isLockOwner(target, lock, home)) {
-            throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
-          }
-          const verifyIdentity = (rootAlive: boolean, startedAt: number | null): boolean => {
-            claim.verifyGeneration();
-            if (rootAlive && startedAt !== target.startedAt) {
-              throw new Error("Previous runner process identity changed");
-            }
-            return true;
-          };
-
-          log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
-          await killTree(lock.pid, 5_000, verifyIdentity);
-          const exited = await waitForExit(lock.pid, 5_000);
-          claim.verifyGeneration();
-          if (!exited) {
-            throw new Error(
-              `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
-            );
-          }
-        }
-      }
-    }
     claim.verifyGeneration();
     return claim;
   } catch (error) {
     claim.release();
     throw error;
   }
+}
+
+async function stopUnresponsiveRunner(
+  lockFile: string,
+  lock: RunnerLock,
+  home: string,
+  claim: RunnerOwnership,
+  log: (message: string) => void,
+): Promise<number | undefined> {
+  const rows = await processTable().catch(() => [] as ProcessRow[]);
+  if (!isAlive(lock.pid)) return undefined;
+  const target = rows.find((row) => row.pid === lock.pid);
+  const activeDeadline = () => {
+    const deadline = readShutdownDeadline(lockFile, lock);
+    return deadline !== undefined && deadline > Date.now() ? deadline : undefined;
+  };
+  let waitUntil = activeDeadline();
+  if (waitUntil !== undefined) return waitUntil;
+  if (!target || target.startedAt === null) {
+    throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
+  }
+  if (target.startedAt > Date.parse(lock.startedAt)) return undefined;
+  if (!isLockOwner(target, lock, home)) {
+    throw new Error(`Could not verify previous runner process (pid ${lock.pid})`);
+  }
+  const verifyIdentity = (rootAlive: boolean, startedAt: number | null): boolean => {
+    claim.verifyGeneration();
+    waitUntil = activeDeadline();
+    if (waitUntil !== undefined) return false;
+    if (rootAlive && startedAt !== target.startedAt) {
+      throw new Error("Previous runner process identity changed");
+    }
+    return true;
+  };
+
+  log(`runner pid ${lock.pid} holds the lock but does not answer; stopping it`);
+  await killTree(lock.pid, 5_000, verifyIdentity);
+  if (waitUntil !== undefined) return waitUntil;
+  const exited = await waitForExit(lock.pid, 5_000);
+  claim.verifyGeneration();
+  if (!exited) {
+    throw new Error(
+      `Failed to stop previous runner (pid ${lock.pid}); refusing to start duplicate runner`,
+    );
+  }
+  return undefined;
 }
 
 export function isCurrentLock(lockFile: string, lock: RunnerLock): boolean {
@@ -635,6 +700,7 @@ export function removeLockGeneration(lockFile: string, lock: RunnerLock): void {
     guard.run(() => {
       if (!readIdentity(guard.claimFile) && isCurrentLock(guard.lockFile, lock)) {
         rmSync(guard.lockFile);
+        rmSync(shutdownFile(guard.lockFile), { force: true });
       }
     });
   } finally {

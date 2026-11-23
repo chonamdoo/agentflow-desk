@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import type { ProcessRow } from "./inside";
 
@@ -148,36 +149,148 @@ async function windowsTable(): Promise<ProcessRow[]> {
 type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & {
   pgid?: number | null;
   sessionId?: string | null;
+  sessionLeader?: boolean;
 };
 
+function linuxBootSeconds(stat: string): number {
+  return Number(/^btime (\d+)$/m.exec(stat)?.[1] ?? Number.NaN);
+}
+
+function parseLinuxIdentity(
+  pid: number,
+  line: string,
+  bootSeconds: number,
+): ProcessIdentity | null {
+  const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
+  const ppid = Number(fields[1]);
+  if (!line || !Number.isFinite(ppid)) return null;
+  const pgid = Number(fields[2]);
+  const sid = Number(fields[3]);
+  const ticks = Number(fields[19]);
+  return {
+    pid,
+    ppid,
+    pgid: Number.isFinite(pgid) ? pgid : null,
+    sessionId: sid > 0 ? String(sid) : null,
+    sessionLeader: sid === pid,
+    startedAt: Number.isFinite(bootSeconds + ticks) ? (bootSeconds + ticks / 100) * 1000 : null,
+  };
+}
+
+export async function linuxProcessIdentity(
+  pid: number,
+  bootSeconds?: number,
+): Promise<ProcessIdentity | null> {
+  const line = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+  const boot =
+    bootSeconds ?? linuxBootSeconds(await readFile("/proc/stat", "utf8").catch(() => ""));
+  return parseLinuxIdentity(pid, line, boot);
+}
+
+/** Read the PID before the caller yields and libuv can reap its child. */
+export function linuxProcessIdentityAtSpawn(pid: number): ProcessIdentity | null {
+  try {
+    const line = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return parseLinuxIdentity(pid, line, linuxBootSeconds(readFileSync("/proc/stat", "utf8")));
+  } catch {
+    return null;
+  }
+}
+
 export async function linuxProcessIdentities(): Promise<ProcessIdentity[]> {
-  const stat = await readFile("/proc/stat", "utf8").catch(() => "");
-  const bootSeconds = Number(/^btime (\d+)$/m.exec(stat)?.[1] ?? Number.NaN);
+  const bootSeconds = linuxBootSeconds(await readFile("/proc/stat", "utf8").catch(() => ""));
   const pids = (await readdir("/proc")).filter((name) => /^\d+$/.test(name));
   const rows = await Promise.all(
-    pids.map(async (name): Promise<ProcessIdentity | null> => {
-      const line = await readFile(`/proc/${name}/stat`, "utf8").catch(() => "");
-      // `pid (comm) state ppid ... starttime ...`; comm may contain spaces and parentheses.
-      const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
-      const ppid = Number(fields[1]);
-      if (!line || !Number.isFinite(ppid)) return null;
-      const pgrp = Number(fields[2]);
-      const sid = Number(fields[3]);
-      // Clock ticks after boot; USER_HZ is 100 on every mainstream Linux.
-      const ticks = Number(fields[19]);
-      const startedAt = Number.isFinite(bootSeconds + ticks)
-        ? (bootSeconds + ticks / 100) * 1000
-        : null;
-      return {
-        pid: Number(name),
-        ppid,
-        pgid: Number.isFinite(pgrp) ? pgrp : null,
-        sessionId: sid > 0 ? String(sid) : null,
-        startedAt,
-      };
-    }),
+    pids.map((name) => linuxProcessIdentity(Number(name), bootSeconds)),
   );
   return rows.filter((row): row is ProcessIdentity => row !== null);
+}
+
+const DARWIN_IDENTITY_QUERY = `
+ObjC.import("Foundation");
+ObjC.bindFunction("proc_listpids", ["int", ["uint32_t", "uint32_t", "void *", "int"]]);
+ObjC.bindFunction("proc_pidinfo", ["int", ["int", "int", "uint64_t", "void *", "int"]]);
+ObjC.bindFunction("getsid", ["int", ["int"]]);
+
+const PROC_ALL_PIDS = 1;
+const PROC_PGRP_ONLY = 2;
+const PROC_PIDTBSDINFO = 3;
+const SZOMB = 5;
+const BSDINFO = { size: 136, status: 4, pid: 12, ppid: 16, pgid: 100, seconds: 120, micros: 128 };
+const info = $.NSMutableData.dataWithLength(BSDINFO.size);
+
+function uint32(bytes, offset) {
+  return (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16 |
+    bytes[offset + 3] << 24) >>> 0;
+}
+
+function uint64(bytes, offset) {
+  return uint32(bytes, offset) + uint32(bytes, offset + 4) * 0x100000000;
+}
+
+function listPids(kind, id) {
+  const size = $.proc_listpids(kind, id, null, 0) * 2;
+  if (size <= 0) throw new Error("Could not size the process list");
+  const data = $.NSMutableData.dataWithLength(size);
+  const length = $.proc_listpids(kind, id, data.mutableBytes, size);
+  if (length < 0 || length >= size) throw new Error("Incomplete process list");
+  const bytes = data.bytes;
+  const pids = [];
+  for (let offset = 0; offset < length; offset += 4) {
+    const pid = uint32(bytes, offset);
+    if (pid > 0) pids.push(pid);
+  }
+  return pids;
+}
+
+function snapshot(pid, includeZombie) {
+  const length = $.proc_pidinfo(pid, PROC_PIDTBSDINFO, Number(includeZombie), info.mutableBytes, BSDINFO.size);
+  if (length !== BSDINFO.size) return null;
+  const bytes = info.bytes;
+  const ppid = uint32(bytes, BSDINFO.ppid);
+  const pgid = uint32(bytes, BSDINFO.pgid);
+  const seconds = uint64(bytes, BSDINFO.seconds);
+  const micros = uint64(bytes, BSDINFO.micros);
+  if (uint32(bytes, BSDINFO.pid) !== pid || seconds === 0 || micros >= 1000000) return null;
+  return { pid, ppid, pgid, seconds, micros, zombie: uint32(bytes, BSDINFO.status) === SZOMB };
+}
+
+function identity(pid, includeZombie) {
+  const before = snapshot(pid, includeZombie);
+  if (!before) return null;
+  let sid = $.getsid(pid);
+  if (sid <= 0 && includeZombie && before.zombie && before.pgid === pid) {
+    if (listPids(PROC_PGRP_ONLY, pid).some(member => member !== pid && $.getsid(member) === pid)) {
+      sid = pid;
+    }
+  }
+  const after = snapshot(pid, includeZombie);
+  if (!after || before.seconds !== after.seconds || before.micros !== after.micros ||
+      before.ppid !== after.ppid || before.pgid !== after.pgid) return null;
+  return { pid, ppid: after.ppid, pgid: after.pgid, sessionId: sid > 0 ? String(sid) : null,
+    sessionLeader: sid === pid, startedAt: after.seconds * 1000 + after.micros / 1000 };
+}
+
+function run(argv) {
+  const atSpawn = argv.length > 0;
+  const pids = atSpawn ? [Number(argv[0])] : listPids(PROC_ALL_PIDS, 0);
+  return JSON.stringify(pids.map(pid => identity(pid, atSpawn)).filter(row => row !== null));
+}
+`;
+
+const DARWIN_IDENTITY_COMMAND = "/usr/bin/osascript";
+const DARWIN_IDENTITY_ARGS = ["-l", "JavaScript", "-e", DARWIN_IDENTITY_QUERY, "--"];
+
+export async function darwinProcessIdentities(): Promise<ProcessIdentity[]> {
+  return JSON.parse(await run(DARWIN_IDENTITY_COMMAND, DARWIN_IDENTITY_ARGS, 15_000));
+}
+
+export function darwinProcessIdentityAtSpawn(pid: number): ProcessIdentity | undefined {
+  const output = execFileSync(DARWIN_IDENTITY_COMMAND, [...DARWIN_IDENTITY_ARGS, String(pid)], {
+    encoding: "utf8",
+    timeout: 1_000,
+  });
+  return (JSON.parse(output) as ProcessIdentity[])[0];
 }
 
 /** Linux: everything from /proc (entries of other users' processes may be unreadable). */

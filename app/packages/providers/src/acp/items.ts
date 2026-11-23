@@ -292,14 +292,14 @@ export function withInstructions(input: UserInput, text: string | undefined): Us
 export function promptBlocks(input: UserInput, images: boolean): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = [{ type: "text", text: input.text }];
   for (const attachment of input.attachments) {
+    if (attachment.source?.type === "artifact") {
+      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
+    }
     if (attachment.type === "file") {
       blocks.push(link(attachment.path, attachment.name, attachment.mediaType));
       continue;
     }
     const source = attachment.source;
-    if (source.type === "artifact") {
-      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
-    }
     if (!images) {
       if (source.type === "path") blocks.push(link(source.path, attachment.name));
       continue;

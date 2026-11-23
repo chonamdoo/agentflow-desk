@@ -12,6 +12,7 @@ import { InboxEntry } from "@/components/inbox/inbox-entry";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { emptyTranscript, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { createAppRouter } from "@/router";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -32,6 +33,46 @@ afterEach(() => {
 });
 
 describe("older item deep-links under live events", () => {
+  it("finds an already loaded root turn through deep subagent cards and stops at a cycle", () => {
+    const transcript = emptyTranscript("s-deep");
+    transcript.rootThreadId = "thread-0";
+    transcript.threads["thread-0"] = {
+      id: "thread-0",
+      parentThreadId: null,
+      parentItemId: null,
+      title: null,
+      agentType: null,
+      turnIds: ["root-turn"],
+      itemIds: ["card-0"],
+    };
+    for (let depth = 0; depth < 64; depth += 1) {
+      const id = `card-${depth}`;
+      transcript.items[id] = {
+        threadId: `thread-${depth}`,
+        turnId: depth === 0 ? "root-turn" : `turn-${depth}`,
+        item: {
+          id,
+          kind: "subagent",
+          status: "completed",
+          childThreadId: `thread-${depth + 1}`,
+          agentType: "reviewer",
+          prompt: "Inspect",
+        },
+      };
+    }
+    transcript.items.leaf = {
+      threadId: "thread-64",
+      turnId: "leaf-turn",
+      item: { id: "leaf", kind: "assistant_message", status: "completed", text: "Found" },
+    };
+    expect(hasLoadedRootTurn(transcript, "leaf")).toBe(true);
+
+    const rootCard = transcript.items["card-0"];
+    if (!rootCard) throw new Error("expected the root card");
+    rootCard.threadId = "thread-64";
+    expect(hasLoadedRootTurn(transcript, "leaf")).toBe(false);
+  });
+
   it("opens the focused child panel from the session route with only an item and keeps it through live updates", async () => {
     const base = createMockClient();
     const baseSnapshot = await base.getSnapshot();

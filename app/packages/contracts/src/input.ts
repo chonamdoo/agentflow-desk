@@ -3,7 +3,7 @@ import { Id } from "./common";
 
 /** Where the bytes of an attachment come from. */
 export const AttachmentSource = z.discriminatedUnion("type", [
-  /** Inline base64 data (pasted images). */
+  /** Inline base64 data for an uploaded attachment. */
   z.object({ type: z.literal("base64"), data: z.base64() }),
   /** A file on the runner's filesystem. */
   z.object({ type: z.literal("path"), path: z.string().min(1) }),
@@ -16,7 +16,10 @@ export type AttachmentSource = z.infer<typeof AttachmentSource>;
 export const ImageMediaType = z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 export type ImageMediaType = z.infer<typeof ImageMediaType>;
 
-/** An attachment on a user message: an image, or a file reference. */
+/** Maximum decoded size of one uploaded attachment. */
+export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+/** An image, uploaded file or workspace file reference on a user message. */
 export const Attachment = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("image"),
@@ -26,10 +29,12 @@ export const Attachment = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("file"),
-    /** Path on the runner, usually inside the session worktree. */
+    /** Workspace path for a reference, basename for a stored upload, or resolved runner path. */
     path: z.string().min(1),
     name: z.string().optional(),
     mediaType: z.string().optional(),
+    /** Upload bytes or their stored or resolved location. Absent for workspace file references. */
+    source: AttachmentSource.optional(),
   }),
 ]);
 export type Attachment = z.infer<typeof Attachment>;

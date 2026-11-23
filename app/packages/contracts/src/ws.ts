@@ -83,9 +83,10 @@ export const SessionSnapshot = z.object({
   items: z.array(ItemRecord),
   /**
    * Root-thread turns that started before the earliest one included, left out of this snapshot
-   * (load them with `before`). Always 0 for the whole session.
+   * (load them with `before`). Always 0 for the whole session or with `countEarlier: false`.
    */
   earlierTurns: z.int().nonnegative().default(0),
+  /** Whether earlier root turns exist, including when `countEarlier: false` omits the count. */
   hasMoreTurns: z.boolean().optional(),
   focused: z
     .object({

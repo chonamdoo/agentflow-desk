@@ -1,6 +1,11 @@
-import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { linuxProcessIdentities } from "./table";
+import { type ChildProcess, execFile, execFileSync } from "node:child_process";
+import {
+  darwinProcessIdentities,
+  darwinProcessIdentityAtSpawn,
+  linuxProcessIdentities,
+  linuxProcessIdentity,
+  linuxProcessIdentityAtSpawn,
+} from "./table";
 
 const isWindows = process.platform === "win32";
 
@@ -32,17 +37,7 @@ export function isAlive(pid: number): boolean {
 
 export async function getProcessStartTime(pid: number): Promise<number | null> {
   if (process.platform === "linux") {
-    try {
-      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      const ticks = Number(fields[19]);
-      if (!Number.isFinite(ticks)) return null;
-      const procStat = await readFile("/proc/stat", "utf8");
-      const bootSeconds = Number(/^btime (\d+)$/m.exec(procStat)?.[1] ?? Number.NaN);
-      return Number.isFinite(bootSeconds + ticks) ? (bootSeconds + ticks / 100) * 1000 : null;
-    } catch {
-      return null;
-    }
+    return (await linuxProcessIdentity(pid))?.startedAt ?? null;
   }
   if (process.platform === "win32") {
     try {
@@ -89,6 +84,19 @@ function isGroupAlive(pgid: number): boolean {
 export interface PosixProcessEntry extends ProcessEntry {
   pgid?: number | null;
   sessionId?: string | null;
+  sessionLeader?: boolean;
+}
+
+type VerifyProcess = (
+  rootAlive: boolean,
+  startedAt: number | null,
+  row?: PosixProcessEntry,
+) => boolean;
+
+function processTableStartTime(platform: NodeJS.Platform, startedAt: number | null): number | null {
+  return platform === "darwin" && startedAt !== null
+    ? Math.floor(startedAt / 1_000) * 1_000
+    : startedAt;
 }
 
 export interface KillTreeOps {
@@ -124,13 +132,13 @@ const defaultKillTreeOps: KillTreeOps = {
 /**
  * Kill a process and everything it started.
  * - Windows: end the root, then end each verified descendant individually.
- * - POSIX: signal the process group (children are spawned as group leaders), then the pid.
- *   `SIGTERM` first; `SIGKILL` after `graceMs` if anything is still alive.
+ * - POSIX: signal verified processes. A group signal requires the root to lead its own session
+ *   and its observed members to match. Send `SIGTERM` first, then escalate after `graceMs`.
  */
 export async function killTree(
   pid: number,
   graceMs = 2_000,
-  verify?: (rootAlive: boolean, startedAt: number | null) => boolean,
+  verify?: VerifyProcess,
   opts?: { ops?: KillTreeOps },
 ): Promise<void> {
   const ops = opts?.ops ?? defaultKillTreeOps;
@@ -180,83 +188,76 @@ export async function killTree(
   }
 
   const rows = await ops.posixTable().catch(() => [] as PosixProcessEntry[]);
-  const starts = new Map(rows.map((row) => [row.pid, row.startedAt]));
-  const rootRow = rows.find((row) => row.pid === pid);
+  const before = new Map(rows.map((row) => [row.pid, row]));
+  const rootRow = before.get(pid);
   const rootStart = rootRow?.startedAt ?? null;
-  const rootIsGroupLeader = rootStart !== null && rootRow?.pgid === pid;
-  const rootSession = rootRow?.sessionId;
-  const descendants = treeIn(rows, pid, { checkStarts: false });
-  if (!ops.isAlive(pid) || (verify && !verify(true, rootStart))) return;
-  for (const target of [...(rootIsGroupLeader ? [-pid] : []), pid, ...descendants]) {
+  if (
+    rootStart === null ||
+    !rootRow ||
+    !ops.isAlive(pid) ||
+    verify?.(true, processTableStartTime(ops.platform, rootStart), rootRow) === false
+  )
+    return;
+  const ownsGroup = rootRow.pgid === pid && rootRow.sessionLeader && rootRow.sessionId != null;
+  const descendants = new Set(treeIn(rows, pid, { checkStarts: true, slackMs: 0 }));
+  const groupMembers = rows.filter((row) => row.pid !== pid && row.pgid === pid);
+  const knownMembers = ownsGroup
+    ? groupMembers.filter(
+        (row) =>
+          row.startedAt !== null &&
+          row.startedAt >= rootStart &&
+          row.sessionId === rootRow.sessionId,
+      )
+    : [];
+  const canSignalGroup = ownsGroup && knownMembers.length === groupMembers.length;
+  const targets = new Set([pid, ...descendants, ...knownMembers.map(({ pid }) => pid)]);
+  const termTargets = [...targets];
+  for (const target of canSignalGroup
+    ? [-pid, ...termTargets.filter((target) => before.get(target)?.pgid !== pid)]
+    : termTargets) {
     ops.signal(target, "SIGTERM");
   }
 
   const deadline = ops.now() + graceMs;
   while (ops.now() < deadline) {
-    if (
-      ![pid, ...descendants].some((p) => ops.isAlive(p)) &&
-      (!rootIsGroupLeader || !ops.isGroupAlive(pid))
-    ) {
+    if (!termTargets.some((p) => ops.isAlive(p)) && (!canSignalGroup || !ops.isGroupAlive(pid))) {
       return;
     }
     await ops.sleep(50);
   }
 
   const currentRows = await ops.posixTable().catch(() => [] as PosixProcessEntry[]);
-  const currentStarts = new Map(currentRows.map((row) => [row.pid, row.startedAt]));
+  const current = new Map(currentRows.map((row) => [row.pid, row]));
+  const currentRoot = current.get(pid);
   const rootAlive = ops.isAlive(pid);
-  if (verify && !verify(rootAlive, currentStarts.get(pid) ?? null)) return;
-  if (rootAlive && !sameStart(pid, starts, currentStarts)) return;
-  const verifiedChildren = new Set<number>(
-    descendants.filter((child) => sameStart(child, starts, currentStarts)),
-  );
-  if (rootAlive) {
-    for (const child of treeIn(currentRows, pid, { checkStarts: false })) {
+  const currentStart = processTableStartTime(ops.platform, currentRoot?.startedAt ?? null);
+  if (verify?.(rootAlive, currentStart, currentRoot) === false) return;
+  if (rootAlive && !samePosixIdentity(rootRow, currentRoot)) return;
+  const verifiedChildren = new Set<number>();
+  for (const child of targets) {
+    if (child !== pid && samePosixIdentity(before.get(child), current.get(child)))
       verifiedChildren.add(child);
+  }
+  if (rootAlive) {
+    for (const child of treeIn(currentRows, pid, { checkStarts: true, slackMs: 0 })) {
+      if (!before.has(child) || samePosixIdentity(before.get(child), current.get(child)))
+        verifiedChildren.add(child);
     }
   }
-  const currentRoot = currentRows.find((row) => row.pid === pid);
-  const originalGroupMembers = new Set(
-    rows
-      .filter(
-        (row) =>
-          row.pgid === pid &&
-          row.sessionId === rootSession &&
-          row.startedAt !== null &&
-          rootStart !== null &&
-          row.startedAt >= rootStart,
-      )
-      .map((row) => row.pid),
-  );
-  const currentGroup = currentRows.filter((row) => row.pgid === pid);
   const sameGroup =
-    rootIsGroupLeader &&
-    (currentRoot
-      ? currentRoot.pgid === pid &&
-        currentRoot.startedAt === rootStart &&
-        currentRoot.sessionId === rootSession
-      : rootSession != null &&
-        currentGroup.every((row) => row.sessionId === rootSession) &&
-        currentGroup.some(
-          (row) => originalGroupMembers.has(row.pid) && sameStart(row.pid, starts, currentStarts),
-        ));
-  if (rootIsGroupLeader) {
-    for (const row of currentRows) {
-      if (
-        row.pid !== pid &&
-        originalGroupMembers.has(row.pid) &&
-        sameStart(row.pid, starts, currentStarts)
-      ) {
-        verifiedChildren.add(row.pid);
-      }
-    }
-  }
-  const killTargets = [
-    ...(sameGroup ? [-pid] : []),
-    ...(rootAlive ? [pid] : []),
-    ...verifiedChildren,
-  ];
-  for (const target of killTargets) {
+    ownsGroup &&
+    rootAlive &&
+    currentRoot?.pgid === pid &&
+    currentRoot.sessionId === rootRow.sessionId &&
+    currentRows.every(
+      (row) =>
+        row.pgid !== pid ||
+        (row.sessionId === rootRow.sessionId && (row.pid === pid || verifiedChildren.has(row.pid))),
+    );
+  const killTargets = [...(rootAlive ? [pid] : []), ...verifiedChildren];
+  for (const target of sameGroup
+    ? [-pid, ...killTargets.filter((target) => current.get(target)?.pgid !== pid)]
+    : killTargets) {
     ops.signal(target, "SIGKILL");
   }
 }
@@ -270,31 +271,45 @@ function sameStart(
   return start != null && start === after.get(pid);
 }
 
+export function samePosixIdentity(before?: PosixProcessEntry, after?: PosixProcessEntry): boolean {
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    before.startedAt !== null &&
+    before.startedAt === after.startedAt &&
+    before.pgid === after.pgid &&
+    before.sessionId === after.sessionId &&
+    before.sessionLeader === after.sessionLeader
+  );
+}
+
 function parsePosixIdentities(output: string): PosixProcessEntry[] {
   return output.split(/\r?\n/).flatMap((line) => {
     const match =
-      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\S+)\s+)?(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(
+      /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(?:(\S+)\s+)?(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(
         line,
       );
     if (!match) return [];
-    const ms = Date.parse(match[5] ?? "");
+    const ms = Date.parse(match[6] ?? "");
     return [
       {
         pid: Number(match[1]),
         ppid: Number(match[2]),
         pgid: Number(match[3]),
         sessionId: match[4] && !/^(?:0x)?0+$|^-$/i.test(match[4]) ? match[4] : null,
+        sessionLeader: match[5]?.includes("s") ?? false,
         startedAt: Number.isFinite(ms) ? ms : null,
       },
     ];
   });
 }
 
+const POSIX_IDENTITY_COLUMNS = "pid=,ppid=,pgid=,sess=,stat=,lstart=";
+
 function posixProcessIdentities(): Promise<PosixProcessEntry[]> {
   if (process.platform === "linux") return linuxProcessIdentities();
-  return exec("ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,sess=,lstart="]).then(
-    parsePosixIdentities,
-  );
+  if (process.platform === "darwin") return darwinProcessIdentities();
+  return exec("/bin/ps", ["-A", "-ww", "-o", POSIX_IDENTITY_COLUMNS]).then(parsePosixIdentities);
 }
 
 /**
@@ -305,6 +320,42 @@ function posixProcessIdentities(): Promise<PosixProcessEntry[]> {
 export interface ProcessLife {
   startedAt: number;
   endedAt?: number;
+  posixIdentity?: PosixProcessEntry;
+}
+
+/** Capture a direct child's identity from the OS as soon as it is spawned. */
+export function captureProcessLife(child: ChildProcess, startedAt: number): ProcessLife {
+  const life: ProcessLife = { startedAt };
+  child.once("exit", () => {
+    life.endedAt = Date.now();
+  });
+  const pid = child.pid;
+  if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
+    const identity = capturePosixProcess(pid);
+    if (identity) life.posixIdentity = identity;
+  }
+  return life;
+}
+
+/** Read a direct child's POSIX identity synchronously before Node can reap the child. */
+export function capturePosixProcess(pid: number): PosixProcessEntry | undefined {
+  if (isWindows || !Number.isSafeInteger(pid) || pid <= 1) return undefined;
+  try {
+    let row: PosixProcessEntry | null | undefined;
+    if (process.platform === "linux") row = linuxProcessIdentityAtSpawn(pid);
+    else if (process.platform === "darwin") row = darwinProcessIdentityAtSpawn(pid);
+    else {
+      const output = execFileSync("/bin/ps", ["-p", String(pid), "-o", POSIX_IDENTITY_COLUMNS], {
+        encoding: "utf8",
+        timeout: 1_000,
+        env: { ...process.env, LC_ALL: "C" },
+      });
+      [row] = parsePosixIdentities(output);
+    }
+    if (row?.pid === pid && row.ppid === process.pid && row.startedAt !== null) return row;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -314,9 +365,8 @@ export interface ProcessLife {
  *   time (`treeIn` with `life`). The process, if it still runs, is ended first, then each one
  *   found on its own: never `taskkill /T`, which follows parent ids without that check.
  * - POSIX: such children are adopted by init, so the process must have been spawned as a
- *   process-group leader (`detached`): known members of its group are checked individually,
- *   and a group signal requires the verified leader to still be present. (A descendant that
- *   started a session of its own after its parent exited can't be found there.)
+ *   session and group leader (`detached`) to find its orphaned group members. Check those
+ *   members individually. A descendant that starts its own session can escape discovery.
  */
 export async function killTreeAndOrphans(
   pid: number,
@@ -336,100 +386,63 @@ export async function killTreeAndOrphans(
     }
     return;
   }
+  const identity = life.posixIdentity;
+  if (!identity || identity.pid !== pid || identity.startedAt === null) return;
+  const matchesRoot = (row?: PosixProcessEntry) =>
+    row?.ppid === identity.ppid &&
+    row.startedAt === identity.startedAt &&
+    (samePosixIdentity(identity, row) || (identity.pgid !== pid && row.pgid === pid));
+  const verifyRoot: VerifyProcess = (alive, _start, row) =>
+    !alive || (life.endedAt === undefined && matchesRoot(row));
   const beforeRows = await ops.table().catch(() => null);
-  const from = life.startedAt - CLOCK_SLACK_MS;
-  const matchesStart = (startedAt: number | null) =>
-    startedAt !== null && Math.abs(startedAt - life.startedAt) <= CLOCK_SLACK_MS;
   if (!beforeRows) {
     if (life.endedAt === undefined && ops.isAlive(pid)) {
-      await ops.killTree(
-        pid,
-        graceMs,
-        (rootAlive, startedAt) => !rootAlive || matchesStart(startedAt),
-      );
+      await ops.killTree(pid, graceMs, verifyRoot);
     }
     return;
   }
-  const beforeStarts = new Map(beforeRows.map((row) => [row.pid, row.startedAt]));
-  const rootRow = beforeRows.find((row) => row.pid === pid);
-  const rootIsOurs =
-    life.endedAt === undefined && rootRow !== undefined && matchesStart(rootRow.startedAt);
-  const rootIsGroupLeader = rootIsOurs && rootRow.pgid === pid;
-  const rootSession = rootIsGroupLeader ? (rootRow.sessionId ?? null) : null;
-  const reusedLeader = rootRow !== undefined && !rootIsOurs && rootRow.pgid === pid;
-  const descendants = rootIsOurs
-    ? treeIn(beforeRows, pid, {
-        checkStarts: true,
-        root: { startedAt: rootRow.startedAt as number, endedAt: Infinity },
-        slackMs: 0,
-      })
-    : [];
-  const originalGroupMembers = new Set<number>();
-  if (!reusedLeader) {
-    if (rootIsGroupLeader) {
-      for (const row of beforeRows) {
-        if (
-          row.pgid === pid &&
-          (row.sessionId ?? null) === rootSession &&
-          row.startedAt !== null &&
-          row.startedAt >= (rootRow.startedAt as number)
-        ) {
-          originalGroupMembers.add(row.pid);
-        }
-      }
-    } else if (!rootIsOurs) {
-      const orphanUntil = life.endedAt ?? ops.now();
-      for (const row of beforeRows) {
-        if (
-          row.pid !== pid &&
-          row.pgid === pid &&
-          row.startedAt !== null &&
-          row.startedAt >= from &&
-          row.startedAt <= orphanUntil
-        ) {
-          originalGroupMembers.add(row.pid);
-        }
-      }
-    }
-  }
+  const before = new Map(beforeRows.map((row) => [row.pid, row]));
+  const rootRow = before.get(pid);
+  const rootIsOurs = life.endedAt === undefined && matchesRoot(rootRow);
+  const descendants = rootIsOurs ? treeIn(beforeRows, pid, { checkStarts: true, slackMs: 0 }) : [];
   const memberTargets = new Set<number>(descendants);
-  for (const memberPid of originalGroupMembers) {
-    if (memberPid === pid) continue;
-    memberTargets.add(memberPid);
-    for (const child of treeIn(beforeRows, memberPid, { checkStarts: true, slackMs: 0 })) {
-      memberTargets.add(child);
+  if (
+    identity.pgid === pid &&
+    identity.sessionLeader &&
+    identity.sessionId != null &&
+    (rootIsOurs || (!rootRow && life.endedAt !== undefined))
+  ) {
+    const until = life.endedAt ?? Infinity;
+    for (const row of beforeRows) {
+      if (
+        row.pid !== pid &&
+        row.pgid === pid &&
+        row.sessionId === identity.sessionId &&
+        row.startedAt !== null &&
+        row.startedAt >= identity.startedAt &&
+        row.startedAt <= until
+      ) {
+        memberTargets.add(row.pid);
+        for (const child of treeIn(beforeRows, row.pid, { checkStarts: true, slackMs: 0 })) {
+          memberTargets.add(child);
+        }
+      }
     }
   }
   memberTargets.delete(pid);
   if (rootIsOurs) {
-    await ops.killTree(
-      pid,
-      graceMs,
-      (rootAlive, startedAt) => !rootAlive || startedAt === rootRow.startedAt,
-    );
+    await ops.killTree(pid, graceMs, verifyRoot);
   }
   await Promise.all(
     [...memberTargets].map((memberPid) => {
-      const memberStart = beforeStarts.get(memberPid) ?? null;
+      const member = before.get(memberPid);
       return ops.killTree(
         memberPid,
         graceMs,
-        (alive, startedAt) => !alive || (memberStart !== null && startedAt === memberStart),
+        (alive, _start, row) => !alive || samePosixIdentity(member, row),
       );
     }),
   );
-  if (!rootIsGroupLeader) return;
-  const afterRows = await ops.table().catch(() => null);
-  if (!afterRows) return;
-  const currentRoot = afterRows.find((row) => row.pid === pid);
-  if (
-    currentRoot?.pgid === pid &&
-    currentRoot.startedAt === rootRow.startedAt &&
-    (currentRoot.sessionId ?? null) === rootSession &&
-    ops.isAlive(pid)
-  ) {
-    ops.killGroup(pid);
-  }
 }
 
 /** What `killTreeAndOrphans` does to processes; tests pass fakes. */
@@ -440,15 +453,9 @@ export interface TreeOps {
   isAlive: (pid: number) => boolean;
   now: () => number;
   /** POSIX: `killTree`. */
-  killTree: (
-    pid: number,
-    graceMs: number,
-    verify?: (rootAlive: boolean, startedAt: number | null) => boolean,
-  ) => Promise<void>;
+  killTree: (pid: number, graceMs: number, verify?: VerifyProcess) => Promise<void>;
   /** End this one process (Windows). */
   killProcess: (pid: number) => void;
-  /** `SIGKILL` the process group led by `pid`, if it still exists. */
-  killGroup: (pid: number) => void;
 }
 
 const systemTreeOps: TreeOps = {
@@ -458,13 +465,6 @@ const systemTreeOps: TreeOps = {
   now: () => Date.now(),
   killTree: (pid, graceMs, verify) => killTree(pid, graceMs, verify),
   killProcess,
-  killGroup: (pid) => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      // the group is gone
-    }
-  },
 };
 
 /** End one process, and nothing it started (on Windows, `TerminateProcess`). */
@@ -584,4 +584,11 @@ export function treeIn(
  */
 export async function listDescendants(rootPid: number, life?: ProcessLife): Promise<number[]> {
   return treeIn(await processRows(), rootPid, { checkStarts: isWindows, root: life });
+}
+
+/** The current POSIX descendants with their identities for later tree cleanup. */
+export async function listPosixDescendants(rootPid: number): Promise<PosixProcessEntry[]> {
+  const rows = await posixProcessIdentities();
+  const pids = new Set(treeIn(rows, rootPid, { checkStarts: true }));
+  return rows.filter((row) => pids.has(row.pid));
 }

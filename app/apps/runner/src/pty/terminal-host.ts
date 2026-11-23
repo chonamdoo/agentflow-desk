@@ -13,7 +13,12 @@ import { CommandError } from "../errors";
 import { cwdMissing } from "../git/exec";
 import { childEnv } from "../process/env";
 import type { ProcessSupervisor } from "../process/supervisor";
-import { killTree } from "../process/tree";
+import {
+  capturePosixProcess,
+  killTree,
+  killTreeAndOrphans,
+  type ProcessLife,
+} from "../process/tree";
 import { isInside } from "../util/paths";
 import { Scrollback } from "./scrollback";
 
@@ -68,6 +73,7 @@ export { defaultShell };
 
 interface Terminal {
   pty: NodePty.IPty;
+  life: ProcessLife;
   cwd: string;
   cols: number;
   rows: number;
@@ -119,6 +125,7 @@ export class TerminalHost {
     }
     const shellExe = cmd.shell ?? defaultShell();
     const args = cmd.args ?? (cmd.shell ? [] : defaultShellArgs(shellExe));
+    const startedAt = Date.now();
     const pty = ptyModule.spawn(shellExe, args, {
       name: "xterm-256color",
       cols: cmd.cols,
@@ -126,9 +133,12 @@ export class TerminalHost {
       cwd: cmd.cwd,
       env: childEnv({ TERM: "xterm-256color", COLORTERM: "truecolor", ...cmd.env }),
     });
+    const identity = capturePosixProcess(pty.pid);
+    const life: ProcessLife = { startedAt, ...(identity ? { posixIdentity: identity } : {}) };
     logSpawn(pty.pid, shellExe, cmd.sessionId);
     const term: Terminal = {
       pty,
+      life,
       cwd: resolve(cmd.cwd),
       cols: cmd.cols,
       rows: cmd.rows,
@@ -137,12 +147,13 @@ export class TerminalHost {
       exitCode: null,
     };
     this.terminals.set(cmd.ptyId, term);
-    this.opts.supervisor.adopt({ pid: pty.pid, label: `pty ${cmd.ptyId}`, cwd: term.cwd });
+    this.opts.supervisor.adopt({ pid: pty.pid, label: `pty ${cmd.ptyId}`, cwd: term.cwd }, life);
     pty.onData((data) => {
       term.scrollback.append(data);
       this.opts.stream({ kind: "pty.output", ptyId: cmd.ptyId, data });
     });
     pty.onExit(({ exitCode }) => {
+      life.endedAt = Date.now();
       term.exited = true;
       term.exitCode = exitCode;
       this.opts.supervisor.release(pty.pid);
@@ -183,13 +194,15 @@ export class TerminalHost {
   async close(ptyId: string): Promise<void> {
     const term = this.get(ptyId);
     this.terminals.delete(ptyId);
-    if (!term.exited) await killTree(term.pty.pid, 500);
-    this.opts.supervisor.release(term.pty.pid);
-    try {
-      term.pty.kill(); // releases ConPTY handles even after the shell exited
-    } catch {
-      // already gone
+    if (process.platform === "win32") {
+      if (!term.exited) await killTree(term.pty.pid, 500);
+      try {
+        term.pty.kill();
+      } catch {}
+    } else {
+      await killTreeAndOrphans(term.pty.pid, term.life, { graceMs: 500 });
     }
+    this.opts.supervisor.release(term.pty.pid);
   }
 
   /** Close terminals whose cwd is inside `dir` (before removing a worktree). */

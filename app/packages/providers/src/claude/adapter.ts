@@ -15,9 +15,9 @@ import {
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
-import { quickLocate } from "../util/locate";
+import { ensureLocated, quickLocate } from "../util/locate";
 import type { UtilityModel } from "../utility";
-import { detectClaude } from "./detect";
+import { CLAUDE_MIN_VERSION, detectClaude } from "./detect";
 import { forkClaudeConversation } from "./fork";
 import { listClaudeModels, toModelInfos } from "./models";
 import { ClaudeUtilityModel } from "./one-shot";
@@ -102,6 +102,11 @@ export class ClaudeAdapter implements ProviderAdapter {
     return this.options.executable ?? quickLocate("claude");
   }
 
+  private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
+    if (!this.options.executable) await ensureLocated("claude", CLAUDE_MIN_VERSION);
+    return this.executable();
+  }
+
   /** Finds a working copy (validating each one), so a broken shim never wins. */
   detect(): Promise<ProviderStatus> {
     return detectClaude(this.options.executable ? { executable: this.options.executable } : {});
@@ -141,7 +146,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    const executable = this.executable();
+    const executable = await this.locatedExecutable();
     if (!executable) throw new Error("Claude Code is not installed (no `claude` on PATH)");
     const { query, getSubagentMessages } = await (this.options.loadSdk ?? loadClaudeSdk)();
     return new ClaudeSession(await withFork(this, opts), {
@@ -172,7 +177,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   }
 
   private async discoverModels(): Promise<void> {
-    const exe = this.executable();
+    const exe = await this.locatedExecutable();
     if (!exe) return;
     const load = this.options.loadSdk ?? (claudeSdkReady() ? loadClaudeSdk : undefined);
     if (!load) return;

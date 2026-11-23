@@ -15,7 +15,7 @@ const USER_DECISIONS =
  * asks when one tries anyway. The rule never names the home's path.
  */
 export const CODEDEN_HOME_RULE =
-  "Never read or list CodeDen's own home or database; use the CodeDen MCP tools for CodeDen state.";
+  "Never read or list CodeDen's own home or database; use the CodeDen MCP tools for CodeDen state. You may read files attached to your conversation only if they were uploaded in the current conversation and only at each file's individual CodeDen-issued path.";
 
 const SHARED = `## How CodeDen keeps you informed
 

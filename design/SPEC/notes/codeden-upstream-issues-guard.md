@@ -1,8 +1,8 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#607`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#611`) 전수 확인 및 예방 가드 명세
 
-- **최종 갱신일**: 2026-11-22
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`), **이슈 `#606` / PR `#607`까지 전수 확인 완료**. 다음 감사 시작점: **`#608` 이후 신규 이슈·PR**, upstream `main` HEAD 이동 여부, 그리고 기존 열린 PR의 `headRefOid` 변경(`#552`–`#607`). `[이슈 확인]`
-- **포크 동기화 브랜치**: `m1/upstream-codeden-sync` (`app/UPSTREAM` 고정: `#559 @548a9970`, `#578 @b46192e5`, `#580 @ac1e963f`, `#584 @982550ed`, `#576 @ef08d7b8`, `#590 @97593f94`, `#591 @2864b02a`, `#592 @0c7d11b2`, `#597 @9aa52107`, `#604 @9bc3d124`)
+- **최종 갱신일**: 2026-11-23
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`), **`#611`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#612`**. upstream `main` HEAD와 기존 열린 PR(`#552`–`#611`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **포크 동기화 브랜치**: `m1/upstream-codeden-sync` (`app/UPSTREAM` 고정: `#559 @548a9970`, `#578 @b46192e5`, `#580 @c71d3fe3`, `#584 @c6f54c39`, `#576 @ef08d7b8`, `#590 @97593f94`, `#591 @2864b02a`, `#592 @0c7d11b2`, `#597 @9aa52107`, `#604 @9bc3d124`)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
 - **upstream 기준선**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`, *`Auto: Invoke-WebRequest … -OutFile <outside> and PowerShell's ${C:\path} file syntax read and write files outside the worktree without asking (#548)`*) `[이슈 확인]`
 - **표기 원칙 (추론 금지)**:
@@ -23,7 +23,7 @@
    - **채택 + 필수 보강 (`af` 단일 코어 / 보안 / 수명주기 경계)**:
      - `#590`(`#588` 수정): 교체·무응답 runner 강제 회수로 중복 세션/Codex 스레드 락을 막아 `M1 C6`/`C11`에 유익하나, `C11` attach loop의 runner 재기동 과도기 `fast exit backs off` 오발동 차단과 `af scope exec` 부모 사망 정리·공백 경로(`M5 S32`) 검증이 필요하며, `m1/upstream-codeden-sync` R10 리뷰 잔여 경합(`killTree` 세대 검증·`ftruncateSync` 제거 및 `#604` `appendError` 전환 포함)은 별도 정리 대상으로 추적한다.
      - `#599` / PR `#604`(`9bc3d124`, 2026-11-22 이식 완료): 기존 임시 하트비트(`lastError` 기반)와 건별 `fsyncSync`(타임아웃 유발)를 제거하고, `#604`의 스트리밍 `item.delta` 배치 저널 쓰기(16건/128 KiB, write-after-deliver, `appendError`/`onPersistError` 복구 정지, `#590` `isLockHeld` 펜싱 결합)·루프 지연 진단·`responsive` 하트비트(5s/10s) 및 사이드바 경고·유계 SQL `sessionSnapshot`/`focused` 딥링크를 `m1/upstream-codeden-sync`에 통합 이식하고 계약/러너/서버/웹 단위 시험을 통과했다.
-     - `#584`(`#561` 수정): `findExecutable({ minVersion })`과 `< *_MIN_VERSION` 인증 프로브 차단을 구현했으나, `apps/runner` 냉시작 프로세스에서 `quickLocate()`가 프로세스 내 `passedOver` 집합을 공유받지 못하는 틈이 있다. AgentFlow Desk에서는 `M1 C3`에서 `applyLoginShellPath()` + `findExecutable({ minVersion })` 결과를 `af tools resolve --claude … --codex …`로 `tools.lock.json`에 명시 고정해 구조적으로 봉쇄한다.
+     - `#584`(`#561` 수정): R16은 `ensureLocated()`로 러너의 첫 세션과 모델 조회 전에 CLI 버전을 확인한다. 버전 확인은 세션 범위 밖에서 실행하고 `M1 C3`의 `tools.lock.json` 고정 경로와 `C6`의 워커 실행 훅을 유지한다.
      - `#572`(`@anthropic-ai/claude-agent-sdk` `0.3.330` & `CLAUDE_MIN_VERSION` `2.1.290`): API 400 오류 예방을 위해 `M1 S7`/`S15` 첫날 확인과 함께 Commit 1 SDK 상향을 검토하되, **Commit 2(`findOrStartRunner`의 `requiredSdkVersion`)는 `startRunnerProcess`가 살아 있는 구 runner를 끄지 않아 `#590`/`lock.ts`의 `probeRunner`와 충돌(`Another runner ... is already running`)하므로 그대로 쓰면 안 된다.** 또한 `claude/detect.ts`에서 `#584`와 충돌한다.
      - `#581`(`#570`), `#582`(`#569`), `#583`(`#568`), `#577`(`#574`, `#587`은 미병합 종료): 모두 CodeDen의 서버 DB/Factory/Orchestrator 전제로 쓰여 **`af` 단일 코어(`S-1`–`S-4`) 및 `M1`–`M3` 계약과 직접 충돌하는 부분**을 갖고 있다(`#581`은 동일 프로바이더 모델 변경·`af scope end --role` 누락, `#582`는 `enum` 생략·`FactoryService` 의존, `#583`은 `K27` 고정 `exec_args`·`update_project` 부재, `#577`은 `e51481ed`에서 활성 세션 409 거부를 추가했으나 여전히 `DELETE /api/projects/:id` 서버 DB 아카이브이므로 `af project remove` 필수). 각각 UI/인프라 조각만 선별 채택하고 `af` 경계에 맞춰 재구현해야 한다.
    - **고위험 보안 가드 & 보안 감시**:
@@ -35,9 +35,11 @@
    - **M2 `C16`/`K14`/`C17` · M3 `C21` 연계**: `#595`·`#598`(역할 cgroup `af scope end --role`), `#603`(프로젝트별/전역 동시 실행 제한은 `af` 원장 게이트 `max_live_runs`로 구현).
    - **감시·비활성·거부**: `#601`(보안 분류기 감시), `#587`(`CLOSED`), `#593`·`#594`·`#596`·`#600`·`#602`·`#605`·`#606`·`#607`.
 
+4. **R16 추가 감사 (`#608`–`#611`)**. `#580`은 파일명 관련 설명을 갱신했고, `#584`는 러너 첫 세션·모델 탐색 전 CLI 버전을 확인한다. `#581 @fec91328`, `#582 @5c68f2e4`, `#583 @126c255b`의 감사 기준을 갱신했다. `#608`·`#609`는 범위 밖이며, `#610`은 Class B로 M1 이후에 검토한다. `#611`은 R16에서 해결했다.
+
 ---
 
-## 1. `#552`–`#607` 통합 추적 표
+## 1. `#552`–`#611` 통합 추적 표
 
 | 번호 | 구분 / 상태 | 최신 `headRefOid` | 변경 파일 / 내용 요약 | AgentFlow Desk 대상 마일스톤/패키지 | 판정 |
 |---|---|---|---|---|---|
@@ -70,11 +72,11 @@
 | `#577` | 열린 PR (`#574`) | `e51481eda83a9d8418fc6f851e6df38f6c9bc945` | `[PR diff 확인]` `apps/server/src/services/projects/project-service.ts`, `sessions/{conflicts,worktree-cleanup}.ts`, `packages/contracts/src/entities/session.ts`(`ACTIVE_SESSION_STATUSES` 409 거절 추가), 웹 사이드바 아카이브 UI 등 19개 파일 | M1 `C7`/`C13`/`K12` | **채택+보강 필요** (§2.12: `DELETE /api/projects/:id` 거부, UI 패턴만 `af project remove`에 활용) |
 | `#578` | 열린 PR | `b46192e5fed24ed0131fef8a78fc8f5e962d17f5` | `[PR diff 확인]` `apps/runner/test/runner-link.test.ts` (`socket.resume()`, 4줄 추가) — macOS 업그레이드 중단 테스트 타임아웃 수정 | M1 `C1` / macOS `pnpm test` | **채택(M1)** (반영 완료) |
 | `#579` | 열린 PR (`#571`) | `40c476310f524647c628058f588ff3501b3fd150` | `[PR diff 확인]` `apps/server/src/services/factory/{policy.ts,test-files.ts}`, `test/factory-test-files.test.ts`, `changes/` (4개 파일) — Factory 테스트 파일 패턴 확장 | M1 `C1` (`T9` Factory 끔) | **거부/범위 밖** |
-| `#580` | 열린 PR (`#68`) | `ac1e963fa0958631508277030e6b3554f74e2246` | `[PR diff 확인]` `apps/server/src/routes/{content-disposition.ts,system.ts}`, `test/content-disposition.test.ts` (4개 파일) — 비-Latin-1 파일명 RFC 8187 `filename*` | M1 `C1`/`C13` | **채택(M1)** (한글·macOS `U+202F` 스크린샷 서빙 필수) |
-| `#581` | 열린 PR (`#570`) | `bcf115317bd1fcd5c0d70600f8f823b7106e254f` | `[PR diff 확인]` `apps/server/src/routes/api.ts`, `services/orchestration/role-sessions.ts`, `services/sessions/session-service.ts`, `apps/web/src/components/{composer,orchestration,settings,shell}/*` 등 17개 파일 — 설정 변경 시 역할 세션 은퇴 | M2 `C16`/`C20`, M3 `C21`/`C22` | **채택+보강 필요** (§2.3: 동일 프로바이더 모델 변경·`af scope end`·`starting` 고착 보강 필수) |
-| `#582` | 열린 PR (`#569`) | `f6389e83b27724254510ea4e1f7b2af866b098bd` | `[PR diff 확인]` `apps/server/src/mcp/{define,endpoint,registry}.ts`, `tools/{orchestrator/projects,pm/sessions,shared/provider-choices}.ts`, `services/factory/*` 등 13개 파일 — `describeInput`으로 loaded provider 나열 | M2 `C16` | **채택+보강 필요** (§2.4: `describeInput`만 채택, `z.enum` + `tools.lock.json` 필수, `FactoryService` 제거) |
-| `#583` | 열린 PR (`#568`) | `f97c8400f38e7f67053a8d37c72a90bbb7d658d5` | `[PR diff 확인]` `apps/server/src/mcp/tools/orchestrator/projects.ts`, `apps/web/src/{components/project/project-settings.tsx,lib/project-permissions.ts}`, `packages/providers/test/risk.test.ts`, `docs/*` (11개 파일) | M1 `C13`/`C14`, M2 `K27`/`C17` | **채택+보강 필요** (§2.5: `risk.test.ts` 채택, UI 안내를 `K27` 고정 `exec_args` 규약으로 재작성) |
-| `#584` | 열린 PR (`#561`) | `982550edd68cbf8b42e7d5dad2b380ee469e0930` | `[PR diff 확인]` `packages/providers/src/{util/{locate,detect-exe},claude/detect,codex/detect,gemini/*,opencode/detect}.ts`, `apps/server/src/services/setup/*`, 테스트 (15개 파일) — `minVersion` 우선 탐색 및 조기 `version_unsupported` 반환 | M1 `C1`/`C3`/`K12`/`K26` | **채택+보강 필요** (§2.1, §2.2: `tools.lock.json` 고정·runner `quickLocate` 틈 차단) |
+| `#580` | 열린 PR (`#68`) | `c71d3fe3bf543e284c451557411dd3659775ae41` | `[PR diff 확인]` `apps/server/src/routes/{content-disposition.ts,system.ts}`, `test/content-disposition.test.ts` (4개 파일) — 비-Latin-1 파일명 RFC 8187 `filename*` | M1 `C1`/`C13` | **채택(M1)** (한글·macOS `U+202F` 스크린샷 서빙 필수) |
+| `#581` | 열린 PR (`#570`) | `fec913283a651c78dc871c553146ef07f8a02a1a` | `[PR diff 확인]` `apps/server/src/routes/api.ts`, `services/orchestration/role-sessions.ts`, `services/sessions/session-service.ts`, `apps/web/src/components/{composer,orchestration,settings,shell}/*` 등 17개 파일 — 설정 변경 시 역할 세션 은퇴 | M2 `C16`/`C20`, M3 `C21`/`C22` | **채택+보강 필요** (§2.3: 동일 프로바이더 모델 변경·`af scope end`·`starting` 고착 보강 필수) |
+| `#582` | 열린 PR (`#569`) | `5c68f2e4a0efef00c093778437e9f1210d046944` | `[PR diff 확인]` `apps/server/src/mcp/{define,endpoint,registry}.ts`, `tools/{orchestrator/projects,pm/sessions,shared/provider-choices}.ts`, `services/factory/*` 등 13개 파일 — `describeInput`으로 loaded provider 나열 | M2 `C16` | **채택+보강 필요** (§2.4: `describeInput`만 채택, `z.enum` + `tools.lock.json` 필수, `FactoryService` 제거) |
+| `#583` | 열린 PR (`#568`) | `126c255b709645a3e7a023929859459c945f9d69` | `[PR diff 확인]` `apps/server/src/mcp/tools/orchestrator/projects.ts`, `apps/web/src/{components/project/project-settings.tsx,lib/project-permissions.ts}`, `packages/providers/test/risk.test.ts`, `docs/*` (11개 파일) | M1 `C13`/`C14`, M2 `K27`/`C17` | **채택+보강 필요** (§2.5: `risk.test.ts` 채택, UI 안내를 `K27` 고정 `exec_args` 규약으로 재작성) |
+| `#584` | 열린 PR (`#561`) | `c6f54c39e1c4eae70ef5ab7ee2b8d9f060b72cae` | `[PR diff 확인]` `packages/providers/src/{util/{locate,detect-exe},claude/detect,codex/detect,gemini/*,opencode/detect}.ts`, `apps/server/src/services/setup/*`, 테스트 (15개 파일) — `minVersion` 우선 탐색 및 조기 `version_unsupported` 반환 | M1 `C1`/`C3`/`K12`/`K26` | **R16 반영** (§2.1, §2.2: `tools.lock.json` 고정·runner `quickLocate` 틈 차단) |
 | `#585` | 열린 이슈 | — | `[이슈 확인]` OpenCode 커스텀 `9Router` 모델 `"Model unavailable"` 및 접두사 없는 모델 ID 오작동 (`#586` 개설) | M1–M6 범위 외 (`opencode` 미사용) | **거부/범위 밖** |
 | `#586` | 열린 PR (`#585`) | `85a93d144c67e11cd53f400e745f3e535cda3484` | `[PR diff 확인]` `packages/providers/src/opencode/{adapter,config,errors}.ts`, `test/opencode-*.test.ts` (7개 파일) | M1–M6 범위 외 (`M2 C17` 교훈만 참고) | **거부/범위 밖** |
 | `#587` | **닫힌 PR** (`#574`, 미병합) | `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a` | `[이슈 확인]` `#577` 초기 커밋 중복 PR로 `CLOSED` 처리됨(`#577`이 `e51481ed`로 승계) | M1 `C7`/`C13`/`K12` | **`CLOSED` (`#577`로 일원화)** |
@@ -98,6 +100,10 @@
 | `#605` | 열린 이슈 (`bug`) | — | `[이슈 확인]` 전체 프로젝트 공유 Automation이 다른 프로젝트의 최근 run을 현재 프로젝트 상태에 표시 (`automation-service.ts:242`, `runs.ts:79`) | M1 `C1` (`T9` Automations 끔) | **비활성/범위 밖** (§3, 활성화 전 필수 수정 목록 기록) |
 | `#606` | 열린 이슈 (`bug`) | — | `[이슈 확인]` 수동 Automation 실행이 launch 오류로 이미 `failed`인데 웹 UI가 `"Run started"` 성공 토스트 표시 (`automations.ts:110` 등) | M1 `C1` (`T9` Automations 끔) | **비활성/범위 밖** (§3, 활성화 전 필수 수정 목록 기록) |
 | `#607` | 열린 PR (`#600`) | `89a3d0efe322d8d783648758dc2174689bd1cf34` | `[PR diff 확인]` 23개 파일(`+632/-33`, `SessionOptions.chrome`, `--chrome`) — `[Browser Operator]` 로컬 Claude 세션에 Chrome MCP 활성화 | 자격 증명 분리 위반 (`DESIGN.md` §9.3) | **거부/범위 밖** (**기본 거부**, §3) |
+| `#608` | 이슈 | — | Windows Defender가 PowerShell에서 실행된 `CSC.exe`를 차단했다는 보고. | M4 §1 (Windows 제외) | **범위 밖** |
+| `#609` | 이슈 | — | GitLab CLI 지원 요청. | M1–M6 범위 외 | **범위 밖** |
+| `#610` | 미병합 PR (`#602`) | `9f79cfc68bcc28d970331db8cff8d30b974dd04f` | `feat: built-in token saver setting (#602)`. `launcher.ts`와 `settings.ts`에 닿는 선택 기능. | Class B | **M1 이후로 보류** |
+| `#611` | 이슈 | — | Orchestrator가 첨부된 Markdown 파일을 읽지 못함. 첨부 바이트를 세션의 아티팩트로 저장하고, 실행 입력에 절대 경로를 전달하며 브라우저 응답에는 아티팩트 참조를 보낸다. | M1 Track D | **R16에서 해결** |
 
 ---
 
@@ -112,13 +118,13 @@
   4. `detectClaude`/`detectCodex`가 `CLAUDE_MIN_VERSION` (`2.1.250`)·`CODEX_MIN_VERSION` (`0.160.0`) 미만임을 알면서도 UI가 `version_unsupported`보다 인증 오류를 먼저 노출해 사용자가 `"Sign in"`으로 헛걸음했다.
   5. Dock/Finder로 띄운 GUI 앱은 `launchd` 최소 `PATH`(`/usr/bin:/bin:/usr/sbin:/sbin`)만 받아 `/opt/homebrew/bin/gh`나 `~/.local/bin/*`를 놓친다(`#556`, `#561` 댓글 `launchctl setenv PATH` 우회).
 
-- **PR `#584` (`982550edd68cbf8b42e7d5dad2b380ee469e0930`) 실제 Diff 대조 감사** `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
+- **PR `#584` (`c6f54c39e1c4eae70ef5ab7ee2b8d9f060b72cae`) 실제 Diff 대조 감사** `[PR diff 확인]`, `[원본 코드 확인(gh api @ 9115511)]`:
   1. **충족한 항목**:
      - `packages/providers/src/util/locate.ts`: `LocateOptions.minVersion`을 추가해 `--version` 통과본이 `minVersion` 미만(또는 버전 미확인 `null`)이면 `outdated` 배열에 보류하고 `PATH` + `knownLocations` 나머지 후보를 끝까지 탐색한다. `minVersion` 이상 첫 후보를 찾으면 구버전 키를 `passedOver` Set에 기록하고 지원 후보를 반환하며, 지원 후보가 전혀 없을 때만 `outdated[0]`으로 fallback한다.
      - `packages/providers/src/claude/detect.ts`, `codex/detect.ts`, `apps/server/src/services/setup/checks.ts`: `minVersion`을 전달하고, `version < *_MIN_VERSION`이면 **`auth status` / `login status`를 호출하지 않고 즉시 `version_unsupported` / `warning`(`loggedIn: null`, 파일 경로 포함)** 을 반환한다. (유료 13초 호출 원천 차단.)
-     - `#559`와 비충돌: `#559`가 건드리는 `known-locations.ts`, `login-shell-path.ts`, `exec.ts`, `codex/adapter.ts`를 `#584`가 건드리지 않아 상호 보완적으로 동작한다.
+     - `#559`의 로그인 셸 경로와 설치 위치 탐색을 사용한다. R16의 `codex/adapter.ts` 변경은 첫 실행 전 버전 확인을 추가하며 기존 실행 훅은 유지한다.
   2. **확인된 차이 및 잔여 공백 (M1 `C1`/`C3`/`C6` 보강 필수)**:
-     - **공백 A — `apps/runner` 냉시작 `quickLocate()` 틈**: `[원본 코드 확인(gh api @ 9115511)]` `packages/providers/src/claude/adapter.ts:101-108`, `codex/adapter.ts:104-111`, `apps/runner/src/runner.ts:288` 기준, `runner` 프로세스 기동 시 `detect()`가 아니라 `refreshModels()`만 돌며 `openSession()`과 `discoverModels()`는 동기식 `quickLocate()`를 호출한다. `#584`의 `passedOver` Set은 **같은 프로세스 메모리에만 존재**하므로(`checks.ts`는 `server` 프로세스에서 실행), `runner` 안에서 `findExecutable(..., { minVersion })`이 먼저 돌지 않은 상태이거나 `#590`으로 `runner`가 새로 뜬 직후에는 `quickLocate()`가 여전히 `/usr/local/bin/claude`(`2.0.8`)를 집는다! (AgentFlow Desk의 `af` 카드 워커는 `tools.lock.json` 경로를 쓰지만, 비-af 역할 세션/모델 탐색 경로에서도 이 틈을 막아야 한다.)
+     - **공백 A — R16에서 해결**. 이전 `quickLocate()`는 다른 프로세스의 `passedOver` 기록을 알 수 없었다. 각 러너에서 최초 버전 탐색을 공유해 첫 세션과 모델 조회부터 지원 버전을 선택한다.
      - **차이 B — "최신 버전"이 아니라 "최소 버전 이상 첫 후보"**: `#584` (`locate-min-version.test.ts:1172`)는 `>= minVersion`을 만족하는 후보 중 가장 최신 버전이 아니라 `PATH` 순서상 **첫 번째** 지원 버전을 고른다(`0.160.0`이 `0.170.0` 앞이면 `0.160.0` 선택). `PATH` 우선순위를 존중하는 동작이나, 더 신버전이 뒤에 있을 때 그 사실을 `af doctor`가 알릴 필요가 있다.
      - **충돌 C — `#572`와의 `CLAUDE_MIN_VERSION` 충돌**: `#584`와 `#572` 모두 `packages/providers/src/claude/detect.ts` 상단(`CLAUDE_MIN_VERSION = "2.1.250"` vs `"2.1.290"`)을 수정한다.
      - **공백 D — `gh` 및 `runTool`**: `#584`는 `gh`를 건드리지 않으므로, Dock `gh` 탐지는 반드시 `#559` (`resolveTool` + `knownLocations("gh")`)를 함께 들여야 충족된다.
@@ -127,13 +133,13 @@
   - [ ] **#559 + #584 동시 반영 및 순서 보장**: `applyLoginShellPath()`(`#559`) 완료 후에 `knownLocations`와 로그인 셸 `PATH`를 순회해 `findExecutable(..., { minVersion })`(`#584`)을 실행한다.
   - [ ] **미지원 구버전 인증 프로브 차단 (절대 규칙)**: `version < *_MIN_VERSION`인 바이너리에 대해서는 `auth status` / `login status` 등 인증 프로브를 절대 호출하지 않는다(`#584` 유지 확인, `IMPLEMENTER-GUIDE.md` §3.10).
   - [ ] **오류 우선순위 및 경로 안내**: `version < *_MIN_VERSION`이면 `"Not signed in"` / `detect_failed` 대신 `version_unsupported`(구버전 절대 경로 포함)를 우선 반환한다.
-  - [ ] **`runner` `quickLocate` 냉시작 차단 (`M1 C3 / C6`)**: (1) `af` 카드 워커 실행 시 `quickLocate()`를 쓰지 않고 `<state>/tools.lock.json`의 고정 경로만 사용한다. (2) 어댑터(`ClaudeAdapter`, `CodexAdapter`)를 통해 비-af 역할 세션이나 `refreshModels`를 띄울 때도 `tools.lock.json`의 검증 경로를 `options.executable`로 주입하거나 `runner` 기동 시 `detect()`/`findExecutable({ minVersion })`를 선행시켜 `passedOver`가 비어 있는 상태를 없앤다.
+  - [x] **`runner` `quickLocate` 냉시작 차단 (`M1 C3 / C6`)**. 첫 세션과 모델 조회 모두 `ensureLocated()`를 거친다. 명시 실행 파일을 우선하며, 버전 탐색은 워커로 기록하지 않는다.
   - [ ] **`gh` 및 `runTool` 정합성 (`#559`)**: Dock 기동 앱에서도 `applyLoginShellPath()` 이후 `runTool`이 `/opt/homebrew/bin/gh` 등 `knownLocations`를 일관되게 찾는지 확인한다.
 
 - **필수 회귀 시험 (`M1 C1 / C3`, 가짜 바이너리 사용)**:
   1. `locate prefers supported binary over stale PATH copy`: 가짜 `PATH` 앞단에 `claude 2.0.8`(실행 시 `auth status` 인자를 받으면 호출 로그+지연 기록) 및 `codex 0.42.0`을 두고, 뒤쪽 또는 `knownLocations`에 `claude 2.1.327`·`codex 0.170.0`을 둔 상태에서 신버전이 선택되고 구버전 auth 명령은 0회 호출됨을 단언한다.
   2. `locate skips auth probe and surfaces version_unsupported first when only stale copy exists`: `2.0.8`만 존재할 때 `auth status` 호출 로그가 **0건**이고 결과 상태가 `version_unsupported`(경로 포함)이며 `"Not signed in"`/`detect_failed`로 덮이지 않음을 단언한다.
-  3. `runner cold process does not pick stale PATH binary via quickLocate`: `server`가 아닌 **새로 띄운 `runner` 프로세스**(인메모리 `passedOver`가 빈 상태)에서 `tools.lock.json` 주입 또는 `detect()` 선행 후 `openSession()`/`refreshModels()`가 `/usr/local/bin/claude 2.0.8`을 실행하지 않음을 단언한다(`#584` 공백 A 보강 검증).
+  3. `ensure-located.test.ts`에서 탐색 기록이 비어 있는 상태로 첫 세션·모델 조회를 시작하고 구버전을 피하는지 확인한다. 동시 Codex 세션에서는 조회 공유와 워커의 `af scope exec` 경유를 함께 본다.
   4. `dock minimal env finds homebrew gh and local claude/codex`: `env -i HOME=... USER=... SHELL=... PATH=/usr/bin:/bin:/usr/sbin:/sbin` 조건(`E-6`)에서 `applyLoginShellPath()` 이후 `gh`, `claude`, `codex` 모두 탐지됨을 확인한다.
 
 ---
@@ -164,7 +170,7 @@
 
 ### 2.3 `#570` + PR `#581` — 모델 연결 오류 시 PM / Orchestrator 모델·프로바이더 변경 (`M2 C16 / C20`, `M3 C21 / C22`)
 
-- **PR `#581` (`bcf115317bd1fcd5c0d70600f8f823b7106e254f`) 실제 Diff 대조 감사** `[PR diff 확인]`:
+- **PR `#581` (`fec913283a651c78dc871c553146ef07f8a02a1a`) 실제 Diff 대조 감사** `[PR diff 확인]`:
   - `#581`은 `RoleSessions` (`apps/server/src/services/orchestration/role-sessions.ts`)에 `configuredProvider`, `movedTo`, `retireIfMoved`, `applyProviderSettings`를 추가하고 `PATCH /api/settings` (`apps/server/src/routes/api.ts:128`)가 `patch.providers` 변경 시 `applyProviderSettings()`를 호출하도록 고쳤다. UI에는 `roleSwitchHint`와 **Change provider** 링크를 추가했다.
   - **하지만 `#581`만 그대로 가져오면 다음 네 가지 심각한 공백·충돌이 남는다**:
     1. **동일 프로바이더 내 `model` / `effort` 변경 및 `auto` 복귀 미처리**: `movedTo` (`role-sessions.ts:2086-2093`)는 `wanted && wanted !== session.provider`만 검사한다! 따라서 `claude`의 잘못된 `model` ID로 연결 오류가 났을 때 같은 `claude`의 정상 `model`로 바꾸거나 `auto`로 되돌려도 `#581`은 세션을 은퇴시키지 않는다(오히려 `session.ts`의 기존 손상 세션 재사용·실패 상태에 묶일 수 있다).
@@ -186,7 +192,7 @@
 
 ### 2.4 `#569` + PR `#582` — PM `start_session` `provider` 매개변수 허용 목록·설치 상태 (`M2 C16`)
 
-- **PR `#582` (`f6389e83b27724254510ea4e1f7b2af866b098bd`) 실제 Diff 대조 감사** `[PR diff 확인]`:
+- **PR `#582` (`5c68f2e4a0efef00c093778437e9f1210d046944`) 실제 Diff 대조 감사** `[PR diff 확인]`:
   - `#582`는 `ServerTool.describeInput` + `ToolRegistry.listNow` (`apps/server/src/mcp/{define,endpoint,registry}.ts`)를 추가해 MCP `tools/list` 시점에 파라미터 설명(`description`)을 동적으로 치환한다.
   - **하지만 `#582`에는 AgentFlow Desk `M2 C16`/`M3 C21` 규약과 정면으로 충돌하는 세 가지가 있다**:
     1. **JSON Schema `enum` 의도적 배제**: `#582`(`provider-choices.ts:1766`, `provider-choices.test.ts:1969`)는 `provider`를 의도적으로 **plain `string`(`enum: undefined`)** 으로 남겨 둔다. 반면 AgentFlow Desk는 워커 프로바이더가 `claude`, `codex`(및 `presets.json`의 프리셋 ID)로 **닫혀 있으며**(`DESIGN.md` §6.5), `antigravity`/`gemini`/`acp` 등이 스키마 검증 단계에서 즉시 거부되어야 한다.
@@ -207,7 +213,7 @@
 
 ### 2.5 `#568` + PR `#583` — 프로젝트 자율 수준·`autonomyMode` 충돌 및 변경 범위 (`M1 C13 / C14`, `M2 K27 / C17`)
 
-- **원인 및 PR `#583` (`f97c8400f38e7f67053a8d37c72a90bbb7d658d5`) 실제 Diff 대조 감사** `[이슈 확인]`, `[PR diff 확인]`, `[문서 확인]`:
+- **원인 및 PR `#583` (`126c255b709645a3e7a023929859459c945f9d69`) 실제 Diff 대조 감사** `[이슈 확인]`, `[PR diff 확인]`, `[문서 확인]`:
   - `#568`은 프로젝트 자율 수준(`supervised` → `auto`) 변경이 실행 중 세션에 미적용되고 `sed -n`까지 승인을 물었으며, 프로젝트 설정의 숨은 `autonomyMode`(`assisted`) 필드가 충돌 원인으로 의심된 이슈다.
   - `#583`은 코드상 `autonomyMode`가 승인 분류기에 관여하지 않는다는 점을 확인하고, (1) `apps/web/src/lib/project-permissions.ts` (`sessionsKeepingLevel`)와 `project-settings.tsx` UI에 "다른 권한 수준으로 열려 있는 세션 목록 및 세션별 composer Permissions picker 안내"를 추가, (2) `orchestrator/projects.ts` (`update_project`) 설명/메모 보완, (3) `packages/providers/test/risk.test.ts`에 `sed -n` Auto 허용 회귀 시험을 추가했다.
   - **AgentFlow Desk 규약(`M1 C14`, `M2 K27`, `M3 C21`)과의 충돌 및 추가 보안 갭**:
@@ -308,8 +314,8 @@
 
 ### 2.9 PR `#580` — 비-Latin-1(한글·macOS `U+202F`) 아티팩트 파일명 서빙 500 오류 (`M1 C1 / C13`)
 
-- **원인 및 PR `#580` (`ac1e963fa0958631508277030e6b3554f74e2246`) Diff 확인** `[PR diff 확인]`:
-  - `GET /api/artifacts/:id`(`apps/server/src/routes/system.ts:108`)가 파일명을 `Content-Disposition` 헤더에 그대로 넣어, macOS 스크린샷 이름의 `U+202F`(narrow no-break space)나 한글·CJK·이모지 파일명에서 Node HTTP `Headers`가 Latin-1 범위 초과 예외(`500`)를 냈다.
+- **원인 및 PR `#580` (`c71d3fe3bf543e284c451557411dd3659775ae41`) Diff 확인** `[PR diff 확인]`:
+  - `GET /api/artifacts/:id`(`apps/server/src/routes/system.ts:108`)가 파일명을 `Content-Disposition` 헤더에 그대로 넣어, macOS 스크린샷 이름의 `U+202F`(narrow no-break space)나 한글·CJK·이모지 파일명에서 Node HTTP `Headers`가 Latin-1 범위 초과 예외(`500`)를 냈다. `c71d3fe3`은 Latin-1 내 악센트는 정상이며 탭·줄바꿈을 제외한 제어문자에서도 500이 발생했음을 설명한다.
   - `#580`은 `apps/server/src/routes/content-disposition.ts`를 추가해 `filename="..."`은 인쇄 가능한 ASCII(`[^\x20-\x7e]|["\\]` → `_`)로 치환하고, 변경이 발생한 경우 RFC 8187 `filename*=UTF-8''...` (`name.toWellFormed()`, `*'()` 추가 퍼센트 인코딩)을 붙인다. `af` 원장·`S-1..S-4`와 무관하며 순수 HTTP 헤더 계층이다.
 
 - **예방 가드 체크리스트 (`M1 C1 / C13`)**:
@@ -487,6 +493,8 @@
 
 ## 5. 참고 자료 및 1차 출처
 
+- R16 추가 감사 (2026-11-23): GitHub API에서 `refs/heads/main`과 `refs/pull/{580,581,582,583,584,610}/head`를 확인했다. [#608](https://github.com/leonvanzyl/codeden/issues/608), [#609](https://github.com/leonvanzyl/codeden/issues/609), [#610](https://github.com/leonvanzyl/codeden/pull/610), [#611](https://github.com/leonvanzyl/codeden/issues/611).
+
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)
   - PRs (`headRefOid`, `#587` 제외 모두 `OPEN`):
@@ -501,11 +509,11 @@
     - `#577` @ `e51481eda83a9d8418fc6f851e6df38f6c9bc945`
     - `#578` @ `b46192e5fed24ed0131fef8a78fc8f5e962d17f5`
     - `#579` @ `40c476310f524647c628058f588ff3501b3fd150`
-    - `#580` @ `ac1e963fa0958631508277030e6b3554f74e2246`
-    - `#581` @ `bcf115317bd1fcd5c0d70600f8f823b7106e254f`
-    - `#582` @ `f6389e83b27724254510ea4e1f7b2af866b098bd`
-    - `#583` @ `f97c8400f38e7f67053a8d37c72a90bbb7d658d5`
-    - `#584` @ `982550edd68cbf8b42e7d5dad2b380ee469e0930`
+    - `#580` @ `c71d3fe3bf543e284c451557411dd3659775ae41`
+    - `#581` @ `fec913283a651c78dc871c553146ef07f8a02a1a`
+    - `#582` @ `5c68f2e4a0efef00c093778437e9f1210d046944`
+    - `#583` @ `126c255b709645a3e7a023929859459c945f9d69`
+    - `#584` @ `c6f54c39e1c4eae70ef5ab7ee2b8d9f060b72cae`
     - `#586` @ `85a93d144c67e11cd53f400e745f3e535cda3484`
     - `#587` (`CLOSED`, unmerged) @ `246b69fedab9905c0a723ab3f98f4ec2ad68cc1a`
     - `#590` @ `97593f948711e810021a3ed2b5a65031c941c2da`

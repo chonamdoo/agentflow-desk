@@ -7,10 +7,19 @@ import {
   RunnerToServerMessage,
 } from "@codeden/contracts";
 import WebSocket from "ws";
-import { isCurrentLock, isLockOwner, probeRunner, readLock, removeLockGeneration } from "./lock";
+import {
+  isCurrentLock,
+  isLockOwner,
+  probeRunner,
+  readLock,
+  readShutdownDeadline,
+  removeLockGeneration,
+} from "./lock";
 import type { ProcessRow } from "./process/inside";
 import { processTable } from "./process/table";
 import { isAlive, killTree, waitForExit } from "./process/tree";
+
+const stopping = new Map<string, Promise<number | undefined>>();
 
 /**
  * Ask a runner to shut down over its protocol (`hello` + `runner.shutdown`), so it closes
@@ -59,9 +68,8 @@ export function requestShutdown(lock: RunnerLock, timeoutMs = 5_000): Promise<bo
 async function waitForGracefulExit(
   lockFile: string,
   lock: RunnerLock,
-  timeoutMs: number,
+  deadline: number,
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
   while (isAlive(lock.pid) && isCurrentLock(lockFile, lock)) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return false;
@@ -83,23 +91,50 @@ export async function stopRunner(
   const lock = readLock(lockFile);
   if (!lock || !isAlive(lock.pid)) return undefined;
   if (!isCurrentLock(lockFile, lock)) return undefined;
-  if (
-    ((await requestShutdown(lock)) || (await probeRunner(lock)) === "shuttingDown") &&
-    (await waitForGracefulExit(lockFile, lock, timeoutMs))
-  )
+  let stop = stopping.get(lock.token);
+  if (!stop) {
+    stop = stopGeneration(lockFile, lock, timeoutMs, home).finally(() =>
+      stopping.delete(lock.token),
+    );
+    stopping.set(lock.token, stop);
+  }
+  return stop;
+}
+
+async function stopGeneration(
+  lockFile: string,
+  lock: RunnerLock,
+  graceMs: number,
+  home: string,
+): Promise<number | undefined> {
+  let deadline = readShutdownDeadline(lockFile, lock);
+  if (deadline === undefined) {
+    const confirmed = (await requestShutdown(lock)) || (await probeRunner(lock)) === "shuttingDown";
+    deadline =
+      readShutdownDeadline(lockFile, lock) ?? (confirmed ? Date.now() + graceMs : undefined);
+  }
+  for (;;) {
+    if (deadline !== undefined && (await waitForGracefulExit(lockFile, lock, deadline)))
+      return lock.pid;
+    if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;
+    const rows = await processTable().catch(() => [] as ProcessRow[]);
+    const target = rows.find((row) => row.pid === lock.pid);
+    if (!target || !isLockOwner(target, lock, home) || !isCurrentLock(lockFile, lock))
+      return undefined;
+    const activeDeadline = () => {
+      const published = readShutdownDeadline(lockFile, lock);
+      return published !== undefined && published > Date.now() ? published : undefined;
+    };
+    deadline = activeDeadline();
+    if (deadline !== undefined) continue;
+    await killTree(lock.pid, 2_000, (rootAlive, currentStart) => {
+      if (!isCurrentLock(lockFile, lock)) return false;
+      deadline = activeDeadline();
+      return deadline === undefined && (!rootAlive || currentStart === target.startedAt);
+    });
+    if (deadline !== undefined) continue;
+    if (!(await waitForExit(lock.pid, 5_000))) return undefined;
+    removeLockGeneration(lockFile, lock);
     return lock.pid;
-  if (!isAlive(lock.pid) || !isCurrentLock(lockFile, lock)) return undefined;
-  const rows = await processTable().catch(() => [] as ProcessRow[]);
-  const target = rows.find((row) => row.pid === lock.pid);
-  if (!target || !isLockOwner(target, lock, home)) return undefined;
-  if (!isCurrentLock(lockFile, lock)) return undefined;
-  await killTree(lock.pid, 2_000, (rootAlive, currentStart) => {
-    if (!isCurrentLock(lockFile, lock)) return false;
-    return !rootAlive || currentStart === target.startedAt;
-  });
-  const exited = await waitForExit(lock.pid, 5_000);
-  // A killed runner cannot remove its own lock file.
-  if (!exited) return undefined;
-  removeLockGeneration(lockFile, lock);
-  return lock.pid;
+  }
 }

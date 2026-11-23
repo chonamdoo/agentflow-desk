@@ -118,6 +118,9 @@ export interface OcPromptBody {
 export function toPromptBody(input: UserInput, delivery?: "steer" | "queue"): OcPromptBody {
   const files: { uri: string; name?: string }[] = [];
   for (const attachment of input.attachments) {
+    if (attachment.source?.type === "artifact") {
+      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
+    }
     if (attachment.type === "file") {
       files.push({
         uri: pathToFileURL(attachment.path).href,
@@ -127,10 +130,7 @@ export function toPromptBody(input: UserInput, delivery?: "steer" | "queue"): Oc
     }
     const source = attachment.source;
     if (source.type === "path") files.push({ uri: pathToFileURL(source.path).href });
-    else if (source.type === "base64")
-      files.push({ uri: `data:${attachment.mediaType};base64,${source.data}` });
-    else
-      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
+    else files.push({ uri: `data:${attachment.mediaType};base64,${source.data}` });
   }
   return {
     text: input.text,

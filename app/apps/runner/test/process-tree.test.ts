@@ -76,9 +76,6 @@ describe("killTreeAndOrphans on Windows", () => {
       throw new Error("never taskkill /T on Windows");
     },
     killProcess: (pid) => killed.push(pid),
-    killGroup: () => {
-      throw new Error("no process groups on Windows");
-    },
   });
 
   it("never kills a process an earlier owner of the pid started", async () => {
@@ -190,13 +187,20 @@ describe("killTree on Windows", () => {
 
 describe("killTree on POSIX", () => {
   it.each([
-    { survivorStartedAt: 12_000, escalated: [-100, 300] },
+    { survivorStartedAt: 12_000, escalated: [300] },
     { survivorStartedAt: 16_000, escalated: [] },
   ])(
     "checks the original group membership when its leader has exited ($survivorStartedAt)",
     async ({ survivorStartedAt, escalated }) => {
       const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
-      const root = { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 10_000 };
+      const root = {
+        pid: 100,
+        ppid: 1,
+        pgid: 100,
+        sessionId: "100",
+        sessionLeader: true,
+        startedAt: 10_000,
+      };
       const child = { pid: 300, ppid: 100, pgid: 100, sessionId: "100", startedAt: 12_000 };
       let now = 0;
       const ops: KillTreeOps = {
@@ -221,7 +225,7 @@ describe("killTree on POSIX", () => {
       await killTree(100, 50, undefined, { ops });
       expect(
         signaled.filter(({ signal }) => signal === "SIGTERM").map(({ target }) => target),
-      ).toEqual([-100, 100, 300]);
+      ).toEqual([-100]);
       expect(
         signaled.filter(({ signal }) => signal === "SIGKILL").map(({ target }) => target),
       ).toEqual(escalated);
@@ -262,18 +266,50 @@ describe("killTree on POSIX", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "spares a pipeline sibling even if it appears during escalation (%s)",
+    async (initiallyPresent) => {
+      const rows = [
+        { pid: 100, ppid: 90, pgid: 100, sessionId: "90", startedAt: 10_000 },
+        { pid: 101, ppid: 90, pgid: 100, sessionId: "90", startedAt: 10_000 },
+        { pid: 300, ppid: 100, pgid: 100, sessionId: "90", startedAt: 12_000 },
+      ];
+      const signals: Array<[number, NodeJS.Signals]> = [];
+      let snapshots = 0;
+      const ops: KillTreeOps = {
+        platform: "linux",
+        isAlive: () => true,
+        isGroupAlive: () => true,
+        now: () => 0,
+        sleep: async () => {},
+        windowsTable: async () => [],
+        posixTable: async () =>
+          snapshots++ === 0 && !initiallyPresent ? rows.filter(({ pid }) => pid !== 101) : rows,
+        killProcess: () => {},
+        signal: (pid, signal) => signals.push([pid, signal]),
+      };
+      await killTree(100, 0, undefined, { ops });
+      expect(signals).toEqual([
+        [100, "SIGTERM"],
+        [300, "SIGTERM"],
+        [100, "SIGKILL"],
+        [300, "SIGKILL"],
+      ]);
+    },
+  );
+
   it("signals -pid for group leaders and skips descendants whose PID was reused before SIGKILL", async () => {
     const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
     const alive = new Set([100, 300, 301]);
     const before: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
-      { pid: 300, ppid: 100, pgid: 100, startedAt: 12_000 },
-      { pid: 301, ppid: 100, pgid: 100, startedAt: 12_500 },
+      { pid: 100, ppid: 1, pgid: 100, sessionId: "abc", sessionLeader: true, startedAt: 10_000 },
+      { pid: 300, ppid: 100, pgid: 100, sessionId: "abc", startedAt: 12_000 },
+      { pid: 301, ppid: 100, pgid: 100, sessionId: "abc", startedAt: 12_500 },
     ];
     const after: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
+      { pid: 100, ppid: 1, pgid: 100, sessionId: "abc", sessionLeader: true, startedAt: 10_000 },
       { pid: 300, ppid: 1, pgid: 500, startedAt: 19_000 },
-      { pid: 301, ppid: 100, pgid: 100, startedAt: 12_500 },
+      { pid: 301, ppid: 100, pgid: 100, sessionId: "abc", startedAt: 12_500 },
     ];
     let now = 1_000;
     let reads = 0;
@@ -298,24 +334,19 @@ describe("killTree on POSIX", () => {
     await killTree(100, 50, undefined, { ops });
     expect(signaled).toEqual([
       { target: -100, signal: "SIGTERM" },
-      { target: 100, signal: "SIGTERM" },
-      { target: 300, signal: "SIGTERM" },
-      { target: 301, signal: "SIGTERM" },
       { target: -100, signal: "SIGKILL" },
-      { target: 100, signal: "SIGKILL" },
-      { target: 301, signal: "SIGKILL" },
     ]);
   });
 
-  it("aborts SIGKILL escalation when root PID was reused during grace period", async () => {
+  it("verifies the process-table start and rejects root PID reuse within that second", async () => {
     const signaled: Array<{ target: number; signal: NodeJS.Signals }> = [];
     const alive = new Set([100, 300]);
     const before: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000 },
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000.001 },
       { pid: 300, ppid: 100, pgid: 100, startedAt: 12_000 },
     ];
     const after: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, startedAt: 99_000 },
+      { pid: 100, ppid: 1, pgid: 100, startedAt: 10_000.002 },
       { pid: 300, ppid: 1, pgid: 300, startedAt: 12_000 },
     ];
     let now = 1_000;
@@ -338,149 +369,163 @@ describe("killTree on POSIX", () => {
         signaled.push({ target, signal });
       },
     };
-    await killTree(100, 50, undefined, { ops });
-    expect(signaled.filter((entry) => entry.signal === "SIGKILL")).toEqual([]);
+    await killTree(100, 50, (alive, startedAt) => alive && startedAt === 10_000, { ops });
+    expect(signaled).toEqual([
+      { target: 100, signal: "SIGTERM" },
+      { target: 300, signal: "SIGTERM" },
+    ]);
   });
 });
 
 describe("killTreeAndOrphans on POSIX", () => {
-  it.each([false, true])(
-    "rejects a reused leader PID before observing the original exit (table unavailable: %s)",
-    async (tableUnavailable) => {
-      const rows: PosixProcessEntry[] = [
-        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 24_000 },
-        { pid: 105, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_000 },
-      ];
-      const treeKilled: number[] = [];
-      const groupsKilled: number[] = [];
-      const ops: TreeOps = {
-        platform: "linux",
-        table: async () => {
-          if (tableUnavailable) throw new Error("Process table unavailable");
-          return rows;
-        },
-        isAlive: () => true,
-        now: () => 26_000,
-        killTree: async (pid, _graceMs, verify) => {
-          const startedAt = rows.find((row) => row.pid === pid)?.startedAt ?? null;
-          if (!verify || verify(true, startedAt)) treeKilled.push(pid);
-        },
-        killProcess: () => {},
-        killGroup: (pgid) => {
-          groupsKilled.push(pgid);
-        },
-      };
-      await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops });
-      expect(treeKilled).toEqual([]);
-      expect(groupsKilled).toEqual([]);
-    },
-  );
+  const leader: PosixProcessEntry = {
+    pid: 100,
+    ppid: 20,
+    pgid: 100,
+    sessionId: "100",
+    sessionLeader: true,
+    startedAt: 9_900,
+  };
+  const child: PosixProcessEntry = {
+    pid: 300,
+    ppid: 100,
+    pgid: 100,
+    sessionId: "100",
+    startedAt: 12_000,
+  };
+  const owned = { startedAt: 10_000, posixIdentity: leader };
 
-  it.each([
-    [
-      "new leader still alive",
-      [
-        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 24_000 },
-        { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_000 },
-      ],
-    ],
-    [
-      "new leader already exited",
-      [{ pid: 500, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 }],
-    ],
-  ])(
-    "never calls kill(-100, SIGKILL) when leader 100 exited and a new group reused PGID 100 (%s)",
-    async (_label, tableRows) => {
-      const signaled: Array<[number, NodeJS.Signals]> = [];
-      const treeKilled: number[] = [];
-      const ops: TreeOps = {
-        platform: "linux",
-        table: async () => tableRows,
-        isAlive: (pid) => tableRows.some((row) => row.pid === pid),
-        now: () => 26_000,
-        killTree: async (pid) => {
-          treeKilled.push(pid);
-        },
-        killProcess: () => {},
-        killGroup: (pgid) => {
-          signaled.push([-pgid, "SIGKILL"]);
-        },
-      };
-      await killTreeAndOrphans(100, { startedAt: 10_000, endedAt: 20_000 }, { ops });
-      expect(signaled).not.toContainEqual([-100, "SIGKILL"]);
-      expect(signaled).toEqual([]);
-      expect(treeKilled).toEqual([]);
-    },
-  );
-
-  it("kills verified orphans individually without calling killGroup when leader 100 already exited", async () => {
-    const signaled: Array<[number, NodeJS.Signals]> = [];
-    const verifiedKills: Array<{ pid: number; rejectLater: boolean; acceptMatch: boolean }> = [];
-    const tableRows: PosixProcessEntry[] = [
-      { pid: 300, ppid: 1, pgid: 100, sessionId: "100", startedAt: 12_000 },
-      { pid: 301, ppid: 300, pgid: 100, sessionId: "100", startedAt: 22_000 },
-      { pid: 400, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
-    ];
-    const ops: TreeOps = {
-      platform: "darwin",
-      table: async () => tableRows,
-      isAlive: (pid) => pid === 300 || pid === 301 || pid === 400,
-      now: () => 26_000,
-      killTree: async (pid, _graceMs, verify) => {
-        const expectedStart = tableRows.find((r) => r.pid === pid)?.startedAt ?? null;
-        verifiedKills.push({
-          pid,
-          rejectLater: verify ? verify(true, (expectedStart ?? 0) + 5_000) : true,
-          acceptMatch: verify ? verify(true, expectedStart) : false,
-        });
+  function fakeTree(
+    snapshots: PosixProcessEntry[][],
+    outer: PosixProcessEntry[] | null = snapshots[0] ?? [],
+  ) {
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    const live = new Set((snapshots[0] ?? []).map(({ pid }) => pid));
+    let index = 0;
+    let now = 20_000;
+    const internal: KillTreeOps = {
+      platform: "linux",
+      isAlive: (pid) => live.has(pid),
+      isGroupAlive: () => live.has(100) || live.has(300),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => {
+        const current = snapshots[Math.min(index++, snapshots.length - 1)] ?? [];
+        live.clear();
+        for (const { pid } of current) live.add(pid);
+        return current;
       },
       killProcess: () => {},
-      killGroup: (pgid) => {
-        signaled.push([-pgid, "SIGKILL"]);
+      signal: (pid, name) => {
+        signals.push([pid, name]);
+        if (name === "SIGKILL") live.delete(pid);
       },
     };
-    await killTreeAndOrphans(100, { startedAt: 10_000, endedAt: 20_000 }, { ops });
-    expect(signaled).not.toContainEqual([-100, "SIGKILL"]);
-    expect(verifiedKills).toEqual([
-      { pid: 300, rejectLater: false, acceptMatch: true },
-      { pid: 301, rejectLater: false, acceptMatch: true },
+    const ops: TreeOps = {
+      platform: internal.platform,
+      table: async () => {
+        if (outer === null) throw new Error("Process table unavailable");
+        return outer;
+      },
+      isAlive: internal.isAlive,
+      now: internal.now,
+      killTree: (pid, graceMs, verify) => killTree(pid, graceMs, verify, { ops: internal }),
+      killProcess: internal.killProcess,
+    };
+    return { ops, signals };
+  }
+
+  it.each([false, true])(
+    "rejects a reused leader started within one second of spawn (outer table unavailable: %s)",
+    async (tableUnavailable) => {
+      const reused = [{ ...leader, startedAt: 10_500 }, child];
+      const { ops, signals } = fakeTree([reused], tableUnavailable ? null : reused);
+      await killTreeAndOrphans(100, owned, { graceMs: 0, ops });
+      expect(signals).toEqual([]);
+    },
+  );
+
+  it("rejects the same reported start time from another parent or process group", async () => {
+    for (const reused of [
+      { ...leader, ppid: 1 },
+      { ...leader, sessionId: "other" },
+    ]) {
+      const { ops, signals } = fakeTree([[reused, child]], null);
+      await killTreeAndOrphans(100, owned, { graceMs: 0, ops });
+      expect(signals).toEqual([]);
+    }
+  });
+
+  it("does not use spawn time alone when the child's OS identity was unavailable", async () => {
+    const { ops, signals } = fakeTree([[leader, child]]);
+    await killTreeAndOrphans(100, { startedAt: owned.startedAt }, { graceMs: 0, ops });
+    expect(signals).toEqual([]);
+  });
+
+  it("signals the confirmed spawned leader even when its OS start predates the spawn timestamp", async () => {
+    const { ops, signals } = fakeTree([[leader]], null);
+    await killTreeAndOrphans(100, owned, { graceMs: 0, ops });
+    expect(signals).toEqual([
+      [-100, "SIGTERM"],
+      [-100, "SIGKILL"],
     ]);
   });
 
-  it.each([
-    [
-      "the leader exits while an original group member remains",
-      [{ pid: 300, ppid: 1, pgid: 100, sessionId: "100", startedAt: 12_000 }],
-    ],
-    [
-      "a new group takes over PGID 100",
-      [
-        { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 25_000 },
-        { pid: 500, ppid: 100, pgid: 100, sessionId: "100", startedAt: 25_500 },
-      ],
-    ],
-  ])("does not call killGroup when %s between table reads", async (_label, afterRows) => {
-    const signaled: Array<[number, NodeJS.Signals]> = [];
-    const beforeRows: PosixProcessEntry[] = [
-      { pid: 100, ppid: 1, pgid: 100, sessionId: "100", startedAt: 10_000 },
-      { pid: 300, ppid: 100, pgid: 100, sessionId: "100", startedAt: 12_000 },
-    ];
-    let reads = 0;
-    const ops: TreeOps = {
-      platform: "linux",
-      table: async () => {
-        reads += 1;
-        return reads === 1 ? beforeRows : afterRows;
-      },
-      isAlive: () => true,
-      now: () => 26_000,
-      killTree: async () => {},
-      killProcess: () => {},
-      killGroup: (pgid) => {
-        signaled.push([-pgid, "SIGKILL"]);
-      },
-    };
-    await killTreeAndOrphans(100, { startedAt: 10_000 }, { ops });
-    expect(signaled).toEqual([]);
+  it("does not signal the group after its own leader exits, even with a verified survivor", async () => {
+    const orphan = { ...child, ppid: 1 };
+    const stranger = { ...orphan, pid: 400, startedAt: 12_100 };
+    const { ops, signals } = fakeTree([
+      [leader, child],
+      [orphan, stranger],
+    ]);
+    await killTreeAndOrphans(100, owned, { graceMs: 0, ops });
+    expect(signals).toContainEqual([-100, "SIGTERM"]);
+    expect(signals).toContainEqual([300, "SIGKILL"]);
+    expect(signals).not.toContainEqual([-100, "SIGKILL"]);
+    expect(signals.some(([pid]) => pid === 400)).toBe(false);
+  });
+
+  it("does not escalate to a verified leader's group when an original member PID is reused", async () => {
+    const reusedChild = { ...child, startedAt: 12_500 };
+    const { ops, signals } = fakeTree([
+      [leader, child],
+      [leader, reusedChild],
+    ]);
+    await killTreeAndOrphans(100, owned, { graceMs: 0, ops });
+    expect(signals.filter(([, name]) => name === "SIGKILL")).toEqual([[100, "SIGKILL"]]);
+  });
+
+  it("skips a reused group with a live replacement leader", async () => {
+    const replacement = { ...leader, startedAt: 20_500 };
+    const { ops, signals } = fakeTree([[replacement, child]]);
+    await killTreeAndOrphans(100, { ...owned, endedAt: 20_000 }, { graceMs: 0, ops });
+    expect(signals).toEqual([]);
+  });
+
+  it("does not treat a shared session's leaderless group as belonging to the spawned process", async () => {
+    const identity = { ...leader, sessionLeader: false, sessionId: "90" };
+    const sibling = { ...child, pid: 101, ppid: 90, sessionId: "90" };
+    const { ops, signals } = fakeTree([[sibling]]);
+    await killTreeAndOrphans(
+      100,
+      { ...owned, posixIdentity: identity, endedAt: 20_000 },
+      { graceMs: 0, ops },
+    );
+    expect(signals).toEqual([]);
+  });
+
+  it("cleans only individually verified members and their descendants after the leader exits", async () => {
+    const orphan = { ...child, ppid: 1 };
+    const descendant = { ...child, pid: 301, ppid: 300, startedAt: 22_000 };
+    const foreignSession = { ...orphan, pid: 400, sessionId: "other", startedAt: 13_000 };
+    const afterExit = { ...orphan, pid: 500, startedAt: 25_000 };
+    const { ops, signals } = fakeTree([[orphan, descendant, foreignSession, afterExit]]);
+    await killTreeAndOrphans(100, { ...owned, endedAt: 20_000 }, { graceMs: 0, ops });
+    expect(new Set(signals.map(([pid]) => pid))).toEqual(new Set([300, 301]));
+    expect(signals).toContainEqual([300, "SIGKILL"]);
+    expect(signals).toContainEqual([301, "SIGKILL"]);
   });
 });

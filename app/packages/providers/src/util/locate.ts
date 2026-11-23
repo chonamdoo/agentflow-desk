@@ -8,6 +8,7 @@ import {
   runCommand,
 } from "./exec";
 import { type KnownLocationOptions, knownLocations } from "./known-locations";
+import { withoutSession } from "./session-context";
 import { inspectFile } from "./shim";
 import { compareVersions, parseVersion } from "./version";
 
@@ -27,7 +28,7 @@ export interface ExecutableLookup {
 /** Result of checking that a copy runs. */
 export type Validation =
   | { ok: true; version: string | null }
-  /** `retry`: a transient failure (a timeout) that is not cached. */
+  /** `retry`: a transient failure (a timeout) to retry on the next validating lookup. */
   | { ok: false; reason: string; retry?: boolean };
 
 export interface LocateOptions extends ResolveOptions, KnownLocationOptions {
@@ -142,11 +143,34 @@ function meets(version: string | null, min: string): boolean {
 const cache = new Map<string, Validation>();
 /** Cache keys of copies that run but were passed over for a later, supported copy. */
 const passedOver = new Set<string>();
+const located = new Map<string, Promise<ExecutableLookup>>();
+
+/**
+ * Version-check the copies before a runner's first session or model discovery, so that
+ * quick lookups can skip old and broken copies before any setup check has run. Default
+ * lookups share one promise per tool and minimum version. Explicit lookup options run
+ * a fresh lookup while reusing cached per-file validation results.
+ */
+export function ensureLocated(
+  name: string,
+  minVersion: string,
+  options?: LocateOptions,
+): Promise<ExecutableLookup> {
+  if (options) return withoutSession(() => findExecutable(name, { minVersion, ...options }));
+  const key = JSON.stringify([name, minVersion]);
+  let lookup = located.get(key);
+  if (!lookup) {
+    lookup = withoutSession(() => findExecutable(name, { minVersion }));
+    located.set(key, lookup);
+  }
+  return lookup;
+}
 
 /** Forget cached `--version` results (tests). */
 export function clearExecutableCache(): void {
   cache.clear();
   passedOver.clear();
+  located.clear();
 }
 
 /** The file plus what it launches, by modification time and size: a reinstall changes it. */
@@ -171,9 +195,9 @@ async function validateCached(
 ): Promise<Validation> {
   const key = cacheKey(files);
   const hit = key === undefined ? undefined : cache.get(key);
-  if (hit) return hit;
+  if (hit && (hit.ok || !hit.retry)) return hit;
   const result = await (opts.validate ?? ((c) => runsVersion(c, opts.timeoutMs)))(command);
-  if (key !== undefined && (result.ok || !result.retry)) cache.set(key, result);
+  if (key !== undefined) cache.set(key, result);
   return result;
 }
 

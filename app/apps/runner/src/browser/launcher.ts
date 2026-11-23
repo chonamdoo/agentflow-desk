@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { logSpawn, ownNodeEnv } from "@codeden/providers";
 import { type Browser, chromium } from "playwright-core";
 import { CommandError } from "../errors";
+import { capturePosixProcess, type PosixProcessEntry } from "../process/tree";
 import { VIEWPORT_LIMITS } from "./viewport";
 
 /** Installed Chromium-family browsers playwright-core can drive by `channel`. */
@@ -32,6 +33,7 @@ export interface LaunchedBrowser {
   channel: string;
   /** Browser process id (for process-tree cleanup); null if it could not be determined. */
   pid: number | null;
+  posixIdentity?: PosixProcessEntry;
 }
 
 const isWindows = process.platform === "win32";
@@ -69,16 +71,20 @@ export function findInstalledChannels(): BrowserChannel[] {
   return defaultChannels().filter((channel) => knownPaths(channel).some((p) => existsSync(p)));
 }
 
-async function browserPid(browser: Browser): Promise<number | null> {
+async function browserProcess(
+  browser: Browser,
+): Promise<Pick<LaunchedBrowser, "pid" | "posixIdentity">> {
   try {
     const cdp = await browser.newBrowserCDPSession();
     const info = (await cdp.send("SystemInfo.getProcessInfo")) as {
       processInfo: { type: string; id: number }[];
     };
+    const pid = info.processInfo.find((p) => p.type === "browser")?.id ?? null;
+    const identity = pid !== null && browser.isConnected() ? capturePosixProcess(pid) : undefined;
     await cdp.detach().catch(() => undefined);
-    return info.processInfo.find((p) => p.type === "browser")?.id ?? null;
+    return { pid, ...(identity ? { posixIdentity: identity } : {}) };
   } catch {
-    return null;
+    return { pid: null };
   }
 }
 
@@ -114,9 +120,10 @@ async function launchTarget(
     handleSIGHUP: false,
     args: [...CHROMIUM_ARGS],
   });
-  const pid = await browserPid(browser);
+  const processIdentity = await browserProcess(browser);
+  const { pid } = processIdentity;
   if (pid) logSpawn(pid, target.label, sessionId);
-  return { browser, channel: target.label, pid };
+  return { browser, channel: target.label, ...processIdentity };
 }
 
 /** Download Playwright's Chromium build with the bundled playwright-core CLI. */

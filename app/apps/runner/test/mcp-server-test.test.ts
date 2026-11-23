@@ -421,9 +421,10 @@ describe("stopping a stdio server", () => {
     expect(stopped).toEqual([4242]);
   });
 
-  it("kills descendants listed before the tree, then the process group on POSIX", async () => {
+  it("verifies the spawned server and its descendants during POSIX cleanup", async () => {
+    const leader = { pid: 10, ppid: 1, pgid: 10, sessionId: "10", startedAt: 1_600 };
     const rows = [
-      { pid: 10, ppid: 1, pgid: 10, sessionId: "10", startedAt: 1_600 },
+      leader,
       { pid: 11, ppid: 10, pgid: 10, sessionId: "10", startedAt: 2_000 },
       { pid: 12, ppid: 11, pgid: 10, sessionId: "10", startedAt: 2_100 },
     ];
@@ -431,7 +432,7 @@ describe("stopping a stdio server", () => {
       const calls: string[] = [];
       await killTreeAndOrphans(
         10,
-        { startedAt: 1_500 },
+        { startedAt: 1_500, posixIdentity: leader },
         {
           graceMs: 500,
           ops: {
@@ -442,24 +443,17 @@ describe("stopping a stdio server", () => {
             },
             isAlive: () => true,
             now: () => 3_000,
-            killTree: async (pid) => {
-              calls.push(`kill ${pid}`);
+            killTree: async (pid, _graceMs, verify) => {
+              const row = rows.find((candidate) => candidate.pid === pid);
+              if (row && verify?.(true, row.startedAt, row)) calls.push(`kill ${pid}`);
             },
             killProcess: (pid) => calls.push(`end ${pid}`),
-            killGroup: (pid) => calls.push(`group ${pid}`),
           },
         },
       );
       return calls;
     };
-    expect(await run("linux", async () => rows)).toEqual([
-      "list",
-      "kill 10",
-      "kill 11",
-      "kill 12",
-      "list",
-      "group 10",
-    ]);
+    expect(await run("linux", async () => rows)).toEqual(["list", "kill 10", "kill 11", "kill 12"]);
     // Windows has no process groups: the process is ended first, then each one found by
     // parent id (checked by start time), on its own.
     expect(await run("win32", async () => rows)).toEqual(["end 10", "list", "end 11", "end 12"]);

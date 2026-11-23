@@ -312,21 +312,30 @@ export function hasLoadedRootTurn(
   if (!transcript || !itemId) return false;
   const rootId = transcript.rootThreadId;
   if (!rootId) return false;
+  const seenThreads = new Set<string>();
+  let cardsByChild: Map<string, string> | undefined;
   let entry = transcript.items[itemId];
-  for (let depth = 0; entry && depth < 16; depth++) {
+  while (entry) {
     if (entry.threadId === rootId) {
       return transcript.threads[rootId]?.turnIds.includes(entry.turnId) ?? false;
     }
+    if (seenThreads.has(entry.threadId)) return false;
+    seenThreads.add(entry.threadId);
     const thread = transcript.threads[entry.threadId];
-    let parentItemId = thread?.parentItemId ?? null;
-    if (!parentItemId) {
+    if (!thread?.parentItemId && !cardsByChild) {
+      cardsByChild = new Map();
       for (const candidate of Object.values(transcript.items)) {
-        if (candidate.item.kind === "subagent" && candidate.item.childThreadId === entry.threadId) {
-          parentItemId = candidate.item.id;
-          break;
+        const { item } = candidate;
+        if (
+          item.kind === "subagent" &&
+          item.childThreadId &&
+          !cardsByChild.has(item.childThreadId)
+        ) {
+          cardsByChild.set(item.childThreadId, item.id);
         }
       }
     }
+    const parentItemId = thread?.parentItemId || cardsByChild?.get(entry.threadId);
     entry = parentItemId ? transcript.items[parentItemId] : undefined;
   }
   return false;

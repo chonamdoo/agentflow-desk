@@ -273,13 +273,18 @@ describe("a session stopping on Linux (#109)", () => {
     row(3101, 1, { commandLine: `node ${wt}/server.js`, cwd: wt, startedAt: AFTER }),
     row(3102, 3101, { commandLine: "node vite", cwd: wt, startedAt: AFTER }),
   ];
-  async function stop(seen: number[]): Promise<number[]> {
+  async function stop(seen: number[], mismatchedPid?: number): Promise<number[]> {
     const rows = [...linux(wt, true), ...orphan];
     const killed: number[] = [];
     realPlatform = setPlatform("linux");
     await endProcessesInside(wt, {
       home: "/home/leon/.codeden",
-      seen: new Set(seen),
+      seen: new Map(
+        seen.map((pid) => [
+          pid,
+          (rows.find((entry) => entry.pid === pid)?.startedAt ?? 0) - Number(pid === mismatchedPid),
+        ]),
+      ),
       table: async () => rows,
       kill: async (pid) => {
         killed.push(pid);
@@ -294,6 +299,10 @@ describe("a session stopping on Linux (#109)", () => {
     expect(await stop([])).toEqual(AGENTS);
     // What runs in an app the agent opened stays, also when it was seen as the agent's.
     expect(await stop([3010, 3011, 3012, 3013, 3101, 3102])).toEqual([...AGENTS, 3101, 3102]);
+  });
+
+  it("does not treat a reused PID as a previously seen descendant", async () => {
+    expect(await stop([3101], 3101)).toEqual(AGENTS);
   });
 });
 

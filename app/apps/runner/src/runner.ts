@@ -6,6 +6,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import {
   CODEDEN_VERSION,
   RUNNER_PROTOCOL_VERSION,
+  RUNNER_SHUTDOWN_GRACE_MS,
   type RunnerBackendId,
   type RunnerEvent,
   type RunnerLock,
@@ -425,6 +426,11 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
       shuttingDown = true;
       draining = true;
       closing ??= (async () => {
+        try {
+          claim.markShuttingDown(ownLock, Date.now() + RUNNER_SHUTDOWN_GRACE_MS);
+        } catch (error) {
+          log(`publishing shutdown deadline: ${String(error)}`);
+        }
         // Stop advertising first so a new server spawns a fresh runner instead of reconnecting.
         clearInterval(lockWatch);
         if (diagnostics) clearInterval(diagnostics);

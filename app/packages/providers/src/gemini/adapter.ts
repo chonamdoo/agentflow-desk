@@ -12,7 +12,7 @@ import { AcpSession } from "../acp/session";
 import { type ProviderAdapter, type ProviderSession, ProviderSessionError } from "../adapter";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
-import { findExecutable, type LocateOptions } from "../util/locate";
+import { ensureLocated, type LocateOptions } from "../util/locate";
 import { geminiSessionArgs, writeGeminiAdminPolicies } from "./admin-policy";
 import { geminiAllowListNotice } from "./allow-list";
 import {
@@ -99,9 +99,8 @@ export class GeminiAdapter implements ProviderAdapter {
   private async executable(): Promise<{ command: ResolvedCommand; version: string | null }> {
     if (this.options.executable) return { command: this.options.executable, version: null };
     if (this.found) return this.found;
-    const lookup = await findExecutable("gemini", {
+    const lookup = await ensureLocated("gemini", GEMINI_MIN_VERSION, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
-      minVersion: GEMINI_MIN_VERSION,
       ...this.options.locate,
     });
     if (!lookup.command) throw new Error("Gemini CLI is not installed (no `gemini` on PATH)");

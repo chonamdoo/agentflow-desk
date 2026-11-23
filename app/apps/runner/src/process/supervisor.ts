@@ -3,12 +3,15 @@ import { logSpawn } from "@codeden/providers";
 import { isInside } from "../util/paths";
 import { childEnv } from "./env";
 import {
+  captureProcessLife,
   isAlive,
   killProcess,
   killTree,
   killTreeAndOrphans,
   listDescendants,
+  listPosixDescendants,
   type ProcessLife,
+  samePosixIdentity,
 } from "./tree";
 
 /** A process the runner started (or adopted, like a pty shell). */
@@ -58,18 +61,22 @@ export interface RunShellResult {
  */
 export class ProcessSupervisor {
   private readonly tracked = new Map<number, TrackedProcess>();
+  private readonly lives = new Map<number, ProcessLife>();
 
   list(): TrackedProcess[] {
     return [...this.tracked.values()];
   }
 
   /** Track a process started elsewhere (pty shells). */
-  adopt(proc: TrackedProcess): void {
+  adopt(proc: TrackedProcess, life?: ProcessLife): void {
     this.tracked.set(proc.pid, proc);
+    if (life) this.lives.set(proc.pid, life);
+    else this.lives.delete(proc.pid);
   }
 
   release(pid: number): void {
     this.tracked.delete(pid);
+    this.lives.delete(pid);
   }
 
   /** Spawn a tracked child. It is untracked automatically when it exits. */
@@ -78,6 +85,7 @@ export class ProcessSupervisor {
     args: string[],
     opts: SpawnOptions & { cwd: string; label?: string; sessionId?: string },
   ): ChildProcess {
+    const startedAt = Date.now();
     const child = spawn(command, args, {
       ...opts,
       windowsHide: true,
@@ -85,9 +93,12 @@ export class ProcessSupervisor {
     });
     const pid = child.pid;
     if (pid !== undefined) {
+      const life = captureProcessLife(child, startedAt);
       logSpawn(pid, command, opts.sessionId);
-      this.tracked.set(pid, { pid, label: opts.label ?? command, cwd: opts.cwd });
-      child.once("exit", () => this.tracked.delete(pid));
+      this.adopt({ pid, label: opts.label ?? command, cwd: opts.cwd }, life);
+      child.once("exit", () => {
+        if (this.lives.get(pid) === life) this.release(pid);
+      });
     }
     return child;
   }
@@ -101,8 +112,6 @@ export class ProcessSupervisor {
    */
   runShell(command: string, opts: RunShellOptions): Promise<RunShellResult> {
     return new Promise((resolveResult) => {
-      // Tells what the shell started from what an earlier process with its pid did.
-      const life: ProcessLife = { startedAt: Date.now() };
       const child = this.spawn(command, [], {
         cwd: opts.cwd,
         shell: true,
@@ -111,6 +120,7 @@ export class ProcessSupervisor {
         label: opts.label ?? command,
         ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       });
+      const life = child.pid === undefined ? undefined : this.lives.get(child.pid);
       let timedOut = false;
       let cancelled = false;
       let exited = false;
@@ -142,9 +152,9 @@ export class ProcessSupervisor {
       };
       // The shell, what runs under it, and what lost its parent there (`killTreeAndOrphans`).
       const endTree = () =>
-        child.pid === undefined
+        child.pid === undefined || !life
           ? Promise.resolve()
-          : killTreeAndOrphans(child.pid, { ...life }).catch(() => undefined);
+          : killTreeAndOrphans(child.pid, life).catch(() => undefined);
       const kill = () => {
         void endTree().then(() => closeAfter(exited ? OUTPUT_GRACE_MS : KILLED_GRACE_MS));
       };
@@ -170,7 +180,6 @@ export class ProcessSupervisor {
       });
       child.once("exit", (code) => {
         exited = true;
-        life.endedAt = Date.now();
         exitCode = code;
         // Not awaited: finding what it left running lists every process, on Windows a PowerShell
         // CIM query of a second or two, which a command that left nothing must not wait for.
@@ -191,8 +200,11 @@ export class ProcessSupervisor {
   }
 
   async kill(pid: number): Promise<void> {
-    await killTree(pid);
-    if (!isAlive(pid)) this.tracked.delete(pid);
+    const proc = this.tracked.get(pid);
+    const life = this.lives.get(pid);
+    if (process.platform === "win32") await killTree(pid);
+    else if (life) await killTreeAndOrphans(pid, life);
+    if (!isAlive(pid) && this.tracked.get(pid) === proc) this.release(pid);
   }
 
   /**
@@ -203,11 +215,16 @@ export class ProcessSupervisor {
   async killAll(sweepDescendants = false): Promise<void> {
     await Promise.all(this.list().map((p) => this.kill(p.pid)));
     if (!sweepDescendants) return;
-    const rest = await listDescendants(process.pid).catch(() => [] as number[]);
-    // Each was found, checked by start time on Windows (`treeIn`), so it's ended on its own there:
-    // `taskkill /T` would follow parent ids that may belong to an earlier process.
+    if (process.platform === "win32") {
+      const rest = await listDescendants(process.pid).catch(() => []);
+      for (const pid of rest) killProcess(pid);
+      return;
+    }
+    const rest = await listPosixDescendants(process.pid).catch(() => []);
     await Promise.all(
-      rest.map((pid) => (process.platform === "win32" ? killProcess(pid) : killTree(pid, 500))),
+      rest.map((before) =>
+        killTree(before.pid, 500, (alive, _start, row) => !alive || samePosixIdentity(before, row)),
+      ),
     );
   }
 }

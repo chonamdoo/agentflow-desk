@@ -16,10 +16,10 @@ import {
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
-import { type LocateOptions, quickLocate } from "../util/locate";
+import { ensureLocated, type LocateOptions, quickLocate } from "../util/locate";
 import { DEFAULT_MODEL_ID } from "../util/model";
 import type { UtilityModel } from "../utility";
-import { detectCodex } from "./detect";
+import { CODEX_MIN_VERSION, detectCodex } from "./detect";
 import { forkCodexThread } from "./fork";
 import { hideCodexHistory, listCodexHistory } from "./history";
 import { listCodexModels, visibleCodexModels } from "./models";
@@ -107,6 +107,12 @@ export class CodexAdapter implements ProviderAdapter {
     return this.options.executable ?? quickLocate("codex", this.options.locate);
   }
 
+  private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
+    if (!this.options.executable)
+      await ensureLocated("codex", CODEX_MIN_VERSION, this.options.locate);
+    return this.executable();
+  }
+
   /** Finds a working copy (validating each one), so a broken shim never wins. */
   detect(): Promise<ProviderStatus> {
     return detectCodex(
@@ -149,7 +155,7 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    const executable = this.executable();
+    const executable = await this.locatedExecutable();
     if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
     const session = new CodexSession(await withFork(this, opts), {
       executable,
@@ -200,7 +206,7 @@ export class CodexAdapter implements ProviderAdapter {
 
   private async discoverModels(): Promise<void> {
     // Not installed: `detect()` reports that; the fallback stays.
-    const exe = this.executable();
+    const exe = await this.locatedExecutable();
     if (!exe) return;
     try {
       const models = await listCodexModels(exe, { timeoutMs: this.options.modelListTimeoutMs });
