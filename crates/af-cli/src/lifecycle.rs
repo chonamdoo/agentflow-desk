@@ -5130,6 +5130,18 @@ pub fn perform_pause_procedure(
         return Err((format!("run_not_live: run {run} is not live"), 2));
     }
 
+    let scope_lookup = scope::lookup_run_scope(common, run);
+    if matches!(scope_lookup, RunScopeLookup::Unscoped)
+        && !crate::managed::legacy_pause_safe(&read.ledger.records)
+    {
+        return Err((
+            format!(
+                "already_running: cannot confirm managed workers have stopped for unscoped run {run}"
+            ),
+            2,
+        ));
+    }
+
     match scope::without_abort_intent(&dir, dl, || Ok(())) {
         Ok(Some(())) => {}
         Ok(None) => {
@@ -5179,7 +5191,6 @@ pub fn perform_pause_procedure(
         }
     }
 
-    let scope_lookup = scope::lookup_run_scope(common, run);
     if supervised.is_some()
         && !crate::seams::disabled("req_owner_check")
         && !matches!(&scope_lookup, RunScopeLookup::Active { .. })
@@ -5658,7 +5669,13 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
         "principal": principal.kind(),
         "recorded_by": principal::recorded_by_agent(),
     });
-    if last_attempt > 0 {
+    if last_attempt > 0
+        && crate::managed::can_supersede_session_attempt(
+            &read_for_attempt.ledger.records,
+            &task,
+            last_attempt,
+        )
+    {
         reserved_payload["supersedes_attempt"] = json!(last_attempt);
     }
     let mut reserved_rec = start::record(
@@ -5674,6 +5691,9 @@ pub fn resume_cmd(opts: &ResumeOpts) -> Outcome {
     for (branch, previous) in
         crate::managed::unstarted_fanout_allocations(&read_for_attempt.ledger.records)
     {
+        if branch == task {
+            continue;
+        }
         let attempt = previous
             .checked_add(1)
             .ok_or_else(|| (format!("attempt number overflow for task {branch}"), 1))?;

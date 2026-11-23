@@ -788,15 +788,24 @@ pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Resul
 /// Remove all receipt files under `<run_dir>/scope/` via dirfd + `O_NOFOLLOW`
 /// without walking symlinks, then remove the empty `scope` directory.
 pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
+    remove_receipts_checked(common, run, false).map(|_| ())
+}
+
+pub(crate) fn remove_paused_receipts_checked(common: &Path, run: &str) -> io::Result<bool> {
+    remove_receipts_checked(common, run, true)
+}
+
+fn remove_receipts_checked(common: &Path, run: &str, paused: bool) -> io::Result<bool> {
     let run_fd = match open_run_dirfd(common, run) {
         Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
-        return Ok(());
+        return Ok(false);
     };
     let mut to_remove: Vec<String> = Vec::new();
+    let mut kept = false;
     let dir_iter = Dir::read_from(&scope_fd).map_err(io::Error::from)?;
     for entry in dir_iter {
         let entry = entry.map_err(io::Error::from)?;
@@ -804,6 +813,18 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
             continue;
         };
         if name == "." || name == ".." {
+            continue;
+        }
+        // 잎을 먼저 지워도 task의 원래 감독자가 빈 잎을 확인하고
+        // 종료를 기록할 때까지 그 감독자의 승인 영수증은 남긴다.
+        if paused
+            && let Some(leaf) = name.strip_suffix(".json")
+            && leaf.starts_with("task-")
+            && matches!(read_receipt_checked(common, run, leaf),
+                Ok(Some(r)) if r.role == "task" && r.state == "admitted"
+                    && r.child.is_some() && receipt_supervisor_alive(&r))
+        {
+            kept = true;
             continue;
         }
         if name.ends_with(".json") || name.contains(".json.tmp.") {
@@ -818,6 +839,9 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
         }
     }
     fsync(&scope_fd).map_err(io::Error::from)?;
+    if kept {
+        return Ok(true);
+    }
     drop(scope_fd);
     match unlinkat(&run_fd, "scope", AtFlags::REMOVEDIR) {
         Ok(()) => {
@@ -826,7 +850,7 @@ pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
         Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io::Error::from(e)),
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -4907,6 +4931,7 @@ pub fn execute_in_run_leaf(
 
     let lock_slot: Mutex<Option<RunLock>> = Mutex::new(Some(lock));
     let refused_slot: Mutex<Option<(String, u8)>> = Mutex::new(None);
+    let admitted_task_receipt = std::sync::OnceLock::new();
     let leaf_cleaned = Arc::new(AtomicBool::new(false));
     let leaf_cleaned_post = Arc::clone(&leaf_cleaned);
     let argv0_safe = argv.first().and_then(|a| safe_argv0(&a.to_string_lossy()));
@@ -4981,6 +5006,9 @@ pub fn execute_in_run_leaf(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((msg.clone(), code));
             return Err(io::Error::other(msg));
+        }
+        if role == "task" && admitted_task_receipt.set(admitted).is_err() {
+            return Err(io::Error::other("task leaf was already admitted"));
         }
         if task.is_empty()
             && let Err((msg, code)) = seams::fault("verify.leaf_admitted")
@@ -5122,6 +5150,7 @@ pub fn execute_in_run_leaf(
             let owned_by_me = matches!(
                 read_receipt_checked(common, run, cleanup_leaf.name()),
                 Ok(Some(r)) if r.supervisor == my_stamp && r.boot_id == boot_id
+                    && (role != "task" || admitted_task_receipt.get() == Some(&r))
             );
             if !owned_by_me {
                 return Ok(LeafCleanupStatus {
@@ -5420,6 +5449,78 @@ mod tests {
     use super::*;
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
+
+    #[test]
+    fn paused_cleanup_keeps_only_the_live_task_supervisors_admitted_receipt() {
+        let common = std::env::temp_dir().join(format!(
+            "af-paused-task-receipts-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        fs::create_dir_all(scope_run_path(&common, SAMPLE_RUN)).unwrap();
+        let dir = RunDir::open(&common, SAMPLE_RUN).unwrap();
+        let lock = dir.lock_timeout(Duration::ZERO).unwrap();
+        let admitted = LeafReceipt {
+            schema: RECEIPT_SCHEMA,
+            state: "admitted".into(),
+            run: SAMPLE_RUN.into(),
+            leaf: "task-t1-1".into(),
+            role: "task".into(),
+            task: "t1".into(),
+            attempt: 1,
+            supervisor: self_process_stamp().unwrap(),
+            boot_id: current_boot_id(),
+            created: 1,
+            child: Some(ProcessStamp {
+                pid: 42,
+                start_time: 7,
+            }),
+            argv0: None,
+        };
+        let preparing = LeafReceipt {
+            leaf: "task-t2-1".into(),
+            task: "t2".into(),
+            state: "preparing".into(),
+            child: None,
+            ..admitted.clone()
+        };
+        let dead = LeafReceipt {
+            leaf: "task-t3-1".into(),
+            task: "t3".into(),
+            boot_id: "previous-boot".into(),
+            ..admitted.clone()
+        };
+        let verify = LeafReceipt {
+            leaf: "verify-7".into(),
+            role: "verify".into(),
+            ..admitted.clone()
+        };
+        for receipt in [&admitted, &preparing, &dead, &verify] {
+            write_receipt(&common, SAMPLE_RUN, receipt).unwrap();
+        }
+
+        assert!(remove_paused_receipts_checked(&common, SAMPLE_RUN).unwrap());
+        assert_eq!(
+            read_receipt_checked(&common, SAMPLE_RUN, &admitted.leaf).unwrap(),
+            Some(admitted.clone())
+        );
+        for leaf in [
+            preparing.leaf.as_str(),
+            dead.leaf.as_str(),
+            verify.leaf.as_str(),
+            "task-t4-1",
+        ] {
+            assert_eq!(
+                read_receipt_checked(&common, SAMPLE_RUN, leaf).unwrap(),
+                None
+            );
+        }
+        remove_receipt_checked(&common, SAMPLE_RUN, &admitted.leaf).unwrap();
+        assert!(!remove_paused_receipts_checked(&common, SAMPLE_RUN).unwrap());
+        assert!(!scope_run_path(&common, SAMPLE_RUN).join("scope").exists());
+        drop(lock);
+        fs::remove_dir_all(common).unwrap();
+    }
 
     #[test]
     fn intent_publication_and_nonterminal_cleanup_share_commit_gate() {

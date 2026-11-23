@@ -656,7 +656,7 @@ impl State {
             && self
                 .records
                 .iter()
-                .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+                .any(|r| is_unretired_managed_allocation(&self.records, r))
             && !self
                 .records
                 .iter()
@@ -1659,11 +1659,9 @@ impl State {
         // one is no reason to wait, and the ledger only grows.
         if self.records.iter().any(|r| {
             matches!(&r.payload, Payload::ManagedAllocated(a)
-            if a.invocation != inv.id
-                && (!fans_out || !(self.stopped_quiescent(r.task.as_deref(), a.attempt)
-                    || r.task.as_deref().is_some_and(|task| {
-                        managed_unstarted_retired(&self.records, task, a.attempt)
-                    }))))
+                if a.invocation != inv.id
+                    && is_unretired_managed_allocation(&self.records, r)
+                    && (!fans_out || !self.stopped_quiescent(r.task.as_deref(), a.attempt)))
         }) {
             return Step::Block(Blocked::UnknownUnresolved);
         }
@@ -2597,6 +2595,11 @@ pub struct IntegrateJob {
     pub next: Option<(String, u64, String, String)>,
 }
 
+pub(crate) fn is_unretired_managed_allocation(records: &[Record], record: &Record) -> bool {
+    matches!(&record.payload, Payload::ManagedAllocated(a)
+        if !record.task.as_deref().is_some_and(|task| managed_unstarted_retired(records, task, a.attempt)))
+}
+
 pub fn managed_unstarted_retired(records: &[Record], task: &str, attempt: u64) -> bool {
     let mine = || {
         records
@@ -2611,7 +2614,10 @@ pub fn managed_unstarted_retired(records: &[Record], task: &str, attempt: u64) -
         && !mine().any(|r| {
             matches!(
                 r.payload,
-                Payload::ManagedStarted(_) | Payload::WorkerStarted(_) | Payload::ManagedStopped(_)
+                Payload::ManagedStarted(_)
+                    | Payload::WorkerStarted(_)
+                    | Payload::ManagedStopped(_)
+                    | Payload::AttemptCancelled(_)
             )
         })
 }
@@ -3958,7 +3964,11 @@ mod tests {
     }
 
     fn ledger(extra: Vec<Map<String, Value>>) -> Vec<u8> {
-        let created = rec(
+        ledger_with_managed_worker(extra, false)
+    }
+
+    fn ledger_with_managed_worker(extra: Vec<Map<String, Value>>, managed_worker: bool) -> Vec<u8> {
+        let mut created = rec(
             "run.created",
             json!({
             "kit_version": "x", "render_format": "r", "pricing_digest": "d", "prompt_protocol_digest": "d",
@@ -3966,6 +3976,9 @@ mod tests {
             "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
             "security_digest": "S"}),
         );
+        if managed_worker {
+            created.get_mut("payload").unwrap()["managed_worker"] = json!(true);
+        }
         let limits = rec(
             "policy.pinned",
             json!({
@@ -4480,6 +4493,66 @@ mod tests {
         }
         assert_ne!(digest, "0".repeat(64));
         assert_eq!(blocked(&out), Some(Blocked::BundleInvalid));
+    }
+
+    #[test]
+    fn resume_releases_only_an_unstarted_serial_managed_allocation() {
+        let fact = |kind, payload, attempt| {
+            let mut record = rec(kind, payload);
+            record.insert("task".into(), json!("t1"));
+            record.insert("attempt".into(), json!(attempt));
+            record
+        };
+        let mut facts = vec![
+            fact(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 1, "nonce": "old", "cause": "initial"}),
+                1,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "work", "kind": "agent_step", "scope": "task", "cause": "start", "inputs": {}}),
+            ),
+            fact(
+                "managed.allocated",
+                json!({"generation": 1, "invocation": "i1", "attempt": 1, "path": "/task", "base_oid": "a", "task_ref": "refs/heads/af/r/t1/head", "expected_integration": "a", "manifest_digest": "d"}),
+                1,
+            ),
+        ];
+        let after_resume = |mut records: Vec<_>, supersedes| {
+            records.push(rec("run.paused", json!({"cause": "user"})));
+            records.push(rec("run.resumed", json!({})));
+            records.push(fact(
+                "attempt.reserved",
+                json!({"task": "t1", "attempt": 2, "nonce": "new", "cause": "resume", "supersedes_attempt": supersedes}),
+                2,
+            ));
+            let read = read(&ledger_with_managed_worker(records, true), RUN);
+            assert!(read.error.is_none(), "{:?}", read.error);
+            read.ledger.records
+        };
+        let retired = after_resume(facts.clone(), Some(1));
+        assert_eq!(fold(&retired).decide(), Decision::Spawn);
+        assert!(!crate::recovery::managed_unknown_unproven(&retired));
+
+        let unproven = after_resume(facts.clone(), None);
+        assert_eq!(
+            fold(&unproven).decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(crate::recovery::managed_unknown_unproven(&unproven));
+
+        facts.push(fact(
+            "worker.started",
+            json!({"kind": "spawned", "pid": 42, "start_time": 7, "pgid": 42}),
+            1,
+        ));
+        let started = after_resume(facts, Some(1));
+        assert_eq!(
+            fold(&started).decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(crate::recovery::managed_unknown_unproven(&started));
     }
 
     #[test]

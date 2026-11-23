@@ -3554,8 +3554,12 @@ pub(crate) fn reconcile_paused(
         }
     }
 
-    if leaves_clean && let Err(e) = scope::remove_all_receipts_checked(common, rid) {
-        push_pending_item(pending_out, "receipts", format!("{e}"));
+    if leaves_clean {
+        match scope::remove_paused_receipts_checked(common, rid) {
+            Ok(true) => push_pending_item(pending_out, "receipt", "managed_supervisor_cleanup"),
+            Ok(false) => {}
+            Err(e) => push_pending_item(pending_out, "receipt", format!("{e}")),
+        }
     }
     drop(lock2);
     if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {

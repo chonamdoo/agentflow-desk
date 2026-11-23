@@ -1901,8 +1901,9 @@ def test_progress_verbs_refuse_while_paused(tmp_path: Path) -> None:
             env=_merged_test_env(HUMAN_ENV),
             timeout=15.0,
         )
-        assert cont_res.returncode == 2, f"continue must exit 2 (run_not_live), got {cont_res.returncode} {cont_res.stdout} {cont_res.stderr}"
-        assert "run_not_live" in cont_res.stderr or "run_not_live" in cont_res.stdout or "paused" in cont_res.stderr or "paused" in cont_res.stdout
+        assert cont_res.returncode == 2, (cont_res.returncode, cont_res.stdout, cont_res.stderr)
+        first_line = cont_res.stderr.partition("\n")[0]
+        assert first_line.startswith("af: run_not_live: ") and "paused" in first_line, cont_res.stderr
 
         recs = harness.ledger_records(ctx.common, run_id)
         assert recs[-1]["type"] == "run.paused", "ledger must remain paused without append"

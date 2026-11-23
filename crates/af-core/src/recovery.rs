@@ -266,9 +266,10 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
         }
         return exempt && refused && !collectible;
     }
-    let pending = records
+    let allocation = records
         .iter()
-        .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        .find(|r| crate::next::is_unretired_managed_allocation(records, r));
+    let pending = allocation.is_some()
         && !records
             .iter()
             .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
@@ -280,9 +281,8 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
     });
     let stopped = records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s)
         if s.quiescent && s.exit_code == Some(0) && s.signal.is_none() && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()));
-    let exhausted = records
-        .iter()
-        .find_map(|r| match &r.payload {
+    let exhausted = allocation
+        .and_then(|r| match &r.payload {
             Payload::ManagedAllocated(a) => Some(a),
             _ => None,
         })

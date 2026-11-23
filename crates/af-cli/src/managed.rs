@@ -1,4 +1,4 @@
-//! Bounded managed worker CLI (§7.1a): one task, one generation, one child.
+//! Bounded managed worker CLI (§7.1a): one admitted generation per attempt.
 //! The original supervisor is the only writer of a stop receipt. An absent
 //! receipt never becomes collection permission because a PID disappeared.
 use std::ffi::OsString;
@@ -183,9 +183,12 @@ fn resolved(records: &[Record], task: &str, attempt: u64) -> bool {
         })
 }
 fn allocated(records: &[Record]) -> Option<(&str, &ManagedAllocated)> {
-    records.iter().find_map(|r| match &r.payload {
-        Payload::ManagedAllocated(a) => r.task.as_deref().map(|t| (t, a)),
-        _ => None,
+    records.iter().rev().find_map(|r| {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            return None;
+        };
+        let task = r.task.as_deref()?;
+        (!af_core::next::managed_unstarted_retired(records, task, a.attempt)).then_some((task, a))
     })
 }
 fn applied(records: &[Record]) -> bool {
@@ -383,6 +386,57 @@ fn matching_snapshot(a: &ManagedAllocated) -> Result<(Intent, Allocation), Fail>
     }
     Ok((intent, allocation))
 }
+
+fn observed_launch_owner(a: &ManagedAllocated) -> Result<Option<LaunchOwner>, Fail> {
+    let (intent, allocation) = matching_snapshot(a)?;
+    let parent = allocation.path.parent().ok_or_else(unknown)?;
+    journal::observe_launch_owner(&parent.join(journal::MANAGED_JOURNAL), &intent, &allocation)
+        .map_err(io_fail)
+}
+
+// 호출자는 run lock을 쥔다. 실행 승인도 이 lock 아래에서 먼저
+// launch-once journal에 기록하므로, 원장에 started가 없는 것만으로는 부족하다.
+fn allocation_never_admitted(records: &[Record], task: &str, a: &ManagedAllocated) -> bool {
+    !has_managed_admission_facts(records, task, a.attempt)
+        && matches!(observed_launch_owner(a), Ok(None))
+}
+
+fn has_managed_admission_facts(records: &[Record], task: &str, attempt: u64) -> bool {
+    records.iter().any(|r| {
+        r.task.as_deref() == Some(task)
+            && r.attempt == Some(attempt)
+            && matches!(
+                r.payload,
+                Payload::ManagedStarted(_) | Payload::WorkerStarted(_) | Payload::ManagedStopped(_)
+            )
+    })
+}
+
+pub(crate) fn legacy_pause_safe(records: &[Record]) -> bool {
+    records.iter().all(|r| {
+        let Payload::ManagedAllocated(a) = &r.payload else {
+            return true;
+        };
+        let Some(task) = r.task.as_deref() else {
+            return false;
+        };
+        records.iter().any(|s| {
+            s.task.as_deref() == Some(task)
+                && s.attempt == Some(a.attempt)
+                && matches!(&s.payload, Payload::ManagedStopped(stop)
+                    if stop.quiescent && stop.generation == a.generation
+                        && stop.invocation == a.invocation && stop.attempt == a.attempt)
+        }) || allocation_never_admitted(records, task, a)
+    })
+}
+
+pub(crate) fn can_supersede_session_attempt(records: &[Record], task: &str, attempt: u64) -> bool {
+    allocation_of(records, task, attempt).is_none_or(|a| {
+        has_managed_admission_facts(records, task, attempt)
+            || cancelled(records, task, attempt)
+            || matches!(observed_launch_owner(a), Ok(None))
+    })
+}
 fn binding(records: &[Record], invocation: &str, attempt: u64, sha: &str) -> Value {
     let spec = af_core::next::spec_latest(records).map(|(rev, _)| rev);
     let plan = records.iter().rev().find_map(|r| match &r.payload {
@@ -464,7 +518,10 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
     // No revision is adopted across a worker's launch binding.
     let launch = records
         .iter()
-        .find(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        .find(|r| {
+            r.task.as_deref() == Some(task)
+                && matches!(&r.payload, Payload::ManagedAllocated(allocated) if allocated == a)
+        })
         .ok_or_else(unknown)?;
     if records.iter().any(|r| {
         r.seq > launch.seq
@@ -493,16 +550,7 @@ pub(crate) fn unstarted_fanout_allocations(records: &[Record]) -> Vec<(&str, u64
             if cancelled(records, task, a.attempt)
                 || resolved(records, task, a.attempt)
                 || state.generation_kept(task, record.seq) != Some(true)
-                || records.iter().any(|r| {
-                    r.task == record.task
-                        && r.attempt == Some(a.attempt)
-                        && matches!(
-                            r.payload,
-                            Payload::ManagedStarted(_)
-                                | Payload::WorkerStarted(_)
-                                | Payload::ManagedStopped(_)
-                        )
-                })
+                || !allocation_never_admitted(records, task, a)
             {
                 return None;
             }
@@ -605,10 +653,28 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             (attempt.task.clone(), attempt.attempt)
         }
     };
+    let previous_generations = records.iter().filter_map(|r| match &r.payload {
+        Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task.as_str()) => Some(a),
+        _ => None,
+    });
+    // 이전 키트가 남긴 resume 예약도 외부 실행 소유권의 부재가 확인돼야
+    // 새 generation을 열 수 있다.
+    for old in previous_generations.clone() {
+        if af_core::next::managed_unstarted_retired(&records, &task, old.attempt)
+            && !allocation_never_admitted(&records, &task, old)
+        {
+            return Err(unknown());
+        }
+    }
     let generation: u32 = if spawn.is_some() {
         u32::try_from(n).map_err(io_fail)?
     } else {
-        1
+        previous_generations
+            .map(|a| a.generation)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(unknown)?
     };
     let model = records
         .iter()
@@ -704,7 +770,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         name: "checkout".into(),
         generation,
         base: expected.clone(),
-        branch: if spawn.is_some() {
+        branch: if spawn.is_some() || generation > 1 {
             format!("refs/heads/af/{}/{task}-a{n}/head", cx.run)
         } else {
             format!("refs/heads/af/{}/{task}/head", cx.run)
@@ -1184,7 +1250,14 @@ fn collect(cx: &Context) -> Outcome {
     let started = records
         .iter()
         .find_map(|r| match &r.payload {
-            Payload::ManagedStarted(s) => Some(s),
+            Payload::ManagedStarted(s)
+                if r.task.as_deref() == Some(task)
+                    && s.generation == a.generation
+                    && s.invocation == a.invocation
+                    && s.attempt == a.attempt =>
+            {
+                Some(s)
+            }
             _ => None,
         })
         .ok_or_else(unknown)?;
@@ -3021,7 +3094,10 @@ pub fn run(opts: &Options) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded, bounded_as, limit_from, not_publishable, seam_value, stop_cause, worker_exit_cause,
+        Allocation, Intent, Journal, LaunchClaim, LaunchOwner, Limits, ManagedAllocated, Payload,
+        Process, Record, Request, bounded, bounded_as, can_supersede_session_attempt,
+        legacy_pause_safe, limit_from, not_publishable, seam_value, snapshot, stop_cause,
+        worker_exit_cause,
     };
     use af_core::record::ManagedStopped;
 
@@ -3057,6 +3133,146 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn pause_and_resume_require_the_durable_managed_admission_state() {
+        use af_git::task::Identity;
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(serde::Serialize)]
+        struct PreparedFixture<'a> {
+            schema: u32,
+            intent: &'a Intent,
+            allocation: &'a Allocation,
+        }
+
+        let scratch = Scratch::new("pause-admission");
+        let source = scratch.0.join("source.git");
+        let parent = scratch.0.join("generation");
+        let journal_path = parent.join(super::journal::MANAGED_JOURNAL);
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&journal_path).unwrap();
+        let checkout = parent.join("checkout");
+        let objects = checkout.join(".git/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let identity = |path: &std::path::Path| {
+            let metadata = std::fs::metadata(path).unwrap();
+            Identity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }
+        };
+        let request = Request {
+            common: source.clone(),
+            parent: parent.clone(),
+            name: "checkout".into(),
+            generation: 1,
+            base: "a".repeat(40),
+            branch: "refs/heads/af/fixture/t1/head".into(),
+            limits: Limits {
+                bytes: 1024 * 1024,
+                files: 1000,
+            },
+        };
+        let allocation = Allocation {
+            root_identity: identity(&checkout),
+            git_identity: identity(&checkout.join(".git")),
+            objects_identity: identity(&objects),
+            controller_identity: identity(&source),
+            path: checkout,
+            base: request.base.clone(),
+            branch: request.branch.clone(),
+            controller_path: source,
+        };
+        let journal = Journal::open(&journal_path).unwrap();
+        let intent = journal.begin(request).unwrap();
+        let prepared = PreparedFixture {
+            schema: 1,
+            intent: &intent,
+            allocation: &allocation,
+        };
+        std::fs::write(
+            journal_path.join("prepared.json"),
+            serde_json::to_vec(&prepared).unwrap(),
+        )
+        .unwrap();
+        journal.publish(&intent, &allocation).unwrap();
+        let Allocation {
+            path, base, branch, ..
+        } = &allocation;
+        let actor: af_core::record::Actor =
+            serde_json::from_value(crate::start::controller_actor()).unwrap();
+        let fact = |seq, kind: &str, payload| Record {
+            seq,
+            ts: String::new(),
+            kind: kind.into(),
+            task: Some("t1".into()),
+            attempt: Some(1),
+            actor: actor.clone(),
+            payload,
+            hash: String::new(),
+        };
+        let mut records = vec![fact(
+            1,
+            "managed.allocated",
+            Payload::ManagedAllocated(ManagedAllocated {
+                generation: 1,
+                invocation: "i1".into(),
+                attempt: 1,
+                path: path.display().to_string(),
+                base_oid: base.clone(),
+                task_ref: branch.clone(),
+                expected_integration: base.clone(),
+                manifest_digest: snapshot(&parent).unwrap().2,
+            }),
+        )];
+        assert!(legacy_pause_safe(&records));
+        assert!(can_supersede_session_attempt(&records, "t1", 1));
+
+        let owner = LaunchOwner {
+            boot_epoch: "linux:11111111222243338444555555555555".into(),
+            attempt: 1,
+            invocation: "i1".into(),
+            supervisor: Process {
+                pid: 41,
+                start_time: 7,
+                pgid: 40,
+            },
+            child: Process {
+                pid: 42,
+                start_time: 8,
+                pgid: 42,
+            },
+        };
+        assert_eq!(
+            journal.claim_launch(&intent, &allocation, owner).unwrap(),
+            LaunchClaim::Granted
+        );
+        assert!(!legacy_pause_safe(&records));
+        assert!(!can_supersede_session_attempt(&records, "t1", 1));
+
+        let mut stop = stopped(None, Some(9), false);
+        stop.quiescent = false;
+        records.push(fact(
+            2,
+            "managed.stopped",
+            Payload::ManagedStopped(stop.clone()),
+        ));
+        assert!(!legacy_pause_safe(&records));
+        stop.quiescent = true;
+        stop.invocation = "another-invocation".into();
+        records[1].payload = Payload::ManagedStopped(stop.clone());
+        assert!(!legacy_pause_safe(&records));
+        stop.invocation = "i1".into();
+        records[1].payload = Payload::ManagedStopped(stop);
+        assert!(legacy_pause_safe(&records));
+        assert!(can_supersede_session_attempt(&records, "t1", 1));
+
+        records.pop();
+        std::fs::write(journal_path.join("launch.json"), b"broken").unwrap();
+        assert!(!legacy_pause_safe(&records));
+        assert!(!can_supersede_session_attempt(&records, "t1", 1));
     }
 
     /// `bounded` is `bounded_as(.., false)`; the `root_tool` mode (a trusted
