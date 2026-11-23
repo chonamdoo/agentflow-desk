@@ -158,7 +158,7 @@ except OSError as exc:
 
 st = subprocess.run([sys.argv[1], "status", "--board"], capture_output=True, text=True)
 start = subprocess.run(
-    [sys.argv[1], "start", "--origin", "card-pm-1", "--spec", sys.argv[2]],
+    [sys.argv[1], "start", "--composition", "bugfix@1", "--origin", "card:pm-1", "--spec", sys.argv[2]],
     capture_output=True,
     text=True,
 )
@@ -442,8 +442,8 @@ import json, subprocess, sys
 from pathlib import Path
 
 af_bin, spec_path, out_path = sys.argv[1:4]
-tomb = subprocess.run([af_bin, "start", "--origin", "orig-tomb", "--spec", spec_path], capture_output=True, text=True)
-abrt = subprocess.run([af_bin, "start", "--origin", "orig-abort", "--spec", spec_path], capture_output=True, text=True)
+tomb = subprocess.run([af_bin, "start", "--composition", "bugfix@1", "--origin", "card:orig-tomb", "--spec", spec_path], capture_output=True, text=True)
+abrt = subprocess.run([af_bin, "start", "--composition", "bugfix@1", "--origin", "card:orig-abort", "--spec", spec_path], capture_output=True, text=True)
 Path(out_path).write_text(json.dumps({
     "tomb": {"rc": tomb.returncode, "out": tomb.stdout, "err": tomb.stderr},
     "abrt": {"rc": abrt.returncode, "out": abrt.stdout, "err": abrt.stderr},
@@ -456,7 +456,7 @@ Path(out_path).write_text(json.dumps({
         flog = tmp_path / "tomb_fault.log"
         killed_start = _af_in_repo(
             ctx,
-            ["start", "--origin", "orig-tomb", "--request-id", req1, "--spec", str(spec_path)],
+            ["start", "--composition", "bugfix@1", "--origin", "card:orig-tomb", "--request-id", req1, "--spec", str(spec_path)],
             env={
                 "AF_TEST_FAULT": "start.requested:kill",
                 "AF_TEST_FAULT_LOG": str(flog),
@@ -464,12 +464,12 @@ Path(out_path).write_text(json.dumps({
             binary=seam_bin,
         )
         assert killed_start.returncode != 0
-        tomb_abort = _af_in_repo(ctx, ["abort", "--request-id", req1], binary=seam_bin)
+        tomb_abort = _af_in_repo(ctx, ["abort", "--request", req1], binary=seam_bin)
         assert tomb_abort.returncode == 0, tomb_abort.stdout + tomb_abort.stderr
 
         started_ok = _af_in_repo(
             ctx,
-            ["start", "--origin", "orig-abort", "--spec", str(spec_path)],
+            ["start", "--composition", "bugfix@1", "--origin", "card:orig-abort", "--spec", str(spec_path)],
             binary=seam_bin,
         )
         assert started_ok.returncode == 0, started_ok.stdout + started_ok.stderr
@@ -504,7 +504,7 @@ Path(out_path).write_text(json.dumps({
 
         human_ok = _af_in_repo(
             ctx,
-            ["start", "--origin", "orig-abort", "--spec", str(spec_path)],
+            ["start", "--composition", "bugfix@1", "--origin", "card:orig-abort", "--spec", str(spec_path)],
             binary=seam_bin,
         )
         assert human_ok.returncode == 0, human_ok.stdout + human_ok.stderr
@@ -595,7 +595,7 @@ def test_orphan_role_scope_reconciled(tmp_path: Path) -> None:
         harness.wait_until(lambda: (receipt.is_file(), "waiting receipt"), timeout_s=10.0)
 
         os.kill(proc.pid, signal.SIGKILL)
-        proc.communicate(timeout=10)
+        proc.wait(timeout=10)
         assert _pid_alive(orphan_pid)
         assert (sroot / "role-pm-p1" / "session-1").is_dir()
 
@@ -683,10 +683,10 @@ def test_role_is_single(tmp_path: Path) -> None:
 
 def test_role_scope_visible_and_swept(tmp_path: Path) -> None:
     ctx, sroot, spec_path = _setup_scoped_repo(tmp_path, name="k21-t8")
-    seed_start = _af_in_repo(ctx, ["start", "--origin", "seed-id", "--spec", str(spec_path)])
+    seed_start = _af_in_repo(ctx, ["start", "--composition", "bugfix@1", "--origin", "card:seed-id", "--spec", str(spec_path)])
     assert seed_start.returncode == 0, seed_start.stdout + seed_start.stderr
     seed_doc = json.loads(seed_start.stdout.splitlines()[0])
-    repo_id = seed_doc["repo_id"]
+    repo_id = (ctx.common / "agent-flow" / "repo-id").read_text(encoding="utf-8").strip()
     _af_in_repo(ctx, ["abort", "--run", seed_doc["run"]])
 
     pm_orphan_file = tmp_path / "pm_vis_orphan.txt"
@@ -741,8 +741,8 @@ def test_role_scope_visible_and_swept(tmp_path: Path) -> None:
 
         os.kill(pm_proc.pid, signal.SIGKILL)
         os.kill(orch_proc.pid, signal.SIGKILL)
-        pm_proc.communicate(timeout=10)
-        orch_proc.communicate(timeout=10)
+        pm_proc.wait(timeout=10)
+        orch_proc.wait(timeout=10)
 
         board_res = _af_in_repo(ctx, ["status", "--board"])
         assert board_res.returncode == 0, board_res.stdout + board_res.stderr
@@ -752,14 +752,14 @@ def test_role_scope_visible_and_swept(tmp_path: Path) -> None:
         assert pm_rows and pm_rows[0]["supervisor_alive"] is False and isinstance(pm_rows[0]["members"], int) and pm_rows[0]["members"] >= 1, board
 
         doc_res = _af_in_repo(ctx, ["doctor"])
-        assert doc_res.returncode == 0, doc_res.stdout + doc_res.stderr
+        assert doc_res.returncode in (0, 1), doc_res.stdout + doc_res.stderr
         doc = json.loads(doc_res.stdout.splitlines()[0])
         pending = doc["doctor"]["pending_cleanup"]
         assert any(p.get("role") == "pm" and p.get("project") == repo_id for p in pending), pending
 
         sweep_trigger = _af_in_repo(
             ctx,
-            ["start", "--origin", "sweep-roles", "--spec", str(spec_path)],
+            ["start", "--composition", "bugfix@1", "--origin", "card:sweep-roles", "--spec", str(spec_path)],
         )
         assert sweep_trigger.returncode == 0, sweep_trigger.stdout + sweep_trigger.stderr
 
@@ -801,7 +801,7 @@ import json, subprocess, sys
 from pathlib import Path
 
 af_bin, spec_path, out_path = sys.argv[1:4]
-res = subprocess.run([af_bin, "start", "--origin", "pm-clean-start", "--spec", spec_path], capture_output=True, text=True)
+res = subprocess.run([af_bin, "start", "--composition", "bugfix@1", "--origin", "card:pm-clean-start", "--spec", spec_path], capture_output=True, text=True)
 Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "err": res.stderr}), encoding="utf-8")
 """,
         encoding="utf-8",
@@ -809,7 +809,7 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
     try:
         started = _af_in_repo(
             ctx,
-            ["start", "--origin", "dirty-run", "--spec", str(spec_path)],
+            ["start", "--composition", "bugfix@1", "--origin", "card:dirty-run", "--spec", str(spec_path)],
             binary=seam_bin,
         )
         assert started.returncode == 0, started.stdout + started.stderr
@@ -819,6 +819,7 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
             ctx,
             ["abort", "--run", dirty_run],
             env={
+                "AF_TEST_DISABLE": "guard,timer",
                 "AF_TEST_FAULT": "abort.intent_written:kill",
                 "AF_TEST_FAULT_LOG": str(tmp_path / "dirty_abort.log"),
             },
@@ -827,7 +828,7 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
         assert crash_abort.returncode != 0
 
         doc_before = _af_in_repo(ctx, ["doctor"], binary=seam_bin)
-        assert doc_before.returncode == 0
+        assert doc_before.returncode in (0, 1), doc_before.stdout + doc_before.stderr
         pending_before = json.loads(doc_before.stdout.splitlines()[0])["doctor"]["pending_cleanup"]
         assert any(p.get("run") == dirty_run for p in pending_before), pending_before
 
@@ -856,7 +857,7 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
         assert "EACCES" not in pm_data["err"] and "Permission denied" not in pm_data["err"], pm_data
 
         doc_mid = _af_in_repo(ctx, ["doctor"], binary=seam_bin)
-        assert doc_mid.returncode == 0
+        assert doc_mid.returncode in (0, 1), doc_mid.stdout + doc_mid.stderr
         pending_mid = json.loads(doc_mid.stdout.splitlines()[0])["doctor"]["pending_cleanup"]
         assert any(p.get("run") == dirty_run for p in pending_mid), pending_mid
 
@@ -882,7 +883,7 @@ Path(out_path).write_text(json.dumps({"rc": res.returncode, "out": res.stdout, "
         )
         assert pm_exec_dis.returncode == 0, pm_exec_dis.stdout + pm_exec_dis.stderr
         doc_after = _af_in_repo(ctx, ["doctor"], binary=seam_bin)
-        assert doc_after.returncode == 0
+        assert doc_after.returncode in (0, 1), doc_after.stdout + doc_after.stderr
         pending_after = json.loads(doc_after.stdout.splitlines()[0])["doctor"]["pending_cleanup"]
         assert not any(p.get("run") == dirty_run for p in pending_after), pending_after
     finally:

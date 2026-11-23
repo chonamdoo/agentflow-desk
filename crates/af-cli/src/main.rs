@@ -1637,7 +1637,17 @@ fn main() -> ExitCode {
     let mut raw = Vec::new();
     raw.push(argv0.clone());
     let mut copied = 0;
+    let mut verb_pos = 0u8;
     for (index, word) in cli_tokens(&raw_words) {
+        if !word.starts_with('-') {
+            match verb_pos {
+                0 if word == "scope" => verb_pos = 1,
+                0 => verb_pos = 2,
+                1 if matches!(word, "exec" | "end") => break,
+                _ => verb_pos = 2,
+            }
+            continue;
+        }
         let (target, end) = if word == "--project" {
             let Some(target) = raw_words.get(index + 1) else {
                 return write_all("", "af: missing argument for --project\n", 2);
