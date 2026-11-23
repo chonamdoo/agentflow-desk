@@ -135,8 +135,8 @@ export class ProjectService {
     return { project, detected };
   }
 
-  update(id: string, patch: UpdateProjectRequest): Project {
-    const current = this.get(id);
+  update(project: string | Project, patch: UpdateProjectRequest): Project {
+    const current = typeof project === "string" ? this.get(project) : project;
     const next = { ...current, updatedAt: new Date().toISOString() } as Project;
     if (patch.name !== undefined) next.name = patch.name;
     Object.assign(next, defaultAgent(current, patch));

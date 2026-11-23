@@ -403,6 +403,126 @@ it.each([
   },
 );
 
+it.each(["expired", "display-only"] as const)(
+  "requires authoritative Git for the first settings PATCH with %s metadata",
+  async (cache) => {
+    const home = mkdtempSync(join(tmpdir(), "codeden-af-project-settings-"));
+    const db = openDatabase(":memory:");
+    const projectionPath = join(home, "projection.db");
+    const projection = new ProjectionDb(projectionPath);
+    const id = "registered";
+    const path = join(home, "repo");
+    mkdirSync(path);
+    const board: AfBoardAllSnapshot = {
+      schema: "af-board/1",
+      projects: [{ id, path, board: { cards: [], runs: [] } }],
+    };
+    const remoteUrl = "git@github.com:Owner/Repo.git";
+    const branch = cache === "expired" ? "release" : "explicit";
+    const settings = cache === "expired" ? { autonomy: "supervised" } : { defaultBranch: branch };
+    const key = `github_display:${id}`;
+    const stale = JSON.stringify({
+      path: canonicalPath(path),
+      github: { owner: "Owner", repo: "Repo", remoteUrl, defaultBranch: "feature" },
+      ...(cache === "expired"
+        ? { defaultBranch: "feature", retryAfter: Date.now() - 1 }
+        : {
+            retryAfter: null,
+          }),
+    });
+    const cacheDb = new DatabaseSync(projectionPath);
+    cacheDb.prepare("INSERT INTO meta (k, v) VALUES (?, ?)").run(key, stale);
+    cacheDb.close();
+    const origin = Promise.withResolvers<Awaited<ReturnType<Exec>>>();
+    const git = { ...doctorResult, notFound: false, path: "git" };
+    const timeout = { ...git, code: null, stdout: "", timedOut: true };
+    let probe = origin.promise;
+    const exec = vi.fn<Exec>(async (_, args) => {
+      if (args[2] === "rev-parse") return { ...git, stdout: path };
+      if (args[2] === "remote") return probe;
+      return { ...git, stdout: args.at(-1) === "HEAD" ? "feature" : "origin/release" };
+    });
+    vi.useFakeTimers();
+    const { app, wiring, services } = mountAfApi(
+      { home, db, projection, exec },
+      async ({ argv }) => {
+        if (argv.includes("--watch")) return new Promise<never>(() => {});
+        if (argv[0] === "doctor") return doctorResult;
+        return { ...doctorResult, stdout: JSON.stringify(board) };
+      },
+    );
+    const patch = (body: object) =>
+      app.request(`/api/projects/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    try {
+      const seq = services.store.headSeq();
+      wiring.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await (await app.request(`/api/projects/${id}`)).json()).toMatchObject({
+        defaultBranch: "feature",
+      });
+
+      const responded = vi.fn();
+      const pendingPatch = Promise.resolve(patch(settings));
+      void pendingPatch.then(responded);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(responded).not.toHaveBeenCalled();
+      expect(exec.mock.calls.filter(([, args]) => args[2] === "rev-parse")).toHaveLength(1);
+
+      origin.resolve(timeout);
+      const failed = await pendingPatch;
+      expect(failed.status).toBe(503);
+      expect(await failed.json()).toMatchObject({ error: { code: "project_git_unavailable" } });
+      expect(services.projects.list({ includeArchived: true })).toEqual([]);
+      expect(services.store.headSeq()).toBe(seq);
+      expect(projection.getMeta(key)).toBe(stale);
+
+      probe = Promise.resolve({ ...git, stdout: remoteUrl });
+      const saved = await patch(settings);
+      const expected = {
+        id,
+        kind: "github",
+        defaultBranch: branch,
+        github: { owner: "Owner", repo: "Repo", remoteUrl, defaultBranch: "release" },
+        ...settings,
+      };
+      expect(saved.status).toBe(200);
+      expect(await saved.json()).toMatchObject(expected);
+      expect(services.projects.list({ includeArchived: true })).toMatchObject([expected]);
+      expect(services.store.headSeq()).toBe(seq + 1);
+
+      probe = Promise.resolve(timeout);
+      exec.mockClear();
+      const changed = await patch({ name: "Updated project" });
+      expect(changed.status).toBe(200);
+      expect(await changed.json()).toMatchObject({ ...expected, name: "Updated project" });
+      const start = vi.spyOn(services.sessions, "start").mockImplementation(async (request) => {
+        expect(request.projectId).toBe(id);
+        expect(services.projects.get(id)).toMatchObject(expected);
+        return { status: "skipped" };
+      });
+      const session = await app.request("/api/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ projectId: id, provider: "fake", workspace: { mode: "worktree" } }),
+      });
+      expect(session.status).toBe(200);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(exec).not.toHaveBeenCalled();
+    } finally {
+      wiring.stop();
+      origin.resolve(timeout);
+      vi.useRealTimers();
+      projection.close();
+      db.close();
+      await removeTree(home);
+    }
+  },
+);
+
 it("rebuilds terminal-registered GitHub display from git and publishes it to snapshots", async () => {
   const home = mkdtempSync(join(tmpdir(), "codeden-af-project-display-"));
   const db = openDatabase(":memory:");

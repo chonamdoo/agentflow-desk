@@ -7,6 +7,7 @@ import type { afProjectView } from "../services/projects/af-projects";
 import type { RegisteredProjectGit } from "../services/projects/detect";
 import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
+import { computeAfInboxItems } from "./inbox";
 import { createAfInvoker, raceWithAbort } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
 import { createLiveAfLegacyGuard } from "./live-legacy-guard";
@@ -175,6 +176,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     if (projectionStatus() === "ready") await refreshProjectGit?.(project, true);
   };
   let lastSnapshotJson: string | undefined;
+  let lastCleanupFailedJson: string | undefined;
   let lastRebuildCount: number | undefined;
   let lastProjectionStatus: ReturnType<Projector["projectionStatus"]> = "pending";
   const projector: Projector | undefined = projectionDb
@@ -188,9 +190,17 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           const { rebuildCount } = projectionDb.getStats();
           const boardChanged = json !== lastSnapshotJson || status !== lastProjectionStatus;
           const projectionChanged = boardChanged || rebuildCount !== lastRebuildCount;
+          let cleanupFailedChanged = false;
           if (status === "ready") {
             if (boardChanged) callbacks.projectView(projectionDb).saveLinks();
             if (projectionChanged) lastDisplayJson = displayJson(projectionDb);
+            const cleanupFailedJson = JSON.stringify(
+              computeAfInboxItems(projectionDb)
+                .filter((item) => item.kind === "cleanup_failed")
+                .map((item) => item.id),
+            );
+            cleanupFailedChanged = cleanupFailedJson !== lastCleanupFailedJson;
+            lastCleanupFailedJson = cleanupFailedJson;
             refreshProjectDisplay();
             void containment
               .refresh(projectionDb)
@@ -199,7 +209,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
                 callbacks.log(`Failed to refresh containment display: ${errorMessage(error)}`),
               );
           }
-          if (!projectionChanged) return;
+          if (!projectionChanged && !cleanupFailedChanged) return;
           lastSnapshotJson = json;
           lastProjectionStatus = status;
           lastRebuildCount = rebuildCount;

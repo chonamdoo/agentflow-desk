@@ -14,6 +14,7 @@ import {
   resolveRekeyId,
 } from "../../events/project-rekey";
 import { EventStore } from "../../events/store";
+import { notFound, ServiceError } from "../errors";
 import { slugify } from "./project-service";
 
 export function afProjectDefaults(
@@ -174,9 +175,21 @@ export function afProjectView(
           ? [{ id: af.id, github: git.github ?? null, defaultBranch: git.defaultBranch ?? null }]
           : [];
       }),
-    projectForSession(af: ProjectionProjectRecord) {
+    projectForStorage(id: string, assertAllowed?: (path: string) => void) {
+      const af = byId.get(id);
+      if (!af) throw notFound(`No project ${id}`, "project_not_found");
+      assertAllowed?.(af.path);
+      const existing = storedForAf.get(af.id)?.project;
+      if (existing) return { project: { ...existing, path: af.path }, materialize: false };
       const git = cachedGit(af);
-      return git?.ready ? afProjectDefaults(af, stored, git) : undefined;
+      if (!git?.ready) {
+        throw new ServiceError(
+          503,
+          "project_git_unavailable",
+          "Project Git metadata is unavailable",
+        );
+      }
+      return { project: afProjectDefaults(af, stored, git), materialize: true };
     },
     publicProject,
     get(id: string) {

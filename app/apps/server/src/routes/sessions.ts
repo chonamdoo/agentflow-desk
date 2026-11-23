@@ -70,7 +70,7 @@ export function sessionRoutes(
           const af = view.projected(req.projectId);
           if (af) {
             projectPath = af.path;
-            const stored = view.storageProject(req.projectId);
+            const stored = view.storageProject(req.projectId) ?? view.storageProject(af.id);
             req.projectId = stored?.id ?? af.id;
             if (!stored) projectToMaterialize = af;
           } else {
@@ -88,23 +88,13 @@ export function sessionRoutes(
           if (joinTarget) afGuard.assertAfSessionLive(joinTarget, "messages");
         }
         if (projectToMaterialize) {
-          const id = projectToMaterialize.id;
           await prepareProjectGit?.(projectToMaterialize);
-          const view = projectView();
-          const current = view.projected(id);
-          if (current?.id !== id) throw notFound(`No project ${id}`, "project_not_found");
-          afGuard.assertCreateSessionAllowed(req, current.path);
-          const stored = view.storageProject(id);
-          if (stored) req.projectId = stored.id;
-          else {
-            const project = view.projectForSession(current);
-            if (!project) {
-              throw new ServiceError(
-                503,
-                "project_git_unavailable",
-                "Project Git metadata is unavailable",
-              );
-            }
+          const { project, materialize } = projectView().projectForStorage(
+            projectToMaterialize.id,
+            (path) => afGuard.assertCreateSessionAllowed(req, path),
+          );
+          req.projectId = project.id;
+          if (materialize) {
             s.store.append([{ type: "project.created", sessionId: null, payload: { project } }]);
           }
         }

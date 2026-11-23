@@ -16,6 +16,7 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { AppServices } from "../services/container";
+import { notFound } from "../services/errors";
 import { listFolderFiles } from "../services/files/session-files";
 import { afProjectView } from "../services/projects/af-projects";
 import { readProjectConfig } from "../services/projects/project-config";
@@ -37,6 +38,7 @@ export function projectRoutes(
   guard?: AfLegacyRouteGuard,
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined),
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void,
+  prepareProjectGit?: (project: ProjectionProjectRecord) => Promise<void>,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
   const view = () =>
@@ -80,19 +82,32 @@ export function projectRoutes(
     })
     .patch("/:id", jsonBody(UpdateProjectRequest), async (c) => {
       const patch = c.req.valid("json");
-      if (patch.execution) {
-        if (
-          patch.execution.backend === "docker" &&
-          !isAfdeskFeatureEnabled(s.flags, "dockerBackend")
-        ) {
-          return featureDisabledResponse(c, "dockerBackend", 409);
-        }
-        await s.sandboxes.assertUsable(s.projects.get(c.req.param("id")), patch.execution.backend);
+      if (
+        patch.execution?.backend === "docker" &&
+        !isAfdeskFeatureEnabled(s.flags, "dockerBackend")
+      ) {
+        return featureDisabledResponse(c, "dockerBackend", 409);
       }
       const id = c.req.param("id");
       const projects = view();
-      s.projects.update(projects.storageProject(id)?.id ?? id, patch);
-      return c.json(view().get(id) ?? s.projects.get(id));
+      const af = projects.projected(id);
+      const stored = projects.storageProject(id) ?? (af && projects.storageProject(af.id));
+      const projectToMaterialize = stored ? undefined : af;
+      if (projectToMaterialize) await prepareProjectGit?.(projectToMaterialize);
+      const projectForUpdate = () => {
+        const current = view();
+        if (projectToMaterialize) return current.projectForStorage(projectToMaterialize.id).project;
+        const existing =
+          current.storageProject(af?.id ?? id) ?? (stored && current.storageProject(stored.id));
+        if (!existing) throw notFound(`No project ${id}`, "project_not_found");
+        const projected = current.projected(existing.id);
+        return projected ? { ...existing, path: projected.path } : existing;
+      };
+      if (patch.execution) {
+        await s.sandboxes.assertUsable(projectForUpdate(), patch.execution.backend);
+      }
+      const updated = s.projects.update(projectForUpdate(), patch);
+      return c.json(view().get(af?.id ?? id) ?? updated);
     })
     .get("/:id/commands", queryOf(ProjectCommandsQuery), (c) =>
       c.json<SlashCommandList>(

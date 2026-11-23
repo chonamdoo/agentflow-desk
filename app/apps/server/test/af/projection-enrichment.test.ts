@@ -14,6 +14,104 @@ import { mountAfApi } from "../support/af-api";
 import { afAssemblyBoard } from "../support/af-assembly-board";
 import { removeTree } from "../support/remove-tree";
 
+it("resyncs an open inbox once when an unchanged aborting card passes 30 seconds", async () => {
+  const home = mkdtempSync(join(tmpdir(), "af-projection-cleanup-inbox-"));
+  const db = openDatabase(":memory:");
+  const projection = new ProjectionDb(":memory:");
+  const recovery = "af reconcile --run run-1";
+  const board = afAssemblyBoard(home);
+  const project = board.projects[0];
+  const card = project?.board.cards?.[0];
+  const run = project?.board.runs?.[0];
+  if (!card || !run) throw new Error("Expected card and run in assembly fixture");
+  card.card_state = "ABORTING";
+  run.card_state = "ABORTING";
+  run.desired = "aborted";
+  run.waiting_on = "none";
+  run.actions = [];
+  run.cleanup = { pending: ["workers"], recovery: [recovery] };
+  const stdout = JSON.stringify(board);
+  const ok = { code: 0, stdout: "", stderr: "", timedOut: false };
+  const invoke = vi.fn<AfInvokeFn>(async ({ argv }) => {
+    if (argv.includes("--watch")) return new Promise(() => {});
+    if (argv.includes("--board")) return { ...ok, stdout };
+    return ok;
+  });
+  const exec: Exec = async () => ({ ...ok, code: 128, notFound: false, path: "git" });
+  vi.useFakeTimers();
+  const { app, wiring, services, onProjectionUpdated } = mountAfApi(
+    { home, db, projection, exec },
+    invoke,
+  );
+  const seq = services.store.headSeq();
+  const hub = new WsHub(services.store, db.db, () => ({
+    runner: {
+      state: "disconnected",
+      runnerId: null,
+      version: null,
+      providers: [],
+      lastError: null,
+    },
+    runners: [],
+  }));
+  const readInbox = async () =>
+    Snapshot.parse(await (await app.request("/api/snapshot")).json()).inbox;
+  const sent: UiServerMessage[] = [];
+  const snapshots: Array<ReturnType<typeof readInbox>> = [];
+  const ws = {
+    readyState: 1,
+    send: (data: string) => {
+      const message = UiServerMessage.parse(JSON.parse(data));
+      sent.push(message);
+      if (message.type === "resync") snapshots.push(readInbox());
+    },
+    close: () => {},
+  } as unknown as WSContext;
+  try {
+    wiring.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const handlers = hub.handlers();
+    handlers.onOpen?.({} as never, ws);
+    handlers.onMessage?.(
+      { data: JSON.stringify({ type: "subscribe", fromSeq: seq }) } as never,
+      ws,
+    );
+    onProjectionUpdated.mockImplementation(() => hub.broadcastResync("projection_updated"));
+    expect(await readInbox()).toEqual([]);
+    sent.length = 0;
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(wiring.projector?.getStats().refreshCount).toBe(4);
+    expect(sent).toEqual([]);
+    expect(snapshots).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    const resync = { type: "resync", reason: "projection_updated", seq };
+    expect(wiring.projector?.getStats().refreshCount).toBe(5);
+    expect(sent).toEqual([resync]);
+    expect(snapshots).toHaveLength(1);
+    expect(await snapshots[0]).toMatchObject([
+      {
+        kind: "cleanup_failed",
+        body: recovery,
+        resolution: { af: { op: "reconcile", body: { project: "p1", run: "run-1" } } },
+      },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(wiring.projector?.getStats().refreshCount).toBe(7);
+    expect(sent).toEqual([resync]);
+    expect(services.store.headSeq()).toBe(seq);
+  } finally {
+    wiring.stop();
+    hub.close();
+    vi.useRealTimers();
+    projection.close();
+    db.close();
+    await removeTree(home);
+  }
+});
+
 it.each(["github", "origin", "doctor", "both"] as const)(
   "resyncs once when the periodic projector recovers %s on the same board",
   async (recovery) => {

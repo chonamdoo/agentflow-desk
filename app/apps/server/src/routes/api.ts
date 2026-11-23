@@ -173,7 +173,16 @@ export function createApi(ctx: ApiContext) {
         const snapshot = sessionSnapshot(s, c.req.param("id"), c.req.valid("query"));
         return c.json({ ...snapshot, session: projectView().publicSession(snapshot.session) });
       })
-      .route("/projects", projectRoutes(s, afGuard, getProjectionDb, ctx.refreshProjectDisplay))
+      .route(
+        "/projects",
+        projectRoutes(
+          s,
+          afGuard,
+          getProjectionDb,
+          ctx.refreshProjectDisplay,
+          ctx.prepareProjectGit,
+        ),
+      )
       .route("/execution", executionRoutes(s))
       .route("/projects", projectGithubRoutes(s))
       .route("/projects", projectFactoryRoutes(s))
