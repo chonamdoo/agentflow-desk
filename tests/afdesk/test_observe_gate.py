@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1116,6 +1118,59 @@ def test_wrapper_keeps_locked_tools(tmp_path: Path, mode: str):
     else:
         assert wrapper["mode"] == "enforce"
         assert receipt["provisioning"]["kind"] == "uv_lock"
+
+
+def test_observe_node_wrapper_keeps_locked_tools(tmp_path: Path):
+    af = harness.default_af_bin()
+    real_node = shutil.which("node")
+    assert real_node is not None
+    node_root = tmp_path / "node-tool"
+    node = node_root / "bin" / "node"
+    node.parent.mkdir(parents=True)
+    node.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "*/npm-cli.js)\n"
+        "  [ \"$2\" = ci ] || exit 99\n"
+        "  /bin/mkdir -p node_modules/.bin\n"
+        "  printf '#!/bin/sh\\nprintf locked-playwright\\n' > node_modules/.bin/playwright\n"
+        "  /bin/chmod +x node_modules/.bin/playwright\n"
+        "  ;;\n"
+        f"*) exec {shlex.quote(real_node)} \"$@\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    node.chmod(0o755)
+    npm_bin = node_root / "lib" / "node_modules" / "npm" / "bin"
+    npm_bin.mkdir(parents=True)
+    for cli in ("npm-cli.js", "npx-cli.js"):
+        (npm_bin / cli).touch()
+
+    gates = [{
+        "id": "unit",
+        "command": [
+            "node", "-e",
+            "require('node:child_process').execFileSync('playwright', {stdio: 'inherit'})",
+        ],
+        "mode": "observe",
+    }]
+    ctx, started, _ = _setup_run(
+        tmp_path, gates=gates,
+        gate_files={"package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"": {}}})},
+        binary=af, install_args=("--ci", "--toolchain", f"node={node}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert receipt["provisioning"]["kind"] == "none"
+    wrapper = receipt["gates"][0]
+    assert (wrapper["id"], wrapper["mode"], wrapper["outcome"]) == ("unit", "observe", "green")
+    assert wrapper["stdout"] == "locked-playwright"
+    assert wrapper["provisioning"]["kind"] == "npm_lock"
 
 
 @pytest.mark.parametrize("with_observe", [False, True])

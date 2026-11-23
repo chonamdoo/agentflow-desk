@@ -2460,9 +2460,9 @@ enum JunitFile {
     Oversized,
 }
 
-fn read_junit_file(path: &Path) -> JunitFile {
+fn read_junit_file(path: &Path, max_bytes: Option<u64>) -> JunitFile {
     use std::io::Read as _;
-    let file = match af_install::fsutil::open_nofollow(path) {
+    let mut file = match af_install::fsutil::open_nofollow(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return JunitFile::Missing,
         Err(_) => return JunitFile::Rejected,
@@ -2473,18 +2473,18 @@ fn read_junit_file(path: &Path) -> JunitFile {
     if !meta.is_file() {
         return JunitFile::Rejected;
     }
-    if meta.len() > JUNIT_MAX_BYTES {
+    if max_bytes.is_some_and(|limit| meta.len() > limit) {
         return JunitFile::Oversized;
     }
     let mut bytes = Vec::new();
-    if file
-        .take(JUNIT_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    let read = match max_bytes {
+        Some(limit) => file.take(limit + 1).read_to_end(&mut bytes),
+        None => file.read_to_end(&mut bytes),
+    };
+    if read.is_err() {
         return JunitFile::Rejected;
     }
-    if bytes.len() as u64 > JUNIT_MAX_BYTES {
+    if max_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
         return JunitFile::Oversized;
     }
     JunitFile::Bytes(bytes)
@@ -2620,7 +2620,8 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     }
     // The gate's own JUnit file, then (a Gradle test gate) the Gradle
     // `test-results` files (§32.x feat/1b-stack-verify).
-    let (own, own_rejected) = match read_junit_file(&junit_path) {
+    let junit_limit = (g.mode == GateMode::Observe).then_some(JUNIT_MAX_BYTES);
+    let (own, own_rejected) = match read_junit_file(&junit_path, junit_limit) {
         JunitFile::Missing => (None, false),
         JunitFile::Rejected => (None, true),
         JunitFile::Oversized => (Some(None), false),
@@ -2634,7 +2635,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         gradle_result_files(build).and_then(|files| {
             let mut cases = Vec::new();
             for file in &files {
-                let JunitFile::Bytes(bytes) = read_junit_file(file) else {
+                let JunitFile::Bytes(bytes) = read_junit_file(file, junit_limit) else {
                     return Err(());
                 };
                 cases.extend(junit::parse(&String::from_utf8_lossy(&bytes)).ok_or(())?);
@@ -5501,7 +5502,10 @@ fn is_python_stdlib(name: &str) -> bool {
     PYTHON_STDLIB.contains(&name)
 }
 
-fn is_node_builtin(spec: &str) -> bool {
+fn is_dependency_free_node_module(spec: &str) -> bool {
+    if matches!(spec, "child_process" | "node:child_process") {
+        return false;
+    }
     if let Some(rest) = spec.strip_prefix("node:") {
         let top = rest.split('/').next().unwrap_or("");
         return NODE_BUILTINS.contains(&top) || NODE_PREFIX_ONLY_BUILTINS.contains(&top);
@@ -6039,7 +6043,7 @@ fn node_source_needs_npm(source: &str) -> bool {
                 if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
                     return true;
                 }
-                if !is_node_builtin(spec) {
+                if !is_dependency_free_node_module(spec) {
                     return true;
                 }
                 idx += 3;
@@ -6057,13 +6061,13 @@ fn node_source_needs_npm(source: &str) -> bool {
                         if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
                             return true;
                         }
-                        if !is_node_builtin(spec) {
+                        if !is_dependency_free_node_module(spec) {
                             return true;
                         }
                         idx += 3;
                     }
                     Some(JsTok::Str(spec)) => {
-                        if !is_node_builtin(spec) {
+                        if !is_dependency_free_node_module(spec) {
                             return true;
                         }
                         idx += 1;
@@ -6080,7 +6084,7 @@ fn node_source_needs_npm(source: &str) -> bool {
                         let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
                             return true;
                         };
-                        if !is_node_builtin(spec) {
+                        if !is_dependency_free_node_module(spec) {
                             return true;
                         }
                         idx += 2;
@@ -6967,6 +6971,16 @@ mod k30_r4_tests {
         }
         for argv in [
             vec!["node", "-e", "require('playwright')"],
+            vec![
+                "node",
+                "-e",
+                "require('node:child_process').execFileSync('playwright')",
+            ],
+            vec![
+                "node",
+                "-e",
+                "import { execFileSync } from 'child_process'; execFileSync('playwright')",
+            ],
             vec!["node", "-e", "require('./local')"],
             vec!["node", "-e", "require('test')"],
             vec!["node", "-e", "import { test } from 'vitest'"],
@@ -7068,24 +7082,24 @@ mod k30_r4_tests {
         fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(
-            read_junit_file(&dir.join("missing.xml")),
+            read_junit_file(&dir.join("missing.xml"), None),
             JunitFile::Missing
         );
 
         let regular = dir.join("ok.xml");
         fs::write(&regular, b"<testsuite tests=\"1\"/>").unwrap();
         assert_eq!(
-            read_junit_file(&regular),
+            read_junit_file(&regular, None),
             JunitFile::Bytes(b"<testsuite tests=\"1\"/>".to_vec())
         );
 
         let link = dir.join("link.xml");
         std::os::unix::fs::symlink(&regular, &link).unwrap();
-        assert_eq!(read_junit_file(&link), JunitFile::Rejected);
+        assert_eq!(read_junit_file(&link, None), JunitFile::Rejected);
 
         let subdir = dir.join("subdir");
         fs::create_dir(&subdir).unwrap();
-        assert_eq!(read_junit_file(&subdir), JunitFile::Rejected);
+        assert_eq!(read_junit_file(&subdir, None), JunitFile::Rejected);
 
         let fifo = dir.join("pipe.xml");
         let mkfifo = std::process::Command::new("mkfifo")
@@ -7093,7 +7107,22 @@ mod k30_r4_tests {
             .output()
             .unwrap();
         assert!(mkfifo.status.success(), "{mkfifo:?}");
-        assert_eq!(read_junit_file(&fifo), JunitFile::Rejected);
+        assert_eq!(read_junit_file(&fifo, None), JunitFile::Rejected);
+        assert_eq!(
+            read_junit_file(&fifo, Some(JUNIT_MAX_BYTES)),
+            JunitFile::Rejected
+        );
+
+        let mut large = vec![b' '; JUNIT_MAX_BYTES as usize];
+        large.extend_from_slice(b"<testsuite tests=\"1\"/>");
+        fs::write(&regular, &large).unwrap();
+        assert_eq!(
+            read_junit_file(&regular, Some(JUNIT_MAX_BYTES)),
+            JunitFile::Oversized
+        );
+        assert!(
+            matches!(read_junit_file(&regular, None), JunitFile::Bytes(bytes) if bytes == large)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
