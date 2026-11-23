@@ -182,6 +182,7 @@ export function createGithubEnv(opts: GithubEnvOptions = {}): GithubEnv {
     inbox,
     exec,
     secrets,
+    afGlobalCwd: dir,
     invoker: async ({ argv }) => ({
       code: 0,
       stdout: JSON.stringify(

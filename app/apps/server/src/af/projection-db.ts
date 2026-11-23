@@ -214,8 +214,17 @@ export class SnapshotValidationError extends Error {
   readonly projectErrors: string[];
   readonly committedSnapshot: AfBoardAllSnapshot;
 
-  constructor(projectErrors: string[], committedSnapshot: AfBoardAllSnapshot) {
-    super(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
+  constructor(
+    projectErrors: string[],
+    committedSnapshot: AfBoardAllSnapshot,
+    metadataError?: unknown,
+  ) {
+    const issues: string[] = [];
+    if (projectErrors.length > 0)
+      issues.push(`Invalid snapshot project entries: ${projectErrors.join("; ")}`);
+    if (metadataError !== undefined)
+      issues.push(`Could not write shared snapshot metadata: ${String(metadataError)}`);
+    super(issues.join("; "), { cause: metadataError });
     this.name = "SnapshotValidationError";
     this.projectErrors = projectErrors;
     this.committedSnapshot = committedSnapshot;
@@ -630,7 +639,7 @@ export class ProjectionDb {
 
     this.snapshotCoverage = new Set();
     this.registeredProjectIds = null;
-    const { committedEntries, writeErrors } = this.withRecovery(() => {
+    const { committedEntries, writeErrors, metadataError } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
       for (const entry of validEntries) {
@@ -651,31 +660,40 @@ export class ProjectionDb {
         }
       }
 
-      runInTransaction(this.client, () => {
-        if (registryComplete) this.pruneUnregisteredProjects(activeIds);
+      let metadataError: unknown;
+      try {
+        runInTransaction(this.client, () => {
+          if (registryComplete) this.pruneUnregisteredProjects(activeIds);
 
-        const upsertMeta = this.client.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)");
-        upsertMeta.run("board_schema", snapshot.schema);
-        upsertMeta.run("state_root", snapshot.state_root ?? "");
-        upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
-        upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
-      });
-      return { committedEntries: attemptCommitted, writeErrors: attemptErrors };
+          const upsertMeta = this.client.prepare(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+          );
+          upsertMeta.run("board_schema", snapshot.schema);
+          upsertMeta.run("state_root", snapshot.state_root ?? "");
+          upsertMeta.run("global_json", JSON.stringify(snapshot.global ?? null));
+          upsertMeta.run("self_json", JSON.stringify(snapshot.self ?? null));
+        });
+      } catch (err) {
+        if (!isConstraintError(err)) throw err;
+        metadataError = err;
+      }
+      return { committedEntries: attemptCommitted, writeErrors: attemptErrors, metadataError };
     });
 
     const allErrors = [...validationErrors, ...writeErrors];
     this.snapshotCoverage = new Set(
       committedEntries.map(({ id }) => id).filter((id) => !duplicateIds.has(id)),
     );
-    this.registeredProjectIds = registryComplete ? activeIds : null;
+    this.registeredProjectIds = registryComplete && metadataError === undefined ? activeIds : null;
+    if (metadataError !== undefined && this.snapshotCoverage.size === 0) throw metadataError;
     this.notifyChange();
 
-    if (allErrors.length > 0) {
-      const committedSnapshot: AfBoardAllSnapshot = {
-        ...snapshot,
-        projects: committedEntries,
-      };
-      throw new SnapshotValidationError(allErrors, committedSnapshot);
+    if (allErrors.length > 0 || metadataError !== undefined) {
+      const committedSnapshot: AfBoardAllSnapshot =
+        metadataError === undefined
+          ? { ...snapshot, projects: committedEntries }
+          : { schema: snapshot.schema, projects: committedEntries };
+      throw new SnapshotValidationError(allErrors, committedSnapshot, metadataError);
     }
   }
 

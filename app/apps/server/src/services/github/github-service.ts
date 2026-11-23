@@ -61,6 +61,7 @@ export interface GithubServiceDeps extends RunnerDeps {
   exec: Exec;
   secrets: SecretStore;
   invoker: AfInvokerLike;
+  afGlobalCwd: string;
   /** CodeDen's data directory: its credential files are never attached as evidence (§15). */
   home?: string;
   /** Brokers push credentials for runners that don't share this disk (§9.2). */
@@ -289,7 +290,11 @@ export class GithubService {
     const project = this.githubProject(projectId);
     const { github: repo } = project;
     const res = await this.client.run(async (octokit) => {
-      await assertGenericPrMergeAllowed(this.deps.invoker, project.path, { ...repo, number });
+      await assertGenericPrMergeAllowed(
+        this.deps.invoker,
+        { globalCwd: this.deps.afGlobalCwd, checkout: project.path },
+        { ...repo, number },
+      );
       const target = { owner: repo.owner, repo: repo.repo, pull_number: number };
       const { data } = await octokit.rest.pulls.get(target);
       const headSha = requireGenericPrHeadSha(data?.head);

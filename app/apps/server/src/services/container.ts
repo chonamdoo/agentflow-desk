@@ -352,6 +352,7 @@ export function createServices(opts: ServicesOptions): AppServices {
   });
   const defaultInvoker = createAfInvoker({ home: opts.paths.home, userHome });
   const invoker = opts.invoker ?? defaultInvoker;
+  const afGlobalCwd = opts.enableAfRuntime ? userHome : opts.paths.home;
   const github = new GithubService({
     db: opts.db,
     store: opts.store,
@@ -364,6 +365,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     exec,
     secrets: opts.secrets,
     invoker,
+    afGlobalCwd,
     home: opts.paths.home,
     git: gitBroker,
     ...opts.github,
@@ -478,7 +480,7 @@ export function createServices(opts: ServicesOptions): AppServices {
   const projector = new Projector({
     db: projectionDb,
     invoke: (call) => invoke({ ...call, signal: call.signal ?? projectionShutdown.signal }),
-    cwd: opts.enableAfRuntime ? userHome : opts.paths.home,
+    cwd: afGlobalCwd,
     onError: (error) => opts.log?.(`AF board refresh failed: ${String(error)}`),
   });
   const prObserver =

@@ -1,15 +1,28 @@
+import { lstat } from "node:fs/promises";
 import { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
 import { parsePrUrl } from "./pr-observer-github";
 import type { AfInvokerLike } from "./routes-table";
 
 const PrBoard = z.object({
+  schema: z.literal("af-board/1").optional(),
   prs: z.array(z.object({ url: z.string(), number: z.number().int().positive().optional() })),
+  error: z.never().optional(),
 });
 const ProjectBoard = PrBoard.extend({ schema: z.literal("af-board/1") });
 const AllBoards = z.object({
   schema: z.literal("af-board/1"),
-  projects: z.array(z.object({ board: PrBoard })),
+  error: z.never().optional(),
+  projects: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        path: z.string().min(1),
+        board: PrBoard,
+        error: z.never().optional(),
+      }),
+    )
+    .refine((projects) => new Set(projects.map(({ id }) => id)).size === projects.length),
 });
 const RunId = z.uuidv7();
 const PrHead = z.object({
@@ -53,17 +66,34 @@ async function readBoard(invoker: AfInvokerLike, cwd: string, argv: string[]): P
   return JSON.parse(result.stdout) as unknown;
 }
 
+async function checkoutPresent(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export async function assertGenericPrMergeAllowed(
   invoker: AfInvokerLike,
-  cwd: string,
+  paths: { globalCwd: string; checkout: string },
   target: PrIdentity,
 ): Promise<void> {
   let owned: boolean;
   try {
-    const all = AllBoards.parse(await readBoard(invoker, cwd, ["status", "--all", "--board"]));
+    const { globalCwd, checkout } = paths;
+    const all = AllBoards.parse(
+      await readBoard(invoker, globalCwd, ["status", "--all", "--board"]),
+    );
     owned =
       all.projects.some(({ board }) => containsPr(board, target)) ||
-      containsPr(ProjectBoard.parse(await readBoard(invoker, cwd, ["status", "--board"])), target);
+      ((await checkoutPresent(checkout)) &&
+        containsPr(
+          ProjectBoard.parse(await readBoard(invoker, checkout, ["status", "--board"])),
+          target,
+        ));
   } catch {
     throw new ServiceError(
       503,

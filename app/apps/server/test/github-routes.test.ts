@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -208,6 +208,116 @@ describe("github routes", () => {
     expect((await api("POST", "/prs/not-an-id/merge", {})).body).toMatchObject({
       error: { code: "invalid_pr_id" },
     });
+  });
+
+  it.each([
+    ["ordinary with observed SHA", 200, null],
+    ["ordinary with supplied SHA", 200, null],
+    ["reserved GitHub head", 409, "af_pr_merge_required"],
+    ["recorded PR", 409, "af_pr_merge_required"],
+    ["global read failure", 503, "af_pr_ownership_unavailable"],
+    ["malformed global board", 503, "af_pr_ownership_unavailable"],
+    ["unresolved registration", 503, "af_pr_ownership_unavailable"],
+    ["registration with an incomplete board", 503, "af_pr_ownership_unavailable"],
+    ["incompatible project board schema", 503, "af_pr_ownership_unavailable"],
+    ["invalid PR identity", 503, "af_pr_ownership_unavailable"],
+  ])("handles %s after the checkout disappears", async (scenario, status, errorCode) => {
+    const path = repo(`missing-${scenario}`, "https://github.com/acme/widgets.git");
+    const { project } = CreateProjectResponse.parse(
+      (await api("POST", "/projects", { source: { type: "local", path } })).body,
+    );
+    expect(project.kind).toBe("github");
+    renameSync(path, `${path}-moved`);
+    expect(existsSync(path)).toBe(false);
+
+    const sha = "b".repeat(40);
+    const pr = gh.addPr(
+      scenario === "reserved GitHub head" ? "af/019abcde-1234-789a-8bcd-0123456789ab" : "feature",
+      {},
+      { headSha: sha },
+    );
+    const remotePath = `/repos/acme/widgets/pulls/${pr.number}`;
+    const recorded = {
+      run: "run-1",
+      sha,
+      url: `https://github.com/acme/widgets/pull/${pr.number}`,
+      merged: false,
+    };
+    const readGlobalBoard = () => {
+      if (scenario === "global read failure") {
+        return { code: 1, stdout: "", stderr: "unavailable", timedOut: false };
+      }
+      if (scenario === "malformed global board") return afStatus({ schema: "af-board/1" });
+      if (scenario === "unresolved registration") {
+        return afStatus({
+          schema: "af-board/1",
+          projects: [{ id: "unresolved", path, error: "checkout unavailable" }],
+        });
+      }
+      if (scenario === "registration with an incomplete board") {
+        return afStatus({
+          schema: "af-board/1",
+          projects: [{ id: "unresolved", path, board: { prs: [], error: "ledger unreadable" } }],
+        });
+      }
+      if (scenario === "incompatible project board schema") {
+        return afStatus({
+          schema: "af-board/1",
+          projects: [{ id: "af-project", path, board: { schema: "af-board/2", prs: [] } }],
+        });
+      }
+      if (scenario === "invalid PR identity") {
+        return allAfStatus([{ ...recorded, number: pr.number + 1 }]);
+      }
+      return allAfStatus(scenario === "recorded PR" ? [recorded] : []);
+    };
+    const invocationsBefore = invoker.mock.calls.length;
+    invoker.mockImplementationOnce(async (call) => {
+      expect(statSync(call.cwd).isDirectory()).toBe(true);
+      return readGlobalBoard();
+    });
+    const requestsBefore = gh.requests.length;
+    const res = await api(
+      "POST",
+      `/prs/${encodeURIComponent(`${project.id}:${pr.number}`)}/merge`,
+      {
+        method: "rebase",
+        ...(scenario === "ordinary with supplied SHA" ? { sha } : {}),
+        commitTitle: "Supplied title",
+        commitMessage: "Supplied message",
+      },
+    );
+
+    expect(res.status).toBe(status);
+    expect(invoker.mock.calls.slice(invocationsBefore)).toEqual([
+      [{ argv: ["status", "--all", "--board"], kind: "read", cwd: join(home, "data") }],
+    ]);
+    const requests = gh.requests.slice(requestsBefore);
+    if (errorCode) {
+      expect(res.body).toMatchObject({ error: { code: errorCode } });
+      expect(requests).toEqual(
+        scenario === "reserved GitHub head"
+          ? [expect.objectContaining({ method: "GET", path: remotePath })]
+          : [],
+      );
+      expect(pr.pr?.merged).toBe(false);
+    } else {
+      expect(res.body).toEqual({ merged: true, sha: "merge-sha" });
+      expect(requests.slice(0, 2)).toEqual([
+        expect.objectContaining({ method: "GET", path: remotePath }),
+        expect.objectContaining({
+          method: "PUT",
+          path: `${remotePath}/merge`,
+          body: {
+            merge_method: "rebase",
+            sha,
+            commit_title: "Supplied title",
+            commit_message: "Supplied message",
+          },
+        }),
+      ]);
+      expect(pr.pr?.merged).toBe(true);
+    }
   });
 
   it("rejects an AF PR already on GitHub before pr.opened is recorded", async () => {
