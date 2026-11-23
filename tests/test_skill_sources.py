@@ -754,7 +754,6 @@ def _net_children_env_keys(af_bin: Path, tmp_path: Path, caller: dict[str, str])
 NET_CALLER = {
     **{k: f"val-{k}" for k in NET_ENV},
     **NET_LEAKS,
-    "HOME": "/nonexistent-home",
 }
 
 
@@ -801,5 +800,6 @@ def test_xdg_config_and_home_git_files_do_not_override_isolated_skill_fetch(af_b
     added = _json(
         _skill(rp, "source", "add", "sec", "--kind", "git", "--url", f"file://{upstream}", "--ref", "main", env=env)
     )
-    assert added["source"]["id"] == "sec"
+    assert added["ops"][0]["id"] == "sec"
+    assert added["source"]["ref"] == "main"
     assert "sec-review" in {s["name"] for s in _json(_skill(rp, "search", "--json", env=env))["results"]}
