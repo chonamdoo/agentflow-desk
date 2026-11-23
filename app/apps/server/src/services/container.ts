@@ -253,7 +253,12 @@ export function createServices(opts: ServicesOptions): AppServices {
           const pdb =
             typeof opts.projectionDb === "function" ? opts.projectionDb() : opts.projectionDb;
           if (!pdb) return target.get(id);
-          const view = afProjectView(target.list({ includeArchived: true }), pdb, opts.db);
+          const view = afProjectView(
+            target.list({ includeArchived: true }),
+            pdb,
+            opts.db,
+            opts.store,
+          );
           const af = view.projected(id);
           if (!af) return target.get(id);
           const stored = view.storageProject(id);

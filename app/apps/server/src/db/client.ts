@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { migrate } from "drizzle-orm/node-sqlite/migrator";
+import { migrateLegacyAfProjectBindings } from "../events/project-rekey";
+import { EventStore } from "../events/store";
 import * as schema from "./schema";
 
 export type Db = ReturnType<typeof createDrizzle>;
@@ -43,6 +45,7 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
   client.exec("PRAGMA busy_timeout = 5000;");
   const db = createDrizzle(client);
   migrate(db, { migrationsFolder: findMigrationsDir(migrationsDir) });
+  migrateLegacyAfProjectBindings(db, new EventStore(db));
   return {
     db,
     client,

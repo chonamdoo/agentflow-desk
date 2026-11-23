@@ -109,7 +109,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const af = wireAfServer(opts, paths.home, {
     log,
     projectView: (projection) =>
-      afProjectView(services.projects.list({ includeArchived: true }), projection, database.db),
+      afProjectView(
+        services.projects.list({ includeArchived: true }),
+        projection,
+        database.db,
+        store,
+      ),
     onProjectionUpdated: () => hub.broadcastResync("projection_updated"),
     workerIsActive: (session) => runnerHasLiveAfWorker(runners.forSession(session.id), session.id),
   });

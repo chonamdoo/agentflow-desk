@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
@@ -104,7 +105,7 @@ describe("AgentFlow UI operations", () => {
           },
           { status: 504 },
         ),
-      "af start timed out",
+      "af start timed out (exit 124)",
     ],
     ["missing receipt on HTTP 200", () => Response.json(cliSuccess), missingReceipt],
   ] as const)(
@@ -284,6 +285,139 @@ describe("AgentFlow UI operations", () => {
         choice: "Yes",
         choice_key: expect.stringContaining("yes-original"),
       });
+    },
+  );
+
+  it.each([
+    {
+      label: "non-zero exit 502",
+      status: 502,
+      body: {
+        error: { code: "af_start_failed", message: "af start failed (exit 2): af: on_hold" },
+        code: 2,
+        stdout: "",
+        stderr: "af: on_hold\n",
+        timedOut: false,
+      },
+      expectedCode: "af_start_failed",
+      expectedExitCode: 2,
+      expectedTimedOut: false,
+      expectedStderr: "af: on_hold\n",
+      expectedParts: ["exit 2", "af: on_hold"],
+    },
+    {
+      label: "timeout 504 with exit 143 and stderr",
+      status: 504,
+      body: {
+        error: {
+          code: "af_start_timeout",
+          message: "af start timed out (exit 143): lock wait timed out",
+        },
+        code: 143,
+        stdout: "",
+        stderr: "lock wait timed out\n",
+        timedOut: true,
+      },
+      expectedCode: "af_start_timeout",
+      expectedExitCode: 143,
+      expectedTimedOut: true,
+      expectedStderr: "lock wait timed out\n",
+      expectedParts: ["143", "lock wait timed out"],
+    },
+    {
+      label: "timeout 504 with minimal error message still preserves exit 143 and stderr",
+      status: 504,
+      body: {
+        error: { code: "af_start_timeout", message: "af start timed out" },
+        code: 143,
+        stdout: "",
+        stderr: "lock wait timed out\n",
+        timedOut: true,
+      },
+      expectedCode: "af_start_timeout",
+      expectedExitCode: 143,
+      expectedTimedOut: true,
+      expectedStderr: "lock wait timed out\n",
+      expectedParts: ["143", "lock wait timed out"],
+    },
+    {
+      label: "exit 0 missing confirmation line 502 with stderr",
+      status: 502,
+      body: {
+        error: {
+          code: "invalid_start_response",
+          message: "af start did not confirm the requested run (exit 0): missing receipt detail",
+        },
+        code: 0,
+        stdout: "diagnostic\n",
+        stderr: "missing receipt detail\n",
+        timedOut: false,
+      },
+      expectedCode: "invalid_start_response",
+      expectedExitCode: 0,
+      expectedTimedOut: false,
+      expectedStderr: "missing receipt detail\n",
+      expectedParts: ["exit 0", "missing receipt detail"],
+    },
+    {
+      label:
+        "exit 0 missing confirmation line 502 with minimal error message preserves exit 0 and stderr",
+      status: 502,
+      body: {
+        error: {
+          code: "invalid_start_response",
+          message: "af start did not confirm the requested run",
+        },
+        code: 0,
+        stdout: "diagnostic\n",
+        stderr: "missing receipt detail\n",
+        timedOut: false,
+      },
+      expectedCode: "invalid_start_response",
+      expectedExitCode: 0,
+      expectedTimedOut: false,
+      expectedStderr: "missing receipt detail\n",
+      expectedParts: ["exit 0", "missing receipt detail"],
+    },
+  ])(
+    "preserves exitCode, stderr, and timedOut in ApiRequestError for /af/start $label",
+    async ({
+      status,
+      body,
+      expectedCode,
+      expectedExitCode,
+      expectedTimedOut,
+      expectedStderr,
+      expectedParts,
+    }) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => Response.json(body, { status })),
+      );
+      const fetcher = createFetcher("http://desk", () => {});
+      const client = createHttpClient("http://desk");
+
+      for (const invoke of [
+        () => fetcher.post("/af/start", { project }),
+        () => client.afOp("start", { project }),
+      ]) {
+        let caught: unknown;
+        try {
+          await invoke();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ApiRequestError);
+        const apiErr = caught as ApiRequestError;
+        expect(apiErr.status).toBe(status);
+        expect(apiErr.code).toBe(expectedCode);
+        expect(apiErr.exitCode).toBe(expectedExitCode);
+        expect(apiErr.timedOut).toBe(expectedTimedOut);
+        expect(apiErr.stderr).toBe(expectedStderr);
+        for (const part of expectedParts) {
+          expect(apiErr.message).toContain(part);
+        }
+      }
     },
   );
 });

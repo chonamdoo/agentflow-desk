@@ -27,6 +27,11 @@ export function useArchivedSessions(projectId: string) {
  * reloads when a session in it changes or another one is archived.
  */
 export function syncSessionQueries(queryClient: QueryClient, env: EventEnvelope): void {
+  if (env.type === "project.rekeyed") {
+    void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.fromId) });
+    void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.toId) });
+    return;
+  }
   if (env.type !== "session.created" && env.type !== "session.updated") return;
   const { session } = env.payload;
   const record = sessionRecordKey(session.id);

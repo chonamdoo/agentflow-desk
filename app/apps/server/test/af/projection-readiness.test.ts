@@ -54,7 +54,7 @@ function mount(invoke: AfInvokeFn, resolveStateRoot = async () => join(home, "ma
     {
       log,
       projectView: (current) =>
-        afProjectView(services.projects.list({ includeArchived: true }), current, db.db),
+        afProjectView(services.projects.list({ includeArchived: true }), current, db.db, store),
       onProjectionUpdated: () => {},
       workerIsActive: async () => false,
     },
@@ -348,4 +348,143 @@ it("fails closed on WORKING runs missing a valid absolute worktree and blocks on
   } finally {
     directDb.close();
   }
+});
+
+it("keeps initial projectionDb uninitialized when a valid project is mixed with an invalid WORKING run", async () => {
+  const validPath = join(home, "valid-repo");
+  const invalidPath = join(home, "invalid-repo");
+  const validWorktree = join(home, "wt", "run-valid-2");
+  const outsidePath = join(home, "outside-mixed");
+  const makeMixedBoard = (invalidWt: unknown): AfBoardAllSnapshot => ({
+    schema: "af-board/1",
+    state_root: join(home, "machine"),
+    projects: [
+      {
+        id: "project-valid",
+        path: validPath,
+        board: { cards: [], runs: [] },
+      },
+      {
+        id: "project-invalid",
+        path: invalidPath,
+        board: {
+          cards: [],
+          runs: [
+            {
+              run: "run-bad",
+              desired: "live",
+              card_state: "WORKING",
+              intent_pending: false,
+              origin: null,
+              request_id: null,
+              attempt: null,
+              waiting_on: "none",
+              lock: { held: false },
+              scope: { frozen: false, leaves: [] },
+              cleanup: { pending: [], recovery: [] },
+              ...(invalidWt === undefined ? {} : { worktree: invalidWt as string }),
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  let currentBoard = makeMixedBoard(undefined);
+  const invokeCalls: string[][] = [];
+  const { app, wiring, services } = mount(async (call) => {
+    invokeCalls.push(call.argv);
+    if (call.argv.includes("--board")) return boardResult(currentBoard);
+    if (call.argv[0] === "hold")
+      return { code: 0, stdout: '{"ok":true}\n', stderr: "", timedOut: false };
+    return new Promise(() => {});
+  });
+  app.notFound((c) => c.body(null, 204));
+  const start = vi.spyOn(services.sessions, "start").mockResolvedValue({ status: "skipped" });
+
+  wiring.start();
+  await wiring.projector?.refresh();
+
+  for (const invalidWt of [undefined, null, "relative/wt"]) {
+    currentBoard = makeMixedBoard(invalidWt);
+    await wiring.projector?.refresh();
+    expect(projection.isInitialized()).toBe(false);
+    expect(wiring.projector?.isWorktreeProjectionReady()).toBe(false);
+
+    const projectsRes = await app.request("/api/projects");
+    expect(projectsRes.status).toBe(200);
+    expect(await projectsRes.json()).toEqual([]);
+
+    const snapshotRes = await app.request("/api/snapshot");
+    expect(snapshotRes.status).toBe(200);
+    const snapJson = (await snapshotRes.json()) as { projects: unknown[]; af?: unknown };
+    expect(snapJson.projects).toEqual([]);
+    expect(snapJson.af).toBeUndefined();
+
+    const afStateRes = await app.request("/api/af/state");
+    expect(afStateRes.status).toBe(200);
+    expect(await afStateRes.json()).toMatchObject({ projects: [], cards: [], runs: [] });
+
+    const holdCallsBefore = invokeCalls.filter((argv) => argv[0] === "hold").length;
+    const holdRes = await app.request("/api/af/hold", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ project: "project-valid", mode: "pause" }),
+    });
+    expect(holdRes.status).toBe(503);
+    expect(await holdRes.json()).toMatchObject({ error: { code: "projection_unavailable" } });
+    expect(invokeCalls.filter((argv) => argv[0] === "hold").length).toBe(holdCallsBefore);
+
+    const sessRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: null, workspace: { path: outsidePath } }),
+    });
+    expect(sessRes.status).toBe(503);
+    expect(await sessRes.json()).toMatchObject({ error: { code: "projection_unavailable" } });
+
+    const ptyRes = await app.request(
+      `/ws/pty?ptyId=pty-mixed&cwd=${encodeURIComponent(outsidePath)}`,
+    );
+    expect(ptyRes.status).toBe(503);
+    expect(await ptyRes.json()).toMatchObject({ error: { code: "projection_unavailable" } });
+    expect(start).not.toHaveBeenCalled();
+  }
+
+  currentBoard = makeMixedBoard(validWorktree);
+  await wiring.projector?.refresh();
+  expect(projection.isInitialized()).toBe(true);
+  expect(wiring.projector?.isWorktreeProjectionReady()).toBe(true);
+
+  const readyProjectsRes = await app.request("/api/projects");
+  expect(readyProjectsRes.status).toBe(200);
+  expect(((await readyProjectsRes.json()) as Array<{ id: string }>).map((p) => p.id)).toEqual([
+    "project-valid",
+    "project-invalid",
+  ]);
+
+  const readyHold = await app.request("/api/af/hold", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ project: "project-valid", mode: "pause" }),
+  });
+  expect(readyHold.status).toBe(200);
+
+  const blockedSess = await app.request("/api/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ projectId: null, workspace: { path: validWorktree } }),
+  });
+  expect(blockedSess.status).toBe(409);
+  expect(await blockedSess.json()).toMatchObject({ error: { code: "af_worktree_forbidden" } });
+
+  const allowedSess = await app.request("/api/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ projectId: null, workspace: { path: outsidePath } }),
+  });
+  expect(allowedSess.status).toBe(200);
+  expect(
+    (await app.request(`/ws/pty?ptyId=pty-mixed&cwd=${encodeURIComponent(outsidePath)}`)).status,
+  ).toBe(204);
 });

@@ -19,6 +19,7 @@ import { applyOrchestrationProjection } from "../services/orchestration/projecti
 import { indexUnfinishedItems } from "../services/search/index-writer";
 import type { StoredStartMeta } from "../services/sessions/repo";
 import { applyUsageReport } from "../services/usage/ledger";
+import { canonicalizeProjectInTx } from "./project-rekey";
 import { applyMutations, DbProjectionReader, derivedEvents, type Tx } from "./projection-db";
 import { reduceAgentEvent } from "./reducer/agent";
 import { applyRunnerProjection } from "./runner-projection";
@@ -56,6 +57,9 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
         .set({ archivedAt: e.ts, updatedAt: e.ts })
         .where(eq(projects.id, e.payload.projectId))
         .run();
+      return [];
+    case "project.rekeyed":
+      canonicalizeProjectInTx(tx, e.payload.fromId, e.payload.toId, e.payload.path, e.ts);
       return [];
     case "projects.reordered":
       e.payload.projectIds.forEach((id, index) => {

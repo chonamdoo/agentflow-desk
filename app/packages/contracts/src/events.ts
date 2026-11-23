@@ -78,6 +78,14 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("project.created", z.object({ project: Project })),
   globalEvent("project.updated", z.object({ project: Project })),
   globalEvent("project.archived", z.object({ projectId: Id })),
+  globalEvent(
+    "project.rekeyed",
+    z.object({
+      fromId: Id,
+      toId: Id,
+      path: z.string().min(1).optional(),
+    }),
+  ),
   /**
    * The user rearranged the project list (§13). `projectIds` is every non-archived project in
    * its new order; each one's `sortOrder` becomes its index. Archived projects keep theirs.

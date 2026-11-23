@@ -42,6 +42,7 @@ export function projectRoutes(
       s.projects.list({ includeArchived: true }),
       typeof projectionDb === "function" ? projectionDb() : projectionDb,
       s.db,
+      s.store,
     );
   return new Hono()
     .get("/", queryOf(z.object({ archived: z.enum(["true", "false"]).optional() })), (c) => {

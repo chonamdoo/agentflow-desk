@@ -86,6 +86,9 @@ async function resolveProjectTarget(
   if (typeof project !== "string" || project.length === 0) {
     throw badRequest("Missing project");
   }
+  if (deps.projection.isReady && !(await deps.projection.isReady())) {
+    throw new ServiceError(503, "projection_unavailable", "af board projection is unavailable");
+  }
   const projects = await deps.projection.getProjects();
   const matched =
     projects.find((item) => item.id === project) ??
@@ -176,10 +179,16 @@ function invokeUntilRequestedLine(
         if (!httpSettled) {
           httpSettled = true;
           if (result.timedOut) {
+            const detail = (result.stderr || result.stdout).trim();
             resolve({
               status: 504,
               body: {
-                error: { code: "af_start_timeout", message: "af start timed out" },
+                error: {
+                  code: "af_start_timeout",
+                  message: detail
+                    ? `af start timed out (exit ${result.code}): ${detail}`
+                    : `af start timed out (exit ${result.code})`,
+                },
                 code: result.code,
                 stdout: result.stdout,
                 stderr: result.stderr,
@@ -214,12 +223,15 @@ function invokeUntilRequestedLine(
               return;
             }
           }
+          const detail = result.stderr.trim();
           resolve({
             status: 502,
             body: {
               error: {
                 code: "invalid_start_response",
-                message: "af start did not confirm the requested run",
+                message: detail
+                  ? `af start did not confirm the requested run (exit ${result.code}): ${detail}`
+                  : `af start did not confirm the requested run (exit ${result.code})`,
               },
               code: result.code,
               stdout: result.stdout,

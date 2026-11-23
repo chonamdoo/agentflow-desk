@@ -193,6 +193,16 @@ describe("persisted events", () => {
         sessionId: null,
         payload: { project: { ...sampleProject, pinned: true, sortOrder: 3 } },
       },
+      {
+        type: "project.rekeyed",
+        sessionId: null,
+        payload: { fromId: "legacy-id", toId: "af-a", path: "/repos/a" },
+      },
+      {
+        type: "project.rekeyed",
+        sessionId: null,
+        payload: { fromId: "legacy-id", toId: "af-a" },
+      },
       { type: "projects.reordered", sessionId: null, payload: { projectIds: ["p2", "p1"] } },
       { type: "session.created", sessionId: "s1", payload: { session: sampleSession } },
       { type: "inbox.created", sessionId: "s1", payload: { item: sampleInboxItem } },

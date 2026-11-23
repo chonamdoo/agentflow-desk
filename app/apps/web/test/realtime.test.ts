@@ -11,6 +11,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
+import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
 
 let stop: (() => void) | undefined;
@@ -459,6 +460,103 @@ describe("realtime runner status", () => {
     } finally {
       stop?.();
       vi.useRealTimers();
+    }
+  });
+
+  it("ignores stale project events matching old path and rekeys project references cleanly", async () => {
+    const { snapshot } = await liveClient();
+    const baseProject = snapshot.projects[0];
+    if (!baseProject) throw new Error("Expected base project");
+    const oldPath = "/repos/reused-old";
+    const newPath = "/repos/af-a-moved";
+    const legacyUuid = "11111111-1111-4111-8111-111111111111";
+    const afB: Project = { ...baseProject, id: "af-b", name: "Repo B", path: oldPath };
+    const baseSession = snapshot.sessions[0] ?? {
+      id: "sess-rekey-1",
+      projectId: legacyUuid,
+      role: "agent" as const,
+      parentSessionId: null,
+      startedBy: { kind: "user" as const },
+      purpose: "work",
+      workKey: "wk-1",
+      scope: { projectId: legacyUuid },
+      progress: null,
+      title: "Legacy Session",
+      provider: "codex",
+      model: "gpt-6.1-sol",
+      effort: "high" as const,
+      autonomy: "auto" as const,
+      status: "running" as const,
+      cwd: oldPath,
+      worktreePath: null,
+      branch: null,
+      baseBranch: null,
+      issue: null,
+      pr: null,
+      resumeToken: null,
+      runnerId: null,
+      automationRunId: null,
+      rootThreadId: null,
+      createdAt: "2026-11-23T00:00:00.000Z",
+      updatedAt: "2026-11-23T00:00:00.000Z",
+      endedAt: null,
+      archivedAt: null,
+    };
+
+    const initial: Snapshot = {
+      ...snapshot,
+      seq: 10,
+      projects: [afB],
+      sessions: [
+        {
+          ...baseSession,
+          id: "sess-rekey-1",
+          projectId: legacyUuid,
+          scope: { ...baseSession.scope, projectId: legacyUuid },
+        },
+      ],
+      archivedSessionCounts: { [legacyUuid]: 2 },
+      inbox: snapshot.inbox.slice(0, 1).map((item) => ({ ...item, projectId: legacyUuid })),
+      af: {
+        projects: [{ id: "af-b", path: oldPath, kit: null, cards: [], runs: [] }],
+        cards: [],
+        runs: [],
+      },
+    };
+
+    const afterLegacyCreated = applyDomainEvent(initial, {
+      seq: 11,
+      sessionId: null,
+      ts: "2026-11-23T00:00:01.000Z",
+      type: "project.created",
+      payload: { project: { ...baseProject, id: "af-a", name: "Legacy Alpha", path: oldPath } },
+    });
+    expect(afterLegacyCreated.projects).toEqual([afB]);
+
+    const afterLegacyUuidUpdated = applyDomainEvent(afterLegacyCreated, {
+      seq: 12,
+      sessionId: null,
+      ts: "2026-11-23T00:00:02.000Z",
+      type: "project.updated",
+      payload: { project: { ...baseProject, id: legacyUuid, name: "Legacy Alpha", path: oldPath } },
+    });
+    expect(afterLegacyUuidUpdated.projects).toEqual([afB]);
+
+    const afterRekey = applyDomainEvent(afterLegacyUuidUpdated, {
+      seq: 13,
+      sessionId: null,
+      ts: "2026-11-23T00:00:03.000Z",
+      type: "project.rekeyed",
+      payload: { fromId: legacyUuid, toId: "af-a", path: newPath },
+    });
+    expect(afterRekey.projects).toEqual([afB]);
+    expect(afterRekey.sessions[0]).toMatchObject({
+      projectId: "af-a",
+      scope: { projectId: "af-a" },
+    });
+    expect(afterRekey.archivedSessionCounts).toEqual({ "af-a": 2 });
+    if (afterRekey.inbox[0]) {
+      expect(afterRekey.inbox[0].projectId).toBe("af-a");
     }
   });
 });

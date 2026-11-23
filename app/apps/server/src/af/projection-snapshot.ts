@@ -4,7 +4,7 @@ export function projectionSnapshot(
   projectionDb: ProjectionDb | null,
   log: (message: string) => void,
 ): AfBoardAllSnapshot | null {
-  if (!projectionDb) return null;
+  if (!projectionDb?.isInitialized()) return null;
   const dump = projectionDb.dumpSnapshot();
   const globalMetaRaw = projectionDb.getMeta("global_json");
   let global: AfBoardAllSnapshot["global"];

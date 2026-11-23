@@ -86,7 +86,7 @@ export function createApi(ctx: ApiContext) {
     return s.projectionDb;
   };
   const projectView = () =>
-    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db);
+    afProjectView(s.projects.list({ includeArchived: true }), getProjectionDb(), s.db, s.store);
   let lastSnapshotTime = Number.NEGATIVE_INFINITY;
   const afInvoker = ctx.afInvoker ?? s.afInvoker ?? ((call: AfCall) => af(call));
   const afInvokeFn: AfInvokeFn =
@@ -101,12 +101,19 @@ export function createApi(ctx: ApiContext) {
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
     projection: {
-      getProjects: async () => getProjectionDb()?.getProjects() ?? [],
-      getRun: async (project, run) => getProjectionDb()?.getRun(project, run) ?? null,
+      isReady: () => Boolean(getProjectionDb()?.isInitialized()),
+      getProjects: async () => {
+        const pdb = getProjectionDb();
+        return pdb?.isInitialized() ? pdb.getProjects() : [];
+      },
+      getRun: async (project, run) => {
+        const pdb = getProjectionDb();
+        return pdb?.isInitialized() ? pdb.getRun(project, run) : null;
+      },
     },
     resolveProjectPath: async (idOrPath: string) => {
       const view = projectView();
-      return view.active ? view.projected(idOrPath)?.path : view.get(idOrPath)?.path;
+      return view.active ? view.projected(idOrPath)?.path : undefined;
     },
     hostId: ctx.hostId ?? "",
     homeDir: s.paths.home,
@@ -220,7 +227,7 @@ function buildAfState(
   machineStateRoot: string | null,
   log?: ApiContext["log"],
 ): AfState {
-  if (!projectionDb) {
+  if (!projectionDb?.isInitialized()) {
     return {
       state_root: null,
       host_state_root: machineStateRoot,
@@ -343,7 +350,12 @@ function buildSnapshot(
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
   const seq = s.store.headSeq();
-  const projects = afProjectView(s.projects.list({ includeArchived: true }), projectionDb, s.db);
+  const projects = afProjectView(
+    s.projects.list({ includeArchived: true }),
+    projectionDb,
+    s.db,
+    s.store,
+  );
   const mappedArchivedCounts: Record<string, number> = {};
   for (const [id, count] of Object.entries(archivedSessionCounts(s.db))) {
     const projectId = projects.publicId(id);

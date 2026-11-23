@@ -76,13 +76,9 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     case "project.updated": {
       const isAfMode = snap.af !== undefined;
       if (isAfMode) {
-        const matchingAf = snap.af?.projects?.find(
-          (p) => p.id === env.payload.project.id || p.path === env.payload.project.path,
-        );
+        const matchingAf = snap.af?.projects?.find((p) => p.id === env.payload.project.id);
         if (matchingAf) {
-          const idx = snap.projects.findIndex(
-            (p) => p.id === matchingAf.id || p.path === matchingAf.path,
-          );
+          const idx = snap.projects.findIndex((p) => p.id === matchingAf.id);
           if (idx !== -1) {
             const copy = [...snap.projects];
             copy[idx] = {
@@ -96,6 +92,53 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
       } else {
         next.projects = upsertProject(snap.projects, env.payload.project);
       }
+      break;
+    }
+    case "project.rekeyed": {
+      const { fromId, toId, path } = env.payload;
+      if (snap.af !== undefined) {
+        const matchingAf = snap.af.projects?.find((p) => p.id === toId);
+        const alreadyHasTarget = snap.projects.some((p) => p.id === toId);
+        if (matchingAf && !alreadyHasTarget) {
+          next.projects = snap.projects.map((p) =>
+            p.id === fromId ? { ...p, id: matchingAf.id, path: matchingAf.path } : p,
+          );
+        } else {
+          next.projects = snap.projects.filter((p) => p.id !== fromId);
+        }
+      } else {
+        const alreadyHasTarget = snap.projects.some((p) => p.id === toId);
+        if (alreadyHasTarget) {
+          next.projects = sortProjects(
+            snap.projects
+              .filter((p) => p.id !== fromId)
+              .map((p) => (p.id === toId && path ? { ...p, path } : p)),
+          );
+        } else {
+          next.projects = sortProjects(
+            snap.projects.map((p) =>
+              p.id === fromId ? { ...p, id: toId, ...(path ? { path } : {}) } : p,
+            ),
+          );
+        }
+      }
+      next.sessions = snap.sessions.map((s) =>
+        s.projectId === fromId || s.scope?.projectId === fromId
+          ? {
+              ...s,
+              projectId: s.projectId === fromId ? toId : s.projectId,
+              scope: s.scope?.projectId === fromId ? { ...s.scope, projectId: toId } : s.scope,
+            }
+          : s,
+      );
+      if (fromId in snap.archivedSessionCounts) {
+        const { [fromId]: moved = 0, ...rest } = snap.archivedSessionCounts;
+        const combined = (rest[toId] ?? 0) + moved;
+        next.archivedSessionCounts = combined > 0 ? { ...rest, [toId]: combined } : rest;
+      }
+      next.inbox = snap.inbox.map((item) =>
+        item.projectId === fromId ? { ...item, projectId: toId } : item,
+      );
       break;
     }
     case "project.archived":

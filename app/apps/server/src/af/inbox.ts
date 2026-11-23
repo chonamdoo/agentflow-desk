@@ -148,7 +148,7 @@ export function computeAfInboxItems(
   query?: ListInboxQuery,
   options?: AfInboxComputeOptions,
 ): InboxItem[] {
-  if (!db) return [];
+  if (!db || (typeof db.isInitialized === "function" && !db.isInitialized())) return [];
   if (query?.status !== undefined && query.status !== "open") return [];
   if (query?.sessionId) return [];
 

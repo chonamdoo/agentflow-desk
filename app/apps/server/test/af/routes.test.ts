@@ -1132,13 +1132,105 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
     expect(timedOutStart.json).toEqual({
       error: {
         code: "af_start_timeout",
-        message: "af start timed out",
+        message: "af start timed out (exit 124): timed out",
       },
       code: 124,
       stdout: "",
       stderr: "timed out",
       timedOut: true,
     });
+
+    h.calls.length = 0;
+    h.setResponder(() => ({
+      code: 143,
+      stdout: "",
+      stderr: "lock wait timed out\n",
+      timedOut: true,
+    }));
+    const sigtermTimedOutStart = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-timeout-143",
+      title: "Timed out 143",
+      provider: "claude",
+      composition: "core-stage1",
+      task: "Should preserve code 143 and stderr",
+    });
+    expect(sigtermTimedOutStart.status).toBe(504);
+    expect(sigtermTimedOutStart.json).toEqual({
+      error: {
+        code: "af_start_timeout",
+        message: "af start timed out (exit 143): lock wait timed out",
+      },
+      code: 143,
+      stdout: "",
+      stderr: "lock wait timed out\n",
+      timedOut: true,
+    });
+
+    h.calls.length = 0;
+    h.setResponder(() => ({
+      code: 0,
+      stdout: "diagnostic only\n",
+      stderr: "missing receipt detail\n",
+      timedOut: false,
+    }));
+    const missingLineStart = await postOp(h.app, "start", {
+      project: "proj-1",
+      card: "c-missing-line",
+      title: "Missing confirmation line",
+      provider: "claude",
+      composition: "core-stage1",
+      task: "Should preserve code 0 and stderr",
+    });
+    expect(missingLineStart.status).toBe(502);
+    expect(missingLineStart.json).toEqual({
+      error: {
+        code: "invalid_start_response",
+        message: "af start did not confirm the requested run (exit 0): missing receipt detail",
+      },
+      code: 0,
+      stdout: "diagnostic only\n",
+      stderr: "missing receipt detail\n",
+      timedOut: false,
+    });
+
+    const unreadyCalls: AfCall[] = [];
+    const unreadyApp = new Hono().route(
+      "/api",
+      afRoutes({
+        af: async (call) => {
+          unreadyCalls.push(call);
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              project: { id: "p-added", path: "/tmp/af-repos/added" },
+              added: true,
+              kit: { action: "current", version: "0.2.0", capabilities: [] },
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        },
+        projection: {
+          isReady: () => false,
+          getProjects: () => [],
+          getRun: () => null,
+        },
+        resolveProjectPath: async () => "/tmp/af-repos/proj-1",
+        hostId: "host-1",
+        homeDir: "/tmp/af-home",
+      }),
+    );
+    const unreadyHold = await postOp(unreadyApp, "hold", { project: "proj-1", mode: "pause" });
+    expect(unreadyHold.status).toBe(503);
+    expect(unreadyHold.json).toMatchObject({ error: { code: "projection_unavailable" } });
+    expect(unreadyCalls).toHaveLength(0);
+
+    const homeAddWhileUnready = await postOp(unreadyApp, "project-add", {
+      path: "/tmp/af-repos/added",
+    });
+    expect(homeAddWhileUnready.status).toBe(200);
+    expect(unreadyCalls).toHaveLength(1);
 
     const staleFallbackHarness = createHarness({
       projects: [{ id: "af-b", path: "/tmp/af-repos/old-path" }],

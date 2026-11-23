@@ -606,6 +606,7 @@ export class ProjectionDb {
     }
 
     const wasInitialized = this.isInitialized();
+    const completeWorktrees = hasCompleteWorktreeProjection(snapshot);
 
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
@@ -641,8 +642,7 @@ export class ProjectionDb {
         const upsertMeta = this.client.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)");
         if (
           wasInitialized ||
-          attemptCommitted.length > 0 ||
-          (validationErrors.length === 0 && attemptErrors.length === 0)
+          (completeWorktrees && validationErrors.length === 0 && attemptErrors.length === 0)
         ) {
           upsertMeta.run("board_schema", snapshot.schema);
         }
