@@ -11,7 +11,7 @@ import { items } from "../../db/schema";
 import type { EventStore } from "../../events/store";
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { SettingsStore } from "../../settings-store";
-import { errorMessage } from "../errors";
+import { errorMessage, ServiceError } from "../errors";
 import type { UtilityService } from "../utility";
 import { findConflicts } from "./conflicts";
 import type { SessionRepo } from "./repo";
@@ -35,6 +35,7 @@ export interface LifecycleDeps {
  * old one is revoked once the runner has started it (`SessionLauncher`).
  */
 const ENDED = new Set(["stopped", "completed"]);
+const ATTACHMENT_RETRY_MS = 5_000;
 
 /**
  * Reacts to committed events: starts queued sessions whose blockers finished (§8.4 `wait`),
@@ -42,7 +43,8 @@ const ENDED = new Set(["stopped", "completed"]);
  * turn completes. Work is deferred so it never appends inside a store notification.
  */
 export class SessionLifecycle {
-  private drainScheduled = false;
+  private drainScheduled: NodeJS.Immediate | undefined;
+  private queueRetry: NodeJS.Timeout | undefined;
   /** Sessions whose title is being generated. */
   private readonly titling = new Set<string>();
   private unsubscribe: (() => void) | undefined;
@@ -50,25 +52,54 @@ export class SessionLifecycle {
   constructor(private readonly deps: LifecycleDeps) {}
 
   start(): void {
+    if (this.unsubscribe) return;
     this.unsubscribe = this.deps.store.subscribe((events) => this.onEvents(events));
     this.scheduleDrain();
   }
 
   stop(): void {
     this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    clearImmediate(this.drainScheduled);
+    this.drainScheduled = undefined;
+    this.cancelQueueRetry();
   }
 
   /** Start every queued session that no longer conflicts with earlier work. */
   drainQueue(): void {
     const queued = this.deps.repo.queued();
+    let attachmentMissing = false;
     queued.forEach((session, index) => {
       const later = new Set(queued.slice(index + 1).map((s) => s.id));
       const others = this.deps.repo
         .activeWork(session.projectId)
         .filter((w) => w.id !== session.id && !later.has(w.id));
       const blockers = findConflicts({ workKey: session.workKey, scope: session.scope }, others);
-      if (blockers.length === 0) this.deps.sessions.startQueued(session);
+      if (blockers.length > 0) return;
+      try {
+        this.deps.sessions.startQueued(session);
+      } catch (error) {
+        this.deps.log?.(`queue ${session.id}: ${errorMessage(error)}`);
+        if (
+          error instanceof ServiceError &&
+          (error.code === "artifact_file_missing" || error.code === "unknown_artifact")
+        ) {
+          attachmentMissing = true;
+        }
+      }
     });
+    if (!attachmentMissing) this.cancelQueueRetry();
+    else if (this.unsubscribe && !this.queueRetry) {
+      this.queueRetry = setTimeout(() => {
+        this.queueRetry = undefined;
+        this.scheduleDrain();
+      }, ATTACHMENT_RETRY_MS).unref();
+    }
+  }
+
+  private cancelQueueRetry(): void {
+    clearTimeout(this.queueRetry);
+    this.queueRetry = undefined;
   }
 
   private onEvents(events: RawEventEnvelope[]): void {
@@ -122,10 +153,9 @@ export class SessionLifecycle {
   }
 
   private scheduleDrain(): void {
-    if (this.drainScheduled) return;
-    this.drainScheduled = true;
-    setImmediate(() => {
-      this.drainScheduled = false;
+    if (!this.unsubscribe || this.drainScheduled) return;
+    this.drainScheduled = setImmediate(() => {
+      this.drainScheduled = undefined;
       try {
         this.drainQueue();
       } catch (error) {

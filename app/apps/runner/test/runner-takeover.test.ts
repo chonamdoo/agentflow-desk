@@ -703,6 +703,90 @@ describe("a runner replaced by another (#588)", () => {
 });
 
 describe("starting beside a runner that does not answer (#588)", () => {
+  it("retains Windows descendant identities when CIM fails after the runner dies", async () => {
+    const lockFile = join(home, "runner", "runner.json");
+    const now = Date.now();
+    const root = { pid: 500_000, ppid: 1, startedAt: now - 1_000 };
+    const parent = { pid: 500_001, ppid: root.pid, startedAt: now - 900 };
+    const child = { pid: 500_002, ppid: parent.pid, startedAt: now - 800 };
+    const reused = { ...parent, ppid: 1, startedAt: now + 1 };
+    const lock = lockOf({ pid: root.pid });
+    writeLockFile(lock);
+    let rows: tree.ProcessEntry[] = [root, parent, child];
+    let clock = now;
+    const windowsTable = vi.fn(async () => rows);
+    windowsTable
+      .mockImplementationOnce(async () => rows)
+      .mockRejectedValueOnce(new Error("CIM failed"));
+    const killProcess = vi.fn((pid: number) => {
+      rows = pid === root.pid ? [reused, child] : rows.filter((row) => row.pid !== pid);
+    });
+    const ops: tree.KillTreeOps = {
+      platform: "win32",
+      isAlive: (pid) => rows.some((row) => row.pid === pid),
+      isGroupAlive: () => false,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      windowsTable,
+      posixTable: async () => [],
+      signalTable: async (pids) => rows.filter((row) => pids.includes(row.pid)),
+      killProcess,
+      signal: vi.fn(),
+    };
+    const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
+    const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
+    const health = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
+    const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
+      {
+        ...root,
+        argv: [process.execPath, "runner.js", "--home", home],
+        exe: null,
+        commandLine: null,
+        cwd: null,
+      },
+    ]);
+    const killTree = tree.killTree;
+    const kill = vi
+      .spyOn(tree, "killTree")
+      .mockImplementation((pid, grace, verify, options) =>
+        killTree(pid, grace, verify, { ...options, ops }),
+      );
+    try {
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      expect(readLock(lockFile)).toEqual(lock);
+      expect(existsSync(`${lockFile}.cleanup`)).toBe(true);
+      expect(killProcess.mock.calls).toEqual([[root.pid]]);
+
+      rows = [reused, { ...child, startedAt: null }];
+      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+        "Failed to stop previous runner",
+      );
+      expect(existsSync(`${lockFile}.cleanup`)).toBe(true);
+      expect(killProcess.mock.calls).toEqual([[root.pid]]);
+
+      rows = [reused, child];
+      const ownership = await assertSingleInstance(lockFile, home);
+      try {
+        expect(killProcess.mock.calls).toEqual([[root.pid], [child.pid]]);
+        expect(rows).toEqual([reused]);
+        expect(existsSync(`${lockFile}.cleanup`)).toBe(false);
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
+      } finally {
+        ownership.release();
+      }
+    } finally {
+      kill.mockRestore();
+      lookup.mockRestore();
+      health.mockRestore();
+      start.mockRestore();
+      alive.mockRestore();
+    }
+  });
+
   it.each(["stop", "takeover"])(
     "rejects a same-second Darwin replacement before %s can signal it",
     async (action) => {

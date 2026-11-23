@@ -155,6 +155,7 @@ type ProcessIdentity = Pick<ProcessRow, "pid" | "ppid" | "startedAt"> & {
   pgid?: number | null;
   sessionId?: string | null;
   sessionLeader?: boolean;
+  observedAt?: number;
 };
 
 function linuxBootSeconds(stat: string): number {
@@ -186,10 +187,12 @@ export async function linuxProcessIdentity(
   pid: number,
   bootSeconds?: number,
 ): Promise<ProcessIdentity | null> {
+  const observedAt = Date.now();
   const line = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
   const boot =
     bootSeconds ?? linuxBootSeconds(await readFile("/proc/stat", "utf8").catch(() => ""));
-  return parseLinuxIdentity(pid, line, boot);
+  const identity = parseLinuxIdentity(pid, line, boot);
+  return identity && { ...identity, observedAt };
 }
 
 /** Read the PID before the caller yields and libuv can reap its child. */
@@ -261,6 +264,7 @@ function snapshot(pid, includeZombie) {
 }
 
 function identity(pid, includeZombie) {
+  const observedAt = Date.now();
   const before = snapshot(pid, includeZombie);
   if (!before) return null;
   let sid = $.getsid(pid);
@@ -273,12 +277,12 @@ function identity(pid, includeZombie) {
   if (!after || before.seconds !== after.seconds || before.micros !== after.micros ||
       before.ppid !== after.ppid || before.pgid !== after.pgid) return null;
   return { pid, ppid: after.ppid, pgid: after.pgid, sessionId: sid > 0 ? String(sid) : null,
-    sessionLeader: sid === pid, startedAt: after.seconds * 1000 + after.micros / 1000 };
+    sessionLeader: sid === pid, startedAt: after.seconds * 1000 + after.micros / 1000, observedAt };
 }
 
 function run(argv) {
   const atSpawn = argv[1] === "spawn";
-  const pids = argv.length ? [Number(argv[0])] : listPids(PROC_ALL_PIDS, 0);
+  const pids = atSpawn ? [Number(argv[0])] : argv.length ? argv.map(Number) : listPids(PROC_ALL_PIDS, 0);
   return JSON.stringify(pids.map(pid => identity(pid, atSpawn)).filter(row => row !== null));
 }
 `;
@@ -286,8 +290,13 @@ function run(argv) {
 const DARWIN_IDENTITY_COMMAND = "/usr/bin/osascript";
 const DARWIN_IDENTITY_ARGS = ["-l", "JavaScript", "-e", DARWIN_IDENTITY_QUERY, "--"];
 
-export async function darwinProcessIdentities(pid?: number): Promise<ProcessIdentity[]> {
-  const args = pid === undefined ? DARWIN_IDENTITY_ARGS : [...DARWIN_IDENTITY_ARGS, String(pid)];
+export async function darwinProcessIdentities(
+  pids?: number | readonly number[],
+): Promise<ProcessIdentity[]> {
+  const selection = typeof pids === "number" ? [pids] : pids;
+  const args = selection
+    ? [...DARWIN_IDENTITY_ARGS, ...selection.map(String)]
+    : DARWIN_IDENTITY_ARGS;
   return JSON.parse(await run(DARWIN_IDENTITY_COMMAND, args, 15_000));
 }
 

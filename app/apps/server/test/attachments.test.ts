@@ -15,6 +15,7 @@ import { EventStore } from "../src/events/store";
 import { ArtifactService, MAX_ATTACHMENT_BYTES } from "../src/services/artifacts";
 import { clientEvent, clientInput, clientItemRecord } from "../src/services/sessions/client-items";
 import { type LauncherDeps, SessionLauncher } from "../src/services/sessions/launcher";
+import { type LifecycleDeps, SessionLifecycle } from "../src/services/sessions/lifecycle";
 import { SessionRepo } from "../src/services/sessions/repo";
 import { SessionService, type SessionServiceDeps } from "../src/services/sessions/session-service";
 import { sampleSession } from "./helpers";
@@ -302,6 +303,71 @@ describe("new session attachments", () => {
         }),
       }),
     );
+  });
+
+  it("starts independent queued sessions and retries missing attachments on the queue timer", async () => {
+    const { repo, launch, service, start } = startWith(uploaded, true);
+    const result = await start();
+    if (result.status !== "queued") throw new Error(result.status);
+    const original = repo.find(result.sessionId);
+    const [artifact] = artifacts.list({ sessionId: result.sessionId });
+    if (!original?.startMeta || !artifact)
+      throw new Error("expected a queued session with an artifact");
+    const path = artifacts.filePath(artifact);
+    const otherId = "independent";
+    repo.create(
+      {
+        ...original.session,
+        id: otherId,
+        projectId: "p2",
+        scope: { projectId: "p2" },
+        createdAt: "2099-01-01T00:00:00.000Z",
+      },
+      { ...original.startMeta, pending: { workspace: { mode: "worktree" } } },
+    );
+    repo.update("s1", (session) => ({ ...session, status: "stopped" }));
+    rmSync(path);
+    const lifecycle = new SessionLifecycle({
+      db: database.db,
+      store,
+      repo,
+      sessions: service,
+    } as LifecycleDeps);
+    vi.useFakeTimers({ toFake: ["setImmediate", "clearImmediate", "setTimeout", "clearTimeout"] });
+    try {
+      lifecycle.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(repo.get(otherId).status).toBe("starting");
+      expect(repo.find(result.sessionId)).toEqual(original);
+      expect(launch.mock.calls.map(([id]) => id)).toEqual([otherId]);
+
+      lifecycle.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      lifecycle.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(repo.find(result.sessionId)).toEqual(original);
+
+      writeFileSync(path, markdown);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(repo.find(result.sessionId)?.startMeta?.pending).toBeNull();
+      expect(repo.get(result.sessionId).status).toBe("starting");
+      expect(launch.mock.calls.map(([id]) => id)).toEqual([otherId, result.sessionId]);
+      expect(launch).toHaveBeenLastCalledWith(
+        result.sessionId,
+        expect.objectContaining({
+          input: expect.objectContaining({
+            attachments: [
+              expect.objectContaining({ source: { type: "path", path } }),
+              uploaded.attachments[1],
+            ],
+          }),
+        }),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      lifecycle.stop();
+      vi.useRealTimers();
+    }
   });
 });
 

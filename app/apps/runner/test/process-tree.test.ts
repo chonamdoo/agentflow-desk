@@ -7,6 +7,7 @@ import {
   type PosixProcessEntry,
   type ProcessEntry,
   parseProcessRows,
+  type TreeCleanup,
   type TreeOps,
   treeIn,
 } from "../src/process/tree";
@@ -52,6 +53,28 @@ describe("treeIn", () => {
     expect(treeIn(running, 100, { checkStarts: true })).toEqual([300, 400, 301]);
     expect(treeIn(rows, 100, { checkStarts: true })).toEqual([]);
   });
+
+  it.each(["POSIX", "CIM"])(
+    "bounds every parent edge to its observation in a mixed %s inventory",
+    (inventory) => {
+      const root = row(100, 1, 10_000);
+      const parent = {
+        ...row(200, 100, 12_000),
+        observedAt: inventory === "POSIX" ? 19_000 : undefined,
+      };
+      const genuine = row(300, 200, 18_000);
+      const fromReusedParent = row(400, 200, 19_500);
+      const snapshot = [root, parent, genuine, fromReusedParent];
+      expect(
+        treeIn(snapshot, root.pid, {
+          checkStarts: true,
+          root: { startedAt: 10_000, endedAt: 20_000 },
+          observedAt: inventory === "POSIX" ? 20_000 : 19_000,
+          slackMs: 0,
+        }),
+      ).toEqual([parent.pid, genuine.pid]);
+    },
+  );
 
   it("follows parent ids as they are where orphans get a new parent (POSIX)", () => {
     expect(treeIn(rows, 100, { checkStarts: false })).toEqual([
@@ -187,6 +210,235 @@ describe("killTree on Windows", () => {
 });
 
 describe("killTree on POSIX", () => {
+  it.each(["exited", "changed session", "missing session"])(
+    "does not extend a verified session from an anchor with %s identity",
+    async (state) => {
+      const root = {
+        pid: 100,
+        ppid: 1,
+        startedAt: 10_000,
+        pgid: 100,
+        sessionId: "100",
+        sessionLeader: true,
+      };
+      const anchor = { pid: 200, ppid: 1, startedAt: 12_000, pgid: 200, sessionId: "100" };
+      const unrelated = { pid: 300, ppid: 1, startedAt: 30_000, pgid: 300, sessionId: "100" };
+      const current = {
+        ...anchor,
+        sessionId: state === "exited" ? "100" : state === "changed session" ? "200" : null,
+        observedAt: 25_000,
+      };
+      let now = 40_000;
+      const signals: Array<[number, NodeJS.Signals]> = [];
+      const ops: KillTreeOps = {
+        platform: "darwin",
+        isAlive: (pid) => pid === unrelated.pid || (pid === anchor.pid && state !== "exited"),
+        isGroupAlive: () => false,
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+        windowsTable: async () => [],
+        posixTable: async () => [current, unrelated],
+        killProcess: () => {},
+        signal: (pid, signal) => signals.push([pid, signal]),
+      };
+      expect(
+        await killTree(root.pid, 0, undefined, {
+          ops,
+          waitForTreeMs: 500,
+          cleanup: {
+            previous: { root, known: [root, anchor], rootObservedAt: 20_000 },
+            save: () => {},
+          },
+        }),
+      ).toBe(false);
+      expect(signals).toEqual([]);
+    },
+  );
+
+  it("rechecks the runner before signaling a group from an older inventory", async () => {
+    const root = {
+      pid: 100,
+      ppid: 1,
+      startedAt: 10_000,
+      pgid: 100,
+      sessionId: "100",
+      sessionLeader: true,
+      observedAt: 20_000,
+    };
+    const unrelated = { pid: 300, ppid: 1, startedAt: 20_002, pgid: 100, sessionId: "100" };
+    const signals: Array<[number, NodeJS.Signals]> = [];
+    let now = 19_000;
+    let inventory: PosixProcessEntry[] = [root, unrelated];
+    let saved: TreeCleanup | undefined;
+    const ops: KillTreeOps = {
+      platform: "darwin",
+      isAlive: (pid) => inventory.some((entry) => entry.pid === pid),
+      isGroupAlive: (pgid) => inventory.some((entry) => entry.pgid === pgid),
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      windowsTable: async () => [],
+      posixTable: async () => {
+        now = Math.max(now, 20_005);
+        return inventory;
+      },
+      signalTable: async () => [{ ...root, startedAt: 20_001 }],
+      killProcess: () => {},
+      signal: (pid, signal) => signals.push([pid, signal]),
+    };
+    const tryCleanup = () =>
+      killTree(root.pid, 0, undefined, {
+        ops,
+        waitForTreeMs: 500,
+        cleanup: {
+          previous: saved,
+          save: (state: TreeCleanup) => {
+            saved = state;
+          },
+        },
+      });
+    expect(await tryCleanup()).toBe(false);
+    expect(saved?.rootObservedAt).toBe(root.observedAt);
+    inventory = [unrelated];
+    expect(await tryCleanup()).toBe(false);
+    expect(signals).toEqual([]);
+  });
+
+  it.each(["SIGTERM", "SIGKILL"] as const)(
+    "spares a child PID recycled before the %s signal inventory",
+    async (stage) => {
+      const root = {
+        pid: 100,
+        ppid: 1,
+        startedAt: 10_000,
+        pgid: 100,
+        sessionId: "100",
+        sessionLeader: true,
+      };
+      const child = { pid: 200, ppid: 100, startedAt: 12_000, pgid: 200, sessionId: "100" };
+      const replacement = { ...child, ppid: 1, startedAt: 25_000, sessionId: "200" };
+      const signals: Array<[number, NodeJS.Signals]> = [];
+      let now = 20_000;
+      let rows: PosixProcessEntry[] = [root, child];
+      const ops: KillTreeOps = {
+        platform: "darwin",
+        isAlive: (pid) => rows.some((row) => row.pid === pid),
+        isGroupAlive: (pgid) => rows.some((row) => row.pgid === pgid),
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+        windowsTable: async () => [],
+        posixTable: async () => rows,
+        signalTable: async () => {
+          if ((signals.length === 0) === (stage === "SIGTERM")) {
+            rows = rows.map((row) => (row.pid === child.pid ? replacement : row));
+          }
+          return rows;
+        },
+        killProcess: () => {},
+        signal: (pid, signal) => {
+          signals.push([pid, signal]);
+          if (pid === -root.pid) rows = rows.filter((row) => row.pid !== root.pid);
+        },
+      };
+      expect(await killTree(root.pid, 0, undefined, { ops, waitForTreeMs: 500 })).toBeUndefined();
+      expect(signals).toEqual(
+        stage === "SIGTERM"
+          ? [[-root.pid, "SIGTERM"]]
+          : [
+              [-root.pid, "SIGTERM"],
+              [child.pid, "SIGTERM"],
+            ],
+      );
+      expect(rows).toEqual([replacement]);
+    },
+  );
+
+  it.each([false, true])(
+    "resumes after an inventory failure with a surviving session anchor: %s",
+    async (withAnchor) => {
+      const root = {
+        pid: 100,
+        ppid: 1,
+        startedAt: 10_000,
+        pgid: 100,
+        sessionId: "100",
+        sessionLeader: true,
+      };
+      const anchor = { pid: 200, ppid: 1, startedAt: 12_000, pgid: 200, sessionId: "100" };
+      const late = { pid: 300, ppid: 1, startedAt: 20_005, pgid: 300, sessionId: "100" };
+      const unrelated = { ...late, pid: 400, pgid: 400, sessionId: "400" };
+      const unproven = { ...late, pid: 500, pgid: 500, startedAt: 30_000 };
+      const signals: Array<[number, NodeJS.Signals]> = [];
+      let rows: PosixProcessEntry[] = withAnchor ? [root, anchor, unrelated] : [root, unrelated];
+      let now = 20_000;
+      let failedRead = false;
+      let saved: TreeCleanup | undefined;
+      const ops: KillTreeOps = {
+        platform: "darwin",
+        isAlive: (pid) => rows.some((entry) => entry.pid === pid),
+        isGroupAlive: (pgid) => rows.some((entry) => entry.pgid === pgid),
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+        windowsTable: async () => [],
+        posixTable: async () => {
+          if (signals.length === 0 && !withAnchor) {
+            now = late.startedAt;
+            return [{ ...root, observedAt: now }, unrelated];
+          }
+          if (signals.length > 0 && !failedRead) {
+            failedRead = true;
+            throw new Error("process table unavailable");
+          }
+          return rows;
+        },
+        killProcess: () => {},
+        signal: (pid, signal) => {
+          signals.push([pid, signal]);
+          if (pid === -root.pid && signal === "SIGTERM") {
+            rows = withAnchor
+              ? [{ ...anchor, ppid: 1, pgid: 201 }, late, unrelated]
+              : [late, unrelated];
+          }
+          if (signal === "SIGKILL") {
+            rows = rows.filter((entry) => entry.pid !== pid);
+            if (!withAnchor) rows.push(unproven);
+          }
+        },
+      };
+      const tryCleanup = () =>
+        killTree(root.pid, 0, undefined, {
+          ops,
+          waitForTreeMs: 500,
+          cleanup: {
+            previous: saved,
+            save: (state: TreeCleanup) => {
+              saved = state;
+            },
+          },
+        });
+
+      expect(await tryCleanup()).toBe(false);
+      expect(saved?.known.map((entry) => entry.pid)).toEqual(withAnchor ? [100, 200] : [100]);
+      now = 40_000;
+      expect(await tryCleanup()).toBe(withAnchor ? undefined : false);
+      expect(signals.filter(([, signal]) => signal === "SIGKILL")).toEqual(
+        withAnchor
+          ? [
+              [200, "SIGKILL"],
+              [300, "SIGKILL"],
+            ]
+          : [[300, "SIGKILL"]],
+      );
+      expect(rows).toEqual(withAnchor ? [unrelated] : [unrelated, unproven]);
+    },
+  );
   it("binds Darwin command lines to a stable precise start on both sides of ps", () => {
     const stamp = "Sat Nov 21 10:00:05 2026";
     const first = Date.parse(stamp) + 0.125;
