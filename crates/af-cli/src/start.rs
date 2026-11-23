@@ -3002,11 +3002,7 @@ pub(crate) fn selected_profile_uses_gate_mode(
     };
     selection
         .and_then(|selection| resolve_stacks(top, leader, &selection.stacks).ok())
-        .is_some_and(|stacks| {
-            stacks
-                .iter()
-                .any(|stack| af_decl::profile::uses_gate_mode(stack.profile()))
-        })
+        .is_some_and(|stacks| stacks.iter().any(|stack| stack.resolved.uses_gate_mode))
 }
 
 /// The stack pin of a `start` (R15 K-P2·V30·V31·W-P1–W-P5): detection is a
@@ -3649,7 +3645,7 @@ fn plan(
     let first = pinned.first().ok_or_else(no_stacks)?;
     if !crate::seams::disabled("relay_capability") && !ctx.record.has_capability("afdesk/4") {
         for p in &pinned {
-            if af_decl::profile::uses_gate_mode(&p.resolved.profile) {
+            if p.resolved.uses_gate_mode {
                 return Err(Refusal {
                     rc: 78,
                     code: "kit_too_old",
@@ -6281,6 +6277,160 @@ mod tests {
             || panic!("team selection must not invoke detection"),
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relay_detects_mode_when_overridden_or_git_digest_changes() {
+        let root = scratch("start-relay-mode-gaps");
+        let common = root.join(".git");
+        fs::create_dir_all(common.join("objects")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let profiles = root.join(".agent-flow").join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        fs::write(
+            profiles.join("python.yaml"),
+            "id: python\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: obs\n    command: [python3, -c, pass]\n    mode: observe\n",
+        )
+        .unwrap();
+        fs::write(
+            profiles.join("python@default.local.yaml"),
+            "gates:\n  - id: unit\n    command: [pytest]\n",
+        )
+        .unwrap();
+        let binary = std::env::current_exe().unwrap();
+        let digest = af_core::ledger::sha256_hex(&fs::read(&binary).unwrap());
+        let record = json!({
+            "schema": af_install::kitjson::SCHEMA, "generation": 1,
+            "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                    "capabilities": ["afdesk/1"]},
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+        });
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let kit_json = layout.kit_json();
+        fs::create_dir_all(kit_json.parent().unwrap()).unwrap();
+        fs::write(&kit_json, record.to_string()).unwrap();
+
+        let decls = declarations_at(&root, &common).unwrap();
+        assert!(selected_profile_uses_gate_mode(
+            &root,
+            &root,
+            Some("python"),
+            &decls,
+            None,
+            || panic!("explicit profile must not invoke detection"),
+        ));
+        assert_eq!(
+            crate::required_relay_cap(&root, &args(&["start", "--profile", "python"])),
+            Some("afdesk/4")
+        );
+        assert!(matches!(
+            af_install::relay_with_cap(&root, Some("afdesk/4")),
+            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
+        ));
+        fs::remove_dir_all(&root).unwrap();
+
+        let sys_git = [
+            "/usr/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .and_then(|p| fs::canonicalize(p).ok())
+        .expect("system git binary");
+
+        let auto_root = scratch("start-relay-git-digest");
+        let run_git = |git_args: &[&str]| {
+            let out = std::process::Command::new(&sys_git)
+                .args(git_args)
+                .current_dir(&auto_root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}: {:?}", git_args, out);
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(
+            auto_root.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let auto_profiles = auto_root.join(".agent-flow").join("profiles");
+        fs::create_dir_all(&auto_profiles).unwrap();
+        fs::write(
+            auto_profiles.join("python.yaml"),
+            "id: python\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: obs\n    command: [python3, -c, pass]\n    mode: observe\n",
+        )
+        .unwrap();
+        run_git(&["add", "pyproject.toml"]);
+        run_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        let auto_common = auto_root.join(".git");
+        let auto_layout = af_install::kitjson::Layout::new(&auto_root, &auto_common);
+        let auto_kit = auto_layout.kit_json();
+        fs::create_dir_all(auto_kit.parent().unwrap()).unwrap();
+        let write_kit_with_git = |git_path: &Path| {
+            let rec = json!({
+                "schema": af_install::kitjson::SCHEMA, "generation": 1,
+                "kit": {"version": "test", "target": "test", "artifact_digest": digest,
+                        "capabilities": ["afdesk/1"]},
+                "root": {"leader": auto_root, "common_dir": auto_common},
+                "binary": {"path": binary, "sha256": digest},
+                "toolchain": {"git": {"path": git_path, "sha256": "0".repeat(64)}},
+                "hooks": {}, "managed_hooks": {}, "host_registrations": {}
+            });
+            fs::write(&auto_kit, rec.to_string()).unwrap();
+        };
+
+        write_kit_with_git(&sys_git);
+        assert_eq!(
+            crate::required_relay_cap(&auto_root, &args(&["start"])),
+            Some("afdesk/4")
+        );
+        assert!(matches!(
+            af_install::relay_with_cap(&auto_root, Some("afdesk/4")),
+            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
+        ));
+
+        let in_leader = auto_root.join("fake-git");
+        fs::write(&in_leader, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&in_leader, fs::Permissions::from_mode(0o755)).unwrap();
+        write_kit_with_git(&in_leader);
+        assert_eq!(
+            crate::required_relay_cap(&auto_root, &args(&["start"])),
+            Some("afdesk/1")
+        );
+
+        let extra_dir = scratch("start-relay-bad-git");
+        let symlink_git = extra_dir.join("git-link");
+        std::os::unix::fs::symlink(&sys_git, &symlink_git).unwrap();
+        write_kit_with_git(&symlink_git);
+        assert_eq!(
+            crate::required_relay_cap(&auto_root, &args(&["start"])),
+            Some("afdesk/1")
+        );
+
+        let writable_git = extra_dir.join("git-writable");
+        fs::write(&writable_git, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&writable_git, fs::Permissions::from_mode(0o777)).unwrap();
+        write_kit_with_git(&writable_git);
+        assert_eq!(
+            crate::required_relay_cap(&auto_root, &args(&["start"])),
+            Some("afdesk/1")
+        );
+
+        fs::remove_dir_all(extra_dir).unwrap();
+        fs::remove_dir_all(auto_root).unwrap();
     }
 
     #[test]

@@ -100,14 +100,18 @@ pub(crate) fn require_afdesk4_for_record(
     Ok(())
 }
 
-fn require_afdesk4_if_mode(value: &J) -> Result<(), (String, u8)> {
-    if crate::seams::disabled("relay_capability") || !af_decl::profile::uses_gate_mode(value) {
+fn require_afdesk4_if_used(uses_mode: bool) -> Result<(), (String, u8)> {
+    if crate::seams::disabled("relay_capability") || !uses_mode {
         return Ok(());
     }
     if let Some(record) = installed_kit_record() {
         require_afdesk4_for_record(&record)?;
     }
     Ok(())
+}
+
+fn require_afdesk4_if_mode(value: &J) -> Result<(), (String, u8)> {
+    require_afdesk4_if_used(af_decl::profile::uses_gate_mode(value))
 }
 
 pub(crate) fn file_uses_gate_mode(kind: &str, path: &Path) -> bool {
@@ -133,8 +137,7 @@ pub(crate) fn profile_arg_uses_gate_mode(cwd: &Path, id: &str, stack: Option<&st
     let Ok(root) = checkout_root(cwd) else {
         return false;
     };
-    resolve_profile(&root, id, stack)
-        .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+    resolve_profile(&root, id, stack).is_ok_and(|resolved| resolved.uses_gate_mode)
 }
 
 pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> bool {
@@ -166,18 +169,32 @@ pub(crate) fn start_uses_gate_mode(cwd: &Path, opts: &crate::start::Options) -> 
                 return None;
             }
             af_install::launcher::verify_binary(&record).ok()?;
-            let git = record.toolchain_path("git")?.canonicalize().ok()?;
-            let meta = git.metadata().ok()?;
-            if git.starts_with(&leader)
-                || !meta.is_file()
-                || meta.mode() & 0o022 != 0
-                || !matches!(meta.uid(), 0) && meta.uid() != rustix::process::geteuid().as_raw()
+            let pinned_git = record.toolchain_path("git")?;
+            if std::fs::symlink_metadata(&pinned_git)
+                .ok()?
+                .file_type()
+                .is_symlink()
             {
                 return None;
             }
-            let expected = record.value["toolchain"]["git"]["sha256"].as_str()?;
-            let bytes = af_install::fsutil::read_regular(&git).ok()??;
-            if af_core::ledger::sha256_hex(&bytes) != expected {
+            let git = pinned_git.canonicalize().ok()?;
+            let mut roots = af_install::toolchain::registered_worktrees(&location.common);
+            for path in [&leader, &location.top, &location.common] {
+                roots.push((*path).to_path_buf());
+                if let Ok(canon) = path.canonicalize() {
+                    roots.push(canon);
+                }
+            }
+            let excluded = af_install::toolchain::Excluded { roots };
+            if excluded.contains(&pinned_git).is_some() || excluded.contains(&git).is_some() {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&git).ok()?;
+            if !meta.is_file()
+                || meta.mode() & 0o111 == 0
+                || meta.mode() & 0o022 != 0
+                || (!matches!(meta.uid(), 0) && meta.uid() != rustix::process::geteuid().as_raw())
+            {
                 return None;
             }
             crate::start::detect_stacks(&location.top, &leader, &git, &decls).ok()
@@ -208,8 +225,7 @@ pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
         .and_then(|n| stacks::local(&cx, &n).ok());
     if let Some(t) = &team_res
         && let Some(pid) = t.json.get("profile").and_then(J::as_str)
-        && resolve_profile(&root, pid, None)
-            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+        && resolve_profile(&root, pid, None).is_ok_and(|resolved| resolved.uses_gate_mode)
     {
         return true;
     }
@@ -228,7 +244,7 @@ pub(crate) fn stacks_use_gate_mode(cwd: &Path) -> bool {
     };
     effective.iter().any(|s| {
         resolve_profile(&root, &s.profile, Some(&s.id))
-            .is_ok_and(|resolved| profile::uses_gate_mode(&resolved.profile))
+            .is_ok_and(|resolved| resolved.uses_gate_mode)
     })
 }
 
@@ -450,7 +466,7 @@ pub(crate) fn resolve_copy(id: &str, copy: &J) -> Result<Resolved, DeclError> {
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {
     let root = checkout_root(&cwd()?)?;
     let r = resolve_profile(&root, id, stack).map_err(refused)?;
-    require_afdesk4_if_mode(&r.profile)?;
+    require_afdesk4_if_used(r.uses_gate_mode)?;
     let out = json!({
         "id": r.id,
         "source": r.source,
@@ -549,7 +565,7 @@ fn stacks_view() -> Outcome {
     let mut uses_mode = false;
     stacks::check_set(&cx, &final_stacks, &mut |s| {
         let r = lookup(&cx, &root, s)?;
-        uses_mode |= profile::uses_gate_mode(&r.profile);
+        uses_mode |= r.uses_gate_mode;
         let mut entry = s.to_json();
         entry["digest"] = J::from(r.digest);
         entry["local_override_digest"] = json!(r.local_override_digest);
@@ -606,5 +622,36 @@ mod tests {
                 .unwrap();
         let new_record = af_install::kitjson::KitRecord { value: new_value };
         assert!(require_afdesk4_for_record(&new_record).is_ok());
+    }
+
+    #[test]
+    fn overridden_base_mode_is_still_detected_by_decl_prechecks() {
+        let root = std::env::temp_dir().join(format!("af-decl-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join(".git");
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let profiles = root.join(".agent-flow").join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("python.yaml"),
+            "id: python\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ngates:\n  - id: obs\n    command: [python3, -c, pass]\n    mode: observe\n",
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("python@default.local.yaml"),
+            "gates:\n  - id: unit\n    command: [pytest]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".agent-flow").join("team.yaml"),
+            "schema: 1\nprofile: python\n",
+        )
+        .unwrap();
+
+        assert!(profile_arg_uses_gate_mode(&root, "python", Some("default")));
+        assert!(stacks_use_gate_mode(&root));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

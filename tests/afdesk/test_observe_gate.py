@@ -486,6 +486,106 @@ if INDEX:
         for ack in release:
             ack.unlink(missing_ok=True)
 
+    pref_base = tmp_path / "t3-prefetch"
+    pref_base.mkdir(parents=True, exist_ok=True)
+    pref_java = pref_base / "jdk" / "bin" / "java"
+    pref_java.parent.mkdir(parents=True)
+    pref_java.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pref_java.chmod(0o755)
+    base_gradlew = (
+        "#!/usr/bin/python3\n"
+        "import os, pathlib, sys\n"
+        "home = pathlib.Path(os.environ['GRADLE_USER_HOME'])\n"
+        "marker = home / 'prefetch-marker'\n"
+        "if not marker.exists():\n"
+        "    marker.write_text(f'from-base:{sys.argv[1]}')\n"
+        "    sys.exit(3)\n"
+        "sys.exit(0)\n"
+    )
+    pref_ctx = harness.new_repo(
+        pref_base / "repo",
+        binary=af,
+        state_root=pref_base / "state",
+        home=pref_base / "home",
+        files={
+            ".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n",
+            "gradlew": base_gradlew,
+        },
+        install=False,
+    )
+    (pref_ctx.path / "gradlew").chmod(0o755)
+    harness.run_git(pref_ctx.path, "add", "gradlew")
+    harness.run_git(
+        pref_ctx.path,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--amend",
+        "--no-edit",
+    )
+    base_oid = harness.run_git(pref_ctx.path, "rev-parse", "HEAD").stdout.strip()
+    inst = harness.run_af_env(
+        ["install", "--ci", "--toolchain", f"java={pref_java.parent.parent}"],
+        cwd=pref_ctx.path,
+        binary=af,
+        state_root=pref_ctx.state_root,
+        home=pref_ctx.home,
+    )
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+    pref_gates = [
+        {"id": "enforce-gradle", "command": ["./gradlew", "enforceTask"], "required": True},
+        {"id": "e2e", "command": ["./gradlew", "e2eTest"], "mode": "observe", "timeout_s": 10},
+    ]
+    pref_files = {
+        "gradlew": (
+            "#!/usr/bin/python3\n"
+            "import os, pathlib, sys\n"
+            "home = pathlib.Path(os.environ['GRADLE_USER_HOME'])\n"
+            "marker = home / 'prefetch-marker'\n"
+            "if not marker.exists():\n"
+            "    marker.write_text(f'from-agent:{sys.argv[1]}')\n"
+            "    sys.exit(4)\n"
+            "if marker.read_text() != f'from-base:{sys.argv[1]}':\n"
+            "    sys.exit(5)\n"
+            "sys.exit(0)\n"
+        ),
+    }
+    pref_ctx, pref_started, _ = _prepare_run(
+        pref_ctx,
+        pref_base,
+        gates=pref_gates,
+        gate_files=pref_files,
+        binary=af,
+        pid="k30pref",
+        provision={"gradle": {"prefetch": True}},
+        executable_files=("gradlew",),
+    )
+    pref_res = harness.run_af_env(
+        ["continue", "--run", pref_started.run_id],
+        cwd=pref_ctx.path,
+        binary=af,
+        home=pref_ctx.home,
+        state_root=pref_ctx.state_root,
+    )
+    assert pref_res.returncode in (0, 2), pref_res.stdout + pref_res.stderr
+    pref_receipt = _latest_verify_receipt(pref_ctx, pref_started.run_id)
+    assert pref_receipt["result"] == "green", pref_receipt
+    enf_prefetch = pref_receipt["provisioning"]["gradle"]["prefetch"]
+    assert enf_prefetch["result"] == "ran"
+    assert enf_prefetch["base"] == base_oid
+    assert enf_prefetch["gates"] == [{"id": "enforce-gradle", "exit_code": 3, "timed_out": False}]
+    obs_pref_gate = next(g for g in pref_receipt["gates"] if g["id"] == "e2e")
+    assert obs_pref_gate["mode"] == "observe"
+    assert obs_pref_gate["outcome"] == "green"
+    assert obs_pref_gate["exit_code"] == 0
+    prefetch_info = obs_pref_gate["provisioning"]["gradle"]["prefetch"]
+    assert prefetch_info["result"] == "ran"
+    assert prefetch_info["base"] == base_oid
+    assert prefetch_info["gates"] == [{"id": "e2e", "exit_code": 3, "timed_out": False}]
+
 
 def test_timeout_s_applies_to_observe_gate(tmp_path: Path):
     af = harness.default_af_bin()
@@ -547,42 +647,103 @@ def test_timeout_s_applies_to_observe_gate(tmp_path: Path):
 def test_observe_missing_receipt_does_not_error(tmp_path: Path):
     af = harness.default_af_bin()
     af_seam = harness.seam_af_bin()
-    for scenario, entrypoint, exit_code, child_signal in [
-        ("exit", "raise SystemExit(0)\n", 0, None),
-        ("killed", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", None, signal.SIGKILL),
+    gate_files_exit = {
+        "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
+        "pytest/__init__.py": "",
+        "pytest/__main__.py": "raise SystemExit(0)\n",
+    }
+    for case, mode, required, expected, binary, env in [
+        ("observe", "observe", False, "green", af, {}),
+        ("optional", "enforce", False, "error", af, {}),
+        ("disabled", "observe", False, "error", af_seam, {"AF_TEST_DISABLE": "observe_mode"}),
     ]:
-        gate_files = {
-            "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
-            "pytest/__init__.py": "",
-            "pytest/__main__.py": entrypoint,
-        }
-        for case, mode, required, expected, binary, env in [
-            ("observe", "observe", False, "green", af, {}),
-            ("optional", "enforce", False, "error", af, {}),
-            ("disabled", "observe", False, "error", af_seam, {"AF_TEST_DISABLE": "observe_mode"}),
-        ]:
-            gates = [
-                {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
-                {"id": "receipt-test", "command": ["python3", "-m", "pytest"], "mode": mode, "required": required},
-            ]
-            ctx, started, _ = _setup_run(
-                tmp_path, gates=gates, gate_files=gate_files, binary=binary,
-                subdir=f"t5-{scenario}-{case}", provision={"packages": ["pytest"]},
-            )
-            result = harness.run_af_env(
-                ["continue", "--run", started.run_id],
-                cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root, env=env,
-            )
-            assert result.returncode in (0, 2), result.stdout + result.stderr
-            receipt = _latest_verify_receipt(ctx, started.run_id)
-            assert receipt["result"] == expected, (scenario, case, receipt)
-            assert receipt["reason"] == ("gate_error" if expected == "error" else None)
-            gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
-            assert gate["mode"] == ("observe" if case == "observe" else "enforce")
-            assert gate["required"] is False
-            assert (gate["outcome"], gate["reason"]) == ("error", "no_receipt")
-            assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (exit_code, child_signal, False)
-            assert gate["junit_source"] is None
+        gates = [
+            {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
+            {"id": "receipt-test", "command": ["python3", "-m", "pytest"], "mode": mode, "required": required},
+        ]
+        ctx, started, _ = _setup_run(
+            tmp_path, gates=gates, gate_files=gate_files_exit, binary=binary,
+            subdir=f"t5-exit-{case}", provision={"packages": ["pytest"]},
+        )
+        result = harness.run_af_env(
+            ["continue", "--run", started.run_id],
+            cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root, env=env,
+        )
+        assert result.returncode in (0, 2), result.stdout + result.stderr
+        receipt = _latest_verify_receipt(ctx, started.run_id)
+        assert receipt["result"] == expected, (case, receipt)
+        assert receipt["reason"] == ("gate_error" if expected == "error" else None)
+        gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
+        assert gate["mode"] == ("observe" if case == "observe" else "enforce")
+        assert gate["required"] is False
+        assert (gate["outcome"], gate["reason"]) == ("error", "no_receipt")
+        assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (0, None, False)
+        assert gate["junit_source"] is None
+
+    gate_files_killed = {
+        "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
+        "pytest/__init__.py": "",
+        "pytest/__main__.py": "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+    }
+    for case, mode, required, expected_stack, expected_req, binary, env in [
+        ("observe", "observe", True, "green", False, af, {}),
+        ("optional", "enforce", False, "green", False, af, {}),
+        ("disabled", "observe", True, "fail", True, af_seam, {"AF_TEST_DISABLE": "observe_mode"}),
+    ]:
+        gates = [
+            {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
+            {"id": "receipt-test", "command": ["python3", "-m", "pytest"], "mode": mode, "required": required},
+        ]
+        ctx, started, _ = _setup_run(
+            tmp_path, gates=gates, gate_files=gate_files_killed, binary=binary,
+            subdir=f"t5-killed-{case}", provision={"packages": ["pytest"]},
+        )
+        result = harness.run_af_env(
+            ["continue", "--run", started.run_id],
+            cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root, env=env,
+        )
+        assert result.returncode in (0, 2), result.stdout + result.stderr
+        receipt = _latest_verify_receipt(ctx, started.run_id)
+        assert receipt["result"] == expected_stack, (case, receipt)
+        assert receipt["reason"] is None
+        gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
+        assert gate["mode"] == ("observe" if case == "observe" else "enforce")
+        assert gate["required"] is expected_req
+        assert (gate["outcome"], gate["reason"]) == ("fail", "signal_9")
+        assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (None, signal.SIGKILL, False)
+        assert gate["junit_source"] is None
+        if case == "observe":
+            assert gate["flaky"] is None
+            assert len(_verify_receipts(ctx, started.run_id, _status_events(ctx, started.run_id))) == 1
+
+    fifo_gates = [
+        {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
+        {"id": "observe-fifo", "command": ["python3", "fifo_gate.py"], "mode": "observe", "timeout_s": 5},
+    ]
+    fifo_files = {
+        "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
+        "fifo_gate.py": "import os\nos.mkfifo(os.environ['AF_VERIFY_JUNIT'])\n",
+    }
+    ctx_fifo, started_fifo, _ = _setup_run(
+        tmp_path, gates=fifo_gates, gate_files=fifo_files, binary=af, subdir="t5-fifo",
+    )
+    res_fifo = harness.run_af_env(
+        ["continue", "--run", started_fifo.run_id],
+        cwd=ctx_fifo.path,
+        binary=af,
+        home=ctx_fifo.home,
+        state_root=ctx_fifo.state_root,
+        timeout=20.0,
+    )
+    assert res_fifo.returncode in (0, 2), res_fifo.stdout + res_fifo.stderr
+    receipt_fifo = _latest_verify_receipt(ctx_fifo, started_fifo.run_id)
+    assert receipt_fifo["result"] == "green"
+    assert receipt_fifo["reason"] is None
+    obs_fifo = next(g for g in receipt_fifo["gates"] if g["id"] == "observe-fifo")
+    assert obs_fifo["mode"] == "observe"
+    assert (obs_fifo["outcome"], obs_fifo["reason"]) == ("error", "no_receipt")
+    assert (obs_fifo["exit_code"], obs_fifo["signal"], obs_fifo["timed_out"]) == (0, None, False)
+    assert obs_fifo["junit_source"] is None
 
 
 def test_observe_runs_after_required(tmp_path: Path):
@@ -775,6 +936,117 @@ def test_observe_runs_after_required(tmp_path: Path):
                     "java": ("unavailable", "toolchain_unreadable"),
                 }
             ord_c.unlink()
+
+        unpinned_uv_gates = [
+            {"id": "required", "command": ["python3", "-c", "import sys; sys.exit(0)"], "required": True},
+            {"id": "uv-obs", "command": ["uv", "run", "pytest"], "mode": "observe"},
+        ]
+        ctx_uv, started_uv, _ = _setup_run(
+            tmp_path,
+            gates=unpinned_uv_gates,
+            gate_files={"uv.lock": "version = 1\n"},
+            binary=af,
+            subdir="t6-stdlib-uv-unpinned",
+            install_args=("--ci", "--toolchain", f"java={java.parent.parent}"),
+        )
+        res_uv = harness.run_af_env(
+            ["continue", "--run", started_uv.run_id],
+            cwd=ctx_uv.path,
+            binary=af,
+            home=ctx_uv.home,
+            state_root=ctx_uv.state_root,
+        )
+        assert res_uv.returncode in (0, 2), res_uv.stdout + res_uv.stderr
+        rec_uv = _latest_verify_receipt(ctx_uv, started_uv.run_id)
+        assert rec_uv["result"] == "green", rec_uv
+        assert rec_uv["provisioning"]["kind"] == "none"
+        uv_obs = next(g for g in rec_uv["gates"] if g["id"] == "uv-obs")
+        assert (uv_obs["outcome"], uv_obs["reason"]) == ("unavailable", "provisioning_failed")
+
+        nested_log = Path("/dev/shm") / f"af-k30-nested-{uuid.uuid4().hex}.log"
+        try:
+            nested_java = tmp_path / "nested-jdk" / "bin" / "java"
+            nested_java.parent.mkdir(parents=True)
+            nested_java.write_text(
+                f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'java fixture'; exit 0; fi\n"
+                f"printf '%s\\n' java >> {str(nested_log)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            nested_java.chmod(0o755)
+            nested_files = {
+                "obs.sh": "#!/bin/sh\nexec ./scripts/run-gradle.sh e2eTest\n",
+                "scripts/run-gradle.sh": "#!/bin/sh\nexec ./gradlew \"$@\"\n",
+                "gradlew": f"#!/bin/sh\nprintf '%s\\n' gradlew >> {str(nested_log)!r}\nexit 1\n",
+            }
+            for tag, req_code, want_log in [
+                ("fail", 1, ["required", "required"]),
+                ("pass", 0, ["required", "gradlew"]),
+            ]:
+                nested_gates = [
+                    {
+                        "id": "required",
+                        "command": [
+                            "python3",
+                            "-c",
+                            f"import pathlib\nwith open({str(nested_log)!r}, 'a') as f: f.write('required\\n')\nraise SystemExit({req_code})",
+                        ],
+                        "required": True,
+                    },
+                    {"id": "obs", "command": ["./obs.sh"], "mode": "observe"},
+                ]
+                ctx_n, started_n, _ = _setup_run(
+                    tmp_path,
+                    gates=nested_gates,
+                    gate_files=nested_files,
+                    binary=af,
+                    subdir=f"t6-nested-jvm-{tag}",
+                    provision={"gradle": {}},
+                    install_args=("--ci", "--toolchain", f"java={nested_java.parent.parent}"),
+                    executable_files=("obs.sh", "scripts/run-gradle.sh", "gradlew"),
+                )
+                res_n = harness.run_af_env(
+                    ["continue", "--run", started_n.run_id],
+                    cwd=ctx_n.path,
+                    binary=af,
+                    home=ctx_n.home,
+                    state_root=ctx_n.state_root,
+                )
+                assert res_n.returncode in (0, 2), res_n.stdout + res_n.stderr
+                rec_n = _latest_verify_receipt(ctx_n, started_n.run_id)
+                assert rec_n["result"] == ("fail" if req_code else "green"), rec_n
+                assert rec_n["toolchain_probe"] is None
+                assert nested_log.read_text(encoding="utf-8").splitlines() == want_log
+                nested_log.unlink()
+        finally:
+            nested_log.unlink(missing_ok=True)
+
+        npm_wrap_gates = [
+            {"id": "unit-wrap", "command": ["./run.sh"], "required": True},
+            {"id": "obs-pw", "command": ["npx", "playwright", "test"], "mode": "observe"},
+        ]
+        npm_wrap_files = {
+            "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": {"": {}}}),
+            "run.sh": "#!/bin/sh\nexec ./scripts/check.sh\n",
+            "scripts/check.sh": "#!/bin/sh\nexec npm test\n",
+        }
+        ctx_nw, started_nw, _ = _setup_run(
+            tmp_path,
+            gates=npm_wrap_gates,
+            gate_files=npm_wrap_files,
+            binary=af,
+            subdir="t6-enforce-npm-wrapper",
+            executable_files=("run.sh", "scripts/check.sh"),
+        )
+        res_nw = harness.run_af_env(
+            ["continue", "--run", started_nw.run_id],
+            cwd=ctx_nw.path,
+            binary=af,
+            home=ctx_nw.home,
+            state_root=ctx_nw.state_root,
+        )
+        assert res_nw.returncode in (0, 2), res_nw.stdout + res_nw.stderr
+        rec_nw = _latest_verify_receipt(ctx_nw, started_nw.run_id)
+        assert rec_nw["provisioning"]["kind"] == "npm_lock", rec_nw
     finally:
         obs_a.unlink(missing_ok=True)
         enf_b.unlink(missing_ok=True)
@@ -936,6 +1208,41 @@ def test_enforce_is_default(tmp_path: Path):
     pt_res = harness.start_run(pt_ctx, profile="ptobs", binary=af, check=False)
     assert pt_res.result.returncode == 0, pt_res.result.stdout + pt_res.result.stderr
 
+    opt_kill_gates = [
+        {"id": "pass", "command": ["python3", "pass_gate.py"], "required": True},
+        {"id": "opt-killed", "command": ["python3", "-m", "pytest"], "required": False},
+    ]
+    opt_kill_files = {
+        "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
+        "pytest/__init__.py": "",
+        "pytest/__main__.py": "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+    }
+    ctx_ok, started_ok, _ = _setup_run(
+        tmp_path,
+        gates=opt_kill_gates,
+        gate_files=opt_kill_files,
+        binary=af,
+        subdir="t9-opt-sigkill",
+        provision={"packages": ["pytest"]},
+    )
+    res_ok = harness.run_af_env(
+        ["continue", "--run", started_ok.run_id],
+        cwd=ctx_ok.path,
+        binary=af,
+        home=ctx_ok.home,
+        state_root=ctx_ok.state_root,
+    )
+    assert res_ok.returncode in (0, 2), res_ok.stdout + res_ok.stderr
+    rec_ok = _latest_verify_receipt(ctx_ok, started_ok.run_id)
+    assert rec_ok["result"] == "green", rec_ok
+    assert rec_ok["reason"] is None
+    g_opt = next(g for g in rec_ok["gates"] if g["id"] == "opt-killed")
+    assert g_opt["mode"] == "enforce"
+    assert g_opt["required"] is False
+    assert (g_opt["outcome"], g_opt["reason"]) == ("fail", "signal_9")
+    assert (g_opt["exit_code"], g_opt["signal"], g_opt["timed_out"]) == (None, signal.SIGKILL, False)
+    assert g_opt["junit_source"] is None
+
 
 def test_observe_gate_killed_by_cancel(tmp_path: Path):
     af = harness.default_af_bin()
@@ -1012,8 +1319,11 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
         assert p1a_ok, f"P1a: {p1a_why}"
         p1b_ok, p1b_why = harness.p1b_scope_and_cwd_clear(scope_root, started.run_id, ws)
         assert p1b_ok, f"P1b: {p1b_why}"
+        worktree_rel = ws.resolve().relative_to((ctx.state_root / "worktrees").resolve())
+        assert len(worktree_rel.parts) == 2 and worktree_rel.parts[1] == f"int-{started.run_id}"
+        repo_id = worktree_rel.parts[0]
         p2_ok, p2_why = harness.p2_no_residue(
-            ctx.common, ctx.state_root, started.run_id, leader=ctx.path
+            ctx.common, ctx.state_root, started.run_id, repo_id=repo_id, leader=ctx.path
         )
         assert p2_ok, f"P2: {p2_why}"
         replay = harness.run_af_env(

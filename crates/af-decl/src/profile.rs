@@ -878,6 +878,7 @@ pub struct Resolved {
     pub overrides: Vec<String>,
     pub local_override_digest: Option<String>,
     pub profile: J,
+    pub uses_gate_mode: bool,
 }
 
 pub fn no_such_profile(id: &str) -> String {
@@ -904,11 +905,13 @@ pub fn resolve(
     let src = cx.add(base.label.clone());
     let mut tree = yaml::load(&base.bytes, &base.label, src)?;
     let plain = validate(&cx, &tree, Some(id))?;
+    let mut any_uses_gate_mode = uses_gate_mode(&plain);
     let mut overrides = Vec::new();
     for over in [local, stack_local].into_iter().flatten() {
         let src = cx.add(over.label.clone());
         let node = yaml::load(&over.bytes, &over.label, src)?;
-        validate_override(&cx, &node, id)?;
+        let over_json = validate_override(&cx, &node, id)?;
+        any_uses_gate_mode |= uses_gate_mode(&over_json);
         merge(&mut tree, &node);
         overrides.push(over.label);
     }
@@ -916,6 +919,7 @@ pub fn resolve(
         (plain, None)
     } else {
         let merged = validate(&cx, &tree, Some(id))?;
+        any_uses_gate_mode |= uses_gate_mode(&merged);
         let digest = canonical_digest(&merged);
         (merged, Some(digest))
     };
@@ -927,6 +931,7 @@ pub fn resolve(
         overrides,
         local_override_digest,
         profile,
+        uses_gate_mode: any_uses_gate_mode,
     })
 }
 
@@ -1112,5 +1117,66 @@ mod tests {
         assert_eq!(id_from_file_name("python.yaml"), "python");
         assert_eq!(id_from_file_name("python.local.yaml"), "python");
         assert_eq!(id_from_file_name("python@api.local.yaml"), "python");
+    }
+
+    #[test]
+    fn uses_gate_mode_tracks_base_and_overridden_layers() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let base_with_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: obs, command: [pytest], mode: observe}\n",
+            )),
+            None,
+            Some(src(
+                "p@default.local.yaml",
+                "gates:\n  - {id: t, command: [pytest]}\n",
+            )),
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&base_with_mode.profile));
+        assert!(base_with_mode.uses_gate_mode);
+
+        let local_with_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: obs, command: [pytest], mode: observe}\n",
+            )),
+            Some(src(
+                "p@default.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&local_with_mode.profile));
+        assert!(local_with_mode.uses_gate_mode);
+
+        let no_mode = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\ngates:\n  - {id: t, command: [pytest]}\n",
+            )),
+            Some(src(
+                "p.local.yaml",
+                "gates:\n  - {id: t, command: [pytest, -q]}\n",
+            )),
+            None,
+        )
+        .unwrap();
+        assert!(!uses_gate_mode(&no_mode.profile));
+        assert!(!no_mode.uses_gate_mode);
     }
 }

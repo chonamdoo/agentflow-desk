@@ -673,7 +673,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
             })
             .unwrap_or_default()
     };
-    let uses_mode = af_decl::profile::uses_gate_mode(p);
+    let uses_mode = resolved.uses_gate_mode;
     let gates = p["gates"]
         .as_array()
         .map(|a| {
@@ -1519,7 +1519,7 @@ fn tree_of(
 
 // --- provisioning, gates -------------------------------------------------------------------
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct LockNeeds {
     uv: bool,
     npm: bool,
@@ -1531,7 +1531,14 @@ impl LockNeeds {
         npm: true,
     };
 
-    fn for_gate(gate: &Gate, project_fallback: Self) -> Self {
+    fn for_gate_in_checkout(
+        gate: &Gate,
+        checkout: &Path,
+        root: &str,
+        npm_bins: &BTreeSet<String>,
+        project_fallback: Self,
+        conservative_opaque: bool,
+    ) -> Self {
         let Some(word) = gate.argv.first() else {
             return Self::default();
         };
@@ -1548,39 +1555,60 @@ impl LockNeeds {
                 npm: false,
             };
         }
-        let inline_loads_package = gate.argv.get(2).is_some_and(|source| {
-            source
-                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                .any(|word| matches!(word, "import" | "__import__" | "require"))
-        });
         let name = path.file_name().and_then(|name| name.to_str());
+        if matches!(name, Some("sh" | "bash" | "dash" | "zsh")) {
+            let info = inspect_shell_gate_argv(&gate.argv, checkout, root, npm_bins);
+            return Self::from_inspection(info, project_fallback, conservative_opaque);
+        }
+        if word.contains('/') {
+            let info = inspect_gate_script(word, checkout, root, npm_bins);
+            return Self::from_inspection(info, project_fallback, conservative_opaque);
+        }
         match name {
-            Some("python" | "python3")
-                if gate.argv.get(1).is_some_and(|arg| {
-                    matches!(arg.as_str(), "-V" | "--version")
-                        || arg == "-c" && !inline_loads_package
-                }) =>
-            {
-                Self::default()
-            }
-            Some("node")
-                if gate.argv.get(1).is_some_and(|arg| {
-                    matches!(arg.as_str(), "-v" | "--version")
-                        || matches!(arg.as_str(), "-e" | "--eval") && !inline_loads_package
-                }) =>
-            {
-                Self::default()
-            }
+            Some("python" | "python3") => match python_inline_kind(&gate.argv) {
+                PythonInline::Version => Self::default(),
+                PythonInline::Code(code) => {
+                    if python_source_needs_uv(&code) {
+                        Self {
+                            uv: true,
+                            npm: false,
+                        }
+                    } else {
+                        Self::default()
+                    }
+                }
+                PythonInline::Other => Self {
+                    uv: true,
+                    npm: false,
+                },
+            },
+            Some("node") => match node_inline_kind(&gate.argv) {
+                NodeInline::Version => Self::default(),
+                NodeInline::Code(code) => {
+                    if node_source_needs_npm(&code) {
+                        Self {
+                            uv: false,
+                            npm: true,
+                        }
+                    } else {
+                        Self::default()
+                    }
+                }
+                NodeInline::Other => Self {
+                    uv: false,
+                    npm: true,
+                },
+            },
             Some(
-                "python" | "python3" | "uv" | "pytest" | "py.test" | "ruff" | "mypy" | "coverage"
-                | "pylint" | "poetry" | "tox",
+                "uv" | "pytest" | "py.test" | "ruff" | "mypy" | "coverage" | "pylint" | "poetry"
+                | "tox",
             ) => Self {
                 uv: true,
                 npm: false,
             },
             Some(
-                "node" | "npm" | "npx" | "pnpm" | "yarn" | "playwright" | "tsc" | "eslint"
-                | "vitest" | "jest" | "tsx" | "next" | "vite" | "prettier",
+                "npm" | "npx" | "pnpm" | "yarn" | "playwright" | "tsc" | "eslint" | "vitest"
+                | "jest" | "tsx" | "next" | "vite" | "prettier",
             ) => Self {
                 uv: false,
                 npm: true,
@@ -1598,41 +1626,33 @@ impl LockNeeds {
                     npm: true,
                 }
             }
+            _ if is_project_tool(&gate.argv) && npm_bins.contains(word) => Self {
+                uv: false,
+                npm: true,
+            },
             _ if is_project_tool(&gate.argv) => project_fallback,
             _ => Self::default(),
         }
     }
 
-    fn named<'a>(gates: impl Iterator<Item = &'a Gate>) -> Self {
-        gates.fold(Self::default(), |needs, gate| {
-            needs.union(Self::for_gate(gate, Self::default()))
-        })
-    }
-
     fn enforcing(
         stack: &StackProfile,
         observe_only: Option<Self>,
+        checkout: &Path,
         npm_bins: &BTreeSet<String>,
     ) -> Self {
         let mut gates = stack.gates.iter().filter(|g| g.mode == GateMode::Enforce);
         if let Some(observe_only) = observe_only {
             let fallback = Self::BOTH.excluding(observe_only);
             gates.fold(Self::default(), |needs, gate| {
-                let npm_bin = gate
-                    .argv
-                    .first()
-                    .is_some_and(|word| npm_bins.contains(word));
-                let named = Self::for_gate(gate, Self::default());
-                let required = if !named.uv && !named.npm && is_project_tool(&gate.argv) && npm_bin
-                {
-                    Self {
-                        uv: false,
-                        npm: true,
-                    }
-                } else {
-                    Self::for_gate(gate, fallback)
-                };
-                needs.union(required)
+                needs.union(Self::for_gate_in_checkout(
+                    gate,
+                    checkout,
+                    &stack.pin.root,
+                    npm_bins,
+                    fallback,
+                    true,
+                ))
             })
         } else if gates.next().is_some() {
             Self::BOTH
@@ -1645,6 +1665,25 @@ impl LockNeeds {
         Self {
             uv: self.uv && !other.uv,
             npm: self.npm && !other.npm,
+        }
+    }
+
+    fn from_inspection(
+        info: ScriptInspection,
+        project_fallback: Self,
+        conservative_opaque: bool,
+    ) -> Self {
+        if info.opaque && conservative_opaque {
+            return Self::BOTH;
+        }
+        let base = Self {
+            uv: info.uv,
+            npm: info.npm,
+        };
+        if info.unknown_project_tool {
+            base.union(project_fallback)
+        } else {
+            base
         }
     }
 
@@ -1682,57 +1721,35 @@ fn locked_npm_bins(checkout: &Path, root: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn gate_uses_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
+fn gate_jvm_status(gate: &Gate, checkout: &Path, root: &str) -> (bool, bool) {
     let Some(word) = gate.argv.first() else {
-        return false;
+        return (false, false);
     };
     let jvm_word = |word| matches!(word, "gradlew" | "gradle" | "java" | "javac");
-    if Path::new(word)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(jvm_word)
-    {
-        return true;
+    let file_name = Path::new(word).file_name().and_then(|name| name.to_str());
+    if file_name.is_some_and(jvm_word) {
+        return (true, false);
+    }
+    if matches!(file_name, Some("sh" | "bash" | "dash" | "zsh")) {
+        let empty_bins = BTreeSet::new();
+        let info = inspect_shell_gate_argv(&gate.argv, checkout, root, &empty_bins);
+        return (info.jvm, info.opaque);
     }
     if !word.contains('/') {
-        return false;
+        return (false, false);
     }
-    let Ok(checkout) = fs::canonicalize(checkout) else {
-        return false;
-    };
-    let Ok(script) = fs::canonicalize(checkout.join(root).join(word)) else {
-        return false;
-    };
-    if !script.starts_with(checkout) {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(&script) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return false;
-    }
-    af_install::fsutil::read_regular(&script)
-        .ok()
-        .flatten()
-        .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .filter(|source| source.starts_with("#!"))
-        .is_some_and(|source| {
-            source
-                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                .any(|word| {
-                    jvm_word(word)
-                        || matches!(
-                            word,
-                            "JAVA_HOME"
-                                | "ANDROID_HOME"
-                                | "GRADLE_USER_HOME"
-                                | "GRADLE_RO_DEP_CACHE"
-                                | "AF_VERIFY_GRADLE_BUILD_DIR"
-                        )
-                })
-        })
+    let empty_bins = BTreeSet::new();
+    let info = inspect_gate_script(word, checkout, root, &empty_bins);
+    (info.jvm, info.opaque)
+}
+
+fn gate_uses_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
+    gate_jvm_status(gate, checkout, root).0
+}
+
+fn gate_may_use_jvm(gate: &Gate, checkout: &Path, root: &str) -> bool {
+    let (jvm, opaque) = gate_jvm_status(gate, checkout, root);
+    jvm || opaque
 }
 
 fn enforce_uses_gradle(stack: &StackProfile, checkout: &Path) -> bool {
@@ -1747,7 +1764,7 @@ fn enforce_uses_gradle(stack: &StackProfile, checkout: &Path) -> bool {
             .gates
             .iter()
             .any(|g| g.mode == GateMode::Observe && gate_uses_jvm(g, checkout, &stack.pin.root))
-            || enforce.any(|g| gate_uses_jvm(g, checkout, &stack.pin.root)))
+            || enforce.any(|g| gate_may_use_jvm(g, checkout, &stack.pin.root)))
 }
 
 #[derive(Clone)]
@@ -2098,6 +2115,13 @@ fn jvm_setup(
     })
 }
 
+fn is_gradlew_gate(g: &Gate) -> bool {
+    g.argv
+        .first()
+        .and_then(|w| Path::new(w).file_name().and_then(|n| n.to_str()))
+        == Some("gradlew")
+}
+
 /// The base-commit dependency prefetch (§32.x feat/1b-gradle-prefetch, #103
 /// 안 A2): the run's base commit — the tree the user started from, never
 /// the agent's — is extracted under the scratch, and each `gradlew` gate of
@@ -2108,22 +2132,16 @@ fn jvm_setup(
 fn gradle_prefetch(
     job: &Job<'_>,
     sb: &Sandbox<'_>,
-    layout: &Layout,
     stack: &StackProfile,
+    target_gates: &[&Gate],
     env: &[(String, String)],
     read_dirs: &[PathBuf],
 ) -> Value {
+    let layout = sb.layout;
     let Some(base) = job.base.as_deref() else {
         return json!({"result": "not_run", "base": null, "reason": "no_base"});
     };
-    let has_enforce_gradlew = stack.gates.iter().any(|g| {
-        g.mode == GateMode::Enforce
-            && g.argv
-                .first()
-                .and_then(|w| Path::new(w).file_name().and_then(|n| n.to_str()))
-                == Some("gradlew")
-    });
-    if !has_enforce_gradlew {
+    if !target_gates.iter().any(|g| is_gradlew_gate(g)) {
         return json!({"result": "not_run", "base": base, "reason": "no_gradlew_gate"});
     }
     let proxy = match venv::proxy::Proxies::read(env) {
@@ -2146,7 +2164,7 @@ fn gradle_prefetch(
     let mut env = env.to_vec();
     venv::put(&mut env, "AF_VERIFY_GRADLE_BUILD_DIR", path_str(&build));
     let mut gates = Vec::new();
-    for g in stack.gates.iter().filter(|g| g.mode == GateMode::Enforce) {
+    for g in target_gates.iter().copied().filter(|g| is_gradlew_gate(g)) {
         let Some(first) = g.argv.first() else {
             continue;
         };
@@ -2155,7 +2173,7 @@ fn gradle_prefetch(
             .ok()
             .zip(fs::canonicalize(&at.checkout).ok())
             .is_some_and(|(p, top)| p.starts_with(&top) && p.is_file());
-        if Path::new(first).file_name().and_then(|n| n.to_str()) != Some("gradlew") || !inside {
+        if !inside {
             continue;
         }
         let argv: Vec<OsString> = std::iter::once(program.into_os_string())
@@ -2420,6 +2438,46 @@ fn gate_network(
     }
 }
 
+const JUNIT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum JunitFile {
+    Missing,
+    Bytes(Vec<u8>),
+    Rejected,
+    Oversized,
+}
+
+fn read_junit_file(path: &Path) -> JunitFile {
+    use std::io::Read as _;
+    let file = match af_install::fsutil::open_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return JunitFile::Missing,
+        Err(_) => return JunitFile::Rejected,
+    };
+    let Ok(meta) = file.metadata() else {
+        return JunitFile::Rejected;
+    };
+    if !meta.is_file() {
+        return JunitFile::Rejected;
+    }
+    if meta.len() > JUNIT_MAX_BYTES {
+        return JunitFile::Oversized;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(JUNIT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return JunitFile::Rejected;
+    }
+    if bytes.len() as u64 > JUNIT_MAX_BYTES {
+        return JunitFile::Oversized;
+    }
+    JunitFile::Bytes(bytes)
+}
+
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
     let layout = cx.sb.layout;
     let checkout = &layout.checkout;
@@ -2489,7 +2547,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         }
     }
     let junit_path = layout.junit.join(format!("{index}.xml"));
-    let _ = fs::remove_file(&junit_path);
+    let _ = clear_entry(&junit_path);
     let gradle_test = cx.gradle_build.is_some() && is_gradle_test_gate(&g.argv);
     if let (true, Some(build)) = (gradle_test, &cx.gradle_build) {
         clear_gradle_results(build);
@@ -2544,9 +2602,12 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     }
     // The gate's own JUnit file, then (a Gradle test gate) the Gradle
     // `test-results` files (§32.x feat/1b-stack-verify).
-    let own = fs::read(&junit_path)
-        .ok()
-        .map(|b| junit::parse(&String::from_utf8_lossy(&b)));
+    let (own, own_rejected) = match read_junit_file(&junit_path) {
+        JunitFile::Missing => (None, false),
+        JunitFile::Rejected => (None, true),
+        JunitFile::Oversized => (Some(None), false),
+        JunitFile::Bytes(b) => (Some(junit::parse(&String::from_utf8_lossy(&b))), false),
+    };
     let gradle = gradle_test.then(|| {
         let build = cx
             .gradle_build
@@ -2555,7 +2616,9 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         gradle_result_files(build).and_then(|files| {
             let mut cases = Vec::new();
             for file in &files {
-                let bytes = fs::read(file).map_err(|_| ())?;
+                let JunitFile::Bytes(bytes) = read_junit_file(file) else {
+                    return Err(());
+                };
                 cases.extend(junit::parse(&String::from_utf8_lossy(&bytes)).ok_or(())?);
             }
             Ok((files.len(), cases))
@@ -2569,10 +2632,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     });
     let (state, cases) = match (own, gradle) {
         (Some(None), _) | (_, Some(Err(()))) => (Receipt::Damaged, vec![]),
-        (None, None) if is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
-        (None, Some(Ok((0, _)))) if o.signal == Some(rustix::process::Signal::KILL.as_raw()) => {
-            (Receipt::Absent, vec![])
-        }
+        (None, None) if own_rejected || is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
         (None, None) => (Receipt::NotRequired, vec![]),
         (own, gradle) => {
             let mut cases = own.flatten().unwrap_or_default();
@@ -2848,8 +2908,13 @@ fn run_stack(
         && !toolchain_unreadable
         && prov.receipt.get("gradle").is_some()
     {
+        let enforce_targets: Vec<&Gate> = stack
+            .gates
+            .iter()
+            .filter(|g| g.mode == GateMode::Enforce)
+            .collect();
         prov.receipt["gradle"]["prefetch"] =
-            gradle_prefetch(job, &sb, &layout, stack, &base_env, &read_dirs);
+            gradle_prefetch(job, &sb, stack, &enforce_targets, &base_env, &read_dirs);
     }
     let (enforce_gates, observe_gates): (Vec<_>, Vec<_>) = stack
         .gates
@@ -3015,7 +3080,7 @@ fn verify_pass(
     stacks: &[&StackProfile],
     tag: &str,
     allow_observe: bool,
-    observe_only: Option<LockNeeds>,
+    group_members: &[StackProfile],
 ) -> Result<(Vec<StackRun>, Vec<usize>), Fail> {
     let layout = sb.layout;
     let all = |result: &'static str, reason: &str, extra: &dyn Fn(&mut Value)| {
@@ -3075,14 +3140,48 @@ fn verify_pass(
         }));
     }
     let root = &stacks[0].pin.provision_root;
-    let npm_bins = if observe_only.is_some_and(|needs| needs.npm) {
+    let has_group_observe = group_members
+        .iter()
+        .any(|s| s.gates.iter().any(|g| g.mode == GateMode::Observe));
+    let npm_bins = if has_group_observe {
         locked_npm_bins(&layout.checkout, root)
     } else {
         BTreeSet::new()
     };
+    let observe_only = has_group_observe.then(|| {
+        let mut observe_named = LockNeeds::default();
+        let mut enforce_named = LockNeeds::default();
+        for member in group_members {
+            for gate in &member.gates {
+                match gate.mode {
+                    GateMode::Observe => {
+                        observe_named = observe_named.union(LockNeeds::for_gate_in_checkout(
+                            gate,
+                            &layout.checkout,
+                            &member.pin.root,
+                            &npm_bins,
+                            LockNeeds::default(),
+                            false,
+                        ));
+                    }
+                    GateMode::Enforce => {
+                        enforce_named = enforce_named.union(LockNeeds::for_gate_in_checkout(
+                            gate,
+                            &layout.checkout,
+                            &member.pin.root,
+                            &npm_bins,
+                            LockNeeds::default(),
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+        observe_named.excluding(enforce_named)
+    });
     let needs: Vec<_> = stacks
         .iter()
-        .map(|stack| LockNeeds::enforcing(stack, observe_only, &npm_bins))
+        .map(|stack| LockNeeds::enforcing(stack, observe_only, &layout.checkout, &npm_bins))
         .collect();
     let shared = needs
         .iter()
@@ -3321,8 +3420,16 @@ fn run_observe_gate(
     };
     let mut env = scratch_env(job, &layout);
     let mut read_dirs = job.tools.dirs();
-    let needs = LockNeeds::for_gate(g, LockNeeds::BOTH);
     let root = &stack.pin.provision_root;
+    let npm_bins = locked_npm_bins(&layout.checkout, root);
+    let needs = LockNeeds::for_gate_in_checkout(
+        g,
+        &layout.checkout,
+        &stack.pin.root,
+        &npm_bins,
+        LockNeeds::BOTH,
+        true,
+    );
     let lock = combine(
         needs
             .uv
@@ -3338,7 +3445,7 @@ fn run_observe_gate(
         read_dirs.push(npm.package.clone());
     }
     let decl = stack.gradle.as_ref().filter(|_| {
-        gate_uses_jvm(g, &layout.checkout, &stack.pin.root)
+        gate_may_use_jvm(g, &layout.checkout, &stack.pin.root)
             || !stack
                 .gates
                 .iter()
@@ -3363,6 +3470,16 @@ fn run_observe_gate(
         );
         unreadable = failed || out.iter().any(|probe| probe["result"] == "not_run");
         probes.extend(out);
+    }
+    if let Some(decl) = decl
+        && decl.prefetch
+        && prov.ok
+        && !unreadable
+        && prov.receipt.get("gradle").is_some()
+        && is_gradlew_gate(g)
+    {
+        prov.receipt["gradle"]["prefetch"] =
+            gradle_prefetch(job, &sb, stack, &[g], &env, &read_dirs);
     }
     let net_probe =
         (job.enforced && !g.network_required).then(|| af_sandbox::network::probe().is_ok());
@@ -4314,13 +4431,6 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         {
             fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
         }
-        let gates = members.iter().flat_map(|stack| &stack.gates);
-        let observing = gates.clone().filter(|gate| gate.mode == GateMode::Observe);
-        let observe_only = observing.clone().next().map(|_| {
-            LockNeeds::named(observing).excluding(LockNeeds::named(
-                gates.filter(|gate| gate.mode == GateMode::Enforce),
-            ))
-        });
         let rerun_on_fail = records
             .iter()
             .find_map(|r| match &r.payload {
@@ -4356,7 +4466,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 leaf_cleanup_failed: &leaf_cleanup_failed,
                 refused: &refused,
             };
-            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe, observe_only);
+            let out = verify_pass(&job_cx, &sb, only, &tag, allow_observe, &members);
             if !leaf_cleanup_failed.get() {
                 let _ = remove_tree(&layout.base);
             }
@@ -5167,5 +5277,1979 @@ mod k4_verify_seq_tests {
         assert_eq!(next_scoped_job_seq(&base, 10), 16);
         assert_eq!(next_scoped_job_seq(&base, 20), 21);
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+const SCRIPT_INSPECT_MAX_BYTES: u64 = 64 * 1024;
+const SCRIPT_INSPECT_MAX_DEPTH: usize = 4;
+
+const PYTHON_STDLIB: &[&str] = &[
+    "__future__",
+    "abc",
+    "aifc",
+    "argparse",
+    "array",
+    "ast",
+    "asyncio",
+    "atexit",
+    "audioop",
+    "base64",
+    "bdb",
+    "binascii",
+    "bisect",
+    "builtins",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "cgi",
+    "cgitb",
+    "chunk",
+    "cmath",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
+    "crypt",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "doctest",
+    "email",
+    "encodings",
+    "enum",
+    "errno",
+    "faulthandler",
+    "fcntl",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "gc",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "grp",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "imaplib",
+    "imghdr",
+    "inspect",
+    "io",
+    "ipaddress",
+    "itertools",
+    "json",
+    "keyword",
+    "lib2to3",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "mailcap",
+    "marshal",
+    "math",
+    "mimetypes",
+    "mmap",
+    "modulefinder",
+    "multiprocessing",
+    "netrc",
+    "nis",
+    "nntplib",
+    "numbers",
+    "operator",
+    "optparse",
+    "os",
+    "ossaudiodev",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pickletools",
+    "pipes",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posix",
+    "posixpath",
+    "pprint",
+    "profile",
+    "pstats",
+    "pty",
+    "pwd",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "readline",
+    "reprlib",
+    "resource",
+    "rlcompleter",
+    "sched",
+    "secrets",
+    "select",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtpd",
+    "smtplib",
+    "sndhdr",
+    "socket",
+    "socketserver",
+    "spwd",
+    "sqlite3",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "sunau",
+    "symtable",
+    "sys",
+    "sysconfig",
+    "syslog",
+    "tabnanny",
+    "tarfile",
+    "telnetlib",
+    "tempfile",
+    "termios",
+    "textwrap",
+    "threading",
+    "time",
+    "timeit",
+    "tkinter",
+    "token",
+    "tokenize",
+    "tomllib",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "turtle",
+    "types",
+    "typing",
+    "unicodedata",
+    "unittest",
+    "urllib",
+    "uu",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "wsgiref",
+    "xdrlib",
+    "xml",
+    "xmlrpc",
+    "zipapp",
+    "zipfile",
+    "zipimport",
+    "zlib",
+    "zoneinfo",
+];
+
+const NODE_BUILTINS: &[&str] = &[
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+const NODE_PREFIX_ONLY_BUILTINS: &[&str] = &["sea", "sqlite", "test"];
+
+const NODE_BARE_SUBPATHS: &[&str] = &[
+    "assert/strict",
+    "dns/promises",
+    "fs/promises",
+    "path/posix",
+    "path/win32",
+    "readline/promises",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "timers/promises",
+    "util/types",
+];
+
+fn is_python_stdlib(name: &str) -> bool {
+    PYTHON_STDLIB.contains(&name)
+}
+
+fn is_node_builtin(spec: &str) -> bool {
+    if let Some(rest) = spec.strip_prefix("node:") {
+        let top = rest.split('/').next().unwrap_or("");
+        return NODE_BUILTINS.contains(&top) || NODE_PREFIX_ONLY_BUILTINS.contains(&top);
+    }
+    NODE_BUILTINS.contains(&spec) || NODE_BARE_SUBPATHS.contains(&spec)
+}
+
+enum PythonInline {
+    Version,
+    Code(String),
+    Other,
+}
+
+fn python_inline_kind(args: &[String]) -> PythonInline {
+    let mut i = 1usize;
+    while let Some(arg) = args.get(i) {
+        if matches!(
+            arg.as_str(),
+            "-B" | "-E"
+                | "-I"
+                | "-O"
+                | "-OO"
+                | "-P"
+                | "-S"
+                | "-s"
+                | "-u"
+                | "-v"
+                | "-q"
+                | "-b"
+                | "-bb"
+                | "-d"
+                | "-i"
+                | "-R"
+        ) {
+            i += 1;
+            continue;
+        }
+        if matches!(arg.as_str(), "-W" | "-X") {
+            if args.get(i + 1).is_none() {
+                return PythonInline::Other;
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-W")
+            || arg.starts_with("-X")
+            || arg.starts_with("--check-hash-based-pycs=")
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(arg.as_str(), "-V" | "--version") {
+            return PythonInline::Version;
+        }
+        if arg == "-c" {
+            return match args.get(i + 1) {
+                Some(code) => PythonInline::Code(code.clone()),
+                None => PythonInline::Other,
+            };
+        }
+        if let Some(code) = arg.strip_prefix("-c") {
+            return PythonInline::Code(code.to_owned());
+        }
+        return PythonInline::Other;
+    }
+    PythonInline::Other
+}
+
+enum PyTok<'a> {
+    Ident(&'a str),
+    Dot,
+    Comma,
+    Semi,
+    Colon,
+    LParen,
+    RParen,
+    Newline,
+    Other,
+}
+
+fn skip_py_string(bytes: &[u8], mut i: usize, quote: u8, triple: bool) -> Option<(usize, bool)> {
+    let mut has_brace = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
+            has_brace = true;
+        }
+        if triple {
+            if i + 2 < bytes.len()
+                && bytes[i] == quote
+                && bytes[i + 1] == quote
+                && bytes[i + 2] == quote
+            {
+                return Some((i + 3, has_brace));
+            }
+            i += 1;
+        } else {
+            if b == quote {
+                return Some((i + 1, has_brace));
+            }
+            if b == b'\n' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn python_source_needs_uv(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            return true;
+        }
+        if b == b'\n' {
+            tokens.push(PyTok::Newline);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let triple = bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b);
+            let start = i + if triple { 3 } else { 1 };
+            let Some((next, _)) = skip_py_string(bytes, start, b, triple) else {
+                return true;
+            };
+            tokens.push(PyTok::Other);
+            i = next;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let ident = &source[i..j];
+            let is_prefix = matches!(ident.len(), 1 | 2)
+                && ident
+                    .bytes()
+                    .all(|c| matches!(c, b'r' | b'R' | b'b' | b'B' | b'u' | b'U' | b'f' | b'F'))
+                && bytes.get(j).is_some_and(|c| *c == b'\'' || *c == b'"');
+            if is_prefix {
+                let q = bytes[j];
+                let triple = bytes.get(j + 1) == Some(&q) && bytes.get(j + 2) == Some(&q);
+                let start = j + if triple { 3 } else { 1 };
+                let Some((next, has_brace)) = skip_py_string(bytes, start, q, triple) else {
+                    return true;
+                };
+                if ident.bytes().any(|c| matches!(c, b'f' | b'F')) && has_brace {
+                    let body = &source[start..next];
+                    if body.contains("import") || body.contains("eval") || body.contains("exec") {
+                        return true;
+                    }
+                }
+                tokens.push(PyTok::Other);
+                i = next;
+                continue;
+            }
+            if matches!(
+                ident,
+                "__import__" | "importlib" | "exec" | "eval" | "compile" | "runpy" | "pkgutil"
+            ) {
+                return true;
+            }
+            tokens.push(PyTok::Ident(ident));
+            i = j;
+            continue;
+        }
+        let tok = match b {
+            b'.' => PyTok::Dot,
+            b',' => PyTok::Comma,
+            b';' => PyTok::Semi,
+            b':' => PyTok::Colon,
+            b'(' | b'[' | b'{' => PyTok::LParen,
+            b')' | b']' | b'}' => PyTok::RParen,
+            _ => PyTok::Other,
+        };
+        tokens.push(tok);
+        i += 1;
+    }
+
+    let mut idx = 0usize;
+    let mut stmt_start = true;
+    let mut paren_depth = 0usize;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            PyTok::Newline => {
+                if paren_depth == 0 {
+                    stmt_start = true;
+                }
+                idx += 1;
+            }
+            PyTok::Semi | PyTok::Colon => {
+                stmt_start = true;
+                idx += 1;
+            }
+            PyTok::LParen => {
+                paren_depth += 1;
+                stmt_start = false;
+                idx += 1;
+            }
+            PyTok::RParen => {
+                paren_depth = match paren_depth.checked_sub(1) {
+                    Some(d) => d,
+                    None => return true,
+                };
+                stmt_start = false;
+                idx += 1;
+            }
+            PyTok::Ident("from") if stmt_start => {
+                idx += 1;
+                let Some(PyTok::Ident(top)) = tokens.get(idx) else {
+                    return true;
+                };
+                if !is_python_stdlib(top) {
+                    return true;
+                }
+                idx += 1;
+                while matches!(tokens.get(idx), Some(PyTok::Dot)) {
+                    idx += 1;
+                    if !matches!(tokens.get(idx), Some(PyTok::Ident(_))) {
+                        return true;
+                    }
+                    idx += 1;
+                }
+                if !matches!(tokens.get(idx), Some(PyTok::Ident("import"))) {
+                    return true;
+                }
+                idx += 1;
+                let base_depth = paren_depth;
+                while idx < tokens.len() {
+                    match tokens[idx] {
+                        PyTok::LParen => {
+                            paren_depth += 1;
+                            idx += 1;
+                        }
+                        PyTok::RParen => {
+                            paren_depth = match paren_depth.checked_sub(1) {
+                                Some(d) => d,
+                                None => return true,
+                            };
+                            idx += 1;
+                        }
+                        PyTok::Semi => {
+                            stmt_start = true;
+                            idx += 1;
+                            break;
+                        }
+                        PyTok::Newline if paren_depth == base_depth => {
+                            stmt_start = true;
+                            idx += 1;
+                            break;
+                        }
+                        _ => idx += 1,
+                    }
+                }
+            }
+            PyTok::Ident("import") => {
+                idx += 1;
+                loop {
+                    let Some(PyTok::Ident(top)) = tokens.get(idx) else {
+                        return true;
+                    };
+                    if !is_python_stdlib(top) {
+                        return true;
+                    }
+                    idx += 1;
+                    while matches!(tokens.get(idx), Some(PyTok::Dot)) {
+                        idx += 1;
+                        if !matches!(tokens.get(idx), Some(PyTok::Ident(_))) {
+                            return true;
+                        }
+                        idx += 1;
+                    }
+                    if matches!(tokens.get(idx), Some(PyTok::Ident("as"))) {
+                        idx += 1;
+                        if !matches!(tokens.get(idx), Some(PyTok::Ident(_))) {
+                            return true;
+                        }
+                        idx += 1;
+                    }
+                    if matches!(tokens.get(idx), Some(PyTok::Comma)) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                stmt_start = false;
+            }
+            _ => {
+                stmt_start = false;
+                idx += 1;
+            }
+        }
+    }
+    false
+}
+
+enum NodeInline {
+    Version,
+    Code(String),
+    Other,
+}
+
+fn has_trailing_node_flag(tail: &[String]) -> bool {
+    tail.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg.starts_with('-'))
+}
+
+fn node_inline_kind(args: &[String]) -> NodeInline {
+    let mut i = 1usize;
+    while let Some(arg) = args.get(i) {
+        if matches!(
+            arg.as_str(),
+            "--no-warnings"
+                | "--enable-source-maps"
+                | "--trace-uncaught"
+                | "--input-type=module"
+                | "--input-type=commonjs"
+                | "--no-deprecation"
+        ) {
+            i += 1;
+            continue;
+        }
+        if matches!(arg.as_str(), "-v" | "--version") {
+            return NodeInline::Version;
+        }
+        if matches!(arg.as_str(), "-e" | "--eval" | "-p" | "--print") {
+            return match args.get(i + 1) {
+                Some(code) if !has_trailing_node_flag(&args[i + 2..]) => {
+                    NodeInline::Code(code.clone())
+                }
+                _ => NodeInline::Other,
+            };
+        }
+        if let Some(code) = arg
+            .strip_prefix("--eval=")
+            .or_else(|| arg.strip_prefix("--print="))
+        {
+            if has_trailing_node_flag(&args[i + 1..]) {
+                return NodeInline::Other;
+            }
+            return NodeInline::Code(code.to_owned());
+        }
+        return NodeInline::Other;
+    }
+    NodeInline::Other
+}
+
+enum JsTok<'a> {
+    Ident(&'a str),
+    Str(String),
+    LParen,
+    RParen,
+    Dot,
+    Semi,
+    Other,
+}
+
+fn node_source_needs_npm(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return true;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i += 1;
+            let mut value = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    let Some(&next) = bytes.get(i + 1) else {
+                        return true;
+                    };
+                    if matches!(next, b'\'' | b'"' | b'\\' | b'/') {
+                        value.push(next as char);
+                        i += 2;
+                        continue;
+                    }
+                    return true;
+                }
+                if c == b {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if c == b'\n' {
+                    return true;
+                }
+                value.push(c as char);
+                i += 1;
+            }
+            if !closed {
+                return true;
+            }
+            tokens.push(JsTok::Str(value));
+            continue;
+        }
+        if b == b'`' {
+            i += 1;
+            let start = i;
+            let mut has_expr = false;
+            let mut has_escape = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                    continue;
+                }
+                if c == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    has_expr = true;
+                }
+                if c == b'`' {
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return true;
+            }
+            let raw = &source[start..i];
+            i += 1;
+            if has_expr {
+                if raw.contains("require") || raw.contains("import") || raw.contains("eval") {
+                    return true;
+                }
+                tokens.push(JsTok::Other);
+            } else if has_escape {
+                tokens.push(JsTok::Other);
+            } else {
+                tokens.push(JsTok::Str(raw.to_owned()));
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
+            {
+                j += 1;
+            }
+            let ident = &source[i..j];
+            if matches!(ident, "eval" | "createRequire") {
+                return true;
+            }
+            tokens.push(JsTok::Ident(ident));
+            i = j;
+            continue;
+        }
+        let tok = match b {
+            b'(' => JsTok::LParen,
+            b')' => JsTok::RParen,
+            b'.' => JsTok::Dot,
+            b';' => JsTok::Semi,
+            _ => JsTok::Other,
+        };
+        tokens.push(tok);
+        i += 1;
+    }
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let preceded_by_dot = idx > 0 && matches!(tokens[idx - 1], JsTok::Dot);
+        match tokens[idx] {
+            JsTok::Ident("require") => {
+                idx += 1;
+                if matches!(tokens.get(idx), Some(JsTok::Dot))
+                    && matches!(tokens.get(idx + 1), Some(JsTok::Ident("resolve")))
+                {
+                    idx += 2;
+                }
+                if !matches!(tokens.get(idx), Some(JsTok::LParen)) {
+                    return true;
+                }
+                let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
+                    return true;
+                };
+                if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
+                    return true;
+                }
+                if !is_node_builtin(spec) {
+                    return true;
+                }
+                idx += 3;
+            }
+            JsTok::Ident("import") if !preceded_by_dot => {
+                idx += 1;
+                match tokens.get(idx) {
+                    Some(JsTok::Dot) => {
+                        idx += 1;
+                    }
+                    Some(JsTok::LParen) => {
+                        let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
+                            return true;
+                        };
+                        if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
+                            return true;
+                        }
+                        if !is_node_builtin(spec) {
+                            return true;
+                        }
+                        idx += 3;
+                    }
+                    Some(JsTok::Str(spec)) => {
+                        if !is_node_builtin(spec) {
+                            return true;
+                        }
+                        idx += 1;
+                    }
+                    _ => {
+                        while idx < tokens.len()
+                            && !matches!(tokens[idx], JsTok::Ident("from") | JsTok::Semi)
+                        {
+                            idx += 1;
+                        }
+                        if !matches!(tokens.get(idx), Some(JsTok::Ident("from"))) {
+                            return true;
+                        }
+                        let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
+                            return true;
+                        };
+                        if !is_node_builtin(spec) {
+                            return true;
+                        }
+                        idx += 2;
+                    }
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct ScriptInspection {
+    uv: bool,
+    npm: bool,
+    jvm: bool,
+    opaque: bool,
+    unknown_project_tool: bool,
+}
+
+enum PathLookup {
+    Missing,
+    SymlinkOrEscape,
+    File(PathBuf),
+}
+
+struct InspectCtx<'a> {
+    checkout_canon: &'a Path,
+    stack_canon: &'a Path,
+    npm_bins: &'a BTreeSet<String>,
+}
+
+fn lookup_checkout_file(checkout_canon: &Path, base_dir: &Path, rel: &str) -> PathLookup {
+    if rel.is_empty() || Path::new(rel).is_absolute() || rel.starts_with('~') {
+        return PathLookup::SymlinkOrEscape;
+    }
+    let Some(lex) = normalized(&base_dir.join(rel)) else {
+        return PathLookup::SymlinkOrEscape;
+    };
+    let Ok(from_checkout) = lex.strip_prefix(checkout_canon) else {
+        return PathLookup::SymlinkOrEscape;
+    };
+    if from_checkout.as_os_str().is_empty() {
+        return PathLookup::SymlinkOrEscape;
+    }
+    let mut cur = checkout_canon.to_path_buf();
+    let comps: Vec<_> = from_checkout.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(part) = comp else {
+            return PathLookup::SymlinkOrEscape;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return PathLookup::SymlinkOrEscape;
+                }
+                if idx + 1 < comps.len() && !meta.is_dir() {
+                    return PathLookup::SymlinkOrEscape;
+                }
+                if idx + 1 == comps.len() && !meta.is_file() {
+                    return PathLookup::SymlinkOrEscape;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return PathLookup::Missing,
+            Err(_) => return PathLookup::SymlinkOrEscape,
+        }
+    }
+    PathLookup::File(cur)
+}
+
+fn classify_path_markers(word: &str, out: &mut ScriptInspection) -> bool {
+    let path = Path::new(word);
+    if path.iter().any(|part| part == "node_modules") {
+        out.npm = true;
+        return true;
+    }
+    if path.iter().any(|part| part == ".venv") {
+        out.uv = true;
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && matches!(name, "gradlew" | "gradle" | "java" | "javac")
+    {
+        out.jvm = true;
+        return true;
+    }
+    false
+}
+
+fn strip_script_dir_prefix(token: &str) -> (bool, &str) {
+    for prefix in [
+        "$(dirname \"$0\")/",
+        "$(dirname $0)/",
+        "$(dirname \"${0}\")/",
+        "$(dirname ${0})/",
+        "${0%/*}/",
+    ] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            return (true, rest);
+        }
+    }
+    (false, token)
+}
+
+fn is_shell_builtin_or_coreutil(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "exit"
+            | "return"
+            | "test"
+            | "["
+            | "[["
+            | "]"
+            | "]]"
+            | "cd"
+            | "pwd"
+            | "export"
+            | "local"
+            | "readonly"
+            | "declare"
+            | "typeset"
+            | "set"
+            | "unset"
+            | "shift"
+            | "trap"
+            | "wait"
+            | "read"
+            | "break"
+            | "continue"
+            | "case"
+            | "esac"
+            | "for"
+            | "in"
+            | "fi"
+            | "done"
+            | "function"
+            | ":"
+            | "eval"
+            | "cat"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "mkdir"
+            | "rmdir"
+            | "touch"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "ls"
+            | "find"
+            | "xargs"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "sed"
+            | "awk"
+            | "tr"
+            | "cut"
+            | "sort"
+            | "uniq"
+            | "head"
+            | "tail"
+            | "wc"
+            | "tee"
+            | "sleep"
+            | "kill"
+            | "mkfifo"
+            | "mktemp"
+            | "dirname"
+            | "basename"
+            | "readlink"
+            | "realpath"
+            | "date"
+            | "uname"
+            | "id"
+            | "which"
+            | "git"
+    )
+}
+
+fn is_uv_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "uv" | "pytest" | "py.test" | "ruff" | "mypy" | "coverage" | "pylint" | "poetry" | "tox"
+    ) || name.ends_with(".py")
+}
+
+fn is_npm_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "npm"
+            | "npx"
+            | "pnpm"
+            | "yarn"
+            | "playwright"
+            | "tsc"
+            | "eslint"
+            | "vitest"
+            | "jest"
+            | "tsx"
+            | "next"
+            | "vite"
+            | "prettier"
+    ) || name.ends_with(".js")
+        || name.ends_with(".mjs")
+        || name.ends_with(".cjs")
+}
+
+fn split_shell_commands(line: &str) -> Vec<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    let mut cur_cmd: Vec<String> = Vec::new();
+    let mut cur_word = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut subshell_depth = 0usize;
+    let mut skip_next = false;
+    let mut i = 0usize;
+
+    let push_word = |cur_cmd: &mut Vec<String>, cur_word: &mut String, skip_next: &mut bool| {
+        if cur_word.is_empty() {
+            return;
+        }
+        let word = std::mem::take(cur_word);
+        if *skip_next {
+            *skip_next = false;
+        } else {
+            cur_cmd.push(word);
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            } else {
+                cur_word.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                        cur_word.push(next as char);
+                    } else {
+                        cur_word.push('\\');
+                        cur_word.push(next as char);
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            cur_word.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if let Some(&next) = bytes.get(i + 1) {
+                cur_word.push(next as char);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' && cur_word.is_empty() {
+            break;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            push_word(&mut cur_cmd, &mut cur_word, &mut skip_next);
+            i += 1;
+            continue;
+        }
+        if b == b'(' && cur_word.ends_with('$') {
+            subshell_depth += 1;
+            cur_word.push('(');
+            i += 1;
+            continue;
+        }
+        if b == b')' && subshell_depth > 0 {
+            subshell_depth -= 1;
+            cur_word.push(')');
+            i += 1;
+            continue;
+        }
+        if subshell_depth == 0 && matches!(b, b';' | b'|' | b'&') {
+            push_word(&mut cur_cmd, &mut cur_word, &mut skip_next);
+            if !cur_cmd.is_empty() {
+                cmds.push(std::mem::take(&mut cur_cmd));
+            }
+            skip_next = false;
+            if (b == b'|' || b == b'&') && bytes.get(i + 1) == Some(&b) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if subshell_depth == 0 && (b == b'>' || b == b'<') {
+            if cur_word.bytes().all(|c| c.is_ascii_digit()) {
+                cur_word.clear();
+            } else {
+                push_word(&mut cur_cmd, &mut cur_word, &mut skip_next);
+            }
+            if bytes.get(i + 1) == Some(&b) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'&') {
+                i += 1;
+                while bytes
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'-')
+                {
+                    i += 1;
+                }
+            } else {
+                skip_next = true;
+            }
+            continue;
+        }
+        cur_word.push(b as char);
+        i += 1;
+    }
+    push_word(&mut cur_cmd, &mut cur_word, &mut skip_next);
+    if !cur_cmd.is_empty() {
+        cmds.push(cur_cmd);
+    }
+    cmds
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn resolve_script_target(
+    token: &str,
+    script_dir: &Path,
+    ctx: &InspectCtx<'_>,
+) -> Option<PathLookup> {
+    let (prefer_script_dir, rel) = strip_script_dir_prefix(token);
+    if rel.is_empty() || Path::new(rel).is_absolute() || rel.starts_with('~') {
+        return None;
+    }
+    if rel.contains('$') {
+        return None;
+    }
+    let dirs = if prefer_script_dir {
+        [script_dir, ctx.stack_canon]
+    } else {
+        [ctx.stack_canon, script_dir]
+    };
+    let mut saw_missing = false;
+    for dir in dirs {
+        match lookup_checkout_file(ctx.checkout_canon, dir, rel) {
+            PathLookup::SymlinkOrEscape => return Some(PathLookup::SymlinkOrEscape),
+            PathLookup::File(p) => return Some(PathLookup::File(p)),
+            PathLookup::Missing => saw_missing = true,
+        }
+    }
+    saw_missing.then_some(PathLookup::Missing)
+}
+
+fn inspect_shell_body(
+    body: &str,
+    script_dir: &Path,
+    ctx: &InspectCtx<'_>,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut ScriptInspection,
+) {
+    let mut delegated: Vec<(String, bool)> = Vec::new();
+    for raw_line in body.lines() {
+        for cmd_words in split_shell_commands(raw_line) {
+            for token in &cmd_words {
+                let _ = classify_path_markers(token, out);
+                if token
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|word| {
+                        matches!(
+                            word,
+                            "gradlew"
+                                | "gradle"
+                                | "java"
+                                | "javac"
+                                | "JAVA_HOME"
+                                | "ANDROID_HOME"
+                                | "GRADLE_USER_HOME"
+                                | "GRADLE_RO_DEP_CACHE"
+                                | "AF_VERIFY_GRADLE_BUILD_DIR"
+                        )
+                    })
+                {
+                    out.jvm = true;
+                }
+                if token.contains("VIRTUAL_ENV") {
+                    out.uv = true;
+                }
+            }
+            let mut idx = 0usize;
+            while idx < cmd_words.len() {
+                let w = cmd_words[idx].as_str();
+                if matches!(
+                    w,
+                    "exec"
+                        | "command"
+                        | "time"
+                        | "!"
+                        | "if"
+                        | "elif"
+                        | "then"
+                        | "else"
+                        | "do"
+                        | "while"
+                        | "until"
+                        | "nohup"
+                ) || is_env_assignment(w)
+                {
+                    idx += 1;
+                    continue;
+                }
+                if w == "env" || Path::new(w).file_name().and_then(|n| n.to_str()) == Some("env") {
+                    idx += 1;
+                    while let Some(arg) = cmd_words.get(idx) {
+                        if matches!(arg.as_str(), "-u" | "-C" | "-S") {
+                            idx += 2;
+                        } else if arg.starts_with('-') || is_env_assignment(arg) {
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
+            let Some(cmd) = cmd_words.get(idx) else {
+                continue;
+            };
+            let rest = &cmd_words[idx..];
+            let cmd_name = Path::new(cmd)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(cmd.as_str());
+            match cmd_name {
+                "python" | "python3" => match python_inline_kind(rest) {
+                    PythonInline::Version => {}
+                    PythonInline::Code(code) => {
+                        if python_source_needs_uv(&code) {
+                            out.uv = true;
+                        }
+                    }
+                    PythonInline::Other => out.uv = true,
+                },
+                "node" => match node_inline_kind(rest) {
+                    NodeInline::Version => {}
+                    NodeInline::Code(code) => {
+                        if node_source_needs_npm(&code) {
+                            out.npm = true;
+                        }
+                    }
+                    NodeInline::Other => out.npm = true,
+                },
+                name if is_uv_tool_name(name) => out.uv = true,
+                name if is_npm_tool_name(name) || ctx.npm_bins.contains(name) => out.npm = true,
+                "gradlew" | "gradle" | "java" | "javac" => out.jvm = true,
+                "sh" | "bash" | "dash" | "zsh" => {
+                    let mut j = 1usize;
+                    while let Some(arg) = rest.get(j) {
+                        if arg == "-c" {
+                            if let Some(inline) = rest.get(j + 1) {
+                                inspect_shell_body(inline, script_dir, ctx, depth, visited, out);
+                            }
+                            break;
+                        }
+                        if arg.starts_with('-') {
+                            j += 1;
+                            continue;
+                        }
+                        delegated.push((arg.clone(), false));
+                        break;
+                    }
+                }
+                "source" | "." => {
+                    if let Some(target) = rest.get(1) {
+                        delegated.push((target.clone(), false));
+                    }
+                }
+                _ => {
+                    let (_, stripped) = strip_script_dir_prefix(cmd);
+                    if stripped.contains('/') && !Path::new(stripped).is_absolute() {
+                        delegated.push((cmd.clone(), false));
+                    } else if !cmd.starts_with('$') && !is_shell_builtin_or_coreutil(cmd_name) {
+                        out.unknown_project_tool = true;
+                    }
+                }
+            }
+            for arg in rest.iter().skip(1) {
+                let (has_dir_prefix, stripped) = strip_script_dir_prefix(arg);
+                if has_dir_prefix || stripped.starts_with("./") || stripped.starts_with("../") {
+                    delegated.push((arg.clone(), true));
+                }
+            }
+        }
+    }
+    for (target, require_exec) in delegated {
+        let (_, rel) = strip_script_dir_prefix(&target);
+        if classify_path_markers(rel, out) {
+            continue;
+        }
+        let Some(lookup) = resolve_script_target(&target, script_dir, ctx) else {
+            continue;
+        };
+        match lookup {
+            PathLookup::SymlinkOrEscape => out.opaque = true,
+            PathLookup::Missing => {}
+            PathLookup::File(file_path) => {
+                if require_exec && !is_executable_file(&file_path) {
+                    continue;
+                }
+                if depth >= SCRIPT_INSPECT_MAX_DEPTH {
+                    out.opaque = true;
+                } else {
+                    inspect_script_path(&file_path, ctx, depth + 1, visited, out);
+                }
+            }
+        }
+    }
+}
+
+fn inspect_script_path(
+    path: &Path,
+    ctx: &InspectCtx<'_>,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut ScriptInspection,
+) {
+    use std::io::Read as _;
+    if classify_path_markers(&path_str(path), out) {
+        return;
+    }
+    if !visited.insert(path.to_path_buf()) {
+        return;
+    }
+    let file = match af_install::fsutil::open_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            out.opaque = true;
+            return;
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        out.opaque = true;
+        return;
+    };
+    if !meta.is_file() || meta.len() > SCRIPT_INSPECT_MAX_BYTES {
+        out.opaque = true;
+        return;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(SCRIPT_INSPECT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > SCRIPT_INSPECT_MAX_BYTES
+    {
+        out.opaque = true;
+        return;
+    }
+    let Ok(source) = std::str::from_utf8(&bytes) else {
+        out.opaque = true;
+        return;
+    };
+    let Some(rest) = source.strip_prefix("#!") else {
+        out.opaque = true;
+        return;
+    };
+    let (shebang_line, body) = match rest.split_once('\n') {
+        Some((first, rest)) => (first.trim(), rest),
+        None => (rest.trim(), ""),
+    };
+    let mut sb_words = shebang_line.split_whitespace();
+    let interp = sb_words.next().unwrap_or("");
+    let interp_name = Path::new(interp)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let target_interp = if interp_name == "env" {
+        sb_words
+            .find(|w| !w.starts_with('-') && !is_env_assignment(w))
+            .and_then(|w| Path::new(w).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("")
+    } else {
+        interp_name
+    };
+    if source
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|word| {
+            matches!(
+                word,
+                "gradlew"
+                    | "gradle"
+                    | "java"
+                    | "javac"
+                    | "JAVA_HOME"
+                    | "ANDROID_HOME"
+                    | "GRADLE_USER_HOME"
+                    | "GRADLE_RO_DEP_CACHE"
+                    | "AF_VERIFY_GRADLE_BUILD_DIR"
+            )
+        })
+    {
+        out.jvm = true;
+    }
+    if target_interp.starts_with("python") {
+        if python_source_needs_uv(body) {
+            out.uv = true;
+        }
+        return;
+    }
+    if target_interp == "node" {
+        if node_source_needs_npm(body) {
+            out.npm = true;
+        }
+        return;
+    }
+    if !matches!(
+        target_interp,
+        "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "mksh"
+    ) {
+        out.opaque = true;
+        return;
+    }
+    let script_dir = path.parent().unwrap_or(ctx.checkout_canon);
+    inspect_shell_body(body, script_dir, ctx, depth, visited, out);
+}
+
+fn inspect_gate_script(
+    word: &str,
+    checkout: &Path,
+    root: &str,
+    npm_bins: &BTreeSet<String>,
+) -> ScriptInspection {
+    let mut out = ScriptInspection::default();
+    if classify_path_markers(word, &mut out) {
+        return out;
+    }
+    let Ok(checkout_canon) = fs::canonicalize(checkout) else {
+        out.opaque = true;
+        return out;
+    };
+    let stack_canon = match lookup_checkout_dir(&checkout_canon, root) {
+        Some(dir) => dir,
+        None => {
+            out.opaque = true;
+            return out;
+        }
+    };
+    match lookup_checkout_file(&checkout_canon, &stack_canon, word) {
+        PathLookup::Missing => out,
+        PathLookup::SymlinkOrEscape => {
+            out.opaque = true;
+            out
+        }
+        PathLookup::File(script_path) => {
+            let ctx = InspectCtx {
+                checkout_canon: &checkout_canon,
+                stack_canon: &stack_canon,
+                npm_bins,
+            };
+            let mut visited = BTreeSet::new();
+            inspect_script_path(&script_path, &ctx, 0, &mut visited, &mut out);
+            out
+        }
+    }
+}
+
+fn inspect_shell_gate_argv(
+    args: &[String],
+    checkout: &Path,
+    root: &str,
+    npm_bins: &BTreeSet<String>,
+) -> ScriptInspection {
+    let mut j = 1usize;
+    while let Some(arg) = args.get(j) {
+        if arg == "-c" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c')) {
+            let mut out = ScriptInspection::default();
+            if let Some(inline) = args.get(j + 1) {
+                let Ok(checkout_canon) = fs::canonicalize(checkout) else {
+                    out.opaque = true;
+                    return out;
+                };
+                let Some(stack_canon) = lookup_checkout_dir(&checkout_canon, root) else {
+                    out.opaque = true;
+                    return out;
+                };
+                let ctx = InspectCtx {
+                    checkout_canon: &checkout_canon,
+                    stack_canon: &stack_canon,
+                    npm_bins,
+                };
+                let mut visited = BTreeSet::new();
+                inspect_shell_body(inline, &stack_canon, &ctx, 0, &mut visited, &mut out);
+            }
+            return out;
+        }
+        if arg == "--" {
+            if let Some(script) = args.get(j + 1) {
+                return inspect_gate_script(script, checkout, root, npm_bins);
+            }
+            break;
+        }
+        if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+            if args.get(j + 1).is_none() {
+                break;
+            }
+            j += 2;
+            continue;
+        }
+        if arg.starts_with('-') || arg.starts_with('+') {
+            j += 1;
+            continue;
+        }
+        return inspect_gate_script(arg, checkout, root, npm_bins);
+    }
+    ScriptInspection::default()
+}
+
+fn lookup_checkout_dir(checkout_canon: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel == "." {
+        return Some(checkout_canon.to_path_buf());
+    }
+    if Path::new(rel).is_absolute() || rel.starts_with('~') {
+        return None;
+    }
+    let lex = normalized(&checkout_canon.join(rel))?;
+    let from_checkout = lex.strip_prefix(checkout_canon).ok()?;
+    let mut cur = checkout_canon.to_path_buf();
+    for comp in from_checkout.components() {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+#[cfg(test)]
+mod k30_r4_tests {
+    use super::*;
+
+    fn test_gate(id: &str, argv: &[&str], mode: GateMode) -> Gate {
+        Gate {
+            id: id.to_owned(),
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            required: mode == GateMode::Enforce,
+            phase: "pre-commit".to_owned(),
+            execution: "local".to_owned(),
+            timeout_s: 60,
+            network_required: false,
+            mode,
+        }
+    }
+
+    fn test_stack_profile(gates: Vec<Gate>, with_gradle: bool) -> StackProfile {
+        StackProfile {
+            pin: StackPin {
+                id: "default".to_owned(),
+                profile: "python".to_owned(),
+                digest: "d".repeat(64),
+                root: ".".to_owned(),
+                provision_root: ".".to_owned(),
+                depends_on: Vec::new(),
+                gates_always: false,
+                selected_by: af_core::record::StackSelectedBy::Explicit,
+                overrides_team: false,
+                ignored_overrides: Vec::new(),
+                signals: Vec::new(),
+                disagreement: None,
+                local_override_digest: None,
+                gradle_init: Vec::new(),
+            },
+            gates,
+            packages: Vec::new(),
+            test_paths: Vec::new(),
+            test_config_paths: Vec::new(),
+            gradle: with_gradle.then(|| GradleDecl {
+                ro_dep_cache: None,
+                wrapper_dists: None,
+                init_scripts: Vec::new(),
+                read_dirs: Vec::new(),
+                prefetch: false,
+            }),
+            uses_mode: true,
+        }
+    }
+
+    fn write_exec(path: &Path, content: &[u8]) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn inline_python_and_node_stdlib_scripts_do_not_require_lock_provisioning() {
+        let dir = std::env::temp_dir().join(format!("af-inline-needs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bins = BTreeSet::new();
+        let check = |argv: &[&str]| {
+            LockNeeds::for_gate_in_checkout(
+                &test_gate("g", argv, GateMode::Enforce),
+                &dir,
+                ".",
+                &bins,
+                LockNeeds::default(),
+                true,
+            )
+        };
+
+        for argv in [
+            vec!["python3", "-c", "import sys; sys.exit(0)"],
+            vec![
+                "python3",
+                "-I",
+                "-c",
+                "from pathlib import Path\nimport os, json\n",
+            ],
+            vec!["python", "-c", "import subprocess, re, math; print(1)"],
+            vec!["python3", "-V"],
+        ] {
+            assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
+        }
+        for argv in [
+            vec!["python3", "-c", "import pytest"],
+            vec!["python3", "-c", "import sys, thirdparty"],
+            vec!["python3", "-c", "from . import helper"],
+            vec!["python3", "-c", "__import__('sys')"],
+            vec![
+                "python3",
+                "-c",
+                "import importlib; importlib.import_module('sys')",
+            ],
+            vec!["python3", "-m", "pytest"],
+        ] {
+            assert_eq!(
+                check(&argv),
+                LockNeeds {
+                    uv: true,
+                    npm: false,
+                },
+                "{argv:?}"
+            );
+        }
+
+        for argv in [
+            vec![
+                "node",
+                "-e",
+                "const fs = require('node:fs'); process.exit(0)",
+            ],
+            vec![
+                "node",
+                "--eval",
+                "const { readFile } = require('fs/promises')",
+            ],
+            vec![
+                "node",
+                "-e",
+                "import path from 'path'; import os from 'node:os';",
+            ],
+            vec!["node", "-e", "require('node:test')"],
+            vec!["node", "-e", "process.exit(0)", "--", "--user-flag"],
+            vec!["node", "-v"],
+        ] {
+            assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
+        }
+        for argv in [
+            vec!["node", "-e", "require('playwright')"],
+            vec!["node", "-e", "require('./local')"],
+            vec!["node", "-e", "require('test')"],
+            vec!["node", "-e", "import { test } from 'vitest'"],
+            vec!["node", "-r", "dotenv/config", "-e", "process.exit(0)"],
+            vec!["node", "-e", "process.exit(0)", "-r", "dotenv/config"],
+            vec!["node", "--eval=process.exit(0)", "-r", "dotenv/config"],
+        ] {
+            assert_eq!(
+                check(&argv),
+                LockNeeds {
+                    uv: false,
+                    npm: true,
+                },
+                "{argv:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recursive_shebang_wrappers_classify_jvm_npm_cycles_and_opaque_binaries() {
+        let dir = std::env::temp_dir().join(format!("af-wrap-inspect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        write_exec(
+            &dir.join("obs.sh"),
+            b"#!/bin/sh\nexec ./scripts/run-gradle.sh e2eTest\n",
+        );
+        write_exec(
+            &dir.join("scripts/run-gradle.sh"),
+            b"#!/usr/bin/env bash\n./gradlew \"$@\"\n",
+        );
+        write_exec(&dir.join("gradlew"), b"#!/bin/sh\nexit 0\n");
+
+        let obs_gate = test_gate("obs", &["./obs.sh"], GateMode::Observe);
+        let sh_obs_gate = test_gate("sh-obs", &["sh", "-ec", "./obs.sh"], GateMode::Observe);
+        let py_stdlib = test_gate(
+            "unit",
+            &["python3", "-c", "import sys; sys.exit(0)"],
+            GateMode::Enforce,
+        );
+        assert!(gate_uses_jvm(&obs_gate, &dir, "."));
+        assert!(gate_uses_jvm(&sh_obs_gate, &dir, "."));
+        let jvm_stack = test_stack_profile(
+            vec![
+                py_stdlib,
+                test_gate("obs", &["./obs.sh"], GateMode::Observe),
+            ],
+            true,
+        );
+        assert!(!enforce_uses_gradle(&jvm_stack, &dir));
+
+        write_exec(&dir.join("a.sh"), b"#!/bin/sh\n./b.sh\n");
+        write_exec(&dir.join("b.sh"), b"#!/bin/sh\n./a.sh\n");
+        let cyc_gate = test_gate("cyc", &["./a.sh"], GateMode::Observe);
+        assert!(!gate_uses_jvm(&cyc_gate, &dir, "."));
+
+        write_exec(&dir.join("d0.sh"), b"#!/bin/sh\n./d1.sh\n");
+        write_exec(&dir.join("d1.sh"), b"#!/bin/sh\n./d2.sh\n");
+        write_exec(&dir.join("d2.sh"), b"#!/bin/sh\n./d3.sh\n");
+        write_exec(&dir.join("d3.sh"), b"#!/bin/sh\n./d4.sh\n");
+        write_exec(&dir.join("d4.sh"), b"#!/bin/sh\n./d5.sh\n");
+        write_exec(&dir.join("d5.sh"), b"#!/bin/sh\nexit 0\n");
+        let deep_gate = test_gate("deep", &["./d0.sh"], GateMode::Enforce);
+        assert_eq!(
+            LockNeeds::for_gate_in_checkout(
+                &deep_gate,
+                &dir,
+                ".",
+                &BTreeSet::new(),
+                LockNeeds::default(),
+                true
+            ),
+            LockNeeds::BOTH
+        );
+
+        write_exec(&dir.join("real.sh"), b"#!/bin/sh\nexit 0\n");
+        std::os::unix::fs::symlink(dir.join("real.sh"), dir.join("link.sh")).unwrap();
+        let sym_gate = test_gate("sym", &["./link.sh"], GateMode::Enforce);
+        assert!(gate_may_use_jvm(&sym_gate, &dir, "."));
+        assert!(!gate_uses_jvm(&sym_gate, &dir, "."));
+
+        fs::write(
+            dir.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/my-cli":{"bin":{"my-cli":"bin/cli.js"}}}}"#,
+        )
+        .unwrap();
+        let bins = locked_npm_bins(&dir, ".");
+        write_exec(&dir.join("run.sh"), b"#!/bin/sh\n./scripts/check.sh\n");
+        write_exec(
+            &dir.join("scripts/check.sh"),
+            b"#!/bin/sh\nmy-cli --check\n",
+        );
+        let run_gate = test_gate("run", &["./run.sh"], GateMode::Enforce);
+        let obs_pw = test_gate("e2e", &["npx", "playwright", "test"], GateMode::Observe);
+        let enforce_named = LockNeeds::for_gate_in_checkout(
+            &run_gate,
+            &dir,
+            ".",
+            &bins,
+            LockNeeds::default(),
+            true,
+        );
+        let observe_named =
+            LockNeeds::for_gate_in_checkout(&obs_pw, &dir, ".", &bins, LockNeeds::default(), false);
+        let obs_only_npm = Some(observe_named.excluding(enforce_named));
+        assert_eq!(obs_only_npm, Some(LockNeeds::default()));
+        let npm_stack = test_stack_profile(
+            vec![
+                run_gate,
+                test_gate("e2e", &["npx", "playwright", "test"], GateMode::Observe),
+            ],
+            false,
+        );
+        assert_eq!(
+            LockNeeds::enforcing(
+                &npm_stack,
+                Some(LockNeeds {
+                    uv: false,
+                    npm: true,
+                }),
+                &dir,
+                &bins,
+            ),
+            LockNeeds {
+                uv: false,
+                npm: true,
+            }
+        );
+
+        write_exec(&dir.join("opaque-bin"), b"\x7fELF\x02\x01\x01\x00");
+        let opaque_gate = test_gate("bin", &["./opaque-bin"], GateMode::Enforce);
+        let opaque_stack = test_stack_profile(vec![opaque_gate, obs_pw], true);
+        assert_eq!(
+            LockNeeds::enforcing(
+                &opaque_stack,
+                Some(LockNeeds {
+                    uv: true,
+                    npm: true,
+                }),
+                &dir,
+                &bins,
+            ),
+            LockNeeds::BOTH
+        );
+        assert!(enforce_uses_gradle(&opaque_stack, &dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_junit_file_rejects_fifo_symlink_dir_and_reads_regular() {
+        let dir = std::env::temp_dir().join(format!("af-junit-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            read_junit_file(&dir.join("missing.xml")),
+            JunitFile::Missing
+        );
+
+        let regular = dir.join("ok.xml");
+        fs::write(&regular, b"<testsuite tests=\"1\"/>").unwrap();
+        assert_eq!(
+            read_junit_file(&regular),
+            JunitFile::Bytes(b"<testsuite tests=\"1\"/>".to_vec())
+        );
+
+        let link = dir.join("link.xml");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(read_junit_file(&link), JunitFile::Rejected);
+
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(read_junit_file(&subdir), JunitFile::Rejected);
+
+        let fifo = dir.join("pipe.xml");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .output()
+            .unwrap();
+        assert!(mkfifo.status.success(), "{mkfifo:?}");
+        assert_eq!(read_junit_file(&fifo), JunitFile::Rejected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_gradlew_gate_matches_only_gradlew_commands() {
+        assert!(is_gradlew_gate(&test_gate(
+            "e2e",
+            &["./gradlew", "e2eTest"],
+            GateMode::Observe
+        )));
+        assert!(is_gradlew_gate(&test_gate(
+            "e2e",
+            &["backend/gradlew", "check"],
+            GateMode::Observe
+        )));
+        assert!(!is_gradlew_gate(&test_gate(
+            "obs",
+            &["./obs.sh"],
+            GateMode::Observe
+        )));
+        assert!(!is_gradlew_gate(&test_gate(
+            "py",
+            &["pytest"],
+            GateMode::Observe
+        )));
     }
 }
