@@ -750,27 +750,35 @@ pub fn pin_run_scope(
     root: Option<&str>,
     delegated: bool,
 ) -> io::Result<()> {
-    let Some(root) = root.map(PathBuf::from) else {
-        return Ok(());
-    };
     let env = af_install::state_root::Env::from_process();
     let Ok(state) = af_install::state_root::state_root(&env) else {
         return Ok(());
+    };
+    let (root, grade, delegated, template_path) = match root.map(PathBuf::from) {
+        Some(root) => {
+            let template_path = read_scope_json(&state)
+                .ok()
+                .flatten()
+                .filter(|config| config.root == root)
+                .and_then(|config| config.path_env);
+            (root, GRADE_A.to_owned(), delegated, template_path)
+        }
+        None => {
+            let Some(template) = read_scope_json(&state)?.filter(|c| c.grade == GRADE_C) else {
+                return Ok(());
+            };
+            (template.root, GRADE_C.to_owned(), false, template.path_env)
+        }
     };
     let dir = RunDir::open(common, run)?;
     if dir.has("scope.json") {
         return Ok(());
     }
-    let template_path = read_scope_json(&state)
-        .ok()
-        .flatten()
-        .filter(|config| config.root == root)
-        .and_then(|config| config.path_env);
     let path_env = crate::tools::resolved_path_env(&state).or(template_path);
     let sj = ScopeJson {
         schema: SCOPE_SCHEMA,
         root,
-        grade: GRADE_A.to_owned(),
+        grade,
         delegated,
         state_root: Some(state),
         path_env,
