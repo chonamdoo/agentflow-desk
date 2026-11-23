@@ -4069,7 +4069,7 @@ fn inspect_guard_linux(dir_fd: &OwnedFd, file: &File, holder_pid: u32) -> GuardL
             PidLiveness::Alive { start_time } => (false, start_time),
             PidLiveness::Stopped { start_time } => (true, start_time),
             PidLiveness::Dead | PidLiveness::Gone => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
                     return GuardLockState::Vacant;
                 }
                 return GuardLockState::Indeterminate;
@@ -4079,7 +4079,7 @@ fn inspect_guard_linux(dir_fd: &OwnedFd, file: &File, holder_pid: u32) -> GuardL
         let outside = match pid_outside_scope_checked(holder_pid) {
             Ok(v) => v,
             Err(e) if is_proc_gone(&e) => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
                     return GuardLockState::Vacant;
                 }
                 return GuardLockState::Indeterminate;
@@ -4088,7 +4088,7 @@ fn inspect_guard_linux(dir_fd: &OwnedFd, file: &File, holder_pid: u32) -> GuardL
         };
 
         let meta = openat(
-            &dir_fd,
+            dir_fd,
             "guard.pid",
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -4152,7 +4152,7 @@ fn inspect_guard_linux(dir_fd: &OwnedFd, file: &File, holder_pid: u32) -> GuardL
         let is_guard_proc = match cmdline_is_internal_run_guard(holder_pid) {
             Ok(v) => v,
             Err(e) if is_proc_gone(&e) => {
-                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                if lock_file_flock_holders_checked(file).is_ok_and(|h| h.is_empty()) {
                     return GuardLockState::Vacant;
                 }
                 return GuardLockState::Indeterminate;
