@@ -3787,8 +3787,8 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     }
 
     let (argv, verified_exec) = if opts.argv.is_empty() {
-        let provider =
-            requested_provider_for_run(&repo.common, &run)?.unwrap_or_else(|| "claude".to_owned());
+        let req = requested_start_for_run(&repo.common, &run)?;
+        let provider = work_provider_for_request(req.as_ref());
         let verified =
             crate::tools::resolve_work_provider_fd(resolved.json.state_root.as_deref(), &provider)?;
         let path_str = verified
@@ -3804,7 +3804,7 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
                 )
             })?
             .to_owned();
-        (vec![path_str], Some(verified))
+        (build_work_argv(path_str, req.as_ref()), Some(verified))
     } else {
         (opts.argv.clone(), None)
     };
@@ -3854,14 +3854,31 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     )
 }
 
-/// Read `start.requested.provider` for `run` from the verified repo control
-/// ledger (`<common>/agent-flow/control.jsonl`) (CONTRACTS.md §3.2, #158 M12).
-fn requested_provider_for_run(common: &Path, run: &str) -> Result<Option<String>, (String, u8)> {
+fn requested_start_for_run(
+    common: &Path,
+    run: &str,
+) -> Result<Option<crate::control::StartRequested>, (String, u8)> {
     let ctl = crate::control::read(common)
         .map_err(|e| (format!("work: control ledger unreadable: {e}"), 1))?;
-    Ok(ctl
-        .and_then(|c| c.request_for_run(run).and_then(|r| r.provider.clone()))
-        .filter(|p| !p.is_empty()))
+    Ok(ctl.and_then(|c| c.request_for_run(run).cloned()))
+}
+
+fn work_provider_for_request(req: Option<&crate::control::StartRequested>) -> String {
+    req.and_then(|r| r.provider.as_deref())
+        .filter(|p| !p.is_empty())
+        .unwrap_or("claude")
+        .to_owned()
+}
+
+fn build_work_argv(
+    provider_path: String,
+    req: Option<&crate::control::StartRequested>,
+) -> Vec<String> {
+    let mut argv = vec![provider_path];
+    if let Some(exec_args) = req.and_then(|r| r.exec_args.as_ref()) {
+        argv.extend(exec_args.iter().cloned());
+    }
+    argv
 }
 
 struct GatedRequest<'a> {
@@ -7548,6 +7565,39 @@ XDG_CONFIG_HOME=''
         );
         assert_eq!(parse_work(&["--"]), None);
         assert_eq!(parse_work(&["--run", "not-a-uuid"]), None);
+    }
+
+    #[test]
+    fn build_work_argv_appends_recorded_exec_args_and_defaults_provider() {
+        assert_eq!(work_provider_for_request(None), "claude");
+        assert_eq!(
+            build_work_argv("/bin/claude".to_owned(), None),
+            vec!["/bin/claude".to_owned()]
+        );
+
+        let req = crate::control::StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: SAMPLE_RUN.to_owned(),
+            title: None,
+            provider: Some("codex".to_owned()),
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec!["--model".to_owned(), "gpt-5.3-codex".to_owned()]),
+            by: "human".to_owned(),
+        };
+        assert_eq!(work_provider_for_request(Some(&req)), "codex");
+        assert_eq!(
+            build_work_argv("/bin/codex".to_owned(), Some(&req)),
+            vec![
+                "/bin/codex".to_owned(),
+                "--model".to_owned(),
+                "gpt-5.3-codex".to_owned()
+            ]
+        );
     }
 
     #[test]

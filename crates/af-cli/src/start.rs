@@ -46,7 +46,7 @@ pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--rout
                          [--profile <id>[:<root>]] [--model worker=<name>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
                          [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex] \
-                         [<task>]";
+                         [--exec-arg <arg>]… [<task>]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -85,6 +85,7 @@ pub struct Options {
     host: Option<String>,
     task: Option<String>,
     start_args: Vec<String>,
+    pub(crate) exec_args: Vec<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -121,6 +122,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--title" if o.title.is_none() => o.title = Some(value(arg)?),
             "--provider" if o.provider.is_none() => o.provider = Some(value(arg)?),
             "--host" if o.host.is_none() => o.host = Some(value(arg)?),
+            "--exec-arg" => o.exec_args.push(value(arg)?),
+            _ if arg.starts_with("--exec-arg=") => {
+                o.exec_args.push(arg["--exec-arg=".len()..].to_owned());
+            }
             task if it.as_slice().is_empty() && !task.trim_start().starts_with('-') => {
                 o.task = Some(task.to_owned());
             }
@@ -322,6 +327,9 @@ fn start_command(opts: &Options, flow: Option<Value>) -> Option<Vec<Value>> {
     }
     for model in &opts.models {
         pair("--model", model);
+    }
+    for exec_arg in &opts.exec_args {
+        pair("--exec-arg", exec_arg);
     }
     if let Some(budget) = opts.budget {
         pair("--budget", &budget.to_string());
@@ -4805,25 +4813,7 @@ fn seam_fault(point: &str) -> R<()> {
 /// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
 /// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
 fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
-    if let Some(origin) = &opts.origin
-        && !crate::control::valid_origin(origin)
-    {
-        return Err(refuse(
-            "invalid_origin",
-            format!(
-                "--origin {origin:?} must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$ — nothing was recorded"
-            ),
-        ).into());
-    }
-    if let Some(provider) = &opts.provider
-        && !crate::control::valid_provider(provider)
-    {
-        return Err(refuse(
-            "invalid_provider",
-            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
-        )
-        .into());
-    }
+    validate_text_args_step0(opts)?;
     // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
     // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
     // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
@@ -5358,6 +5348,44 @@ fn validate_spec_text(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> 
     Ok(())
 }
 
+fn validate_text_args_step0(opts: &Options) -> R<()> {
+    if let Some(origin) = &opts.origin
+        && !crate::control::valid_origin(origin)
+    {
+        return Err(refuse(
+            "invalid_origin",
+            format!(
+                "--origin {origin:?} must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$ — nothing was recorded"
+            ),
+        ));
+    }
+    if let Some(provider) = &opts.provider
+        && !crate::control::valid_provider(provider)
+    {
+        return Err(refuse(
+            "invalid_provider",
+            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
+        ));
+    }
+    if let Some(title) = &opts.title
+        && af_core::secret::secret_shaped(title).is_some()
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--title is secret-shaped — nothing was recorded",
+        ));
+    }
+    for exec_arg in &opts.exec_args {
+        if af_core::secret::secret_shaped(exec_arg).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                "--exec-arg is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
+    Ok(())
+}
+
 enum PreparedRequest {
     AlreadyCommitted(String),
     Proceed {
@@ -5705,6 +5733,9 @@ fn prepare_request(
                 )
                 .map_err(|e| fail("io", format!("start scope pin: {e}")))?;
                 payload["scope_root"] = json!(sr);
+            }
+            if !opts.exec_args.is_empty() {
+                payload["exec_args"] = json!(opts.exec_args);
             }
             crate::control::append_under_lock(&ctx.common, &ctl_lock, "start.requested", payload)
                 .map_err(|e| fail("io", format!("{e}")))?;
@@ -7304,6 +7335,7 @@ mod tests {
             vec!["--flow", "bugfix@1", "--reason", &secret],
             vec!["--flow", "bugfix@1", "--reason", "r", "--model", &secret],
             vec!["--flow", "bugfix@1", "--reason", "r", "--spec", &secret],
+            vec!["--flow", "bugfix@1", "--reason", "r", "--exec-arg", &secret],
             vec!["--composition", &secret],
         ] {
             let opts = parse(&args(&words)).unwrap();
@@ -8099,5 +8131,60 @@ mod tests {
             providers(&full).unwrap(),
             vec![json!({"role": "worker", "model": "claude-sonnet-5-5"})]
         );
+    }
+
+    #[test]
+    fn exec_args_parse_rebuild_and_step0_secret_refusal() {
+        let parsed = parse(&args(&[
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "r",
+            "--exec-arg",
+            "--model",
+            "--exec-arg=claude-opus-4-5",
+            "--exec-arg",
+            "--effort",
+            "--exec-arg",
+            "high",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.exec_args,
+            args(&["--model", "claude-opus-4-5", "--effort", "high"])
+        );
+        assert_eq!(
+            json!(start_command(&parsed, None).unwrap()),
+            json!([
+                "af",
+                "start",
+                "--flow",
+                "bugfix@1",
+                "--reason",
+                "r",
+                "--exec-arg",
+                "--model",
+                "--exec-arg",
+                "claude-opus-4-5",
+                "--exec-arg",
+                "--effort",
+                "--exec-arg",
+                "high"
+            ])
+        );
+        assert!(validate_text_args_step0(&parsed).is_ok());
+
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let bad = parse(&args(&[
+            "--composition",
+            "bugfix@1",
+            "--exec-arg",
+            &format!("--token={secret}"),
+        ]))
+        .unwrap();
+        let err = validate_text_args_step0(&bad).unwrap_err();
+        assert_eq!(err.code, "secret_shaped");
+        assert_eq!(err.rc, 2);
+        assert!(!err.message.contains(&secret));
     }
 }
