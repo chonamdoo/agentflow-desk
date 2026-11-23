@@ -31,7 +31,7 @@ describe("launch arguments", () => {
     });
   });
 
-  it("reads --home, --port, --hidden, --fake and a codeden:// link among Chromium switches", () => {
+  it("reads --home, --port, --hidden, --fake and an agentflow-desk:// link among Chromium switches", () => {
     const args = parseLaunchArgs(
       [
         "--allow-file-access",
@@ -40,7 +40,7 @@ describe("launch arguments", () => {
         "0",
         "--hidden",
         "--fake",
-        "codeden://inbox",
+        "agentflow-desk://inbox",
       ],
       {},
     );
@@ -49,7 +49,7 @@ describe("launch arguments", () => {
       port: 0,
       hidden: true,
       fake: true,
-      deepLink: "codeden://inbox",
+      deepLink: "agentflow-desk://inbox",
     });
   });
 

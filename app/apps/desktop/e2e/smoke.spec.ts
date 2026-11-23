@@ -192,10 +192,10 @@ test("the desktop app starts, bridges, tracks, follows links and quits cleanly",
     await page.keyboard.press("Escape");
   });
 
-  await test.step("a codeden:// link from a second launch opens in this window", async () => {
+  await test.step("an agentflow-desk:// link from a second launch opens in this window", async () => {
     // Linux CI has no setuid sandbox helper, so every launch needs --no-sandbox, not just the first.
     const extra = process.platform === "linux" ? ["--no-sandbox"] : [];
-    const second = spawnSync(exe, ["--home", home, ...extra, "codeden://inbox"], {
+    const second = spawnSync(exe, ["--home", home, ...extra, "agentflow-desk://inbox"], {
       env,
       timeout: 60_000,
     });
