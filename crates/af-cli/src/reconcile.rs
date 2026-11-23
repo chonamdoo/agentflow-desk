@@ -52,7 +52,7 @@ use crate::journal;
 use crate::lifecycle;
 use crate::principal;
 use crate::runsel;
-use crate::scope::{self, RunScopeLookup};
+use crate::scope::{self, GradeCKillMode, RunScopeLookup};
 use crate::seams;
 use crate::store::{RunDir, RunLockEviction, is_prepared_ledger_name};
 use af_core::ledger::Record;
@@ -1080,7 +1080,15 @@ fn cleanup_owner_files_in_dirfd(
                             Some(pid) => !holders.contains(&pid),
                             None => holders.is_empty(),
                         },
-                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        Err(e)
+                            if e.kind() == io::ErrorKind::Unsupported
+                                || af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true)
+                                    .is_ok_and(|cfg| {
+                                        cfg.is_some_and(|cfg| {
+                                            cfg.grade == af_sandbox::cgroup::GRADE_C
+                                        })
+                                    }) =>
+                        {
                             serde_json::from_slice::<crate::control::LockOwner>(&bytes).is_ok_and(
                                 |o| {
                                     let boot = current_boot_id();
@@ -1507,6 +1515,17 @@ fn spawn_systemd_timer_unit(
     {
         cmd.arg(format!("--setenv=HOME={home}"));
     }
+    #[cfg(feature = "test-seams")]
+    if let (Ok(spec), Ok(log)) = (
+        std::env::var("AF_TEST_FAULT"),
+        std::env::var("AF_TEST_FAULT_LOG"),
+    ) && spec
+        .split(',')
+        .any(|entry| entry.trim() == CLAIM_HANG_FAULT)
+    {
+        cmd.arg(format!("--setenv=AF_TEST_FAULT={CLAIM_HANG_FAULT}"))
+            .arg(format!("--setenv=AF_TEST_FAULT_LOG={log}"));
+    }
     cmd.arg("--")
         .arg(abs_exe)
         .args(["reconcile", "--run", run, "--rearm"]);
@@ -1548,14 +1567,13 @@ fn run_systemd_run_bounded(mut cmd: Command, deadline: Instant) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_run_state_root(run_dir: &Path) -> Option<PathBuf> {
-    af_sandbox::cgroup::read_scope_json(run_dir)
-        .ok()
-        .flatten()
-        .and_then(|sj| sj.state_root)
-        .or_else(|| {
+fn resolve_run_state_root(dir_fd: &OwnedFd) -> Option<PathBuf> {
+    match af_sandbox::cgroup::read_scope_json_in_dir(dir_fd, true).ok()? {
+        Some(sj) => sj.state_root,
+        None => {
             af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok()
-        })
+        }
+    }
 }
 
 /// Arm per-run OS timer using the EXACT `#62` unit name `afdesk-reconcile-<full-36-UUID>`,
@@ -1601,7 +1619,9 @@ fn arm_os_timer_impl(
         let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
             return false;
         };
-        let run_dir = common.join("agent-flow").join("runs").join(run);
+        let Some(sr) = resolve_run_state_root(&dir_fd) else {
+            return false;
+        };
 
         // If we are running inside `afdesk-reconcile-<run>.service` during `--rearm`, hand off
         // exact-name re-registration to a separate transient helper unit so this `.service`
@@ -1612,9 +1632,6 @@ fn arm_os_timer_impl(
                 Ok(n) if n < REARM_CAP => {}
                 _ => return false,
             }
-            let Some(sr) = resolve_run_state_root(&run_dir) else {
-                return false;
-            };
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
@@ -1690,9 +1707,6 @@ fn arm_os_timer_impl(
         }
 
         let abs_leader = normalize_path(leader);
-        let Some(sr) = resolve_run_state_root(&run_dir) else {
-            return false;
-        };
         let abs_sr = normalize_path(&sr);
         let Ok(exe) = std::env::current_exe() else {
             return false;
@@ -1765,6 +1779,41 @@ fn pending_run_cleanups_ro_until(
             (deadline.saturating_duration_since(now) / rem_runs).min(Duration::from_millis(250));
         Some(timer_budget)
     })
+}
+
+pub(crate) fn grade_c_terminal_cleanup_complete(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> bool {
+    let Ok(dir_fd) = open_run_dirfd_nofollow(common, run) else {
+        return false;
+    };
+    if ["guard.pid", "timer.unit"].iter().any(|name| {
+        !matches!(
+            statat(&dir_fd, *name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        )
+    }) {
+        return false;
+    }
+    let Ok(Some(bytes)) = read_run_ledger_checked(common, run) else {
+        return false;
+    };
+    let read = af_core::read(&bytes, run);
+    if read.error.is_some() || !runsel::ended(&read.ledger.records) {
+        return false;
+    }
+    if !matches!(claim::exists_checked(leader, run), Ok(false))
+        || !pending_run_cleanups_ro_until(leader, common, deadline, Some(run)).is_empty()
+        || Instant::now() >= deadline
+    {
+        return false;
+    }
+    let mut pending = Vec::new();
+    verify_abort_intent_durability(common, run, deadline, &mut pending);
+    pending.is_empty()
 }
 
 fn run_internal_rearm_timer(
@@ -1858,7 +1907,7 @@ fn open_existing_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
     let fd = openat(
         dir_fd,
         "guard.lock",
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     let st = fstat(&fd)?;
@@ -1866,6 +1915,20 @@ fn open_existing_run_guard_lock_in_dirfd(dir_fd: &OwnedFd) -> io::Result<File> {
         return Err(io::Error::other("guard.lock is not a regular file"));
     }
     Ok(File::from(fd))
+}
+
+fn probe_run_guard_lock(dir_fd: &OwnedFd, run_dir: &Path) -> GuardLockState {
+    match open_existing_run_guard_lock_in_dirfd(dir_fd) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => GuardLockState::Vacant,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                inspect_guard_lock_state(run_dir, control::GuardRecordFallback::Probe)
+            }
+            Err(std::fs::TryLockError::Error(_)) => GuardLockState::Indeterminate,
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => GuardLockState::Vacant,
+        Err(_) => GuardLockState::Indeterminate,
+    }
 }
 
 /// Evict an invalid run guard (stopped `T`/`t`, in-scope, or age >= 150s) pinned to the exact
@@ -1882,7 +1945,7 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
     let GuardLockState::Invalid {
         pid,
         start_time: Some(st),
-    } = inspect_guard_lock_state(&run_dir)
+    } = inspect_guard_lock_state(&run_dir, control::GuardRecordFallback::Probe)
     else {
         return false;
     };
@@ -1901,14 +1964,15 @@ pub fn evict_invalid_guard_if_present(common: &Path, run: &str, deadline: Instan
     killed
 }
 
-/// Keep only `guard.*` fault injections when spawning `--internal-run-guard`, stripping
-/// `reconcile.*` / `abort.*` / etc. so foreground fault tests do not kill the recovery guard.
+#[cfg(any(feature = "test-seams", test))]
+const CLAIM_HANG_FAULT: &str = "reconcile.claim:hang";
+
 #[cfg(any(feature = "test-seams", test))]
 fn filter_guard_fault_env(spec: &str) -> Option<String> {
     let kept: Vec<&str> = spec
         .split(',')
         .map(str::trim)
-        .filter(|entry| !entry.is_empty() && entry.starts_with("guard."))
+        .filter(|entry| entry.starts_with("guard.") || *entry == CLAIM_HANG_FAULT)
         .collect();
     if kept.is_empty() {
         None
@@ -2012,22 +2076,21 @@ pub fn ensure_run_guard(
         return false;
     };
     let run_dir = common.join("agent-flow").join("runs").join(run);
-    let initial_state = match inspect_guard_lock_state(&run_dir) {
-        GuardLockState::Starting { .. } => {
-            let wait_dl = deadline.min(Instant::now() + Duration::from_millis(500));
-            let mut st_now = inspect_guard_lock_state(&run_dir);
-            while Instant::now() < wait_dl && matches!(st_now, GuardLockState::Starting { .. }) {
-                std::thread::sleep(
-                    wait_dl
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(15)),
-                );
-                st_now = inspect_guard_lock_state(&run_dir);
-            }
-            st_now
-        }
-        other => other,
-    };
+    let wait_dl = deadline.min(Instant::now() + Duration::from_millis(500));
+    let mut initial_state = probe_run_guard_lock(&dir_fd, &run_dir);
+    while Instant::now() < wait_dl
+        && matches!(
+            initial_state,
+            GuardLockState::Starting { .. } | GuardLockState::Indeterminate
+        )
+    {
+        std::thread::sleep(
+            wait_dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(15)),
+        );
+        initial_state = probe_run_guard_lock(&dir_fd, &run_dir);
+    }
     match initial_state {
         GuardLockState::Valid { .. } => return true,
         GuardLockState::Invalid {
@@ -2073,10 +2136,14 @@ pub fn ensure_run_guard(
             .arg(format!("{my_pid}:{my_start}"));
     }
     cmd.current_dir(leader);
-    if let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(&run_dir)
-        && let Some(sr) = sj.state_root
-    {
-        cmd.env("AGENT_FLOW_STATE_ROOT", sr);
+    match af_sandbox::cgroup::read_scope_json_in_dir(&dir_fd, true) {
+        Ok(Some(sj)) => {
+            if let Some(sr) = sj.state_root {
+                cmd.env("AGENT_FLOW_STATE_ROOT", sr);
+            }
+        }
+        Ok(None) => {}
+        Err(_) => return false,
     }
     #[cfg(feature = "test-seams")]
     if let Ok(raw) = std::env::var("AF_TEST_FAULT") {
@@ -2200,14 +2267,24 @@ pub(crate) fn cleanup_recovery_actors_on_converged_abort(
                 && af_sandbox::still_running(meta.pid, meta.start_time)
             {
                 #[cfg(target_os = "linux")]
+                let run_dir = common.join("agent-flow").join("runs").join(run);
+                #[cfg(target_os = "linux")]
                 if let Ok(lock_file) = open_existing_run_guard_lock_in_dirfd(&dir_fd)
-                    && lock_file_flock_holders_checked(&lock_file)
-                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && control::run_guard_flock_holders(
+                        &run_dir,
+                        &lock_file,
+                        control::GuardRecordFallback::RequireKernel,
+                    )
+                    .is_ok_and(|holders| holders.contains(&meta.pid))
                     && let Some(pid) = rustix::process::Pid::from_raw(meta.pid as i32)
                     && let Ok(pidfd) =
                         rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
-                    && lock_file_flock_holders_checked(&lock_file)
-                        .is_ok_and(|holders| holders.contains(&meta.pid))
+                    && control::run_guard_flock_holders(
+                        &run_dir,
+                        &lock_file,
+                        control::GuardRecordFallback::RequireKernel,
+                    )
+                    .is_ok_and(|holders| holders.contains(&meta.pid))
                     && af_sandbox::supervise::start_time_of(meta.pid) == Some(meta.start_time)
                     && Instant::now() < guard_dl
                 {
@@ -2345,7 +2422,11 @@ fn run_internal_guard(run: &str, spawner: Option<(u32, u64)>) -> Outcome {
     // spawner owns `run.lock`/`claim` cleanup and `reconcile.*` seams without contention,
     // breaking immediately on spawner exit/death or SIGSTOP (CONTRACTS.md §0, §6.6).
     if spawner.is_some() {
-        let grace_dl = max_dl.min(started + GUARD_TICK);
+        let grace_dl = if seams::disabled("guard_parallel_reconcile") {
+            max_dl
+        } else {
+            max_dl.min(started + GUARD_TICK)
+        };
         while Instant::now() < grace_dl && !is_spawner_dead() && !is_spawner_stopped() {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -2787,13 +2868,15 @@ fn sweep_repo_inner(
 
         let mut done_items = Vec::new();
         let mut pending_items = Vec::new();
-        let _ = reconcile_one_run(
+        reconcile_one_run_with_actor_cleanup(
             leader,
             common,
             rid,
             false,
             work_deadline,
+            GradeCKillMode::Sweep { worktree: None },
             false,
+            true,
             &mut done_items,
             &mut pending_items,
         );
@@ -2829,13 +2912,15 @@ fn sweep_repo_inner(
 fn caller_is_in_scope_fail_closed_without_repo() -> Result<(), (String, u8)> {
     #[cfg(target_os = "linux")]
     {
-        let cg = control::self_cgroup_v2_path().map_err(|e| {
+        let cg_opt = control::self_cgroup_v2_path_opt().map_err(|e| {
             (
                 format!("in_scope: cannot confirm outside scope: /proc/self/cgroup: {e}"),
                 2,
             )
         })?;
-        if control::cgroup_path_has_scope_segment(&cg) {
+        if let Some(ref cg) = cg_opt
+            && control::cgroup_path_has_scope_segment(cg)
+        {
             return Err((IN_SCOPE.to_owned(), 2));
         }
     }
@@ -2849,13 +2934,10 @@ fn caller_is_in_scope_fail_closed_without_repo() -> Result<(), (String, u8)> {
                 ));
             }
         };
-    if let Err(why) = control::self_in_scope_checked(None, state_dir.as_deref(), None) {
-        return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2));
-    } else if matches!(
-        control::self_in_scope_checked(None, state_dir.as_deref(), None),
-        Ok(true)
-    ) {
-        return Err((IN_SCOPE.to_owned(), 2));
+    match control::self_in_scope_for_reconcile(state_dir.as_deref()) {
+        Err(why) => return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2)),
+        Ok(true) => return Err((IN_SCOPE.to_owned(), 2)),
+        Ok(false) => {}
     }
     Ok(())
 }
@@ -2879,17 +2961,17 @@ fn caller_is_in_scope_until(
         Ok(())
     };
     check_deadline()?;
-    // 1. `/proc/self/cgroup` + template `scope.json` check FIRST (so `/proc/self/cgroup`
-    //    catches `run-*`/`role-*`/`start-*` even before template or target `scope.json`, #189 #15).
     #[cfg(target_os = "linux")]
     {
-        let cg = control::self_cgroup_v2_path().map_err(|e| {
+        let cg_opt = control::self_cgroup_v2_path_opt().map_err(|e| {
             (
                 format!("in_scope: cannot confirm outside scope: /proc/self/cgroup: {e}"),
                 2,
             )
         })?;
-        if control::cgroup_path_has_scope_segment(&cg) {
+        if let Some(ref cg) = cg_opt
+            && control::cgroup_path_has_scope_segment(cg)
+        {
             return Err((IN_SCOPE.to_owned(), 2));
         }
     }
@@ -2903,13 +2985,10 @@ fn caller_is_in_scope_until(
                 ));
             }
         };
-    if let Err(why) = control::self_in_scope_checked(None, state_dir.as_deref(), None) {
-        return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2));
-    } else if matches!(
-        control::self_in_scope_checked(None, state_dir.as_deref(), None),
-        Ok(true)
-    ) {
-        return Err((IN_SCOPE.to_owned(), 2));
+    match control::self_in_scope_for_reconcile(state_dir.as_deref()) {
+        Err(why) => return Err((format!("in_scope: cannot confirm outside scope: {why}"), 2)),
+        Ok(true) => return Err((IN_SCOPE.to_owned(), 2)),
+        Ok(false) => {}
     }
 
     // 2. For `--run <rid>`: check target run ONLY if its `scope.json` is valid; if target `scope.json`
@@ -2921,7 +3000,9 @@ fn caller_is_in_scope_until(
         let target_dir = common.join("agent-flow").join("runs").join(rid);
         if let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&target_dir) {
             #[cfg(target_os = "linux")]
-            if matches!(control::self_under_root_checked(&cfg.root), Ok(true)) {
+            if cfg.grade == af_sandbox::cgroup::GRADE_A
+                && matches!(control::self_under_root_checked(&cfg.root), Ok(true))
+            {
                 return Err((IN_SCOPE.to_owned(), 2));
             }
             #[cfg(not(target_os = "linux"))]
@@ -2966,16 +3047,18 @@ fn caller_is_in_scope_until(
                     Ok(_) => match af_sandbox::cgroup::read_scope_json(&rd) {
                         Ok(Some(cfg)) => {
                             #[cfg(target_os = "linux")]
-                            match control::self_under_root_checked(&cfg.root) {
-                                Ok(true) => {
-                                    return Err((
-                                        "in_scope: reconcile must be called outside worker/run scope"
-                                            .to_owned(),
-                                        2,
-                                    ));
+                            if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                                match control::self_under_root_checked(&cfg.root) {
+                                    Ok(true) => {
+                                        return Err((
+                                            "in_scope: reconcile must be called outside worker/run scope"
+                                                .to_owned(),
+                                            2,
+                                        ));
+                                    }
+                                    Ok(false) => {}
+                                    Err(_) => {}
                                 }
-                                Ok(false) => {}
-                                Err(_) => {}
                             }
                             #[cfg(not(target_os = "linux"))]
                             let _ = cfg;
@@ -3233,6 +3316,7 @@ pub(crate) fn reconcile_one_run(
         rid,
         end_workers,
         dl,
+        GradeCKillMode::Graceful,
         from_guard,
         !from_guard,
         done_out,
@@ -3256,6 +3340,7 @@ pub(crate) fn reconcile_one_run_no_actor_cleanup(
         rid,
         end_workers,
         dl,
+        GradeCKillMode::Graceful,
         false,
         false,
         done_out,
@@ -3270,6 +3355,7 @@ fn reconcile_one_run_with_actor_cleanup(
     rid: &str,
     end_workers: bool,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     cleanup_actors: bool,
     done_out: &mut Vec<String>,
@@ -3374,9 +3460,16 @@ fn reconcile_one_run_with_actor_cleanup(
     if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());
     }
+    let initial_workspace = runsel::integration_ws(&initial_records).map(|(_, path, _, _)| path);
+    let grade_c_mode = match grade_c_mode {
+        GradeCKillMode::Sweep { .. } => GradeCKillMode::Sweep {
+            worktree: initial_workspace.as_deref(),
+        },
+        _ => grade_c_mode,
+    };
 
     // Snapshot initial leaf deadness BEFORE acquiring lock (used for `relock_recheck` on live/done).
-    let initial_dead_leaves = snapshot_dead_leaves_ro(common, rid);
+    let initial_dead_leaves = snapshot_dead_leaves_ro(common, rid, dl);
 
     if let Err((msg, _)) = seams::fault("reconcile.read") {
         push_pending_item(pending_out, "ledger_unreadable", msg);
@@ -3424,13 +3517,39 @@ fn reconcile_one_run_with_actor_cleanup(
                 Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
             }
         }
-        if let Err(e) =
-            scope::remove_run_caches_only(common, rid, scope_lookup.pinned_state_root(), Some(dl))
-        {
-            push_pending_item(pending_out, "verify_dir", e.to_string());
-        }
-        if let Err(e) = cleanup_terminal_receipts(common, rid, dl) {
-            push_pending_item(pending_out, "receipt", format!("{e}"));
+        let grade_c_empty = if let RunScopeLookup::Error(why) = &scope_lookup {
+            push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
+            false
+        } else if matches!(scope_lookup, RunScopeLookup::ActiveGradeC { .. }) {
+            match scope::kill_grade_c_run(common, rid, dl, grade_c_mode) {
+                Ok(true) => {
+                    push_done_once(done_out, "rmdir");
+                    true
+                }
+                Ok(false) => {
+                    push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                    false
+                }
+                Err(e) => {
+                    push_pending_item(pending_out, "rmdir", format!("{e}"));
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if grade_c_empty {
+            if let Err(e) = scope::remove_run_caches_only(
+                common,
+                rid,
+                scope_lookup.pinned_state_root(),
+                Some(dl),
+            ) {
+                push_pending_item(pending_out, "verify_dir", e.to_string());
+            }
+            if let Err(e) = cleanup_terminal_receipts(common, rid, dl) {
+                push_pending_item(pending_out, "receipt", format!("{e}"));
+            }
         }
         run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
         if cleanup_actors && !from_guard {
@@ -3444,7 +3563,16 @@ fn reconcile_one_run_with_actor_cleanup(
 
     let final_desired = match initial_desired {
         "aborted" => {
-            reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+            reconcile_aborted(
+                leader,
+                common,
+                rid,
+                dl,
+                grade_c_mode,
+                from_guard,
+                done_out,
+                pending_out,
+            );
             "aborted"
         }
         "paused" => {
@@ -3460,6 +3588,7 @@ fn reconcile_one_run_with_actor_cleanup(
             has_intent,
             &initial_dead_leaves,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -3471,6 +3600,7 @@ fn reconcile_one_run_with_actor_cleanup(
             &initial_records,
             &initial_dead_leaves,
             dl,
+            grade_c_mode,
             from_guard,
             done_out,
             pending_out,
@@ -3506,16 +3636,28 @@ fn reconcile_one_run_with_actor_cleanup(
 }
 
 /// Snapshot leaf names whose owners appear dead before lock acquisition (for `relock_recheck`).
-fn snapshot_dead_leaves_ro(common: &Path, rid: &str) -> BTreeSet<String> {
+fn snapshot_dead_leaves_ro(common: &Path, rid: &str, deadline: Instant) -> BTreeSet<String> {
     let mut dead = BTreeSet::new();
-    if let RunScopeLookup::Active { scope: sc, .. } = scope::lookup_run_scope(common, rid)
-        && let Ok(leaves) = sc.leaves()
-    {
-        for leaf in leaves {
-            if matches!(leaf_owner_alive_checked(common, rid, &leaf), Ok(false)) {
-                dead.insert(leaf.name().to_owned());
+    match scope::lookup_run_scope(common, rid) {
+        RunScopeLookup::Active { scope: sc, .. } => {
+            if let Ok(leaves) = sc.leaves() {
+                for leaf in leaves {
+                    if matches!(leaf_owner_alive_checked(common, rid, &leaf), Ok(false)) {
+                        dead.insert(leaf.name().to_owned());
+                    }
+                }
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if let Ok(pairs) = scope::list_grade_c_receipts_until(common, rid, deadline) {
+                for (lname, receipt) in pairs {
+                    if !scope::receipt_supervisor_alive(&receipt) {
+                        dead.insert(lname);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     dead
 }
@@ -3665,7 +3807,10 @@ fn finish_aborted_post_lock_with_guard(
         }
 
         // Step 6: 3-condition `index.lock` cleanup.
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        let grade_a_empty = matches!(
+            scope_lookup,
+            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+        );
         if Instant::now() >= dl {
             if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
                 && let Ok(Some((wt_dirfd, _))) = open_registered_worktree_dirfd(common, &wt_path)
@@ -3883,6 +4028,19 @@ fn reconcile_paused_inner(
             }
             kill_ok && pop_zero
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            match scope::kill_grade_c_run(common, rid, dl, GradeCKillMode::Graceful) {
+                Ok(true) => true,
+                Ok(false) => {
+                    push_pending_item(pending_out, "kill_scope", "members_remain");
+                    false
+                }
+                Err(e) => {
+                    push_pending_item(pending_out, "kill_scope", format!("{e}"));
+                    false
+                }
+            }
+        }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
         RunScopeLookup::Error(e) => {
             push_pending_item(pending_out, "scope_lookup", e);
@@ -3894,7 +4052,10 @@ fn reconcile_paused_inner(
         if let Err(e) = scope::remove_run_verify(common, rid, pinned_sr.as_deref(), &records) {
             push_pending_item(pending_out, "verify_dir", format!("{e}"));
         }
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        let grade_a_empty = matches!(
+            scope_lookup,
+            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+        );
         let _ = cleanup_index_lock_3cond(
             common,
             rid,
@@ -4014,6 +4175,24 @@ fn reconcile_paused_inner(
                 }
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if let Err((message, _)) = seams::fault("reconcile.pause_cleanup") {
+                push_pending_item(pending_out, "rmdir", message);
+                return;
+            }
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                match scope::without_abort_intent(&dir, dl, || {
+                    scope::thaw_grade_c_run(common, rid, dl)
+                }) {
+                    Ok(Some(())) => push_done_once(done_out, "thaw"),
+                    Ok(None) => {
+                        push_pending_item(pending_out, "promote", "abort_intent_present");
+                        return;
+                    }
+                    Err(e) => push_pending_item(pending_out, "thaw", format!("{e}")),
+                }
+            }
+        }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
         RunScopeLookup::Error(e) => {
             leaves_clean = false;
@@ -4035,11 +4214,16 @@ fn reconcile_paused_inner(
 }
 
 /// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "aborted reconciliation shares the caller's deadline and report buffers"
+)]
 fn reconcile_aborted(
     leader: &Path,
     common: &Path,
     rid: &str,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4068,6 +4252,29 @@ fn reconcile_aborted(
                     }
                 }
                 if !ok {
+                    prelock_scope_empty = false;
+                }
+                if let Err((msg, _)) = seams::fault("reconcile.killed") {
+                    push_pending_item(pending_out, "rmdir", msg);
+                    return;
+                }
+            }
+            RunScopeLookup::ActiveGradeC { .. } => {
+                let kill_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
+                let pairs =
+                    scope::list_grade_c_receipts_until(common, rid, kill_dl).unwrap_or_default();
+                let ok =
+                    scope::kill_grade_c_run(common, rid, kill_dl, grade_c_mode).unwrap_or(false);
+                if ok {
+                    for (lname, _) in &pairs {
+                        push_done_once(done_out, format!("leaf:{lname}"));
+                    }
+                }
+                if !ok {
+                    if matches!(grade_c_mode, GradeCKillMode::Sweep { .. }) {
+                        push_pending_item(pending_out, "rmdir", "wait_empty_timeout");
+                        return;
+                    }
                     prelock_scope_empty = false;
                 }
                 if let Err((msg, _)) = seams::fault("reconcile.killed") {
@@ -4319,6 +4526,7 @@ fn reconcile_aborted(
                                 has_intent_locked,
                                 &empty_set,
                                 dl,
+                                grade_c_mode,
                                 from_guard,
                                 done_out,
                                 pending_out,
@@ -4392,8 +4600,13 @@ fn reconcile_aborted(
 
     // Step 2(b): confirm `populated 0` strictly under `run.lock` (CONTRACTS.md §6.2(2)(b)).
     let empty_dl = dl.min(Instant::now() + STEP_LOCK_WAIT);
-    let (empty_ok, leaf_items) =
-        scope::confirm_empty_under_lock(&scope_lookup, common, rid, empty_dl);
+    let (empty_ok, leaf_items) = scope::confirm_empty_under_lock_with_mode(
+        &scope_lookup,
+        common,
+        rid,
+        empty_dl,
+        grade_c_mode,
+    );
     for li in leaf_items {
         push_pending_item(pending_out, li, "scope_not_empty");
     }
@@ -4572,6 +4785,7 @@ fn reconcile_done(
     initial_has_intent: bool,
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4613,7 +4827,16 @@ fn reconcile_done(
         if has_aborted_marker {
             drop(lock);
             if Instant::now() < dl {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
             } else {
                 push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
             }
@@ -4653,7 +4876,16 @@ fn reconcile_done(
         {
             drop(lock);
             if Instant::now() < dl {
-                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                reconcile_aborted(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    grade_c_mode,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                );
             } else {
                 push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
             }
@@ -4668,7 +4900,16 @@ fn reconcile_done(
             drop(lock);
             if has_intent {
                 if Instant::now() < dl {
-                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                    reconcile_aborted(
+                        leader,
+                        common,
+                        rid,
+                        dl,
+                        grade_c_mode,
+                        from_guard,
+                        done_out,
+                        pending_out,
+                    );
                 } else {
                     push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
                 }
@@ -4834,6 +5075,80 @@ fn reconcile_done(
                 }
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                if scope::thaw_grade_c_run(common, rid, dl).is_ok() {
+                    push_done_once(done_out, "thaw");
+                } else {
+                    push_pending_item(pending_out, "thaw", "thaw_failed");
+                }
+            }
+            match scope::list_grade_c_receipts_until(common, rid, dl) {
+                Ok(pairs) => {
+                    for (lname, receipt) in pairs {
+                        active_leaf_names.push(lname.clone());
+                        let is_aux = board::is_aux_leaf(&lname);
+                        let was_dead_initially = initial_dead_leaves.contains(&lname);
+                        let kill_this = if force_all || is_aux {
+                            true
+                        } else if relock_disabled {
+                            was_dead_initially
+                        } else if scope::receipt_supervisor_alive(&receipt) {
+                            all_leaves_gone = false;
+                            false
+                        } else if was_dead_initially {
+                            true
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "state_changed_recheck",
+                            );
+                            all_leaves_gone = false;
+                            false
+                        };
+                        if !kill_this {
+                            continue;
+                        }
+                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                        match scope::kill_grade_c_leaf_with_mode(
+                            common,
+                            rid,
+                            &receipt,
+                            wait_dl,
+                            grade_c_mode,
+                        ) {
+                            Ok(true) => {
+                                push_done_once(done_out, format!("leaf:{lname}"));
+                                if let Err(e) = scope::remove_receipt_checked(common, rid, &lname) {
+                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                                }
+                            }
+                            Ok(false) => {
+                                all_leaves_gone = false;
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "wait_empty_timeout",
+                                );
+                            }
+                            Err(e) => {
+                                all_leaves_gone = false;
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    format!("{e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    all_leaves_gone = false;
+                    push_pending_item(pending_out, "rmdir", format!("leaves_read:{e}"));
+                }
+            }
+        }
         RunScopeLookup::Error(why) => {
             all_leaves_gone = false;
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
@@ -4841,7 +5156,7 @@ fn reconcile_done(
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
     }
 
-    if !(force_all && all_leaves_gone) {
+    if !(matches!(scope_lookup, RunScopeLookup::Error(_)) || force_all && all_leaves_gone) {
         cleanup_orphaned_dead_receipts_locked(
             &dir,
             rid,
@@ -4881,7 +5196,10 @@ fn reconcile_done(
 
         reconcile_start_journal(leader, common, rid, dl, Some(&dir), done_out, pending_out);
 
-        let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
+        let grade_a_empty = matches!(
+            scope_lookup,
+            RunScopeLookup::Active { .. } | RunScopeLookup::NoActiveScope { .. }
+        );
         let _ = cleanup_index_lock_3cond(
             common,
             rid,
@@ -4934,6 +5252,7 @@ fn reconcile_live(
     initial_records: &[Record],
     initial_dead_leaves: &BTreeSet<String>,
     dl: Instant,
+    grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -4975,7 +5294,16 @@ fn reconcile_live(
             Ok(true) => {
                 drop(lock);
                 if Instant::now() < dl {
-                    reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+                    reconcile_aborted(
+                        leader,
+                        common,
+                        rid,
+                        dl,
+                        grade_c_mode,
+                        from_guard,
+                        done_out,
+                        pending_out,
+                    );
                 } else {
                     push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
                 }
@@ -5005,6 +5333,7 @@ fn reconcile_live(
                                     common,
                                     rid,
                                     dl,
+                                    grade_c_mode,
                                     from_guard,
                                     done_out,
                                     pending_out,
@@ -5047,6 +5376,7 @@ fn reconcile_live(
                             common,
                             rid,
                             dl,
+                            grade_c_mode,
                             from_guard,
                             done_out,
                             pending_out,
@@ -5073,6 +5403,7 @@ fn reconcile_live(
                             false,
                             initial_dead_leaves,
                             dl,
+                            grade_c_mode,
                             from_guard,
                             done_out,
                             pending_out,
@@ -5099,6 +5430,7 @@ fn reconcile_live(
                                 common,
                                 rid,
                                 dl,
+                                grade_c_mode,
                                 from_guard,
                                 done_out,
                                 pending_out,
@@ -5160,6 +5492,7 @@ fn reconcile_live(
                                 common,
                                 rid,
                                 dl,
+                                grade_c_mode,
                                 from_guard,
                                 done_out,
                                 pending_out,
@@ -5282,6 +5615,7 @@ fn reconcile_live(
                                         common,
                                         rid,
                                         dl,
+                                        grade_c_mode,
                                         from_guard,
                                         done_out,
                                         pending_out,
@@ -5309,6 +5643,173 @@ fn reconcile_live(
                 }
             }
 
+            Some(!any_live_aux)
+        }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                let gate_wait = dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1));
+                let gate = match dir.lock_commit_gate_with_budget(gate_wait, Some(dl)) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        push_pending_item(pending_out, "thaw", format!("commit_gate:{e}"));
+                        drop(lock);
+                        return "live";
+                    }
+                };
+                if let Some(ref g) = gate
+                    && let Err(e) = g.verify_inode()
+                {
+                    drop(gate);
+                    drop(lock);
+                    push_pending_item(pending_out, "thaw", format!("commit_gate_verify:{e}"));
+                    return "live";
+                }
+                if !relock_disabled {
+                    let aborted_now = match dir.has_checked("aborted.json") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(gate);
+                            drop(lock);
+                            push_pending_item(
+                                pending_out,
+                                "ledger_unreadable",
+                                format!("aborted_check:{e}"),
+                            );
+                            return "unknown";
+                        }
+                    };
+                    let intent_now = match dir.has_checked("abort.intent") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            drop(gate);
+                            drop(lock);
+                            push_pending_item(
+                                pending_out,
+                                "intent_durability",
+                                format!("intent_check:{e}"),
+                            );
+                            return "unknown";
+                        }
+                    };
+                    if aborted_now || intent_now {
+                        drop(gate);
+                        drop(lock);
+                        if Instant::now() < dl {
+                            reconcile_aborted(
+                                leader,
+                                common,
+                                rid,
+                                dl,
+                                grade_c_mode,
+                                from_guard,
+                                done_out,
+                                pending_out,
+                            );
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                "promote",
+                                "desired_changed_before_thaw",
+                            );
+                        }
+                        return "aborted";
+                    }
+                }
+                if let Err(e) = scope::thaw_grade_c_run(common, rid, dl) {
+                    push_pending_item(pending_out, "thaw", format!("thaw_failed:{e}"));
+                } else {
+                    push_done_once(done_out, "thaw");
+                }
+                drop(gate);
+            }
+            let mut any_live_aux = false;
+            match scope::list_grade_c_receipts_until(common, rid, dl) {
+                Ok(pairs) => {
+                    for (lname, receipt) in pairs {
+                        let is_aux = board::is_aux_leaf(&lname);
+                        let was_dead_initially = initial_dead_leaves.contains(&lname);
+                        let should_kill = if relock_disabled {
+                            was_dead_initially
+                        } else if scope::receipt_supervisor_alive(&receipt) {
+                            if is_aux {
+                                any_live_aux = true;
+                            }
+                            false
+                        } else if was_dead_initially {
+                            true
+                        } else {
+                            push_pending_item(
+                                pending_out,
+                                format!("leaf:{lname}"),
+                                "state_changed_recheck",
+                            );
+                            if is_aux {
+                                any_live_aux = true;
+                            }
+                            false
+                        };
+                        if !should_kill {
+                            active_leaf_names.push(lname);
+                            continue;
+                        }
+                        if is_aux && let Err(e) = dir.mark_verify_cleanup(&lock, dl) {
+                            any_live_aux = true;
+                            active_leaf_names.push(lname);
+                            push_pending_item(pending_out, "verify_dir", e.to_string());
+                            continue;
+                        }
+                        let wait_dl = dl.min(Instant::now() + Duration::from_secs(3));
+                        match scope::kill_grade_c_leaf_with_mode(
+                            common,
+                            rid,
+                            &receipt,
+                            wait_dl,
+                            grade_c_mode,
+                        ) {
+                            Ok(true) => {
+                                push_done_once(done_out, format!("leaf:{lname}"));
+                                if let Err(e) = scope::remove_receipt_in_run_dir(
+                                    dir.directory_fd(),
+                                    common,
+                                    rid,
+                                    &lname,
+                                    Some(dl),
+                                ) {
+                                    push_pending_item(pending_out, "receipt", format!("{e}"));
+                                }
+                            }
+                            Ok(false) => {
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                active_leaf_names.push(lname.clone());
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    "wait_empty_timeout",
+                                );
+                            }
+                            Err(e) => {
+                                if is_aux {
+                                    any_live_aux = true;
+                                }
+                                active_leaf_names.push(lname.clone());
+                                push_pending_item(
+                                    pending_out,
+                                    format!("leaf:{lname}"),
+                                    format!("{e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    any_live_aux = true;
+                    push_pending_item(pending_out, "rmdir", format!("leaves_read:{e}"));
+                }
+            }
             Some(!any_live_aux)
         }
         RunScopeLookup::Error(why) => {
@@ -6477,12 +6978,16 @@ mod k5_reconcile_unit_tests {
     }
 
     #[test]
-    fn filter_guard_fault_env_keeps_only_guard_entries() {
+    fn filter_guard_fault_env_keeps_guard_entries_and_claim_hang() {
         assert_eq!(
             filter_guard_fault_env("guard.started:hang"),
             Some("guard.started:hang".to_owned())
         );
         assert_eq!(filter_guard_fault_env("reconcile.residue:kill"), None);
+        assert_eq!(
+            filter_guard_fault_env("abort.intent_written:kill, reconcile.claim:hang"),
+            Some(CLAIM_HANG_FAULT.to_owned())
+        );
         assert_eq!(
             filter_guard_fault_env("reconcile.killed:kill,abort.frozen:fail"),
             None
@@ -6754,6 +7259,7 @@ mod k5_reconcile_unit_tests {
             &common,
             rid,
             Instant::now() + Duration::from_secs(5),
+            GradeCKillMode::Graceful,
             false,
             &mut done,
             &mut pending,

@@ -678,6 +678,18 @@ pub fn end_budget_orphans_until(
                         && earlier_reviewers_gone_readonly(&root)
                 }
             }
+            crate::scope::RunScopeLookup::ActiveGradeC { .. } => {
+                if for_abort_empty_confirmed || !outside {
+                    earlier_reviewers_gone_readonly(&root)
+                } else {
+                    crate::scope::sweep_abandoned_review_leaves(dir, common, run, lock)
+                        && (earlier_reviewers_gone_readonly(&root)
+                            || match deadline {
+                                Some(dl) => end_earlier_reviewers_until(&root, dl),
+                                None => end_earlier_reviewers(&root),
+                            })
+                }
+            }
             crate::scope::RunScopeLookup::NoActiveScope { .. } => {
                 earlier_reviewers_gone_readonly(&root)
             }
@@ -1286,7 +1298,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             crate::scope::sweep_abandoned_review_leaves(cx.dir, cx.common, cx.run, &lock)
                 && (!root.is_dir() || earlier_reviewers_gone_readonly(&root))
         }
+        (
+            crate::principal::ScopeClass::Outside,
+            crate::scope::RunScopeLookup::ActiveGradeC { .. },
+        ) => {
+            crate::scope::sweep_abandoned_review_leaves(cx.dir, cx.common, cx.run, &lock)
+                && (!root.is_dir()
+                    || earlier_reviewers_gone_readonly(&root)
+                    || end_earlier_reviewers(&root))
+        }
         (_, crate::scope::RunScopeLookup::Active { .. })
+        | (_, crate::scope::RunScopeLookup::ActiveGradeC { .. })
         | (_, crate::scope::RunScopeLookup::NoActiveScope { .. }) => {
             !root.is_dir() || earlier_reviewers_gone_readonly(&root)
         }
@@ -1794,7 +1816,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     }
                                 }
                             }
-                            crate::scope::WorkScopeContext::InWorkerLeaf => {
+                            crate::scope::WorkScopeContext::InWorkerLeaf { scope_env } => {
+                                profile.env.extend(scope_env.iter().cloned());
                                 af_sandbox::execute_observed_in_worker_leaf(
                                     backend,
                                     &profile,

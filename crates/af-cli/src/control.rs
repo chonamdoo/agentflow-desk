@@ -1196,12 +1196,35 @@ fn verified_owner_since_ns(
 /// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`
 /// (reusing numeric `flock_holder_pids_checked` per CONTRACTS.md §6.5).
 #[cfg(target_os = "linux")]
-fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
+fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> io::Result<Option<u32>> {
     let self_pid = std::process::id();
-    flock_holder_pids_checked(major, minor, ino)
-        .ok()?
+    Ok(flock_holder_pids_checked(major, minor, ino)?
         .into_iter()
-        .find(|&pid| pid != self_pid)
+        .find(|&pid| pid != self_pid))
+}
+
+#[cfg(target_os = "linux")]
+fn recorded_grade_c_run_lock_holder(
+    owner_ref: Option<OwnerRef<'_>>,
+    owner: Option<&LockOwner>,
+) -> Option<HolderEvidence> {
+    let Some(OwnerRef::DirFd(dir, "ledger.lock.owner")) = owner_ref else {
+        return None;
+    };
+    let owner = owner?;
+    if owner.pid <= 1 || owner.pid == std::process::id() {
+        return None;
+    }
+    let start_time = af_sandbox::supervise::start_time_of(owner.pid);
+    let since = verified_owner_since_ns(Some(owner), owner.pid, start_time)?;
+    let cfg = af_sandbox::cgroup::read_scope_json_in_dir(dir, true).ok()??;
+    (cfg.grade == af_sandbox::cgroup::GRADE_C
+        && af_sandbox::supervise::still_running(owner.pid, owner.start_time))
+    .then_some(HolderEvidence {
+        pid: owner.pid,
+        start_time,
+        owner_since_ns: Some(since),
+    })
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1289,11 +1312,23 @@ fn kill_lock_holder_with_policy(
         let major = rustix::fs::major(st.st_dev);
         let minor = rustix::fs::minor(st.st_dev);
         let ino = st.st_ino;
-        let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
+        let owner = owner_ref.and_then(OwnerRef::read);
+        let read_holder = || match invalid_guard_run_dir {
+            Some(dir) => run_guard_flock_holders(dir, lock_file, GuardRecordFallback::Probe)
+                .map(|holders| holders.into_iter().find(|&pid| pid != std::process::id())),
+            None => flock_holder_pid(major, minor, ino),
+        };
+        let (pid, recorded_holder) = match read_holder() {
+            Ok(pid) => (pid, None),
+            Err(_) => {
+                let holder = recorded_grade_c_run_lock_holder(owner_ref, owner.as_ref());
+                (holder.map(|h| h.pid), holder)
+            }
+        };
+        let Some(pid_raw) = pid else {
             return Ok(false);
         };
         let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
-        let owner = owner_ref.and_then(OwnerRef::read);
         let live_since_ns = verified_owner_since_ns(owner.as_ref(), pid_raw, live_start_time);
         let expected_since_ns = expected_holder
             .and_then(|exp| exp.owner_since_ns)
@@ -1388,14 +1423,41 @@ fn kill_lock_holder_with_policy(
                     && (!anchor_p.exists() && fs::symlink_metadata(&anchor_p).is_err()
                         || same_path_inode(&anchor_p))
             }
-            None => true,
+            None => invalid_guard_run_dir.is_none_or(|dir| {
+                fs::symlink_metadata(dir.join("guard.lock")).is_ok_and(|meta| {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.dev(), meta.ino()) == (st.st_dev, st.st_ino)
+                })
+            }),
         };
         if !lock_still_pinned {
             return Ok(false);
         }
-        let recheck_pid = flock_holder_pid(major, minor, ino);
+        if recorded_holder.is_some() {
+            match lock_file.try_lock() {
+                Ok(()) => {
+                    lock_file.unlock().map_err(LockError::Io)?;
+                    return Ok(false);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Io(e)),
+            }
+        }
         let recheck_st = af_sandbox::supervise::start_time_of(pid_raw);
-        let recheck_owner = owner_ref.and_then(|r| r.read());
+        let recheck_owner = owner_ref.and_then(OwnerRef::read);
+        let recheck_pid = match read_holder() {
+            Ok(pid) => pid,
+            Err(_) => {
+                let Some(old) = recorded_holder else {
+                    return Ok(false);
+                };
+                let recheck = recorded_grade_c_run_lock_holder(owner_ref, recheck_owner.as_ref());
+                if recheck != Some(old) {
+                    return Ok(false);
+                }
+                recheck.map(|h| h.pid)
+            }
+        };
         let recheck_since = verified_owner_since_ns(recheck_owner.as_ref(), pid_raw, recheck_st);
         let changed = recheck_pid != Some(pid_raw)
             || (live_start_time.is_some() && recheck_st != live_start_time)
@@ -1423,7 +1485,7 @@ fn kill_lock_holder_with_policy(
         }
         if let Some(gd) = invalid_guard_run_dir {
             let still_invalid = matches!(
-                inspect_guard_lock_state(gd),
+                inspect_guard_lock_state(gd, GuardRecordFallback::Probe),
                 GuardLockState::Invalid {
                     pid: p,
                     start_time: Some(s),
@@ -1442,7 +1504,9 @@ fn kill_lock_holder_with_policy(
         {
             return Ok(false);
         }
-        if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
+        if Instant::now() >= deadline
+            || rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err()
+        {
             return Ok(false);
         }
         let wait_rem = deadline
@@ -1546,13 +1610,18 @@ pub(crate) fn current_holder_evidence_in(
     dir_fd: Option<&OwnedFd>,
     owner_name: Option<&str>,
 ) -> Option<HolderEvidence> {
-    let holders = lock_file_flock_holders_checked(lock_file).ok()?;
+    let owner_ref = dir_fd.zip(owner_name).map(|(d, n)| OwnerRef::DirFd(d, n));
+    let owner = owner_ref.and_then(OwnerRef::read);
+    let holders = match lock_file_flock_holders_checked(lock_file) {
+        Ok(holders) => holders,
+        #[cfg(target_os = "linux")]
+        Err(_) => return recorded_grade_c_run_lock_holder(owner_ref, owner.as_ref()),
+        #[cfg(not(target_os = "linux"))]
+        Err(_) => return None,
+    };
     let self_pid = std::process::id();
     let pid = holders.into_iter().find(|&p| p != self_pid)?;
     let start_time = af_sandbox::supervise::start_time_of(pid);
-    let owner = dir_fd
-        .zip(owner_name)
-        .and_then(|(d, n)| read_owner_in_dir(d, n));
     let owner_since_ns = verified_owner_since_ns(owner.as_ref(), pid, start_time);
     Some(HolderEvidence {
         pid,
@@ -2336,6 +2405,12 @@ pub fn open_root_for_scope_checked(
     scope_root_hint: Option<&str>,
 ) -> Result<Option<af_sandbox::cgroup::Root>, String> {
     if let Some(st) = state {
+        if let Ok(Some(sj)) = af_sandbox::cgroup::read_scope_json(st)
+            && sj.grade != af_sandbox::cgroup::GRADE_A
+            && scope_root_hint.is_none()
+        {
+            return Ok(None);
+        }
         match af_sandbox::cgroup::Root::from_template(st) {
             Ok(Some(root)) => match scope_root_hint {
                 None => return Ok(Some(root)),
@@ -2379,6 +2454,18 @@ pub(crate) fn self_cgroup_v2_path() -> io::Result<String> {
     parse_cgroup_v2_path(&text)
         .map(str::to_owned)
         .ok_or_else(|| io::Error::other("no v2 entry in /proc/self/cgroup"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn self_cgroup_v2_path_opt() -> io::Result<Option<String>> {
+    match self_cgroup_v2_path() {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::Other && e.to_string().contains("no v2 entry") => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2472,21 +2559,54 @@ pub(crate) fn self_under_root_checked(root_path: &Path) -> Result<bool, String> 
 /// - `Ok(true)`: confirmed inside a `run-*`, `role-*`, or `start-*` cgroup.
 /// - `Ok(false)`: confirmed outside all active scopes.
 /// - `Err(msg)`: `/proc/self/cgroup` unreadable, corrupt `scope.json`, or invalid active root.
+fn env_scope_leaf_set() -> bool {
+    std::env::var_os("AF_SCOPE_LEAF").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(target_os = "linux")]
 pub fn self_in_scope_checked(
     target_run_dir: Option<&Path>,
     state: Option<&Path>,
     scope_root_hint: Option<&str>,
 ) -> Result<bool, String> {
-    let cg = self_cgroup_v2_path().map_err(|e| format!("/proc/self/cgroup: {e}"))?;
-    if cgroup_path_has_scope_segment(&cg) {
+    self_in_scope_checked_linux(target_run_dir, state, scope_root_hint, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn self_in_scope_for_reconcile(state: Option<&Path>) -> Result<bool, String> {
+    self_in_scope_checked_linux(None, state, None, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn self_in_scope_for_reconcile(state: Option<&Path>) -> Result<bool, String> {
+    self_in_scope_checked(None, state, None)
+}
+
+#[cfg(target_os = "linux")]
+fn self_in_scope_checked_linux(
+    target_run_dir: Option<&Path>,
+    state: Option<&Path>,
+    scope_root_hint: Option<&str>,
+    allow_missing_v2: bool,
+) -> Result<bool, String> {
+    let cg_opt = self_cgroup_v2_path_opt().map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+    if let Some(ref cg) = cg_opt
+        && cgroup_path_has_scope_segment(cg)
+    {
         return Ok(true);
     }
+    let mut need_v2_entry = false;
+    let mut non_cgroup_grade = false;
     if let Some(rd) = target_run_dir {
         match af_sandbox::cgroup::read_scope_json(rd) {
             Ok(Some(cfg)) => {
-                if self_under_root_checked(&cfg.root)? {
-                    return Ok(true);
+                if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                    need_v2_entry = true;
+                    if self_under_root_checked(&cfg.root)? {
+                        return Ok(true);
+                    }
+                } else {
+                    non_cgroup_grade = true;
                 }
             }
             Ok(None) => {}
@@ -2496,28 +2616,62 @@ pub fn self_in_scope_checked(
     if let Some(st) = state {
         match af_sandbox::cgroup::read_scope_json(st) {
             Ok(Some(cfg)) => {
-                if self_under_root_checked(&cfg.root)? {
-                    return Ok(true);
+                if cfg.grade == af_sandbox::cgroup::GRADE_A {
+                    need_v2_entry = true;
+                    if self_under_root_checked(&cfg.root)? {
+                        return Ok(true);
+                    }
+                } else {
+                    non_cgroup_grade = true;
                 }
             }
             Ok(None) => {}
             Err(e) => return Err(format!("template scope.json: {e}")),
         }
     }
-    if let Some(hint) = scope_root_hint
-        && self_under_root_checked(Path::new(hint))?
-    {
+    if let Some(hint) = scope_root_hint {
+        need_v2_entry = true;
+        if self_under_root_checked(Path::new(hint))? {
+            return Ok(true);
+        }
+    }
+    if (non_cgroup_grade || (allow_missing_v2 && cg_opt.is_none())) && env_scope_leaf_set() {
         return Ok(true);
+    }
+    if cg_opt.is_none() && (need_v2_entry || !(non_cgroup_grade || allow_missing_v2)) {
+        return Err("/proc/self/cgroup: no v2 entry in /proc/self/cgroup".to_owned());
     }
     Ok(false)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn self_in_scope_checked(
-    _target_run_dir: Option<&Path>,
-    _state: Option<&Path>,
+    target_run_dir: Option<&Path>,
+    state: Option<&Path>,
     _scope_root_hint: Option<&str>,
 ) -> Result<bool, String> {
+    let mut non_cgroup_grade = false;
+    if let Some(rd) = target_run_dir {
+        match af_sandbox::cgroup::read_scope_json(rd) {
+            Ok(Some(cfg)) if cfg.grade != af_sandbox::cgroup::GRADE_A => {
+                non_cgroup_grade = true;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("target run scope.json: {e}")),
+        }
+    }
+    if let Some(st) = state {
+        match af_sandbox::cgroup::read_scope_json(st) {
+            Ok(Some(cfg)) if cfg.grade != af_sandbox::cgroup::GRADE_A => {
+                non_cgroup_grade = true;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("template scope.json: {e}")),
+        }
+    }
+    if non_cgroup_grade && env_scope_leaf_set() {
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -2816,7 +2970,7 @@ fn inspect_guard_holder(
     let Ok(st) = fstat(lock_file) else {
         return GuardHolderState::Unknown;
     };
-    let Some(pid) = flock_holder_pid(
+    let Ok(Some(pid)) = flock_holder_pid(
         rustix::fs::major(st.st_dev),
         rustix::fs::minor(st.st_dev),
         st.st_ino,
@@ -3371,6 +3525,12 @@ pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<
     Ok(buf)
 }
 
+pub(crate) fn lock_evidence_readable() -> bool {
+    File::open("/proc/locks")
+        .and_then(|mut file| file.read(&mut [0]))
+        .is_ok()
+}
+
 /// Strict numeric `/proc/locks` `FLOCK` holder PID parser (#158 M7):
 /// - Skips `->` waiting lines.
 /// - Parses `<major_hex>:<minor_hex>:<ino_dec>` numerically and compares against `(major, minor, ino)`.
@@ -3380,46 +3540,36 @@ pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<
 pub fn flock_holder_pids_checked(major: u32, minor: u32, ino: u64) -> io::Result<Vec<u32>> {
     let content = fs::read_to_string("/proc/locks")?;
     let mut pids = Vec::new();
-    for line in content.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // Format: `<n>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>`
-        if fields.len() < 8 {
-            continue;
-        }
-        if fields[1] == "->" || fields[1] != "FLOCK" {
-            continue;
-        }
-        let Ok(pid) = fields[4].parse::<u32>() else {
-            continue;
-        };
-        let mut dev_parts = fields[5].split(':');
-        let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
-            dev_parts.next(),
-            dev_parts.next(),
-            dev_parts.next(),
-            dev_parts.next(),
-        ) else {
-            continue;
-        };
-        let (Ok(maj), Ok(min), Ok(line_ino)) = (
-            u32::from_str_radix(maj_s, 16),
-            u32::from_str_radix(min_s, 16),
-            ino_s.parse::<u64>(),
-        ) else {
-            continue;
-        };
-        if maj != major || min != minor || line_ino != ino {
-            continue;
-        }
-        let end_tok = fields[7];
-        if end_tok != "EOF" && end_tok.parse::<u64>().is_err() {
-            continue;
-        }
-        if pid > 0 && !pids.contains(&pid) {
+    for pid in content
+        .lines()
+        .filter_map(|line| flock_entry_pid(line, major, minor, ino))
+    {
+        if !pids.contains(&pid) {
             pids.push(pid);
         }
     }
     Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn flock_entry_pid(line: &str, major: u32, minor: u32, ino: u64) -> Option<u32> {
+    let mut fields = line.split_whitespace();
+    fields.next()?;
+    if fields.next()? != "FLOCK" {
+        return None;
+    }
+    let pid = fields.nth(2)?.parse::<u32>().ok()?;
+    let mut dev_parts = fields.next()?.split(':');
+    let maj = u32::from_str_radix(dev_parts.next()?, 16).ok()?;
+    let min = u32::from_str_radix(dev_parts.next()?, 16).ok()?;
+    let line_ino = dev_parts.next()?.parse::<u64>().ok()?;
+    fields.next()?;
+    let end = fields.next()?;
+    (pid > 0
+        && (maj, min, line_ino) == (major, minor, ino)
+        && dev_parts.next().is_none()
+        && (end == "EOF" || end.parse::<u64>().is_ok()))
+    .then_some(pid)
 }
 
 /// Strictly read-only `/proc/locks` `FLOCK` holder PIDs for an already-opened regular lock file.
@@ -3632,7 +3782,7 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RunGuardPidMeta {
     pub(crate) pid: u32,
     #[serde(default)]
@@ -3646,6 +3796,152 @@ pub(crate) struct RunGuardPidMeta {
     pub(crate) spawner_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) spawner_start_time: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_run_guard_pid(dir_fd: &OwnedFd) -> Option<RunGuardPidMeta> {
+    let fd = openat(
+        dir_fd,
+        "guard.pid",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_OWNER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_OWNER_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardRecordFallback {
+    #[cfg(target_os = "linux")]
+    RequireKernel,
+    Observe,
+    Probe,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_guard_flock_holders(
+    run_dir: &Path,
+    file: &File,
+    fallback: GuardRecordFallback,
+) -> io::Result<Vec<u32>> {
+    let proc_error = match lock_file_flock_holders_checked(file) {
+        Ok(holders) => return Ok(holders),
+        Err(error) if guard_proc_unavailable(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let dir_fd = rustix::fs::open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !af_sandbox::cgroup::read_scope_json_in_dir(&dir_fd, true)?
+        .is_some_and(|cfg| cfg.grade == af_sandbox::cgroup::GRADE_C)
+    {
+        return Err(proc_error);
+    }
+    let Some(meta) = read_run_guard_pid(&dir_fd).filter(|meta| {
+        meta.pid > 1
+            && meta.pid != std::process::id()
+            && meta.start_time > 0
+            && meta.since_boottime_ns > 0
+            && meta.since_boottime_ns <= boottime_ns()
+            && !meta.boot_id.is_empty()
+            && meta.boot_id == current_boot_id()
+            && af_sandbox::still_running(meta.pid, meta.start_time)
+    }) else {
+        return Err(proc_error);
+    };
+    let Some(run) = run_dir.file_name() else {
+        return Err(proc_error);
+    };
+    let cmdline = fs::read(format!("/proc/{}/cmdline", meta.pid))?;
+    let mut args = cmdline.split(|&byte| byte == 0).skip(1);
+    if args.next() != Some(b"reconcile")
+        || args.next() != Some(b"--internal-run-guard")
+        || args.next() != Some(b"--run")
+        || args.next() != Some(run.as_encoded_bytes())
+    {
+        return Err(proc_error);
+    }
+    let st = fstat(file)?;
+    match guard_fdinfo_holds(meta.pid, &st) {
+        Ok(true) if af_sandbox::still_running(meta.pid, meta.start_time) => {
+            return Ok(vec![meta.pid]);
+        }
+        Err(error)
+            if fallback != GuardRecordFallback::RequireKernel && guard_proc_unavailable(&error) => {
+        }
+        _ => return Err(proc_error),
+    }
+    let pinned = || {
+        statat(&dir_fd, "guard.lock", AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino))
+    };
+    if !pinned() {
+        return Err(proc_error);
+    }
+    if fallback == GuardRecordFallback::Probe {
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                return Ok(Vec::new());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    if !pinned()
+        || read_run_guard_pid(&dir_fd).as_ref() != Some(&meta)
+        || !af_sandbox::still_running(meta.pid, meta.start_time)
+    {
+        return Err(proc_error);
+    }
+    Ok(vec![meta.pid])
+}
+
+#[cfg(target_os = "linux")]
+fn guard_proc_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn guard_fdinfo_holds(pid: u32, st: &rustix::fs::Stat) -> io::Result<bool> {
+    let major = rustix::fs::major(st.st_dev);
+    let minor = rustix::fs::minor(st.st_dev);
+    let mut unavailable = None;
+    for entry in fs::read_dir(format!("/proc/{pid}/fdinfo"))? {
+        let info = match entry.and_then(|entry| fs::read_to_string(entry.path())) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unavailable = Some(error);
+                continue;
+            }
+        };
+        if info
+            .lines()
+            .filter_map(|line| line.strip_prefix("lock:"))
+            .any(|line| flock_entry_pid(line, major, minor, st.st_ino) == Some(pid))
+        {
+            return Ok(true);
+        }
+    }
+    unavailable.map_or(Ok(false), Err)
 }
 
 /// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
@@ -3722,7 +4018,17 @@ pub(crate) enum GuardLockState {
 }
 
 /// Inspect `<run_dir>/guard.lock` + `guard.pid` via dirfd `O_NOFOLLOW`.
-pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
+pub(crate) fn inspect_guard_lock_state(
+    run_dir: &Path,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_variables,
+            reason = "only Linux probes recorded guard owners here"
+        )
+    )]
+    fallback: GuardRecordFallback,
+) -> GuardLockState {
     use rustix::fs::{Mode, OFlags, open, openat};
     let Ok(dir_fd) = open(
         run_dir,
@@ -3742,7 +4048,11 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
         Err(_) => return GuardLockState::Indeterminate,
     };
     let file = File::from(fd);
-    let Ok(holders) = lock_file_flock_holders_checked(&file) else {
+    #[cfg(target_os = "linux")]
+    let holders = run_guard_flock_holders(run_dir, &file, fallback);
+    #[cfg(not(target_os = "linux"))]
+    let holders = lock_file_flock_holders_checked(&file);
+    let Ok(holders) = holders else {
         return GuardLockState::Indeterminate;
     };
     let Some(&holder_pid) = holders.first() else {
@@ -3788,29 +4098,7 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
             Err(_) => return GuardLockState::Indeterminate,
         };
 
-        let meta = openat(
-            &dir_fd,
-            "guard.pid",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()
-        .and_then(|pfd| {
-            let st = rustix::fs::fstat(&pfd).ok()?;
-            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-                return None;
-            }
-            let mut buf = Vec::new();
-            use std::io::Read as _;
-            File::from(pfd)
-                .take(MAX_OWNER_BYTES + 1)
-                .read_to_end(&mut buf)
-                .ok()?;
-            if buf.len() as u64 > MAX_OWNER_BYTES {
-                return None;
-            }
-            serde_json::from_slice::<RunGuardPidMeta>(&buf).ok()
-        });
+        let meta = read_run_guard_pid(&dir_fd);
 
         if holder_stopped || !outside {
             return GuardLockState::Invalid {
@@ -3889,7 +4177,7 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
 
 pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     matches!(
-        inspect_guard_lock_state(run_dir),
+        inspect_guard_lock_state(run_dir, GuardRecordFallback::Observe),
         GuardLockState::Valid { .. }
     )
 }

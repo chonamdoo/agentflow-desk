@@ -79,9 +79,10 @@ def _write_report(path: Path | None, payload: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="M0 fake worker (SPEC/M0.md §6.2).")
     parser.add_argument("--ignore-term", action="store_true")
+    parser.add_argument("--term-completed", type=Path)
     parser.add_argument("--setsid-children", type=int, default=0)
     parser.add_argument("--nohup-child", action="store_true")
-    parser.add_argument("--chdir-child", default=None)
+    parser.add_argument("--chdir-child", action="append", default=[])
     parser.add_argument("--hold-index-lock", action="store_true")
     parser.add_argument("--fork-loop", action="store_true")
     parser.add_argument("--fork-log", default=None)
@@ -110,6 +111,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ignore_term:
         _ignore_term_signals()
+    if args.term_completed is not None:
+        def settle_on_term(_signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(1.6)
+            args.term_completed.touch()
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, settle_on_term)
 
     report_path = Path(args.report) if args.report else None
     child_pids: list[int] = []
@@ -125,8 +134,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.nohup_child:
             child_pids.append(_spawn_detached(["/bin/sleep", "600"], ignore_hup=True))
 
-        if args.chdir_child:
-            child_pids.append(_spawn_detached(["/bin/sleep", "600"], cwd=args.chdir_child))
+        for cwd in args.chdir_child:
+            child_pids.append(_spawn_detached(["/bin/sleep", "600"], cwd=cwd))
 
         if args.hold_index_lock:
             lock_file = _git_dir(Path.cwd()) / "index.lock"
@@ -227,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
             or args.hold_index_lock
             or args.setsid_children > 0
             or args.nohup_child
-            or args.chdir_child is not None
+            or args.chdir_child
         ):
             while True:
                 time.sleep(1.0)

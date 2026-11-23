@@ -1185,6 +1185,9 @@ fn launch(
         )));
     }
     check_current(&current, &task, &a, ManagedAction::Admit)?;
+    if resolved.as_ref().is_some_and(|r| r.root.is_none()) {
+        return Err(fail("no_scope: managed task requires a Grade A scope root"));
+    }
     if resolved.is_none() {
         launch_facts.splice(0..0, allocation_fact.take());
         if !launch_facts.is_empty() {

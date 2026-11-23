@@ -450,6 +450,14 @@ impl RunDir {
         lock_commit_gate_in(&self.dir, timeout)
     }
 
+    pub fn lock_commit_gate_with_budget(
+        &self,
+        timeout: Duration,
+        budget_deadline: Option<Instant>,
+    ) -> io::Result<Option<CommitGateLock>> {
+        lock_commit_gate_inner(&self.dir, timeout, budget_deadline, false, false)
+    }
+
     pub(crate) fn lock_cleanup_gate(
         &self,
         timeout: Duration,

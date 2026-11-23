@@ -218,6 +218,13 @@ pub fn run_with_deadline(
     // if present (#125 B2). In-scope or scope-check-error callers stop here with rc 4 and
     // NEVER open or modify cgroup files (#114 #5).
     let run_dir = common.join("agent-flow").join("runs").join(&req.run);
+    let is_best_effort = matches!(
+        crate::scope::lookup_run_scope(&common, &req.run),
+        crate::scope::RunScopeLookup::ActiveGradeC { .. }
+    ) || state_dir
+        .as_deref()
+        .and_then(|s| af_sandbox::cgroup::read_scope_json(s).ok().flatten())
+        .is_some_and(|sj| sj.grade != af_sandbox::cgroup::GRADE_A);
     let scope_after = control::self_in_scope_checked(
         Some(&run_dir),
         state_dir.as_deref(),
@@ -225,13 +232,16 @@ pub fn run_with_deadline(
     );
     if !confirmed_out_of_scope_initial || !matches!(scope_after, Ok(false)) {
         let pending = control::pending_for_request(&common, &req, true, false);
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "request_id": req.request_id,
             "run": req.run,
             "pending": pending,
             "recovery": ["next_af_call"],
         });
+        if is_best_effort {
+            body["guarantee"] = json!("best_effort");
+        }
         return Ok((crate::line(&body), 4));
     }
 
@@ -260,12 +270,15 @@ pub fn run_with_deadline(
     }
 
     if pending.is_empty() {
-        let body = json!({
+        let mut body = json!({
             "aborted_request": req.request_id,
             "run": req.run,
             "tombstoned": true,
             "converged": true,
         });
+        if is_best_effort {
+            body["guarantee"] = json!("best_effort");
+        }
         Ok((crate::line(&body), 0))
     } else {
         let mut recovery = Vec::new();
@@ -273,13 +286,16 @@ pub fn run_with_deadline(
             recovery.push("guard");
         }
         recovery.push("next_af_call");
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "request_id": req.request_id,
             "run": req.run,
             "pending": pending,
             "recovery": recovery,
         });
+        if is_best_effort {
+            body["guarantee"] = json!("best_effort");
+        }
         Ok((crate::line(&body), 4))
     }
 }

@@ -3737,6 +3737,10 @@ fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'stat
     r
 }
 
+fn is_best_effort_scope(lookup: &crate::scope::RunScopeLookup) -> bool {
+    matches!(lookup, crate::scope::RunScopeLookup::ActiveGradeC { .. })
+}
+
 fn accepted_pending_outcome(
     common: &Path,
     run: &str,
@@ -3760,6 +3764,9 @@ fn accepted_pending_outcome(
     }
     if let Some(rel) = claim_released {
         body["claim_released"] = json!(rel);
+    }
+    if is_best_effort_scope(&crate::scope::lookup_run_scope(common, run)) {
+        body["guarantee"] = json!("best_effort");
     }
     Ok((line(&body), 4))
 }
@@ -4239,12 +4246,15 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         } else {
             vec!["next_af_call"]
         };
-        let body = json!({
+        let mut body = json!({
             "accepted": true,
             "run": run,
             "pending": pending,
             "recovery": recovery,
         });
+        if is_best_effort_scope(&crate::scope::lookup_run_scope(&w.common, &run)) {
+            body["guarantee"] = json!("best_effort");
+        }
         return Ok((line(&body), 4));
     }
 
@@ -4399,12 +4409,15 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
                 );
             }
             if all_pending.is_empty() && final_desired == "aborted" {
-                let body = json!({
+                let mut body = json!({
                     "run": run,
                     "action": "already_ended",
                     "appended": Vec::<u64>::new(),
                     "claim_released": !claim::exists(&w.leader, &run),
                 });
+                if is_best_effort_scope(&crate::scope::lookup_run_scope(&w.common, &run)) {
+                    body["guarantee"] = json!("best_effort");
+                }
                 return Ok((line(&body), 0));
             } else if !all_pending.iter().any(|p| {
                 p.as_str() == Some(reason_item)
@@ -4456,6 +4469,31 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
             let kill_dl =
                 budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
             let _ = crate::scope::kill_scope(&pre_sc, &w.common, &run, kill_dl);
+            if let Err((msg, code)) = crate::seams::fault("abort.killed") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            if let Err((msg, code)) = crate::seams::fault("reconcile.killed") {
+                return step5_fail_or_reconcile(&mut pending, "rmdir", msg, code);
+            }
+        }
+    } else if !crate::seams::disabled("pre_record_kill")
+        && let crate::scope::RunScopeLookup::ActiveGradeC { .. } =
+            crate::scope::lookup_run_scope(&w.common, &run)
+    {
+        if !intent_published {
+            let _ = crate::scope::freeze_grade_c_run(&w.common, &run, budget_dl);
+            if let Err((msg, code)) = crate::seams::fault("abort.frozen") {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
+            let _ = crate::scope::thaw_grade_c_run(&w.common, &run, budget_dl);
+        } else if std::time::Instant::now() < budget_dl {
+            let kill_dl =
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            if let Err((msg, code)) =
+                crate::scope::kill_grade_c_run_for_abort(&w.common, &run, kill_dl)
+            {
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
+            }
             if let Err((msg, code)) = crate::seams::fault("abort.killed") {
                 return step5_fail_or_reconcile(&mut pending, "promote", msg, code);
             }
@@ -4803,14 +4841,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     pending.append(&mut leaf_items);
 
     let released = if empty_confirmed {
-        if claim::exists(&w.leader, &run)
-            && let Err((msg, code)) = crate::seams::fault("reconcile.claim")
-        {
-            drop(lock);
-            return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
-        }
         match claim::release(&w.leader, &run) {
-            Ok(r) => r,
+            Ok(released) => {
+                if released && let Err((msg, code)) = crate::seams::fault("reconcile.claim") {
+                    drop(lock);
+                    return step5_fail_or_reconcile(&mut pending, "claim", msg, code);
+                }
+                released
+            }
             Err(e) => {
                 if intent_published {
                     pending.push("claim".to_owned());
@@ -4890,16 +4928,15 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &mut all_pending,
     );
     if !all_pending.is_empty() {
-        let body = json!({
-            "accepted": true,
-            "run": run,
-            "action": action,
-            "appended": appended,
-            "claim_released": released,
-            "pending": all_pending,
-            "recovery": recovery_list(&w.common, &run, budget_dl),
-        });
-        return Ok((line(&body), 4));
+        return accepted_pending_outcome(
+            &w.common,
+            &run,
+            Some(action),
+            Some(&appended),
+            Some(released),
+            all_pending,
+            budget_dl,
+        );
     }
     if action == "already_done" {
         return Ok((line(&json!({"already": "done"})), 0));
@@ -4916,6 +4953,9 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
+    }
+    if is_best_effort_scope(&scope_lookup) {
+        body["guarantee"] = json!("best_effort");
     }
     Ok((line(&body), 0))
 }
@@ -5670,6 +5710,15 @@ pub fn perform_pause_procedure(
                 None
             }
         }
+        RunScopeLookup::ActiveGradeC { .. } => {
+            if !crate::seams::disabled("frozen_wait")
+                && let Err(e) = scope::freeze_grade_c_run(common, run, dl)
+            {
+                drop(lock);
+                return Err((format!("cannot freeze scope: {e}"), 1));
+            }
+            None
+        }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => None,
         RunScopeLookup::Error(e) => {
             drop(lock);
@@ -5912,6 +5961,20 @@ fn resume_scope_pending(
     rid: &str,
 ) -> Result<Option<(&'static str, &'static str)>, (String, u8)> {
     match scope::lookup_run_scope(common, rid) {
+        RunScopeLookup::ActiveGradeC { .. } => {
+            let dl = Instant::now() + Duration::from_secs(2);
+            if scope::is_grade_c_run_frozen(common, rid, dl) {
+                Ok(Some(("thaw", "scope_frozen")))
+            } else {
+                match scope::list_grade_c_receipts_checked(common, rid) {
+                    Ok(receipts) if !receipts.is_empty() => {
+                        Ok(Some(("kill_scope", "members_remain")))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err((format!("cannot inspect Grade C receipts: {e}"), 1)),
+                }
+            }
+        }
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => Ok(None),
         RunScopeLookup::Error(e) => Err((format!("scope lookup error: {e}"), 1)),
         RunScopeLookup::Active { scope: sc, .. } => match sc.populated() {

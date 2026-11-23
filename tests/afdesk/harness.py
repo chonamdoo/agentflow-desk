@@ -43,6 +43,7 @@ FORWARDED_TEST_VARS = (
     "AF_TEST_DISABLE",
     "AF_RUN",
     "AF_SCOPE_LEAF",
+    "AF_SCOPE_ORIGIN",
     "AF_BIN",
     "AF_SEAM_BIN",
     "AF_HUMAN_SURFACE",
@@ -798,20 +799,26 @@ def wait_until(predicate: Callable[[], tuple[bool, str]], timeout_s: float = 30.
         time.sleep(interval_s)
 
 
-def _proc_state(pid: int) -> str | None:
-    stat_path = Path(f"/proc/{pid}/stat")
+def _proc_stat_fields(pid: int) -> list[str]:
     try:
-        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
     except (FileNotFoundError, ProcessLookupError):
-        return None
+        return []
     rparen = raw.rfind(")")
-    if rparen == -1:
-        return None
-    rest = raw[rparen + 1 :].lstrip()
-    return rest.split(None, 1)[0] if rest else None
+    return raw[rparen + 1 :].split() if rparen != -1 else []
 
 
-def p1a_members_dead(pids: Sequence[int], scope_dir: Path | None = None) -> tuple[bool, str]:
+def _proc_state(pid: int) -> str | None:
+    fields = _proc_stat_fields(pid)
+    return fields[0] if fields else None
+
+
+def p1a_members_dead(
+    pids: Sequence[int],
+    scope_dir: Path | None = None,
+    *,
+    pgids: set[int] | None = None,
+) -> tuple[bool, str]:
     live: list[tuple[int, str]] = []
     for pid in pids:
         st = _proc_state(pid)
@@ -819,6 +826,13 @@ def p1a_members_dead(pids: Sequence[int], scope_dir: Path | None = None) -> tupl
             live.append((pid, st))
     if live:
         return False, f"live member pids remain: {live}"
+    if pgids:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            fields = _proc_stat_fields(int(entry.name))
+            if len(fields) >= 3 and fields[0] not in ("Z", "X", "x") and int(fields[2]) in pgids:
+                return False, f"live member {entry.name} remains in worker PGID {fields[2]}"
     if scope_dir is not None and scope_dir.exists():
         events_file = scope_dir / "cgroup.events"
         try:

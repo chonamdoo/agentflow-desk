@@ -162,6 +162,64 @@ fn unresolved_scope_from_cgroup_text(
 /// `start-<id>`) whose root cannot be resolved — both for runless verbs (`CONTRACTS.md §5.3`
 /// L415) and run-targeted verbs (`abort`, `continue`, `status`), so unresolvable scopes never
 /// downgrade to `Outside`/`Human` or grant ownership from path shape alone.
+fn has_non_cgroup_scope_json(common: Option<&Path>, run: Option<&str>) -> bool {
+    if !crate::seams::disabled("run_scope_pin") {
+        let env_run = std::env::var("AF_RUN").ok();
+        let inferred_common = common.map(Path::to_path_buf).or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|d| af_git::common_dir(&d).ok())
+        });
+        if let Some(ref repo_common) = inferred_common {
+            for rid in [run, env_run.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|rid| crate::runsel::is_uuidv7(rid))
+            {
+                let rd = repo_common.join("agent-flow").join("runs").join(rid);
+                if let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&rd)
+                    && cfg.grade != af_sandbox::cgroup::GRADE_A
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(state) = af_install::state_root::state_root(&env)
+        && let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&state)
+        && cfg.grade != af_sandbox::cgroup::GRADE_A
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_leaf_env(val: &str) -> (ScopeClass, CallerScope) {
+    let trimmed = val.trim();
+    let caller_run = std::env::var("AF_RUN")
+        .ok()
+        .filter(|s| crate::runsel::is_uuidv7(s));
+    let run_owner = caller_run
+        .map(CallerScope::Run)
+        .unwrap_or(CallerScope::UnownedOrError);
+    if trimmed.starts_with("worker-") || trimmed == "worker" || trimmed.starts_with("task-") {
+        (ScopeClass::WorkerLeaf, run_owner)
+    } else if trimmed.starts_with("control-")
+        || trimmed.starts_with("verify-")
+        || trimmed.starts_with("provision-")
+        || trimmed.starts_with("review-")
+    {
+        (ScopeClass::ControlOrTaskLeaf, run_owner)
+    } else if trimmed.starts_with("role-") {
+        (ScopeClass::RoleScope, CallerScope::UnownedOrError)
+    } else if trimmed.starts_with("start-") {
+        (ScopeClass::StartScope, CallerScope::UnownedOrError)
+    } else {
+        (ScopeClass::ControlOrTaskLeaf, run_owner)
+    }
+}
+
 fn inspect_scope_detailed(
     common: Option<&Path>,
     run: Option<&str>,
@@ -173,6 +231,7 @@ fn inspect_scope_detailed(
     #[cfg(target_os = "linux")]
     let cgroup_text = match std::fs::read_to_string("/proc/self/cgroup") {
         Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             return (
                 ScopeClass::Error,
@@ -186,7 +245,7 @@ fn inspect_scope_detailed(
     #[cfg(not(target_os = "linux"))]
     let cgroup_text = String::new();
 
-    inspect_scope_with_cgroup(
+    let cgroup_res = inspect_scope_with_cgroup(
         common,
         run,
         None,
@@ -195,7 +254,22 @@ fn inspect_scope_detailed(
         &cgroup_text,
         crate::seams::disabled("run_scope_pin"),
         crate::seams::disabled("pin_verb_guard"),
-    )
+    );
+    if matches!(cgroup_res.0, ScopeClass::Outside)
+        && let Ok(leaf_val) = std::env::var("AF_SCOPE_LEAF")
+        && !leaf_val.trim().is_empty()
+    {
+        if has_non_cgroup_scope_json(common, run) {
+            let (cls, owner) = classify_leaf_env(&leaf_val);
+            return (cls, owner, None);
+        }
+        return (
+            ScopeClass::Error,
+            CallerScope::UnownedOrError,
+            Some("in-scope AF_SCOPE_LEAF has no resolvable scope.json".to_owned()),
+        );
+    }
+    cgroup_res
 }
 
 #[allow(clippy::too_many_arguments)]
