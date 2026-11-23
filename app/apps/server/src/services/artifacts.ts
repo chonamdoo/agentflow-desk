@@ -308,6 +308,7 @@ export class ArtifactService {
     const staged = new Map(stagedList.map(({ payload: { artifact } }) => [artifact.id, artifact]));
     const omittedNotes: string[] = [];
     const attachments: Attachment[] = [];
+    let changed = false;
     for (const a of input.attachments) {
       if (a.source?.type !== "artifact") {
         if (
@@ -317,11 +318,13 @@ export class ArtifactService {
           !isUtf8File(a.path)
         ) {
           omittedNotes.push(omittedNonUtf8Placeholder(a.name ?? lastSegment(a.path)));
+          changed = true;
           continue;
         }
         attachments.push(a);
         continue;
       }
+      changed = true;
       const id = a.source.artifactId;
       const artifact = staged.get(id) ?? this.find(id);
       const owned =
@@ -343,6 +346,7 @@ export class ArtifactService {
       const { source: _stored, ...file } = a;
       attachments.push({ ...file, path });
     }
+    if (!changed) return input;
     const text =
       omittedNotes.length > 0
         ? `${input.text}${input.text ? "\n\n" : ""}${omittedNotes.join("\n")}`
