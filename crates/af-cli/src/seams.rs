@@ -57,6 +57,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "control.checked",
     "start.scope_joined",
     "start.final_checked",
+    "start.at_capacity",
     "reconcile.emptied",
     "pause.locked",
     "pause.request_dir_sync",
@@ -69,6 +70,14 @@ pub const FAULT_POINTS: &[&str] = &[
     "reconcile.pause_cleanup",
     "continue.before_collect",
     "managed.before_admission",
+    "project.added",
+    "project.rebind.removed",
+    "project.removed",
+    "project.pin_corrupt",
+    "project.pin_unsupported",
+    "project.pin_write",
+    "global_control.corrupt_on_read",
+    "watch.ledger_read",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
@@ -113,6 +122,8 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "worker_env",
     "fixed_root",
     "surface_neutral",
+    "state_root_pin",
+    "auto_register",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -686,8 +697,8 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 57);
-        assert_eq!(devices.len(), 39);
+        assert_eq!(points.len(), 66);
+        assert_eq!(devices.len(), 41);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(points.contains("pause.locked"));
@@ -698,6 +709,8 @@ mod tests {
         assert!(points.contains("cleanup.prepared_unlinked"));
         assert!(points.contains("cleanup.receipt_unlinked"));
         assert!(points.contains("cleanup.before_sync"));
+        assert!(points.contains("project.added"));
+        assert!(points.contains("start.at_capacity"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
@@ -708,6 +721,8 @@ mod tests {
         assert!(devices.contains("disposable_checkout"));
         assert!(devices.contains("observe_order"));
         assert!(devices.contains("surface_neutral"));
+        assert!(devices.contains("state_root_pin"));
+        assert!(devices.contains("auto_register"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

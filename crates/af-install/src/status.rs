@@ -20,8 +20,14 @@ use crate::{active, claude, extension, kitjson, launcher, state_root, target};
 pub fn moved(from: &Path) -> String {
     format!(
         "moved: the repository moved from {} — run `af install` here (origin) to re-pin; abort an active run first",
-        from.display()
+        display_kit_path(from)
     )
+}
+
+pub(crate) fn display_kit_path(path: &Path) -> &str {
+    path.to_str()
+        .filter(|text| !af_core::secret::secret_shaped_path(text))
+        .unwrap_or("path withheld")
 }
 
 /// The managed projection a host registration file holds now (design

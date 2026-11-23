@@ -90,6 +90,13 @@ pub struct ControlCreated {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct StartCheckout {
+    pub path: PathBuf,
+    pub registration: af_boundary::repo::Registration,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StartRequested {
     pub request_id: String,
     pub origin: String,
@@ -102,6 +109,14 @@ pub struct StartRequested {
     pub scope_root: Option<String>,
     #[serde(skip)]
     pub scope_delegated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_checkout: Option<Box<StartCheckout>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_args: Option<Vec<String>>,
     pub by: String,
 }
 
@@ -122,6 +137,38 @@ pub struct StartCancelled {
     pub cause: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostClaimed {
+    pub origin: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HoldMode {
+    Pause,
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldSet {
+    #[serde(rename = "gen")]
+    pub generation: u64,
+    pub mode: HoldMode,
+    pub by: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HoldCleared {
+    #[serde(rename = "gen")]
+    pub generation: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -147,6 +194,9 @@ pub enum ControlPayload {
     ControlCreated(ControlCreated),
     StartRequested(StartRequested),
     StartCancelled(StartCancelled),
+    HostClaimed(HostClaimed),
+    HoldSet(HoldSet),
+    HoldCleared(HoldCleared),
     PrOpened(PrOpened),
     PrMerged(PrMerged),
 }
@@ -167,7 +217,11 @@ pub struct ControlState {
     pub raw_bytes: Vec<u8>,
     pub requests_by_id: BTreeMap<String, StartRequested>,
     pub request_order: Vec<String>,
+    latest_request_ids_by_origin: BTreeMap<String, String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
+    pub host_claims_by_origin: BTreeMap<String, String>,
+    pub hold: Option<HoldSet>,
+    last_hold_gen: u64,
     pub prs_by_run: BTreeMap<String, PrOpened>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
 }
@@ -193,11 +247,15 @@ impl ControlState {
 
     /// Most recent `start.requested` matching `origin`.
     pub fn latest_request_for_origin(&self, origin: &str) -> Option<&StartRequested> {
-        self.request_order
-            .iter()
-            .rev()
-            .filter_map(|id| self.requests_by_id.get(id))
-            .find(|r| r.origin == origin)
+        let id = self.latest_request_ids_by_origin.get(origin)?;
+        self.requests_by_id.get(id)
+    }
+
+    pub fn host_for_origin(&self, origin: &str) -> Option<&str> {
+        self.host_claims_by_origin
+            .get(origin)
+            .map(String::as_str)
+            .or_else(|| self.latest_request_for_origin(origin)?.host.as_deref())
     }
 
     /// Find the `start.requested` entry whose allocated `run` equals `run`.
@@ -403,6 +461,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 }
                 state.request_order.push(p.request_id.clone());
+                state
+                    .latest_request_ids_by_origin
+                    .insert(p.origin.clone(), p.request_id.clone());
                 state.requests_by_id.insert(p.request_id.clone(), p.clone());
                 ControlPayload::StartRequested(p)
             }
@@ -416,7 +477,8 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 };
                 p.request_id = canon_req;
-                if !matches!(p.cause.as_str(), "user" | "hold") {
+                if !matches!(p.cause.as_str(), "user" | "hold") && !p.cause.starts_with("refused:")
+                {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancellation cause {:?}",
                         p.cause
@@ -427,6 +489,44 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     .entry(p.request_id.clone())
                     .or_insert_with(|| p.clone());
                 ControlPayload::StartCancelled(p)
+            }
+            "host.claimed" => {
+                let p: HostClaimed = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if !valid_origin(&p.origin) || p.host.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid host.claimed origin/host"
+                    )));
+                }
+                state
+                    .host_claims_by_origin
+                    .insert(p.origin.clone(), p.host.clone());
+                ControlPayload::HostClaimed(p)
+            }
+            "hold.set" => {
+                let p: HoldSet = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.generation <= state.last_hold_gen || p.by.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.set generation or actor"
+                    )));
+                }
+                state.last_hold_gen = p.generation;
+                state.hold = Some(p.clone());
+                ControlPayload::HoldSet(p)
+            }
+            "hold.cleared" => {
+                let p: HoldCleared = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if p.generation == 0 {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid hold.cleared generation"
+                    )));
+                }
+                if state.hold.as_ref().map(|hold| hold.generation) == Some(p.generation) {
+                    state.hold = None;
+                }
+                ControlPayload::HoldCleared(p)
             }
             "pr.opened" => {
                 let p: PrOpened = serde_json::from_value(payload_val.clone())
@@ -744,6 +844,43 @@ pub fn append_under_lock(
     Ok(parsed)
 }
 
+#[cfg(feature = "test-seams")]
+pub fn set_repo_hold_for_test(words: &[&str]) -> crate::Outcome {
+    if !matches!(words, ["pause" | "cancel" | "clear"]) {
+        return Err(("expected pause, cancel or clear".to_owned(), 2));
+    }
+    let cwd = crate::cwd()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let lock = TimedLock::acquire(
+        &control_lock_path(&common),
+        "set-repo-hold-test",
+        Duration::from_secs(DEFAULT_LOCK_SECS),
+        HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| (format!("cannot acquire control.lock: {e}"), 3))?;
+    let state = read(&common)
+        .map_err(|e| (format!("read control ledger: {e}"), 1))?
+        .unwrap_or_default();
+    let (kind, payload) = if words == ["clear"] {
+        let Some(hold) = state.hold else {
+            return Ok((String::new(), 0));
+        };
+        ("hold.cleared", json!({"gen": hold.generation}))
+    } else {
+        let generation = state
+            .last_hold_gen
+            .checked_add(1)
+            .ok_or_else(|| ("hold generation overflow".to_owned(), 1))?;
+        (
+            "hold.set",
+            json!({"gen": generation, "mode": words[0], "by": "human"}),
+        )
+    };
+    append_under_lock(&common, &lock, kind, payload)
+        .map_err(|e| (format!("append {kind}: {e}"), 1))?;
+    Ok((String::new(), 0))
+}
+
 // --- Inode-pinned timed lock with FIFO-safe owner records & /proc/locks holder kill (§6.5) --
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -831,6 +968,7 @@ impl TimedLock {
 impl Drop for TimedLock {
     fn drop(&mut self) {
         let _ = unlinkat(&self.dir_fd, &self.owner_name, AtFlags::empty());
+        let _ = self._file.unlock();
     }
 }
 
@@ -2935,7 +3073,8 @@ pub(crate) fn sweep_tombstoned_requests_until(
     sweep_deadline: Instant,
     exclude_request: Option<&str>,
 ) {
-    sweep_tombstoned_requests_filtered_until(leader, common, sweep_deadline, exclude_request, None);
+    let _ =
+        sweep_request_cleanup_until(leader, common, sweep_deadline, exclude_request, None, false);
 }
 
 /// Clean ONLY tombstoned requests matching `target_run` (`af reconcile --run <rid>`, #189 #18).
@@ -2945,41 +3084,42 @@ pub(crate) fn sweep_tombstoned_requests_for_run_until(
     sweep_deadline: Instant,
     target_run: &str,
 ) {
-    sweep_tombstoned_requests_filtered_until(
+    let _ = sweep_request_cleanup_until(
         leader,
         common,
         sweep_deadline,
         None,
         Some(target_run),
+        false,
     );
 }
 
-fn sweep_tombstoned_requests_filtered_until(
+pub(crate) fn sweep_request_cleanup_until(
     leader: &Path,
     common: &Path,
     sweep_deadline: Instant,
     exclude_request: Option<&str>,
     only_run: Option<&str>,
-) {
+    guard_before_work: bool,
+) -> bool {
     if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
-        return;
+        return true;
     }
     let now = Instant::now();
     if now >= sweep_deadline {
-        return;
+        return false;
     }
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    if !crate::seams::disabled("inleaf_no_sweep")
-        && !matches!(
-            self_in_scope_checked(None, state.as_deref(), None),
-            Ok(false)
-        )
-    {
-        return;
+    if !crate::seams::disabled("inleaf_no_sweep") {
+        match self_in_scope_checked(None, state.as_deref(), None) {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(_) => return false,
+        }
     }
-    if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
-        return;
+    if let Err(error) = fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)) {
+        return error.kind() == io::ErrorKind::NotFound;
     }
     // Reserve tail budget inside `sweep_deadline` for single-call `ensure_request_guard` handover (#189 #14).
     let total_rem = sweep_deadline.saturating_duration_since(now);
@@ -3008,22 +3148,22 @@ fn sweep_tombstoned_requests_filtered_until(
                 Ok(None) => false,
                 Err(_) => true,
             };
-            if has_tombstones {
-                let _ = ensure_request_guard(leader, common, sweep_deadline);
-            }
-            return;
+            return !has_tombstones || ensure_request_guard(leader, common, sweep_deadline);
         }
-        Err(_) => return,
+        Err(_) => return false,
     };
-    let Ok(Some(ctl_state)) = read(common) else {
-        drop(ctl_lock);
-        return;
-    };
+    let snapshot = read(common);
     drop(ctl_lock);
+    let ctl_state = match snapshot {
+        Ok(Some(ctl_state)) => ctl_state,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
 
     let legacy = use_legacy_start_scope_prefix();
     let mut tombstoned_targets: Vec<&StartRequested> = Vec::new();
     let mut need_guard = false;
+    let mut guard_started = false;
     for req_id in &ctl_state.request_order {
         if Instant::now() >= work_deadline {
             need_guard = match only_run {
@@ -3075,6 +3215,10 @@ fn sweep_tombstoned_requests_filtered_until(
             false
         };
         if has_journal || has_scope_or_err {
+            if guard_before_work && tombstoned_targets.is_empty() {
+                let guard_deadline = work_deadline.min(Instant::now() + Duration::from_millis(100));
+                guard_started = ensure_request_guard(leader, common, guard_deadline);
+            }
             tombstoned_targets.push(req);
         }
     }
@@ -3106,9 +3250,12 @@ fn sweep_tombstoned_requests_filtered_until(
             need_guard = true;
         }
     }
-    if need_guard && Instant::now() < sweep_deadline {
-        let _ = ensure_request_guard(leader, common, sweep_deadline);
+    if need_guard {
+        return guard_started
+            || (Instant::now() < sweep_deadline
+                && ensure_request_guard(leader, common, sweep_deadline));
     }
+    Instant::now() < sweep_deadline
 }
 
 /// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).

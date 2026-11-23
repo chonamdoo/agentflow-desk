@@ -107,6 +107,13 @@ def _no_residue(rp, before: dict) -> None:
     assert sh.residue(rp) == before
 
 
+def _assert_unregistered(rp) -> None:
+    runtime = rp.common / "agent-flow"
+    assert not (runtime / "project.json").exists()
+    assert not (runtime / "control.jsonl").exists()
+    assert not (sh.state_root(rp) / "control.jsonl").exists()
+
+
 def _stack_pins(rp, run: str) -> list[dict]:
     return sh.one(rp, run, "bundle.pinned")["profile"]["stacks"]
 
@@ -200,6 +207,30 @@ def test_the_spec_exemption_is_one_lexical_path_and_nothing_else(af_bin: Path, t
     _no_residue(rp, before)
 
 
+def test_committed_c0_spec_uses_lexical_path_in_step_zero_and_plan(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    _agent_writes_spec(rp)
+    sh.commit_all(rp, "the confirmed spec")
+    assert not (rp.leader / "x").exists()
+    result = sh.af(rp, "start", "--flow", "bugfix@1", "--reason", REASON, "--spec", "./x/../" + SPEC_PATH)
+    assert result.returncode == 0, result.stdout + result.stderr
+    baselined = sh.one(rp, sh.report(result)["run"], "spec.baselined")
+    assert [item["spec_id"] for item in baselined["items"]] == ["S1", "S2"], baselined
+    assert "leader_dirty_exempt" not in baselined
+
+
+def test_step_zero_rejects_a_symlink_at_the_fixed_c0_path(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path, files={**PY, "docs/real.md": sh.SPEC})
+    spec = rp.leader / SPEC_PATH
+    spec.parent.mkdir(exist_ok=True)
+    spec.symlink_to("../docs/real.md")
+    before = sh.residue(rp)
+    result = sh.af(rp, "start", "--flow", "bugfix@1", "--reason", REASON, "--spec", SPEC_PATH)
+    _refusal(result, "spec_invalid")
+    _no_residue(rp, before)
+    _assert_unregistered(rp)
+
+
 def test_flow_is_checked_like_a_route_file(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 제안 auto-assemble §3(`--flow`는 `--composition` + 메모리 route와 같은 경로): `--flow`는 `--composition`·`--route`와
     함께 쓸 수 없고(rc 2 사용법 오류), `--reason` 없이도 쓸 수 없고 그 반대도 같다(잔류 0). `reason`이 512 B를 넘으면 `route_invalid`,
@@ -218,6 +249,7 @@ def test_flow_is_checked_like_a_route_file(af_bin: Path, tmp_path: Path):
     _refusal(_agent_starts(rp, "bugfix@1", "token " + SECRET), "secret_shaped")
     _refusal(_agent_starts(rp, "bugfix"), "route_not_in_table")
     _no_residue(rp, before)
+    _assert_unregistered(rp)
 
 
 def test_the_brief_routing_table_is_one_line_per_entry(af_bin: Path, tmp_path: Path):
@@ -295,6 +327,7 @@ def test_a_team_pin_between_code_flows_hands_the_agent_the_retry(af_bin: Path, t
         assert not {"retry", "ask"} & set(refused), refused
         assert SECRET not in leaky.stdout + leaky.stderr
     _no_residue(rp, before)
+    _assert_unregistered(rp)
 
     result = _run_argv(rp, body["retry"])
     assert result.returncode == 0, result.stdout + result.stderr
@@ -351,6 +384,7 @@ def test_a_team_pin_between_a_code_flow_and_a_report_flow_is_a_question(af_bin: 
     leaky = sh.af(rp, "start", *_flow_args("figure-out@1", "token " + SECRET))
     refused = _refusal(leaky, "route_conflicts_team_pin")
     assert not {"retry", "ask"} & set(refused) and SECRET not in leaky.stdout + leaky.stderr, refused
+    _assert_unregistered(rp)
 
 
 def test_a_path_pinned_team_graph_is_reported_as_not_routable(af_bin: Path, tmp_path: Path):

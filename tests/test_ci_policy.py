@@ -323,6 +323,72 @@ def test_local_ci_missing_cargo_deny_is_not_run_and_never_a_pass(repo: Path, tmp
     assert not any(row[1] == "pass" for row in rows)
 
 
+@pytest.mark.parametrize(("failure", "diagnostic"), (
+    ("cargo", "cargo build failed"),
+    ("copy", "executable copy failed"),
+))
+def test_local_ci_rejects_failed_legacy_registry_writer(repo: Path, tmp_path: Path, failure: str, diagnostic: str):
+    import shlex
+    import shutil
+    import subprocess
+
+    revision = "fd40a7f4b373e096ca5ae9afa9e8e2a95bca0cd9"
+    project = tmp_path / "project"
+    (project / "tools").mkdir(parents=True)
+    for name in ("local-ci.sh", "local-ci-lib.sh"):
+        shutil.copy(repo / "tools" / name, project / "tools" / name)
+    target = "x86_64-unknown-linux-musl"
+    default = project / "target" / target / "release/af"
+    default.parent.mkdir(parents=True)
+    default.write_bytes(b"default build")
+    default.chmod(0o755)
+    hardlink = default.with_name("cached-af")
+    hardlink.hardlink_to(default)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    real_git = shlex.quote(shutil.which("git", path="/usr/bin:/bin"))
+    archive_repo = shlex.quote(str(repo))
+    scripts = {
+        "git": f'''if [ "$1" = --no-replace-objects ]; then
+            [ "$5" = {revision} ] || exit 44
+            exec {real_git} -C {archive_repo} "$@"
+        fi
+        exit 1''',
+        "cargo": f'''[ "$AF_BUILD_COMMIT" = {revision} ] || exit 45
+        [ "$*" = "build --offline --locked --target {target} -p af-cli --no-default-features" ] || exit 46
+        artifact="$CARGO_TARGET_DIR/{target}/debug/af"
+        mkdir -p "$(dirname "$artifact")"
+        printf writer > "$artifact"
+        chmod +x "$artifact"
+        [ "$INJECT_FAILURE" != cargo ] || exit 77''',
+        "cp": '''/bin/cp "$@" || exit $?
+        [ "$INJECT_FAILURE" != copy ] || exit 78''',
+        "uv": 'touch "$PYTEST_CALLED"; exit 0',
+    }
+    for name, body in scripts.items():
+        script = bindir / name
+        script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+
+    pytest_called = tmp_path / "pytest-called"
+    result = subprocess.run(
+        ["sh", "tools/local-ci.sh", "pytest"], cwd=project, capture_output=True, text=True, timeout=60,
+        env={
+            **_sh_env(path=f"{bindir}:/usr/bin:/bin"), "INJECT_FAILURE": failure,
+            "LOCAL_CI_PYTHONS": "3.11", "PYTEST_CALLED": str(pytest_called), "TMPDIR": str(tmp_path),
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    report_dir, = (project / "target/local-ci").iterdir()
+    assert f"compat writer {revision}: {diagnostic}" in (report_dir / "pytest.log").read_text()
+    assert (report_dir / "results.tsv").read_text().startswith("pytest\tfail\t")
+    assert not pytest_called.exists()
+    assert default.samefile(hardlink)
+    assert hardlink.read_bytes() == b"default build"
+    assert not list(tmp_path.glob("af-local-ci.*"))
+
+
 SENTINEL = "LEDGER-PAYLOAD-SENTINEL"
 
 

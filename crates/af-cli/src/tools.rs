@@ -577,9 +577,7 @@ struct ToolsLockFile {
 }
 
 pub(crate) fn resolved_path_env(state: &Path) -> Option<String> {
-    let bytes =
-        control::read_regular_file_limited(&state.join(TOOLS_LOCK_FILE), MAX_TOOLS_LOCK_BYTES)
-            .ok()?;
+    let bytes = read_tools_lock(&state.join(TOOLS_LOCK_FILE)).ok()?;
     let tools: ToolsLockFile = serde_json::from_slice(&bytes).ok()?;
     (tools.schema == TOOLS_LOCK_SCHEMA)
         .then_some(tools.path_env)
@@ -595,6 +593,18 @@ struct ToolEntry {
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_tools_lock(path: &Path) -> std::io::Result<Vec<u8>> {
+    control::read_regular_file_limited(path, MAX_TOOLS_LOCK_BYTES)
+}
+
+pub(crate) fn machine_digest(state_root: &Path) -> Option<String> {
+    let bytes = read_tools_lock(&state_root.join(TOOLS_LOCK_FILE)).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let digest = doc["af"]["sha256"].as_str()?;
+    (doc["schema"].as_u64() == Some(TOOLS_LOCK_SCHEMA) && is_hex64(digest))
+        .then(|| digest.to_owned())
 }
 
 /// TOCTOU-free provider resolution from `<state_root>/tools.lock.json` for K3's gated
@@ -616,17 +626,15 @@ pub fn resolve_work_provider_fd(
         }
     };
     let lock_path = state.join(TOOLS_LOCK_FILE);
-    let bytes = control::read_regular_file_limited(&lock_path, MAX_TOOLS_LOCK_BYTES).map_err(
-        |_| {
-            (
-                format!(
-                    "tools_not_resolved: {} is missing or unreadable — run `af tools resolve` first",
-                    lock_path.display()
-                ),
-                78,
-            )
-        },
-    )?;
+    let bytes = read_tools_lock(&lock_path).map_err(|_| {
+        (
+            format!(
+                "tools_not_resolved: {} is missing or unreadable — run `af tools resolve` first",
+                lock_path.display()
+            ),
+            78,
+        )
+    })?;
     let doc: ToolsLockFile = serde_json::from_slice(&bytes).map_err(|e| {
         (
             format!(
@@ -751,6 +759,47 @@ pub fn resolve_work_provider_fd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_path_env_accepts_only_a_readable_path_string_within_the_limit() {
+        let state = std::env::temp_dir().join(crate::start::uuidv7().unwrap());
+        fs::create_dir(&state).unwrap();
+        let lock = state.join(TOOLS_LOCK_FILE);
+        assert_eq!(resolved_path_env(&state), None);
+
+        let valid = br#"{"schema":1,"path_env":"/usr/bin:/bin"}"#;
+        fs::write(&lock, valid).unwrap();
+        assert_eq!(resolved_path_env(&state).as_deref(), Some("/usr/bin:/bin"));
+
+        for invalid in [b"{".as_slice(), br#"{"schema":1}"#, br#"{"path_env":42}"#] {
+            fs::write(&lock, invalid).unwrap();
+            assert_eq!(resolved_path_env(&state), None);
+        }
+
+        let mut padded = valid.to_vec();
+        padded.resize(MAX_TOOLS_LOCK_BYTES as usize + 1, b' ');
+        fs::write(&lock, padded).unwrap();
+        assert_eq!(resolved_path_env(&state), None);
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn login_shell_path_ignores_output_outside_the_frame() {
+        let mut shell = Command::new("/bin/sh");
+        shell.args([
+            "-c",
+            "printf 'startup noise'; PATH=' /first:/second ' /bin/sh -c \"$2\"; printf 'exit noise'",
+            "sh",
+        ]);
+        assert_eq!(login_shell_path(shell).as_deref(), Some(" /first:/second "));
+    }
+
+    #[test]
+    fn login_shell_path_rejects_oversized_stdout() {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "/bin/sh \"$@\"; printf '%65537s' x", "sh"]);
+        assert_eq!(login_shell_path(shell), None);
+    }
 
     #[test]
     fn parse_tools_resolve_flags() {

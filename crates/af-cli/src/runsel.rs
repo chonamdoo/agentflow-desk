@@ -8,6 +8,7 @@
 //! never selects a run (no attach by name shape, #136·#129), and two or more
 //! active runs at the leader select none.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
@@ -120,6 +121,65 @@ fn matches_worktree(ws: &str, path: &Path, selector: &str) -> bool {
     ws == selector
         || path.to_str() == Some(selector)
         || canonical(path) == canonical(Path::new(selector))
+}
+
+pub(crate) fn directory_ids(common: &Path) -> io::Result<Vec<String>> {
+    let mut ids = Vec::new();
+    visit_directory_ids(common, None, |id| ids.push(id.to_owned()))?;
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+pub(crate) fn visit_directory_ids(
+    common: &Path,
+    deadline: Option<std::time::Instant>,
+    mut visit: impl FnMut(&str),
+) -> io::Result<bool> {
+    use rustix::fs::{Dir, Mode, OFlags, open, openat};
+    use std::time::Instant;
+
+    let runtime = common.join("agent-flow");
+    if let Some(replaced) = af_install::active::replaced_runtime(&runtime) {
+        return Err(io::Error::other(format!(
+            "{} is not a real directory",
+            crate::registry::display_registry_path(&replaced.path)
+        )));
+    }
+    let runs = runtime.join("runs");
+    let read_error = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "cannot read {}: {err}",
+                crate::registry::display_registry_path(&runs)
+            ),
+        )
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = match open(&runtime, flags, Mode::empty())
+        .and_then(|runtime| openat(&runtime, "runs", flags, Mode::empty()))
+    {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(read_error(e.into())),
+    };
+    let entries = Dir::read_from(&dir).map_err(|e| read_error(e.into()))?;
+    for entry in entries {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
+        let entry = entry.map_err(|e| read_error(e.into()))?;
+        if let Ok(name) = entry.file_name().to_str()
+            && is_uuidv7(name)
+        {
+            visit(name);
+        }
+    }
+    Ok(!deadline.is_some_and(|deadline| Instant::now() >= deadline))
+}
+
+pub(crate) fn directory_error(error: io::Error) -> serde_json::Value {
+    serde_json::json!({"pending": ["runs_dir"], "error": error.to_string()})
 }
 
 /// The run whose int ws is named `name` (exactly `int-<run>` of a ledger).
