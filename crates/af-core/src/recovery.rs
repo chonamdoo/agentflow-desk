@@ -187,6 +187,7 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             };
             if r.task.as_deref().is_some_and(|task| {
                 crate::next::managed_unstarted_retired(records, task, a.attempt)
+                    || crate::next::managed_pause_cancelled_retired(records, task, a.attempt)
             }) {
                 continue;
             }

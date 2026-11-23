@@ -305,6 +305,18 @@ pub(crate) fn caller_scope_for_replaced_run(common: Option<&Path>) -> CallerScop
     }
 }
 
+/// True iff the current process resides in a `control-*` leaf belonging to `run`.
+pub fn caller_in_control_leaf(common: &Path, run: &str) -> bool {
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    let Ok(Some(root)) = af_sandbox::cgroup::Root::from_run(&run_dir) else {
+        return false;
+    };
+    matches!(
+        af_sandbox::cgroup::self_leaf(&root),
+        Ok(Some((leaf_run, leaf_name))) if leaf_run == run && leaf_name.starts_with("control-")
+    )
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn cgroup_text_has_af_scope_shape(text: &str) -> bool {
     crate::control::parse_cgroup_v2_path(text)

@@ -511,6 +511,13 @@ fn relayable(args: &[String]) -> bool {
         Some("doctor") => args.len() == 1 || (args.len() == 2 && args[1] == "--refresh"),
         Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
+        Some("cancel")
+            if args
+                .iter()
+                .any(|a| a == "--task" || a.starts_with("--task=")) =>
+        {
+            false
+        }
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
         Some(_) => !is_dir_shorthand(args),
@@ -2651,7 +2658,6 @@ mod tests {
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }
-
         assert!(USAGE.contains(
             "af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>]"
         ));
@@ -2686,6 +2692,11 @@ mod tests {
             ])),
             Some(Command::Recorder(_))
         ));
+        assert!(!relayable(&words(&[
+            "cancel", "--run", "r1", "--task", "t1"
+        ])));
+        assert!(!relayable(&words(&["cancel", "--run", "r1", "--task=t1"])));
+        assert!(relayable(&words(&["cancel", "--run", "r1"])));
     }
 
     #[test]

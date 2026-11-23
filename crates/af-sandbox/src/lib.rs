@@ -97,6 +97,9 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "start_common_checks",
     "kit_check",
     "embedded_routing_table",
+    "task_gate",
+    "runtasks_outside",
+    "pause_cancels_tasks",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
