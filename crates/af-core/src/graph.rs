@@ -1067,6 +1067,42 @@ impl Expanded {
             .find(|s| s.graph.id == id && s.graph.version == version)
     }
 
+    pub fn fresh_nodes_for(&self, target: &str) -> Vec<Node> {
+        let all = adjacency(&self.graph, self.edges.iter().filter(|e| !e.generated));
+        let dom = dominators(&all, &self.graph.entry);
+        let Some(target_dom) = dom.get(target) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<Node> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.scope == Scope::Run
+                    && matches!(n.kind, Kind::TestFirst | Kind::Contract | Kind::Verify)
+                    && target_dom.contains(&n.name)
+            })
+            .cloned()
+            .collect();
+        candidates.sort_by_key(|n| dom.get(&n.name).map_or(usize::MAX, |d| d.len()));
+        candidates
+    }
+
+    pub fn fresh_reentry_node_for(&self, target: &str) -> Option<String> {
+        self.fresh_nodes_for(target).first().map(|n| n.name.clone())
+    }
+
+    pub fn fresh_nodes(&self) -> Vec<Node> {
+        let Some(done) = self.graph.nodes.iter().find(|n| n.kind == Kind::Done) else {
+            return Vec::new();
+        };
+        self.fresh_nodes_for(&done.name)
+    }
+
+    pub fn fresh_reentry_node(&self) -> Option<String> {
+        self.fresh_nodes().first().map(|n| n.name.clone())
+    }
+
     /// The structural fuel bound (§10.2): `Σ_node (1 + Σ_collector
     /// rounds_max) × (agent_step ? 1+max_attempts : 1)` (task nodes `×
     /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_node

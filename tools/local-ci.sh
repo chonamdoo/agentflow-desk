@@ -6,9 +6,9 @@
 #   sh tools/local-ci.sh [job ...]
 #
 # Jobs (default: required jobs this system can run):
-#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64
+#   Linux:  lint-static rust cargo-deny build-linux-x64 build-linux-arm64
 #           landlock pytest install-smoke v1-roundtrip install-smoke-npm
-#   macOS:  rust cargo-deny build-darwin-arm64
+#   macOS:  lint-static rust cargo-deny build-darwin-arm64
 #   Optional: darwin-check (cross-compilation checks the port's types;
 #             runtime/sandbox acceptance runs on the user's Mac last).
 #
@@ -47,6 +47,32 @@ darwin=aarch64-apple-darwin
 . "$root/tools/local-ci-lib.sh"
 
 af_x64() { echo "$root/target/$linux_x64/release/af"; }
+
+job_lint_static() (
+    command -v python3 > /dev/null 2>&1 || skip "python3 not installed"
+    base=${LINT_BASE:-origin/main}
+    diff_ran=0
+    diff_missing=""
+    if git -C "$root" rev-parse --verify "$base" > /dev/null 2>&1; then
+        mb=$(git -C "$root" merge-base "$base" HEAD 2> /dev/null) || {
+            echo "error: failed to compute merge-base between $base and HEAD" >&2
+            exit 1
+        }
+        sh "$root/tools/lint-diff.sh" --repo "$root" "${mb}..HEAD" || exit 1
+        diff_ran=1
+    else
+        diff_missing="base ref $base not found"
+    fi
+    if ! command -v uv > /dev/null 2>&1; then
+        if [ "$diff_ran" -eq 1 ]; then
+            partial "uv not installed"
+        fi
+        skip "${diff_missing:-uv not installed}"
+    fi
+    uv run --project "$root/tests" --locked pytest -q -p no:cacheprovider \
+        --basetemp "$work/pytest-lint" "$root/tests/test_lint_gates.py" || exit 1
+    [ -z "$diff_missing" ] || partial "$diff_missing"
+)
 
 job_rust() (
     set -e
@@ -234,14 +260,15 @@ job_install_smoke_npm() (
 )
 
 if [ "$os" = "Darwin" ]; then
-    all="rust cargo-deny build-darwin-arm64"
+    all="lint-static rust cargo-deny build-darwin-arm64"
 else
-    all="rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+    all="lint-static rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
 fi
 jobs=${*:-$all}
 
 for job in $jobs; do
     case "$job" in
+        lint-static) run_job "$job" job_lint_static ;;
         rust) run_job rust job_rust ;;
         cargo-deny) run_job "$job" job_cargo_deny ;;
         build-linux-x64) run_job "$job" job_build_linux_x64 ;;

@@ -1,7 +1,7 @@
 # Agent Flow v2 설계 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로
 
 작성: 2026-10-27, Fable 5.1. 기준 커밋 b421c977. 선행: #468 적대적 리뷰 2라운드(코멘트 6430990463), #409 중간 결과(2026-10-26 23:05Z, 2026-10-27 01:20Z), taehwandev/moru-core 평가(§22, ce3dd56c), **설계 v2 적대적 리뷰 1라운드(agentFlow#1, `docs/reviews/design-v2-*.md`, 반영 기록 §23)**.
-상태: **v2.10.15** 설계 초안(제품 품질·스킬 컨텍스트 수명 계약 §33 추가; 사용자 요구에 따른 설계 보완이며 구현 완료를 뜻하지 않음. 2026-10-28 적대적 재검토 반영 — §33 개정: `render.submitted` 제출 관측·`retention: observed|unknown` 표시·`session.generation` fact·재주입은 `compact|resume`만·S2는 system 층 footer(OMP 동형, 사용자 확정 §31)·인코딩은 `start` 검사·`bundle.observed{unreadable}`은 재평가형 `io`·층 분리는 `prefix_bytes`·비교군은 같은 host·모델의 af on/off; §8.2·§8.3·§20 단계 표기 정합). 직전: **v2.10.14** 설계 초안(v2.10.13 + PR 11 구현 확정 §32.14: `digest_expanded` canonical form, agent_step `exited` 규칙, plan 계수 창·상한 우선·상한 뒤 제출 거부, plan 거부 payload 자유 문자열 치환, `evidence.integrity` 필수 완료 전제·제어기 생산, `test_first` 노드 dispatch, render 전달 = 현재 attempt의 bound 세션(token)·입력 = ledger + pin bundle + 제어기 snapshot, 데이터 블록 entity escape(`two-layer/2`), SPEC 증거의 verifier·rev·item digest 결속, host `cost.call` transcript 관측, review의 verify 선행, handoff 스키마 = §8.3 + 결속(`stale_binding`), §10.3 엣지 수 정정). 직전: **v2.10.13** 설계 초안(v2.10.12 + PR 10 구현 확정 §32.13: verify checkout = 사용자 상태 루트 `verify/<repo_id>/<run>/<seq>/`·worktree 미등록 사적 index 추출·중단 정리, bracket = 내용 tree hash(clean 시작), receipt 필수 정의, gate 실행 파일 해석 = §13 네 등급(미분류 PATH fallback 없음), verify job 결속, `evidence.tree.tree_hash`, test_first·write_scope_violation 배선 이동). 직전: **v2.10.12** 설계 초안(v2.10.11 + PR 17 구현 확정: `stack confirm --select <profile>[:<root>]`·단일 선택 id `default`·staging CAS는 한 명령 안·배너 `W-STAGED`·`W-ENV`·`size: full|badge`·스택 0개 선택은 rc 2(`no_stacks`, 복구 `af stack set`)·마지막 스택 remove 거부·그 밖의 remove는 경고·CI principal staging 허용·staging 자유 문자열 비밀 검사·가려진 staging 선언도 V29 검사·`--local` 범위 전환·confirm 탐지는 leader·root 디렉터리 존재·같은 (profile, root) 선언의 id 재사용·`--provision-root` 분류 — §32.12; v2.10.11 = v2.10.10 + PR 9 재리뷰 확정(3차 리뷰 개정 2026-10-28: 다른 프로세스는 중단 journal을 보고만 하고 지우지 않음·되돌림은 실패한 start 자신(run lock 아래)과 `abort --run`만·reuse checkout 안은 지우지 않음·`repo-id` 복원은 활성 run 기록만): start의 commit point = genesis ledger(그 뒤 journal은 닫힘·run 범위 복구는 `continue`·`abort`)·journal 필드 검증(run id 유도값과 다르면 손대지 않음)·journal 단위 격리와 `abort --run`의 journal 종결·`spec_id` 상한과 비밀 검사·reflog 앵커 만료 fallback·`repo-id` install 생성과 `run.created.repo_id` 기반 복원·archive fallback 경계·관측 경합 fail closed·`credential.*.helper` 거부·stale lock 안내 위치·병렬 take-over 1회 회전 — §32.11; v2.10.10 = v2.10.9 + PR 9 구현 확정: 관측 차단의 fact화(`bundle.observed`·`leader.unmeasured`)·관측 CAS 재측정·HEAD 축 기준선은 ledger의 마지막 accepted 관측·tripwire는 최신 ack 보고만 기준선·`start --spec` 문법·`repo_id` 등록 identity·디렉터리 archive·principal 유도(host adapter env 표지)·`--no-approval` pin·`--clear-stale-lock` 범위·linked checkout 선택 규칙·ws identity 기록·start 중단 journal·SPEC 쓰기 dir-fd·repo config include 거부·제어기 git 자동 maintenance 금지 — §32.10; v2.10.9 = v2.10.8 + G44 처분: run 수명 중 runtime 교체·복원 = abort-only `runtime_replaced`, 유효 prefix 복원은 §21 한계; v2.10.7 + PR 5 구현 확정: post hook exit 규칙·binding 위치·unbound 세션 한계·자유 문자열 검사 대상 문장 정정 — §32.9; v2.10.6 + PR 7 구현 확정: 탐지 후보·skipped·Gradle build root·`af stack detect` 출력·종료 코드 — §32.8; v2.10.5 + PR 6 구현 확정: §6 `af decl`·profile 해석 순서·staging 항목 스키마 — §32.7; v2.10.4 + PR 8 리뷰 4회 정리: §9 (e) 객체 기준 포함 판정·위협 모델·미검출 한계; v2.10.3 + PR 4 코드 리뷰에 따른 §14.1 설치 손상 복구 경로(`install --recover`)·hook 무결성 실패 시 exit 0·설치본 직접 호출 검증·write-ahead journal·쓰기 직전 재확인·등록 digest 범위·origin 자기 처리 목록 — §32.6; v2.10.2 + PR 3 코드 리뷰에 따른 §5 `provider.error` 관측 규칙·`worker.exited.cause` 우선순위·§6 진단 명령 2종(`af host`·`af sandbox`)·§8.2 HostEvent 필드·§16.2 `pricing.json` 스키마·§20.2 `regen.py` 위치 — §32.5; v2.10.1 + PR 8·PR 2 코드 리뷰에 따른 §5 lock 초기화·§9 sandbox 정정(최소 ABI 3·`setsid`·Make*/IoctlDev 미부여·scope·subreaper 정리·#321 사전 거부·미차단 범위 명시)·G45 — §32.4; v2.10 + PR 2 코드 리뷰에 따른 §5·§32.2 문구 정정(pin 필수·kit 기본값 금지, `model_requested|null`, `kit_version` 필드, provider slot 결속); v2.9 + **개발 착수 차단 해소** — 최종 점검 리뷰 `docs/reviews/design-v2.9-final-gpt6-astra.md` high 1–7·10·medium 8·9 전수 처분 + PR 2(`feat/1-ledger-core`) 구현자 모호점 15건 확정; §3·§4.2·§4.3·§5·§6·§7.1·§8.3·§9·§10.1·§10.2·§12·§13·§14.1·§14.2·§15·§16·§18·§18.2·§19·§20·§20.2·§21·§31 개정, 새 blocked 사유 `schema_error_cap`·새 레코드 `ws.lock_cleared`·`spec.checked`·recorder `af policy override`·`continue --clear-stale-lock`·`bundle.pinned.profile.effective_digest`·append 전 공통 비밀 검사 신설, §20.2 1a PR 표를 **17 PR**로 재배열(각 PR 안에서 RED→GREEN 성립), 대응표에 `first_pr`·`later_prs` 열 신설(1a 166행 전수 배정 + 검증 방법), 반영 기록 §32). v2.9 = v2.8 + **R15 스킬 프로비저닝·형식 검증 r1** + **전체 공백 리뷰 통합 처분(product-gaps r1)** 반영 — `docs/design/proposals/skill-provisioning-verification.md`(K-P1–K-P10·K-F1–K-F9·D-P1–D-P13·D-F1–D-F10 확정)·`docs/design/proposals/product-gaps.md`(G-P1–G-P25; holistic 리뷰 `docs/reviews/holistic-gap-{fable51,gpt6-astra}.md` 전수 처분), §0.1·§1·§3·§5·§6·§7.1·§8.3·§9·§10.1·§10.3·§10.6·§12·§13·§14.1·§14.2·§16·§16.2·§17·§18.2·§20·§21 개정, V29–V34·G37–G42 신설, 1a PR 표에 15번째 `feat/1-stack-detect`·§20.2 1a 개발 계획 표·§31 잠정 기본값 목록 신설, 반영 기록 §30; 사용자 확인 대기 잠정 기본값은 §31에 전부 모았다). v2.8 = v2.7 + R14 팀·자체 스킬의 노드 단위 추가·제거 r1 반영 — `docs/design/proposals/skill-sources.md`, K-S1–K-S18·D-S1–D-S27 확정(사용자 확인 대기 D-S5 예산 기본값·D-S10 Pi export 위치·C-skill 예산은 잠정 기본값), §0.1·§2·§3·§4.3·§5·§6·§7.1·§7.2·§8.2·§8.3·§9·§10.1·§10.4·§10.5·§10.6·§11·§12·§13·§14.1·§14.2·§15·§16·§16.2·§18·§18.2·§20·§21 개정, V22–V28·G34–G36 신설, 반영 기록 §29). v2.7 = v2.6 + R12 다중 host·팀 사용 r1 + R13 멀티 작업 내성 r1 반영 — `docs/design/proposals/multi-host.md`·`multi-work.md`, 통합 결정 U1 take-over·U2 host 중립 팀 등록·U3 INV-7~9·U4 보안 digest 집합 개정, D-H1–D-H17·D-M1–D-M18 확정(사용자 확인 대기 D-H16·D-H17·D-M1·D-M4·D-M11·D-M15·D-M16은 잠정 기본값), §0.1·§0.2·§1·§2·§3·§4.2·§4.3·§5·§6·§7.1·§7.2·§7.3·§7.4·§8.1·§8.2·§8.3·§9·§12·§13·§14.1·§15·§16·§16.1·§16.2·§17·§18·§18.2·§19·§20·§21 개정, INV-7~9·G30–G33 신설, G19·G24 개정, 반영 기록 §27). v2.6 = v2.5 + R11 진행 중 run 대화 입력 처리 r1 반영 — `docs/design/proposals/midrun-conversation.md`, K1–K14·D-R1–D-R21 확정(사용자 확인 대기 D-R3·D-R13 예산·D-R14는 잠정 기본값), §0.1·§1·§3·§4·§5·§6·§8.3·§9·§10.1·§10.2·§10.3·§10.5·§12·§13·§14.2·§16·§16.1·§17·§18·§18.2·§19·§20·§21 개정, G29 신설, 반영 기록 §26). v2.5 = v2.4 + 구현 언어·배포 채널·설치 레이아웃 결정 r1 반영(`docs/design/proposals/packaging-install.md`, K1–K12·P0–P17 확정, §3·§5·§6·§7.2·§7.3·§9·§10.4·§10.6·§11·§13·§14.1·§15·§16·§16.1·§18·§18.2·§19·§20·§21 개정, G25 사용자 확정, G26–G28 신설; 사용자 확인 대기 D15·D19·P16·P5·P4는 잠정 기본값). v2.4 = v2.3 + §10 조립형 composition graph 개정 r1(`composition-graph.md`, D-G1~D-G17 확정). v2.3 = v2.2 + 1단계 차단 공백 처분 r2(`stage1-gaps-recommendation.md`, G2–G11·G15·G17 해결, G19–G24 신설). 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
+상태: **v2.10.29** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R20. R19 차단 1건 및 비차단 2건 해소. 집계된 배치의 재가산 차단, 손상 배치 폐기 시 불확실성 표시, 보조 락 획득 뒤 50 ms 착수 기한 적용. 구현 전제이며 완료를 뜻하지 않음). 직전: **v2.10.28** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R19; R18 차단 3건 및 비차단 2건 해소: `af hook`의 stdout flush + 운영 스풀 기록 후 최종 반환 직전 비차단 인계 순서 정합, 분리 진단 writer의 총 50 ms 단조 시계 예산 적용 대상(잠금 대기 + 신규 I/O/`fsync` 착수 한계) vs 진행 중 커널 `fsync` 분리 및 `next_seq` 선행 영속화 불변식 보존, 이미 `last_drain_id != null`로 집계 가능성이 있는 `> 4,096 B` 손상 `.draining` 재개 시 역절삭·재가산 차단을 통한 공식 하한 보존, 보조 락 미획득 시 `<= 4,096 B` 정상화 시점 명시, Table 6 `fixture_zero_impact_6_modes`에 지연 `fsync` 실제 진입 신호 관측 추가; 구현 전제이며 완료를 뜻하지 않음). 직전: **v2.10.27** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R18). 직전: **v2.10.26** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R17). 직전: **v2.10.25** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R16; R15 차단 2건 및 비차단 3건 해소: 최초 LRU 재진입 쓰기 경로(`N = start_seq`, `next_seq = N + 1` 직후 사건 `N` append)와 후속 writer/복구 4단계 경로(2단계 `storage_gap` 영속화 성공 또는 `post_lo > hi`일 때만 3단계 진입 및 B-2 무중단 대조군)·보조 락 아래 잘린 꼬리 정리 및 `<= 4,096 B` 센티넬 1회 기록(부분 쓰기 재시도 검증)·`0 ms`/`25 ms`/`50 ms` 기한과 `A-1 unlink` 직후 중단 경계·`LOCK_NB` 경합 하한 대조군 반영; 구현 전제이며 완료를 뜻하지 않음). 직전: **v2.10.24** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R15). 직전: **v2.10.23** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R14). 직전: **v2.10.22** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R13). 직전: **v2.10.21** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R12). 직전: **v2.10.20** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R10). 직전: **v2.10.19** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R9). 직전: **v2.10.18** 설계 초안(훅·지시 전달·상태 전이 진단 사건 계약 v1 §37 추가 — Core #178 / 178-0 R8). 직전: **v2.10.15** 설계 초안(제품 품질·스킬 컨텍스트 수명 계약 §33 추가; 사용자 요구에 따른 설계 보완이며 구현 완료를 뜻하지 않음. 2026-10-28 적대적 재검토 반영 — §33 개정: `render.submitted` 제출 관측·`retention: observed|unknown` 표시·`session.generation` fact·재주입은 `compact|resume`만·S2는 system 층 footer(OMP 동형, 사용자 확정 §31)·인코딩은 `start` 검사·`bundle.observed{unreadable}`은 재평가형 `io`·층 분리는 `prefix_bytes`·비교군은 같은 host·모델의 af on/off; §8.2·§8.3·§20 단계 표기 정합). 직전: **v2.10.14** 설계 초안(v2.10.13 + PR 11 구현 확정 §32.14: `digest_expanded` canonical form, agent_step `exited` 규칙, plan 계수 창·상한 우선·상한 뒤 제출 거부, plan 거부 payload 자유 문자열 치환, `evidence.integrity` 필수 완료 전제·제어기 생산, `test_first` 노드 dispatch, render 전달 = 현재 attempt의 bound 세션(token)·입력 = ledger + pin bundle + 제어기 snapshot, 데이터 블록 entity escape(`two-layer/2`), SPEC 증거의 verifier·rev·item digest 결속, host `cost.call` transcript 관측, review의 verify 선행, handoff 스키마 = §8.3 + 결속(`stale_binding`), §10.3 엣지 수 정정). 직전: **v2.10.13** 설계 초안(v2.10.12 + PR 10 구현 확정 §32.13: verify checkout = 사용자 상태 루트 `verify/<repo_id>/<run>/<seq>/`·worktree 미등록 사적 index 추출·중단 정리, bracket = 내용 tree hash(clean 시작), receipt 필수 정의, gate 실행 파일 해석 = §13 네 등급(미분류 PATH fallback 없음), verify job 결속, `evidence.tree.tree_hash`, test_first·write_scope_violation 배선 이동). 직전: **v2.10.12** 설계 초안(v2.10.11 + PR 17 구현 확정: `stack confirm --select <profile>[:<root>]`·단일 선택 id `default`·staging CAS는 한 명령 안·배너 `W-STAGED`·`W-ENV`·`size: full|badge`·스택 0개 선택은 rc 2(`no_stacks`, 복구 `af stack set`)·마지막 스택 remove 거부·그 밖의 remove는 경고·CI principal staging 허용·staging 자유 문자열 비밀 검사·가려진 staging 선언도 V29 검사·`--local` 범위 전환·confirm 탐지는 leader·root 디렉터리 존재·같은 (profile, root) 선언의 id 재사용·`--provision-root` 분류 — §32.12; v2.10.11 = v2.10.10 + PR 9 재리뷰 확정(3차 리뷰 개정 2026-10-28: 다른 프로세스는 중단 journal을 보고만 하고 지우지 않음·되돌림은 실패한 start 자신(run lock 아래)과 `abort --run`만·reuse checkout 안은 지우지 않음·`repo-id` 복원은 활성 run 기록만): start의 commit point = genesis ledger(그 뒤 journal은 닫힘·run 범위 복구는 `continue`·`abort`)·journal 필드 검증(run id 유도값과 다르면 손대지 않음)·journal 단위 격리와 `abort --run`의 journal 종결·`spec_id` 상한과 비밀 검사·reflog 앵커 만료 fallback·`repo-id` install 생성과 `run.created.repo_id` 기반 복원·archive fallback 경계·관측 경합 fail closed·`credential.*.helper` 거부·stale lock 안내 위치·병렬 take-over 1회 회전 — §32.11; v2.10.10 = v2.10.9 + PR 9 구현 확정: 관측 차단의 fact화(`bundle.observed`·`leader.unmeasured`)·관측 CAS 재측정·HEAD 축 기준선은 ledger의 마지막 accepted 관측·tripwire는 최신 ack 보고만 기준선·`start --spec` 문법·`repo_id` 등록 identity·디렉터리 archive·principal 유도(host adapter env 표지)·`--no-approval` pin·`--clear-stale-lock` 범위·linked checkout 선택 규칙·ws identity 기록·start 중단 journal·SPEC 쓰기 dir-fd·repo config include 거부·제어기 git 자동 maintenance 금지 — §32.10; v2.10.9 = v2.10.8 + G44 처분: run 수명 중 runtime 교체·복원 = abort-only `runtime_replaced`, 유효 prefix 복원은 §21 한계; v2.10.7 + PR 5 구현 확정: post hook exit 규칙·binding 위치·unbound 세션 한계·자유 문자열 검사 대상 문장 정정 — §32.9; v2.10.6 + PR 7 구현 확정: 탐지 후보·skipped·Gradle build root·`af stack detect` 출력·종료 코드 — §32.8; v2.10.5 + PR 6 구현 확정: §6 `af decl`·profile 해석 순서·staging 항목 스키마 — §32.7; v2.10.4 + PR 8 리뷰 4회 정리: §9 (e) 객체 기준 포함 판정·위협 모델·미검출 한계; v2.10.3 + PR 4 코드 리뷰에 따른 §14.1 설치 손상 복구 경로(`install --recover`)·hook 무결성 실패 시 exit 0·설치본 직접 호출 검증·write-ahead journal·쓰기 직전 재확인·등록 digest 범위·origin 자기 처리 목록 — §32.6; v2.10.2 + PR 3 코드 리뷰에 따른 §5 `provider.error` 관측 규칙·`worker.exited.cause` 우선순위·§6 진단 명령 2종(`af host`·`af sandbox`)·§8.2 HostEvent 필드·§16.2 `pricing.json` 스키마·§20.2 `regen.py` 위치 — §32.5; v2.10.1 + PR 8·PR 2 코드 리뷰에 따른 §5 lock 초기화·§9 sandbox 정정(최소 ABI 3·`setsid`·Make*/IoctlDev 미부여·scope·subreaper 정리·#321 사전 거부·미차단 범위 명시)·G45 — §32.4; v2.10 + PR 2 코드 리뷰에 따른 §5·§32.2 문구 정정(pin 필수·kit 기본값 금지, `model_requested|null`, `kit_version` 필드, provider slot 결속); v2.9 + **개발 착수 차단 해소** — 최종 점검 리뷰 `docs/reviews/design-v2.9-final-gpt6-astra.md` high 1–7·10·medium 8·9 전수 처분 + PR 2(`feat/1-ledger-core`) 구현자 모호점 15건 확정; §3·§4.2·§4.3·§5·§6·§7.1·§8.3·§9·§10.1·§10.2·§12·§13·§14.1·§14.2·§15·§16·§18·§18.2·§19·§20·§20.2·§21·§31 개정, 새 blocked 사유 `schema_error_cap`·새 레코드 `ws.lock_cleared`·`spec.checked`·recorder `af policy override`·`continue --clear-stale-lock`·`bundle.pinned.profile.effective_digest`·append 전 공통 비밀 검사 신설, §20.2 1a PR 표를 **17 PR**로 재배열(각 PR 안에서 RED→GREEN 성립), 대응표에 `first_pr`·`later_prs` 열 신설(1a 166행 전수 배정 + 검증 방법), 반영 기록 §32). v2.9 = v2.8 + **R15 스킬 프로비저닝·형식 검증 r1** + **전체 공백 리뷰 통합 처분(product-gaps r1)** 반영 — `docs/design/proposals/skill-provisioning-verification.md`(K-P1–K-P10·K-F1–K-F9·D-P1–D-P13·D-F1–D-F10 확정)·`docs/design/proposals/product-gaps.md`(G-P1–G-P25; holistic 리뷰 `docs/reviews/holistic-gap-{fable51,gpt6-astra}.md` 전수 처분), §0.1·§1·§3·§5·§6·§7.1·§8.3·§9·§10.1·§10.3·§10.6·§12·§13·§14.1·§14.2·§16·§16.2·§17·§18.2·§20·§21 개정, V29–V34·G37–G42 신설, 1a PR 표에 15번째 `feat/1-stack-detect`·§20.2 1a 개발 계획 표·§31 잠정 기본값 목록 신설, 반영 기록 §30; 사용자 확인 대기 잠정 기본값은 §31에 전부 모았다). v2.8 = v2.7 + R14 팀·자체 스킬의 노드 단위 추가·제거 r1 반영 — `docs/design/proposals/skill-sources.md`, K-S1–K-S18·D-S1–D-S27 확정(사용자 확인 대기 D-S5 예산 기본값·D-S10 Pi export 위치·C-skill 예산은 잠정 기본값), §0.1·§2·§3·§4.3·§5·§6·§7.1·§7.2·§8.2·§8.3·§9·§10.1·§10.4·§10.5·§10.6·§11·§12·§13·§14.1·§14.2·§15·§16·§16.2·§18·§18.2·§20·§21 개정, V22–V28·G34–G36 신설, 반영 기록 §29). v2.7 = v2.6 + R12 다중 host·팀 사용 r1 + R13 멀티 작업 내성 r1 반영 — `docs/design/proposals/multi-host.md`·`multi-work.md`, 통합 결정 U1 take-over·U2 host 중립 팀 등록·U3 INV-7~9·U4 보안 digest 집합 개정, D-H1–D-H17·D-M1–D-M18 확정(사용자 확인 대기 D-H16·D-H17·D-M1·D-M4·D-M11·D-M15·D-M16은 잠정 기본값), §0.1·§0.2·§1·§2·§3·§4.2·§4.3·§5·§6·§7.1·§7.2·§7.3·§7.4·§8.1·§8.2·§8.3·§9·§12·§13·§14.1·§15·§16·§16.1·§16.2·§17·§18·§18.2·§19·§20·§21 개정, INV-7~9·G30–G33 신설, G19·G24 개정, 반영 기록 §27). v2.6 = v2.5 + R11 진행 중 run 대화 입력 처리 r1 반영 — `docs/design/proposals/midrun-conversation.md`, K1–K14·D-R1–D-R21 확정(사용자 확인 대기 D-R3·D-R13 예산·D-R14는 잠정 기본값), §0.1·§1·§3·§4·§5·§6·§8.3·§9·§10.1·§10.2·§10.3·§10.5·§12·§13·§14.2·§16·§16.1·§17·§18·§18.2·§19·§20·§21 개정, G29 신설, 반영 기록 §26). v2.5 = v2.4 + 구현 언어·배포 채널·설치 레이아웃 결정 r1 반영(`docs/design/proposals/packaging-install.md`, K1–K12·P0–P17 확정, §3·§5·§6·§7.2·§7.3·§9·§10.4·§10.6·§11·§13·§14.1·§15·§16·§16.1·§18·§18.2·§19·§20·§21 개정, G25 사용자 확정, G26–G28 신설; 사용자 확인 대기 D15·D19·P16·P5·P4는 잠정 기본값). v2.4 = v2.3 + §10 조립형 composition graph 개정 r1(`composition-graph.md`, D-G1~D-G17 확정). v2.3 = v2.2 + 1단계 차단 공백 처분 r2(`stage1-gaps-recommendation.md`, G2–G11·G15·G17 해결, G19–G24 신설). 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
 
 ---
 
@@ -1598,13 +1598,14 @@ PR 11 리뷰(Opus B1–B4·M1–M8·L1–L9, Codex 1–8)와 조정자 결정을
 - **데이터 블록(G-P6, Opus M3)**: 블록 본문은 `&`·`<`·`>`를 `&amp;`·`&lt;`·`&gt;`로 바꿔 넣는다 — 대소문자·공백·부분 태그 변형과 무관하게 본문이 블록을 닫거나 새 태그를 열 수 없다. 형식이 바뀌므로 `render_format`은 `two-layer/2`다(golden 코퍼스 재생성).
 - **SPEC 증거 결속(§5·§9, Opus M7, Codex 5)**: 비manual 항목은 `evidence.spec`의 `spec_rev`가 현재 rev이고 `verifier{kind, target}`가 현재 항목의 verifier와 같을 때만 채택한다. manual 항목의 `approval.spec_item`은 `item_digest = sha256(canonical{spec_id, requirement, verifier})`가 현재 항목의 digest와 같을 때만 유효하다(같은 내용이면 이후 rev에도 유지, `modified`면 새 승인 — §9 기존 문장의 구현 규칙).
 - **host `cost.call`(§16.2, Opus M8, Codex 6)**: bind hook이 기록하는 binding에 host가 준 `transcript_path`를 함께 둔다(binding 스키마 1 안의 선택 필드, 경로는 host 소유 — 읽기만·복사 없음). attempt가 끝나 host 호출을 확정할 때 그 attempt의 owner binding에 transcript 경로가 있으면 `af-host` transcript reader(PR 3)로 창 `[attempt.reserved.ts, 확정 시각)`의 usage를 읽어 `status: observed_from_transcript`(관측 모델·토큰·USD, 미가격은 `usd: null`)로 확정한다. 경로가 없거나 읽을 수 없으면 `kind=host, usd=null, status=unobserved`. 관측은 ledger 기록 시점의 fact이며 `next()` 입력이 아니다(INV-1).
-- **review 선행 조건(§10.1, Opus M1·M4)**: review는 최신 tree `(sha, tree_hash)`의 green verify가 있을 때만 판정한다. 없으면 review 노드는 그 sha의 verify를 기다린다(`Decision::Verify`, plan round·review round를 쓰지 않는다). review·done의 receipt 채택은 verify와 같은 `(sha, tree_hash)` 쌍 규칙(v2.10.13)을 쓴다. review 중 새 sha에서 verify가 `fail`이면 review는 `request-changes`(→ work)로 간다.
+- **review 선행 조건(§10.1, Opus M1·M4)**: review는 최신 tree `(sha, tree_hash)`의 green verify가 있을 때만 판정한다. 없으면 review 노드는 그 sha의 verify를 기다린다(`Decision::Verify`, plan round·review round를 쓰지 않는다). review·done의 receipt 채택은 verify와 같은 `(sha, tree_hash)` 쌍 규칙(v2.10.13)을 쓴다. review 중 새 sha에서 verify가 `fail`이면 review는 `request-changes`(→ work)로 간다. review 중 새 commit이 오면 `G_fresh(pr)`의 `test_first`·`contract` 증거가 새 sha에 없는 경우는 `review.stale`(아래 NB1 #173 항)이다.
 - **handoff 스키마(§8.3, Codex 8, Opus L1·L2)**: 내장 `handoff.schema.json`과 collect 검증기는 §8.3 그대로다 — `{schema: 1, binding{invocation, attempt, spec_rev, plan_rev, sha}, objective, non_goals[], decisions[]{text, status: accepted|rejected|superseded}(≤32, text ≤ 512 B), remaining_criteria[], blockers[], evidence_refs[]{type, sha256}(≤8), uncommitted_diff_digest|null, final?}`, 상한 16 KiB, unknown field 거부. 비밀 검사는 원문과 파싱 뒤 모든 문자열 값에 한다. `binding`이 현재 `(활성 invocation, 최신 attempt, spec rev, plan rev, 최신 tree sha)`와 다르면 `handoff.written{valid: false, reason: stale_binding}`이고 render에 들어가지 않는다. render 발췌 = `objective`·`remaining_criteria`·`accepted` 결정. 최신 유효 `handoff.written`의 사본이 없거나 `sha256`과 다르거나 읽을 수 없으면 발췌가 조용히 빠지지 않고 S5에 고정 줄 `handoff unavailable (<missing|changed|unreadable>) — attempt <n>'s notes are not carried`가 들어간다(내용은 싣지 않음; reviewer `worker notes unavailable`와 같은 꼴, #111 P4). render 바이트 계약은 `two-layer/7`(P1 data 규칙에 `<plan-scope …>` 추가) **(2026-11-12 정정: 현재는 `two-layer/8` — `refactor@1`의 contract rework render가 `Rework reasons`에 contract 줄과 HEAD 실패 receipt를 싣는다, `proposals/refactor-contract-graph.md`)**.
 - **replay(Opus L3)**: `edge.taken` 비교는 `(from, key, to, class, invocation, to_invocation)`이다. `inputs`는 감사 기록이며 판정 입력은 ledger 자체라 비교하지 않는다(같은 ledger면 같은 inputs가 나온다).
 - **wall time(Opus L4)**: `elapsed_wall`은 `status` 투영뿐이며 1a에 wall-time 상한 키는 없다(`next()`는 ts를 읽지 않는다, INV-1).
 - **token gate(Opus L5)**: `tests/golden/render/baseline.json`의 base는 render 형식을 바꾸는 PR이 그 PR의 코퍼스로 다시 잰다. 형식이 같은 PR은 base를 고치지 않고 ≤ 1.05배만 통과한다.
 - **guard 이름(Opus L6)**: §10.3이 지명한 `test_builtin_graphs_pass_their_own_validator`를 pytest guard로 둔다.
-- **2026-10-28 PR #25 리뷰(Codex P1·P1·P2)**: (i) `done_unmet`은 재평가형(INV-9)이다 — done invocation 진입 뒤 깨끗한 새 commit tree(`(sha, tree_hash)`가 진입 시 tree와 다름)가 기록되면 done은 kind 고정 `stale` 키로 그 run의 마지막 run-scope verify invocation 경로에 rework로 돌아간다(`edge.taken{key: stale, class: rework}`, 그래프 선언이 아닌 kind 규칙이라 V06 "done은 출구 없음"·`digest_expanded`는 그대로, round는 verify `fail` rework 엣지의 collector로 센다). 같은 tree의 재평가와 dirty tree는 `done_unmet` 그대로다. (ii) 자동 attempt 회전(rework·재시도로 agent_step 재진입)은 소유를 열지 않는다(INV-7) — 제어기가 새 `attempt.reserved`와 같은 lock 구간에서 직전 attempt owner의 binding을 새 attempt·nonce로 잇고, bind hook은 직전 attempt에 owner가 있는 비take-over attempt의 첫 binder를 그 owner 세션으로만 허용한다(소유 이전은 `--take-over`뿐). (iii) 노드에 붙은 스킬의 bundle 사본(`bundle/skill-<name>.md`)은 bundle 구성원이다 — 없거나 읽을 수 없거나 pin `sha256`과 다르면 `bundle.observed{missing|mismatch}` + `blocked(bundle_invalid)`, render는 빈 본문으로 만들지 않는다.
+- **2026-10-28 PR #25 리뷰(Codex P1·P1·P2)**: (i) `done_unmet`은 재평가형(INV-9)이다 — done invocation 진입 뒤 깨끗한 새 commit tree(`(sha, tree_hash)`가 진입 시 tree와 다름)가 기록되면 done은 kind 고정 `stale` 키로 그 run의 마지막 run-scope verify invocation 경로에 rework로 돌아간다(2026-11-22 NB1 #173 개정: 복귀 대상은 아래 `G_fresh(pr)` 항의 가장 앞선 노드다)(`edge.taken{key: stale, class: rework}`, 그래프 선언이 아닌 kind 규칙이라 V06 "done은 출구 없음"·`digest_expanded`는 그대로, round는 verify `fail` rework 엣지의 collector로 센다). 같은 tree의 재평가와 dirty tree는 `done_unmet` 그대로다. (ii) 자동 attempt 회전(rework·재시도로 agent_step 재진입)은 소유를 열지 않는다(INV-7) — 제어기가 새 `attempt.reserved`와 같은 lock 구간에서 직전 attempt owner의 binding을 새 attempt·nonce로 잇고, bind hook은 직전 attempt에 owner가 있는 비take-over attempt의 첫 binder를 그 owner 세션으로만 허용한다(소유 이전은 `--take-over`뿐). (iii) 노드에 붙은 스킬의 bundle 사본(`bundle/skill-<name>.md`)은 bundle 구성원이다 — 없거나 읽을 수 없거나 pin `sha256`과 다르면 `bundle.observed{missing|mismatch}` + `blocked(bundle_invalid)`, render는 빈 본문으로 만들지 않는다.
+- **2026-11-22 NB1(#173) — 새 commit 재진입은 `G_fresh(pr)`를 처음부터 다시 지난다**: (i) `G_fresh(pr) = {test_first, contract, verify}`(run scope kind, `disposition: pr`의 `done` 기준). 이 셋은 HEAD sha에 결속된 긍정 증거가 있어야 그 sha의 review·done이 성립한다 — `test_first`: `evidence.test_first.green.sha == HEAD` ∧ (`kind == repair` ∨ `red` 기록), `contract`: `evidence.contract.head.sha == HEAD` ∧ `broken` 비어 있음, `verify`: affected stack 전부가 `(sha, tree_hash)`에 `green`. (ii) **복귀 대상**: `done(pr).stale`과 `review.stale`은 둘 다 `dom[done]`(§10.5 `dominators`, 선언 간선만)에 있는 `G_fresh(pr)` run-scope 노드 중 **가장 앞선 노드**(지배 집합이 가장 작은 노드)로 돌아간다: `core-stage1@1` → `verify`, `bugfix@1` → `test_first`, `refactor@1` → `contract`(`orchestrate@1`은 `verify_run`). 고정 `Kind::Verify` 복귀는 폐기한다. `done(report).stale → findings`는 그대로다. (iii) **`done_step`**: `tree_seq > inv.entered`인 새 tree에 더해, `dom[done]`의 `G_fresh(pr)` 노드 어느 하나라도 최신 HEAD sha의 긍정 증거가 없으면 `tree_seq < inv.entered`(review·spec_check 도중 commit이 왔고 done이 그 뒤에 진입)여도 `stale`을 낸다 — `done_report_step`의 findings 부재 규칙과 같은 모양이며, `blocked(done_unmet)`로 두면 아무도 그 증거를 다시 만들지 않아 영구 교착이다. integrity flag(`test_deleted`·`skip_added`·`assert_weakened`·`runner_tampered`·`composition_changed`·`team_pin_changed`·`verification_target_changed`)·리뷰 2+·spec/plan rev·결정 전제는 그대로 `done_unmet`이다. (iv) **`review.stale`(합성 런타임 간선)**: review 중 새 clean commit이 와서 review를 지배하는 `test_first`·`contract`의 증거가 새 sha에 없으면 `request-changes`가 아니라 `edge.taken{key: stale, class: rework}`로 (ii)의 노드에 돌아간다. `collector`·`round`가 없어 `policy.review_rounds_max`를 쓰지 않고(worker 재실행 없음), 그래프 선언 간선이 아니라 kind 규칙이므로 `digest_expanded`(`core-stage1@1` 골든 포함)는 그대로다. review를 지배하는 `G_fresh(pr)`가 `verify`뿐이면 복귀 대상이 verify와 같으므로 기존 인라인 `Decision::Verify`를 유지한다. `done(pr).stale`의 round는 이전처럼 복귀 노드 rework 간선의 collector(`work`)로 센다.
 - **남은 한계**: integrity diff 규칙은 문자열 표지 기반이라 우회 가능한 모양이 있다(review 각도로 보강, §9 잔여 `[추정]`); `test_first` probe(`red_candidate` 힌트·`max_red_probes`)는 위 이관대로 미배선이다.
 
 ### 32.x — PR 12(`feat/1-review-landlock`) 구현 확정
@@ -2612,7 +2613,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 
 **제출 관측(2026-10-28 재검토)**: 채널 제출 단계의 증거는 별도 레코드 `render.submitted{invocation, attempt, channel ∈ RenderChannel{argv, session_render, continue_context, stdout_path}, bytes, sha256, generation|null, line}`(`line` = ws spool `.agent-flow-scratch/renders.jsonl`의 줄 번호 — 수집 watermark)이다. 1a Claude bind hook과 3단계 launcher가 **자기 출력 바이트**에 대해, 그 출력 쓰기(stdout write + flush)가 성공한 **뒤에만** spool에 쓰고 `continue`가 수집해 fact로 만든다(hook은 fact를 만들지 않는다는 §8.3 규칙 그대로이고, `render.emitted`보다 뒤에 온다 — 산출 기록이 전달에 앞서는 구조이므로 라벨 값을 고쳐서 해결하지 않는다). `sha256`은 제출한 render 바이트의 digest라 `render.emitted.render_digest`와 비교할 수 있다. `status` 카드·`af skill list --node --run`의 등급 표시는 **최신 `render.submitted`의 투영**이고, 없으면 `submitted: none`을 함께 표시한다. 압축 뒤 유지는 등급이 아니라 별도 표시 `retention: observed|unknown`이다 — 현재 context 세대(§33.2(1))에서 제출 관측이 있으면 `observed`, 그 밖은 전부 `unknown`이며 등급·`retention` 모두 `next()` 입력이 아니다. `Delivery` enum에 네 번째 값을 넣지 않는다(AGENTS.md·guard `test_render_output_is_host_independent_and_delivery_grade_is_host_dependent` 불변).
 
-별도 ‘읽음 상태’ 원장이나 두 번째 상태 권위는 만들지 않는다. 관측값은 제어기가 기존 단일 writer·spool 수집 계약으로 기록/투영하며, raw transcript·비밀·원문 요청 전체의 운영 원장 복사를 요구하지 않는다. `next()`가 host API·환경·시계를 조회하거나 관측되지 않은 이해 상태를 입력받는 경로는 없다.
+별도 ‘읽음 상태’ 원장이나 두 번째 상태 권위는 만들지 않는다. 관측값은 제어기가 기존 단일 writer·spool 수집 계약으로 기록/투영하며, raw transcript·비밀·원문 요청 전체의 운영 원장 복사를 요구하지 않는다. `next()`가 host API·환경·시계를 조회하거나 관측되지 않은 이해 상태를 입력받는 경로는 없다. **진단 사건과의 경계(Core #178 / 178-0, §37)**: 훅 실행·미실행·정상 제외와 채널 쓰기(stdout + `renders.jsonl`)·원장 수거(`render.submitted`)·모델 수신 사이의 진단 사건 계약과 증거 분류는 §37을 따른다 — 채널 쓰기와 `render.submitted` 수거는 모델 수신의 증거가 아니며, 진단 사건 또한 전달 등급을 올리거나 `next()` 입력이 되지 않는다.
 
 ### 33.2 압축·재개 뒤 복구해야 하는 최소 컨텍스트
 
@@ -2875,3 +2876,591 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 3. 동료나 사용자가 연동을 요청한다.
 
 **구조 수용 여부**(상위 + 특화 하위 에이전트 구조 중 일부를 받아들일지)는 고장 넷을 두 시스템에서 실제로 돌린 뒤, 사전에 정한 규칙으로 정한다. 받아들이더라도 원칙(제어기가 `next(ledger)`로 결정, 증거 기반 완료, 재현 가능한 결정)을 약하게 하는 조각은 받아들이지 않는다.
+
+---
+
+## 37. 훅·지시 전달·상태 전이 진단 사건 계약 v1 (Core #178 / 178-0 R20)
+
+**상태: Core #178 단계 178-0 사건 계약 정본.** (구현 전제이며 완료를 뜻하지 않음. 178-1 Rust 구현 및 검증 시험은 M0 통합 변경이 `main`에 병합된 뒤 차단 해소되어 착수한다).
+
+본 절은 에이전트 도구 실행 후 훅(`af hook`)의 호출 여부, 렌더 및 attempt 토큰 지시 전달 단계, 그리고 제어기 상태 전이의 비가시성을 해소하기 위한 진단 사건 계약(Diagnostic Event Contract v1)을 정의한다. 진단 시스템은 Core의 기본 설계 원칙(INV-1..INV-9, 단일 writer, 상태 변경은 `af` 동사만 수행, §33.1 비수신 명시 및 전달 등급 비승격)을 엄격히 준수하며, 운영 경로와 물리적·논리적으로 완전히 격리된다.
+
+훅이 실행되지 않은 경우(`confirmed_hook_not_invoked`)와 실행 증거가 없는 경우(`host_unobserved` / `record_lost`)를 구별하고, 훅 진입·정상 제외(`pending_render`), 인프라/환경 실패(`hook_error`), 채널 준비·쓰기(`render_prepared` → `render_handed_stdout_failed` / `stdout_flushed_spool_append_failed`), 원장 수거 대기(`submitted_uncollected`), 수거 건너뜀/거절(`collection_skipped` / `collection_rejected`), 원장 수거 완료(`collected_to_ledger`), 모델 수신(conformance/transcript 관측)을 서로 다른 사건 단계로 엄밀히 분리한다. 정상 종료하지 못한 미완료 run도 정해진 전체 상한 안에서 최초 관측과 최종 관측(Head + Tail)을 조사할 수 있도록 보존한다.
+
+### 37.1 단일 v1 레코드 스키마 (`schema: 1`) 및 런타임 메타데이터
+
+모든 진단 사건(훅 실행 진단, 제어기 수거 진단, 상태 전이 진단, 저장소 갭 마커)은 일관된 유효성 검증 및 단일 파서 역직렬화를 위해 **동일한 단일 v1 정규 JSON 라인 스키마**를 공유한다. 비훅 사건이나 해당 없는 필드는 임의의 키 생략 대신 명시적 정규화 규칙(`"none"` 또는 `null`)에 따라 직렬화된다.
+
+#### 1. 단일 v1 정규 레코드 스키마 예시 (`bind()` 락 내 중간 서브에이전트 통과 `hook.rs:740` 기준: 중간 사건이므로 `metrics.normal_denominator: 0` 고정; 이어지는 디스패처 `hook.rs:1932` → `pending_render()` 종결 `subagent_call` `hook.rs:1016`은 원장 미조회로 `ledger_read_state: "not_attempted"`, `ledger_snapshot: null`과 함께 단일 종결 `normal_denominator: 1`을 기록)
+```json
+{
+  "schema": 1,
+  "event_seq": 104,
+  "parent_seq": 103,
+  "parent_stream": "runs/019352e4-1234-789a-bcde-f0123456789a",
+  "correlation_key": "c5d1a8e0-1122-4334-8556-9aabbccddeef",
+  "hook_invocation_id": "c5d1a8e0-1122-4334-8556-9aabbccddeef",
+  "ts": "2026-11-22T03:24:14.123456789Z",
+  "monotonic_ns": 451238910,
+  "run_alias": "019352e4-1234-789a-bcde-f0123456789a",
+  "task": "t1",
+  "attempt": 1,
+  "invocation": "inv-001",
+  "host_session_id": "session-xyz",
+  "session_generation": 2,
+  "hook_name": "bind-host-worktree",
+  "event_kind": "post_tool",
+  "fact_kind": null,
+  "spool_line": null,
+  "verdict_category": "normal_excluded",
+  "reason_code": "subagent_call",
+  "runtime": {
+    "binary_path": "/path/to/bin/af",
+    "binary_version": "2.10.16",
+    "binary_sha256": "42d85f3900000000000000000000000000000000000000000000000000000000",
+    "binary_digest_source": "verified_kit",
+    "host_kind": "claude",
+    "host_version": null,
+    "outcome": "Allow",
+    "exit_code": 0
+  },
+  "ledger_read_state": "loaded",
+  "ledger_read_error": null,
+  "ledger_snapshot": {
+    "seq": 42,
+    "hash": "a1b2c3d4e5f60000000000000000000000000000000000000000000000000000",
+    "read_source": "dir_fresh_locked",
+    "consumed_by": null
+  },
+  "state_diagnosis": null,
+  "metrics": {
+    "normal_denominator": 0,
+    "lost_count": 0,
+    "lost_count_unknown": false,
+    "dropped_count": 0,
+    "dropped_count_unknown": false,
+    "error_count": 0,
+    "gap_range": null
+  }
+}
+```
+
+#### 2. 상관 관계 및 식별 필드 규칙
+- `event_seq` (u64): 스트림 단위로 1부터 단조 증가하는 사건 순번.
+  - 런 결속 스트림(`<common>/agent-flow/diagnostics/runs/<run>/events.jsonl`): 런 범위에서 1..N으로 단조 증가.
+  - 런 미결속 스트림(`<common>/agent-flow/diagnostics/unassociated.jsonl`): 전역 범위에서 1..M으로 단조 증가.
+- `parent_seq` (Option<u64>), `parent_stream` (Option<String>), `correlation_key` (String), `hook_invocation_id` (Option<String>):
+  - **엄격한 동일 훅 호출 인과 검증 규칙**:
+    - `hook_invocation_id` (Option<String>): 훅 프로세스 기동 시점에 CSPRNG로부터 발급된 엄격한 RFC 4122 UUIDv4 문자열. (비훅 사건은 명시적 `null`).
+    - `parent_seq`는 파일 스트림상 직전 줄의 번호를 기계적으로 복사하지 않으며, **오직 동일한 `hook_invocation_id`를 갖는 단일 훅 호출 프로세스 내부에서 명시적인 단계적 선후 인과 관계가 존재하는 경우에만** 직전 단계의 `event_seq`를 기록한다 (예: 동일 훅 호출 내에서 `render_prepared` -> `render_handed`). 작업 노드의 `invocation`과 무관하게, `hook_invocation_id`가 서로 다른 호출이나 병렬 호출 사이에서는 스트림 파일상 인접하더라도 반드시 `null`로 기록하여 거짓 인과 연결을 원천 배제한다.
+  - 미결속 상태의 훅 호출이 바인딩을 성공시켜 해당 런의 첫 사건을 생성할 때, `parent_stream: "unassociated"`, `parent_seq: 42`로 명시적 인과 링크를 연결한다.
+  - **CSPRNG 기반 충돌 방지 및 비밀 누출 원천 배제 상관 키 (RFC 4122 UUIDv4)**:
+    - 상관 키(`correlation_key`)는 프로세스 기동 시점에 암호학적으로 안전한 난수 생성기(CSPRNG)로부터 발급된 **엄격한 RFC 4122 UUIDv4 문자열**로 작성된다 (예: `"c5d1a8e0-1122-4334-8556-9aabbccddeef"`).
+    - 재부팅 후 OS PID가 재사용되거나 단조 시계가 재시작되는 환경에서도 스트림 내 상관 키 충돌 확률이 극히 낮음(negligible probability)을 보장한다.
+    - 원시 세션 ID나 호스트 자격증명 문자열을 상관 키 조합에 일절 포함하지 않음으로써 비밀 누출 위험을 근본적으로 차단한다.
+- `run_alias` (Option<String>): UUIDv7 run id 또는 null. run 결속 전 조기 종료 시 절대 임의의 run id를 날조하지 않고 `null`로 기록한다.
+- `task` (Option<String>), `attempt` (Option<u64>), `invocation` (Option<String>): 노드/작업 단위. 활성 노드 및 태스크 컨텍스트가 존재하는 경우 해당 값을 기록하며, 태스크 컨텍스트가 없거나 런 미결속 사건인 경우 명시적 `null`로 기록한다.
+- `host_session_id` (Option<String>): 호스트 페이로드가 전달한 세션 ID:
+  - 3단계 유효성 검증 및 마스킹 순서:
+    1. 길이 검사: UTF-8 유효성 필수, 최대 128바이트 상한 (128바이트 초과 시 즉시 잘라내고 `"[session_id:oversized]"` 마킹).
+    2. 형식 검증: 세션 식별자 허용 문자 집합(`[a-zA-Z0-9_\-\.:/]+`) 검증 (허용되지 않는 제어문자/특수문자 포함 시 `"[session_id:malformed]"` 치환).
+    3. 자격 증명 검사: `af_core::secret::secret_shaped()` 통과 시 원문 유지, 비밀 형태인 경우 `"[session_id:secret_shaped]"` 마스킹.
+- `session_generation` (Option<u64>): 호스트 세션 컨텍스트 세대.
+- `hook_name` (String): 호출된 훅 서브커맨드 이름. 비훅(non-hook) 사건은 `"none"`으로 인코딩.
+- `event_kind` (String): 호스트 이벤트 정규화 종류. 비훅(non-hook) 사건은 `"none"`으로 인코딩.
+- `fact_kind` (Option<String>): **제어기 수집기(`interp.rs`) 사건 전용** (`"common"`, `"session.compacting"`, `"session.generation"`, `"render.submitted"`). 훅 사건(훅 내부의 `pending_ledger_collection` 포함) 및 상태 전이 사건에서는 반드시 명시적 `null`.
+- `spool_line` (Option<u64>): **제어기 수집기(`interp.rs`) 사건 전용** (`renders.jsonl` 파일 내 0-기반 줄 순번). 비수집기 사건(훅 내부의 `pending_ledger_collection` 포함) 및 파일 부재/읽기 실패 시에는 반드시 명시적 `null` (0과 구분).
+- `verdict_category` (String): 닫힌 enum (`normal_excluded`, `observed`, `confirmed_hook_not_invoked`, `host_unobserved`, `submitted_uncollected`, `collection_skipped`, `collection_rejected`, `record_lost`, `hook_error`).
+- `reason_code` (String): §37.2의 닫힌 enum 사유 코드.
+
+#### 3. 런타임 메타데이터 (`runtime`) 및 실행 바이너리 증명
+- `binary_path`: Option<String>. 사건을 실제로 처리한 실행 파일의 절대 경로. `self_exe_resolved()` 실패 시 임의 경로를 날조하지 않고 명시적 `null`을 기록한다. (작업공간 외부 실행이나 Git 저장소 무결성 손상 등으로 repo의 git common dir를 확인할 수 없는 경우, 런 미결속 진단은 프로세스 로컬에서 페일오픈(process-local fail-open, 0 stdout/exit 영향) 처리하거나 common dir 복구 시 unassociated 카운터로 산입된다).
+- `binary_version`: 실행 바이너리 버전 문자열.
+- `binary_sha256`: 실행 바이너리 SHA256 해시 (증명 불가 시 `null`).
+- `binary_digest_source`: 다이제스트 출처 닫힌 enum:
+  - **OS 인증 자체 메모리 이미지 기술자(OS-authenticated self-image fd)**: Linux의 `/proc/self/exe`(심볼릭 링크 경로가 아닌 프로세스 자신의 열린 fd 기준) 또는 macOS의 프로세스 자체 이미지 vnode 동일성이 입증된 기술자로부터 읽은 바이트만을 기준으로 한다.
+  - **`current_exe()` 경로 재독출 절대 금지**: `current_exe()` 경로를 사용자 공간에서 단순히 다시 open하는 방식은 프로세스 기동 후 디스크 상에서 바이너리가 교체/이동된 경우 실행 중인 바이너리가 아닌 교체된 파일의 해시를 측정하는 심각한 보안/진단 왜곡(TOCTOU)을 유발하므로 절대 허용되지 않는다.
+  - `verified_kit`: OS 인증 이미지 바이트 다이제스트가 읽을 수 있는 `KitRecord`의 `sha256`과 정확히 일치함이 입증된 경우.
+  - `kit_digest_mismatch`: OS 인증 이미지 바이트 다이제스트를 측정하였으나, 읽을 수 있는 `KitRecord`의 `sha256`과 불일치하는 경우 (`binary_sha256`에는 실제 측정된 다이제스트 기록).
+  - `measured`: `KitRecord`가 부재하거나 읽을 수 없으나 OS 인증 자체 이미지 바이트로부터 직접 SHA256을 측정한 경우.
+  - `unavailable`: OS 인증 이미지 기술자 접근이 불가능하거나 플랫폼 제약으로 실행 중인 메모리 바이너리와 파일의 동일성을 입증할 수 없는 경우. (이 경우 `binary_sha256`은 임의의 추정값을 날조하지 않고 명시적 `null`을 기록한다).
+- `host_kind`: `claude`, `codex`, `omp`, `pi`, `generic`, `unknown`.
+- `host_version`: Option<String>. 현재 호스트 정규화 구현상 어댑터가 버전을 추출하지 않는 경우 **명시적 `null` (부재)**을 기록한다. 페이로드에 명시된 버전이 있는 경우 (1) UTF-8 64바이트 상한, (2) 인쇄 가능 ASCII(`0x20..=0x7E`) 정규화, (3) `secret_shaped()` 마스킹(`"[host_version:masked]"`) 순서로 처리한다.
+- `outcome`: `Verdict` 9종 enum PascalCase (`Allow`, `Block`, `JudgeError`, `BindFailed`, `LeaderChanged`, `Context`, `Notice`, `StopBlock`, `StopNote`). 비훅 사건은 `null`.
+- `exit_code`: Option<u8> (0, 2 등). 비훅 사건은 `null`.
+- `monotonic_ns`: Option<u64>. 훅 사건은 훅 실행 소요 시간(`duration_ns`), 제어기/수집기/상태 판정 사건은 해당 작업 단조 소요 시간. 단조 시계 측정이 불필요하거나 지원되지 않는 비훅 사건은 명시적 `null`.
+
+#### 4. 훅 원장 읽기 상태 및 스냅샷 (`ledger_read_state`, `ledger_snapshot`)
+- **스냅샷 모순 해소 및 다중 스냅샷 귀속 구조**:
+  - `ledger_read_state` (String): 최상위 필드로 원장 읽기 시도 및 결과를 명시하는 닫힌 enum (`"loaded" | "not_attempted" | "io_failed" | "parse_failed"`).
+  - `ledger_read_error` (Option<Object>): `io_failed` 또는 `parse_failed` 발생 시의 구조화된 오류 객체 (정상 로드 또는 미시도 시 `null`):
+    - **원장 입력 텍스트 인용 금지 (비밀 비저장 불변식)**: 파서가 오류 메시지에 인용하는 원장 텍스트 원문(`detail`, invocation 등)은 절대 포함하지 않으며, **닫힌 구조화 오류 코드와 1-기반 줄 번호 및 스키마 번호만으로 구성**된다:
+      ```json
+      {
+        "code": "io_error" | "empty_ledger" | "blank_line" | "corrupt_json" | "non_canonical" | "schema_ahead" | "non_contiguous_seq" | "prev_hash_mismatch" | "hash_mismatch" | "unsupported_schema" | "wrong_run" | "missing_genesis" | "oversized_ledger",
+        "line": null,
+        "schema_found": null
+      }
+      ```
+      - **실제 코드 검사 순서 및 크기 제한 적용 범위 (`hook.rs:106`, `store.rs:258`, `af-core/src/ledger.rs:51-220` `ReadError`)**:
+        - `world_loaded` 경로(`hook.rs:106`)는 크기 검사(`m.len() > MAX_LEDGER_BYTES`, 16 MiB)에서 초과가 확인되면 **`RunDir::open()`과 `read_ledger()`를 건너뛰고** `"oversized_ledger"`로 축약한다. 반면 락 아래 fresh 읽기(`hook.rs:717`)에는 동일한 사전 16 MiB 크기 검사가 적용되지 않는다.
+        - 원장 파일이 존재하지 않는 경우 `read_ledger()`(`store.rs:258`)는 `Ok(Vec::new())`를 반환하므로 파서로 진입해 `"empty_ledger"`(`line: 1`)로 이어진다.
+        - `RunDir::open()` 실패도 I/O 실패 분류(`"io_error"`)에 포함된다.
+      - 파서 및 호출자 검사 순서별 1:1 오류 매핑:
+        1. `world_loaded` 사전 크기 검사에서 전체 파일 16 MiB 초과 (`m.len() > MAX_LEDGER_BYTES`, `hook.rs:106`; `RunDir::open()`/`read_ledger()` 미호출) -> `"oversized_ledger"` (`line: null`, `schema_found: null`)
+        2. `RunDir::open()` 실패 또는 전체 파일 디스크 읽기 I/O 실패 (`RunDir::read_ledger()` Err) -> `"io_error"` (`line: null`, `schema_found: null`)
+        3. 0 바이트 빈 파일 (`bytes.is_empty()`, 파일 부재 시 `read_ledger()`가 `Ok(Vec::new())` 반환하는 경우 포함) -> `"empty_ledger"` (`line: 1` [파서 명시 반환], `schema_found: null`)
+        4. 마지막 줄 개행(LF) 누락 (`!rest.is_empty()` 상태에서 `\n` 미발견) -> `"non_canonical"` (`line: line`, `schema_found: null`)
+        5. 바이트 길이 0인 빈 줄 (`bytes.is_empty()`, LF 연속) -> `"blank_line"` (`line: line`, `schema_found: null`)
+        6. 공백만 있는 줄(`"   "` 등) 또는 유효하지 않은 JSON 바이트 -> `"corrupt_json"` (`line: line`, `schema_found: null`)
+        7. 최상위 JSON 값이 객체가 아님 (`!Value::is_object()`) -> `"corrupt_json"` (`line: line`, `schema_found: null`)
+        8. envelope 역직렬화 전 미래 스키마 버전 감지 (`schema > 1`) -> `"schema_ahead"` (`line: line`, `schema_found: Some(schema)`)
+        9. 정규 바이트 불일치 (`canonical(&value) != bytes`) -> `"non_canonical"` (`line: line`, `schema_found: object.get("schema").and_then(Value::as_u64)`)
+        10. 순번 불연속 (`seq != records.len() + 1`) -> `"non_contiguous_seq"` (`line: line`, `schema_found: object.get("schema").and_then(Value::as_u64)`)
+        11. 직전 해시 불일치 (`prev_hash != tail_hash`) -> `"prev_hash_mismatch"` (`line: line`, `schema_found: object.get("schema").and_then(Value::as_u64)`)
+        12. 레코드 해시 불일치 (`hash != record_hash`) -> `"hash_mismatch"` (`line: line`, `schema_found: object.get("schema").and_then(Value::as_u64)`)
+        13. `object.get("schema").and_then(Value::as_u64)` 추출 기준에서 스키마 키 부재, `null`, 음수(`-1` 등 `as_u64() == None`), 비정수 타입, 또는 미지원 구버전(`schema == 0`) -> `"unsupported_schema"` (`line: line`, `schema_found: object.get("schema").and_then(Value::as_u64)` — 즉 `-1`·부재·`null`·비정수 시 `null`, `0` 시 `0`)
+        14. envelope 필드 누락/역직렬화 오류 -> `"corrupt_json"` (`line: line`, `schema_found: 1`)
+        15. 다른 런 ID 레코드 혼입 (`envelope.run != run`) -> `"wrong_run"` (`line: line`, `schema_found: 1`)
+        16. 첫 번째 레코드가 `run.created`가 아님 (`first && kind != "run.created"`) -> `"missing_genesis"` (`line: line`, `schema_found: 1`)
+        17. 첫 번째 이후의 `run.created` 재등장 (`!first && kind == "run.created"`) -> `"corrupt_json"` (`line: line`, `schema_found: 1`)
+        18. payload 역직렬화 오류 또는 선행 진입 없는 render invocation 참조 -> `"corrupt_json"` (`line: line`, `schema_found: 1`)
+      - `line`: 오류가 발생한 1-기반 줄 번호 (`Option<u64>`). 줄 단위 파싱 전 I/O 및 16MiB 초과는 명시적 `null`, 빈 원장은 `1`.
+      - `schema_found`: envelope 파싱에서 발견된 정수형 스키마 버전 (`Option<u64>`, `schema_ahead` 포함 유효한 정수형 스키마 발견 시 해당 정수값, 스키마 키 부재·null·비정수 시 `null`).
+  - `ledger_snapshot` (Option<Object>):
+    - `ledger_read_state == "loaded"`인 경우에만 유효한 객체를 가지며, 원장 읽기를 시도하지 않았거나(`not_attempted`) 읽기/파싱에 실패한(`io_failed`, `parse_failed`) 경우에는 **명시적 `null`**을 기록한다.
+    - `seq` (u64), `hash` (String): 실제로 읽은 원장의 최종 순번 및 체크섬 해시.
+    - `read_source` (String): 닫힌 enum (`world_loaded`, `dir_fresh_locked`, `dir_re_read`).
+    - `consumed_by` (Option<String>): `read_source == "world_loaded"`인 경우 스냅샷을 소비한 실제 판정 분기 (11종 전수 열거):
+      `"guard_host_worktree" | "bind_direct" | "wrapped_bind" | "pending_render" | "worktree_tripwire" | "session_render" | "session_compacting" | "stop_gate" | "prompt_context" | "spool_command_run" | "spool_read"`.
+    - **동일 훅 호출 내 다중 스냅샷 사건별 귀속 규칙 (`hook.rs:607, 642, 677, 709, 740, 1015, 1930`)**:
+      - 직접 결속 `bind()` 호출은 원장 검사 전 조기 종료 분기(비PostTool, 비Command, exit_code ≠ 0, 비라이프사이클 명령 등)에서 원장을 전혀 읽지 않고 `Allow`를 반환하므로 이 조기 단계에서는 `ledger_snapshot: null`이다.
+      - 라이프사이클 명령이 매칭(`hook.rs:642`)된 뒤에도 대상 원장을 소비하기 전에 수행되는 사전 검증 분기(`bind_failed_no_session_id`, `bind_failed_receipt_mismatch`, `bind_failed_hook_integrity`)에서는 아직 원장을 읽지 않았으므로 **`ledger_snapshot: null`**을 기록한다.
+      - 락 획득 전 대상 런의 `world_loaded` 원장을 소비(`read_source: "world_loaded"`, `consumed_by: "bind_direct"`)하는 단계에서 `records: None`(I/O 실패, 파싱 손상, 16 MiB 초과)이면 유효한 `(seq, hash)`가 없으므로 **`ledger_snapshot: null`**을 기록하고, **유효한 원장(`records: Some(...)`)을 실제로 소비한 뒤 거절된 경우**(`bind_failed_run_ended`, `bind_failed_unallocated_ws`, `bind_failed_unregistered_ws`, `bind_failed_session_collision` 등)에만 자신이 소비한 `world_loaded` 스냅샷의 `(seq, hash)`를 기록한다.
+      - 락 획득 후 `dir.read_ledger()`로 최신 원장을 재독출(`read_source: "dir_fresh_locked"`)할 때도 `RunDir::open` 실패, 락 타임아웃, fresh 읽기 I/O 실패·파싱 손상 시에는 **`ledger_snapshot: null`**을 기록한다. 유효한 fresh 원장을 소비한 뒤 발생하는 거절(`bind_failed_fresh_run_ended`, 테이크오버·소유권·append 거절 등), **락 내 `bind()` 서브에이전트 통과(`hook.rs:740, 819`)**, 신규 결속(`bind_allowed_proceeds_to_render`), 및 직접 소유자 렌더 반환(`render_handed`) 사건은 자신이 실제로 소비한 `dir_fresh_locked`의 `(seq, hash)`를 기록한다.
+      - `bind()` 종료 후 디스패처가 후속 `pending_render()`를 실행할 때, `non_post_tool` 또는 종결 `subagent_call`(`hook.rs:1016`)로 조기 종료되는 경우 세션/원장을 조회하지 않으므로 **`ledger_snapshot: null`**이다. (즉 §37.1 1번 정규 예시의 `dir_fresh_locked` 스냅샷은 `bind()` 락 내 서브에이전트 분기 `hook.rs:740`에 해당하며, 후속 `pending_render()`의 종결 `subagent_call` 분기 `hook.rs:1016`은 `ledger_snapshot: null`·`ledger_read_state: "not_attempted"`를 기록한다).
+      - `pending_render()`가 결속 세션을 평가하여 렌더를 생성/제외하는 경우에만 초기 `World` 스냅샷(`read_source: "world_loaded"`, `consumed_by: "pending_render"`)의 `(seq, hash)`를 기록한다. (원장 미시도·I/O 실패·파싱 실패 시에는 예외 없이 `ledger_snapshot: null`).
+    - **다중 run 상태 검사 시 단일 `ledger_snapshot` 귀속 규칙**: `Session::Bound`인 경우 바인딩된 대상 런의 원장 `(seq, hash)`를 기록한다. 반면 `guard-host-worktree`와 같이 특정 세션에 결속되지 않고 여러 런/작업공간의 상태를 종합 검사하는 비결속 훅 판정의 경우 단일 런 원장으로 왜곡하지 않고 `ledger_snapshot: null`을 기록한다.
+
+#### 5. `binding::read_run()` / `not_live()` 후보별 평가 및 결정론적 전순서 최종 분류
+- `World::load()`는 `read_all()`을 통해 각 런의 `bindings.jsonl`을 `read_run()`으로 읽는다.
+- `read_run()`은 파일 부재나 I/O 실패 시 빈 벡터를 반환하고, 파싱 손상된 줄은 건너뛴다.
+- **소유권 `owner()` 최소 `seq` 원칙 (`binding.rs:283`) 및 라이브 선택 순서 (`hook.rs:264`)**:
+  - `owner()`는 동일한 `(run, ws, attempt)` 집합에서 **최소 `seq`(가장 이른 결속)**를 소유자로 선택한다. 따라서 같은 `(host, session_id)`라도 이미 `seq=1`이 소유자라면 동일 세션의 후속 `seq=2` 후보는 기존 소유자를 대체하지 못하고 `not_live()`에서 탈락한다.
+  - 실제 라이브 세션 선택(`hook.rs:264`)은 **`(run ASC, seq ASC)`** 순서로 평가하여 첫 번째로 `not_live() == None`인 `(host, session)` 일치 후보를 채택한다. 아래 단계 2의 **`(attempt DESC, seq DESC, run ASC)`** 정렬은 `Session::Unbound`로 확정된 뒤 미결속 탈락 사유(`reason_code`)를 결정론적으로 선택하는 데에만 적용된다.
+- **라이브 후보 최우선 및 실제 런타임 결과 분리 보존 불변식**:
+  바인딩 로그에 손상된 줄이 일부 존재하더라도, 유효하게 파싱된 후보 중 하나라도 `not_live() == None`을 만족하면 세션은 무조건 **`Session::Bound`**로 판정된다! 실제 훅은 `pending_render()`(또는 직접 `owner_context()`)를 정상 실행하여 실제 런타임 결과(`Context/0` 또는 `Allow/0`)를 반환한다. 진단 계층은 건너뛴 손상 줄에 대해 `metrics.error_count`를 가산하되, 훅 프로세스 자체가 오류 없이 정상 종결된 경우 **`normal_denominator: 1`을 충실히 부여**한다 (손상 줄 스킵이 라이브 세션의 정상 분모를 부당하게 0으로 덮어쓰지 않음).
+- **미결속 세션(`Session::Unbound`)의 결정론적 전순서 (Deterministic Total Ordering)**:
+  유효한 라이브 후보가 단 1건도 성립하지 않은 경우에 한하여, 다음 순서로 단일 판정 사유를 확정한다:
+  1. **단계 1 (저장소 / 인프라 전수 장애 최우선 귀속)**:
+     - 바인딩 로그 파일 전체 읽기 디스크 I/O가 실패했거나, 로그 내 **모든 줄이 파싱 손상되어 유효한 후보가 0건인 경우에 한하여 배타적으로**: `hook_error(bind_log_read_failed)` (`normal_denominator: 0`).
+     - (손상 줄과 정상 파싱된 stale 후보가 공존하는 혼합 로그의 경우 `bind_log_read_failed`로 분류하지 않으며, 아래 단계 2가 적용되어 정상 후보의 탈락 사유로 확정됨).
+     - 후보 중 어느 하나라도 대상 런의 원장이 16MiB 초과 또는 파싱 손상되어 `records: None`으로 축약된 경우: `hook_error(target_run_ledger_corrupted)`.
+     - 대상 런의 원장 읽기 디스크 I/O가 실패한 경우: `hook_error(target_run_ledger_io_failed)`.
+     - (이 경우 `pending_render`는 `Allow/0`으로 조기 종료되며, 진단은 `error_count`를 1 가산하고 `normal_denominator: 0`으로 정상 분모에서 완전히 배제함).
+  2. **단계 2 (혼합 로그 및 수명주기 정상 탈락 동률 해소 규칙)**:
+     - 정상 파싱된 후보가 1건 이상 존재하나 모든 후보가 `not_live()`에서 탈락 사유를 반환하는 경우 (손상 줄 스킵이 동반된 혼합 로그 포함):
+     - 건너뛴 손상 줄에 대해 `metrics.error_count`를 가산하고, 유효한 후보들을 **최신 시도 및 순번 순서, 복수 런 간 동률 시 런 ID 오름차순 (`(attempt DESC, seq DESC, run ASC)`)**으로 정렬하여 가장 최상위 후보의 탈락 사유를 최종 사유 코드로 귀속:
+       - `self.run(&b.run)`이 `None`인 경우 (`hook.rs:186`): `normal_excluded(unbound_run_missing)`.
+       - `!claim`: `normal_excluded(unbound_claim_lost)`.
+       - `ended(records)`: `normal_excluded(unbound_run_ended)`.
+       - `latest != attempt` or `nonce_digest` 불일치: `normal_excluded(unbound_stale_attempt)`.
+       - `owner != session_id || owner.seq != binding.seq` (`binding.rs:322`): `normal_excluded(unbound_ownership_lost)`.
+       - `allocated_ws.is_none()`: `normal_excluded(unbound_workspace_deallocated)`.
+       - `registration changed`: `normal_excluded(unbound_registration_changed)`.
+       - (이 경우 `pending_render`는 `outcome: Allow, exit_code: 0`을 반환하며, 종결 사건에 `normal_denominator: 1` 가산).
+  3. **단계 3 (순수 미바인딩 세션)**:
+     - 읽을 수 있는 모든 바인딩 로그에 해당 `(host, session_id)`에 매핑된 후보가 단 1건도 존재하지 않는 경우에만:
+       `normal_excluded(clean_unbound_session)` (`pending_render` 기준 `Allow/0`, `normal_denominator: 1`).
+  - **미결속 훅 종료 코드 범위 한정**: `Session::Unbound` 시 `Allow/0` 조기 종료 규칙은 **`pending_render`에 한정**된다. 워크트리 격리를 검사하는 가드 훅(`guard-host-worktree`)은 미결속 상태에서도 격리 위반 시 `Block/2`를 정상 반환할 수 있다 (`hook.rs:378`).
+
+- **정상 분모 단일 종결 사건 1회 고정 불변식**:
+  - `metrics.normal_denominator`: 훅 프로세스 호출당 정상 분모는 **오직 치명적 오류(`hook_error`) 없이 종결된 훅 호출의 단일 종결 판정 사건(terminal verdict event)에서만 정확히 1건 가산**된다 (`0` 또는 `1`).
+  - 중간 관측 사건(`render_prepared`), 제어기 수집기 사건, 상태 전이 사건, 저장소 갭 마커, 및 모든 `hook_error` 사건에서는 반드시 `0`으로 기록된다.
+
+### 37.2 사유 코드 & 판정·증거 분류 (1:1 코드 정합표)
+
+`crates/af-cli/src/hook.rs` 및 `crates/af-cli/src/interp.rs`의 실제 코드 분기와 1:1로 대응되는 진단 판정 범주 및 사유 코드 체계:
+
+#### 1. 훅 진입 및 공통 조기 종료 (Hook Entry & Top-Level Early Exits)
+| 판정 범주 | 사유 코드 | 대응 코드 경로 및 트리거 조건 | 기대 outcome | 호스트별 exit_code | 증거 및 주의사항 |
+|---|---|---|---|---|---|
+| `hook_error` | `payload_read_failed` | `hook.rs:1843` (`read_bounded` Err) | `Allow` | 0 | stdin 읽기 오류 (stderr 경고) |
+| `hook_error` | `unverified_installation` | `hook.rs:1850` (`self_installation()` None/Damaged) | `Allow` | 0 | 실행 바이너리 무결성 손상 (stderr 경고) |
+| `hook_error` | `unsupported_host_adapter` | `hook.rs:1860` (`!host.has_adapter()`) | `Allow` | 0 | 요청된 호스트 어댑터 부재 (현재 kit의 `KNOWN_HOSTS` 5종은 모두 `has_adapter() == true`임; `Host::Generic`은 `has_adapter() == true`이므로 어댑터 검사를 통과하여 가드 판정에 도달하며, 내부 `Block` 시 `decision_out()`에서 `silent()/0`으로 변환됨. 명시적 `--host generic`은 CLI 파서 `main.rs:272`에서 사전 거부됨) |
+| `hook_error` | `payload_oversized` | `hook.rs:1843`, `1864` (`read_bounded` Ok(Err(sha)) → `af_host::event::oversized`, `TooLarge`를 담은 `Unknown` 이벤트) | `Allow` | 0 | 페이로드 크기 상한 초과 거절. `hook.rs:1920`의 일반 `Unknown` 이벤트 처리보다 우선 분류됨 |
+| `hook_error` | `payload_normalization_failed` | `hook.rs:1866` (`normalize` None) | `Allow` | 0 | `HostEvent` 정규화 실패 |
+| `hook_error` | `unregistered_host` | `hook.rs:1873-1885` (`host_flag.is_some()` ∧ `matched.is_none()`) | `Allow` (또는 가드 판정) | 0 (가드 위반 시 2) | **명시적 `--host` 플래그 호출(`host_flag.is_some()`, `hook.rs:1873`)에서만** 등록 호스트 일치를 검사한다. 미등록 `--host` 호출 시 비가드 훅은 `InvalidJson`, `Unknown`(TooLarge 포함), `World::load` 전에 즉시 `Allow/0` 종료(`nothing recorded`); **단 `guard-host-worktree`와 `guard-protected-branch`는 미등록 `--host`여도 요청된 `--host` 어댑터로 판정을 계속 실행** (가드 위반 시 요청된 어댑터의 `PreTool` `Block`은 exit 2 + stderr; 명시적 `--host generic`은 CLI 파서 `main.rs:272`에서 거부되므로 `matched.is_none()`에 도달하지 않음). 반면 `--host` 플래그 없이(`host_flag.is_none()`) Claude 미등록 설치 등에서 유효한 `Generic` `pre_tool` 입력이 들어오면 `Host::Generic`은 `has_adapter() == true`이므로 1860행에서 조기 종료하지 않고 가드 판정에 도달하며, 내부 `Block`이 `decision_out()`[`af-host/src/decision.rs:127`]에서 빈 출력·exit 0으로 변환된다 |
+| `hook_error` | `invalid_payload_json` | `hook.rs:1886-1897` (`InvalidJson \| NotAnObject`) | `Allow` | 0 | 유효하지 않은 JSON 객체 (stderr 경고) |
+| `hook_error` | `unknown_event_kind` | `hook.rs:1920` (`EventKind::Unknown`) | `Allow` | 0 | 미매핑 이벤트 통과 (`TooLarge` 초과 페이로드가 아닌 일반 미인지 이벤트) |
+| `hook_error` | `world_load_failed` | `hook.rs:1923` (`World::load` Err) | `Allow` | 0 | kit 환경 및 원장 로드 실패 (stderr 경고) |
+| `hook_error` | `hook_spawn_failed` | 호스트 감사 로그상 훅 바이너리 execve/스폰 실패 확인 | `null` | `null` | 호스트 도구 완료 transcript와 대조되는 스폰 단계 인프라 장애 귀속 |
+
+#### 2. 바인딩 및 래핑 라이프사이클 (`bind-host-worktree`)
+| 판정 범주 | 사유 코드 | 대응 코드 경로 및 트리거 조건 | 기대 outcome | 호스트별 exit_code | 증거 및 주의사항 |
+|---|---|---|---|---|---|
+| `observed` | `bind_allowed_proceeds_to_render` | `hook.rs:1932-1935` (`bind()` 성공 반환) | 직접 `Context` 또는 `Allow` | 0 | `bind()` 자체는 성공 시 `Allow`를 반환하며 **모든** `Allow`는 즉시 `pending_render()`를 실행함. 신규 결속 성공 시 `owner_context()`(`hook.rs:1932`)가 직접 `Context/0`을 반환할 수 있으며, 이 직접 반환 경로도 `render_handed`로 귀속됨 |
+| `hook_error` | `wrapped_lifecycle_refused` | `hook.rs:558-574` (`wrapped_lifecycle` unbound) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 파이프/리디렉션 래핑 라이프사이클 명령 바인딩 거부 (JSON 호스트는 `additionalContext`로 안내) |
+| `hook_error` | `bind_failed_no_session_id` | `hook.rs:657` (`event.session_id.is_none()`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 페이로드 세션 ID 부재 |
+| `hook_error` | `bind_failed_receipt_mismatch` | `hook.rs:663-668` (`unreported && !receipt_matches`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 비보고형 호스트(Codex) rc-0 영수증 불일치 |
+| `hook_error` | `bind_failed_hook_integrity` | `hook.rs:672-677` (`!problems.is_empty()`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 훅 무결성 검증 실패 |
+| `hook_error` | `bind_failed_run_not_active` | `hook.rs:680-685` (`world.run(&run)` None/Inactive) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 검증된 활성 런 아님 |
+| `hook_error` | `bind_failed_run_ended` | `hook.rs:686-690` (`!info.claim \| binding::ended`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 런 종료 또는 미청구 상태 |
+| `hook_error` | `bind_failed_unallocated_ws` | `hook.rs:692` (`binding::allocated_ws` None) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 런의 작업공간 아님 |
+| `hook_error` | `bind_failed_unregistered_ws` | `hook.rs:696` (`repo::registration` None) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 미등록 작업공간 |
+| `hook_error` | `bind_failed_session_collision` | `hook.rs:701-705` (다른 run/ws와 라이브 충돌) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 다른 런/작업공간에 바인딩된 세션 충돌 |
+| `hook_error` | `bind_failed_run_dir_open` | `hook.rs:711` (`RunDir::open` Err) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 런 디렉터리 열기 실패 |
+| `hook_error` | `bind_failed_lock_timeout` | `hook.rs:713` (`dir.lock_timeout` Err) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 런 락 획득 타임아웃 |
+| `hook_error` | `bind_failed_ledger_io` | `hook.rs:717-724` (`dir.read_ledger()` Err) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 바인딩 시 최신 fresh 원장 파일 읽기 I/O 실패 |
+| `hook_error` | `bind_failed_ledger_corrupted` | `hook.rs:717-724` (`read.error.is_some()`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 바인딩 시 최신 fresh 원장 파싱/체크섬 손상 발견 |
+| `hook_error` | `bind_failed_fresh_run_ended` | `hook.rs:717-724` (`binding::ended(&read.ledger.records)`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 락 아래에서 읽은 최신 fresh 원장이 이미 종료된 런임 |
+| `hook_error` | `bind_failed_takeover_without_ws` | `hook.rs:760-764` (`lifecycle.worktree != ws_name`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 테이크오버 시 명시적 `--worktree` 누락 |
+| `hook_error` | `bind_failed_takeover_token_mismatch` | `hook.rs:766-770` (`token != attempt:nonce`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 테이크오버 토큰 불일치 |
+| `hook_error` | `bind_failed_takeover_already_owned` | `hook.rs:773-777` (`owner != session_id`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 이미 다른 세션에 의해 테이크오버 완료됨 |
+| `hook_error` | `bind_failed_takeover_required` | `hook.rs:779-784` (`latest.takeover`이나 토큰 없음) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 테이크오버 예약 시도에 토큰 없이 접근 |
+| `hook_error` | `bind_failed_carried_owner_collision`| `hook.rs:786-793` (`carried.session != session_id`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 이전 attempt 소유권 승계 충돌 |
+| `hook_error` | `bind_failed_existing_owner_live` | `hook.rs:795-800` (`owner_live == true`) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 기존 소유 세션이 여전히 활성 상태임 |
+| `hook_error` | `bind_failed_append_failed` | `hook.rs:817-824` (`binding::append` Err) | `BindFailed` | Claude: 2<br>Codex/Omp/Pi: 0 | 바인딩 로그 디스크 기록 실패 |
+
+#### 3. 렌더 판정 및 정상 제외 (`pending_render` & `owner_render`)
+| 판정 범주 | 사유 코드 | 대응 코드 경로 및 트리거 조건 | 기대 outcome | 호스트별 exit_code | 증거 및 주의사항 |
+|---|---|---|---|---|---|
+| `hook_error` | `target_run_ledger_corrupted` | `hook.rs:106-131`, `hook.rs:1019-1020` (대상 원장 > 16MiB 또는 손상으로 `records: None` → `not_live()` 탈락 → `session()`이 `Unbound` 반환) | `Allow` | 0 | 대상 런 원장 손상으로 `pending_render`가 1020행에서 `Allow/0` 조기 반환. 진단은 이를 `hook_error(target_run_ledger_corrupted)`로 집계하고 실제 런타임 결과인 `outcome: Allow`, `exit_code: 0`을 보존 (정상 분모 0) |
+| `hook_error` | `target_run_ledger_io_failed` | `hook.rs:111-114`, `hook.rs:1019-1020` (`read_ledger()` I/O 에러로 빈 바이트 축약) | `Allow` | 0 | 대상 런 원장 읽기 디스크 장애로 `Allow/0` 반환. 진단은 `hook_error(target_run_ledger_io_failed)`로 집계 (`normal_denominator: 0`) |
+| `hook_error` | `bind_log_read_failed` | `hook.rs:1019`, `binding::read_run()` 원시 읽기 I/O 실패 또는 로그 내 **모든 후보 줄이 파싱 손상되어 유효 후보가 0건인 경우** (`normal_denominator: 0`) | `Allow` | 0 | 바인딩 로그 읽기 디스크 I/O 실패 또는 전수 파싱 손상 (유효 후보가 존재하거나 라이브 후보가 있는 혼합 로그의 경우 라이브 우선 원칙 및 단계 2 결정론적 전순서가 적용됨; `normal_denominator: 0`) |
+| `hook_error` | `run_dir_open_failed` | `hook.rs:1032` (`RunDir::open` Err) | `Allow` | 0 | 런 디렉터리 열기 실패로 렌더 억제 |
+| `hook_error` | `secret_read_failed` | `hook.rs:1204`, 원시 `dir.read_sidecar("secret")` I/O 실패 보존 | `Allow` | 0 | 시크릿 키 I/O 실패 (헬퍼의 None 축약 전 원시 오류 보존; 토큰 부재와 엄격 분리) |
+| `hook_error` | `spool_read_failed` | `hook.rs:952-958` (`Decision::Render`[`hook.rs:985`] 경로에서 `symlink_metadata` 에러 ≠ `NotFound`, 비정규 파일(`!m.is_file()`), 또는 `fsutil::read_regular` Err / `Ok(None)` 반환 시 `handed()`가 fail-safe로 `true`를 반환하여 `unhanded=false`로 전달됨) | `pending_render`: `Allow`<br>`stop_gate`: `StopNote` 또는 `StopBlock` | 0 | 렌더 스풀 읽기 I/O 실패 fail-safe 억제 (`pending_render`는 `Allow/0`; `handed()`는 `Decision::Render`[`hook.rs:985`]에서만 호출되며 `stop_gate`는 `unhanded=false`로 인해 `stopgate.rs:137`을 건너뛰고 일반 Render 분기[`stopgate.rs:157`]로 진입하여 `active == Some(false)`이면 `StopBlock/0`, 그 외는 `StopNote/0`. 단, 앞선 SPEC 대기 분기[`stopgate.rs:106`] 성립 시 `active` 값과 무관하게 `StopNote/0`가 선행 반환되며, 다음 `due()`[`stopgate.rs:114-122`]는 미보고 커밋 존재 시 `stopgate.rs:157`보다 먼저 반환됨; 참고로 실행 중 verify 안내는 `Decision::Verify`[`verify.rs:2744`]에서 별도 도달). 진단은 `hook_error(spool_read_failed)`로 집계하고 `normal_denominator: 0` 보존 |
+| `hook_error` | `spool_oversized` | `hook.rs:953-954` (`Decision::Render`[`hook.rs:985`] 경로에서 `symlink_metadata` 성공 ∧ 정규 파일 `m.is_file()` ∧ 스풀 크기 > 4MiB 한도 초과 시 `handed()`가 fail-safe로 `true`를 반환하여 `unhanded=false`로 전달됨; 비정규 파일 `!m.is_file()`은 `spool_read_failed`로 분류) | `pending_render`: `Allow`<br>`stop_gate`: `StopNote` 또는 `StopBlock` | 0 | 정규 파일 스풀 크기 한도 초과 fail-safe 억제 (`pending_render`는 `Allow/0`; `handed()`는 `Decision::Render`[`hook.rs:985`]에서만 호출되며 `stop_gate`는 `unhanded=false`로 인해 `stopgate.rs:137`을 건너뛰고 일반 Render 분기[`stopgate.rs:157`]로 진입하여 `active == Some(false)`이면 `StopBlock/0`, 그 외는 `StopNote/0`. 단, 앞선 SPEC 대기[`stopgate.rs:106`] 및 다음 `due()`[`stopgate.rs:114-122`, 미보고 커밋 감지] 성립 시 `stopgate.rs:157`보다 먼저 반환됨; 실행 중 verify 안내는 `Decision::Verify`[`verify.rs:2744`]). 진단은 `hook_error(spool_oversized)`로 집계하고 `normal_denominator: 0` 보존 |
+| `hook_error` | `reconstruction_unreproducible` | `hook.rs:1212` (`reconstruct` Err) | 직접 호출: `Context`<br>`pending_render`: `Allow` | 0 | 렌더 재구성 바이트 불일치. 직접 `owner_render`는 UNREPRODUCIBLE 줄과 함께 `Context/0` 반환; `pending_render`는 SUBMISSION 미설정으로 최종 `Allow/0` 반환 |
+| `hook_error` | `render_handed_stdout_failed` | `hook.rs:889-901` (`emit_submitted` stdout flush 실패) | `Context` | 0 | stdout flush 실패로 출력 무효 |
+| `hook_error` | `stdout_flushed_spool_append_failed`| `hook.rs:869`, `902` (`spool::append_named` Err) | `Context` | 0 | stdout 성공 후 `renders.jsonl` 기록 실패 |
+| `normal_excluded` | `non_post_tool` | `hook.rs:607-613`, `1016` | `Allow` | 0 | PostTool 명령이 아님 |
+| `normal_excluded` | `subagent_call` | `hook.rs:563`, `740`, `819`, `1016` (`agent_id.is_some()`) | `Allow` | 0 | 서브에이전트 호출 통과 (토큰 미소모, §33.7) |
+| `normal_excluded` | `clean_unbound_session` | `hook.rs:1019` (`Session::Unbound`, 바인딩 로그에 해당 세션 후보 전무) | `Allow` | 0 | 바인딩 로그에 결속 기록이 전혀 없는 정상 미바인딩 세션 (손상으로 인한 탈락과 엄격 분리) |
+| `normal_excluded` | `unbound_run_missing` | `hook.rs:186`, `World::run` None | `Allow` | 0 | 과거 바인딩 후보의 대상 런이 월드 런 목록에 부재하여 탈락한 세션 |
+| `normal_excluded` | `unbound_claim_lost` | `hook.rs:1019`, `binding::not_live` (`!claim`) | `Allow` | 0 | 과거 바인딩 후보가 존재했으나 런 청구 상실로 탈락한 세션 |
+| `normal_excluded` | `unbound_run_ended` | `hook.rs:1019`, `binding::not_live` (`ended(records)`) | `Allow` | 0 | 과거 바인딩 후보가 존재했으나 런이 정상 종료되어 탈락한 세션 |
+| `normal_excluded` | `unbound_stale_attempt` | `hook.rs:1019`, `binding::not_live` (`latest != attempt`) | `Allow` | 0 | 과거 바인딩 후보가 존재했으나 최신 attempt 교체로 탈락한 세션 |
+| `normal_excluded` | `unbound_ownership_lost` | `hook.rs:1019`, `binding::not_live` (`owner != session_id || owner.seq != binding.seq`, `binding.rs:283, 322`) | `Allow` | 0 | 과거 바인딩 후보가 존재했으나 다른 세션이 먼저 소유권을 획득했거나 동일 세션의 더 이른 최소 `seq` 소유자가 이미 존재하여 후속 `seq` 후보가 탈락한 세션 |
+| `normal_excluded` | `unbound_workspace_deallocated`| `hook.rs:1019`, `binding::not_live` (`allocated_ws.is_none()`) | `Allow` | 0 | 과거 바인딩 후보의 작업공간이 더 이상 할당되지 않아 탈락한 세션 |
+| `normal_excluded` | `unbound_registration_changed` | `hook.rs:1019`, `binding::not_live` (`registration changed`) | `Allow` | 0 | 과거 바인딩 후보의 작업공간 등록이 변경되어 탈락한 세션 |
+| `normal_excluded` | `run_inactive_or_missing` | `hook.rs:1022` (`world.run(&b.run)` filter `active`) | `Allow` | 0 | 바인딩된 런이 비활성 상태 |
+| `normal_excluded` | `run_ended` | `hook.rs:985`, `1108`, `1762` (`binding::ended`) | `Allow` | 0 | 런 이미 완료 또는 중단 |
+| `normal_excluded` | `stale_attempt` | `hook.rs:986`, `1113`, `1762` (`latest != attempt`) | `Allow` | 0 | 바인딩 attempt가 최신 attempt 아님 |
+| `normal_excluded` | `decision_not_render` | `hook.rs:987`, `1191` (`decide() != Decision::Render`) | `Allow` | 0 | 현재 제어기 Decision이 Render가 아님 |
+| `normal_excluded` | `no_reserved_attempt` | `hook.rs:1196` (`session_reserved` None) | `Allow` | 0 | 해당 세션의 task attempt 예약 부재 |
+| `normal_excluded` | `attempt_token_absent` | `hook.rs:1204` (정상 상태에서 토큰 레코드 부재) | `Allow` | 0 | attempt 토큰 없음 |
+| `normal_excluded` | `no_reconstructed_bytes` | `hook.rs:1210` (`reconstruct` Ok(None)) | `Allow` | 0 | 렌더 재구성 바이트 없음 |
+| `normal_excluded` | `no_emitted_render` | `hook.rs:994-1002`, `1220` (`RenderEmitted` 미발견) | `Allow` | 0 | 원장에 `render.emitted` 부재 |
+| `normal_excluded` | `already_handed` | `hook.rs:948-974`, `1003` (`renders.jsonl` 파싱 성공 및 일치) | `Allow` | 0 | 세션이 이미 render를 전달받음. stdout 빈 출력, 추가 스풀 기록 없음 (§33.1: 모델 수신 확정 아님) |
+| `normal_excluded` | `held_reference_line` | `hook.rs:1243-1256` (`held == sha256(body)`) | `Context` | 0 | 현재 세대에서 이미 보유 중인 렌더에 대해 1줄 참조(`RENDER_REF`)만 생성 및 `scope: reference` 스풀 기록 |
+| `observed` | `render_copy_unrecorded` | `hook.rs:1236` (`!copy_is_recorded`) | 직접 호출: `Context`<br>`pending_render`: `Allow` | 0 | 렌더 사본 파일 불일치 안내. 직접 `owner_render`는 `Context/0` 반환; `pending_render`는 SUBMISSION 미설정으로 최종 `Allow/0` 반환 |
+| `observed` | `render_prepared` | `hook.rs:1274` (`owner_context` SUBMISSION 준비) | `Context` | 0 | 렌더 본문/토큰 준비 완료 (중간 관측, 분모 미가산) |
+| `observed` | `render_handed` | `hook.rs:1042`, `1932`, `746` (`pending_render` with_session, `bind()` 신규 결속 `owner_context()` 직접 성공, 및 `wrapped_bind`) | `Context` | 0 | 훅 내부에서 소유 세션에 render 컨텍스트를 반환하기로 결정함. (주의: 이 시점은 훅의 메모리 내 반환 결정 시점이며 실제 stdout flush 이전임) |
+| `observed` | `hook_judged` | `hook.rs:1954-1963` (훅 최종 완료 시점 원장 스냅샷) | `Allow` / `Context` 등 | 0 / 2 | 훅 판정 사건 종료 시 실제로 읽은 원장의 `(seq, hash)` 기록 확정 |
+
+#### 4. 가드, 트립와이어, 세션 수명주기 훅 (Other Hooks)
+| 판정 범주 | 사유 코드 | 대응 코드 경로 및 트리거 조건 | 기대 outcome | 호스트별 exit_code 및 출력 채널 | 증거 및 주의사항 |
+|---|---|---|---|---|---|
+| `observed` | `guard_host_worktree_blocked` | `hook.rs:1931`, `hook.rs:326` (타 작업공간 또는 git common 디렉터리 접근 시도) | `Block` | 등록 어댑터: **exit 2 (stderr)**<br>`Host::Generic`: **exit 0 (silent/빈 출력)** | 워크트리 격리 위반 차단. 내부 판정은 `Block`이며, 등록 어댑터(Claude, Codex, Omp, Pi)는 stderr와 exit 2를 반환함. 플래그 없는 호출에서 Claude가 미등록된 경우 `Host::Generic`으로 가드에 도달하며, `decision_out()`에서 `silent()`로 변환되어 stdout 빈 출력 및 exit 0 반환. (명시적 `--host generic`은 `main.rs:272`에서 사전 거절됨) |
+| `observed` | `guard_host_worktree_allowed` | `hook.rs:1931`, `hook.rs:326` (정상 작업공간 접근) | `Allow` | 0 | 워크트리 정상 접근 통과 |
+| `observed` | `protected_branch_blocked` | `hook.rs:1899` (`guard-protected-branch` 위반) | `Block` | 등록 어댑터: **exit 2 (stderr)**<br>`Host::Generic`: **exit 0 (silent/빈 출력)** | 보호 브랜치 직접 수정 차단 (`guard_host_worktree_blocked`와 동일하게 내부 판정은 `Block`이며, 등록 어댑터는 stderr + exit 2를 반환하고, 플래그 없이 Claude 미등록 설치에서 `Host::Generic`으로 도달한 경우에는 `decision_out()`[`af-host/src/decision.rs:127`]에서 빈 출력·exit 0으로 변환됨) |
+| `observed` | `protected_branch_allowed` | `hook.rs:1899` (`guard-protected-branch` 준수) | `Allow` | 0 | 보호 브랜치 미접근 정상 통과 |
+| `observed` | `worktree_tripwire_leader_changed`| `hook.rs:1936`, `1488` (`snapshot::compare` findings) | `LeaderChanged` | Claude: exit 2 (stderr)<br>JSON 호스트: **PostTool: exit 0 (`additionalContext`)** / **PostToolFailure: exit 0 (출력 없음)** | 리더 드리프트 감지. JSON 호스트(`decision.rs:119`)는 `PostTool`에서 `additionalContext`를 출력하고 `PostToolFailure`에서는 silent(빈 출력) rc 0을 반환함 |
+| `observed` | `worktree_tripwire_allowed` | `hook.rs:1936`, `1488` (`findings.is_empty()`) | `Allow` | 0 | 리더 무변경 정상 통과 |
+| `observed` | `comment_checker_violation` | `hook.rs:1905` (`comment-checker` findings) | `Notice` | Claude: exit 2 (stderr)<br>JSON 호스트: exit 0 (`additionalContext`) | 코드 주석 규칙 위반 (Claude는 stderr+rc 2, JSON 호스트는 Context+rc 0) |
+| `observed` | `comment_checker_allowed` | `hook.rs:1905` (`comment-checker` clean) | `Allow` | 0 | 주석 규칙 준수 통과 |
+| `observed` | `stop_gate_allowed` | `hook.rs:1751`, `stopgate::judge` (`Decision::Done \| Wait{RunAborted}`) | `Allow` | 0 | 완료 또는 중단 확정된 런의 정상 종료 허용 (`stopgate.rs:93`) |
+| `observed` | `stop_gate_spec_pending` | `hook.rs:1751`, `stopgate::judge` (`pending_detail(ws, records).is_some()`) | `StopNote` | 0 (`{"systemMessage"}`) | SPEC 변경 확인 대기 상태: 후속 차단 판정보다 앞서 안내 후 종료 허용 (`stopgate.rs:106`) |
+| `observed` | `stop_gate_due_running_note` | `stopgate.rs:114` (`due() && running_note.is_some()`) | `StopBlock` 또는 `StopNote` | 0 | 실행 중인 verify 작업 대기: `active == Some(false)`이면 `StopBlock` (1회 차단), 그 외(`active != Some(false)`)는 `StopNote` 안내 |
+| `observed` | `stop_gate_due_blocked` | `stopgate.rs:122` (`due() && running_note.is_none()`) | `StopBlock` 또는 `StopNote` | 0 | 해야 할 작업 존재: `active == Some(false)`이면 `StopBlock` (1회 차단), 그 외는 `StopNote` 안내 |
+| `observed` | `stop_gate_render_unhanded_blocked` | `stopgate.rs:137` (`Decision::Render && unhanded`) | `StopBlock` 또는 `StopNote` | 0 | 미전달 렌더 존재: `active == Some(false)`이면 `StopBlock` (1회 차단), 그 외는 `StopNote` 안내 |
+| `observed` | `stop_gate_render_blocked` | `stopgate.rs:157` (`Decision::Render`, 전달 완료 포함) | `StopBlock` 또는 `StopNote` | 0 | 렌더 상태 작업 대기: `active == Some(false)`이면 `StopBlock` (1회 차단), 그 외는 `StopNote` 안내 |
+| `observed` | `stop_gate_fallback_noted` | `stopgate.rs:178` (후속 fallback 종료 안내) | `StopNote` | 0 (`{"systemMessage"}`) | 상기 차단 조건에 해당하지 않거나 이미 1회 차단된 세션의 종료 시 시스템 메시지 안내 후 종료 허용. (`active=None`은 독립 분기가 아니며 `active != Some(false)`로서 `StopNote`에 도달함) |
+| `observed` | `session_render_reinject` | `hook.rs:1118-1120`, `1138` (`session-render` pending) | `Context` | 0 | SessionStart compact/resume 시 렌더 및 attempt 토큰 재주입 (render + token + live block) |
+| `observed` | `session_render_generation_only_live`| `hook.rs:1128-1136` (`session-render` !pending) | `Context` | 0 | 정상 재조회 성공 후 전달할 렌더가 없을 때 live block을 담은 `Context/0` 반환. (세대 스풀 쓰기가 실패하더라도 live block은 정상 반환됨) |
+| `normal_excluded` | `session_render_no_write` | `hook.rs:1050-1058` (`!SessionStart` 또는 `source ∉ {compact, resume}`) | `Allow` | 0 | SessionStart compact/resume 조건 불충족으로 아무것도 기록하지 않고 빈 stdout `Allow/0` 반환 |
+| `normal_excluded` | `session_render_unbound_no_write` | `hook.rs:1096-1099` (과거 바인딩 후보 전무한 미결속 세션) | `Allow` | 0 | 과거 바인딩 후보조차 없는 unbound 세션의 경우 스풀 쓰기 없이 빈 stdout `Allow/0` 반환 |
+| `normal_excluded` | `session_render_early_generation_only`| `hook.rs:1088-1095`, `1108`, `1112` (종료된 런, 오래된 시도 등 조기 복귀) | `Allow` | 0 | 정상 설계에 의한 세대 전용 기록 후 빈 stdout `Allow/0` 반환 (과거 바인딩 후보가 있는 unbound 세션 포함) |
+| `hook_error` | `session_render_ledger_error` | `hook.rs:1101-1108` (`RunDir::open` 또는 `read_ledger()` I/O 실패, 파싱 손상) | `Allow` | 0 | 재조회 I/O 장애/손상으로 세대만 기록하고 `Allow/0` 반환 (I/O 오류를 정상 제외에 오분류 금지) |
+| `hook_error` | `session_render_spool_failed` | `hook.rs:1127` (`session-render` append Err) | `Allow` / `Context` | 0 | 세대 스풀 쓰기 실패 (stderr 경고, live 경로는 `Context/0` 유지) |
+| `hook_error` | `render_handed_stdout_failed` | `hook.rs:889-901` (`session-render` 경로에서 `emit_submitted` stdout flush 실패 후 세대 전용 줄 기록) | `Context` | 0 | `session-render` 경로에서도 stdout flush 실패 시 세대 전용 줄 append 성공 여부와 무관하게 렌더 출력 실패이므로 `hook_error(render_handed_stdout_failed)`로 집계되며, `runtime.outcome: Context, exit_code: 0`, `normal_denominator: 0`으로 유지됨 |
+| `observed` | `session_compacting_spooled` | `hook.rs:1158` (`session-compacting` Ok) | `Allow` | 0 | PreCompact 트리거 스풀 기록 성공 |
+| `hook_error` | `session_compacting_spool_failed`| `hook.rs:1160` (`session-compacting` Err) | `Allow` | 0 | PreCompact 트리거 스풀 기록 실패 (stderr 경고) |
+| `normal_excluded` | `prompt_context_disabled` | `hook.rs:1788` (`hooks.prompt_context != true`) | `Allow` | 0 | 프롬프트 컨텍스트 기능 비활성화 |
+| `observed` | `prompt_context_handed` | `hook.rs:1795` (`prompt-context` live owner) | `Context` | 0 | Claude UserPromptSubmit에 현재 진행 라이브 블록 주입 |
+| `observed` | `spool_command_run_succeeded`| `hook.rs:1612`, `1942` (`spool_hook` Ok, `commands.jsonl` append 성공) | `Allow` | 0 | 커맨드 실행 스풀 `commands.jsonl` 정상 기록 완료 |
+| `normal_excluded` | `spool_command_run_skipped_no_write`| `hook.rs:1571-1585` (`spool_hook` Ok, no write) | `Allow` | 0 | Command 도구가 아니거나, PostTool/PostToolFailure가 아니거나, `command.is_none()`이거나, 미바인딩 세션으로 `commands.jsonl` 쓰기 생략 |
+| `hook_error` | `spool_command_run_failed` | `hook.rs:1942` (`spool_hook` Err) | `Allow` | 0 | 커맨드 실행 스풀 `commands.jsonl` 쓰기 실패 (stderr 경고) |
+| `observed` | `spool_read_succeeded` | `hook.rs:1663`, `1946` (`spool_read` Ok, `reads.jsonl` append 성공) | `Allow` | 0 | 파일 읽기 스풀 `reads.jsonl` 정상 기록 완료 (`PostTool` + `Read` + 첫 경로 `runs/<run>/bundle/skills` 하위 검증) |
+| `normal_excluded` | `spool_read_skipped_no_write` | `hook.rs:1621-1643` (`spool_read` Ok, no write) | `Allow` | 0 | Read 도구가 아니거나, PostTool이 아니거나, 미바인딩이거나, canonical 경로가 `bundle/skills` 하위가 아니어서 생략 |
+| `hook_error` | `spool_read_failed` | `hook.rs:1945-1948` (`spool_read` Err) | `Allow` | 0 | 파일 읽기 스풀 `reads.jsonl` 쓰기 실패 (stderr 경고) |
+
+#### 5. 제어기 수집기 팩트별 수거 정합표 (`interp.rs:686-840`)
+수거기는 한 줄 안의 팩트 종류별(`session.compacting`, `session.generation`, `render.submitted`)로 독립적인 워터마크와 검증 분기를 가진다:
+
+- **수거기 분기 우선순위 순서 (`interp.rs:693-835`)**:
+  1. `v["event"] == "pre_compact"` 최우선 분기 (channel이 아닌 event 필드로 분기).
+  2. `(None | Some("bind"), Some("continue_context"))`: channel이 `continue_context`인 경우, `v["event"].as_str()`이 `None`(키 부재, JSON null, 비문자열)이거나 `"bind"` 리터럴인 경우에만 제출 검증으로 정상 진입. (미인식 문자열은 `continue`로 건너뛰며 `continue_context`로 진입하지 않음).
+  3. `(Some("session_start"), Some("session_render"))`.
+
+| 팩트 종류 (`fact_kind`) | 판정 범주 | 사유 코드 | 트리거 조건 | 의미 및 불변식 |
+|---|---|---|---|---|
+| `common` | `collection_skipped` | `common_pre_watermark_skipped` | `interp.rs:714` (`index < min_watermark`) | 세 워터마크의 최솟값보다 앞선 줄 전체 건너뜀 |
+| `common` | `collection_skipped` | `empty_line_skipped` | `interp.rs:730` (`line.is_empty()`) | 빈 스풀 줄 건너뜀 |
+| `common` | `collection_skipped` | `unsupported_event_or_channel_skipped` | `interp.rs:768` (미지원 `event` / `channel` 조합) | 규정된 채널(`continue_context`, `session_render`, `pre_compact`) 외 줄 건너뜀 |
+| `common` | `collection_skipped` | `spool_read_failed` | `interp.rs:696` (`read_regular` None/Err) | `renders.jsonl` 파일 부재 또는 I/O 오류로 수거 종료 (`spool_line: null`) |
+| `common` | `collection_skipped` | `json_parse_error` | `interp.rs:733` (`from_slice` Err) | 유효하지 않은 JSON 줄 건너뜀 (`spool_line: index`) |
+| `common` | `collection_skipped` | `schema_mismatch` | `interp.rs:736` (`v["schema"] != 1`) | 스키마 버전 1 아님 건너뜀 (`spool_line: index`) |
+| `session.compacting` | `collection_skipped` | `compacting_watermark_skipped` | `interp.rs:750` (`index < next_compacting`) | 이미 수거된 컴팩팅 줄 건너뜀 |
+| `session.compacting` | `collection_skipped` | `compacting_unbound_or_secret` | `interp.rs:751` (`session.is_none()`) | 세션 미결속 또는 비밀 형태인 경우 컴팩팅 생략 |
+| `session.compacting` | `collection_skipped` | `invalid_compact_trigger` | `interp.rs:754` (`trigger ∉ {manual, auto}`) | 유효하지 않은 컴팩팅 트리거 건너뜀 |
+| `session.compacting` | `observed` | `collected_to_ledger` | `interp.rs:758` (`l.push` Ok) | `session.compacting` 원장 반영 완료 (`spool_line: index`) |
+| `session.generation` | `collection_skipped` | `generation_watermark_skipped` | `interp.rs:773` (`index < next_generation`) | 이미 수거된 세대 줄 건너뜀 (주의: 코드는 줄을 건너뛰지 않고 잔여 제출 팩트를 평가함) |
+| `session.generation` | `collection_skipped` | `generation_unbound_or_secret` | `interp.rs:774` (`start && index >= next_generation` ∧ session 없음/비밀) | 세션 미결속/비밀 형태로 `session.generation` 생략 (주의: 코드는 `continue`하여 줄 전체를 건너뜀) |
+| `session.generation` | `collection_skipped` | `invalid_generation_cause` | `interp.rs:777` (`start && index >= next_generation` ∧ `cause ∉ {compact, resume}`) | 유효하지 않은 세대 사유로 생략 (주의: 코드는 `continue`하여 줄 전체를 건너뜀) |
+| `session.generation` | `observed` | `collected_to_ledger` | `interp.rs:783` (`l.push` Ok) | `session.generation` 원장 반영 완료 (`spool_line: index`) |
+| `render.submitted` | `normal_excluded` | `generation_only_no_render` | `interp.rs:792-799` (`event == "session_start" ∧ channel == "session_render"`이고 실측 스풀 키인 `invocation`, `attempt`, `bytes`, `sha256` 4종이 **모두 명시적으로 JSON null로 기록**) | 정상적인 세대 전용 줄 (`Submission::line()`에 의해 4개 제출 키가 모두 명시적 `null`로 기록된 경우에만 엄격 성립) |
+| `render.submitted` | `collection_rejected`| `malformed_submission` | `interp.rs:792-799` (정상 세대 전용 줄이 아니면서 `invocation`, `attempt`, `bytes`, `sha256` 4개 필드 중 일부만 누락되었거나 타입이 유효하지 않은 경우, 또는 4개 필드가 모두 부재한 일반 줄 및 손상된 `session_start` 줄) | 불완전하거나 타입이 손상된 비정상 제출 형식 거부 |
+| `render.submitted` | `collection_skipped` | `submission_watermark_skipped` | `interp.rs:800` (`index < next_submission`) | 이미 수거된 제출 줄 건너뜀 |
+| `render.submitted` | `collection_rejected`| `invalid_sha256` | `interp.rs:800` (길이 ≠ 64 또는 비16진수) | 제출 다이제스트 형식 위반 거부 |
+| `render.submitted` | `collection_rejected`| `no_matching_render_emitted` | `interp.rs:804` (`RenderEmitted` 미발견) | 일치하는 산출 렌더 레코드 부재 거부 |
+| `render.submitted` | `collection_rejected`| `invalid_submit_scope` | `interp.rs:816` (명시된 `scope` 값이 규정된 5종 외 값임) | 허용된 scope 외 값 거부. (주의: `scope` 키가 생략된 유효 제출은 `interp.rs:816-818`에 따라 정상적으로 `"full"`로 해석됨) |
+| `render.submitted` | `observed` | `collected_to_ledger` | `interp.rs:831` (`l.push` Ok) | `render.submitted` 원장 반영 완료 (`spool_line: index`; `session`이 `None`인 비결속/비밀형 `continue_context` 줄, `index < next_generation`으로 세대 검사를 건너뛴 미결속 `session_start` 줄, 및 원장에 직전 세대 기록이 없는 결속 세션은 `generation: 0`으로 반영됨; §33.1: 모델 수신 인증 아님) |
+| `null` | `submitted_uncollected` | `pending_ledger_collection` | 훅 `renders.jsonl` 기록 완료 ∧ 제어기 `collect_submissions()` 수거 전 | 수거 대기 중 제출 상태 (훅 사건이므로 `fact_kind: null`, `spool_line: null`) |
+| `common` | `hook_error` | `ledger_append_failed` | `interp.rs:758`, `783`, `831` (`l.push` Err) | 제어기 원장 팩트 append 실패 (`l.push()`의 디스크 I/O 오류, tail 해시 충돌, append 후 재조회 실패 포함 — 재조회 실패 시에는 팩트가 이미 원장에 반영되었을 수 있음; `spool_line: index`) |
+
+#### 6. 호스트 관측 및 저장소 진단 사건
+| 판정 범주 | 사유 코드 | 트리거 조건 | 기대 outcome | 호스트별 exit_code | 증거 및 주의사항 |
+|---|---|---|---|---|---|
+| `confirmed_hook_not_invoked` | `host_evidence_missing_hook` | 호스트 도구 완료 transcript 존재 ∧ 독립 호스트 감사 로그로 훅 미호출 입증 | `null` | `null` | 호스트 측 독립 증거 필수 (진단 로그 부재만으로는 판정 불가) |
+| `host_unobserved` | `no_host_activity` | 호스트 및 훅 양측 활동 관측 부재 | `null` | `null` | 활동 부재, 임의의 run id 날조 금지 (`run_alias: null`) |
+| `record_lost` | `retention_evicted` | 전역 또는 런 보존 상한 초과 순환 제거 | `null` | `null` | 용량/기한 상한으로 의도적 순환 제거 (`start_seq..end_seq`, `lost_count` 또는 `lost_count_unknown: true`) |
+| `record_lost` | `io_write_failed` | 진단 파일 쓰기 디스크 실패 | `null` | `null` | I/O 장애로 인한 기록 유실 (`dropped_count` 가산, `gap_range`) |
+| `record_lost` | `parse_corrupted` | 진단 파일 바이트 파싱/체크섬 손상 | `null` | `null` | 손상 바이트 발견 결측 (`dropped_count` 가산, `gap_range`) |
+| `record_lost` | `budget_saturated` | 상한 도달 및 압축 불가로 인한 쓰기 생략 | `null` | `null` | 20,000건/50 MiB 절대 상한 하에서 추가 공간 미확보 시 안전 탈락 (`dropped_count` 가산, `.meta.json`에 결측 누적) |
+| `record_lost` | `lock_timeout` | 전역 진단 락 대기 시간 (25ms) 초과 | `null` | `null` | 훅 레이턴시 보장을 위한 안전 탈락. `dropped_count`와 `unsequenced_drops`는 각각 포괄하는 전체 유실 사유 합계의 공식 하한(lower bound)이다. 0 ms `LOCK_NB` 보조 락 경합으로 타임아웃 기록이 생략될 수 있으므로 드레인된 타임아웃 기여분도 전체 타임아웃 시도 건수의 하한이다. 3,840 B 스풀 컷오프 오버플로 센티넬(`{"overflow":true}`) 관측 또는 `last_drain_id != null`인 손상 `.lock_timeout.draining`(`> 4,096 B` 또는 전체 바이트 해시 불일치) 폐기 시 `timeout_drops_unknown = true`를 영속화하고 `metrics.dropped_count_unknown: true`를 노출한다. `dropped_count_unknown: false`에서도 `LOCK_NB` 경합으로 미기록된 유실이 있을 수 있다. |
+| `observed` | `state_transition_diagnosed`| 제어기 상태 전이 진단 완료 | `null` | `null` | 제어기 상태 전이의 권위 있는 원천 및 복구 분류 진단 완료 |
+
+### 37.3 상태 진단 출처 및 구분 규칙
+
+상태 진단은 모호한 추정이 아닌 권위 있는 상태 원천(Authoritative source)을 반드시 명시해야 하며, §37.1의 단일 v1 레코드 스키마와 100% 동일한 정규 규격을 갖는다.
+
+#### 1. 권위 있는 상태 출처 (Authoritative source)
+- 현행 Rust 중단·상태 판정 경로(`lifecycle.rs:2936`)는 `run_ledger`와 `aborted_json`을 실제 출처로 사용한다. 아래 `control_ledger`와 `abort_intent`는 향후 다중 프로세스 제어 원장 연동을 위한 예약 출처(reserved source)다.
+- `run_ledger`: 작업 공간 및 태스크의 공식 원장 (`<common>/agent-flow/runs/<run>/ledger.jsonl`). 현재 런타임의 실측 상태 판정 기본 출처.
+- `aborted_json`: 중단 확정 마커 파일 (`<common>/agent-flow/runs/<run>/aborted.json`, 원장의 `run.aborted` 레코드와 동등한 확정 출처).
+- `control_ledger`: 중앙 제어 원장 (`<common>/agent-flow/control.jsonl`, 예약 출처).
+- `abort_intent`: 사용자의 명시적 중단 의도 파일 (`<common>/agent-flow/runs/<run>/abort.intent`, 예약 출처).
+
+#### 2. 상태 진단 레코드 스키마 (단일 v1 정규 형식 준수)
+```json
+{
+  "schema": 1,
+  "event_seq": 42,
+  "parent_seq": null,
+  "parent_stream": "runs/019352e4-1234-789a-bcde-f0123456789a",
+  "correlation_key": "b8f3c7e1-8899-4011-a233-445566778899",
+  "hook_invocation_id": null,
+  "ts": "2026-11-22T03:24:14.123456789Z",
+  "monotonic_ns": 451238910,
+  "run_alias": "019352e4-1234-789a-bcde-f0123456789a",
+  "task": null,
+  "attempt": null,
+  "invocation": null,
+  "host_session_id": null,
+  "session_generation": 2,
+  "hook_name": "none",
+  "event_kind": "none",
+  "fact_kind": null,
+  "spool_line": null,
+  "verdict_category": "observed",
+  "reason_code": "state_transition_diagnosed",
+  "runtime": {
+    "binary_path": "/path/to/bin/af",
+    "binary_version": "2.10.16",
+    "binary_sha256": "42d85f3900000000000000000000000000000000000000000000000000000000",
+    "binary_digest_source": "verified_kit",
+    "host_kind": "generic",
+    "host_version": null,
+    "outcome": null,
+    "exit_code": null
+  },
+  "ledger_read_state": "loaded",
+  "ledger_read_error": null,
+  "ledger_snapshot": {
+    "seq": 42,
+    "hash": "a1b2c3d4e5f60000000000000000000000000000000000000000000000000000",
+    "read_source": "dir_fresh_locked",
+    "consumed_by": null
+  },
+  "state_diagnosis": {
+    "authoritative_source": "run_ledger",
+    "source_path": "agent-flow/runs/019352e4-1234-789a-bcde-f0123456789a/ledger.jsonl",
+    "source_seq": 42,
+    "source_hash": "a1b2c3d4e5f60000000000000000000000000000000000000000000000000000",
+    "pinned_graph": "core-stage1@1",
+    "work_sha": "42d85f3900000000000000000000000000000000",
+    "expected_contract": "verify_green_before_done",
+    "actual_edge": "verify.fail",
+    "actual_reason": "test_failed",
+    "diagnostic_classification": "replay_consistent_contract_pending",
+    "recovery_classification": "normal_recovery",
+    "recorded_verify_status": "fail",
+    "confirmed_root_cause": "env_unavailable"
+  },
+  "metrics": {
+    "normal_denominator": 0,
+    "lost_count": 0,
+    "lost_count_unknown": false,
+    "dropped_count": 0,
+    "dropped_count_unknown": false,
+    "error_count": 0,
+    "gap_range": null
+  }
+}
+```
+
+- **필드별 닫힌 enum 정의**:
+  - `authoritative_source`: `run_ledger`, `control_ledger`, `abort_intent`, `aborted_json`.
+  - `diagnostic_classification`:
+    - `replay_consistent_contract_satisfied`: 결정론적 리플레이가 일치하고 워크플로 계약을 완전히 충족함.
+    - `replay_consistent_contract_pending`: 결정론적 리플레이는 일치하나 계약 검증이 보류/미충족 상태임 (예: 미검증, 트리 변경).
+    - `replay_divergent`: 동일 입력 대비 제어기 결정론적 재현 불일치 (INV-2 위반).
+    - `integrity_damaged`: 원장 해시 불일치, 스키마 에러 상한 도달, 번들 손상 등 구조적 무결성 파손.
+    - `env_unavailable`: 외부 도구체인, 네트워크, 샌드박스 등 환경 미가용 상태 (#103).
+  - `recovery_classification`:
+    - `not_applicable`: 복구 단계가 아닌 정상 실행 또는 완료 상태.
+    - `normal_recovery`: **정상 복구 대조군 불변식**. `parallel@1` 팬아웃 그래프에서 다른 모든 형제 작업 가지(1..$N-1$)가 이미 정지 증명(`quiescent: true, exit_code: Some(0), signal: None, timed_out: false`, provider 오류 부재), `TaskEvidenced` 및 `Exit`에 도달하여 닫혀 있으며, 오직 마지막 1개의 열린 가지($N$)만 영수증 수거를 대기하는 상태. `continue` 실행 전 제어기 `Decision`은 `Blocked(UnknownUnresolved)`이며 (`af_install::status::recovery()` -> `af_core::recovery::of_decision()`에 의해 CLI JSON `runs[].recovery = { class: "resume_closed", exits: ["continue"] }`를 출력하고 `project::next_command`는 `af status --worktree <ws>`를 안내함 — CLI `status` 자체는 복구 분류기를 호출하는 표시 전용 소비자이며 복구를 실행하지 않음). 마지막 가지의 유효한 `ok` 영수증(`signal: None`, `timed_out: false`, 거부 플래그 4종 부재)이 검증을 통과하면 `managed.rs:1981`에 의해 `task.published`가 기록되고 `next.rs:3093`에 의해 `exited` 간선이 활성화되며, green verify를 거쳐 모든 가지가 `Exit`에 도달함에 따라 `next.rs:2917`에 의해 `Advance { node, key: "joined", to }` 전이가 격발되어 후속 **`integrate` (`Kind::Integrate`, `graph.rs:2104`)** 노드로 전이한다. 통합 작업이 남아 있으므로 `next()`는 신규 `AgentStep` attempt 예약(`session_reserved()`는 기존 예약만 조회함, `next.rs:3733`)이나 `Decision::Render` 대신 **`Decision::Merge` (`next.rs:3326`, `decision_delta > 0`)**로 전진하는 상태.
+    - `stalled_recovery`: #148 교착 결함 상태. 동일한 `parallel@1` 그래프에서 형제 가지(1..$N-1$)가 정지 증명을 마치고 이미 `Exit`에 도달하여 대기 중인 상태에서 (**단, 형제 가지의 정지 미확인이나 이전 SPEC 변경으로 대체·취소된 미수거 generation 잔류로 인해 `recovery.rs:262`의 `exempt && refused && !collectible` 조건이 성립하여 `abort_only`를 만드는 #147·구세대 상태는 픽스처에서 완전히 배제/제외**), 마지막 가지($N$)가 현재 계획의 최신 비취소·미닫힘 generation에서 `quiescent: true`를 만족하며 일치하는 `(task, attempt, invocation, generation)`을 가진 managed stopped 레코드가 거부 영수증 사유 ∈ {`receipt_interrupted`, `receipt_escaped`, `receipt_output_truncated`, `receipt_spawn_errno`}를 가지며, **다른 수거 가능한 가지가 전혀 없어 fan-out join이 영구 차단된 상태**. 제어기 복구 분류기(`recovery::of_decision()`)와 CLI `runs[].recovery`는 `{ class: "resume_closed", exits: ["continue"] }`를 식별하고 `next_command`는 `af status --worktree <ws>`를 출력하지만, 실제 `continue`를 실행해도 닫힘(run closure 0건), Decision 변화(동일 차단 결정 유지), 새 attempt 전진(0건)이 전혀 발생하지 않는 무진전 상태.
+  - `expected_contract`: `verify_green_before_done`, `tree_clean_before_step`, `schema_valid`, `receipt_matched`, `none`.
+  - `actual_edge`: `done.stale`, `done.unverified`, `verify.fail`, `verify.error`, `tree_drift_detected`, `step.transition`, `exited`, `joined`, `none`.
+  - `actual_reason`: `io`, `drift_unmeasured`, `schema_error_cap`, `bundle_invalid`, `test_failed`, `gate_unavailable`, `provider_unavailable`, `ledger_corrupt`, `receipt_interrupted`, `receipt_escaped`, `receipt_output_truncated`, `receipt_spawn_errno`, `tree_drift_detected`, `none`.
+  - `recorded_verify_status`: 원장 `EvidenceVerify.result` 및 상태 기록 그대로 일치 (`green`, `incomplete`, `fail`, `error`, `invalid`, `unavailable`, `null`).
+  - `confirmed_root_cause`: #103 외부 환경 미가용 vs 코드 결함 vs 무결성 손상의 독립 판정:
+    - `env_unavailable`: 도구체인 결함, 네트워크 단절, Landlock/권한 제한, 바이너리 부재 (#103).
+    - `code_defect`: 작업자의 코드 작성 결함으로 테스트/단언 실패.
+    - `integrity_damaged`: 원장 손상, 스키마 위반, 손상된 번들.
+    - `unknown`: 원인 미확인 또는 판정 보류.
+    - **#103 독립성 원칙 실측 보존**: 원장에 기록된 상태(`recorded_verify_status`)가 `fail`이더라도 실제 근본 원인은 도구체인 결함(`env_unavailable`)일 수 있으며, 위 예시와 같이 `recorded_verify_status: "fail"`과 `confirmed_root_cause: "env_unavailable"`을 원형 그대로 보존한다 (`incomplete`로 왜곡 치환 금지).
+
+### 37.4 저장 위치 · 쓰기 주체 · 보존 상한 · 분리 및 무영향 불변식
+
+1. **단일 정규 저장 위치 및 단일 O(1) 메타 파일 구조**:
+   - 런 결속 진단 사건: `<git common dir>/agent-flow/diagnostics/runs/<run>/events.jsonl`
+   - 런 미결속 / 호스트 진단 사건 (`run_alias: null`): `<git common dir>/agent-flow/diagnostics/unassociated.jsonl`
+   - **단일 전역 메타 사이드카 (`.meta.json`)**: `<git common dir>/agent-flow/diagnostics/.meta.json` (최대 4 KiB 상한).
+     - **개별 런별 `.watermark` 사이드카 전면 제거 불변식**: 활성/완료 런 수에 비례하여 O(N) 개의 사이드카 파일이 디스크에 생성되거나 바이트 예산이 소진되는 문제를 원천 차단하기 위해, **모든 개별 런의 `.watermark` 파일은 완전히 배제하며 단 하나의 전역 `.meta.json` 파일로 일원화**한다.
+     - `.meta.json` 포맷:
+       ```json
+       {
+         "global_seq_floor": 42100,
+         "unsequenced_drops": 0,
+         "timeout_drops_unknown": false,
+         "total_bytes_cached": 1048576,
+         "total_events_cached": 1520,
+         "last_drain_id": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+         "streams": {
+           "runs/019352e4-1234-789a-bcde-f0123456789a": {
+             "next_seq": 43,
+             "evicted_min_seq": 1,
+             "evicted_max_seq": 40,
+             "evicted_count": 40,
+             "reentry_floor_seq": null,
+             "prior_gap_unknown": false
+           }
+         },
+         "overflow_evicted_count": 0
+       }
+       ```
+       - `global_seq_floor` (u64): 전체 스트림에서 순번이 역행하지 않도록 보장하는 전역 단조 순번 바닥.
+       - `unsequenced_drops` (u64): 락 획득 타임아웃이나 저장소 포화로 순번을 배정받지 못한 사건의 누적 건수. 타임아웃 기여분은 §37.4.3 (4)에서 `last_drain_id == null`인 배치의 개행 완결 유효 타임아웃 줄만 1회 가산한다. 이미 집계된 배치의 재개와 오버플로 센티넬은 `+0`이다. 드레인된 타임아웃 기여분은 전체 타임아웃 시도 건수의 공식 하한이다. 0 ms `LOCK_NB` `.lock_timeout.lock` 경합으로 미기록된 유실을 리더가 사후 식별할 수 없으므로, 공개 총계 `unsequenced_drops`와 `dropped_count`는 각각 포괄하는 전체 유실 사유 합계의 **공식 하한(lower bound)**으로 해석한다.
+       - `timeout_drops_unknown` (bool): `.lock_timeout.draining` 드레인 중 유효한 3,840 B 스풀 컷오프 오버플로 센티넬(`{"overflow":true}`)을 관측하거나, `last_drain_id != null`인 손상 `.lock_timeout.draining`(`> 4,096 B` 또는 전체 바이트 해시 불일치)을 폐기할 때 `true`로 영속화한다. 진단 리더는 이를 `metrics.dropped_count_unknown: true`로 노출한다. `false`는 두 조건이 관측되지 않았음을 나타내며, 이때도 `LOCK_NB` 경합으로 미기록된 유실이 있을 수 있다.
+       - `total_bytes_cached` (u64), `total_events_cached` (u64): 동기식 디렉터리 재탐색(directory traversal) 없이 O(1) 시간 내에 전체 하드 실링을 즉시 판별하기 위한 캐시된 합계.
+       - `last_drain_id` (`Option<String>`): §37.4.3 (4)에서 배치의 최초 집계와 함께 원자적으로 영속화한 `"sha256:<64 hex>"` 다이제스트(71자). `null`일 때만 최초 집계를 허용한다. `null`이 아니면 집계가 완료된 상태이므로, 남은 `.lock_timeout.draining`의 크기나 해시가 달라져도 재개 시 가산은 `+0`이다. (5)에서 배치 삭제를 영속화한 뒤 `null`로 정리한다. 삭제 후 이 값의 정리 전에 중단되면 (2a)에서 다음 회전 전에 `null`을 영속화하므로 바이트가 같은 연속 두 새 배치도 각각 한 번씩 집계된다.
+       - `streams`: 최대 **14개** 활성 스트림 LRU 맵. 각 엔트리는 `next_seq` (u64), `evicted_min_seq` (u64), `evicted_max_seq` (u64), `evicted_count` (u64), `reentry_floor_seq` (`Option<u64>`), `prior_gap_unknown` (bool)을 보유한다. `timeout_drops_unknown` 및 71자 `last_drain_id`, 14개 UUID 런 스트림의 최대폭 `u64::MAX` 값을 포함한 모든 필드를 compact JSON으로 직렬화할 때 스키마 폭 기준 최악 크기는 **3,985 바이트**(`prior_gap_unknown: false`; `true`일 때는 **3,971 바이트**)로 4 KiB 하드 실링(4,096 바이트)을 엄격히 만족한다.
+         - **LRU Hit 정밀 복구 계약 (`reentry_floor_seq: null, prior_gap_unknown: false`)**: 복구 대상 런이 14개 LRU 맵에 유지 중이고 재진입 이력이 없는 경우, 스트림 파일의 실제 마지막 유효 순번 `recovery_tail = max(last_valid_normal_event_seq, last_valid_storage_gap_end_seq)`($T$)와 `.meta.json.streams[run].next_seq`를 대조하여 미기록 결측 사건의 정확한 범위 `gap_range: [T + 1, next_seq - 1]` (단일 유실 시 `[N, N]`)과 `lost_count: next_seq - 1 - T`를 오차 없이 정밀 복구한다.
+         - **LRU Miss 안전 저하(Degraded Precision) 계약**: 14개 초과로 가장 오래된 엔트리가 LRU에서 퇴출되어 `overflow_evicted_count`와 `global_seq_floor`에 접혀 들어간 경우, 해당 스트림은 퇴출 이전 구간의 `next_seq` 상한이 소실되므로 `gap_range: null`, `lost_count_unknown: true`로 정밀도가 안전하게 저하된다.
+         - **LRU 재진입(Re-entry) · 최초 재진입 쓰기 vs 후속 4단계 선행 갭 실체화 계약**:
+           - **경로 A — 최초 재진입 쓰기(LRU miss 상태에서 새 사건을 기록하려는 writer)**: `.lock` 아래에서 `recovery_tail = max(last_valid_normal_event_seq, last_valid_storage_gap_end_seq)`와 `start_seq = max(recovery_tail + 1, global_seq_floor + 1)`를 산출하고 `reentry_floor_seq = Some(start_seq)`, `prior_gap_unknown = (start_seq > recovery_tail + 1)`, **`next_seq = start_seq + 1`**로 새 LRU 엔트리를 `.meta.json.streams[run]`에 먼저 영속화(atomic replace + fsync)한 뒤, **같은 호출이 곧바로 자신의 사건 `N = start_seq`를 append**한다(중단 없이 완료되면 `start_seq` 예를 들어 `101`이 정상 사건으로 기록되며 결측 마커는 생성되지 않는다). 만약 `next_seq = start_seq + 1` 영속화 직후·사건 `start_seq` append 전에 프로세스가 비정상 종료되면, 비로소 `start_seq`(`101`)이 미기록 상태로 남는다.
+           - **경로 B — 재진입 이후 복구 또는 후속 writer(이미 `streams[run]`이 LRU에 존재하고 `reentry_floor_seq = Some(F)`인 상태)**: 장애 복구 리더가 꼬리를 대조할 때는 **재진입 이후 미기록 구간만 `post_lo = max(recovery_tail + 1, F)`로 한정하여 `[post_lo, prev_next_seq - 1]` (`post_lo <= prev_next_seq - 1`일 때만)의 결측을 복구**하며 미배정 중간 구간 `[recovery_tail + 1, F - 1]`은 절대 결측으로 합산하지 않는다.
+         - **`next_seq` 선행 영속화 및 4단계 후속 쓰기/선행 갭 실체화 순서 불변식 (Write Ordering Invariant)**: `.lock` 아래에서 이미 LRU에 등록된 스트림(일반 hit 또는 경로 A 완료·중단 후 재진입 스트림)에 새 정상 사건 $N = \text{prev\_next\_seq}$를 기록하려는 모든 후속 writer는 반드시 다음 **고정 4단계 순서**를 따른다:
+           1. **(1) 이전 `next_seq` 기반 결측 확정**: 현재 디스크의 `recovery_tail = max(last_valid_normal_event_seq, last_valid_storage_gap_end_seq)`와 아직 갱신 전인 `prev_next_seq`로 `post_lo = reentry ? max(recovery_tail + 1, F) : recovery_tail + 1`, `hi = prev_next_seq - 1`을 계산한다.
+           2. **(2) 선행 `storage_gap` 마커 영속화 (`post_lo <= hi`일 때)**: 아직 기록되지 않은 결측이 존재하면 새 `next_seq`를 올리기 **전**에, 이미 예약되었으나 미기록된 끝 번호 `hi`를 대표하는 단일 마커 `storage_gap{event_seq: hi, start_seq: post_lo, end_seq: hi, lost_count: hi - post_lo + 1}`를 스트림에 영속화한다(재진입 상태의 `reentry_floor_seq`, `prior_gap_unknown: true`는 유지). `storage_gap.end_seq`도 `recovery_tail`에 반영되므로 마커 기록 직후 중단되더라도 재실행 시 `post_lo = hi + 1 > hi`가 되어 동일 갭이 절대 이중 실체화되지 않는다.
+           3. **(3) `next_seq = N + 1` 선행 영속화**: **오직 `post_lo > hi`이거나 (2)의 `storage_gap` 마커 영속화가 성공한 뒤에만**(마커 쓰기 실패 시 (3)·(4)로 진입 금지), `.meta.json.streams[run].next_seq`를 $N + 1$로 먼저 원자적 교체+fsync한다 (예: `prev_next_seq = 102`이면 `103` 영속화).
+           4. **(4) 사건 $N$ append**: 마지막으로 사건 `event_seq = N`(예: `102`)를 스트림에 append한다. 따라서 `file_tail_seq = 15, global_seq_floor = 100`에서 경로 A 재진입이 중단 없이 끝나면 정상 사건 `101`이 기록되고; 경로 A에서 `next_seq = 102` 영속화 직후 `101` append 전 중단된 뒤에는 경계 **(i)**(마커 영속화 전) 및 **(ii)**(`101` 마커 영속화 후·`next_seq=103` 전)에서 `[101, 101]` 1건만 1회 복구·보존되며, 경계 **(iii)**(`next_seq=103` 영속화 후·사건 `102` append 전)에서는 `[101, 101]` 마커가 보존된 상태에서 후속 복구/쓰기가 `[102, 102]`를 정확히 추가 복구한다(세 경계 모두에서 `[16, 100]` 85건 오집계는 0건이며 스트림 지표는 **`gap_range: null`, `lost_count_unknown: true`**를 일관 유지한다).
+   - 진단 전역 동기화 락: `<git common dir>/agent-flow/diagnostics/.lock`
+   - **물리적 분리 불변식**: `<ws>/.agent-flow-scratch/renders.jsonl`, `commands.jsonl`, `reads.jsonl` 및 원장 파일들과 완전히 다른 디렉터리에 상주하며, 훅·수거기·`next()`가 읽는 파일 경로에 진단을 섞는 것은 엄격히 금지된다.
+
+2. **명시적 쓰기 주체 (Writer ownership — stdout/stderr FD 분리 및 최종 반환 직전 비차단 인계)**:
+   - 훅 실행 진단: `af hook <name>` 프로세스는 먼저 (a) stdout flush(필요 시) 및 (b) 기존 운영 스풀(`renders.jsonl`, `commands.jsonl`, `reads.jsonl`) 기록(`emit_submitted()` 등)을 모두 완료한 뒤, **최종 반환 직전에** 확정된 결과(`submitted_uncollected` vs `stdout_flushed_spool_append_failed` 등)를 담은 사건 페이로드를 **호스트의 `stdout`/`stderr` 쓰기 FD를 전혀 상속·보유하지 않는 분리 진단 writer**(표준 입출력을 `/dev/null`로 닫고 분리 실행하는 보조 writer 또는 비차단 인계 대상)에게 **지연 0 비차단 인계**만 수행하고 즉시 종료한다. 실제 진단 파일 잠금(`.lock`/`.lock_timeout.lock`), 4단계 `next_seq` 선행 `fsync` 영속화, append, 로컬 회전은 전부 **호스트 파이프와 단절된 해당 분리 진단 writer**가 전담한다.
+   - 제어기 상태 전이 진단: 제어기 프로세스(`af`)가 전담한다.
+
+3. **수학적으로 엄밀한 전역 20,000건 및 50 MiB 절대 상한 보존 공식**:
+   - **계정 규칙 및 갭 라인 수학**:
+     - 개별 사건 라인과 `storage_gap` 마커 라인 모두 사건 건수($E$) 1건으로 계상한다.
+     - 진단 디렉터리 내 모든 파일(이벤트, 갭 마커, `.meta.json`, `.lock_timeout.jsonl`, `.lock_timeout.draining`)의 디스크 바이트 합계를 저장 용량($B$)으로 계상한다:
+       $$B = B_{\text{events}} + B_{\text{meta}} + B_{\text{timeout}} \le 50\text{ MiB}$$
+       ($B_{\text{timeout}}$은 단일 `.lock_timeout.jsonl` 및 단일 `.lock_timeout.draining` 합계를 포괄하며 **$B_{\text{timeout\_reserved}} = 16\text{ KiB}$**를 전용 예약한다).
+     - **갭 라인 슬롯 치환 수학**: $K$개의 라인을 1개의 `storage_gap` 마커 라인으로 치환할 때 확보되는 순수 슬롯은 $K - 1$개이다 ($K > 1$). $K = 1$인 파일을 1줄 gap으로 치환하면 건수는 줄어들지 않는다 ($1 - 1 = 0$).
+   - **하드 실링**: 전체 진단 저장소 합계 **$E_{\text{max}} = 20,000$건 및 $B_{\text{max}} = 50\text{ MiB}$ 절대 상한**.
+   - **25ms 락 타임아웃 · 0 ms 보조 try-lock · 50ms 총 인라인 예산 및 무영향 반환 규약**:
+     - **단일 단조 시계 인라인 예산 · 훅 종료/EOF 비차단 불변식**: Claude `prompt-context`의 4초 제한 등 훅 레이턴시 보장을 위해, 훅(`af hook`)은 stdout flush와 기존 운영 스풀(`renders.jsonl`, `commands.jsonl`, `reads.jsonl`) 기록을 마친 뒤 **최종 반환 직전에** 호스트 `stdout`/`stderr` 쓰기 FD를 전혀 상속·보유하지 않는 **분리 진단 writer**에게 사건 페이로드를 지연 0 비차단 인계(handoff)하고 즉시 `exit`한다. 따라서 호스트가 관측하는 **`af hook` 프로세스 종료와 `stdout`/`stderr` 파이프 EOF는 어떠한 진단 락 대기나 진단 `fsync` 지연에도 절대 블로킹되지 않는다.** 분리 진단 writer(및 제어기 writer)는 `.lock` 대기 진입 직전부터 **하나의 단조 시계(monotonic clock) 기한(총 50 ms)**을 기산한다. (a) 전역 `.lock` 락 대기는 최대 25 ms다. (b) 타임아웃 writer는 보조 락(`.lock_timeout.lock`)을 0 ms 대기(`flock(LOCK_EX | LOCK_NB)`)로 시도하며, 획득 뒤에도 최초 기한의 잔여 예산으로만 후속 작업을 시작한다. (c) 이 기한은 `.lock` 보유 드레이너의 보조 락 대기와 두 경로의 **새 I/O·`ftruncate`·`fsync` 착수**(스풀 처리·드레인·`next_seq` 영속화·append·로컬 회전 등)에 적용한다. 예산이 소진되면 새 작업 착수를 생략한다. 이미 착수되어 진행 중인 커널 `fsync`만 비차단 인계 구조에 따라 훅 종료와 두 파이프 EOF에서 분리된 채 완료될 수 있다. 사건 `N`은 `next_seq` 선행 `fsync`가 성공하고 잔여 예산이 있을 때만 append하여 §37.4.1 쓰기 순서 불변식을 보존한다. §37.4.4 무영향 불변식에 따라 분리 진단 writer 내부에 인위적 `fsync` 지연을 주입하고 **그 지연이 활성 상태인 동안에도**, 훅 stdout 바이트, 종료 코드, **호스트 관측 훅 종료 및 두 파이프(`stdout`/`stderr`) EOF 반환**, 원장 동작은 100% 불변이다.
+     - **훅 경로 로컬 회전 vs 쓰기 CLI 다중 런 전역 퇴출 불변식**: 분리 진단 writer는 훅 경로의 25ms `.lock` 대기 아래에서 **해당 사건이 속한 단일 스트림 파일에 대한 로컬 Head+Tail 회전(local single-file Head+Tail rotation)만 수행**하며, 동기식 디렉터리 풀 스캔(full-directory scan) 및 다중 런 전역 GC(Stages 1–4)는 훅 경로에서 일절 수행하지 않는다. 훅 진단 writer 실행 시 `.meta.json` 캐시 기준 전역 상한이 이미 포화 상태이고 로컬 단일 파일 회전으로도 수용 불가하면 `record_lost(budget_saturated)`로 즉시 페일오픈한다. 전체 다중 런 전역 퇴출(Stages 1–4)은 실제 상태를 변경하는 쓰기 CLI 명령인 **`af continue`, `af start`, `af abort` 종료 시점에만 배타적으로 집행**된다. (`af status`는 읽기 전용으로 퇴출을 실행하지 않으며, 구버전 명령인 `af reconcile` 및 단독 `af run`은 현행 CLI에 존재하지 않음).
+     - **락 획득 실패 시 즉시 페일오픈 및 `.lock_timeout.lock` 비차단 직렬화 4 KiB + 잘린 꼬리 복구 + 센티넬 규칙**: 일반 타임아웃 스풀 레코드는 직렬화 1줄 최대 **≤ 256 바이트**(`line_len <= 256`)를 초과하지 않는다. 25ms 내에 `.lock`을 획득하지 못한 경우, 분리 진단 writer는 **`event_seq`를 배정하지 않고 `.lock`으로 보호되는 `.meta.json`도 건드리지 않은 채 즉시 페일오픈(fail-open)하여 진단 기록을 생략(`record_lost(lock_timeout)`)**한다. 이때 보조 파일 `.lock_timeout.jsonl`에 기록하려는 타임아웃 writer는 전용 보조 락 `<common>/agent-flow/diagnostics/.lock_timeout.lock`에 대해 **락 대기 0 ms(`flock(LOCK_EX | LOCK_NB)`)**만 시도한다. (1) `LOCK_NB` 획득에 실패하면 스풀 I/O를 생략하고 즉시 반환한다. 기존 스풀이 `> 4,096 B`여도 추가 기록은 0 B이고, 미기록 건에는 하한 회계를 적용한다. (2) 락 획득 후에도 최초 50 ms 단조 시계 예산을 새 I/O·`ftruncate`·`fsync`의 착수마다 확인한다. 스풀 읽기 도중 예산이 소진되면 새 `ftruncate`·쓰기·`fsync` 없이 락을 해제하고 반환한다. 기존 `> 4,096 B` 스풀의 `<= 4,096 B` 정규화는 **잔여 예산이 있는 다음 `.lock_timeout.lock` 보유 시도**로 넘긴다. 예산이 남으면 락 보유 상태에서 `.lock_timeout.jsonl`을 열어 먼저 **불완전 꼬리(trailing partial line, 마지막 `\n` 이후 잔여 바이트)가 있으면 `ftruncate`로 마지막 `\n` 경계(`clean_len`)까지 정리**한 뒤, **반드시 크기 ≤ 4,096 B 불변식부터 검사**한다(이미 `clean_len > 4,096`인 손상 스풀이 존재하면 유효 센티넬 조기 반환 전에 먼저 마지막 유효 줄부터 개행 경계로 역절삭 `ftruncate`하여 `clean_len <= 4,096` 및 센티넬 포함 시 `<= 4,096`으로 정규화한다). 정규화 후 유효한 `"{"overflow":true}\n"` 줄이 이미 존재하면 추가 쓰기 없이 즉시 닫고 반환한다. (3) 없으면 `clean_len`을 검사하고 마지막 **32 바이트를 1회성 오버플로 센티넬 전용으로 예약**한다: `clean_len >= 3,840 || clean_len + line_len > 4,064`이면 일반 줄을 append하지 않고 18바이트 `{"overflow":true}\n`를 정확히 1회 기록하려 하되, 반드시 **`clean_len + 18 <= 4,096` 조건을 검사**한다. 만약 `clean_len + 18 > 4,096`이면 절대 append하지 않고, 마지막 유효 줄부터 개행 경계로 역절삭(`ftruncate`)하여 `trimmed_len + 18 <= 4,096`을 만족시킨 뒤 센티넬을 교체 기록하거나(또는 공간 확보 불가 시 4,096 B를 초과하지 않고 거부), `<= 4,096 B`일 때만 기록해 **보조 락 보유 중 새로 쓰는 모든 분기에서 4,096 B(4 KiB) 초과를 금지**한다. 정상 작동 및 락 보유 복구 완료 후 `.lock_timeout.jsonl`은 **4,096 B를 절대 초과하지 않으며**, 유효 센티넬은 최대 1줄만 존재한다.
+     - **단일 고정 `.lock_timeout.draining` + 사전 `last_drain_id` 초기화 + 본문·디렉터리 영속화 선행 멱등 드레인 파이프라인**: `.lock`을 획득한 정상 writer(또는 쓰기 CLI 마무리 드레인)는 배타적 `.lock` 아래에서 다음 고정 순서로 드레인을 수행한다 (락 계층은 항상 `.lock` → `.lock_timeout.lock` 순이며 타임아웃 writer는 `.lock`을 절대 획득하지 않으므로 교착 불가): (1) 이전 드레인 도중 중단으로 **고정 단일 파일 `.lock_timeout.draining`이 이미 존재하면 이를 먼저 완료**하되(존재하는 동안 새 `.lock_timeout.jsonl` 덮어쓰기 `renameat` 및 `last_drain_id` 초기화 금지):
+       - **(1a) `last_drain_id != null`**. 이미 집계된 배치이므로 모든 재개에서 `+0`을 적용하고 역절삭을 금지한다. 크기가 `<= 4,096 B`이면 (2c)의 부모 디렉터리 `fsync`와 `.draining` 본문 `fsync`가 성공한 뒤 원본 전체 바이트 해시를 한 번 계산해 비교한다. 해시가 `last_drain_id`와 일치하면 (4) 직후 크래시 재개로 보고 바로 (5)로 간다. 크기가 `> 4,096 B`이거나 해시가 불일치하면 손상 배치로 처리한다. 초과 배치의 해시 계산과 불일치 배치의 해시 재계산을 금지하고, `timeout_drops_unknown = true`를 `.meta.json` 원자적 교체와 `fsync`로 영속화한 뒤 바로 (5)에서 폐기한다.
+       - **(1b) `last_drain_id == null`**. 미집계 배치가 `> 4,096 B`이면 개행 경계로 `<= 4,096 B` 이내까지 역절삭한다. (2c)의 부모 디렉터리 `fsync`와 `.draining` 본문 `fsync`를 모두 성공한 뒤 (3)·(4)로 진행한다.
+       - **(2) 신규 회전**. `.lock_timeout.draining`이 없을 때만 회전한다. (2a) `last_drain_id`가 남아 있으면 먼저 부모 디렉터리를 `fsync`하여 앞선 `unlink`를 영속화하고, `last_drain_id = null`을 `.meta.json` 원자적 교체와 `fsync`로 영속화한다. (2b) 최초 50 ms 인라인 예산의 잔여 시간 내 유한 대기로 `.lock_timeout.lock`을 획득한다. 획득에 실패하거나 잔여 예산이 소진되면 이번 회차 드레인을 생략하고, 정규화는 잔여 예산이 있는 다음 락 보유 시도로 넘긴다. 락과 잔여 예산이 있으면 기존 스풀이 `> 4,096 B`일 때 개행 경계로 `<= 4,096 B`까지 절삭한 뒤, `.lock_timeout.jsonl`을 `.lock_timeout.draining`으로 원자적 `renameat`하고 즉시 보조 락을 해제한다. 모든 타임아웃 writer의 open/write/close가 보조 락 안에서 끝나므로 회전 시점에 배치를 연 쓰기 FD는 0개다.
+       - **(2c) 해시 계산 전 영속화**. (1a)의 `<= 4,096 B` 재개에서 비교용 해시를 계산하기 전과 (1b) 또는 (2)의 미집계 배치가 (3)·(4)로 진행하기 전에 반드시 **부모 디렉터리 `fsync`와 `.lock_timeout.draining` 본문 `fsync`가 모두 성공**해야 한다. 어느 하나라도 완료되지 않으면 해시 계산과 합산을 생략하고 배치를 다음 재개에 남긴다.
+       - **(3) 미집계 배치 해시 계산**. (2c)를 완료한 미집계 `.lock_timeout.draining`의 전체 바이트로 `drain_id = "sha256:<hex>"`를 계산한다.
+       - **(4) 최초 가산 및 ID 영속화**. **`last_drain_id == null`인 미집계 배치에만 최초 가산과 ID 기록을 허용**한다. 개행 완결 유효 타임아웃 줄 수를 `unsequenced_drops`에 1회 가산한다. 유효 `{"overflow":true}` 센티넬 줄은 `+0`으로 처리하고 `timeout_drops_unknown = true`를 설정한다. 이 변경과 `last_drain_id = drain_id`를 같은 `.meta.json` 원자적 교체와 `fsync`로 영속화한 뒤 (5)로 간다.
+       - **(5) 배치 정리**. `.lock_timeout.draining`을 `unlink`하고 **부모 디렉터리 `fsync`에 성공한 뒤** `last_drain_id = null`을 `.meta.json` 원자적 교체와 `fsync`로 영속화한다. `unlink` 후 ID 정리 전에 크래시해 파일 없이 ID가 남으면 (2a)에서 정리를 완료한다. 정상·복구 완료 후 `.lock_timeout.jsonl`(≤ 4 KiB)과 `.lock_timeout.draining`(≤ 4 KiB)의 합계는 **≤ 8 KiB(≤ $B_{\text{timeout\_reserved}} = 16\text{ KiB}$)**다.
+     - 최대 압축 후에도 신규 라인과 필요 갭 마커를 수용할 예산이 부족한 경우, 하드 실링을 초과하지 않고 쓰기를 안전하게 생략(`record_lost(budget_saturated)`)한다.
+   - **런별 및 미결속 표준 상한**:
+     - 미결속 표준 상한: 최대 2,000건, 최대 2 MiB.
+     - 런별 표준 상한: 런당 최대 5,000건, 최대 10 MiB (Head ≤ 50 + Tail ≤ 100 우선 보존, 중간 구간 단일 마커 `storage_gap{start_seq, end_seq, lost_count}` 치환).
+   - **결정론적 다단계 퇴출 파이프라인 (Deterministic Eviction Pipeline)**:
+     전역 다중 런 퇴출(Stages 1–4)은 위 불변식에 따라 **쓰기 CLI 명령(`af continue`, `af start`, `af abort`) 종료 시점에만 배타적으로 트리거**되며 (훅 실행 경로는 단일 파일 로컬 회전만 수행), 다음 순서로 엄격히 집행된다. **(주의: §6 읽기 전용 계약에 따라 `af status`는 상태를 조회만 하며 퇴출을 절대 실행하지 않는다. 신규 CLI 동사 추가 금지 원칙에 따라 별도의 `af maintenance` 명령은 신설하지 않는다)**:
+     1. **단계 1 (만료 퇴출)**: 완료된 런(`run.done`, `run.aborted`), 14일 이상 활동이 없는 비활성 미완료 런, 및 `unassociated.jsonl`에 대해 14일 경과 레코드를 우선 삭제한다. (완료 런의 최종 디스크 영구 제거 시 해당 런 디렉터리를 완전히 삭제함).
+     2. **단계 2 (완료 런 FIFO 퇴출)**: 총 건수 > 20,000건 또는 총 용량 > 50 MiB인 경우, 가장 오래된 완료 런부터 파일 전체를 삭제한다.
+     3. **단계 3 (미결속 스트림 동적 압축)**: 여전히 초과 상태인 경우, `unassociated.jsonl`을 선두 FIFO 순환하여 최대 100건까지 동적으로 압축한다.
+     4. **단계 4 (미완료 런 동적 쿼터 배정 및 전 구간 바이트 압박 축소)**:
+        - 잔여 미완료 런 수를 $N_{\text{unfinished}}$라 할 때, 가용 이벤트 예산 $E_{\text{avail}} = 20,000 - E_{\text{unassociated}}$, 가용 바이트 예산 $B_{\text{avail}} = 50\text{ MiB} - B_{\text{unassociated}} - B_{\text{.meta.json}} - B_{\text{timeout\_reserved}}$ ($B_{\text{timeout\_reserved}} = 16\text{ KiB}$)에 대해 런당 이벤트 할당 상한 $Q = \lfloor E_{\text{avail}} / N_{\text{unfinished}} \rfloor$, 바이트 예산 $B_{\text{run}} = \lfloor B_{\text{avail}} / N_{\text{unfinished}} \rfloor$을 계산한다.
+        - **전 구간 바이트 압박 축소 공식**:
+          - $Q \ge 151$: Head 50 + Tail 100 + 1 gap 마커 유지. 단, 런의 디스크 크기가 $B_{\text{run}}$을 초과하는 경우, Tail $T$를 100부터 1까지 축소하고, 여전히 초과 시 Head $H$를 50부터 1까지 축소한다.
+          - $3 \le Q < 151$: 각 런의 보존 폭을 Head $H$ + Tail $T$ + 1 gap 마커 $\le Q$로 축소하되, 바이트 예산 $B_{\text{run}}$을 맞추기 위해 Tail $T$와 Head $H$를 최소 1건(Head 1 + Tail 1 + 1 gap = 3건)까지 축소한다.
+          - $Q < 3$ 또는 최소 축소(Head 1 + Tail 1 + 1 gap = 3건) 상태에서 `Head + gap + Tail` (및 `.meta.json`) 디스크 크기가 런 바이트 예산 $B_{\text{run}}$ 또는 전체 50 MiB를 초과하는 경우, 또는 1줄 파일이 예산을 초과하는 경우:
+            **최종 활동 시각(`last_active_ts`)이 가장 오래된 미완료 런부터 해당 `.jsonl` 스트림 파일 전체를 완전히 삭제(0 lines, 파일 영구 제거)하고, 해당 스트림의 `next_seq` 및 퇴출 범위를 `.meta.json.streams`에 영속화(LRU 초과 시 `global_seq_floor` 및 `overflow_evicted_count`에 합산)**하여 파일 시스템 inode와 디스크 공간을 즉시 확보한다. 이로써 **어떠한 비정상 입력/런 폭증 상황에서도 전체 사건 수 $E \le 20,000$ 및 디스크 용량 $B \le 50\text{ MiB}$가 절대 초과되지 않도록 수학적으로 완결**한다.
+
+4. **무영향 불변식 (Zero-impact Invariant across 6 fault modes)**:
+   - 진단 시스템이 아래 6대 장애 모드(Disabled, Empty, Saturated, Write-failed, Corrupted, Deleted)에 처하더라도:
+     - 훅의 stdout 바이트 및 exit code는 100% 동일(byte-identical)해야 한다.
+     - 제어기의 `next()` Decision 및 후속 `continue`에 의해 기록되는 원장 바이트는 100% 동일(byte-identical)해야 한다.
+     - 진단 I/O나 순환(rotation) 작업이 훅 출력, 종료 코드, 원장 반영의 전제 조건(precondition)이 되어서는 절대 안 된다.
+
+5. **개인정보 및 비밀 경계**:
+   - 원시 대화 내용(raw conversation), 명령어 인자 원문(`argv`), API 키/토큰/자격증명은 진단 스키마에 절대 저장하지 않는다.
+   - 외부(GitHub, 원격 수집기 등)로 자동 전송하지 않으며 기본 설정의 외부 요청은 0건이다.
+
+6. **비확장 경계**:
+   - 새로운 `af` CLI 동사를 추가하지 않는다.
+   - `af-board/1` 프로토콜 필드를 변경하지 않는다.
+   - `#179` 장애 자동 수집은 본 사건 계약과 178-1 구현, 그리고 `#148` 대조 검증이 통과된 이후에만 연결한다.
+
+### 37.5 178-1 수락 사례 표 (M0 병합 후 해제)
+
+| 픽스처 ID | 시험 대상 구체 입력 및 전제 조건 고정 | 기대 진단 분류 및 사유 코드 | 검증 단언 및 판정 기준 |
+|---|---|---|---|
+| `fixture_owner_session` | 직접 `af continue` 바인딩 실행 (`single_lifecycle` 락 획득 경로), 활성 런 최신 attempt 1의 바인딩 소유자 세션, `Decision::Render` 상태 | `verdict_category`: `observed`<br>`reason_code`: `render_handed` | stdout에 render 본문/토큰 방출, `runtime.outcome` = `Context`, Claude exit 0, `renders.jsonl` 제출 줄 기록, `ledger_snapshot` = 락 아래에서 직접 읽은 `dir_fresh_locked` 원장의 `(seq, hash)` 기록 단언 |
+| `fixture_subagent_exclusion` | `event.agent_id = Some("subagent-1")`을 가진 서브에이전트 호출 | `verdict_category`: `normal_excluded`<br>`reason_code`: `subagent_call` | stdout 빈 출력, `runtime.outcome` = `Allow`, exit 0, 메인 소유자의 render 및 attempt 토큰이 미소모 상태로 보존됨 단언 |
+| `fixture_duplicate_delivery` | **사례 A (`already_handed`)**: 동일 세션 ID에 동일 `(invocation, attempt, render_digest)`가 `renders.jsonl`에 이미 기록된 상태에서 일반 `PostTool` 호출이 `pending_render`에 진입하여 `handed()` 참을 반환하는 경로 고정<br>**사례 B (`held_reference_line`)**: Claude 호스트, `SessionStart` `session-render` 등록 유효, `hook_silent()` false, 최신 generation 이후 `PreCompact` 없음, **현재 시도의 `scope == "full"` 제출이 원장에 이미 수거 완료되어 있고, 현재 `bounded_render()` 호출도 `scope == "full"`을 반환하며**, `holds_render()`가 보유 해시를 반환하고 body 바이트와 일치하는 조건에서 직접 `continue` / `wrapped_lifecycle` 호출 | 사례 A: `normal_excluded` / `already_handed`<br>사례 B: `normal_excluded` / `held_reference_line` | 사례 A: stdout 빈 출력, `runtime.outcome` = `Allow`, exit 0, 추가 스풀 쓰기 0건 단언<br>사례 B: 1줄 참조(`RENDER_REF` 포인터) 방출, `runtime.outcome` = `Context`, exit 0, `renders.jsonl`에 `scope: "reference"` 기록 단언 (`session_render`는 `held=None`이므로 이 픽스처 대상에서 배제) |
+| `fixture_host_confirmed_non_invocation` | 호스트 도구 완료 transcript 존재 ∧ 호스트 감사 로그로 훅 바이너리 미호출 입증 | `verdict_category`: `confirmed_hook_not_invoked`<br>`reason_code`: `host_evidence_missing_hook` | 호스트 측 독립 증거가 있을 때만 판정; 단순히 진단 로그 부재만으로는 이 판정을 내리지 못함을 음성 대조군으로 증명 |
+| `fixture_interrupted_observation` | **사례 A (I/O 쓰기 장애 · 타임아웃 스풀 배치/부분 센티넬/경합 주입)**: 진단 싱크를 쓰기 불가 상태로 만들어 디스크 쓰기 오류를 유발하고, 별도 하위 시험에서 **(A-1)** 내용이 100% 동일한 연속 두 `.lock_timeout.jsonl` 배치 A·B와 함께 A 드레인의 `renameat` + 부모 `fsync` 직후 **`.draining` 본문 `fsync` 직전**·**`.draining unlink` 직전**·**`unlink` 직후(`last_drain_id = null` 정리 전)** 3개 크래시 경계, **(A-2)** 4,064 B 상태에서 18 B 센티넬의 앞 15 B 부분 쓰기(4,079 B) 후 재시도·드레인 및 `LOCK_NB` 단독 경합 대조군 주입, **(A-3)** 유효 타임아웃 1줄을 (4)에서 집계하고 `unlink` 직전에 중단한 뒤 두 독립 시험에서 `.draining`을 외부 손상시킴(`> 4,096 B`로 확장 또는 개행 없는 1바이트를 붙여 `<= 4,096 B`와 유효 타임아웃 1줄을 유지하면서 전체 바이트 해시 불일치 유발)<br>**사례 B-1 (LRU Hit 선행 영속화 중단)**: 런이 14개 LRU 맵에 유지된 상태에서(`reentry_floor_seq: null`) 호스트 파이프와 분리된 훅 진단 writer 프로세스가 사건 $N$ 기록 전 `.lock` 아래에서 `.meta.json.streams[run].next_seq`를 $N + 1$로 선행 영속화(`fsync`)한 직후, 라인 flush 전 비정상 종료되거나 꼬리 잘림(tail-truncation)이 발생한 결정적 장애 주입<br>**사례 B-2 (LRU Miss 퇴출 · 무중단 재진입 대조군 · 후속 `102` 3지점 중단)**: 런이 14개 LRU 맵에서 퇴출(`global_seq_floor = 100`, 파일 꼬리 `15`)되어 `gap_range: null`, `lost_count_unknown: true`가 산출된 상태에서, **(대조군)** 중단 없이 경로 A로 최초 재진입 시 정상 사건 `101`이 기록됨을 확인하고, **(장애)** 경로 A가 `reentry_floor_seq = 101`, `prior_gap_unknown = true`, `next_seq = 102` 영속화 직후 `101` 기록 전 중단된 뒤 다음 3가지 세부 중단 경계: **(i)** 선행 `storage_gap` 영속화 직전 중단, **(ii)** `storage_gap{event_seq: 101, start_seq: 101, end_seq: 101, lost_count: 1}` 영속화 직후·`next_seq = 103` 갱신 전 중단, **(iii)** `next_seq = 103` 영속화 직후·사건 `102` append 전 중단<br>**사례 C (호스트 확인 스폰 실패)**: 호스트 감사상 훅 바이너리 execve/스폰 실패 확인 (World::load 전 단계)<br>**사례 D (양측 활동 부재)**: 호스트 및 훅 양측 활동 관측 전무 | 사례 A: `record_lost` / `io_write_failed` (`timeout`: `lock_timeout`)<br>사례 B-1·B-2: `record_lost` / `io_write_failed` (꼬리 결측 탐지·파싱 손상 복구 및 LRU miss 불확실성 보존)<br>사례 C: `hook_error` / `hook_spawn_failed`<br>사례 D: `host_unobserved` / `no_host_activity` | 사례 A: `dropped_count` 가산, `gap_range` 보존; (A-1) 본문 `fsync` 직전(재개 시 (2c)의 부모 디렉터리와 `.draining` 본문 `fsync`를 모두 마친 뒤 합산)·`unlink` 직전·직후 크래시 재개를 포함해 동일 바이트 배치 A·B가 정확히 각 1회(`+1`, `+1` 합계 `2`건)만 집계됨을 단언. `unlink` 직전 무손상 재개에서는 (2c) 두 `fsync` 후 해시가 일치하고, 가산 `+0`과 불확실성 플래그 유지 및 (5) 정리를 단언. (A-2) 센티넬 부분 쓰기 재시도 후 유효 센티넬 **1개**, 파일 크기 **≤ 4,096 B**, 센티넬 자체 가산 **0건**, `dropped_count_unknown: true`(`timeout_drops_unknown: true`) 단언 및 `LOCK_NB` 단독 경합 시 하한 동작(`dropped_count = 0, dropped_count_unknown = false`) 대조 확인. (A-3) 두 손상 배치 모두 역절삭과 해시 재계산 없이 `+0`(`unsequenced_drops`의 타임아웃 기여분은 `1` 유지)을 단언. 초과 배치는 해시 계산을 생략하고, 이하 배치는 (2c) 두 `fsync` 뒤 원본 전체 바이트 해시 불일치를 확인한다. 두 경우 모두 `timeout_drops_unknown = true`를 `.meta.json` 원자적 교체와 `fsync`로 영속화한 뒤 (5)로 폐기하여 `metrics.dropped_count_unknown: true`와 배치 부재 및 `last_drain_id == null`을 단언<br>사례 B-1: `.meta.json.streams[run]`의 영속화된 `next_seq`($N+1$)와 스트림 파일의 실제 마지막 순번($N-1$)을 대조하여, 누락된 $N$번 사건의 결측(`gap_range: [N, N]`)과 `record_lost(io_write_failed)`를 정확히 복구 단언하며 순번 재사용 방지를 검증<br>사례 B-2: LRU miss 상태에서 `gap_range: null`, `lost_count_unknown: true`를 단언하고, 무중단 재진입 대조군은 정상 사건 `101`이 누락 없이 기록(`101` 마커 미생성)됨을 단언하며, 중단 3개 지점 **(i)·(ii)·(iii)** 모두에서 `[16, 100]`을 오계산하지 않고 `(i)`·`(ii)`에서는 `[101, 101]` 1건만 정확히 1회(이중 생성 0회) 보존·기록되고 `(iii)`에서는 `101` 마커가 보존된 채 `[102, 102]`만 추가 복구되며 스트림 지표 `gap_range: null`, `lost_count_unknown: true`가 일관 보존됨을 단언<br>사례 C: 증거 부재와 명확히 분리된 스폰 실패 전용 사유 코드 귀속<br>사례 D: 임의의 run id를 날조하지 않고 `run_alias: null` 기록 단언 |
+| `fixture_stale_ledger_read` | 훅 판정 시작 시 원장 seq 10 읽음, 판정 도중 제어기가 seq 11을 비동기 추가 | `verdict_category`: `observed`<br>`reason_code`: `hook_judged` | `ledger_snapshot`에 훅이 실제로 읽은 `(seq: 10, hash: h10)`이 기록되어, 사후 도착한 seq 11로 인과를 왜곡하지 않음을 단언 |
+| `fixture_submitted_uncollected` | 훅의 stdout flush 및 `renders.jsonl` 쓰기 완료, 제어기 `collect_submissions()` 실행 전 | `verdict_category`: `submitted_uncollected`<br>`reason_code`: `pending_ledger_collection` | `renders.jsonl` 제출 기록 존재 확인, 원장에는 `render.submitted` 미반영 확인, §33.1 모델 수신 비인증 단언 |
+| `fixture_rotation_head_tail_gap` | **기본 상한 (5,000건)**: 런 상한 5,000건 초과 후 5,001건에서 1차 회전(Head 1..50 + gap `51..4901`, lost_count: 4,851 + Tail 4902..5001 = 151줄) 후, 4,850건을 추가 누적하여 총 9,851건 시점에 2차 회전이 발동하는 조건 (Head 1..50 + gap `51..9751`, lost_count: 9,701 + Tail 9752..9851 = 151줄)<br>**테스트 전용 상한 2단계 픽스처 (`51..5100` 검증)**: 기본 5,000건 상한으로 5,001건 작성(1차 회전 151줄 보존) 후, `AF_TEST_DIAG_MAX_RUN_EVENTS=349`로 설정하고 199건을 추가 작성하여 누적 5,200번째 사건 작성 시점(151 + 199 = 350줄 > 349)에 결정적으로 2차 회전이 발동하는 조건 | `verdict_category`: `record_lost`<br>`reason_code`: `retention_evicted` | 기본 상한 환경에서 1차 회전 gap `51..4901`, 2차 회전 gap `51..9751` 단언; 테스트 전용 2단계 환경에서 누적 5,200건 시점에 단일 마커 `storage_gap{start_seq: 51, end_seq: 5100, lost_count: 5050}` 및 Tail 5101..5200 (총 151줄)로 유지됨을 단언 |
+| `fixture_148_stalled_recovery_contrast` | **Run A (정상 복구 대기 대조군)**: `parallel@1` 팬아웃 그래프에서 다른 형제 작업 가지들(1..$N-1$)이 이미 정지 증명(`quiescent: true, exit_code: Some(0), signal: None, timed_out: false`, provider 오류 부재), `TaskEvidenced` 및 `Exit`에 도달하여 닫혀 있으며, 오직 마지막 가지($N$)만 영수증 수거를 대기하는 상태. 최신 미닫힘 generation, 유효한 영수증(`quiescent: true`, `exit_code: Some(0)`, `signal: None`, `timed_out: false`, 거부 플래그 4종 없음), supervisor·할당·handoff 검증 통과 상태. `continue` 실행 전 `Decision`은 `Blocked(UnknownUnresolved)`이며 (`af_install::status::recovery()` -> `of_decision()`에 의해 CLI JSON `runs[].recovery = { class: "resume_closed", exits: ["continue"] }`를 출력하고 `project::next_command`는 `af status --worktree <ws>`를 안내). `continue` 실행 시 유효한 `ok` 영수증 수거로 `task.published` 기록 및 `next.rs:3093`에 의해 `exited` 간선 활성화, green verify에 따른 `task.evidenced` 완료로 모든 가지가 `Exit`에 도달하여 `next.rs:2917`에 의해 `Advance { node, key: "joined", to }` 격발, 후속 **`integrate` (`Kind::Integrate`, `graph.rs:2104`)** 노드로 전이하여 **`Decision::Merge` (`next.rs:3326`, `decision_delta > 0`)**로 전진 발생<br>**Run B (#148 교착 상태)**: 동일한 `parallel@1` 그래프에서 형제 가지들(1..$N-1$)이 정지 증명을 마치고 이미 `Exit`에 도달하여 대기 중인 상태에서 (**단, 형제 가지의 정지 미확인이나 이전 SPEC 변경으로 대체·취소된 미수거 generation 잔류로 인해 `recovery.rs:262`에서 `abort_only`를 만드는 #147·구세대 상태는 픽스처에서 완전히 배제/제외**), 마지막 가지($N$)가 현재 계획의 최신 비취소·미닫힘 generation에서 `quiescent: true`를 만족하며 일치하는 `(task, attempt, invocation, generation)`을 가진 managed stopped 레코드가 거부 영수증 사유 ∈ {`receipt_interrupted`, `receipt_escaped`, `receipt_output_truncated`, `receipt_spawn_errno`}를 가지며, **다른 수거 가능한 가지가 전혀 없어 fan-out join이 영구 차단된 상태** | Run A: `recovery_classification` = `normal_recovery`<br>Run B: `recovery_classification` = `stalled_recovery`<br>`actual_reason`: 해당 거부 영수증 사유 | Run A는 `continue` 시 영수증 수거, `task.published`, `exited` 및 `joined` 간선 활성화, 후속 `integrate` (`Kind::Integrate`) 노드 전이 및 `joined` 직후 원장에서 재현한 중간 Decision 기준 `Decision::Merge` (`decision_delta > 0`; 단일 `continue` 호출 안에서 `lifecycle.rs:1434`가 `Merge` 실행 후 재평가하기 전 중간 Decision 관측) 전진 발생 단언; Run B는 CLI `runs[].recovery`가 `ResumeClosed[continue]`를 안내하고 `next_command`가 `af status --worktree <ws>`를 출력하더라도, `continue` 실행 시 닫힘(run closure) 0건, Decision 변화 0건, 새 attempt 0건의 무진전 상태임을 정확히 대조 식별 단언 (#148 코드 수정은 범위 밖) |
+| `fixture_spool_separation` | 훅 및 제어기 진단 기록 실행 | `isolation_pass` (음성 대조군 포함) | 모든 진단 사건이 `<common>/agent-flow/diagnostics/...`에만 기록되고 `<ws>/.agent-flow-scratch/renders.jsonl`에는 순수 전달 줄만 남음을 검증. **RED 음성 대조군**: `renders.jsonl`에 진단 JSON 줄을 의도적으로 주입 시 격리 테스트가 반드시 실패(FAIL)함을 단언 |
+| `fixture_zero_impact_6_modes` | 진단 시스템 6대 장애 모드 (Disabled, Empty, Saturated, Write-failed, Corrupted, Deleted) 및 진단 writer `fsync` 지연 진입 신호(`fsync.delay.entered`) 활성 유지 주입 | `zero_impact_pass` | 결정적 동일 입력에서 6대 모드 전부와 진단 writer가 실제 지연 `fsync`에 **진입했음을 시험 훅/관측 신호로 확인한 뒤 지연 fault 해제 전** 활성 구간에서 호스트가 훅 프로세스 종료, `stdout` 파이프 EOF, `stderr` 파이프 EOF를 각각 비차단 관측하고, 훅 stdout 바이트, exit code, `next()` Decision, 후속 `continue` 원장 바이트 100% 동일(byte-identical) 검증 |

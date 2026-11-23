@@ -10,7 +10,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "MIT"
 publish = false
-repository = "https://github.com/chonamdoo/agentFlow"
+repository = "https://github.com/chonamdoo/agentflow-core"
 
 [workspace.dependencies]
 af-boundary = { path = "crates/af-boundary" }
@@ -41,9 +41,13 @@ yaml-rust2 = { version = "=0.10.4", default-features = false }
 unsafe_op_in_unsafe_fn = "deny"
 # Kani proof harnesses (`cargo kani`, docs/fuzzing.md) live under `cfg(kani)`.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+unfulfilled_lint_expectations = "deny"
+unused_must_use = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 strip = true

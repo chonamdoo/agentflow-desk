@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -138,7 +139,7 @@ def test_disable_07_sup_watch(tmp_path: Path):
         rep_path = cell.root_dir / "d07-report.json"
         wproc = cell.spawn_worker(
             run.run_id,
-            ["--setsid-children", "2", "--call", "af abort --run $AF_RUN"],
+            ["--setsid-children", "2", "--call", f"{shlex.quote(str(cell.seam_bin))} abort --run $AF_RUN"],
             report_path=rep_path,
             env={"AF_TEST_DISABLE": "sup_watch,guard,timer"},
         )
@@ -151,6 +152,10 @@ def test_disable_07_sup_watch(tmp_path: Path):
                 ),
                 timeout_s=30.0,
             )
+            final_rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            assert final_rep["call_exit_code"] == 4, final_rep
+            intent_path = cell.repo.common / "agent-flow" / "runs" / run.run_id / "abort.intent"
+            assert intent_path.is_file(), intent_path
             time.sleep(2.0)
             p1a_ok, _why = harness.p1a_members_dead(rep["all_pids"], cell.scope_root / f"run-{run.run_id}")
             assert not p1a_ok, "P1a unexpectedly passed with AF_TEST_DISABLE=sup_watch!"
