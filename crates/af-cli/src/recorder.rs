@@ -496,6 +496,12 @@ fn locked_records(
             f.run
         )));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+        return Err(refuse(format!(
+            "run {}: incompatible judge_rules ({reason})",
+            f.run
+        )));
+    }
     if runsel::ended(&records) {
         // A change after the run ended is a new run (R11 §2.1 C8).
         return Err(refuse(format!(

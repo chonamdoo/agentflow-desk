@@ -720,8 +720,8 @@ pub(crate) struct Decls {
     cx: Cx,
 }
 
-fn load(cx: &mut Cx, path: &Path) -> Result<Option<(yaml::Node, Vec<u8>)>, DeclError> {
-    let Some(source) = decl::read_optional(path)? else {
+fn load(cx: &mut Cx, root: &Path, rel: &str) -> Result<Option<(yaml::Node, Vec<u8>)>, DeclError> {
+    let Some(source) = decl::read_optional_under(root, Path::new(rel))? else {
         return Ok(None);
     };
     let src = cx.add(source.label.clone());
@@ -781,12 +781,12 @@ pub(crate) fn declarations_with(
     let dir = leader.join(".agent-flow");
     let team_file = match over {
         Some(o) => load_bytes(&mut cx, &dir.join("team.yaml"), o.team.as_ref())?,
-        None => load(&mut cx, &dir.join("team.yaml"))?,
+        None => load(&mut cx, leader, ".agent-flow/team.yaml")?,
     };
     let stack_over = over.and_then(|o| o.stacks.as_ref());
     let local_file = match stack_over {
         Some(o) => load_bytes(&mut cx, &dir.join("stacks.local.yaml"), o.local.as_ref())?,
-        None => load(&mut cx, &dir.join("stacks.local.yaml"))?,
+        None => load(&mut cx, leader, ".agent-flow/stacks.local.yaml")?,
     };
     let skills_file = match over {
         Some(o) => load_bytes(
@@ -794,7 +794,7 @@ pub(crate) fn declarations_with(
             &dir.join("skills.local.yaml"),
             o.skills_local.as_ref(),
         )?,
-        None => load(&mut cx, &dir.join("skills.local.yaml"))?,
+        None => load(&mut cx, leader, ".agent-flow/skills.local.yaml")?,
     };
     let team = match &team_file {
         Some((node, _)) => Some(team::validate(&cx, node)?),
@@ -1395,6 +1395,22 @@ impl Pinned {
     /// The resolved profile (gates, `skills.install`, `architecture`).
     pub(crate) fn profile(&self) -> &Value {
         &self.resolved.profile
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.stack.id
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.stack.profile
+    }
+
+    pub(crate) fn root(&self) -> &str {
+        &self.stack.root
+    }
+
+    pub(crate) fn provision_root(&self) -> &str {
+        &self.stack.provision_root
     }
 
     /// Whether a `.local.yaml`/`@<stack>.local.yaml` override declares the
@@ -3075,7 +3091,7 @@ struct Plan {
     secret: String,
     composition: &'static [u8],
     /// `(prompt_ref, bytes)`: copied to `bundle/<prompt_ref>`.
-    prompt_copies: Vec<(String, &'static [u8])>,
+    prompt_copies: Vec<(String, Vec<u8>)>,
     skill_copies: Vec<(String, Vec<u8>)>,
     profile_copies: Vec<(String, Vec<u8>)>,
     spec: Option<Vec<u8>>,
@@ -3902,6 +3918,29 @@ fn plan(
             )
             .is_ok_and(|(code, _, _)| code == 0)
     })?;
+    let judge_inputs = crate::judge_rules::from_pinned(&pinned);
+    let base_tree = crate::judge_rules::read_tree(&ctx.ctl, &ctx.leader, &base.oid)
+        .map_err(|e| fail("git", e))?;
+    let judge_findings =
+        crate::judge_rules::check_declared(&judge_inputs, &base_tree, &mut |oid| {
+            ctx.ctl
+                .observe(&ctx.leader, &["cat-file", "blob", oid])
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| fail("git", e))?;
+    if !judge_findings.is_empty() {
+        let code = judge_findings
+            .iter()
+            .find(|f| f.code == "unsafe_path")
+            .unwrap_or(&judge_findings[0])
+            .code;
+        let combined = judge_findings
+            .iter()
+            .map(|f| f.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(refuse(code, format!("{combined} — nothing was written")));
+    }
 
     // Spec, models, skills.
     let spec = match &opts.spec {
@@ -4158,11 +4197,16 @@ fn plan(
             })
         }
     };
+    let mut bundle_prompts = prompts;
+    bundle_prompts.insert(
+        crate::judge_rules::RESERVED_KEY.to_owned(),
+        json!(af_evidence::judge::judge_rules_ledger_digest()),
+    );
     let mut bundle = json!({
         "graph": {
             "id": comp.id, "version": comp.version, "digest_source": digest_source,
             "digest_expanded": loaded.expanded.digest(), "treatment_digest": treatment, "subgraphs": {},
-            "node_types": {}, "prompts": prompts, "loader_format": LOADER_FORMAT, "source": null,
+            "node_types": {}, "prompts": bundle_prompts, "loader_format": LOADER_FORMAT, "source": null,
             "eval_status": eval_status, "selected_by": comp.selected_by,
         },
         "team": team_pin,
@@ -4520,7 +4564,18 @@ fn plan(
         records,
         secret,
         composition: comp.bytes,
-        prompt_copies: loaded.prompts,
+        prompt_copies: {
+            let mut copies: Vec<(String, Vec<u8>)> = loaded
+                .prompts
+                .into_iter()
+                .map(|(k, v)| (k, v.to_vec()))
+                .collect();
+            copies.push((
+                crate::judge_rules::RESERVED_KEY.to_owned(),
+                af_evidence::judge::judge_rules_bytes(),
+            ));
+            copies
+        },
         skill_copies: overlay.copies,
         profile_copies: pinned
             .iter()

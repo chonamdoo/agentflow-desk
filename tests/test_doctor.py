@@ -282,7 +282,8 @@ def test_doctor_names_a_gate_that_runs_gradle_through_a_wrapper(af_bin: Path, tm
              vh.gate("shell", ["sh", "-c", "cd app && gradle test"]),
              vh.gate("direct", ["./gradlew", ":app:test"]),
              vh.gate("py", ["python3", "pass.py"])]
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml",
+             vh.profile_yaml(gates, pid="fa", judge_inputs=["README.md"]))
     sh.team(rp, "schema: 1\nprofile: fa\n")
     before = _state(rp)
     code, body, _ = _doctor(af_bin, rp.leader, rp.home)

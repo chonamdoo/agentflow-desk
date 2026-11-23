@@ -1472,6 +1472,7 @@ pub struct GraphPin {
     pub treatment_digest: String,
     pub subgraphs: Map<String>,
     pub node_types: Map<String>,
+    /// Node prompt hashes plus reserved key `af-judge-rules.json` (U23-a judge rules pin).
     pub prompts: Map<String>,
     pub loader_format: String,
     #[serde(default)]

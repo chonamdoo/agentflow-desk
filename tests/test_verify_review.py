@@ -135,7 +135,7 @@ def test_no_unpinned_executable_in_gate_path(af_bin, tmp_path: Path):
              vh.gate("absolute", ["/usr/bin/env", "true"], required=False),
              vh.gate("skill", [".agent-flow/skills/x/run.sh"], required=False),
              vh.gate("home_tool", ["fixturetool"], required=False)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": PASS})
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": PASS}, judge_inputs=["gate.py"])
     ws = vh.ws(body)
     tool_dirs = []
     # (the leader copy sits in its ignored `.agent-flow/`: a leader status change would block first)
@@ -166,7 +166,8 @@ def test_no_unpinned_executable_in_gate_path(af_bin, tmp_path: Path):
 def test_declared_project_tool_never_resolves_from_a_worker_copy(af_bin, tmp_path: Path):
     """원장 #320 — 유지(Opus B2 재현): lock 없는 선언 gate의 PATH 해석도 int ws(worker 사본)·leader 아래 후보를 쓰지 않는다 — sha에 없는 도구로 green이 되지 않는다."""
     pkg = {"fixturepkg/__init__.py": ""}
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["fixturetool"])], files=pkg, provision=["fixturepkg"])
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["fixturetool"])], files=pkg, provision=["fixturepkg"],
+                        judge_inputs=["fixturepkg/**"])
     ws = vh.ws(body)
     vh.work(rp, body, {".gitignore": "tools/\n", "a.txt": "a\n"})
     tool = ws / "tools" / "fixturetool"
@@ -188,7 +189,8 @@ def test_start_refuses_an_undeclared_lockless_required_project_tool(af_bin, tmp_
         assert refused["refused"] == "undeclared_project_tool", (argv, refused)
         assert sh.residue(rp) == before
     ok_gates = [vh.gate("t", ["python3", "gate.py"]), vh.gate("o", ["fixturetool"], required=False)]
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(ok_gates))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml(ok_gates, judge_inputs=["README.md"]))
     sh.ok_start(rp, "--profile", "fixture")
 
 

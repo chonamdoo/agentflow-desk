@@ -233,14 +233,16 @@ def test_no_lock_required_gate_needs_profile_declaration_and_self_import(af_bin,
     # (b) Declared packages that import from the checkout run.
     pkg = {"fixturepkg/__init__.py": "", "fixturepkg/__main__.py": PASS}
     gates = [vh.gate("test", ["python3", "-m", "fixturepkg"])]
-    rp2, body2 = vh.setup(af_bin, tmp_path / "b", gates, files=pkg, provision=["fixturepkg"])
+    rp2, body2 = vh.setup(af_bin, tmp_path / "b", gates, files=pkg, provision=["fixturepkg"],
+                          judge_inputs=["fixturepkg/**"])
     vh.work(rp2, body2, {"a.txt": "a\n"})
     vh.cont(rp2, body2)
     assert _result(rp2, body2)["result"] == "green", vh.receipt(rp2, body2)
     assert vh.receipt(rp2, body2)["provisioning"]["kind"] == "declared"
 
     # (c) A declared package that does not resolve under the checkout: unavailable.
-    rp3, body3 = vh.setup(af_bin, tmp_path / "c", gates, files=pkg, provision=["fixturepkg", "json"])
+    rp3, body3 = vh.setup(af_bin, tmp_path / "c", gates, files=pkg, provision=["fixturepkg", "json"],
+                          judge_inputs=["fixturepkg/**"])
     vh.work(rp3, body3, {"a.txt": "a\n"})
     result = vh.cont(rp3, body3)
     assert _result(rp3, body3)["result"] == "unavailable"
@@ -252,7 +254,8 @@ def test_unavailable_required_gate_blocks_without_consuming_attempt(af_bin, tmp_
     """원장 #382 — 유지(시작할 수 없는 필수 gate(ENOENT·exit 126/127)는 실패가 아니라 `unavailable` → `blocked(gate_unavailable)`, attempt·round 비소비·fix-loop 없음; 선택 gate의 unavailable은 판정에 무영향)."""
     gates = [vh.gate("missing", ["./no-such-tool"]),
              vh.gate("not_found", ["python3", "exit127.py"])]
-    rp, body = vh.setup(af_bin, tmp_path / "req", gates, files={"exit127.py": "raise SystemExit(127)\n"})
+    rp, body = vh.setup(af_bin, tmp_path / "req", gates, files={"exit127.py": "raise SystemExit(127)\n"},
+                        judge_inputs=["exit127.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     first = vh.cont(rp, body)
     assert first.returncode == 2
@@ -271,7 +274,7 @@ def test_unavailable_required_gate_blocks_without_consuming_attempt(af_bin, tmp_
 
     # An optional unavailable gate does not change the verdict.
     gates2 = [vh.gate("test", ["python3", "gate.py"]), vh.gate("extra", ["./no-such-tool"], required=False)]
-    rp2, body2 = vh.setup(af_bin, tmp_path / "opt", gates2, files={"gate.py": PASS})
+    rp2, body2 = vh.setup(af_bin, tmp_path / "opt", gates2, files={"gate.py": PASS}, judge_inputs=["gate.py"])
     vh.work(rp2, body2, {"a.txt": "a\n"})
     vh.cont(rp2, body2)
     assert _result(rp2, body2)["result"] == "green"

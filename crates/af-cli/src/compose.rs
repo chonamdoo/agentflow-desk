@@ -33,7 +33,26 @@ pub fn check(
     match graph::from_value(&node.to_json()) {
         Ok(g) => {
             let exp = graph::expand(&g);
-            let findings = graph::validate(&exp, limits);
+            let mut findings = graph::validate(&exp, limits);
+            for node in exp
+                .graph
+                .nodes
+                .iter()
+                .chain(exp.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()))
+            {
+                if node.param_str("prompt_ref") == Some(crate::judge_rules::RESERVED_KEY) {
+                    findings.push(Finding {
+                        code: "V21".into(),
+                        path: format!("nodes.{}.prompt_ref", node.name),
+                        message: format!(
+                            "prompt_ref '{}' is reserved for judge_rules",
+                            crate::judge_rules::RESERVED_KEY
+                        ),
+                        cycle: None,
+                        related: Vec::new(),
+                    });
+                }
+            }
             Ok((exp, findings))
         }
         Err(findings) => Ok((
@@ -90,6 +109,11 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
         .chain(expanded.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()));
     for node in nodes {
         if let Some(reference) = node.param_str("prompt_ref") {
+            if reference == crate::judge_rules::RESERVED_KEY {
+                return Err(format!(
+                    "{label}: prompt_ref '{reference}' is reserved for judge_rules"
+                ));
+            }
             let path = format!("{}/{reference}", asset_dir(id));
             let Some(body) = af_install::asset_bytes(&path) else {
                 return Err(format!("{label}: prompt {reference} is not embedded"));
@@ -336,5 +360,21 @@ mod tests {
         for (reference, body) in &loaded.prompts {
             assert_eq!(crate::skillset::text_problem(body), None, "{reference}");
         }
+    }
+
+    #[test]
+    fn reserved_judge_rules_prompt_ref_is_rejected() {
+        let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let text = String::from_utf8_lossy(bytes);
+        assert!(text.contains("prompts/work.md"));
+        let reserved = text.replace("prompts/work.md", crate::judge_rules::RESERVED_KEY);
+        let (_, findings) = check(reserved.as_bytes(), "reserved", Some(&limits)).expect("parses");
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.message.contains(crate::judge_rules::RESERVED_KEY)),
+            "{findings:?}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "agent-flow-kit-darwin-arm64",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0-alpha.2",
   "description": "agentFlow af binary for aarch64-apple-darwin (used by agent-flow-kit)",
   "license": "MIT",
   "repository": {

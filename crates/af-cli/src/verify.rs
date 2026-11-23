@@ -447,7 +447,7 @@ pub(crate) fn task(
     ran
 }
 
-pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
+fn read_locked_tail(dir: &RunDir, run: &str) -> Result<(Vec<Record>, String), Fail> {
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -455,7 +455,35 @@ pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> 
     if read.error.is_some() {
         return Err(("the ledger became unreadable under the run lock".into(), 1));
     }
-    Ok(read.ledger.records)
+    let tail = read.ledger.tail_hash().to_owned();
+    Ok((read.ledger.records, tail))
+}
+
+pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
+    read_locked_tail(dir, run).map(|(records, _)| records)
+}
+
+fn map_append_err(dir: &RunDir, lock: &RunLock, run: &str, err: AppendError) -> Fail {
+    match err {
+        AppendError::AbortedIntent => {
+            let _ = crate::scope::check_intent_under_lock(dir, dir.common(), run, lock);
+            (
+                "run_not_live: run has pending abort intent; nothing more appended".into(),
+                2,
+            )
+        }
+        AppendError::Conflict => (
+            "the ledger changed under the run lock; nothing more appended".into(),
+            1,
+        ),
+        AppendError::Io(e) | AppendError::DurabilityPending(e) => {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                (format!("busy: {e}"), 3)
+            } else {
+                (format!("cannot append: {e}"), 1)
+            }
+        }
+    }
 }
 
 /// Append `records` (lock held); `receipts[i]` is written as
@@ -524,25 +552,7 @@ fn append_held_inner(
         }
         match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
-            Err(AppendError::AbortedIntent) => {
-                let _ = crate::scope::check_intent_under_lock(dir, dir.common(), run, lock);
-                return Err((
-                    "run_not_live: run has pending abort intent; nothing more appended".into(),
-                    2,
-                ));
-            }
-            Err(AppendError::Conflict) => {
-                return Err((
-                    "the ledger changed under the run lock; nothing more appended".into(),
-                    1,
-                ));
-            }
-            Err(AppendError::Io(e)) | Err(AppendError::DurabilityPending(e)) => {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    return Err((format!("busy: {e}"), 3));
-                }
-                return Err((format!("cannot append: {e}"), 1));
-            }
+            Err(err) => return Err(map_append_err(dir, lock, run, err)),
         }
     }
     Ok(seqs)
@@ -550,9 +560,9 @@ fn append_held_inner(
 
 // --- the pinned profile --------------------------------------------------------------------
 
-struct Gate {
-    id: String,
-    argv: Vec<String>,
+pub(crate) struct Gate {
+    pub(crate) id: String,
+    pub(crate) argv: Vec<String>,
     required: bool,
     phase: String,
     execution: String,
@@ -568,12 +578,14 @@ impl Gate {
     }
 }
 
-struct StackProfile {
-    pin: StackPin,
-    gates: Vec<Gate>,
-    packages: Vec<String>,
-    test_paths: Vec<String>,
-    test_config_paths: Vec<String>,
+pub(crate) struct StackProfile {
+    pub(crate) pin: StackPin,
+    pub(crate) gates: Vec<Gate>,
+    pub(crate) packages: Vec<String>,
+    pub(crate) test_paths: Vec<String>,
+    pub(crate) test_config_paths: Vec<String>,
+    pub(crate) judge_inputs: Vec<String>,
+    pub(crate) test_paths_null: bool,
     /// `provision.gradle` (§32.x feat/1a-jvm-android-verify): `Some` makes
     /// the stack a JVM stack.
     gradle: Option<GradleDecl>,
@@ -682,7 +694,7 @@ pub(crate) fn bundle_uses_gate_mode(common: &Path, run: &str, records: &[Record]
         .any(|pin| resolve_pinned_profile(&dir, pin).is_some_and(|p| p.uses_gate_mode))
 }
 
-fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
+pub(crate) fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
     let resolved = resolve_pinned_profile(dir, pin)?;
     let p = &resolved.profile;
     let strings = |v: &Value| -> Vec<String> {
@@ -750,6 +762,8 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         packages: strings(&p["provision"]["packages"]),
         test_paths: strings(&p["test_paths"]),
         test_config_paths: strings(&p["test_config_paths"]),
+        judge_inputs: strings(&p["judge_inputs"]),
+        test_paths_null: p["test_paths"].is_null(),
         gradle,
         uses_mode,
     })
@@ -1437,6 +1451,8 @@ fn private_run(
         "core.untrackedCache=false",
         "-c",
         "core.bare=false",
+        "-c",
+        "core.symlinks=false",
     ];
     full.extend_from_slice(args);
     let cwd = if work_tree {
@@ -1876,7 +1892,7 @@ fn provision_npm(
         });
     };
     let mut env = base_env.to_vec();
-    npm_env(&mut env);
+    npm_env(&mut env, &sb.layout.scratch);
     venv::put(
         &mut env,
         "npm_config_cache",
@@ -1915,9 +1931,16 @@ fn provision_npm(
     })
 }
 
-/// npm's own env in the verify scratch: no update check (§32.x feat/1b-node-npm-ci).
-fn npm_env(env: &mut Vec<(String, String)>) {
+fn npm_env(env: &mut Vec<(String, String)>, scratch: &Path) {
+    let npm_dir = scratch.join("npm");
+    let _ = fs::create_dir_all(&npm_dir);
+    let user_cfg = npm_dir.join("user.npmrc");
+    let global_cfg = npm_dir.join("global.npmrc");
+    let _ = fs::write(&user_cfg, b"");
+    let _ = fs::write(&global_cfg, b"");
     venv::put(env, "npm_config_update_notifier", "false".into());
+    venv::put(env, "npm_config_userconfig", path_str(&user_cfg));
+    venv::put(env, "npm_config_globalconfig", path_str(&global_cfg));
 }
 
 /// The lock provisionings of one provision root as one: uv's receipt with
@@ -2698,9 +2721,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     if let Some(root) = prov.venv_bin.as_ref().and_then(|b| b.parent()) {
         venv::put(&mut env, "VIRTUAL_ENV", path_str(root));
     }
-    if prov.node_bin.is_some() {
-        npm_env(&mut env);
-    }
+    npm_env(&mut env, &layout.scratch);
     venv::put(&mut env, "AF_VERIFY_JUNIT", path_str(&junit_path));
     venv::put(
         &mut env,
@@ -4345,7 +4366,13 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
 
     let mut scope_ctx: Option<crate::scope::WorkScopeContext> = None;
     let mut used: Vec<&'static str> = Vec::new();
+    let mut pre_lock_barrier_done = false;
+    let mut pre_integrity_barrier_done = false;
     for (_, group) in &groups {
+        if !probe && !pre_lock_barrier_done {
+            pre_lock_barrier_done = true;
+            crate::seams::verify_barrier("AF_TEST_VERIFY_PRE_LOCK_BARRIER")?;
+        }
         // Under the lock (5s gate timeout -> busy 3): check ended, compute read-only
         // verify root path, enter control-<pid> leaf BEFORE creating any dirs (CONTRACTS.md §5.2),
         // sweep abandoned dirs lock-safely, pre-record, then release lock.
@@ -4362,7 +4389,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                     (format!("run lock: {e}"), 1)
                 }
             })?;
-        let records = read_locked(cx.dir, cx.run)?;
+        let (records, tail_hash) = read_locked_tail(cx.dir, cx.run)?;
         if ended(&records) {
             return Ok(Ran {
                 appended,
@@ -4408,7 +4435,44 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             };
             members.push(stack);
         }
+        let need_integrity = !probe
+            && !records.iter().any(|r| {
+                matches!(&r.payload, Payload::EvidenceIntegrity(i)
+                    if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))
+            });
+        let mut pending_integrity = if need_integrity {
+            if !pre_integrity_barrier_done {
+                pre_integrity_barrier_done = true;
+                crate::seams::verify_barrier("AF_TEST_VERIFY_PRE_INTEGRITY_BARRIER")?;
+            }
+            let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree) else {
+                return Ok(Ran {
+                    appended,
+                    bundle_ok: false,
+                    cleanup_failed,
+                });
+            };
+            Some(fact)
+        } else {
+            None
+        };
         if members.is_empty() {
+            if let Some(mut fact) = pending_integrity.take() {
+                if af_sandbox::interrupted() {
+                    return Err((
+                        "interrupted; verify stopped and nothing was recorded".into(),
+                        130,
+                    ));
+                }
+                crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+                fact.insert("run".into(), json!(cx.run));
+                let seqs = cx
+                    .dir
+                    .append_verify_reservation_locked(&lock, vec![fact], &tail_hash, pins.len())
+                    .map_err(|e| map_append_err(cx.dir, &lock, cx.run, e))?;
+                appended.extend(seqs);
+            }
+            drop(lock);
             continue;
         }
         if members.iter().any(|m| m.uses_mode) {
@@ -4455,29 +4519,55 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         let stack_ids: Vec<String> = members.iter().map(|m| m.pin.id.clone()).collect();
         let job_ts = crate::now_rfc3339();
         let (jobs, job_seq) = if is_unscoped {
-            let jobs = append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                members
-                    .iter()
-                    .map(|m| {
-                        rec(
-                            "evidence.verify",
-                            verify_payload(sha, sha, &m.pin.id, "incomplete", None, false, None),
-                        )
-                    })
-                    .collect(),
-                &vec![None; n],
-            )?;
-            appended.extend(&jobs);
+            let has_integrity = pending_integrity.is_some();
+            let expected_len = usize::from(has_integrity) + n;
+            let mut batch = Vec::with_capacity(expected_len);
+            if let Some(mut fact) = pending_integrity.take() {
+                fact.insert("run".into(), json!(cx.run));
+                batch.push(fact);
+            }
+            for m in &members {
+                let mut r = rec(
+                    "evidence.verify",
+                    verify_payload(sha, sha, &m.pin.id, "incomplete", None, false, None),
+                );
+                r.insert("run".into(), json!(cx.run));
+                batch.push(r);
+            }
+            if batch.len() != expected_len {
+                return Err((
+                    "internal error: verify reservation batch mismatch".into(),
+                    1,
+                ));
+            }
+            let seqs = cx
+                .dir
+                .append_verify_reservation_locked(&lock, batch, &tail_hash, pins.len())
+                .map_err(|e| map_append_err(cx.dir, &lock, cx.run, e))?;
+            appended.extend(&seqs);
+            let jobs = if has_integrity {
+                seqs[1..].to_vec()
+            } else {
+                seqs
+            };
             let seq = jobs[0];
             (jobs, seq)
         } else {
             // Scoped verify skips pre-gate `evidence.verify/incomplete` ledger writes AND
             // allocates a strictly collision-free `job_seq` above ledger, existing verify/`.tmp-*`
             // dirs, and live `control-*` Stage-3b reservations (#163 B1, #165 B1).
-            let last_seq = records.last().map_or(0, |r| r.seq);
+            let mut last_seq = records.last().map_or(0, |r| r.seq);
+            if let Some(mut fact) = pending_integrity.take() {
+                fact.insert("run".into(), json!(cx.run));
+                let seqs = cx
+                    .dir
+                    .append_verify_reservation_locked(&lock, vec![fact], &tail_hash, pins.len())
+                    .map_err(|e| map_append_err(cx.dir, &lock, cx.run, e))?;
+                appended.extend(&seqs);
+                if let Some(&seq) = seqs.last() {
+                    last_seq = seq;
+                }
+            }
             let (ctrl_max_seq, _) =
                 crate::scope::live_control_verify_reservations(cx.common, cx.run, None);
             let seq = next_scoped_job_seq(&root, last_seq.max(ctrl_max_seq));
@@ -4656,28 +4746,6 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         }
         drop(lock);
     }
-    // The integrity receipt of the verified target (§9, v2.10.14): once per
-    // `(sha, tree_hash)`, from the diff against the integration base.
-    let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
-    if af_sandbox::interrupted() {
-        return Err((
-            "interrupted; verify stopped and nothing was recorded".into(),
-            130,
-        ));
-    }
-    let records = read_locked(cx.dir, cx.run)?;
-    let recorded = records.iter().any(|r| {
-        matches!(&r.payload, Payload::EvidenceIntegrity(i)
-            if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))
-    });
-    if !probe
-        && !ended(&records)
-        && !recorded
-        && let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree)
-    {
-        appended.extend(append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?);
-    }
-    drop(lock);
     Ok(Ran {
         appended,
         bundle_ok: true,
@@ -4715,7 +4783,7 @@ pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Vec<String> {
 
 /// The kit's default test paths when no pinned profile declares
 /// `test_paths[]` (§32.14).
-const DEFAULT_TEST_PATHS: [&str; 5] = [
+pub(crate) const DEFAULT_TEST_PATHS: [&str; 5] = [
     "tests/**",
     "test/**",
     "**/test_*.py",
@@ -4736,6 +4804,16 @@ const SKIP_MARKERS: [&str; 6] = [
 struct RawDiff {
     entry: af_evidence::judge::DiffEntry,
     raw_path: Vec<u8>,
+    base_oid: Option<String>,
+    head_oid: Option<String>,
+}
+
+fn parse_oid(raw: &str) -> Option<String> {
+    if raw.chars().all(|c| c == '0') {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
 }
 
 fn parse_raw_diff_z(raw: &[u8]) -> Option<Vec<RawDiff>> {
@@ -4749,8 +4827,8 @@ fn parse_raw_diff_z(raw: &[u8]) -> Option<Vec<RawDiff>> {
         let mut cols = meta.split_ascii_whitespace();
         let src_mode_str = cols.next()?;
         let dst_mode_str = cols.next()?;
-        let _src_oid = cols.next()?;
-        let _dst_oid = cols.next()?;
+        let src_oid = cols.next()?;
+        let dst_oid = cols.next()?;
         let status_str = cols.next()?;
         if cols.next().is_some() {
             return None;
@@ -4784,6 +4862,8 @@ fn parse_raw_diff_z(raw: &[u8]) -> Option<Vec<RawDiff>> {
                 head_mode,
             },
             raw_path,
+            base_oid: parse_oid(src_oid),
+            head_oid: parse_oid(dst_oid),
         });
     }
     Some(out)
@@ -4876,10 +4956,14 @@ fn integrity_fact(
     tree_hash: &str,
 ) -> Option<Map<String, Value>> {
     let base = base_oid(records)?;
-    let mut tests: Vec<String> = pinned_stacks(records)
+    let pins = pinned_stacks(records);
+    let rule_inputs = crate::judge_rules::from_run_bundle(cx.dir, &pins)?;
+    let composed = crate::judge_rules::compose(&rule_inputs);
+    let stack_rules: Vec<af_evidence::judge::JudgeRules> =
+        composed.into_iter().map(|(_, r)| r).collect();
+    let mut tests: Vec<String> = rule_inputs
         .iter()
-        .filter_map(|p| stack_profile(cx.dir, p))
-        .flat_map(|s| s.test_paths)
+        .flat_map(|s| s.test_paths.clone())
         .collect();
     if tests.is_empty() {
         tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
@@ -4903,6 +4987,55 @@ fn integrity_fact(
         .ok()?;
     let raw_entries = parse_raw_diff_z(&raw)?;
     let (changed, deleted) = changed_and_deleted_from_raw(&raw_entries, &tests);
+    let head_tree = crate::judge_rules::read_tree(cx.ctl, cx.leader, sha).ok()?;
+    let head_links = crate::judge_rules::head_links(&head_tree);
+    let link_roots: Vec<&str> = pins
+        .iter()
+        .flat_map(|p| [p.root.as_str(), p.provision_root.as_str()])
+        .collect();
+    struct BlobPair {
+        base: Option<Vec<u8>>,
+        head: Option<Vec<u8>>,
+    }
+    let blobs: Vec<BlobPair> = raw_entries
+        .iter()
+        .map(|raw_entry| {
+            let folded = af_evidence::judge::casefold(&raw_entry.entry.path);
+            let needs_blobs = raw_entry.entry.status == af_evidence::judge::EntryStatus::Modified
+                && raw_entry.entry.base_mode == raw_entry.entry.head_mode
+                && !raw_entry
+                    .entry
+                    .base_mode
+                    .is_some_and(af_evidence::judge::is_link)
+                && stack_rules.iter().any(|r| {
+                    r.keys
+                        .iter()
+                        .any(|kr| af_evidence::glob::matches(&kr.file, &folded))
+                });
+            if !needs_blobs {
+                return BlobPair {
+                    base: None,
+                    head: None,
+                };
+            }
+            let base = raw_entry
+                .base_oid
+                .as_deref()
+                .and_then(|oid| cx.ctl.observe(cx.leader, &["cat-file", "blob", oid]).ok());
+            let head = raw_entry
+                .head_oid
+                .as_deref()
+                .and_then(|oid| cx.ctl.observe(cx.leader, &["cat-file", "blob", oid]).ok());
+            BlobPair { base, head }
+        })
+        .collect();
+    let diff_items: Vec<af_evidence::judge::DiffItem<'_>> = raw_entries
+        .iter()
+        .zip(&blobs)
+        .map(|(r, pair)| (&r.entry, pair.base.as_deref(), pair.head.as_deref()))
+        .collect();
+    let tampered =
+        af_evidence::judge::runner_tampered(&diff_items, &head_links, &stack_rules, &link_roots);
     let diff = cx
         .ctl
         .observe(
@@ -5005,6 +5138,7 @@ fn integrity_fact(
         ("team_pin_changed", team),
         ("write_scope_violation", outside),
         ("verification_target_changed", target),
+        ("runner_tampered", tampered),
     ] {
         if !paths.is_empty() {
             flags.insert(name.to_owned(), json!({"paths": paths}));
@@ -7972,6 +8106,24 @@ mod integrity_path_tests {
                 ".agent-flow/profiles/bad%FE.yaml",
                 ".agent-flow/profiles/bad%FF.yaml",
             ]
+        );
+    }
+
+    #[test]
+    fn runner_tampered_checks_rs1_and_head_tree_links_independently() {
+        let entry = af_evidence::judge::DiffEntry {
+            path: "shared/link".into(),
+            status: af_evidence::judge::EntryStatus::Added,
+            base_mode: None,
+            head_mode: Some(af_evidence::judge::MODE_SYMLINK),
+        };
+        assert_eq!(
+            af_evidence::judge::runner_tampered(&[(&entry, None, None)], &[], &[], &["svc"]),
+            vec!["shared/link"]
+        );
+        assert_eq!(
+            af_evidence::judge::runner_tampered(&[], &["svc/untracked_link"], &[], &["svc"]),
+            vec!["svc/untracked_link"]
         );
     }
 }

@@ -244,7 +244,7 @@ printf 'proxy=%s bypass=%s\\n' "$HTTPS_PROXY" "$NO_PROXY" >&2
 exit 1
 """)
     tool.chmod(0o755)
-    files = {'pyproject.toml': '[project]\nname="proxy-fixture"\nversion="0.0.0"\n', 'uv.lock':'version = 1\n', 'gate.py':PASS}
+    files = {'pyproject.toml': '[project]\nname="proxy-fixture"\nversion="0.0.0"\n', 'uv.lock': 'version = 1\nrevision = 3\n', 'gate.py': PASS}
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test',['python3','gate.py'])], files=files,
                         install_args=('--toolchain',f'uv={tool}'))
     vh.work(rp, body, {'work.txt':'work\n'})

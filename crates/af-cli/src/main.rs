@@ -48,6 +48,7 @@ mod host;
 mod integrate;
 mod interp;
 mod journal;
+mod judge_rules;
 mod leader_ff;
 mod lifecycle;
 mod live;

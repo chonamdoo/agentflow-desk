@@ -843,6 +843,14 @@ pub fn run(opts: &PlanOpts) -> Outcome {
             2,
         ));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+        return Err((
+            format!(
+                "run {run}: incompatible judge_rules ({reason}) — plan refused, nothing was recorded"
+            ),
+            2,
+        ));
+    }
     if runsel::ended(&records) {
         return Err((format!("run {run} has ended — nothing was recorded"), 2));
     }

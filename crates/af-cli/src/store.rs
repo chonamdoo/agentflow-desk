@@ -1484,7 +1484,36 @@ impl RunDir {
         records: Vec<Map<String, Value>>,
         expected_prev_hash: &str,
     ) -> Result<(), AppendError> {
-        if records.is_empty() || records.len() > 4 {
+        self.append_batch_with_bound(lock, records, expected_prev_hash, 4, false)
+            .map(|_| ())
+    }
+
+    /// Atomically commit `[integrity?, incomplete...]` for a verify reservation.
+    pub fn append_verify_reservation_locked(
+        &self,
+        lock: &RunLock,
+        records: Vec<Map<String, Value>>,
+        expected_prev_hash: &str,
+        pin_stacks: usize,
+    ) -> Result<Vec<u64>, AppendError> {
+        self.append_batch_with_bound(
+            lock,
+            records,
+            expected_prev_hash,
+            1usize.saturating_add(pin_stacks),
+            true,
+        )
+    }
+
+    fn append_batch_with_bound(
+        &self,
+        lock: &RunLock,
+        records: Vec<Map<String, Value>>,
+        expected_prev_hash: &str,
+        max_len: usize,
+        reservation_fault: bool,
+    ) -> Result<Vec<u64>, AppendError> {
+        if records.is_empty() || records.len() > max_len {
             return Err(io::Error::other("invalid action batch size").into());
         }
         let mut bytes = self.read_ledger()?;
@@ -1492,6 +1521,8 @@ impl RunDir {
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
             return Err(AppendError::Conflict);
         }
+        let base_seq = read.ledger.records.len() as u64;
+        let count = records.len() as u64;
         let kinds: Vec<String> = records
             .iter()
             .map(|r| {
@@ -1534,8 +1565,9 @@ impl RunDir {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
             return Err(AppendError::Io(e));
         }
-        // Deliberately return an ambiguous DurabilityPending after the real rename (`#83` B1).
-        if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
+        if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
+            || (reservation_fault && crate::seams::verify_reservation_after_rename_fault())
+        {
             return Err(AppendError::DurabilityPending(io::Error::other(
                 "injected command directory sync failure",
             )));
@@ -1544,12 +1576,11 @@ impl RunDir {
             return Err(AppendError::DurabilityPending(e.into()));
         }
         drop(_commit_gate);
-        // Bind the lock for the whole replacement, including the kill seam.
         let _ = lock;
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_AFTER", kind);
         }
-        Ok(())
+        Ok(((base_seq + 1)..=(base_seq + count)).collect())
     }
 
     /// Fsync the run directory fd (without taking a new run lock).

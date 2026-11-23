@@ -216,7 +216,7 @@ def test_build_tool_conflict_in_a_root_requires_local_gates(af_bin, tmp_path: Pa
     assert "gates" in refused["message"]
     assert sh.residue(rp) == before
     sh.write(rp.leader / ".agent-flow" / "profiles" / "spring@svc.local.yaml",
-             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\n")
+             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\njudge_inputs: [svc/checks]\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     [stack] = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
     assert (stack["id"], stack["profile"], stack["local_override_digest"] is not None) == ("svc", "spring", True)
@@ -243,7 +243,7 @@ def test_stack_check_previews_the_build_tool_conflict_start_refuses(af_bin, tmp_
     rows = [c for c in json.loads(doctor.stdout)["doctor"]["checks"] if c["id"] == "stack.declaration"]
     assert [(c["subject"], c["severity"], c["fix"]) for c in rows] == [("build_tool_conflict", "warning", "af stack check")]
     sh.write(rp.leader / ".agent-flow" / "profiles" / "spring@svc.local.yaml",
-             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\n")
+             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\njudge_inputs: [svc/checks]\n")
     check = sh.af(rp, "stack", "check")
     assert check.returncode == 0, check.stdout + check.stderr
 
@@ -302,7 +302,8 @@ def test_a_host_toolchain_that_cannot_start_under_the_verify_profile_is_unavaila
         gate = vh.gate_script("junit([('test_ok', 'passed')])")
         rp, body = vh.setup(af_bin, tmp_path / case / "run", [vh.gate("test", argv)],
                             files={"gate.py": gate, "gate.js": "process.exit(0)\n"},
-                            install_args=("--toolchain", f"{pin}={tool}"))
+                            install_args=("--toolchain", f"{pin}={tool}"),
+                            judge_inputs=["gate.js"] if case == "node" else None)
         vh.work(rp, body, {"a.txt": "a\n"})
         result = vh.cont(rp, body)
         assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, (case, result.stdout)

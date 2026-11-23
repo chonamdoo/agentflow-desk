@@ -72,7 +72,13 @@ def _setup(af_bin: Path, tmp_path: Path, gates: list[dict], *, lock: bool = True
     if lock:
         _lock(rp, node)
     sh.commit_all(rp, "lock")
-    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", vh.profile_yaml(gates))
+    sh.write(
+        rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+        vh.profile_yaml(
+            gates,
+            judge_inputs=["package.json", "vendor/**", "test/**", "package-lock.json"],
+        ),
+    )
     return rp, node
 
 
