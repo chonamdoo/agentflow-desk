@@ -1059,6 +1059,25 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
     })
 }
 
+fn required_relay_caps(cwd: &Path, args: &[String]) -> Vec<&'static str> {
+    let Some(primary) = required_relay_cap(cwd, args) else {
+        return Vec::new();
+    };
+    let mut caps = vec!["afdesk/1"];
+    let needs_afdesk3 = match args.first().map(String::as_str) {
+        Some("merge") => true,
+        Some("start") => start::parse(&args[1..]).is_ok_and(|o| !o.exec_args.is_empty()),
+        _ => false,
+    };
+    if needs_afdesk3 {
+        caps.push("afdesk/3");
+    }
+    if primary == "afdesk/4" {
+        caps.push("afdesk/4");
+    }
+    caps
+}
+
 pub(crate) fn flag_takes_val(flag: &str) -> bool {
     matches!(
         flag,
@@ -1334,14 +1353,8 @@ fn main() -> ExitCode {
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
         let relay = match std::env::current_dir() {
             Ok(cwd) => {
-                if seams::disabled("relay_capability") {
-                    af_install::relay_with_caps(&cwd, &[])
-                } else if args[0] == "merge" {
-                    af_install::relay_with_caps(&cwd, &["afdesk/1", "afdesk/3"])
-                } else {
-                    let required_cap = required_relay_cap(&cwd, &args);
-                    af_install::relay_with_cap(&cwd, required_cap)
-                }
+                let required_caps = required_relay_caps(&cwd, &args);
+                af_install::relay_with_caps(&cwd, &required_caps)
             }
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
@@ -1883,5 +1896,51 @@ mod tests {
             ])),
             Some(Command::Recorder(_))
         ));
+    }
+
+    #[test]
+    fn start_exec_arg_requires_afdesk_3_capability() {
+        let cwd = std::env::temp_dir();
+        assert_eq!(
+            required_relay_caps(&cwd, &words(&["start", "--composition", "bugfix@1"])),
+            vec!["afdesk/1"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&[
+                    "start",
+                    "--composition",
+                    "bugfix@1",
+                    "--title",
+                    "--exec-arg"
+                ])
+            ),
+            vec!["afdesk/1"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&[
+                    "start",
+                    "--composition",
+                    "bugfix@1",
+                    "--exec-arg",
+                    "--model"
+                ])
+            ),
+            vec!["afdesk/1", "afdesk/3"]
+        );
+        assert_eq!(
+            required_relay_caps(
+                &cwd,
+                &words(&["start", "--composition", "bugfix@1", "--exec-arg=--model"])
+            ),
+            vec!["afdesk/1", "afdesk/3"]
+        );
+        assert_eq!(
+            required_relay_caps(&cwd, &words(&["merge"])),
+            vec!["afdesk/1", "afdesk/3"]
+        );
     }
 }

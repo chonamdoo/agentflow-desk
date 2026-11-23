@@ -4734,4 +4734,60 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn start_requested_exec_args_roundtrips_and_tolerates_legacy_bytes() {
+        let with_args = StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: Some("claude".to_owned()),
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec!["--model".to_owned(), "claude-opus-4-5".to_owned()]),
+            by: "human".to_owned(),
+        };
+        let (g_line, g_hash) = seal_control_line(
+            1,
+            GENESIS,
+            "control.created",
+            json!({"schema":1,"scope":"repo"}),
+        );
+        let line1 = seal_control_line(
+            2,
+            &g_hash,
+            "start.requested",
+            serde_json::to_value(&with_args).unwrap(),
+        )
+        .0;
+        let mut raw = g_line.clone();
+        raw.extend_from_slice(&line1);
+        let parsed = parse_control_bytes(&raw).unwrap();
+        let got = parsed.request(&with_args.request_id).unwrap();
+        assert_eq!(got.exec_args, with_args.exec_args);
+
+        let without_args = StartRequested {
+            exec_args: None,
+            ..with_args.clone()
+        };
+        let encoded_without = serde_json::to_value(&without_args).unwrap();
+        assert!(encoded_without.get("exec_args").is_none());
+
+        let legacy = format!("ghp_{}", "a1b2c3d4e5".repeat(4));
+        let mut legacy_val = serde_json::to_value(&with_args).unwrap();
+        legacy_val["exec_args"] = json!(["--token", legacy]);
+        let legacy_line = seal_control_line(2, &g_hash, "start.requested", legacy_val).0;
+        let mut legacy_raw = g_line;
+        legacy_raw.extend_from_slice(&legacy_line);
+        let parsed_legacy = parse_control_bytes(&legacy_raw).unwrap();
+        assert_eq!(
+            parsed_legacy
+                .request(&with_args.request_id)
+                .unwrap()
+                .exec_args
+                .as_deref(),
+            Some(&["--token".to_owned(), legacy][..])
+        );
+    }
 }
