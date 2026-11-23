@@ -60,6 +60,7 @@ mod project;
 mod publish;
 mod reconcile;
 mod recorder;
+mod registry;
 mod render_cmd;
 mod review;
 mod review_excerpt;
@@ -84,7 +85,7 @@ mod tools;
 mod verify;
 mod watch;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -147,7 +148,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 44] = [
+const KNOWN: [&str; 46] = [
     "abort",
     "boundary",
     "cancel",
@@ -170,6 +171,7 @@ const KNOWN: [&str; 44] = [
     "next",
     "plan",
     "policy",
+    "project",
     "render",
     "replay",
     "review",
@@ -181,6 +183,7 @@ const KNOWN: [&str; 44] = [
     "spec",
     "stack",
     "start",
+    "state-root",
     "status",
     "supervise",
     "uninstall",
@@ -197,7 +200,7 @@ const KNOWN: [&str; 44] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 12] = [
+const SELF_HANDLED: [&str; 14] = [
     "--version",
     "install",
     "uninstall",
@@ -210,6 +213,8 @@ const SELF_HANDLED: [&str; 12] = [
     "abort",
     "reconcile",
     "tools",
+    "project",
+    "state-root",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -274,8 +279,18 @@ enum Command {
     Recorder(recorder::Recorder),
     Gc(bool),
     Doctor(bool),
+    DoctorAll,
+    ProjectAdd {
+        path: Option<String>,
+        rebind: bool,
+    },
+    ProjectRemove(String),
+    ProjectList,
+    StateRoot,
     #[cfg(feature = "test-seams")]
     DoctorSeamSelftest,
+    #[cfg(feature = "test-seams")]
+    TestSetRepoHold(String),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -418,8 +433,28 @@ fn parse(args: &[String]) -> Option<Command> {
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
+        ["doctor", "--all"] => Some(Command::DoctorAll),
         #[cfg(feature = "test-seams")]
         ["doctor", "--seam-selftest"] => Some(Command::DoctorSeamSelftest),
+        #[cfg(feature = "test-seams")]
+        ["__test_set_repo_hold", mode] => Some(Command::TestSetRepoHold((*mode).to_owned())),
+        ["project", "add", rest @ ..] => {
+            let mut rebind = false;
+            let mut path = None;
+            for arg in rest {
+                if *arg == "--rebind" {
+                    rebind = true;
+                } else if path.is_none() {
+                    path = Some((*arg).to_owned());
+                } else {
+                    return None;
+                }
+            }
+            Some(Command::ProjectAdd { path, rebind })
+        }
+        ["project", "remove", target] => Some(Command::ProjectRemove((*target).to_owned())),
+        ["project", "list"] => Some(Command::ProjectList),
+        ["state-root"] => Some(Command::StateRoot),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -433,7 +468,10 @@ fn relayable(args: &[String]) -> bool {
     }
     match args.first().map(String::as_str) {
         None => false,
+        #[cfg(feature = "test-seams")]
+        Some("__test_set_repo_hold") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
+        Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
@@ -573,10 +611,12 @@ fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Err
         }
         Err(e) => return e.into(),
     };
-    std::process::Command::new(path)
-        .arg0(argv0)
-        .args(args)
-        .exec()
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg0(argv0).args(args);
+    if let Some(pinned) = af_install::state_root::pinned_state_root() {
+        cmd.env("AGENT_FLOW_STATE_ROOT", pinned);
+    }
+    cmd.exec()
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
@@ -694,6 +734,19 @@ fn install(args: &[String]) -> Outcome {
         Ok(Parsed::Run(opts)) => opts,
         Err(e) => return Err((format!("install: {e}"), 2)),
     };
+    let cwd = cwd()?;
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(target) = af_install::target::resolve(
+        opts.root.as_deref(),
+        &cwd,
+        af_install::state_root::home(&env).as_deref().ok(),
+    ) {
+        let common = match &target {
+            af_install::target::Target::Leader { common, .. }
+            | af_install::target::Target::Linked { common, .. } => common,
+        };
+        registry::check_state_root_pin(common, "install", args)?;
+    }
     match af_install::self_installation() {
         Some(af_install::kitjson::Installed::Present(record))
             if af_install::launcher::running_installed(&record) =>
@@ -711,7 +764,6 @@ fn install(args: &[String]) -> Outcome {
         }
         None => {}
     }
-    let cwd = cwd()?;
     let exe =
         af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -723,8 +775,9 @@ fn install(args: &[String]) -> Outcome {
         bytes: &bytes,
         version: VERSION,
     };
-    let env = af_install::state_root::Env::from_process();
-    let outcome = inst::install(&opts, &cwd, &env, &origin);
+    let outcome = inst::install_with_pin_check(&opts, &cwd, &env, &origin, |common| {
+        registry::check_state_root_pin(common, "install", args).map(|_| ())
+    });
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -767,9 +820,13 @@ fn uninstall(args: &[String]) -> Outcome {
     };
     let cwd = cwd()?;
     let env = af_install::state_root::Env::from_process();
-    let outcome = un::uninstall(&opts, &cwd, &env, |common, run| {
-        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
-    });
+    let outcome = un::uninstall(
+        &opts,
+        &cwd,
+        &env,
+        |common| registry::check_state_root_pin(common, "uninstall", args).map(|_| ()),
+        |common, run| RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10)),
+    );
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -845,7 +902,7 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
 }
 
-fn run(command: &Command) -> Outcome {
+fn run(command: &Command, global_all: bool, last_arg: Option<&OsStr>) -> Outcome {
     // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
     // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
     // sweep inside its single `--budget` deadline (#83 #7).
@@ -869,7 +926,9 @@ fn run(command: &Command) -> Outcome {
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
         Command::Managed(opts) => managed::run(opts),
-        Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
+        Command::Start(args) => {
+            start::run(args, last_arg).map(|(t, c)| (with_receipt("start", t, c), c))
+        }
         Command::Continue(opts) => {
             lifecycle::continue_entry(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
         }
@@ -906,7 +965,7 @@ fn run(command: &Command) -> Outcome {
         Command::Publish(opts) => publish::run(opts),
         Command::Merge(opts) => merge::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
-        Command::Reconcile(args) => reconcile::run_cmd(args),
+        Command::Reconcile(args) => reconcile::run_cmd(args, global_all),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -923,8 +982,27 @@ fn run(command: &Command) -> Outcome {
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
+        Command::DoctorAll => doctor::doctor_all(),
+        Command::ProjectAdd { path, rebind } => registry::project_add(path.as_deref(), *rebind),
+        Command::ProjectRemove(target) => registry::project_remove(target),
+        Command::ProjectList => registry::project_list(),
+        Command::StateRoot => {
+            let env = af_install::state_root::Env::from_process();
+            match af_install::state_root::state_root_and_source(&env) {
+                Ok((sr, source)) => {
+                    let out = json!({
+                        "resolved": sr.display().to_string(),
+                        "source": source,
+                    });
+                    Ok((line(&out), 0))
+                }
+                Err(e) => Err((format!("state-root: {e}"), 1)),
+            }
+        }
         #[cfg(feature = "test-seams")]
         Command::DoctorSeamSelftest => seams::selftest(),
+        #[cfg(feature = "test-seams")]
+        Command::TestSetRepoHold(mode) => control::set_repo_hold_for_test(&[mode]),
         Command::RoutingTable => routing::table_bytes()
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(|text| (text.to_owned(), 0))
@@ -981,18 +1059,129 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
     })
 }
 
-fn main() -> ExitCode {
-    let raw: Vec<OsString> = std::env::args_os().collect();
-    let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
-    let args: Vec<String> = raw
-        .iter()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    // A managed checkout is mutable worker data, including its private Git.
-    // Refuse before self-handled mutations and before either relay shortcut.
-    // This external, read-only lookup never trusts task-local kit metadata.
-    if !is_help_request(&args) && args.first().map(String::as_str) != Some("--version") {
+pub(crate) fn flag_takes_val(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--title"
+            | "--reason"
+            | "--origin"
+            | "--request-id"
+            | "--request"
+            | "--run"
+            | "--host"
+            | "--provider"
+            | "--budget"
+            | "--task"
+            | "--worktree"
+            | "--expect"
+            | "--internal-controller"
+            | "--role"
+            | "--grade"
+            | "--root"
+            | "--timeout"
+            | "--max-events"
+            | "--max-live-runs"
+            | "--approve"
+            | "--decision"
+            | "--choice"
+            | "--cause"
+            | "--flow"
+            | "--composition"
+            | "--profile"
+            | "--spec"
+            | "--route"
+            | "--action"
+            | "--by"
+            | "--port"
+            | "--config"
+            | "--repo"
+            | "--output"
+            | "--format"
+            | "--gen"
+            | "--mode"
+            | "--target"
+            | "--project"
+            | "--exec-arg"
+            | "--author"
+            | "--message"
+            | "--tag"
+            | "--model"
+            | "--transcript"
+            | "--path"
+            | "--status-file"
+            | "--status-fd"
+            | "--toolchain"
+            | "--after-seq"
+            | "--attempt"
+            | "--stdio"
+            | "--af"
+            | "--key"
+            | "--cert"
+            | "--skill"
+            | "--stack"
+            | "--text"
+            | "--reject"
+            | "--command"
+            | "--resolve-command"
+            | "--inspect-action"
+            | "--base"
+            | "--cache"
+            | "--checkout"
+            | "--claude"
+            | "--codex"
+            | "--delta"
+            | "--depends-on"
+            | "--drop"
+            | "--exit-code"
+            | "--export"
+            | "--hosts"
+            | "--internal-guard-spawner"
+            | "--kind"
+            | "--launcher-as-bare"
+            | "--max-depth"
+            | "--node"
+            | "--option"
+            | "--out"
+            | "--output-limit"
+            | "--protect-parent"
+            | "--provider-state"
+            | "--provision-root"
+            | "--ref"
+            | "--restore-backup"
+            | "--scratch"
+            | "--select"
+            | "--seq"
+            | "--sha256"
+            | "--since"
+            | "--signal"
+            | "--spec-rev"
+            | "--timeout-ms"
+            | "--to"
+            | "--toolchain-dir"
+            | "--until"
+            | "--url"
+    )
+}
+
+fn cli_tokens(args: &[String]) -> impl Iterator<Item = (usize, &str)> {
+    let mut index = 0;
+    std::iter::from_fn(move || {
+        let word = args.get(index)?.as_str();
+        if word == "--" {
+            return None;
+        }
+        let start = index;
+        index += if flag_takes_val(word) { 2 } else { 1 };
+        Some((start, word))
+    })
+}
+
+pub(crate) fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    cli_tokens(args).any(|(_, word)| word == flag)
+}
+
+fn managed_checkout_refusal(args: &[String]) -> Option<ExitCode> {
+    if !is_help_request(args) && args.first().map(String::as_str) != Some("--version") {
         let scope = std::env::current_dir()
             .map_err(|_| ())
             .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
@@ -1003,16 +1192,142 @@ fn main() -> ExitCode {
         };
         if let Some(why) = why {
             if args.first().is_some_and(|arg| arg == "hook") {
-                return write_all("", &format!("af hook: {why}; no judgement made\n"), 0);
+                return Some(write_all(
+                    "",
+                    &format!("af hook: {why}; no judgement made\n"),
+                    0,
+                ));
             }
-            return write_all("", &format!("af: {why}\n"), 2);
+            return Some(write_all("", &format!("af: {why}\n"), 2));
         }
     }
+    None
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args
+        .get(1)
+        .is_some_and(|arg| arg == reconcile::ENTRY_SWEEP)
+    {
+        if let Some(code) = managed_checkout_refusal(&["reconcile".to_owned()]) {
+            return code;
+        }
+        return ExitCode::from(if reconcile::run_entry_sweep(&raw_args[2..]) {
+            0
+        } else {
+            4
+        });
+    }
+    let argv0 = raw_args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| OsString::from("af"));
+    let raw_words: Vec<String> = raw_args
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+    let mut project_target = None;
+    let mut args = Vec::new();
+    let mut raw = Vec::new();
+    raw.push(argv0.clone());
+    let mut copied = 0;
+    for (index, word) in cli_tokens(&raw_words) {
+        let (target, end) = if word == "--project" {
+            let Some(target) = raw_words.get(index + 1) else {
+                return write_all("", "af: missing argument for --project\n", 2);
+            };
+            (target.as_str(), index + 2)
+        } else if let Some(target) = word.strip_prefix("--project=") {
+            (target, index + 1)
+        } else {
+            continue;
+        };
+        if target.is_empty() {
+            return write_all("", "af: empty argument for --project\n", 2);
+        }
+        project_target = Some(target);
+        args.extend_from_slice(&raw_words[copied..index]);
+        raw.extend_from_slice(&raw_args[copied + 1..index + 1]);
+        copied = end;
+    }
+    args.extend_from_slice(&raw_words[copied..]);
+    raw.extend_from_slice(&raw_args[copied + 1..]);
+
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    let diagnostic = |message: &str| {
+        if verb == "reconcile"
+            || (verb == "project" && args.get(1).is_some_and(|word| word == "add"))
+        {
+            registry::public_diagnostic(message).to_owned()
+        } else {
+            message.to_owned()
+        }
+    };
+    let all_target = matches!(verb, "status" | "doctor" | "install" | "reconcile")
+        && has_cli_flag(&args, "--all");
+    if all_target && project_target.is_some() && verb != "reconcile" {
+        return write_all("", "af: --project and --all cannot be used together\n", 2);
+    }
+    let global_all = all_target && project_target.is_none();
+
+    if let Some(code) = managed_checkout_refusal(&args) {
+        return code;
+    }
+
     if !seams::disabled("pin_verb_guard")
         && let Some((code, why)) =
             gate_pin_verb(&args, || principal::classify_scope_detail(None, None))
     {
         return write_all("", &format!("af: {why}\n"), code);
+    }
+
+    if let Some(target_str) = project_target {
+        let recovery = registry::is_pin_recovery_verb(verb, &args);
+        let target = match registry::resolve_project_target(target_str, recovery) {
+            Ok(p) => p,
+            Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
+        };
+        if let Err(e) = std::env::set_current_dir(&target) {
+            return write_all(
+                "",
+                &format!(
+                    "af: {}\n",
+                    diagnostic(&format!(
+                        "cannot change directory to {}: {e}",
+                        target.display()
+                    ))
+                ),
+                2,
+            );
+        }
+        if let Some(code) = managed_checkout_refusal(&args) {
+            return code;
+        }
+    }
+
+    let is_install = verb == "install"
+        || (verb == "run" && args.get(1).is_some_and(|arg| arg == "install"))
+        || is_dir_shorthand(&args);
+    if verb != "project"
+        && verb != "state-root"
+        && args.as_slice() != ["--version"]
+        && !is_install
+        && verb != "uninstall"
+        && !global_all
+        && !is_help_request(&args)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(common) = af_git::common_dir(&cwd)
+    {
+        match registry::check_state_root_pin(&common, verb, &args) {
+            Ok(Some(pinned)) => {
+                af_install::state_root::pin_process_state_root(pinned);
+            }
+            Ok(None) => {}
+            Err((msg, code)) => return write_all("", &format!("af: {}\n", diagnostic(&msg)), code),
+        }
     }
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
@@ -1033,6 +1348,12 @@ fn main() -> ExitCode {
         let (word, why) = match relay {
             af_install::Relay::Here => ("", String::new()),
             af_install::Relay::Exec(file, path, stale) => {
+                if verb == "start"
+                    && let Err((message, code)) =
+                        start::validate_relay_task(&args[1..], raw.last().map(OsString::as_os_str))
+                {
+                    return write_all("", &format!("af: {message}\n"), code);
+                }
                 if let Some(warning) = stale {
                     let _ = writeln!(io::stderr().lock(), "{warning}");
                 }
@@ -1122,7 +1443,7 @@ fn main() -> ExitCode {
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };
-    match run(&command) {
+    match run(&command, global_all, raw.last().map(OsString::as_os_str)) {
         Ok((text, code)) => {
             let mut stdout = io::stdout().lock();
             match stdout
@@ -1141,7 +1462,7 @@ fn main() -> ExitCode {
         }
         Err((message, code)) => {
             if !message.is_empty() {
-                let _ = writeln!(io::stderr().lock(), "af: {message}");
+                let _ = writeln!(io::stderr().lock(), "af: {}", diagnostic(&message));
             }
             ExitCode::from(code)
         }
@@ -1523,7 +1844,7 @@ mod tests {
             (&["stack", "detect", "--help"][..], stack_staging::USAGE),
         ] {
             let cmd = parse(&words(argv)).expect("help command must parse");
-            let (out, code) = run(&cmd).expect("help command must succeed");
+            let (out, code) = run(&cmd, false, None).expect("help command must succeed");
             assert_eq!(code, 0, "{argv:?}");
             assert_eq!(out, format!("{expected}\n"), "{argv:?}");
         }

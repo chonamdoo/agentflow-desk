@@ -3,9 +3,9 @@
 //! Strictly read-only: takes no locks, writes no files, creates no cgroups, and never reads a clock.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{fs, io};
 
 use af_core::decision::{Decision, WaitOn};
 use af_core::ledger::Record;
@@ -770,6 +770,31 @@ fn run_cleanup_ro(
                 pending.push("stale_files".to_owned());
             }
         }
+        "paused" | "held" => {
+            if scope_view.frozen {
+                pending.push("thaw".to_owned());
+            }
+            for leaf in &scope_view.leaves {
+                pending.push(format!("leaf:{}", leaf.name));
+            }
+            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+                pending.push("receipt".to_owned());
+            }
+            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
+                || run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
+            {
+                pending.push("verify_dir".to_owned());
+            }
+            if run_index_lock_exists(common, records) {
+                pending.push("index_lock".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
+            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
+                pending.push("stale_files".to_owned());
+            }
+        }
         _ => {
             if analysis.ledger_unreadable {
                 pending.push("ledger_unreadable".to_owned());
@@ -840,17 +865,10 @@ pub fn pending_run_cleanups_ro_with_budget(
     let names: Vec<String> = if let Some(rid) = only_run {
         vec![rid.to_owned()]
     } else {
-        let runs_dir = common.join("agent-flow").join("runs");
-        let Ok(entries) = fs::read_dir(&runs_dir) else {
-            return out;
-        };
-        let mut n: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| runsel::is_uuidv7(name))
-            .collect();
-        n.sort();
-        n
+        match runsel::directory_ids(common) {
+            Ok(names) => names,
+            Err(e) => return vec![runsel::directory_error(e)],
+        }
     };
     let views: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
@@ -862,62 +880,63 @@ pub fn pending_run_cleanups_ro_with_budget(
         let Some(timer_cap) = next_timer_cap(idx_u32, total) else {
             break;
         };
-        let probe = probe_genesis_ro(common, &run_id);
-        let run_dir = common.join("agent-flow").join("runs").join(&run_id);
-        let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-        let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
-        if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
-            continue;
-        }
-        let has_genesis = probe != GenesisProbe::Absent;
-        let recs = if probe == GenesisProbe::Present {
+        if let Some(row) = pending_run_cleanup_row(leader, common, &run_id, timer_cap, || {
             views.get(&run_id).map(Vec::as_slice)
-        } else {
-            None
-        };
-        let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None);
-        let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
-        let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
-        let (pending, recovery) = run_cleanup_ro(
-            leader,
-            common,
-            &run_id,
-            &analysis,
-            &scope_view,
-            recs,
-            &lock,
-            timer_cap,
-        );
-        if !pending.is_empty() {
-            out.push(json!({
-                "run": run_id,
-                "pending": pending,
-                "recovery": recovery,
-            }));
+        }) {
+            out.push(row);
         }
     }
     out
 }
 
-fn collect_all_run_ids(common: &Path) -> Vec<String> {
-    let runs_dir = common.join("agent-flow").join("runs");
-    let mut names = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(&runs_dir) {
-        for e in entries.flatten() {
-            if let Ok(name) = e.file_name().into_string()
-                && runsel::is_uuidv7(&name)
-            {
-                let probe = probe_genesis_ro(common, &name);
-                let run_dir = runs_dir.join(&name);
-                if probe != GenesisProbe::Absent
-                    || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok()
-                {
-                    names.insert(name);
-                }
-            }
-        }
+pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
+    leader: &Path,
+    common: &Path,
+    run_id: &str,
+    timer_cap: Duration,
+    read_records: impl FnOnce() -> Option<R>,
+) -> Option<Value> {
+    let probe = probe_genesis_ro(common, run_id);
+    let run_dir = common.join("agent-flow").join("runs").join(run_id);
+    let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
+    let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
+    if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
+        return None;
     }
-    names.into_iter().collect()
+    let records = (probe == GenesisProbe::Present)
+        .then(read_records)
+        .flatten();
+    let recs = records.as_ref().map(AsRef::as_ref);
+    let analysis = analyze_run_records(&run_dir, probe != GenesisProbe::Absent, recs, None, None);
+    let scope_view = inspect_run_scope_ro(common, &run_dir, run_id);
+    let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
+    let (pending, recovery) = run_cleanup_ro(
+        leader,
+        common,
+        run_id,
+        &analysis,
+        &scope_view,
+        recs,
+        &lock,
+        timer_cap,
+    );
+    (!pending.is_empty()).then(|| {
+        json!({
+            "run": run_id,
+            "pending": pending,
+            "recovery": recovery,
+        })
+    })
+}
+
+fn collect_all_run_ids(common: &Path) -> io::Result<Vec<String>> {
+    let runs_dir = common.join("agent-flow").join("runs");
+    let mut names = runsel::directory_ids(common)?;
+    names.retain(|name| {
+        probe_genesis_ro(common, name) != GenesisProbe::Absent
+            || fs::symlink_metadata(runs_dir.join(name).join("abort.intent")).is_ok()
+    });
+    Ok(names)
 }
 
 fn build_prs_view(ctl: &ControlState) -> Vec<Value> {
@@ -951,6 +970,9 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             2,
         ));
     }
+    if opts.all {
+        return status_all_board_cmd(opts);
+    }
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
         .map_err(|_| ("status --board: not inside a git repository".to_owned(), 2))?;
@@ -969,11 +991,6 @@ pub(crate) fn build_board_for_repo(
     common: &Path,
     select: &crate::lifecycle::Select,
 ) -> Result<Value, (String, u8)> {
-    let ctl_state = match control::read(common) {
-        Ok(s) => s.unwrap_or_default(),
-        Err(e) => return Err((format!("status --board: {e}"), 1)),
-    };
-
     let selected_run = if let Some(ref wt) = select.worktree {
         let views = runsel::all_quiet(leader, common);
         let view = runsel::by_worktree(&views, wt, select.run.as_deref())
@@ -983,7 +1000,78 @@ pub(crate) fn build_board_for_repo(
         select.run.clone()
     };
 
-    let all_run_ids = collect_all_run_ids(common);
+    let self_info = control::self_info_json();
+    build_board_for_repo_with_self(common, leader, selected_run, &self_info)
+}
+
+pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
+    let env = af_install::state_root::Env::from_process();
+    let sr =
+        af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
+    let projects = crate::registry::active_projects(&sr)?;
+    let self_info = control::self_info_json();
+
+    let mut projects_json = Vec::new();
+    for (id, registration) in crate::registry::resolve_registrations(&sr, &projects) {
+        let proj = &projects[&id];
+        match proj.registration_for_display(registration) {
+            Ok(Some(common)) => {
+                let leader =
+                    af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
+                match build_board_for_repo_with_self(&common, &leader, None, &self_info) {
+                    Ok(inner_board) => {
+                        projects_json.push(json!({
+                            "id": proj.id,
+                            "path": proj.path.display().to_string(),
+                            "kit": inner_board["kit"],
+                            "board": inner_board,
+                        }));
+                    }
+                    Err(e) => {
+                        projects_json.push(json!({
+                            "id": proj.id,
+                            "path": proj.path.display().to_string(),
+                            "error": format!("{}: {}", e.1, e.0),
+                        }));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err((error, _)) => {
+                projects_json.push(json!({
+                    "id": proj.id,
+                    "path": crate::registry::display_registry_path(&proj.path),
+                    "error": error,
+                }));
+            }
+        }
+    }
+
+    let body = json!({
+        "schema": BOARD_SCHEMA,
+        "projects": projects_json,
+        "global": {
+            "hold": null,
+            "roles": [],
+        },
+        "state_root": sr.display().to_string(),
+        "self": self_info,
+    });
+    Ok((crate::line(&body), 0))
+}
+
+pub fn build_board_for_repo_with_self(
+    common: &std::path::Path,
+    leader: &std::path::Path,
+    selected_run: Option<String>,
+    self_info: &Value,
+) -> Result<Value, (String, u8)> {
+    let ctl_state = match control::read(common) {
+        Ok(s) => s.unwrap_or_default(),
+        Err(e) => return Err((format!("status --board: {e}"), 1)),
+    };
+    let all_run_ids =
+        collect_all_run_ids(common).map_err(|e| (format!("status --board: {e}"), 1))?;
     if let Some(ref target) = selected_run
         && !all_run_ids.iter().any(|id| id == target)
     {
@@ -995,12 +1083,13 @@ pub(crate) fn build_board_for_repo(
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
 
-    Ok(project_board(
+    project_board_with_self(
         leader,
         common,
         selected_run.as_deref(),
         &all_run_ids,
         &ctl_state,
+        self_info,
         |run_id| {
             let probe = probe_genesis_ro(common, run_id);
             let records = if probe == GenesisProbe::Present {
@@ -1010,9 +1099,10 @@ pub(crate) fn build_board_for_repo(
             };
             (probe, records)
         },
-    ))
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn project_board<'a>(
     leader: &Path,
     common: &Path,
@@ -1021,11 +1111,35 @@ pub(crate) fn project_board<'a>(
     ctl_state: &ControlState,
     records_for_run: impl Fn(&str) -> (GenesisProbe, Option<&'a [Record]>),
 ) -> Value {
+    let self_info = control::self_info_json();
+    project_board_with_self(
+        leader,
+        common,
+        selected_run,
+        all_run_ids,
+        ctl_state,
+        &self_info,
+        records_for_run,
+    )
+    .expect("project_board_with_self")
+}
+
+fn project_board_with_self<'a>(
+    leader: &Path,
+    common: &Path,
+    selected_run: Option<&str>,
+    all_run_ids: &[String],
+    ctl_state: &ControlState,
+    self_info: &Value,
+    records_for_run: impl Fn(&str) -> (GenesisProbe, Option<&'a [Record]>),
+) -> Result<Value, (String, u8)> {
     // Compute card states for ALL runs before applying `--run` filter to `runs[]` so `cards[]`
     // never drops or misclassifies sibling runs.
     let mut runs_json = Vec::new();
     let mut run_card_states: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut run_origins: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut run_hosts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut standalone_cards = Vec::new();
     let inside_scope = principal::classify_scope(Some(common), None) != ScopeClass::Outside;
 
     for run_id in all_run_ids {
@@ -1039,13 +1153,16 @@ pub(crate) fn project_board<'a>(
             .filter(|r| !r.origin.is_empty())
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
-        let analysis = analyze_run_records(
+        let mut analysis = analyze_run_records(
             &run_dir,
             has_genesis,
             recs,
             fallback_origin,
             fallback_request,
         );
+        if analysis.has_genesis && analysis.desired == "live" && ctl_state.hold.is_some() {
+            analysis.desired = "held";
+        }
         let scope_view = inspect_run_scope_ro(common, &run_dir, run_id);
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
@@ -1079,6 +1196,12 @@ pub(crate) fn project_board<'a>(
         if recs.is_some() || req_meta.is_some() {
             run_origins.insert(run_id.clone(), analysis.origin.clone());
         }
+
+        let run_host = match analysis.origin.as_deref() {
+            Some(origin) => ctl_state.host_for_origin(origin),
+            None => req_meta.and_then(|req| req.host.as_deref()),
+        };
+        run_hosts.insert(run_id.clone(), run_host.map(str::to_owned));
 
         if selected_run.is_none_or(|t| t == run_id) {
             let leaves_json: Vec<Value> = scope_view
@@ -1292,6 +1415,7 @@ pub(crate) fn project_board<'a>(
                 "worktree": validated_worktree,
                 "actions": actions,
                 "next_command": next_cmd_val,
+                "host": run_host,
                 "scope": {
                     "frozen": scope_view.frozen,
                     "leaves": leaves_json,
@@ -1326,13 +1450,33 @@ pub(crate) fn project_board<'a>(
             has_genesis: false,
             ..CardStateInput::default()
         });
+        let refusal = ctl_state
+            .cancelled_by_id
+            .get(req_id)
+            .and_then(|c| c.cause.strip_prefix("refused:").map(|s| s.to_owned()));
+        if req.origin.is_empty() && refusal.is_some() {
+            standalone_cards.push(json!({
+                "key": format!("request:{}", req.request_id),
+                "origin": null,
+                "title": req.title,
+                "provider": req.provider,
+                "request_id": req.request_id,
+                "run": null,
+                "card_state": state,
+                "host": req.host,
+            }));
+        }
+        let req_state = if cancelled { "cancelled" } else { "queued" };
         requests_json.push(json!({
             "request_id": req.request_id,
             "origin": req.origin,
             "run": req.run,
             "title": req.title,
             "provider": req.provider,
-            "state": if cancelled { "cancelled" } else { "queued" },
+            "host": req.host,
+            "start_args": req.start_args.clone().unwrap_or_default(),
+            "state": req_state,
+            "refused": refusal,
             "card_state": state,
             "cleanup": {"pending": pending, "recovery": recovery},
         }));
@@ -1363,14 +1507,18 @@ pub(crate) fn project_board<'a>(
         } else {
             req.origin.clone()
         };
+        let host = ctl_state.host_for_origin(&req.origin);
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
                 "key": card_key,
                 "origin": req.origin,
+                "title": req.title,
+                "provider": req.provider,
                 "request_id": req.request_id,
                 "run": if has_genesis { Some(&req.run) } else { None },
                 "card_state": cs,
+                "host": host,
             }),
         );
     }
@@ -1399,27 +1547,81 @@ pub(crate) fn project_board<'a>(
                     cards.push(json!({
                         "key": card_key,
                         "origin": Value::Null,
+                        "title": req_meta.and_then(|r| r.title.as_deref()),
+                        "provider": req_meta.and_then(|r| r.provider.as_deref()),
                         "request_id": req_meta.map(|r| &r.request_id),
                         "run": run_id,
                         "card_state": cs,
+                        "host": run_hosts.get(run_id).and_then(|h| h.as_deref()),
                     }));
                 }
             }
         }
     }
+    for card in standalone_cards {
+        if card
+            .get("key")
+            .and_then(|k| k.as_str())
+            .is_some_and(|key| seen_keys.insert(key.to_owned()))
+        {
+            cards.push(card);
+        }
+    }
     let prs = build_prs_view(ctl_state);
     let scope_top = template_scope_ro();
-    let self_info = control::self_info_json();
+    let hold_val = ctl_state.hold.as_ref().map(
+        |hold| json!({"gen": hold.generation, "mode": hold.mode, "scope": "repo", "drained": true}),
+    );
 
-    json!({
+    let repo_id = crate::registry::project_id(common)
+        .map_err(|e| (format!("status --board: project id: {e}"), 1))?;
+    let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
+    let (pj, pin_error) = match crate::registry::read_project_json(common) {
+        Ok(pin) => (pin, None),
+        Err((error, _)) => (None, Some(error)),
+    };
+    let (registered, registration_error) = match pin_error {
+        Some(error) => (false, Some(error)),
+        None => match crate::registry::pin_registered(leader, &repo_id, pj.as_ref()) {
+            Ok(registered) => (registered, None),
+            Err((error, _)) => (false, Some(error)),
+        },
+    };
+    let remembered_sr = pj
+        .map(|p| p.state_root.display().to_string())
+        .unwrap_or_else(|| {
+            let env = af_install::state_root::Env::from_process();
+            af_install::state_root::state_root(&env)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        });
+    let mut proj_val = json!({
+        "id": repo_id,
+        "path": abs_repo.display().to_string(),
+        "registered": registered,
+        "state_root": remembered_sr,
+    });
+    if let Some(error) = registration_error {
+        proj_val["error"] = json!(error);
+    }
+    let machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
+    let kit = crate::registry::kit_summary(common, leader, machine_digest.as_deref());
+
+    let body = json!({
         "schema": BOARD_SCHEMA,
         "runs": runs_json,
         "requests": requests_json,
         "cards": cards,
         "prs": prs,
         "scope": scope_top,
+        "control": {
+            "hold": hold_val,
+        },
+        "project": proj_val,
+        "kit": kit,
         "self": self_info,
-    })
+    });
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -1495,6 +1697,266 @@ mod tests {
                 && card["run"] == originless
         }));
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn held_runs_keep_reporting_verify_cleanup() {
+        let leader = std::env::temp_dir().join(format!("af-board-held-{}", std::process::id()));
+        let common = leader.join(".git");
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        let dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
+        let mut analysis = analyze_run_records(&dir, true, Some(&[]), None, None);
+        analysis.desired = "held";
+        let scope = inspect_run_scope_ro(&common, &dir, run);
+        let (pending, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope,
+            None,
+            &json!({"held": false}),
+            Duration::from_millis(1),
+        );
+        assert!(
+            pending.iter().any(|item| item == "verify_dir"),
+            "{pending:?}"
+        );
+        fs::remove_dir_all(leader).unwrap();
+    }
+
+    #[test]
+    fn held_runs_report_live_leaves_and_index_lock() {
+        let base_raw =
+            std::env::temp_dir().join(format!("af-board-held-leaf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        let dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(dir.join("scope")).unwrap();
+        fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
+        let dead_receipt = json!({
+            "schema": 1,
+            "state": "admitted",
+            "run": run,
+            "leaf": "worker-2",
+            "role": "worker",
+            "task": "main",
+            "attempt": 1,
+            "supervisor": {"pid": 999999999u32, "start_time": 1u64},
+            "boot_id": "test-boot",
+            "created": 1u64
+        });
+        fs::write(dir.join("scope/worker-2.json"), dead_receipt.to_string()).unwrap();
+
+        let wt = base.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let wt_entry = common.join("worktrees/wt");
+        fs::create_dir_all(&wt_entry).unwrap();
+        fs::write(
+            wt_entry.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_entry.display())).unwrap();
+        fs::write(wt_entry.join("index.lock"), []).unwrap();
+
+        let recs = vec![Record {
+            seq: 1,
+            ts: "2026-11-23T00:00:00Z".to_owned(),
+            kind: "ws.allocated".to_owned(),
+            task: None,
+            attempt: None,
+            actor: af_core::record::Actor {
+                kind: af_core::record::ActorKind::Controller,
+                host: None,
+                host_version: None,
+                session_id: None,
+                agent_id: None,
+                user: None,
+            },
+            payload: Payload::WsAllocated(af_core::record::WsAllocated {
+                ws: format!("int-{run}"),
+                kind: af_core::record::WsKind::Integration,
+                path: wt.to_string_lossy().into_owned(),
+                branch: "main".to_owned(),
+                base_oid: "0".repeat(40),
+                host_registrations: None,
+                skill_exports: None,
+                identity: None,
+            }),
+            hash: "0".repeat(64),
+        }];
+        let mut analysis = analyze_run_records(&dir, true, Some(&recs), None, None);
+        analysis.desired = "held";
+        let scope = RunScopeView {
+            frozen: false,
+            leaves: vec![LeafInfo {
+                name: "worker-1".to_owned(),
+                members: 1,
+                populated: true,
+                supervisor_alive: true,
+                owner_alive: true,
+            }],
+            scope_exists: true,
+            scope_error: false,
+            unscoped: false,
+            has_members: true,
+            state_root: None,
+        };
+        let (pending, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope,
+            Some(&recs),
+            &json!({"held": false}),
+            Duration::from_millis(1),
+        );
+        assert!(
+            pending.iter().any(|item| item == "leaf:worker-1"),
+            "{pending:?}"
+        );
+        assert!(
+            pending.iter().any(|item| item == "index_lock"),
+            "{pending:?}"
+        );
+        assert!(
+            pending.iter().any(|item| item == "verify_dir"),
+            "{pending:?}"
+        );
+        assert!(pending.iter().any(|item| item == "receipt"), "{pending:?}");
+        assert!(!pending.iter().any(|item| item == "claim"), "{pending:?}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn board_registered_reflects_global_ledger_membership() {
+        let base_raw = std::env::temp_dir().join(format!("af-board-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("s1")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let s1 = base.join("s1");
+        let id = crate::registry::project_id(&common).unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let genesis = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": af_core::ledger::GENESIS,
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let added = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "project.added",
+            "prev_hash": genesis["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+        let removed = seal(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:02Z",
+            "type": "project.removed",
+            "prev_hash": added["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id, "state_root": s1}).to_string(),
+        )
+        .unwrap();
+
+        fs::write(s1.join("control.jsonl"), format!("{genesis}\n{added}\n")).unwrap();
+        let active_board =
+            build_board_for_repo_with_self(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(active_board["project"]["registered"], true);
+
+        fs::write(
+            s1.join("control.jsonl"),
+            format!("{genesis}\n{added}\n{removed}\n"),
+        )
+        .unwrap();
+        let removed_board =
+            build_board_for_repo_with_self(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(removed_board["project"]["registered"], false);
+
+        fs::write(s1.join("control.jsonl"), "{corrupt").unwrap();
+        let damaged_board =
+            build_board_for_repo_with_self(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(damaged_board["project"]["registered"], false);
+        assert_eq!(damaged_board["project"]["state_root"], json!(s1));
+        assert!(
+            damaged_board["project"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("global control ledger")
+        );
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn refused_request_without_an_origin_has_a_standalone_card() {
+        let base = std::env::temp_dir().join(format!("af-board-refused-{}", std::process::id()));
+        let common = base.join(".git");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let lock = control::TimedLock::acquire(
+            &common.join("agent-flow/control.lock"),
+            "test",
+            Duration::from_secs(1),
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        let request = "16f20d8a-7911-41eb-9d56-118ad713b61f";
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        control::append_under_lock(
+            &common,
+            &lock,
+            "start.requested",
+            json!({
+                "request_id": request, "origin": "", "run": run, "host": "terminal", "by": "ci",
+            }),
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "start.cancelled",
+            json!({
+                "request_id": request, "cause": "refused:dirty_leader",
+            }),
+        )
+        .unwrap();
+        drop(lock);
+
+        let board = build_board_for_repo_with_self(&common, &base, None, &json!({})).unwrap();
+        assert_eq!(board["requests"][0]["refused"], "dirty_leader");
+        assert_eq!(
+            board["cards"],
+            json!([{
+                "key": format!("request:{request}"), "origin": null, "title": null, "provider": null,
+                "request_id": request, "run": null, "card_state": "CANCELLED", "host": "terminal",
+            }])
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn base_live() -> CardStateInput {

@@ -558,7 +558,7 @@ def _cross_session_run(service: DelegateService, tmp_path: Path, af_bin: Path, s
                 "events = [json.loads(line) for line in frame.splitlines()]\n"
                 f"[request] = [row for row in events if row['type'] == 'start.requested' and row['payload']['request_id'] == {request!r}]\n"
                 "assert set(request) == {'seq', 'ts', 'type', 'prev_hash', 'hash', 'payload'}\n"
-                "assert set(request['payload']) == {'request_id', 'origin', 'run', 'by', 'scope_root'}\n"
+                "assert set(request['payload']) == {'request_id', 'origin', 'run', 'by', 'scope_root', 'start_args'}\n"
                 f"genesis = (ledger.parent / 'runs' / {run_id!r} / 'ledger.jsonl').read_bytes().splitlines()\n"
                 "assert sum(json.loads(row)['type'] == 'run.created' for row in genesis) == 1\n"
                 f"abort = subprocess.run({abort_args!r}, capture_output=True, text=True)\n"
@@ -891,7 +891,9 @@ def test_continue_requires_keeper_only_when_it_has_control_work(
             if (row := json.loads(line))["type"] == "start.requested"
         ]
         assert set(requested) == {"seq", "ts", "type", "prev_hash", "hash", "payload"}
-        assert set(requested["payload"]) == {"request_id", "origin", "run", "by", "scope_root"}
+        assert set(requested["payload"]) == {
+            "request_id", "origin", "run", "by", "scope_root", "start_args",
+        }
         assert requested["payload"]["scope_root"] == str(root)
 
         delegate_service.stop()

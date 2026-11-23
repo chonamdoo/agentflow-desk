@@ -1157,15 +1157,33 @@ pub(crate) fn probe_git(
 
 /// Run one install. `cwd` is the caller's working directory.
 pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origin<'_>) -> Outcome {
+    install_with_pin_check(opts, cwd, env, origin, |_| Ok(()))
+}
+
+pub fn install_with_pin_check(
+    opts: &Options,
+    cwd: &Path,
+    env: &state_root::Env,
+    origin: &Origin<'_>,
+    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
+) -> Outcome {
     let mut out = Outcome::default();
     let home = state_root::home(env);
-    if let Err(e) = state_root::state_root(env) {
-        out.warn(format!("{e} (needed by `af start`, not by install)"));
-    }
     let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
         Ok(t) => t,
         Err(e) => return out.refuse(e),
     };
+    let common = match &target {
+        target::Target::Leader { common, .. } | target::Target::Linked { common, .. } => common,
+    };
+    if let Err((message, code)) = check_state_root(common) {
+        out.stderr = format!("af: {message}\n");
+        out.code = code;
+        return out;
+    }
+    if let Err(e) = state_root::state_root(env) {
+        out.warn(format!("{e} (needed by `af start`, not by install)"));
+    }
     let (leader, common) = match target {
         target::Target::Linked { leader, common, .. } => {
             return match kitjson::read(&Layout::new(&leader, &common)) {
@@ -3160,6 +3178,28 @@ mod tests {
             fs::remove_dir_all(&leader).unwrap();
         }
         fs::remove_dir_all(&reference).unwrap();
+    }
+
+    #[test]
+    fn install_with_pin_check_refuses_before_writing() {
+        let leader = repo("pin-check-refuse");
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes: b"origin-A",
+            version: "2.0.0-alpha.0",
+        };
+        let _serial = serial();
+        let out = install_with_pin_check(
+            &opts(),
+            &leader,
+            &state_root::Env::default(),
+            &origin,
+            |_| Err(("state_root_mismatch: pinned vs active".to_owned(), 78)),
+        );
+        assert_eq!(out.code, 78);
+        assert!(out.stderr.contains("state_root_mismatch"), "{}", out.stderr);
+        assert!(!leader.join(KIT_JSON).exists());
+        fs::remove_dir_all(&leader).unwrap();
     }
 
     #[test]

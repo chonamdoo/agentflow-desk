@@ -167,6 +167,27 @@ def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, mon
             delegate._assert_ok(delegate._run_cmd(abort, env=launch_env, cwd=repo.leader))
 
 
+def test_project_selector_refuses_the_original_managed_checkout(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path, 'Path("ready").touch()\ntime.sleep(60)\n')
+    process = mh.start(rp, body)
+    try:
+        checkout = Path(mh.allocated(rp, body)["path"])
+        mh.wait(lambda: (checkout / "ready").exists())
+        ledger = sh.ledger_path(rp, body["run"])
+        before = ledger.read_bytes()
+        ordinary = ih.make_repo(tmp_path / "ordinary")
+        for binary in (rp.binary, ih.installed_binary(rp.leader)):
+            for selector in (("--project", str(rp.leader)), (f"--project={ordinary}",)):
+                for args in (("status",), ("project", "add")):
+                    result = ih.run(binary, *selector, *args, cwd=checkout, home=rp.home)
+                    assert result.returncode == 2 and "managed_task_workspace" in result.stderr, result.stdout + result.stderr
+        assert ledger.read_bytes() == before
+        assert not (ordinary / ".git" / "agent-flow").exists()
+    finally:
+        sh.af(rp, "cancel", "--run", body["run"], "--task", "t1")
+        process.communicate(timeout=30)
+
+
 def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_path: Path):
     rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + '\nPath("ready").write_text("ready")\ntime.sleep(60)\n')
     process = mh.start(rp, body)
