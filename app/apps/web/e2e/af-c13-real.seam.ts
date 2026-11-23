@@ -81,7 +81,7 @@ test("C13 lifecycle through the browser and real AF", async ({ page }) => {
       expect.objectContaining({
         run,
         desired: "live",
-        attempt: { n: (beforePause?.attempt?.n ?? 0) + 1 },
+        attempt: expect.objectContaining({ n: (beforePause?.attempt?.n ?? 0) + 1 }),
       }),
     );
     return active;
