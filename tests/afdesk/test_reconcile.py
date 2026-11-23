@@ -1502,7 +1502,7 @@ def test_recovery_is_reported(tmp_path: Path) -> None:
                 {
                     "AF_TEST_FAULT": "abort.locked:hang",
                     "AF_TEST_FAULT_LOG": str(fault_log),
-                    "AF_TEST_DISABLE": "pre_record_kill",
+                    "AF_TEST_DISABLE": "pre_record_kill,lock_evidence",
                 }
             ),
         )
@@ -1515,12 +1515,12 @@ def test_recovery_is_reported(tmp_path: Path) -> None:
         assert "supervisor" in rec, f"expected supervisor in cleanup.recovery, got {row}"
 
         # Kill guard and supervisor (while abort remains stopped holding run.lock).
+        os.kill(wproc.pid, signal.SIGKILL)
         guard_pid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
         if guard_pid_file.is_file():
             gmeta = json.loads(guard_pid_file.read_text(encoding="utf-8"))
             assert isinstance(gmeta.get("start_time"), int) and gmeta["start_time"] > 0, gmeta
             _safe_kill_pid(int(gmeta["pid"]), gmeta["start_time"], signal.SIGKILL)
-        os.kill(wproc.pid, signal.SIGKILL)
         wproc.wait(timeout=10)
         harness.wait_until(
             lambda: (
@@ -1531,6 +1531,8 @@ def test_recovery_is_reported(tmp_path: Path) -> None:
             timeout_s=10.0,
         )
         row2 = _board_run_row(seam_bin, ctx, started.run_id)
+        assert "guard" not in row2["cleanup"]["recovery"]
+        assert "supervisor" not in row2["cleanup"]["recovery"]
         expected = ["timer"] if _systemctl_is_running() else []
         assert row2["cleanup"]["recovery"] == expected, f"expected {expected}, got {row2}"
     finally:

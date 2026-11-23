@@ -149,8 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         }
         _write_report(report_path, report)
 
+        call_env = dict(os.environ)
+        if args.run and "AF_RUN" not in call_env:
+            call_env["AF_RUN"] = args.run
         for cmd in args.call:
-            res = subprocess.run(cmd, shell=True, check=False)
+            res = subprocess.run(cmd, shell=True, env=call_env, check=False)
             report["calls"].append({"cmd": cmd, "exit_code": res.returncode})
             report["call_exit_code"] = res.returncode
             _write_report(report_path, report)
@@ -186,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                     _, status = os.waitpid(pid, 0)
                     if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                         raise RuntimeError(f"fork-loop child {pid} exited abnormally: status={status}")
+                    time.sleep(0.001)
             finally:
                 os.close(log_fd)
         elif deadline is not None:

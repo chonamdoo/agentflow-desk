@@ -407,7 +407,7 @@ def test_card_state_table(tmp_path: Path):
             # 3. ABORTING (abort.intent published, not converged yet — strict assertion).
             ab_kill = harness.run_af_env(
                 ["abort", "--run", r1.run_id],
-                env={"AF_TEST_FAULT": "abort.intent_written:kill"},
+                env={"AF_TEST_FAULT": "abort.intent_written:kill", "AF_TEST_DISABLE": "guard,timer"},
                 cwd=repo.path,
                 binary=seam_af,
                 state_root=state,
@@ -813,7 +813,7 @@ def test_aborting_until_converged(tmp_path: Path):
             # Kill `af abort` right after `abort.intent` is written -> desired==aborted, pending non-empty!
             ab_kill = harness.run_af_env(
                 ["abort", "--run", run.run_id],
-                env={"AF_TEST_FAULT": "abort.intent_written:kill"},
+                env={"AF_TEST_FAULT": "abort.intent_written:kill", "AF_TEST_DISABLE": "guard,timer"},
                 cwd=repo.path,
                 binary=seam_af,
                 state_root=state,
