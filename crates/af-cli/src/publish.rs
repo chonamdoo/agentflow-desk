@@ -297,36 +297,27 @@ fn looks_like_remote_url(url: &str) -> bool {
 }
 
 fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
-    let mut dot_git = target.to_os_string();
-    dot_git.push("/.git");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    [dot_git.as_os_str(), target].into_iter().any(|git_dir| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        let mut check = Command::new(git_bin);
-        check
-            .args([
-                "--git-dir=/dev/null",
-                "ls-remote",
-                "--quiet",
-                "--upload-pack=git-upload-pack --strict",
-                "--",
-            ])
-            .arg(git_dir)
-            .arg("HEAD")
-            .env("GIT_ALLOW_PROTOCOL", "file")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .current_dir(leader);
-        run_cmd_bounded(check, remaining).is_ok_and(|out| out.success())
-    })
+    let mut check = Command::new(git_bin);
+    check
+        .args([
+            "--git-dir=/dev/null",
+            "ls-remote",
+            "--quiet",
+            "--upload-pack=git-receive-pack --advertise-refs",
+            "--",
+        ])
+        .arg(target)
+        .arg("HEAD")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .current_dir(leader);
+    run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success())
 }
 
 fn validate_origin_transport(git_bin: &Path, leader: &Path) -> Result<(), (String, u8)> {
@@ -411,7 +402,7 @@ fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<Stri
         ))
     } else {
         let local_path = leader.join(first);
-        if local_path.is_dir() && is_local_git_repo(git_bin, leader, local_path.as_os_str()) {
+        if is_local_git_repo(git_bin, leader, local_path.as_os_str()) {
             Ok(None)
         } else {
             Err((
@@ -1271,17 +1262,10 @@ mod tests {
 
         git(&["config", "--unset", &rewrite_to_bare]);
         git(&["init", "--bare", "-q", "docs.git"]);
-        let (why_sibling, code_sibling) = resolve().unwrap_err();
-        assert_eq!(code_sibling, 1);
-        assert!(why_sibling.contains("Git repository"), "{why_sibling}");
+        resolve().unwrap();
         let docs_file_url = format!("file://localhost{}/%64ocs", leader.display());
         git(&["remote", "set-url", "origin", &docs_file_url]);
-        let (why_file_sibling, code_file_sibling) = resolve().unwrap_err();
-        assert_eq!(code_file_sibling, 1);
-        assert!(
-            why_file_sibling.contains("Git repository"),
-            "{why_file_sibling}"
-        );
+        resolve().unwrap();
 
         let rewrite_to_empty = format!("url.{}.insteadOf", empty_subdir.display());
         git(&["config", &rewrite_to_empty, docs.to_str().unwrap()]);

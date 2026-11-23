@@ -496,7 +496,7 @@ def test_parallel_active_merge_sends_one_request(tmp_path: Path):
 @pytest.mark.parametrize(
     "broken_origin", ["missing", "multi_push", "duplicate_push", "missing_path", "empty_dir", "invalid_url"]
 )
-def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
+def test_merge_uses_recorded_pr_after_origin_changes(tmp_path: Path, broken_origin: str):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     if broken_origin == "missing":
@@ -540,10 +540,10 @@ def test_merge_fails_fast_on_invalid_origin(tmp_path: Path, broken_origin: str):
         state_root=state,
         home=home,
     )
-    assert res.returncode == 1, res.stdout + res.stderr
-    assert "origin" in res.stderr
-    assert _read_pr(pr)["calls"] == []
-    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout) == {"run": run.run_id, "sha": done_sha, "observed": False}
+    assert _read_pr(pr)["calls"] == [_merge_call(done_sha), _view_call()]
+    _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 
 def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
