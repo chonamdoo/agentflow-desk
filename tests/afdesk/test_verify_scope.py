@@ -187,6 +187,7 @@ def _setup_run_at_work(
         binary=binary,
         state_root=base / "state",
         home=base / "home",
+        files=gate_files,
         install_args=install_args,
     )
     prof_path = ctx.path / ".agent-flow" / "profiles" / f"{PROFILE_ID}.yaml"
@@ -248,11 +249,8 @@ def _setup_run_at_work(
     )
     assert r3.returncode == 0, r3.stdout + r3.stderr
 
-    for rel, content in gate_files.items():
-        p = ws / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-    harness.run_git(ws, "add", "-A", "-f", "--", *sorted(gate_files.keys()))
+    (ws / "work.txt").write_text("work\n", encoding="utf-8")
+    harness.run_git(ws, "add", "-A", "-f", "--", "work.txt")
     harness.run_git(
         ws, "-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work"
     )
