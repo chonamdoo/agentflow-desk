@@ -154,7 +154,6 @@ export class AfPrObserver {
           continue;
         }
         const key = `${card.project}:${card.run}`;
-        currentRuns.add(key);
         let state = this.states.get(key);
         if (!state || state.cardKey !== card.key) {
           if (state && !db.hasAuthoritativeProject(card.project)) continue;
@@ -172,6 +171,7 @@ export class AfPrObserver {
           };
           this.states.set(key, state);
         }
+        currentRuns.add(key);
         state.card = card;
         this.inbox.notify(card, state, now);
         if (this.activeCards.has(key)) continue;
@@ -187,8 +187,12 @@ export class AfPrObserver {
         polls.set(key, this.pollCard(db, state, projects.get(card.project), signal));
       }
       for (const [key, state] of this.states) {
-        if (currentRuns.has(key) || !db.hasAuthoritativeProject(state.project)) continue;
-        if (this.removeState(state, now)) outageCleared = true;
+        if (currentRuns.has(key)) continue;
+        if (!db.hasAuthoritativeProject(state.project)) {
+          this.inbox.notify(state.card, state, now);
+        } else if (this.removeState(state, now)) {
+          outageCleared = true;
+        }
       }
       if (outageCleared) this.inbox.emitChange();
     } catch (error) {
