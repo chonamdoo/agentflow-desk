@@ -19,6 +19,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2128,10 +2130,9 @@ fn systemd_user_config_dir() -> Option<PathBuf> {
         .args(["--user", "show-environment"])
         .output()
         && out.status.success()
+        && let Some(dir) = systemd_config_from_environment(&out.stdout)
     {
-        if let Some(dir) = systemd_config_from_environment(&out.stdout) {
-            return Some(dir);
-        }
+        return Some(dir);
     }
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -2631,82 +2632,194 @@ pub(crate) fn needs_systemd_reexec(delegated: bool) -> bool {
     }
 }
 
-pub(crate) fn reexec_via_systemd(
-    common: &Path,
-    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
-) -> (String, u8) {
-    if let Some(progress) = progress {
-        progress.report_on_error.set(true);
-    }
+pub(crate) fn reexec_via_systemd(common: &Path) -> (String, u8) {
     seams::log_fault_point("reexec");
-    systemd_exec(common, progress).unwrap_err()
+    systemd_exec(common).unwrap_err()
 }
 
 #[cfg(target_os = "linux")]
-const CONTINUE_PROGRESS_FD: &str = "AF_CONTINUE_PROGRESS_FD";
+const CONTINUE_RESULT_FD: &str = "AF_CONTINUE_RESULT_FD";
+#[cfg(target_os = "linux")]
+const CONTINUE_TARGET: &str = "AF_CONTINUE_TARGET";
 
 #[cfg(target_os = "linux")]
-const PROGRESS_SEALS: rustix::fs::SealFlags = rustix::fs::SealFlags::WRITE
-    .union(rustix::fs::SealFlags::GROW)
-    .union(rustix::fs::SealFlags::SHRINK)
-    .union(rustix::fs::SealFlags::SEAL);
-
-#[cfg(target_os = "linux")]
-fn continue_progress_file(progress: &impl Serialize) -> io::Result<File> {
-    use rustix::fs::{MemfdFlags, fcntl_add_seals, memfd_create};
-    use std::io::Seek;
-
-    let fd = memfd_create(
-        c"af-continue-progress",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )?;
-    let mut file = File::from(fd);
-    serde_json::to_writer(&mut file, &(std::process::id(), progress))?;
-    file.rewind()?;
-    fcntl_add_seals(&file, PROGRESS_SEALS)?;
-    Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-fn decode_continue_progress(file: File) -> io::Result<crate::lifecycle::ContinueProgress> {
-    if !rustix::fs::fcntl_get_seals(&file)?.contains(PROGRESS_SEALS) {
-        return Err(io::Error::other("unsealed continue progress"));
+pub(crate) fn continue_result_output() -> Result<Option<(PathBuf, UnixStream)>, (String, u8)> {
+    let Some(target) = std::env::var_os(CONTINUE_TARGET) else {
+        return Ok(None);
+    };
+    let invalid = || ("invalid delegated continue result endpoint".into(), 1);
+    if std::env::var_os("AF_SCOPE_REEXEC").as_deref() != Some(std::ffi::OsStr::new("1"))
+        || !af_sandbox::cgroup::is_under_systemd_user_manager()
+    {
+        return Err(invalid());
     }
-    let (pid, progress): (u32, crate::lifecycle::ContinueProgress) =
-        serde_json::from_reader(io::BufReader::new(file))?;
-    if pid != std::process::id() {
+    let fd = std::env::var(CONTINUE_RESULT_FD)
+        .ok()
+        .and_then(|fd| fd.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or_else(invalid)?;
+    let file = af_sandbox::supervise::dup_inherited_fd_to_file(fd).map_err(|_| invalid())?;
+    let mut socket = UnixStream::from(OwnedFd::from(file));
+    let parent = rustix::process::getppid().ok_or_else(invalid)?;
+    authorize_continue_resume(&mut socket, parent).map_err(|_| invalid())?;
+    Ok(Some((PathBuf::from(target), socket)))
+}
+
+#[cfg(target_os = "linux")]
+fn authorize_continue_resume(
+    socket: &mut UnixStream,
+    parent: rustix::process::Pid,
+) -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketType, sockopt};
+
+    let own = fs::metadata("/proc/self/exe")?;
+    let caller = fs::metadata(format!("/proc/{}/exe", parent.as_raw_pid()))?;
+    if (own.dev(), own.ino()) != (caller.dev(), caller.ino())
+        || sockopt::socket_domain(&*socket)? != AddressFamily::UNIX
+        || sockopt::socket_type(&*socket)? != SocketType::STREAM
+        || sockopt::socket_peercred(&*socket)?.pid != parent
+    {
+        return Err(io::Error::other("delegated continue parent is unavailable"));
+    }
+    // A fresh challenge requires the live af parent to authorize this resume.
+    // The inherited endpoint identifies where to ask.
+    let mut challenge = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut challenge)?;
+    socket.set_write_timeout(Some(GATE_LOCK_TIMEOUT))?;
+    socket.set_read_timeout(Some(GATE_LOCK_TIMEOUT))?;
+    socket.write_all(&challenge)?;
+    let mut reply = [0; 16];
+    ContinueChannel {
+        socket,
+        sender: parent,
+        forward_signals: false,
+    }
+    .read_exact(&mut reply)?;
+    if reply != challenge {
         return Err(io::Error::other(
-            "continue progress belongs to a different process",
+            "delegated continue parent did not authorize resume",
         ));
     }
-    Ok(progress)
+    socket.set_write_timeout(None)?;
+    Ok(())
 }
 
-pub(crate) fn read_continue_progress() -> Result<crate::lifecycle::ContinueProgress, (String, u8)> {
-    #[cfg(target_os = "linux")]
-    if let Some(value) = std::env::var_os(CONTINUE_PROGRESS_FD)
-        && std::env::var_os("AF_SCOPE_REEXEC").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && af_sandbox::cgroup::is_under_systemd_user_manager()
-    {
-        let invalid = || {
-            (
-                "invalid continue progress after delegated re-exec".into(),
-                1,
-            )
-        };
-        let raw = value
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|raw| *raw > 2)
-            .ok_or_else(invalid)?;
-        let link = fs::read_link(format!("/proc/self/fd/{raw}")).map_err(|_| invalid())?;
-        if link != Path::new("/memfd:af-continue-progress (deleted)") {
-            return Err(invalid());
+#[cfg(target_os = "linux")]
+struct ContinueChannel<'a> {
+    socket: &'a UnixStream,
+    sender: rustix::process::Pid,
+    forward_signals: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Read for ContinueChannel<'_> {
+    fn read(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+        use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+        use std::io::IoSliceMut;
+
+        let mut ancillary =
+            [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+        loop {
+            // Only the supervising parent enables forwarding. Its direct
+            // child stays unreaped for the life of this channel.
+            if self.forward_signals
+                && let Some(signal) = af_sandbox::supervise::interrupt_signal()
+            {
+                let _ = rustix::process::kill_process(self.sender, signal);
+                self.socket.set_read_timeout(None)?;
+                self.forward_signals = false;
+            }
+            let mut control = RecvAncillaryBuffer::new(&mut ancillary);
+            let message = match recvmsg(
+                self.socket,
+                &mut [IoSliceMut::new(chunk)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::AGAIN) if self.forward_signals => continue,
+                result => result?,
+            };
+            if message.bytes != 0
+                && !control.drain().any(|message| {
+                    matches!(message, RecvAncillaryMessage::ScmCredentials(creds) if creds.pid == self.sender)
+                })
+            {
+                return Err(io::Error::other("unexpected delegated continue sender"));
+            }
+            return Ok(message.bytes);
         }
-        let file = af_sandbox::supervise::dup_inherited_fd_to_file(raw).map_err(|_| invalid())?;
-        return decode_continue_progress(file).map_err(|_| invalid());
     }
-    Ok(crate::lifecycle::ContinueProgress::default())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn delegate_continue(
+    common: &Path,
+    run: &str,
+) -> Result<crate::lifecycle::ContinueResult, (String, u8)> {
+    use std::net::Shutdown;
+    use std::os::unix::process::ExitStatusExt;
+
+    seams::log_fault_point("reexec");
+    let failed = |err| (format!("delegated continue: {err}"), 1);
+    let (mut cmd, _runner) = systemd_command(common)?;
+    let (receiver, writer) = UnixStream::pair().map_err(failed)?;
+    for socket in [&receiver, &writer] {
+        rustix::net::sockopt::set_socket_passcred(socket, true)
+            .map_err(|err| failed(err.into()))?;
+    }
+    receiver
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(failed)?;
+    // The parent retains the prefix. The child runs the same image and can
+    // only return results on this channel, whose sender the kernel identifies.
+    cmd.arg(format!("/proc/{}/exe", std::process::id()))
+        .args(std::env::args_os().skip(1))
+        .env(CONTINUE_TARGET, common.join("agent-flow/runs").join(run))
+        .env(CONTINUE_RESULT_FD, writer.as_raw_fd().to_string());
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty())
+        .map_err(|err| failed(err.into()))?;
+    struct InterruptGuard;
+    impl Drop for InterruptGuard {
+        fn drop(&mut self) {
+            interrupt_handlers(false);
+        }
+    }
+    interrupt_handlers(true);
+    let _interrupt_guard = InterruptGuard;
+    let child = af_sandbox::supervise::spawn_with_pdeathsig(&mut cmd);
+    drop(writer);
+    let mut child = child.map_err(failed)?;
+    let result = (|| {
+        let mut channel = ContinueChannel {
+            socket: &receiver,
+            sender: rustix::process::Pid::from_child(&child),
+            forward_signals: true,
+        };
+        let mut challenge = [0; 16];
+        channel.read_exact(&mut challenge)?;
+        (&receiver).write_all(&challenge)?;
+        receiver.shutdown(Shutdown::Write)?;
+        serde_json::from_reader(io::BufReader::new(channel)).map_err(io::Error::other)
+    })();
+    drop(receiver);
+    let status = child.wait().map_err(failed)?;
+    if !status.success() {
+        let code = status.code().or_else(|| status.signal().map(|n| 128 + n));
+        return Err((
+            String::new(),
+            code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1),
+        ));
+    }
+    result.map_err(failed)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn delegate_continue(
+    _: &Path,
+    _: &str,
+) -> Result<crate::lifecycle::ContinueResult, (String, u8)> {
+    Err(("delegated continue is only supported on Linux".into(), 1))
 }
 
 #[cfg(target_os = "linux")]
@@ -2744,20 +2857,10 @@ fn systemd_run(common: &Path) -> io::Result<(PathBuf, File, Option<String>)> {
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_exec(
-    common: &Path,
-    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
-) -> Result<std::convert::Infallible, (String, u8)> {
+fn systemd_command(common: &Path) -> Result<(Command, OwnedFd), (String, u8)> {
     use std::io::Seek;
-    use std::os::unix::process::CommandExt;
 
     let runner_error = |err| (format!("systemd-run re-exec: {err}"), 1);
-    let exe = std::env::current_exe().map_err(|e| {
-        (
-            format!("systemd-run re-exec: cannot resolve current exe: {e}"),
-            1,
-        )
-    })?;
     let (path, mut file, installed_digest) = systemd_run(common).map_err(runner_error)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(runner_error)?;
@@ -2786,10 +2889,6 @@ fn systemd_exec(
         .and_then(|number| number.parse::<u32>().ok())
         .filter(|_| probe.status.success())
         .ok_or_else(|| ("systemd-run re-exec: unrecognized version".to_owned(), 1))?;
-    let handoff = progress
-        .map(continue_progress_file)
-        .transpose()
-        .map_err(runner_error)?;
     let mut file = File::from(fd);
     file.rewind().map_err(runner_error)?;
     bytes.clear();
@@ -2810,28 +2909,34 @@ fn systemd_exec(
         cmd.arg("--expand-environment=no");
     }
     cmd.arg("--");
-    cmd.arg(&exe);
-    cmd.args(std::env::args_os().skip(1));
-    cmd.env("AF_SCOPE_REEXEC", "1");
-    cmd.env_remove(CONTINUE_PROGRESS_FD);
+    cmd.env("AF_SCOPE_REEXEC", "1")
+        .env_remove(CONTINUE_RESULT_FD)
+        .env_remove(CONTINUE_TARGET);
     for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"] {
         cmd.env_remove(key);
     }
     crate::control::apply_xdg_runtime_fallback(&mut cmd);
-    if let Some(file) = &handoff {
-        cmd.env(CONTINUE_PROGRESS_FD, file.as_raw_fd().to_string());
-        rustix::io::fcntl_setfd(file, rustix::io::FdFlags::empty())
-            .map_err(|err| runner_error(err.into()))?;
-    }
+    Ok((cmd, fd))
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_exec(common: &Path) -> Result<std::convert::Infallible, (String, u8)> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().map_err(|e| {
+        (
+            format!("systemd-run re-exec: cannot resolve current exe: {e}"),
+            1,
+        )
+    })?;
+    let (mut cmd, _runner) = systemd_command(common)?;
+    cmd.arg(exe).args(std::env::args_os().skip(1));
     let err = cmd.exec();
     Err((format!("systemd-run re-exec failed: {err}"), 1))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn systemd_exec(
-    _: &Path,
-    _: Option<&crate::lifecycle::ContinueHandoff<'_>>,
-) -> Result<std::convert::Infallible, (String, u8)> {
+fn systemd_exec(_: &Path) -> Result<std::convert::Infallible, (String, u8)> {
     Err((
         "systemd-run re-exec is only supported on Linux".to_owned(),
         1,
@@ -2854,7 +2959,7 @@ pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8
     if run_needs_systemd_reexec(common, run) {
         match resolve_run_scope(common, run) {
             Ok(Some(resolved)) if resolved.json.delegated => {
-                return Err(reexec_via_systemd(common, None));
+                return Err(reexec_via_systemd(common));
             }
             Ok(_) => {}
             Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
@@ -2900,7 +3005,7 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
     };
 
     if needs_systemd_reexec(resolved.json.delegated) {
-        return Err(reexec_via_systemd(&repo.common, None));
+        return Err(reexec_via_systemd(&repo.common));
     }
 
     let dir = RunDir::open(&repo.common, &opts.run).map_err(|e| {
@@ -2994,7 +3099,7 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     };
 
     if needs_systemd_reexec(resolved.json.delegated) {
-        return Err(reexec_via_systemd(&repo.common, None));
+        return Err(reexec_via_systemd(&repo.common));
     }
 
     let (argv, verified_exec) = if opts.argv.is_empty() {
@@ -5096,7 +5201,7 @@ pub fn enter_control_scope_locked(
     run: &str,
     lock: RunLock,
     emit_verify_joined: bool,
-    progress: Option<&crate::lifecycle::ContinueHandoff<'_>>,
+    delegate: Option<&std::cell::Cell<bool>>,
 ) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     enter_control_scope_locked_for_caller(
         dir,
@@ -5192,7 +5297,11 @@ fn enter_control_scope_locked_for_caller(
 
             if needs_systemd_reexec(resolved.json.delegated) {
                 drop(lock);
-                return Err(reexec_via_systemd(common, progress));
+                if let Some(delegate) = delegate {
+                    delegate.set(true);
+                    return Err(("continue requires systemd delegation".into(), 1));
+                }
+                return Err(reexec_via_systemd(common));
             }
 
             // Fault point right after lock check, BEFORE joining `control-<pid>` (CONTRACTS.md §13).
@@ -6083,16 +6192,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn continue_progress_round_trips_only_the_provided_results() {
-        let payload = json!({
-            "target": ["/tmp/project/.git", SAMPLE_RUN],
-            "appended": [7, 10],
-            "collected": [{"task": "t1", "attempt": 1, "result": "closed"}],
-        });
-        let mut file = continue_progress_file(&payload).unwrap();
-        assert!(file.write_all(b"changed").is_err());
-        let report = decode_continue_progress(file).unwrap();
-        assert_eq!(serde_json::to_value(report).unwrap(), payload);
+    fn continue_result_reads_from_the_spawned_writer() {
+        use std::process::Stdio;
+
+        const ENDPOINT: &str = "AF_TEST_CONTINUE_CHANNEL_FD";
+        let report = "continue result\n".repeat(2048);
+        if let Ok(fd) = std::env::var(ENDPOINT) {
+            let file =
+                af_sandbox::supervise::dup_inherited_fd_to_file(fd.parse().unwrap()).unwrap();
+            let mut socket = UnixStream::from(OwnedFd::from(file));
+            authorize_continue_resume(&mut socket, rustix::process::getppid().unwrap()).unwrap();
+            socket.write_all(report.as_bytes()).unwrap();
+            return;
+        }
+
+        let (receiver, writer) = UnixStream::pair().unwrap();
+        for socket in [&receiver, &writer] {
+            rustix::net::sockopt::set_socket_passcred(socket, true).unwrap();
+        }
+        receiver.set_read_timeout(Some(GATE_LOCK_TIMEOUT)).unwrap();
+        rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scope::tests::continue_result_reads_from_the_spawned_writer",
+            ])
+            .env(ENDPOINT, writer.as_raw_fd().to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(writer);
+        let mut channel = ContinueChannel {
+            socket: &receiver,
+            sender: rustix::process::Pid::from_child(&child),
+            forward_signals: false,
+        };
+        let mut challenge = [0; 16];
+        channel.read_exact(&mut challenge).unwrap();
+        (&receiver).write_all(&challenge).unwrap();
+        let mut actual = String::new();
+        channel.read_to_string(&mut actual).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(actual, report);
     }
 
     #[test]

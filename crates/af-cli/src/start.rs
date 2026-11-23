@@ -5119,7 +5119,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedReq
         && crate::scope::needs_systemd_reexec(request_delegated)
     {
         drop(ctl_lock);
-        let (message, rc) = crate::scope::reexec_via_systemd(&ctx.common, None);
+        let (message, rc) = crate::scope::reexec_via_systemd(&ctx.common);
         return Err(Refusal {
             rc,
             code: "io",

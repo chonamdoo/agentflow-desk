@@ -1371,53 +1371,93 @@ pub(crate) fn observe_for_managed(run: &str) -> Result<(), (String, u8)> {
     continue_cmd(&opts).map(|_| ())
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ContinueProgress {
+#[derive(Default)]
+struct ContinueProgress {
     target: Option<(PathBuf, String)>,
+    collected: Vec<Value>,
+    delegate: Cell<bool>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ContinueResult {
+    outcome: Outcome,
     appended: Vec<u64>,
     collected: Vec<Value>,
 }
 
-#[derive(Clone, Copy, serde::Serialize)]
-pub(crate) struct ContinueHandoff<'a> {
-    target: &'a (PathBuf, String),
-    appended: &'a Mutex<Vec<u64>>,
-    collected: &'a [Value],
-    #[serde(skip)]
-    pub report_on_error: &'a Cell<bool>,
-}
-
 pub fn continue_entry(opts: &ContinueOpts) -> Outcome {
-    run_continue(opts, crate::scope::read_continue_progress()?)
+    #[cfg(target_os = "linux")]
+    if let Some((target, output)) = crate::scope::continue_result_output()? {
+        use std::io::Write;
+
+        let (result, _) = run_continue(opts, Some(&target));
+        let mut output = io::BufWriter::new(output);
+        serde_json::to_writer(&mut output, &result)
+            .map_err(|e| (format!("cannot send delegated continue result: {e}"), 1))?;
+        output
+            .flush()
+            .map_err(|e| (format!("cannot send delegated continue result: {e}"), 1))?;
+        return Ok((String::new(), 0));
+    }
+
+    let (mut result, delegate) = run_continue(opts, None);
+    let delegated = delegate.is_some();
+    if let Some((common, run)) = delegate {
+        match crate::scope::delegate_continue(&common, &run) {
+            Ok(next) => {
+                result.outcome = next.outcome;
+                result.appended.extend(next.appended);
+                result.collected.extend(next.collected);
+            }
+            Err(error) => result.outcome = Err(error),
+        }
+    }
+    finish_continue(result, delegated)
 }
 
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
-    run_continue(opts, ContinueProgress::default())
+    finish_continue(run_continue(opts, None).0, false)
 }
 
-fn run_continue(opts: &ContinueOpts, mut progress: ContinueProgress) -> Outcome {
-    let appends = Arc::new(Mutex::new(progress.appended.clone()));
-    let report_on_error = Cell::new(progress.target.is_some());
-    match continue_run(opts, &mut progress, &appends, &report_on_error) {
-        Ok(outcome) => Ok(with_collected(outcome, progress.collected)),
+fn run_continue(
+    opts: &ContinueOpts,
+    resumed: Option<&Path>,
+) -> (ContinueResult, Option<(PathBuf, String)>) {
+    let appends = Arc::new(Mutex::new(Vec::new()));
+    let mut progress = ContinueProgress::default();
+    let outcome = continue_run(opts, resumed, &mut progress, &appends);
+    let appended = std::mem::take(&mut *appends.lock().expect("append report lock"));
+    let delegate = progress.delegate.get().then_some(progress.target).flatten();
+    (
+        ContinueResult {
+            outcome,
+            appended,
+            collected: progress.collected,
+        },
+        delegate,
+    )
+}
+
+fn finish_continue(result: ContinueResult, delegated: bool) -> Outcome {
+    let ContinueResult {
+        outcome,
+        appended,
+        collected,
+    } = result;
+    let appended = delegated.then_some(appended);
+    match outcome {
+        Ok(outcome) => Ok(with_continue_results(outcome, appended, collected)),
         Err(error) => {
-            let appended = appends.lock().expect("append report lock");
-            // A later error must not lose the closes this call already
-            // recorded: they are durable, so they are reported on stdout
-            // before the error (stderr, same exit code) as today.
-            if !progress.collected.is_empty() || (report_on_error.get() && !appended.is_empty()) {
-                // A failing stdout (closed pipe, /dev/full) must not panic
-                // (release aborts): the original error and its exit code win.
+            let mut report = Map::new();
+            if !collected.is_empty() {
+                report.insert("collected".into(), json!(collected));
+            }
+            if let Some(appended) = appended.filter(|seqs| !seqs.is_empty()) {
+                report.insert("appended".into(), json!(appended));
+            }
+            if !report.is_empty() {
                 let mut out = io::stdout().lock();
-                let mut report = Map::new();
-                if !progress.collected.is_empty() {
-                    report.insert("collected".into(), json!(progress.collected));
-                }
-                if report_on_error.get() && !appended.is_empty() {
-                    report.insert("appended".into(), json!(*appended));
-                }
-                let text = line(&report);
-                if io::Write::write_all(&mut out, text.as_bytes())
+                if io::Write::write_all(&mut out, line(&report).as_bytes())
                     .and_then(|()| io::Write::flush(&mut out))
                     .is_err()
                 {
@@ -1429,14 +1469,14 @@ fn run_continue(opts: &ContinueOpts, mut progress: ContinueProgress) -> Outcome 
     }
 }
 
-/// A fan-out `continue` that collected branches reports each one (a close, a
-/// refusal) in the report's `collected` array; the report is
-/// otherwise unchanged.
-fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String, u8) {
-    if collected.is_empty() {
+fn with_continue_results(
+    (text, code): (String, u8),
+    appended: Option<Vec<u64>>,
+    collected: Vec<Value>,
+) -> (String, u8) {
+    if appended.is_none() && collected.is_empty() {
         return (text, code);
     }
-    // The report is the first line; later lines (status hints) stay as they are.
     let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
     let Ok(mut report) = serde_json::from_str::<Value>(first) else {
         return (text, code);
@@ -1444,7 +1484,12 @@ fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String,
     let Some(map) = report.as_object_mut() else {
         return (text, code);
     };
-    map.insert("collected".into(), Value::Array(collected));
+    if let Some(appended) = appended {
+        map.insert("appended".into(), json!(appended));
+    }
+    if !collected.is_empty() {
+        map.insert("collected".into(), Value::Array(collected));
+    }
     (format!("{}{rest}", line(&report)), code)
 }
 
@@ -1457,13 +1502,16 @@ fn continue_may_run_controller_jobs(opts: &ContinueOpts, read: &af_core::Read) -
 
 fn continue_run(
     opts: &ContinueOpts,
+    resumed: Option<&Path>,
     progress: &mut ContinueProgress,
     appends: &Arc<Mutex<Vec<u64>>>,
-    report_on_error: &Cell<bool>,
 ) -> Outcome {
     let w = here()?;
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
-    if !principal::is_in_scope(Some(&w.common), None) || crate::seams::disabled("inleaf_no_sweep") {
+    if resumed.is_none()
+        && (!principal::is_in_scope(Some(&w.common), None)
+            || crate::seams::disabled("inleaf_no_sweep"))
+    {
         crate::reconcile::sweep_repo_until(
             &w.leader,
             &w.common,
@@ -1475,7 +1523,6 @@ fn continue_run(
         return command::run(&w, opts);
     }
     let views = runsel::all(&w.leader, &w.common);
-    let resumed = progress.target.is_some();
     if opts.take_over && opts.select.worktree.is_none() {
         return Err((
             "--take-over takes over one int ws: name it with --worktree int-<run> — nothing was written".to_owned(),
@@ -1483,22 +1530,18 @@ fn continue_run(
         ));
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
-    let target = (w.common.clone(), run.clone());
-    if progress
-        .target
-        .as_ref()
-        .is_some_and(|previous| *previous != target)
-    {
+    let root = w.common.join("agent-flow").join("runs").join(&run);
+    if resumed.is_some_and(|expected| expected != root) {
         return Err(("continue target changed during delegated re-exec".into(), 2));
     }
+    progress.target = Some((w.common.clone(), run.clone()));
     refuse_foreign(&w, &views, &run)?;
     let mut dir = open_run(&w.common, &run)?;
-    let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
     dir.report_appends(appends.clone());
     let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
         && crate::scope::run_uses_delegated_scope(&w.common, &run);
-    if !resumed
+    if resumed.is_none()
         && !ledger_approval
         && !opts.observe_only
         && !opts.take_over
@@ -1516,16 +1559,10 @@ fn continue_run(
         // Damage and newer schemas are reported, never written to.
         let decision = af_core::decide_read(&read);
         return Ok((
-            line(&json!({"run": run, "decision": decision, "appended": progress.appended})),
+            line(&json!({"run": run, "decision": decision, "appended": []})),
             crate::exit_code(&decision),
         ));
     }
-    let handoff = ContinueHandoff {
-        target: &target,
-        appended: appends,
-        collected: &progress.collected,
-        report_on_error,
-    };
     if let Some(pinned) = pinned_kit(&read.ledger.records)
         && pinned != VERSION
     {
@@ -1611,7 +1648,7 @@ fn continue_run(
         commit_gate: None,
         run: run.clone(),
         records: Vec::new(),
-        appended: progress.appended.clone(),
+        appended: Vec::new(),
         post_rename_pending: false,
     };
     // CONTRACTS.md §6.5: if abort.intent is present under run.lock, never proceed.
@@ -2078,7 +2115,7 @@ fn continue_run(
                     common: &w.common,
                     ctl,
                     record: &record,
-                    progress: handoff,
+                    delegate: &progress.delegate,
                     protect,
                 };
                 let ran = verify::task(&cx, &task, attempt, &sha, &stacks)?;
@@ -2224,7 +2261,7 @@ fn continue_run(
                     common: &w.common,
                     ctl,
                     record: &record,
-                    progress: handoff,
+                    delegate: &progress.delegate,
                     protect,
                 };
                 let probed = if probe_kind == "contract" {
@@ -2298,7 +2335,7 @@ fn continue_run(
                     common: &w.common,
                     ctl,
                     record: &record,
-                    progress: handoff,
+                    delegate: &progress.delegate,
                     protect,
                 };
                 let ran = verify::run(&cx, &sha, &stacks)?;
@@ -2396,7 +2433,7 @@ fn continue_run(
                     common: &w.common,
                     ctl,
                     record: &record,
-                    progress: handoff,
+                    delegate: &progress.delegate,
                     protect,
                 };
                 let ran = crate::review::run(&cx, &invocation, &sha, min)?;
@@ -5051,6 +5088,21 @@ mod tests {
     use crate::interp::Driven;
     use af_core::Blocked;
     use serde_json::json;
+
+    #[test]
+    fn continue_report_preserves_its_collected_rows_and_status_lines() {
+        let collected = json!({"task": "t1", "attempt": 1, "result": "closed"});
+        let outcome = ("{\"appended\":[6]}\nstatus_json: {}\n".to_owned(), 2);
+        let (text, code) =
+            super::with_continue_results(outcome, Some(vec![3, 6]), vec![collected.clone()]);
+        let (report, status) = text.split_once('\n').unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(report).unwrap(),
+            json!({"appended": [3, 6], "collected": [collected]})
+        );
+        assert_eq!(status, "status_json: {}\n");
+        assert_eq!(code, 2);
+    }
 
     #[test]
     fn controller_jobs_are_only_eligible_for_a_readable_live_run() {

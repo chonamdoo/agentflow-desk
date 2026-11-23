@@ -550,6 +550,17 @@ def _cross_session_run(service: DelegateService, tmp_path: Path, af_bin: Path, s
                 "import json, os, pathlib, subprocess\n"
                 f"config = json.loads(subprocess.check_output({init!r}, text=True))\n"
                 f"board = json.loads(subprocess.check_output({board_args!r}, text=True))\n"
+                f"ledger = pathlib.Path({str(repo.common / 'agent-flow/control.jsonl')!r})\n"
+                "frame = ledger.read_bytes()\n"
+                f"replayed = [json.loads(line) for line in subprocess.check_output({start!r}, text=True).splitlines() if line.strip().startswith('{{')][-1]\n"
+                f"assert replayed['run'] == {run_id!r} and replayed['idempotent'] is True, replayed\n"
+                "assert ledger.read_bytes() == frame\n"
+                "events = [json.loads(line) for line in frame.splitlines()]\n"
+                f"[request] = [row for row in events if row['type'] == 'start.requested' and row['payload']['request_id'] == {request!r}]\n"
+                "assert set(request) == {'seq', 'ts', 'type', 'prev_hash', 'hash', 'payload'}\n"
+                "assert set(request['payload']) == {'request_id', 'origin', 'run', 'by', 'scope_root'}\n"
+                f"genesis = (ledger.parent / 'runs' / {run_id!r} / 'ledger.jsonl').read_bytes().splitlines()\n"
+                "assert sum(json.loads(row)['type'] == 'run.created' for row in genesis) == 1\n"
                 f"abort = subprocess.run({abort_args!r}, capture_output=True, text=True)\n"
                 "data = dict(session=os.environ['XDG_SESSION_ID'], group=pathlib.Path('/proc/self/cgroup').read_text(), board=board, "
                 "rc=abort.returncode, stdout=abort.stdout, stderr=abort.stderr)\n"
@@ -910,7 +921,8 @@ def test_continue_requires_keeper_only_when_it_has_control_work(
             assert refused.returncode == 78 and "no_scope" in refused.stderr, refused
 
 
-def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: DelegateService, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: DelegateService, monkeypatch, partial):
     _, _, env = _delegate_env(tmp_path)
     root = _init_delegate(delegate_service, harness.default_af_bin(), env, tmp_path, tmp_path)
     (owned_bin,) = delegate_service.executables
@@ -931,33 +943,50 @@ def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: D
         scenario.prepare_work_handoff(cell, run.run_id, run.ws_path)
         initial = len(harness.ledger_records(cell.repo.common, run.run_id))
         fault_log = tmp_path / "continue.faults"
-        faults = {"AF_TEST_FAULT": "verify.unlocked:hang", "AF_TEST_FAULT_LOG": str(fault_log)}
+        points = "verify.unlocked:hang"
+        if partial:
+            points += ",verify.provisioned:fail"
+        faults = {"AF_TEST_FAULT": points, "AF_TEST_FAULT_LOG": str(fault_log)}
         cmd = [str(seam), "continue", "--run", run.run_id]
         with _login_scope(cmd, cell.env(faults), run.ws_path, transient=False) as (proc, _):
             hit = harness.wait_fault(fault_log, "verify.unlocked", timeout=30)
-            assert hit.pid == proc.pid
-            def stopped():
-                state = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-                return state in {"T", "t"}, f"process state: {state}"
-
-            harness.wait_until(stopped, timeout_s=5)
+            pidfd = os.pidfd_open(hit.pid)
             try:
-                mid = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
-                assert any(row["type"] == "evidence.tree" for row in mid)
-                override = _assert_ok(cell.run_af(
-                    ["policy", "override", "provider_retry.max", "8", "--worktree", f"int-{run.run_id}"],
-                    cwd=run.ws_path,
-                    env={"AF_HUMAN_SURFACE": "1"},
-                ))
-                [foreign] = harness.parse_report(override)["appended"]
+                stat = Path(f"/proc/{hit.pid}/stat")
+                assert int(stat.read_text().rsplit(")", 1)[1].split()[1]) == proc.pid
+                control = root / f"run-{run.run_id}" / f"control-{hit.pid}"
+                assert _pid_group(hit.pid) == "/" + str(control.relative_to("/sys/fs/cgroup"))
+
+                def stopped():
+                    state = stat.read_text().rsplit(")", 1)[1].split()[0]
+                    return state in {"T", "t"}, f"process state: {state}"
+
+                harness.wait_until(stopped, timeout_s=5)
+                try:
+                    mid = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
+                    assert any(row["type"] == "evidence.tree" for row in mid)
+                    override = _assert_ok(cell.run_af(
+                        ["policy", "override", "provider_retry.max", "8", "--worktree", f"int-{run.run_id}"],
+                        cwd=run.ws_path,
+                        env={"AF_HUMAN_SURFACE": "1"},
+                    ))
+                    [foreign] = harness.parse_report(override)["appended"]
+                finally:
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
             finally:
-                proc.send_signal(signal.SIGCONT)
+                os.close(pidfd)
             stdout, stderr = proc.communicate(timeout=90)
-            report = harness.parse_report(subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr))
+            if partial:
+                assert proc.returncode == 1 and "injected fault: verify.provisioned" in stderr, stderr
+                report = json.loads(stdout)
+                assert report == {"appended": [row["seq"] for row in mid]}, report
+            else:
+                report = harness.parse_report(subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr))
         assert fault_log.read_text().count("reexec ") == 1
         final = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
         assert foreign in {row["seq"] for row in final}
         assert report["appended"] == [row["seq"] for row in final if row["seq"] != foreign], (report, stderr)
+        assert sum(row["type"] == "evidence.tree" for row in final) == 1
 
 
 def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateService):

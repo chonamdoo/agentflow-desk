@@ -1301,7 +1301,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         cx.run,
         lock,
         false,
-        Some(&cx.progress),
+        Some(cx.delegate),
     )?;
     let scope_ctx = scope_ctx_slot.insert(context);
     verify::ensure_run_root(&root)?;

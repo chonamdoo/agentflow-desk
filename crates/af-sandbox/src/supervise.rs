@@ -25,7 +25,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 /// SIGTERM → SIGKILL grace (§6).
@@ -547,10 +549,10 @@ enum Phase {
     },
 }
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn on_interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::SeqCst);
+extern "C" fn on_interrupt(signal: libc::c_int) {
+    INTERRUPTED.store(signal, Ordering::SeqCst);
 }
 
 /// Route SIGINT·SIGTERM·SIGHUP to a flag the supervision loop watches (the
@@ -1105,7 +1107,12 @@ pub fn named_user_home(login: &str) -> Option<std::path::PathBuf> {
 
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::SeqCst)
+    INTERRUPTED.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(target_os = "linux")]
+pub fn interrupt_signal() -> Option<rustix::process::Signal> {
+    rustix::process::Signal::from_named_raw(INTERRUPTED.load(Ordering::SeqCst))
 }
 
 /// Spawn `command` in a new session with captured output and supervise it
@@ -1800,7 +1807,7 @@ impl TempInterruptGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.explicit_refs == 0 && state.temp_refs == 0 {
-            INTERRUPTED.store(false, Ordering::Release);
+            INTERRUPTED.store(0, Ordering::Release);
         }
         install_interrupt_sigs_locked(&mut state, true);
         state.temp_refs += 1;
