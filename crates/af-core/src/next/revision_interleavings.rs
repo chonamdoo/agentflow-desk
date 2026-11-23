@@ -2293,27 +2293,54 @@ mod superseded_cancel {
     }
 
     #[test]
-    fn a_refused_receipt_without_a_replaced_generation_is_classified_as_before() {
-        // The guard applies only where the exemption does. A lone interrupted receipt of a kept branch with no
-        // replaced generation is not judged here: it is `managed_unknown_unproven == false` as before the exemption
-        // (a pre-existing gap — the collector refuses it, so `continue` closes nothing; tracked apart from this fix).
-        let mut w = World::start();
-        w.stop("t1", 1);
-        let (_, invocation, _) = w.allocation("t2", 1).unwrap();
-        w.push(
-            "managed.stopped",
-            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
-                   "exit_code": null, "signal": 15, "interrupted": true, "timed_out": false,
-                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
-            Some("t2"),
-            Some(1),
-        );
-        assert!(
-            !w.rows()
-                .iter()
-                .any(|r| matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
-        );
-        assert!(!unproven(&w));
+    fn a_lone_refused_receipt_without_a_replaced_generation_is_abort_only() {
+        for refusal in [
+            json!({"exit_code": null, "signal": 15, "interrupted": true}),
+            json!({"exit_code": 0, "signal": null, "escaped": true}),
+            json!({"exit_code": 0, "signal": null, "output_truncated": true}),
+            json!({"exit_code": null, "signal": null, "spawn_errno": 2}),
+        ] {
+            let mut w = World::start();
+            w.stop("t1", 1);
+            let (_, invocation, _) = w.allocation("t2", 1).unwrap();
+            let mut payload = json!({
+                "generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                "exit_code": 0, "signal": null, "interrupted": false, "timed_out": false,
+                "escaped": false, "output_truncated": false, "spawn_errno": null
+            });
+            for (k, v) in refusal.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            w.push("managed.stopped", payload, Some("t2"), Some(1));
+            assert!(
+                !w.rows()
+                    .iter()
+                    .any(|r| matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+            );
+            assert!(!unproven(&w), "collectible t1/1 remains: {refusal}");
+            assert_eq!(
+                recovery(&w),
+                Some((Class::ResumeClosed, vec![Exit::Continue])),
+                "{refusal}"
+            );
+            w.collect("t1", 1);
+            w.drive();
+            assert!(w.resolved("t1", 1), "{refusal}");
+            assert_eq!(
+                w.state.decide(),
+                Decision::Blocked(Blocked::UnknownUnresolved),
+                "{refusal}"
+            );
+            assert!(
+                unproven(&w),
+                "lone refused t2/1 must be unproven: {refusal}"
+            );
+            assert_eq!(
+                recovery(&w),
+                Some((Class::AbortOnly, vec![Exit::Abort])),
+                "{refusal}"
+            );
+        }
     }
 
     #[test]
