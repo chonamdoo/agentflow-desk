@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, openSync, rmSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfPrObserver } from "../../src/af/pr-observer";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
@@ -10,6 +11,8 @@ import {
   PR_SERVER_TOKEN,
   type PrObserverFixture,
 } from "./pr-observer-fixture";
+
+vi.mock("node:fs", { spy: true });
 
 describe("M2 C18 AfPrObserver polling and merge route", () => {
   let fx: PrObserverFixture;
@@ -149,7 +152,7 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
     expect(fx.httpRequests[1]?.headers.get("if-none-match")).toBe('"etag-init-123"');
   });
 
-  it.each(["removed", "unreadable"])(
+  it.each(["removed", "unreadable", "sqlite-open-error"])(
     "observer rebuilds when the projection is %s",
     async (mode) => {
       vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -168,9 +171,19 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
       fx.projDb.close();
       rmSync(previous.paths.db);
       expect(existsSync(previous.paths.db)).toBe(false);
+      const open = vi.mocked(openSync);
+      let permissionDenied = false;
       if (mode === "unreadable") {
-        chmodSync(fx.projDbPath, 0o000);
-        expect(() => readFileSync(fx.projDbPath)).toThrow(/EACCES/);
+        const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+        open.mockImplementation((path, flags, mode) => {
+          if (path === fx.projDbPath && flags === "r" && !permissionDenied) {
+            permissionDenied = true;
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          return actual.openSync(path, flags, mode);
+        });
+      } else if (mode === "sqlite-open-error") {
+        symlinkSync(join(fx.tempDir, "missing"), `${fx.projDbPath}-shm`);
       } else {
         rmSync(fx.projDbPath);
         expect(existsSync(fx.projDbPath)).toBe(false);
@@ -182,11 +195,14 @@ describe("M2 C18 AfPrObserver polling and merge route", () => {
         body: { number: 42, state: "closed", merged: true },
       };
 
-      const fresh = await fx.startObservedServer(undefined, boardInvoker);
+      const fresh = await fx.startObservedServer(undefined, boardInvoker).finally(() => {
+        if (mode === "unreadable") open.mockRestore();
+      });
       try {
         expect(existsSync(fresh.paths.db)).toBe(true);
+        expect(permissionDenied).toBe(mode === "unreadable");
         const projection = fresh.services.projectionDb;
-        expect(projection.getStats().rebuiltOnOpen).toBe(mode === "unreadable");
+        expect(projection.getStats().rebuiltOnOpen).toBe(mode !== "removed");
         expect(projection.getCards()).toEqual([]);
         expect(fx.httpRequests).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(60_000);

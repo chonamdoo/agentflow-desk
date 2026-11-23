@@ -409,6 +409,16 @@ function isUnavailableFileError(err: unknown): boolean {
   return isRecord(err) && (err.code === "ENOENT" || err.code === "EACCES" || err.code === "EPERM");
 }
 
+function isSqliteOpenError(err: unknown): boolean {
+  const SQLITE_CANTOPEN = 14;
+  return (
+    isRecord(err) &&
+    err.code === "ERR_SQLITE_ERROR" &&
+    typeof err.errcode === "number" &&
+    (err.errcode & 0xff) === SQLITE_CANTOPEN
+  );
+}
+
 function isConstraintError(err: unknown): boolean {
   if (!isRecord(err)) return false;
   const code = typeof err.code === "string" ? err.code : "";
@@ -900,7 +910,11 @@ export class ProjectionDb {
       if (candidate?.isOpen) {
         candidate.close();
       }
-      if (!isCorruptionOrSchemaError(err) && !isUnavailableFileError(err)) {
+      if (
+        !isCorruptionOrSchemaError(err) &&
+        !isUnavailableFileError(err) &&
+        !isSqliteOpenError(err)
+      ) {
         throw err;
       }
       this.rebuildFresh();
