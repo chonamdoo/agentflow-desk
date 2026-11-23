@@ -3799,6 +3799,13 @@ pub(crate) fn reconcile_paused(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
+    if let Ok(dir_fd) = open_run_dirfd_nofollow(common, rid) {
+        let mut owner_err = None;
+        let owner_name = ["ledger.lock.owner".to_owned()];
+        if cleanup_owner_files_in_dirfd(&dir_fd, &owner_name, dl, &mut owner_err) {
+            push_done_once(done_out, "stale_files");
+        }
+    }
     let pending_before = pending_out.len();
     reconcile_paused_inner(common, rid, dl, done_out, pending_out);
     run_step8_stale_with_guard(
