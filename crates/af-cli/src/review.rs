@@ -1074,6 +1074,24 @@ fn review_job_still_valid(
     cur_tree == tree_hash
 }
 
+fn reviewer_exec_args<'a>(
+    req: Option<&'a crate::control::StartRequested>,
+    reviewer_provider: &str,
+) -> &'a [String] {
+    let Some(r) = req else {
+        return &[];
+    };
+    let req_provider = r
+        .provider
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("claude");
+    if req_provider != reviewer_provider {
+        return &[];
+    }
+    r.exec_args.as_deref().unwrap_or(&[])
+}
+
 pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ran, Fail> {
     struct InterruptGuard;
     impl Drop for InterruptGuard {
@@ -1603,6 +1621,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Outside the lock: each reviewer, one after the other (the supervisor
     // supervises one command per process). An interrupt ends the running
     // reviewer's group and descendants and launches no further one.
+    let req_meta = crate::control::read(cx.common)
+        .map_err(|e| (format!("review: control ledger unreadable: {e}"), 1))?
+        .and_then(|ctl| ctl.request_for_run(cx.run).cloned());
     let backend = backend();
     let mut results: Vec<Collected> = Vec::new();
     let mut unauthenticated: Vec<String> = Vec::new();
@@ -1675,11 +1696,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             ]);
                         }
                         argv.extend(
-                            launch::argv(
+                            launch::argv_with_exec_args(
                                 &slot.reviewer,
                                 &checkout.to_string_lossy(),
                                 &prefix_file.to_string_lossy(),
                                 &suffix_file.to_string_lossy(),
+                                reviewer_exec_args(req_meta.as_ref(), &slot.reviewer.provider),
                             )
                             .into_iter()
                             .map(OsString::from),
@@ -2372,5 +2394,40 @@ mod k4_review_post_r3_tests {
         assert_eq!(next_review_seq(&dir, 3), 13);
         assert_eq!(next_review_seq(&dir, 20), 20);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reviewer_exec_args_match_requested_provider_only() {
+        let req = crate::control::StartRequested {
+            request_id: "0194b8c0-1234-7000-8000-000000000001".to_owned(),
+            origin: "card:demo".to_owned(),
+            run: "0194b8c0-1234-7000-8000-000000000002".to_owned(),
+            title: None,
+            provider: None,
+            host: None,
+            start_args: None,
+            reuse_checkout: None,
+            scope_root: None,
+            scope_delegated: None,
+            exec_args: Some(vec!["--model".to_owned(), "claude-opus-4-5".to_owned()]),
+            by: "human".to_owned(),
+        };
+        assert_eq!(
+            reviewer_exec_args(Some(&req), "claude"),
+            &["--model", "claude-opus-4-5"]
+        );
+        assert!(reviewer_exec_args(Some(&req), "codex").is_empty());
+        assert!(reviewer_exec_args(None, "claude").is_empty());
+
+        let codex_req = crate::control::StartRequested {
+            provider: Some("codex".to_owned()),
+            exec_args: Some(vec!["--model".to_owned(), "gpt-5.3-codex".to_owned()]),
+            ..req
+        };
+        assert!(reviewer_exec_args(Some(&codex_req), "claude").is_empty());
+        assert_eq!(
+            reviewer_exec_args(Some(&codex_req), "codex"),
+            &["--model", "gpt-5.3-codex"]
+        );
     }
 }
