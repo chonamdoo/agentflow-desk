@@ -1,0 +1,7 @@
+schema: 1
+profile: spring
+skills:
+  - {name: stack-rules, source: repo, path: .agent-flow/project-skills/stack-rules, lock: true}
+attach:
+  core-stage1@1:
+    work: [stack-rules]
