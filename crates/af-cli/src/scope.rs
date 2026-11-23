@@ -2790,7 +2790,7 @@ pub(crate) fn delegate_continue(
     let child = af_sandbox::supervise::spawn_with_pdeathsig(&mut cmd);
     drop(writer);
     let mut child = child.map_err(failed)?;
-    let result = (|| {
+    let result: io::Result<crate::lifecycle::ContinueResult> = (|| {
         let mut channel = ContinueChannel {
             socket: &receiver,
             sender: rustix::process::Pid::from_child(&child),
@@ -2804,14 +2804,34 @@ pub(crate) fn delegate_continue(
     })();
     drop(receiver);
     let status = child.wait().map_err(failed)?;
-    if !status.success() {
-        let code = status.code().or_else(|| status.signal().map(|n| 128 + n));
-        return Err((
-            String::new(),
-            code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1),
-        ));
+    let interrupted = af_sandbox::interrupted();
+    let exit_code = || {
+        if interrupted {
+            130
+        } else {
+            status
+                .code()
+                .or_else(|| status.signal().map(|n| 128 + n))
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(1)
+        }
+    };
+    match result {
+        Ok(mut next) => {
+            if interrupted {
+                next.abort_if_ok("interrupted; delegated continue stopped", 130);
+            } else if !status.success() {
+                next.abort_if_ok(String::new(), exit_code());
+            }
+            Ok(next)
+        }
+        Err(err) => {
+            if !status.success() || interrupted {
+                return Err((String::new(), exit_code()));
+            }
+            Err(failed(err))
+        }
     }
-    result.map_err(failed)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5193,6 +5213,13 @@ pub enum WorkScopeContext {
     },
 }
 
+struct ControlScopeTarget<'a> {
+    dir: &'a RunDir,
+    leader: &'a Path,
+    common: &'a Path,
+    run: &'a str,
+}
+
 /// Enter `control-<pid>` under an already-held `run.lock` (CONTRACTS.md §5.2 item 1).
 pub fn enter_control_scope_locked(
     dir: &RunDir,
@@ -5204,23 +5231,29 @@ pub fn enter_control_scope_locked(
     delegate: Option<&std::cell::Cell<bool>>,
 ) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     enter_control_scope_locked_for_caller(
-        dir,
-        leader,
-        common,
-        run,
+        ControlScopeTarget {
+            dir,
+            leader,
+            common,
+            run,
+        },
         lock,
         emit_verify_joined,
+        delegate,
         principal::classify_scope_with_owner(Some(common), Some(run)),
     )
 }
 
 fn enter_control_scope_locked_for_caller(
-    dir: &RunDir,
-    leader: &Path,
-    common: &Path,
-    run: &str,
+    ControlScopeTarget {
+        dir,
+        leader,
+        common,
+        run,
+    }: ControlScopeTarget<'_>,
     lock: RunLock,
     emit_verify_joined: bool,
+    delegate: Option<&std::cell::Cell<bool>>,
     (cls, owner): (principal::ScopeClass, principal::CallerScope),
 ) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     match cls {
@@ -6245,8 +6278,19 @@ mod tests {
             fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
             let dir = RunDir::open(&common, run).unwrap();
             let lock = dir.lock().unwrap();
-            enter_control_scope_locked_for_caller(&dir, &common, &common, run, lock, false, caller)
-                .map(|(ctx, _)| ctx)
+            enter_control_scope_locked_for_caller(
+                ControlScopeTarget {
+                    dir: &dir,
+                    leader: &common,
+                    common: &common,
+                    run,
+                },
+                lock,
+                false,
+                None,
+                caller,
+            )
+            .map(|(ctx, _)| ctx)
         };
         let worker = (
             principal::ScopeClass::WorkerLeaf,

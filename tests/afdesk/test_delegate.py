@@ -921,8 +921,9 @@ def test_continue_requires_keeper_only_when_it_has_control_work(
             assert refused.returncode == 78 and "no_scope" in refused.stderr, refused
 
 
-@pytest.mark.parametrize("partial", [False, True])
-def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: DelegateService, monkeypatch, partial):
+def _configure_delegate_reexec_env(
+    tmp_path: Path, delegate_service: DelegateService, monkeypatch,
+) -> tuple[Path, Path]:
     _, _, env = _delegate_env(tmp_path)
     root = _init_delegate(delegate_service, harness.default_af_bin(), env, tmp_path, tmp_path)
     (owned_bin,) = delegate_service.executables
@@ -935,6 +936,21 @@ def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: D
     monkeypatch.setenv("AF_BIN", str(owned_bin))
     monkeypatch.setenv("AF_SEAM_BIN", str(seam))
     monkeypatch.setenv("AF_MATRIX_DELEGATED_ROOT", str(root))
+    return root, seam
+
+
+def _sigterm_pending_for(pid: int) -> bool:
+    mask = 1 << (signal.SIGTERM - 1)
+    for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+        if line.startswith(("SigPnd:", "ShdPnd:")):
+            if int(line.split(":", 1)[1].strip(), 16) & mask:
+                return True
+    return False
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: DelegateService, monkeypatch, partial):
+    root, seam = _configure_delegate_reexec_env(tmp_path, delegate_service, monkeypatch)
 
     files = {".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  override_max: {provider_retry.max: 8}\n"}
     with scenario.open_cell(tmp_path / "verify", done_capable=True, extra_files=files) as cell:
@@ -987,6 +1003,61 @@ def test_continue_reexec_reports_own_appends(tmp_path: Path, delegate_service: D
         assert foreign in {row["seq"] for row in final}
         assert report["appended"] == [row["seq"] for row in final if row["seq"] != foreign], (report, stderr)
         assert sum(row["type"] == "evidence.tree" for row in final) == 1
+
+
+def test_continue_reexec_preserves_appends_on_sigterm(tmp_path: Path, delegate_service: DelegateService, monkeypatch):
+    _root, seam = _configure_delegate_reexec_env(tmp_path, delegate_service, monkeypatch)
+
+    files = {".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  override_max: {provider_retry.max: 8}\n"}
+    with scenario.open_cell(tmp_path / "sigterm", done_capable=True, extra_files=files) as cell:
+        run = cell.start_run(origin="card:k16-sigterm")
+        assert run.run_id and run.ws_path
+        scenario.prepare_work_handoff(cell, run.run_id, run.ws_path)
+        initial = len(harness.ledger_records(cell.repo.common, run.run_id))
+        fault_log = tmp_path / "sigterm.faults"
+        faults = {
+            "AF_TEST_FAULT_LOG": str(fault_log),
+            "AF_TEST_BUDGET_PAUSE": "after_review_return",
+        }
+        cmd = [str(seam), "continue", "--run", run.run_id]
+        with _login_scope(cmd, cell.env(faults), run.ws_path, transient=False) as (proc, _):
+            hit = harness.wait_fault(fault_log, "verify.unlocked", timeout=30)
+            pidfd = os.pidfd_open(hit.pid)
+            try:
+                stat = Path(f"/proc/{hit.pid}/stat")
+                harness.wait_until(
+                    lambda: (
+                        (state := stat.read_text().rsplit(")", 1)[1].split()[0]) in {"T", "t"},
+                        f"process state: {state}",
+                    ),
+                    timeout_s=30,
+                )
+                mid = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
+                assert any(row["type"] == "evidence.verify" for row in mid)
+                assert not any(row["type"] == "run.done" for row in mid)
+                override = _assert_ok(cell.run_af(
+                    ["policy", "override", "provider_retry.max", "8", "--worktree", f"int-{run.run_id}"],
+                    cwd=run.ws_path,
+                    env={"AF_HUMAN_SURFACE": "1"},
+                ))
+                [foreign] = harness.parse_report(override)["appended"]
+                os.kill(proc.pid, signal.SIGTERM)
+                harness.wait_until(
+                    lambda: (_sigterm_pending_for(hit.pid), "waiting for SIGTERM forward"),
+                    timeout_s=5,
+                    interval_s=0.02,
+                )
+            finally:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                os.close(pidfd)
+            stdout, stderr = proc.communicate(timeout=30)
+            assert proc.returncode == 130, (proc.returncode, stdout, stderr)
+            report = json.loads(stdout.splitlines()[0])
+        assert fault_log.read_text().count("reexec ") == 1
+        final = harness.ledger_records(cell.repo.common, run.run_id)[initial:]
+        assert foreign in {row["seq"] for row in final}
+        assert not any(row["type"] == "run.done" for row in final)
+        assert report == {"appended": [row["seq"] for row in final if row["seq"] != foreign]}, (report, stderr)
 
 
 def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateService):
