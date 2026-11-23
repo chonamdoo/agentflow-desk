@@ -293,6 +293,7 @@ describe("ClaudeAdapter model discovery", () => {
         const adapter = new ClaudeAdapter({ loadSdk: sdk.load });
         await Promise.all([adapter.refreshModels(), adapter.refreshModels()]);
         expect(probe).toHaveBeenCalledTimes(Number(installed) + Number(hasFallback));
+        if (!installed) expect(known).toHaveBeenCalledTimes(1);
         expect(sdk.state.launches.map((options) => options.pathToClaudeCodeExecutable)).toEqual(
           hasFallback ? [fallback] : [],
         );
@@ -302,7 +303,7 @@ describe("ClaudeAdapter model discovery", () => {
         expect(sdk.state.launches.map((options) => options.pathToClaudeCodeExecutable)).toEqual(
           hasFallback ? [fallback, tool] : installed ? [tool] : [],
         );
-        if (!installed) expect(known).toHaveBeenCalledTimes(3);
+        if (!installed) expect(known).toHaveBeenCalledTimes(2);
       } finally {
         probe.mockRestore();
         known.mockRestore();
