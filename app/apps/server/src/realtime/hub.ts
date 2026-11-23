@@ -149,9 +149,7 @@ export class WsHub {
     for (const client of this.clients) send(client.ws, { type: "update", update });
   }
 
-  broadcastInbox(): void {
-    const inbox = this.opts.inboxSnapshot?.();
-    if (!inbox) return;
+  broadcastInbox(inbox: InboxSnapshot): void {
     for (const client of this.clients) send(client.ws, { type: "inbox", ...inbox });
   }
 

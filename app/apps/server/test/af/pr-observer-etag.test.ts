@@ -155,76 +155,50 @@ describe("M2 C18 AfPrObserver ETag and 304 handling", () => {
     expect(observer.getPollState(PR_PROJECT_ID, "run-1")?.consecutiveFailures).toBe(0);
   });
 
-  it("does not retry af merge --observed when a 304 response carries a mismatched ETag", async () => {
+  it.each([
+    { validator: "mismatched", etag: '"open"' },
+    { validator: "missing", etag: null },
+  ])("retries with an unconditional GET after a 304 with a $validator ETag", async ({ etag }) => {
     fx.commitBoard("PR_OPEN");
-    const failingAf = async (call: AfCall): Promise<AfResult> => ({
-      ...(await fx.fakeAf(call)),
-      code: 3,
-    });
+    const invoker = async (call: AfCall): Promise<AfResult> => {
+      const result = await fx.fakeAf(call);
+      return fx.invokerCalls.length === 1 ? { ...result, code: 3 } : result;
+    };
     const observer = new AfPrObserver(
-      { invoker: failingAf, db: fx.projDb, fetch: fx.fakeFetch },
+      { invoker, db: fx.projDb, fetch: fx.fakeFetch },
       { now: () => fx.simulatedTime },
     );
-
     fx.httpConfig = {
-      status: 200,
-      headers: { etag: '"merged"' },
-      body: { number: 42, state: "closed", merged: true },
+      handler: (request) =>
+        request.headers.has("if-none-match")
+          ? new Response(null, { status: 304, headers: etag ? { etag } : undefined })
+          : fx.mergedPrResponse(request),
     };
     await observer.tick();
     expect(fx.invokerCalls).toHaveLength(1);
 
-    fx.httpConfig = {
-      handler: ({ headers }) => {
-        expect(headers.get("if-none-match")).toBe('"merged"');
-        return new Response(null, { status: 304, headers: { etag: '"open"' } });
-      },
-    };
     fx.simulatedTime += 60_000;
     expect((await observer.tick()).mergedCards).toEqual([]);
     expect(fx.invokerCalls).toHaveLength(1);
+    expect(fx.httpRequests[1]?.headers.get("if-none-match")).toBe('"merged-etag"');
     expect(observer.getPollState(PR_PROJECT_ID, "run-1")).toMatchObject({
       observedMergePending: true,
-      mergedEtag: '"merged"',
       consecutiveFailures: 1,
       lastError: expect.stringContaining("304"),
     });
-  });
 
-  it("does not retry af merge --observed when a 304 response omits the ETag header", async () => {
-    fx.commitBoard("PR_OPEN");
-    const failingAf = async (call: AfCall): Promise<AfResult> => ({
-      ...(await fx.fakeAf(call)),
-      code: 3,
-    });
-    const observer = new AfPrObserver(
-      { invoker: failingAf, db: fx.projDb, fetch: fx.fakeFetch },
-      { now: () => fx.simulatedTime },
-    );
-
-    fx.httpConfig = {
-      status: 200,
-      headers: { etag: '"merged"' },
-      body: { number: 42, state: "closed", merged: true },
-    };
+    fx.simulatedTime += 59_999;
     await observer.tick();
-    expect(fx.invokerCalls).toHaveLength(1);
-
-    fx.httpConfig = {
-      handler: ({ headers }) => {
-        expect(headers.get("if-none-match")).toBe('"merged"');
-        return new Response(null, { status: 304 });
-      },
-    };
-    fx.simulatedTime += 60_000;
-    expect((await observer.tick()).mergedCards).toEqual([]);
-    expect(fx.invokerCalls).toHaveLength(1);
-    expect(observer.getPollState(PR_PROJECT_ID, "run-1")).toMatchObject({
-      observedMergePending: true,
-      mergedEtag: '"merged"',
-      consecutiveFailures: 1,
-      lastError: expect.stringContaining("304"),
-    });
+    expect(fx.httpRequests).toHaveLength(2);
+    fx.simulatedTime += 1;
+    expect((await observer.tick()).mergedCards).toEqual([`${PR_PROJECT_ID}:run-1`]);
+    expect(fx.httpRequests[2]?.method).toBe("GET");
+    expect(fx.httpRequests[2]?.headers.get("if-none-match")).toBeNull();
+    expect(fx.invokerCalls.map(({ argv }) => argv)).toEqual([
+      ["merge", "--run", "run-1", "--observed"],
+      ["merge", "--run", "run-1", "--observed"],
+    ]);
+    expect(observer.getPollState(PR_PROJECT_ID, "run-1")?.consecutiveFailures).toBe(0);
   });
 
   it("invalid PR JSON response does not reset failures or advance etag", async () => {

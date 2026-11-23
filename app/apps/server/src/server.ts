@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import {
   CODEDEN_VERSION,
   HOME_RUNNER_ID,
@@ -10,7 +11,7 @@ import { ImageEngineRegistry } from "@codeden/providers";
 import { createAdaptorServer, upgradeWebSocket } from "@hono/node-server";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { listMergedInbox } from "./af/inbox";
+import { isAfInboxId, listMergedInbox } from "./af/inbox";
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "./af/legacy-guard";
 import type { AfPrObserver } from "./af/pr-observer";
 import {
@@ -32,7 +33,7 @@ import { HttpListener } from "./network/listener";
 import { RemoteAccessStore } from "./network/store";
 import { ensureHome, type HomePaths } from "./paths";
 import { BROWSER_LOOPBACK_ONLY_PATHS, mountBrowserSockets } from "./realtime/browser-routes";
-import { WsHub } from "./realtime/hub";
+import { type InboxSnapshot, WsHub } from "./realtime/hub";
 import { TerminalBridge } from "./realtime/terminals";
 import { createApi } from "./routes/api";
 import { findWebDir, mountWeb } from "./routes/static";
@@ -232,8 +233,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const runnerStatus = () => runners.status();
   const inboxServerId = randomUUID();
   let inboxRevision = 0;
-  const inboxSnapshot = () => {
-    const items = listMergedInbox(services, { status: "open" });
+  const readInbox = () => listMergedInbox(services, { status: "open" });
+  const inboxSnapshot = (items = readInbox()) => {
     inboxRevision += 1;
     return { items, afInboxVersion: { serverId: inboxServerId, revision: inboxRevision } };
   };
@@ -305,8 +306,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // A folder may have gained a git checkout or a GitHub remote while CodeDen was away.
   services.redetector.start();
   services.usage.start();
-  const stopPrObserverInbox = services.prObserver.onInboxChange(() => hub.broadcastInbox());
+  let publishedAfInbox: InboxSnapshot["items"] = [];
+  const publishAfInbox = () => {
+    const items = readInbox();
+    const afItems = items.filter((item) => isAfInboxId(item.id));
+    if (isDeepStrictEqual(publishedAfInbox, afItems)) return;
+    publishedAfInbox = afItems;
+    hub.broadcastInbox(inboxSnapshot(items));
+  };
+  const stopPrObserverInbox = services.prObserver.onInboxChange(publishAfInbox);
   services.prObserver.start();
+  const stopProjectionInbox = services.projectionDb.onChange(publishAfInbox);
   if (isAfdeskFeatureEnabled(flags, "automations")) services.automations.start();
   if (isAfdeskFeatureEnabled(flags, "factory")) services.factory.start();
   services.worktreeCleanup.start();
@@ -502,6 +512,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      stopProjectionInbox();
       stopPrObserverInbox();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();

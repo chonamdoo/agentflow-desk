@@ -45,6 +45,7 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const prId = prIdOf(item);
   const fail = (e: Error) => toast.error("Couldn't update the item", { description: e.message });
   const dismiss = useMutation({
     mutationFn: () => client.resolveInbox(item.id, { status: "dismissed" }),
@@ -59,7 +60,6 @@ export function InboxActions({ item }: { item: InboxItem }) {
   });
   const merge = useMutation({
     mutationFn: async () => {
-      const prId = prIdOf(item);
       if (!prId) throw new Error("This item has no pull request");
       const res = await client.github.merge(prId, { method: "squash" });
       if (!res.merged) throw new Error("GitHub did not merge the pull request");
@@ -122,12 +122,16 @@ export function InboxActions({ item }: { item: InboxItem }) {
       };
       return (
         <>
-          <Button size="sm" onClick={() => merge.mutate()} disabled={busy || !prIdOf(item)}>
-            <GitMerge /> {merge.isPending ? "Merging…" : "Merge"}
-          </Button>
-          <Button size="sm" variant="outline" onClick={openPr}>
-            <GitPullRequest /> Open PR
-          </Button>
+          {prId && (
+            <Button size="sm" onClick={() => merge.mutate()} disabled={busy}>
+              <GitMerge /> {merge.isPending ? "Merging…" : "Merge"}
+            </Button>
+          )}
+          {(item.sessionId || item.pr) && (
+            <Button size="sm" variant="outline" onClick={openPr}>
+              <GitPullRequest /> Open PR
+            </Button>
+          )}
           {item.pr && (
             <Button
               size="sm"

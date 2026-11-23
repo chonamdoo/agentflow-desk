@@ -271,4 +271,71 @@ describe("snapshot inbox refetch", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it.each([
+    { serverId: "old", revision: 101, expectedRevision: 3 },
+    { serverId: "replacement", revision: 2, expectedRevision: 3 },
+    { serverId: "replacement", revision: 4, expectedRevision: 4 },
+  ])(
+    "reconciles HTTP $serverId revision $revision with WS replacement revision 3 after resync",
+    async ({ serverId, revision, expectedRevision }) => {
+      const { snapshot, client, push } = await liveClient();
+      const alert = outageItem(snapshot.generatedAt);
+      const approval = approvalItem(snapshot.generatedAt);
+      const initial = {
+        ...snapshot,
+        seq: 1000,
+        inbox: [alert],
+        afInboxVersion: { serverId: "old", revision: 100 },
+      };
+      const version = { serverId: "replacement", revision: 1 };
+      const restarted = { ...snapshot, seq: 10, inbox: [], afInboxVersion: version };
+      const request = Promise.withResolvers<Snapshot>();
+      client.getSnapshot = vi
+        .fn<CodeDenClient["getSnapshot"]>()
+        .mockResolvedValueOnce(initial)
+        .mockReturnValueOnce(request.promise)
+        .mockResolvedValueOnce(restarted);
+      const queryClient = new QueryClient();
+      stop = startRealtime(client, queryClient);
+      const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
+
+      try {
+        await expect.poll(() => hook.result.current.data).toEqual(initial);
+        const invalidated = queryClient.invalidateQueries({ queryKey: snapshotKey });
+        expect(client.getSnapshot).toHaveBeenCalledTimes(2);
+        act(() => push({ type: "resync", reason: "server_restarted", seq: restarted.seq }));
+        await expect.poll(() => hook.result.current.data).toEqual(restarted);
+
+        const live = {
+          type: "inbox" as const,
+          items: [],
+          afInboxVersion: { ...version, revision: 3 },
+        };
+        act(() => push(live));
+        expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.afInboxVersion).toEqual(
+          live.afInboxVersion,
+        );
+        await act(async () => {
+          request.resolve({
+            ...(serverId === version.serverId ? restarted : { ...initial, seq: 1001 }),
+            inbox: [approval],
+            afInboxVersion: { serverId, revision },
+          });
+          await invalidated;
+        });
+        const expected = {
+          ...restarted,
+          inbox: expectedRevision === 4 ? [approval] : [],
+          afInboxVersion: { ...version, revision: expectedRevision },
+        };
+        expect(queryClient.getQueryData(snapshotKey)).toEqual(expected);
+        await expect.poll(() => hook.result.current.data).toEqual(expected);
+        act(() => push(live));
+        expect(queryClient.getQueryData(snapshotKey)).toEqual(expected);
+      } finally {
+        hook.unmount();
+      }
+    },
+  );
 });

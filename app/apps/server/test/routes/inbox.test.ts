@@ -170,7 +170,7 @@ it("serves the current run's PR outage in inbox list, counts, detail, snapshot a
   }
 });
 
-it("broadcasts live inbox updates on outage entry, recovery, and run replacement in default server startup", async () => {
+it("broadcasts live inbox updates for PR outages and CLI projection changes in default server startup", async () => {
   vi.useFakeTimers({
     toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
   });
@@ -181,6 +181,7 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
   const projectId = "project-pr";
   let currentRun = "run-1";
   let githubHealthy = false;
+  let approvalPending = false;
 
   const snapshot = (run: string): AfBoardAllSnapshot => ({
     schema: "af-board/1",
@@ -199,7 +200,7 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
               provider: null,
               request_id: null,
               run,
-              card_state: "PR_OPEN",
+              card_state: approvalPending ? "NEEDS_YOU" : "PR_OPEN",
             },
           ],
           prs: [
@@ -324,6 +325,30 @@ it("broadcasts live inbox updates on outage entry, recovery, and run replacement
       server.services.projectionDb.applySnapshot(snapshot("run-2"));
       expect(inboxBroadcasts().length).toBe(broadcastsBeforeReplace + 1);
       expect(inboxBroadcasts().at(-1)?.items).toEqual([]);
+
+      githubHealthy = true;
+      approvalPending = true;
+      const beforeApproval = inboxBroadcasts().length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(inboxBroadcasts().slice(beforeApproval)).toMatchObject([
+        {
+          items: [{ id: `af:${projectId}:feature:approval`, kind: "approval" }],
+          afInboxVersion: { serverId },
+        },
+      ]);
+      const approval = await captureHttp();
+      expect(approval.inbox).toEqual(inboxBroadcasts().at(-1)?.items);
+      expect(approval.seq).toBe(firstHttp.seq);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(inboxBroadcasts()).toHaveLength(beforeApproval + 1);
+
+      approvalPending = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(inboxBroadcasts().slice(beforeApproval + 1)).toMatchObject([
+        { items: [], afInboxVersion: { serverId } },
+      ]);
+      expect(await captureHttp()).toMatchObject({ seq: firstHttp.seq, inbox: [] });
 
       ws.close();
     } finally {

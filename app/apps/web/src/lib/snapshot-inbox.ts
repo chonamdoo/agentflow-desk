@@ -92,17 +92,17 @@ function latestAfInbox(
   prev: Snapshot,
   snap: Snapshot,
   read: SnapshotReadGuard,
-  receivedLiveInbox: boolean,
   resetSequence: boolean,
+  crossedRestart: boolean,
 ): Snapshot {
   const current = prev.afInboxVersion;
   const incoming = snap.afInboxVersion;
-  if (!incoming) return receivedLiveInbox ? prev : snap;
-  if (isRetiredInboxServer(queryClient, incoming)) return prev;
-  if (!current) return receivedLiveInbox ? prev : snap;
-  if (current.serverId === incoming.serverId) {
+  if (incoming && isRetiredInboxServer(queryClient, incoming)) return prev;
+  if (current && incoming?.serverId === current.serverId) {
     return incoming.revision > current.revision ? snap : prev;
   }
+  if (crossedRestart) return prev;
+  if (!incoming || !current) return getWsInboxSeq(queryClient) !== read.wsInboxSeq ? prev : snap;
   return resetSequence || current.serverId === read.inboxServerId ? snap : prev;
 }
 
@@ -114,17 +114,11 @@ export function mergeGuardedSnapshot(
   resetSequence = false,
 ): Snapshot {
   if (!prev) return snap;
-  const afSource = latestAfInbox(
-    queryClient,
-    prev,
-    snap,
-    read,
-    getWsInboxSeq(queryClient) !== read.wsInboxSeq,
-    resetSequence,
-  );
+  const crossedRestart = !resetSequence && read.epoch !== snapshotEpochByClient.get(queryClient);
+  const afSource = latestAfInbox(queryClient, prev, snap, read, resetSequence, crossedRestart);
   const afInboxVersion = afSource.afInboxVersion;
   retirePreviousInboxServer(queryClient, prev.afInboxVersion, afInboxVersion);
-  if (!resetSequence && prev.seq > snap.seq) {
+  if (crossedRestart || (!resetSequence && prev.seq > snap.seq)) {
     return afSource === prev
       ? prev
       : { ...prev, inbox: replaceAfInbox(prev.inbox, snap.inbox), afInboxVersion };
@@ -149,7 +143,6 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
       if (!read) return replaceEqualDeep(prev, snap);
 
       snapshotReads.delete(snap);
-      if (prev && read.epoch !== snapshotEpochByClient.get(queryClient)) return prev;
       return replaceEqualDeep(prev, mergeGuardedSnapshot(prev, snap, queryClient, read));
     },
   });
