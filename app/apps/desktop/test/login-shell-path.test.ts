@@ -58,40 +58,42 @@ describe("the login shell's PATH", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("reading the login shell", () => {
-  /** A stand-in for `$SHELL`: runs `profile`, then the `-c` script it was given. */
-  function fakeShell(profile: string): { shell: string; dir: string } {
-    const dir = mkdtempSync(join(tmpdir(), "codeden-login-shell-"));
-    dirs.push(dir);
-    const shell = join(dir, "shell");
-    writeFileSync(shell, `#!/bin/sh\n${profile}\nexec /bin/sh -c "$4"\n`);
-    chmodSync(shell, 0o755);
-    return { shell, dir };
-  }
+if (process.platform !== "win32") {
+  describe("reading the login shell", () => {
+    /** A stand-in for `$SHELL`: runs `profile`, then the `-c` script it was given. */
+    function fakeShell(profile: string): { shell: string; dir: string } {
+      const dir = mkdtempSync(join(tmpdir(), "codeden-login-shell-"));
+      dirs.push(dir);
+      const shell = join(dir, "shell");
+      writeFileSync(shell, `#!/bin/sh\n${profile}\nexec /bin/sh -c "$4"\n`);
+      chmodSync(shell, 0o755);
+      return { shell, dir };
+    }
 
-  it("takes the PATH as soon as it is printed, past a banner and a background job", async () => {
-    // The job keeps the shell's output open: waiting for it to close would hold up the start.
-    // Its pid goes next to the fake shell, so `afterEach` can stop it.
-    const { shell } = fakeShell(
-      'echo "Welcome to the fake shell"\nsleep 60 &\necho $! > "$(dirname "$0")/job.pid"',
-    );
-    const path = await readLoginShellPath({
-      env: { SHELL: shell, PATH: "/fake/brew/bin:/usr/bin:/bin" },
-      timeoutMs: 60_000,
+    it("takes the PATH as soon as it is printed, past a banner and a background job", async () => {
+      // The job keeps the shell's output open: waiting for it to close would hold up the start.
+      // Its pid goes next to the fake shell, so `afterEach` can stop it.
+      const { shell } = fakeShell(
+        'echo "Welcome to the fake shell"\nsleep 60 &\necho $! > "$(dirname "$0")/job.pid"',
+      );
+      const path = await readLoginShellPath({
+        env: { SHELL: shell, PATH: "/fake/brew/bin:/usr/bin:/bin" },
+        timeoutMs: 60_000,
+      });
+      expect(path).toBe("/fake/brew/bin:/usr/bin:/bin");
     });
-    expect(path).toBe("/fake/brew/bin:/usr/bin:/bin");
-  });
 
-  it("gives up on a shell that never answers", async () => {
-    const { shell } = fakeShell("exec sleep 60");
-    expect(
-      await readLoginShellPath({ env: { SHELL: shell, PATH: "/usr/bin" }, timeoutMs: 200 }),
-    ).toBeNull();
-  });
+    it("gives up on a shell that never answers", async () => {
+      const { shell } = fakeShell("exec sleep 60");
+      expect(
+        await readLoginShellPath({ env: { SHELL: shell, PATH: "/usr/bin" }, timeoutMs: 200 }),
+      ).toBeNull();
+    });
 
-  it("keeps the PATH when the shell can't be started", async () => {
-    expect(
-      await readLoginShellPath({ env: { SHELL: join(tmpdir(), "codeden-no-such-shell") } }),
-    ).toBeNull();
+    it("keeps the PATH when the shell can't be started", async () => {
+      expect(
+        await readLoginShellPath({ env: { SHELL: join(tmpdir(), "codeden-no-such-shell") } }),
+      ).toBeNull();
+    });
   });
-});
+}
