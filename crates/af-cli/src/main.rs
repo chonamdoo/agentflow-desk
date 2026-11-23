@@ -37,6 +37,11 @@ mod contract;
 mod control;
 mod cost;
 mod decl;
+mod diag;
+mod diag_state;
+mod diag_store;
+#[cfg(test)]
+mod diag_tests;
 mod doctor;
 mod events;
 mod export;
@@ -45,6 +50,7 @@ mod gitctl;
 mod gradle;
 mod hook;
 mod host;
+mod incident;
 mod integrate;
 mod interp;
 mod journal;
@@ -151,7 +157,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 48] = [
+const KNOWN: [&str; 49] = [
     "abort",
     "boundary",
     "cancel",
@@ -167,6 +173,7 @@ const KNOWN: [&str; 48] = [
     "handoff",
     "hook",
     "host",
+    "incident",
     "install",
     "kit",
     "merge",
@@ -205,7 +212,7 @@ const KNOWN: [&str; 48] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 16] = [
+const SELF_HANDLED: [&str; 17] = [
     "--version",
     "install",
     "uninstall",
@@ -213,6 +220,7 @@ const SELF_HANDLED: [&str; 16] = [
     "help",
     "boundary",
     "host",
+    "incident",
     "scope",
     "work",
     "abort",
@@ -284,6 +292,7 @@ enum Command {
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
     Host(host::HostCommand),
+    Incident(incident::Verb),
     Stack(Vec<String>),
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
@@ -387,6 +396,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
         ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
+        ["help", "incident", ..] => Some(Command::Help(incident::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
         ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
         ["help", "resume", ..] => Some(Command::Help(lifecycle::RESUME_USAGE)),
@@ -447,6 +457,10 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["incident", ..] if incident::is_help_args(&args[1..]) => {
+            Some(Command::Help(incident::USAGE))
+        }
+        ["incident", rest @ ..] => incident::parse(rest).map(Command::Incident),
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
@@ -541,6 +555,7 @@ fn is_help_request(args: &[String]) -> bool {
             args.get(1).map(String::as_str) == Some("--help")
                 || args.get(1).map(String::as_str) == Some("-h")
         }
+        Some("incident") => incident::is_help_args(&args[1..]),
         _ => false,
     }
 }
@@ -579,6 +594,7 @@ fn pin_write_verb_label(args: &[String]) -> Option<&'static str> {
             Some("apply") => Some("stack apply"),
             _ => None,
         },
+        Some("incident") => incident::is_write_subcommand(eff.get(1).map(String::as_str)),
         _ => None,
     }
 }
@@ -1007,6 +1023,7 @@ fn run(
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),
+        Command::Incident(verb) => incident::run(verb.clone()),
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
@@ -1254,6 +1271,17 @@ fn managed_checkout_refusal(args: &[String]) -> Option<ExitCode> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if raw_args.len() == 2 && raw_args[1] == "--internal-diag-writer" {
+        let mut buf = Vec::new();
+        let _ = io::Read::read_to_end(
+            &mut io::Read::take(io::stdin().lock(), 32 * 1024 + 1),
+            &mut buf,
+        );
+        if buf.len() <= 32 * 1024 {
+            diag::run_internal_writer(&buf);
+        }
+        return ExitCode::SUCCESS;
+    }
     if raw_args
         .get(1)
         .is_some_and(|arg| arg == reconcile::ENTRY_SWEEP)
@@ -1486,7 +1514,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let mut pause_request_lock = None;
-    match run(
+    let exit_code = match run(
         &command,
         global_all,
         raw.last().map(OsString::as_os_str),
@@ -1516,7 +1544,15 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+    };
+    if matches!(
+        command,
+        Command::Start(_) | Command::Continue(_) | Command::Abort(_)
+    ) && let Some(common) = diag::resolve_common_dir_best_effort()
+    {
+        diag::evict_on_write_exit(&common);
     }
+    exit_code
 }
 
 fn exit_code_for_stdout_result(

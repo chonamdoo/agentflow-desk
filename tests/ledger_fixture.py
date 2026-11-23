@@ -23,10 +23,12 @@ import hashlib
 import json
 import os
 import subprocess
+import tomllib
 from pathlib import Path
 
 GENESIS = "0" * 64
 SCHEMA = 1
+KIT_VERSION = tomllib.loads((Path(__file__).resolve().parent.parent / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
@@ -153,7 +155,7 @@ def read_records(ledger: Path) -> list[dict]:
 
 def run_created(**over) -> dict:
     payload = {
-        "kit_version": "2.0.0-alpha.0",
+        "kit_version": KIT_VERSION,
         "render_format": "two-layer/4",
         "pricing_digest": DIGEST,
         "prompt_protocol_digest": DIGEST,
@@ -251,7 +253,7 @@ def node_entered(invocation: str, path: str, kind: str, *, cause="start", task: 
 
 def edge_taken(from_inv: str, key: str, to_path: str, to_inv: str, cls: str = "forward", **extra) -> dict:
     payload = {"from_invocation": from_inv, "key": key, "facts": [], "to_path": to_path,
-               "to_invocation": to_inv, "class": cls, "inputs": {}, "kit_version": "2.0.0-alpha.0"}
+               "to_invocation": to_inv, "class": cls, "inputs": {}, "kit_version": KIT_VERSION}
     payload.update(extra)
     return rec("edge.taken", payload)
 
@@ -287,7 +289,7 @@ def cost_call(call_id: str, *, kind: str = "worker", status: str = "observed", t
               model_requested: str | None = "claude-opus-5-5") -> dict:
     return rec("cost.call", {
         "call_id": call_id, "kind": kind, "model_requested": model_requested,
-        "model_observed": "claude-opus-5-5", "fallback": None, "kit_version": "2.0.0-alpha.0",
+        "model_observed": "claude-opus-5-5", "fallback": None, "kit_version": KIT_VERSION,
         "effort": None, "input_tokens": 10, "cache_creation_input_tokens": None,
         "cache_read_input_tokens": None, "output_tokens": 5, "usd": None, "status": status,
         "attempt": attempt, "node_invocation": node_invocation, "started": None, "ended": None,
@@ -422,7 +424,7 @@ def render_emitted(invocation: str = "i3", attempt: int | None = 1) -> dict:
         "render_ref": {"path": "runs/x/render/i3-1.md", "sha256": DIGEST},
         "prompt_ref": {"ref": "prompts/work.md", "sha256": DIGEST}, "skills": [],
         "budget": {"per_node_max": 100, "used": 4, "over": False}, "truncated": [],
-        "kit_version": "2.0.0-alpha.0",
+        "kit_version": KIT_VERSION,
     })
 
 

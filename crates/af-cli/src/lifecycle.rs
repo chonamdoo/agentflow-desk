@@ -931,6 +931,54 @@ fn decision_hints(
     out
 }
 
+fn target_changed_paths(records: &[Record]) -> Option<Vec<String>> {
+    if runsel::ended(records) {
+        return None;
+    }
+    let tree = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceTree(t) => Some(t),
+        _ => None,
+    })?;
+    if !tree.clean || tree.sha != tree.diff.target_oid || tree.diff.target_oid == tree.diff.base_oid
+    {
+        return None;
+    }
+    let tree_hash = tree.tree_hash.as_deref().unwrap_or(&tree.sha);
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceIntegrity(i)
+            if i.sha == tree.sha && i.tree_hash.as_deref().unwrap_or(&i.sha) == tree_hash =>
+        {
+            Some(
+                i.flags
+                    .verification_target_changed
+                    .as_ref()
+                    .map(|f| f.paths.clone()),
+            )
+        }
+        _ => None,
+    })?
+}
+
+fn target_changed_exit(selector: &str, run: &str) -> String {
+    format!(
+        "restore the changed target paths to their base state in a new commit in the int ws \
+         (e.g. `git revert` or restore from base); the new HEAD makes this verdict stale and \
+         `af continue {selector}` re-verifies it (consumes rework and graph_fuel; once the cap \
+         is exhausted, run `af abort --run {run}` and start a new run)"
+    )
+}
+
+fn target_changed_notice(paths: &[String], selector: &str, run: &str) -> String {
+    let named: Vec<String> = paths.iter().map(|p| format!("{p:?}")).collect();
+    format!(
+        "integrity: verification_target_changed — {} changed in the verified commits (a stack profile or \
+         .agent-flow/stacks.local.yaml: this run is judged by its pinned copy, but a merge would make the \
+         change the next run's pin), so done stays blocked on integrity. Exit: {}",
+        named.join(", "),
+        target_changed_exit(selector, run)
+    )
+}
+
 fn stale_lock_min_age(records: &[Record]) -> Option<u64> {
     records.iter().find_map(|r| match &r.payload {
         Payload::PolicyPinned(l) => l.stale_lock_min_age_s,
@@ -1696,12 +1744,20 @@ fn continue_preflight(
     Ok(has_done)
 }
 
+fn kit_record() -> Option<af_install::kitjson::KitRecord> {
+    match af_install::self_installation() {
+        Some(af_install::kitjson::Installed::Present(k)) => Some(k),
+        _ => None,
+    }
+}
+
 fn continue_run(
     opts: &ContinueOpts,
     resumed: Option<&Path>,
     progress: &mut ContinueProgress,
     appends: &Arc<Mutex<Vec<u64>>>,
 ) -> Outcome {
+    let diag_start = crate::diag::monotonic_ns();
     let w = here()?;
     // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
     if resumed.is_none()
@@ -2079,10 +2135,26 @@ fn continue_run(
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
+    let mut collector_diag = Vec::new();
     // Collect the existing attempt before approval and any rotation (§35 4):
     // a refused token must never rotate or execute the next action.
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
-    crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    if let Err(err) = crate::interp::collect_with_diag(
+        &mut wr,
+        &run_root,
+        ws_live.as_deref(),
+        &mut observed,
+        Some(&mut collector_diag),
+    ) {
+        wr.release();
+        crate::diag::emit_collector_events(
+            &w.common,
+            kit_record().as_ref(),
+            collector_diag,
+            crate::diag::monotonic_ns().saturating_sub(diag_start),
+        );
+        return Err(err);
+    }
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
     crate::review::end_budget_orphans(
         &dir,
@@ -2237,7 +2309,22 @@ fn continue_run(
             "{next}:{}",
             af_core::ledger::sha256_hex(nonce.as_bytes())
         ));
-        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+        if let Err(err) = crate::interp::collect_with_diag(
+            &mut wr,
+            &run_root,
+            ws_live.as_deref(),
+            &mut observed,
+            Some(&mut collector_diag),
+        ) {
+            wr.release();
+            crate::diag::emit_collector_events(
+                &w.common,
+                kit_record().as_ref(),
+                collector_diag,
+                crate::diag::monotonic_ns().saturating_sub(diag_start),
+            );
+            return Err(err);
+        }
     }
 
     // The interpreter's effects (§6 continue 전체): edges, the host
@@ -2605,6 +2692,12 @@ fn continue_run(
     } else {
         None
     };
+    if let Some(paths) = target_changed_paths(&wr.records) {
+        let selector = ws
+            .as_ref()
+            .map_or_else(|| format!("--run {run}"), |w| format!("--worktree {}", w.0));
+        eprintln!("{}", target_changed_notice(&paths, &selector, &run));
+    }
     if let Some((invocation, sha, min)) = review_job {
         check_delegated_interrupt()?;
         match (ctl.as_ref(), af_install::self_installation()) {
@@ -2701,6 +2794,14 @@ fn continue_run(
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
+    let kit = kit_record();
+    let elapsed_ns = crate::diag::monotonic_ns().saturating_sub(diag_start);
+    if !collector_diag.is_empty() {
+        crate::diag::emit_collector_events(&w.common, kit.as_ref(), collector_diag, elapsed_ns);
+    }
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, Some(&decision), None, false);
+    crate::diag::emit_state_diagnosis(&w.common, kit.as_ref(), &run, state_diag, elapsed_ns);
     let binding = binding_state(&w.common, &w.leader, &run, &records);
     observed.insert("binding".into(), json!(binding));
     let mut body = json!({
@@ -2985,6 +3086,14 @@ pub fn verify_done_cmd(sel: &Select) -> Outcome {
         _ => ("not_done", Vec::new()),
     };
     let body = json!({"run": run, "verdict": verdict, "decision": decision, "missing": missing});
+    if read.error.is_none()
+        && let Some(paths) = target_changed_paths(&read.ledger.records)
+    {
+        eprintln!(
+            "{}",
+            target_changed_notice(&paths, &format!("--run {run}"), &run)
+        );
+    }
     Ok((line(&body), if verdict == "done" { 0 } else { 2 }))
 }
 
@@ -3281,6 +3390,14 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         (Some(days), Some(idle)) => !runsel::ended(records) && idle > i64::from(days) * 86_400,
         _ => false,
     });
+    if let Some(paths) = target_changed_paths(records) {
+        let selector = view.ws.as_ref().map_or_else(
+            || format!("--run {}", view.run),
+            |(name, _)| format!("--worktree {name}"),
+        );
+        row["verification_target_changed"] =
+            json!({"paths": paths, "exit": target_changed_exit(&selector, &view.run)});
+    }
     row["block_count"] = json!(project::block_count(records));
     row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
     let ws_path = view.ws.as_ref().map(|(_, path)| path.as_path());
@@ -4165,6 +4282,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     principal::refuse_joined_control_abort()?;
     // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
     // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
+    let diag_start = crate::diag::monotonic_ns();
     af_sandbox::ignore_sigpipe_and_sighup();
     let budget_dl =
         deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
@@ -4953,6 +5071,16 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         &run,
         budget_dl,
         &mut all_pending,
+    );
+    let kit = kit_record();
+    let state_diag =
+        crate::diag_state::diagnose_run_state(&w.common, &run, None, None, None, !readable_ledger);
+    crate::diag::emit_state_diagnosis(
+        &w.common,
+        kit.as_ref(),
+        &run,
+        state_diag,
+        crate::diag::monotonic_ns().saturating_sub(diag_start),
     );
     if !all_pending.is_empty() {
         return accepted_pending_outcome(
@@ -7319,5 +7447,107 @@ mod tests {
         assert!(recovery.contains(&"reconcile"), "{recovery:?}");
         drop(lock);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod target_changed_render_tests {
+    use super::*;
+
+    fn make_record(seq: u64, kind: &str, payload: Payload) -> Record {
+        Record {
+            seq,
+            ts: "2026-11-23T00:00:00Z".to_owned(),
+            kind: kind.to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).unwrap(),
+            payload,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn target_changed_paths_requires_clean_latest_tree_and_live_run() {
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let tree_hash = "c".repeat(40);
+        let clean_tree = |seq: u64, sha: &str, clean: bool| {
+            make_record(
+                seq,
+                "evidence.tree",
+                Payload::EvidenceTree(
+                    serde_json::from_value(json!({
+                        "sha": sha,
+                        "clean": clean,
+                        "diff": {"base_oid": base, "target_oid": sha},
+                        "changed_paths": [".agent-flow/profiles/fixture.yaml"],
+                        "changed_paths_digest": "d".repeat(64),
+                        "changed_paths_truncated": false,
+                        "tree_hash": tree_hash,
+                    }))
+                    .unwrap(),
+                ),
+            )
+        };
+        let flagged_integrity = make_record(
+            2,
+            "evidence.integrity",
+            Payload::EvidenceIntegrity(
+                serde_json::from_value(json!({
+                    "sha": head,
+                    "tree_hash": tree_hash,
+                    "ok": false,
+                    "flags": {
+                        "verification_target_changed": {
+                            "paths": [".agent-flow/profiles/fixture.yaml"]
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+        );
+
+        let flagged = vec![clean_tree(1, &head, true), flagged_integrity.clone()];
+        assert_eq!(
+            target_changed_paths(&flagged),
+            Some(vec![".agent-flow/profiles/fixture.yaml".to_owned()])
+        );
+
+        let dirty_after = vec![
+            clean_tree(1, &head, true),
+            flagged_integrity.clone(),
+            clean_tree(3, &head, false),
+        ];
+        assert_eq!(target_changed_paths(&dirty_after), None);
+
+        let aborted_after = vec![
+            clean_tree(1, &head, true),
+            flagged_integrity.clone(),
+            make_record(
+                3,
+                "run.aborted",
+                Payload::RunAborted(
+                    serde_json::from_value(json!({
+                        "authorized_by": {"kind": "human", "channel": "chat"},
+                        "recorded_by": {"kind": "agent", "host": "claude"},
+                        "cause": "user",
+                    }))
+                    .unwrap(),
+                ),
+            ),
+        ];
+        assert_eq!(target_changed_paths(&aborted_after), None);
+
+        let back_at_base = vec![clean_tree(1, &base, true), flagged_integrity];
+        assert_eq!(target_changed_paths(&back_at_base), None);
+
+        let exit = target_changed_exit("--worktree int-1", "0192f3a4-5b6c-7001-8000-000000000001");
+        assert!(exit.contains("restore"));
+        assert!(exit.contains("base"));
+        assert!(exit.contains("rework"));
+        assert!(exit.contains("graph_fuel"));
+        assert!(exit.contains("af continue --worktree int-1"));
+        assert!(exit.contains("af abort --run 0192f3a4-5b6c-7001-8000-000000000001"));
     }
 }
