@@ -12,11 +12,17 @@ import {
   renameSync,
   rmSync,
   statSync,
-  symlinkSync,
 } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { mergeShellPath, readLoginShellPath, usesLoginShellPath } from "@codeden/providers";
 import { resolveAfBootstrapStateRoot, runAfBootstrap } from "@codeden/server/af-bootstrap";
+import {
+  type ProcessInspector,
+  type PruneOldVersionsResult,
+  pruneOldAfVersions,
+  replaceSymlinkAtomic,
+  switchCurrentAfLink,
+} from "./versions";
 
 export interface ResolveBundledOptions {
   isPackaged: boolean;
@@ -42,6 +48,7 @@ export interface InstallBinaryOptions {
   sha256?: string;
   expectedSha256?: string;
   requireManifest?: boolean;
+  updateCurrentLink?: boolean;
   platform?: NodeJS.Platform;
 }
 
@@ -52,6 +59,8 @@ export interface EnsureBundledOptions {
   env?: NodeJS.ProcessEnv;
   bundledBinary?: string;
   expectedSha256?: string;
+  repoPaths?: readonly string[];
+  inspectProcess?: ProcessInspector;
   readLoginShellPath?: (opts?: {
     env?: NodeJS.ProcessEnv;
     timeoutMs?: number;
@@ -71,6 +80,7 @@ export interface FirstRunAfResult {
   pathHint: { dir: string; exportLine: string } | null;
   mergedPath: string | null;
   scopeInitPrompt: string | null;
+  pruneResult: PruneOldVersionsResult;
 }
 
 function binaryNames(platform: NodeJS.Platform) {
@@ -159,18 +169,6 @@ export function computeInstallPaths(
     linkPath: join(versionDir, linkName),
     currentLink: join(installRoot, "current"),
   };
-}
-
-function replaceSymlinkAtomic(target: string, linkPath: string): void {
-  const tmpLink = join(dirname(linkPath), `.link-${process.pid}-${Date.now()}`);
-  try {
-    rmSync(tmpLink, { force: true });
-    symlinkSync(target, tmpLink);
-    renameSync(tmpLink, linkPath);
-  } catch (error) {
-    rmSync(tmpLink, { force: true });
-    throw error;
-  }
 }
 
 function findBundledSumsFile(bundledBinary: string): string | null {
@@ -299,11 +297,8 @@ export function installBundledAfBinary(opts: InstallBinaryOptions): {
     replaceSymlinkAtomic(exeName, paths.linkPath);
   }
 
-  if (platform === "win32") {
-    rmSync(paths.currentLink, { recursive: true, force: true });
-    symlinkSync(paths.versionDir, paths.currentLink, "junction");
-  } else {
-    replaceSymlinkAtomic(paths.dirName, paths.currentLink);
+  if (opts.updateCurrentLink !== false) {
+    switchCurrentAfLink(opts.stateRoot, paths.dirName, platform);
   }
 
   return { paths, sha256: digest };
@@ -413,6 +408,7 @@ export async function ensureBundledAfInstalled(
     sha256: preverifiedSha256,
     expectedSha256: opts.expectedSha256,
     requireManifest: isPackaged,
+    updateCurrentLink: false,
     platform,
   });
 
@@ -430,6 +426,21 @@ export async function ensureBundledAfInstalled(
       ? null
       : (resolveResult.stderr || resolveResult.stdout || `exit ${resolveResult.code}`).trim();
   }
+
+  if (toolsResolveOk || !existsSync(paths.currentLink)) {
+    switchCurrentAfLink(stateRoot, paths.dirName, platform);
+  }
+
+  const pruneResult = toolsResolveOk
+    ? pruneOldAfVersions({
+        stateRoot,
+        currentDirName: paths.dirName,
+        repoPaths: opts.repoPaths,
+        platform,
+        inspectProcess: opts.inspectProcess,
+        log: opts.log,
+      })
+    : { kept: [], removed: [], errors: [] };
 
   const pathHint = buildPathHint(paths.currentLink, platform, childEnv);
   const scopeInitPrompt = existsSync(join(stateRoot, "scope.json"))
@@ -457,5 +468,6 @@ export async function ensureBundledAfInstalled(
     pathHint,
     mergedPath: mergedPath ?? null,
     scopeInitPrompt,
+    pruneResult,
   };
 }
