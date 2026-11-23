@@ -1143,8 +1143,18 @@ impl Drop for ChildReceiptGuard {
 }
 
 pub(crate) fn kill_session_members(pid: u32) {
+    let self_pid = std::process::id();
+    if pid <= 1 || pid == self_pid {
+        return;
+    }
     for member in af_sandbox::supervise::session_members(pid) {
-        if let Some(p) = rustix::process::Pid::from_raw(member as i32) {
+        if member <= 1 || member == self_pid {
+            continue;
+        }
+        if let Some(p) = i32::try_from(member)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
             let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
         }
     }
@@ -1179,7 +1189,8 @@ pub(crate) fn end_unscoped_children_until(
                 };
                 if let Some((pid, start)) = text.trim().split_once(':')
                     && let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>())
-                    && pid > 0
+                    && pid > 1
+                    && pid != std::process::id()
                     && af_sandbox::still_running(pid, start)
                 {
                     live.push((pid, start));

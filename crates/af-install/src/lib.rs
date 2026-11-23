@@ -162,9 +162,6 @@ fn records_hold_protocol(record: &KitRecord, layout: &Layout) -> bool {
 
 /// Verify the installed binary and its installation record's K11 protocol marker.
 pub fn verified_hold_protocol(leader: &Path, common: &Path) -> bool {
-    if !cfg!(target_os = "linux") {
-        return false;
-    }
     let layout = Layout::new(leader, common);
     let Installed::Present(record) = kitjson::read(&layout) else {
         return false;
@@ -319,8 +316,7 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
                 Relay::Exec {
                     file,
                     path: record.binary_path(),
-                    hold_protocol: cfg!(target_os = "linux")
-                        && records_hold_protocol(&record, &layout),
+                    hold_protocol: records_hold_protocol(&record, &layout),
                     common,
                     stale: stale_warning(&record),
                     start_args_m0: !record.has_capability("afdesk/2"),
@@ -401,6 +397,58 @@ mod tests {
         assert!(records_hold_protocol(&record, &layout));
         record.value.get_mut("binary").unwrap()["sha256"] = "b".repeat(64).into();
         assert!(!records_hold_protocol(&record, &layout));
+    }
+
+    #[test]
+    fn verified_hold_protocol_verifies_installed_binary_and_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-install-hold-proto-{}",
+            repoid::uuidv7().unwrap()
+        ));
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let layout = Layout::new(&leader, &common);
+        std::fs::create_dir_all(layout.binary().parent().unwrap()).unwrap();
+        let bin_bytes = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(layout.binary(), bin_bytes).unwrap();
+        std::fs::set_permissions(layout.binary(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = fsutil::sha256_hex(bin_bytes);
+
+        let write_kit = |start_checks_hold: Option<bool>| {
+            let mut kit = serde_json::json!({
+                "version": "2.0.0-alpha.0",
+                "target": "test-target",
+                "artifact_digest": digest,
+                "capabilities": ["afdesk/1"],
+            });
+            if let Some(flag) = start_checks_hold {
+                kit["start_checks_hold"] = flag.into();
+            }
+            let record = serde_json::json!({
+                "schema": kitjson::SCHEMA,
+                "generation": 1,
+                "kit": kit,
+                "root": {"leader": leader, "common_dir": common},
+                "binary": {"path": layout.binary(), "sha256": digest},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            });
+            std::fs::write(layout.kit_json(), serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+
+        write_kit(None);
+        assert!(!verified_hold_protocol(&leader, &common));
+        write_kit(Some(false));
+        assert!(!verified_hold_protocol(&leader, &common));
+        write_kit(Some(true));
+        assert!(verified_hold_protocol(&leader, &common));
+
+        std::fs::write(layout.binary(), b"tampered").unwrap();
+        assert!(!verified_hold_protocol(&leader, &common));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

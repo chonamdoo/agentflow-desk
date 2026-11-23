@@ -769,23 +769,22 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
 }
 
 fn legacy_relay_uses_local_status(common: &Path, verb: &str) -> Result<bool, (String, u8)> {
-    let _publication =
-        if cfg!(target_os = "linux") && matches!(verb, "start" | "continue" | "run-tasks") {
-            Some(
-                control::TimedLock::acquire(
-                    &control::control_lock_path(common),
-                    "legacy-relay",
-                    std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
-                    control::HolderKillPolicy::Never,
-                )
-                .map_err(|e| match e {
-                    control::LockError::Busy(why) => (format!("busy: {why}"), 3),
-                    control::LockError::Io(e) => (format!("control.lock: {e}"), 1),
-                })?,
+    let _publication = if matches!(verb, "start" | "continue" | "run-tasks") {
+        Some(
+            control::TimedLock::acquire(
+                &control::control_lock_path(common),
+                "legacy-relay",
+                std::time::Duration::from_secs(control::DEFAULT_LOCK_SECS),
+                control::HolderKillPolicy::Never,
             )
-        } else {
-            None
-        };
+            .map_err(|e| match e {
+                control::LockError::Busy(why) => (format!("busy: {why}"), 3),
+                control::LockError::Io(e) => (format!("control.lock: {e}"), 1),
+            })?,
+        )
+    } else {
+        None
+    };
     legacy_relay_status_policy(verb, control::read(common))
 }
 
