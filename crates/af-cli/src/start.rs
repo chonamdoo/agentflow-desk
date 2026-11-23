@@ -5877,11 +5877,26 @@ fn verify_registration(ctx: &Ctx) -> R<()> {
         .map_err(registration_refusal)
 }
 
-fn check_hold(ctl: &crate::control::ControlState) -> R<()> {
+fn check_hold(common: &Path, ctl: &crate::control::ControlState) -> R<()> {
     if ctl.is_held() {
         return Err(refuse("on_hold", "the repository is on hold"));
     }
+    if crate::registry::read_global_hold_for_repo(common)
+        .map_err(|(msg, _)| fail("io", msg))?
+        .is_some_and(|(_, st)| st.is_held())
+    {
+        return Err(refuse("on_hold", "global hold is active"));
+    }
     Ok(())
+}
+
+fn is_repo_or_global_held(common: &Path, ctl: &crate::control::ControlState) -> R<bool> {
+    if ctl.is_held() {
+        return Ok(true);
+    }
+    Ok(crate::registry::read_global_hold_for_repo(common)
+        .map_err(|(msg, _)| fail("io", msg))?
+        .is_some_and(|(_, st)| st.is_held()))
 }
 
 fn read_step0_spec(
@@ -6262,7 +6277,7 @@ fn prepare_request(
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
         if !crate::seams::disabled("start_common_checks") {
-            check_hold(&ctl_state)?;
+            check_hold(&ctx.common, &ctl_state)?;
         }
         let (root, delegated) = start_scope(&ctx.common, state, None)?;
         let scope_root = root.map(|root| root.path().to_string_lossy().into_owned());
@@ -6291,9 +6306,9 @@ fn prepare_request(
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
-            if ctl_state.is_held() {
+            if let Err(err) = check_hold(&ctx.common, &ctl_state) {
                 drop(ctl_lock);
-                return Err(refuse("on_hold", "repository is on hold"));
+                return Err(err);
             }
             drop(ctl_lock);
         }
@@ -6342,7 +6357,7 @@ fn prepare_request(
         other => other,
     };
 
-    check_hold(&ctl_state)?;
+    check_hold(&ctx.common, &ctl_state)?;
     if let Some(req_id) = &opts.request_id
         && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
     {
@@ -6551,9 +6566,7 @@ fn prepare_request(
         let ctl_state = crate::control::read(&ctx.common)
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
-        if ctl_state.is_held() {
-            return Err(refuse("on_hold", "repository is on hold"));
-        }
+        check_hold(&ctx.common, &ctl_state)?;
         if ctl_state.cancellation(req_id).is_some() {
             return Err(refuse(
                 "start_cancelled",
@@ -7022,7 +7035,7 @@ fn write_journaled(
     }
     let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
     if has_ctl || !crate::seams::disabled("start_common_checks") {
-        check_hold(&ctl_state)?;
+        check_hold(common, &ctl_state)?;
     }
     match crate::control::run_ledger_state(common, &plan.run) {
         crate::control::LedgerState::Valid(_, _) => {
@@ -7488,7 +7501,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         if let Some(req_id) = &opts.request_id
             && let Some(ctl_state) =
                 crate::control::read(&ctx.common).map_err(|e| fail("io", format!("{e}")))?
-            && !ctl_state.is_held()
+            && !is_repo_or_global_held(&ctx.common, &ctl_state)?
             && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
         {
             return existing_run_report(&ctx, &run);
@@ -7572,9 +7585,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
-            if ctl_state.is_held() {
-                return Err(refuse("on_hold", "repository is on hold"));
-            }
+            check_hold(&ctx.common, &ctl_state)?;
             if ctl_state.cancellation(req_id).is_some() {
                 return Err(refuse(
                     "start_cancelled",
@@ -7614,10 +7625,10 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                     let fresh_ctl = crate::control::read(&ctx.common)
                         .map_err(|e| fail("io", format!("{e}")))?
                         .unwrap_or_default();
-                    if fresh_ctl.active_hold().is_some() {
+                    if let Err(err) = check_hold(&ctx.common, &fresh_ctl) {
                         drop(rb_ctl_lock);
                         drop(rb_lock);
-                        return Err(refuse("on_hold", "repository is on hold"));
+                        return Err(err);
                     }
                     if fresh_ctl.cancellation(req_id).is_some() {
                         drop(rb_ctl_lock);
@@ -7747,7 +7758,7 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 || opts.origin.is_some()
                 || !crate::seams::disabled("start_common_checks")
             {
-                check_hold(&ctl_state)?;
+                check_hold(&ctx.common, &ctl_state)?;
             }
             if let Some(req_id) = &opts.request_id
                 && ctl_state.cancellation(req_id).is_some()
@@ -9116,7 +9127,7 @@ mod tests {
         let ctl_state = crate::control::read(common)
             .map_err(|e| fail("io", format!("{e}")))?
             .unwrap_or_default();
-        check_hold(&ctl_state)
+        check_hold(common, &ctl_state)
     }
 
     #[test]

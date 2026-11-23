@@ -18,6 +18,7 @@ use crate::seams;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HoldOpts {
+    pub global: bool,
     pub pause: bool,
     pub cancel: bool,
     pub clear: bool,
@@ -28,6 +29,7 @@ pub fn parse(args: &[&str]) -> Option<HoldOpts> {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx] {
+            "--global" => opts.global = true,
             "--pause" => opts.pause = true,
             "--cancel" => opts.cancel = true,
             "--clear" => opts.clear = true,
@@ -43,6 +45,13 @@ pub fn parse(args: &[&str]) -> Option<HoldOpts> {
 }
 
 pub fn run(opts: &HoldOpts) -> Outcome {
+    if opts.global {
+        return crate::global_hold::run_global_hold(&crate::global_hold::GlobalHoldOpts {
+            pause: opts.pause,
+            cancel: opts.cancel,
+            clear: opts.clear,
+        });
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let admission_deadline = if opts.clear {
         deadline

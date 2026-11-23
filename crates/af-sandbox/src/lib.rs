@@ -100,6 +100,9 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "task_gate",
     "runtasks_outside",
     "pause_cancels_tasks",
+    "hold_drain",
+    "global_guard",
+    "clear_needs_drain",
     "role_gate_hold",
 ];
 

@@ -87,6 +87,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "kit.checked",
     "kit.recover_selected",
     "cancel_task.recorded",
+    "hold.drained",
 ];
 
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
@@ -143,6 +144,9 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "task_gate",
     "runtasks_outside",
     "pause_cancels_tasks",
+    "hold_drain",
+    "global_guard",
+    "clear_needs_drain",
     "role_gate_hold",
 ];
 
@@ -799,8 +803,15 @@ mod tests {
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), FAULT_POINTS.len());
         assert_eq!(devices.len(), DISABLE_DEVICES.len());
-        assert_eq!(points.len(), 75);
-        assert_eq!(devices.len(), 53);
+        assert_eq!(points.len(), 76);
+        assert_eq!(devices.len(), 56);
+        assert!(points.contains("hold.drained"));
+        assert!(devices.contains("hold_drain"));
+        assert!(devices.contains("hold_obligation"));
+        assert!(devices.contains("obligation_paused"));
+        assert!(devices.contains("global_guard"));
+        assert!(devices.contains("clear_needs_drain"));
+        assert!(devices.contains("role_gate_hold"));
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(devices.contains("start_common_checks"));

@@ -1420,6 +1420,7 @@ pub fn doctor_all() -> Outcome {
         "self": self_info,
         "projects": projects_json,
         "pending_cleanup": global_pending,
+        "global": crate::global_hold::doctor_global_json(&sr),
     });
     Ok((crate::line(&body), 0))
 }
@@ -1505,6 +1506,24 @@ pub fn run(refresh: bool) -> Outcome {
     toolchain_checks(&record, &mut checks);
     let backend = crate::review::backend();
     sandbox_checks(backend, &mut checks);
+    if let Some(sr_str) = state_root_json.get("resolved").and_then(Value::as_str) {
+        for entry in crate::global_hold::unregistered_live_scopes(Path::new(sr_str)) {
+            if let (Some(run_id), Some(scope_dir)) = (
+                entry.get("run").and_then(Value::as_str),
+                entry.get("scope").and_then(Value::as_str),
+            ) {
+                checks.push(check(
+                    "scope.unregistered_live_scopes",
+                    Warning,
+                    run_id,
+                    format!(
+                        "unregistered repository has a live scope ({scope_dir}) outside global hold coverage"
+                    ),
+                    "af project add or af reconcile --all",
+                ));
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         let dev_dir = detect_macos_developer_dir();

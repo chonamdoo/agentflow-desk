@@ -1684,7 +1684,7 @@ fn desired_state_without_abort(
     if ledger_is_paused(&read.ledger.records) {
         return Ok(DesiredState::Paused);
     }
-    match crate::control::check_held(dir.common()) {
+    match crate::global_hold::effective_hold_for_control(dir.common()) {
         Ok(Some(_)) => return Ok(DesiredState::Held),
         Ok(None) => {}
         Err(e) => return Err(io::Error::other(format!("control ledger: {e}"))),

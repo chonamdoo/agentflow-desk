@@ -3106,6 +3106,8 @@ fn sweep_repo_inner(
         return reason == IN_SCOPE;
     }
 
+    crate::global_hold::maybe_spawn_guard_for_repo(common);
+
     // Reserve a tail inside `sweep_deadline` for fast guard handover so total elapsed NEVER exceeds 2s!
     let total_rem = sweep_deadline.saturating_duration_since(Instant::now());
     let handover_reserve = total_rem.min(Duration::from_millis(300));
@@ -4021,7 +4023,7 @@ fn reconcile_one_run_with_actor_cleanup(
             return if has_intent { "aborted" } else { "unknown" };
         }
     };
-    let active_hold = control::check_held(common);
+    let active_hold = crate::global_hold::effective_hold_for_control(common);
     let ledger_read = if has_aborted_marker {
         Ok(None)
     } else {
@@ -4559,7 +4561,7 @@ fn reconcile_stopped(
     common: &Path,
     rid: &str,
     desired: &'static str,
-    active_hold: Result<Option<control::HoldSet>, control::ControlError>,
+    active_hold: Result<Option<crate::registry::EffectiveHold>, control::ControlError>,
     dl: Instant,
     grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
@@ -4574,7 +4576,8 @@ fn reconcile_stopped(
         }
     };
     if active_hold.as_ref().is_some_and(|hold| {
-        desired == "held" || (hold.mode == "cancel" && crate::hold::cancel_covers(desired))
+        hold.scope == "repo"
+            && (desired == "held" || (hold.mode == "cancel" && crate::hold::cancel_covers(desired)))
     }) {
         let common = common.to_path_buf();
         let sync = run_before_deadline(dl, move || control::sync_control_dir(&common))
@@ -4591,7 +4594,17 @@ fn reconcile_stopped(
     if let Some(active) = active_hold.as_ref().filter(|h| h.mode == "cancel")
         && crate::hold::cancel_covers(desired)
     {
-        match crate::hold::publish_cancel_obligation(common, rid, active.r#gen, dl) {
+        let pub_res = if active.scope == "global" {
+            crate::global_hold::publish_global_cancel_obligation_for_repo(
+                common,
+                rid,
+                active.r#gen,
+                dl,
+            )
+        } else {
+            crate::hold::publish_cancel_obligation(common, rid, active.r#gen, dl)
+        };
+        match pub_res {
             Ok(crate::hold::CancelObligation::Published { durable }) => {
                 reconcile_aborted(
                     leader,
@@ -4623,7 +4636,7 @@ fn reconcile_stopped(
         reconcile_paused(common, rid, dl, from_guard, done_out, pending_out);
         return "paused";
     }
-    let hold_generation = active_hold.map(|hold| hold.r#gen);
+    let hold_generation = active_hold.map(|hold| (hold.scope, hold.r#gen));
     let pending_before = pending_out.len();
     reconcile_quiescent(
         common,
@@ -4649,7 +4662,7 @@ fn reconcile_stopped(
 fn quiescent_records(
     dir: &RunDir,
     target: scope::DesiredState,
-    hold_generation: Option<u64>,
+    hold_generation: Option<(&'static str, u64)>,
     pending_out: &mut Vec<Value>,
 ) -> Option<(Vec<Record>, String)> {
     if seams::disabled("relock_recheck") {
@@ -4674,7 +4687,7 @@ fn quiescent_records(
             } else {
                 "paused"
             };
-            match control::check_held(dir.common()) {
+            match crate::global_hold::effective_hold_for_control(dir.common()) {
                 Ok(Some(active))
                     if active.mode == "cancel" && crate::hold::cancel_covers(state) =>
                 {
@@ -4684,7 +4697,7 @@ fn quiescent_records(
                 Ok(None) if target == scope::DesiredState::Held => None,
                 Ok(Some(active))
                     if target == scope::DesiredState::Held
-                        && Some(active.r#gen) != hold_generation =>
+                        && Some((active.scope, active.r#gen)) != hold_generation =>
                 {
                     push_pending_item(pending_out, "control_ledger", "hold_generation_changed");
                     None
@@ -4790,7 +4803,7 @@ fn reconcile_quiescent(
     common: &Path,
     rid: &str,
     target: scope::DesiredState,
-    hold_generation: Option<u64>,
+    hold_generation: Option<(&'static str, u64)>,
     dl: Instant,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -5055,7 +5068,11 @@ fn confirm_resume_durable(
     true
 }
 
-fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Option<Vec<Record>> {
+fn read_paused_or_held_records(
+    dir: &RunDir,
+    rid: &str,
+    pending: &mut Vec<Value>,
+) -> Option<Vec<Record>> {
     if seams::disabled("relock_recheck") {
         return Some(Vec::new());
     }
@@ -5068,17 +5085,21 @@ fn read_paused_records(dir: &RunDir, rid: &str, pending: &mut Vec<Value>) -> Opt
     };
     let read = af_core::read(&bytes, rid);
     match scope::desired_state_checked(dir, &read) {
-        Ok(scope::DesiredState::Paused) => match control::check_held(dir.common()) {
-            Ok(Some(active)) if active.mode == "cancel" && crate::hold::cancel_covers("paused") => {
-                push_pending_item(pending, "abort_intent", "desired_changed_to_cancel");
-                return None;
+        Ok(scope::DesiredState::Paused) => {
+            match crate::global_hold::effective_hold_for_control(dir.common()) {
+                Ok(Some(active))
+                    if active.mode == "cancel" && crate::hold::cancel_covers("paused") =>
+                {
+                    push_pending_item(pending, "abort_intent", "desired_changed_to_cancel");
+                    return None;
+                }
+                Err(e) => {
+                    push_pending_item(pending, "control_ledger", format!("{e}"));
+                    return None;
+                }
+                Ok(_) => return Some(read.ledger.records),
             }
-            Err(e) => {
-                push_pending_item(pending, "control_ledger", format!("{e}"));
-                return None;
-            }
-            Ok(_) => return Some(read.ledger.records),
-        },
+        }
         Ok(scope::DesiredState::Aborted) => {
             push_pending_item(pending, "promote", "desired_changed_to_aborted");
         }
@@ -5145,7 +5166,7 @@ fn reconcile_paused_inner(
     };
 
     let lock = match dir.lock_timeout_while(STEP_LOCK_WAIT, dl, RunLockEviction::AfterWait, || {
-        Ok(read_paused_records(&dir, rid, pending_out).is_some())
+        Ok(read_paused_or_held_records(&dir, rid, pending_out).is_some())
     }) {
         Ok(Some(l)) => l,
         Ok(None) => return,
@@ -5159,7 +5180,7 @@ fn reconcile_paused_inner(
         }
     };
 
-    let Some(records) = read_paused_records(&dir, rid, pending_out) else {
+    let Some(records) = read_paused_or_held_records(&dir, rid, pending_out) else {
         return;
     };
 
@@ -5270,7 +5291,7 @@ fn reconcile_paused_inner(
     }
 
     let lock2 = match dir.lock_timeout_while(STEP_LOCK_WAIT, dl, RunLockEviction::AfterWait, || {
-        if read_paused_records(&dir, rid, pending_out).is_none() {
+        if read_paused_or_held_records(&dir, rid, pending_out).is_none() {
             return Ok(false);
         }
         if !seams::disabled("recheck_empty") {
@@ -5313,7 +5334,7 @@ fn reconcile_paused_inner(
         }
     };
 
-    if read_paused_records(&dir, rid, pending_out).is_none()
+    if read_paused_or_held_records(&dir, rid, pending_out).is_none()
         || !confirm_ledger_durable(&dir, &lock2, "pause_durability", pending_out)
     {
         return;
@@ -6691,7 +6712,7 @@ fn reconcile_live(
                     push_pending_item(pending_out, "thaw", "desired_changed_to_done");
                     return "done";
                 }
-                let active_hold = control::check_held(common);
+                let active_hold = crate::global_hold::effective_hold_for_control(common);
                 let stopped = if scope::ledger_is_paused(&read.ledger.records) {
                     Some("paused")
                 } else if matches!(active_hold, Ok(Some(_))) {
@@ -7234,6 +7255,7 @@ struct ReconcileArgs {
     rearm: bool,
     internal_run_guard: bool,
     internal_rearm_timer: bool,
+    internal_hold_guard: bool,
     already_detached: bool,
     internal_guard_spawner: Option<(u32, u64)>,
 }
@@ -7247,6 +7269,7 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
         rearm: false,
         internal_run_guard: false,
         internal_rearm_timer: false,
+        internal_hold_guard: false,
         already_detached: false,
         internal_guard_spawner: None,
     };
@@ -7297,6 +7320,10 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
             }
             "--internal-rearm-timer" => {
                 out.internal_rearm_timer = true;
+                i += 1;
+            }
+            "--internal-hold-guard" => {
+                out.internal_hold_guard = true;
                 i += 1;
             }
             "--already-detached" => {
@@ -7393,9 +7420,11 @@ fn reconcile_all_in_state_root(
         }
     }
 
+    let mut global_ledger_ok = true;
     let registrations = match crate::registry::resolve_registrations_for_reconcile(sr) {
         Ok(registrations) => registrations,
         Err((error, _)) => {
+            global_ledger_ok = false;
             push_pending_item(
                 &mut all_pending,
                 "ledger_unreadable",
@@ -7474,6 +7503,17 @@ fn reconcile_all_in_state_root(
     }
 
     crate::roles::reconcile_all_role_scopes_in_state_root(sr, dl, &mut all_done, &mut all_pending);
+    if global_ledger_ok {
+        crate::global_hold::reconcile_global_hold_in_state_root(
+            sr,
+            dl,
+            &mut all_done,
+            &mut all_pending,
+        );
+    }
+    if opts.rearm && !all_pending.is_empty() {
+        let _ = crate::global_hold::arm_global_timer(sr, dl);
+    }
 
     let converged = all_pending.is_empty();
     let body = json!({
@@ -7706,6 +7746,12 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         let rid = opts.run.as_deref().expect("validated");
         return run_internal_rearm_timer(rid, opts.internal_guard_spawner, opts.already_detached);
     }
+    if opts.internal_hold_guard {
+        let env = af_install::state_root::Env::from_process();
+        let sr = af_install::state_root::state_root(&env)
+            .map_err(|e| (format!("state root: {e}"), 78))?;
+        return crate::global_hold::run_internal_hold_guard(&sr);
+    }
 
     if global_all && opts.all {
         let current = lifecycle::here().ok();
@@ -7744,6 +7790,7 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         });
         return Ok((line(&body), 4));
     }
+    crate::global_hold::maybe_spawn_guard_for_repo(&w.common);
     reconcile_in_repo(
         &w.leader,
         &w.common,
@@ -9508,7 +9555,7 @@ mod k5_reconcile_unit_tests {
         )
         .unwrap();
         drop(lock);
-        let hold = control::check_held(&common);
+        let hold = crate::global_hold::effective_hold_for_control(&common);
         scope::inject_next_intent_dir_sync_failure();
 
         let mut done = Vec::new();
@@ -9657,7 +9704,7 @@ mod k5_reconcile_unit_tests {
             &common,
             rid,
             scope::DesiredState::Held,
-            Some(1),
+            Some(("repo", 1)),
             Instant::now() + Duration::from_secs(5),
             &mut done,
             &mut pending,
@@ -9787,6 +9834,7 @@ mod k5_reconcile_unit_tests {
             rearm: false,
             internal_run_guard: false,
             internal_rearm_timer: false,
+            internal_hold_guard: false,
             already_detached: false,
             internal_guard_spawner: None,
         };
@@ -9840,6 +9888,7 @@ mod k5_reconcile_unit_tests {
             rearm: false,
             internal_run_guard: false,
             internal_rearm_timer: false,
+            internal_hold_guard: false,
             already_detached: false,
             internal_guard_spawner: None,
         };

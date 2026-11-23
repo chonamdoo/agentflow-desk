@@ -47,6 +47,7 @@ mod events;
 mod export;
 mod findings;
 mod gitctl;
+mod global_hold;
 mod gradle;
 mod hold;
 mod hook;
@@ -510,6 +511,7 @@ fn relayable(args: &[String]) -> bool {
         Some("__test_set_repo_hold") => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
         Some("doctor") => args.len() == 1 || (args.len() == 2 && args[1] == "--refresh"),
+        Some("hold") if args.iter().any(|a| a == "--global") => false,
         Some("status") if has_cli_flag(args, "--all") => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
         Some("cancel")
