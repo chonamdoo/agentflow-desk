@@ -80,7 +80,7 @@ pub fn run(opts: &HoldOpts) -> Outcome {
         HoldResult::Complete(output) => Ok(output),
         HoldResult::Recorded(hold) => {
             seams::fault("hold.recorded")?;
-            Ok(reconcile_hold(&hold, deadline))
+            reconcile_hold(&hold, deadline)
         }
     }
 }
@@ -314,7 +314,7 @@ fn record_hold(
     Ok(HoldResult::Recorded(hold))
 }
 
-fn reconcile_hold(hold: &RecordedHold, deadline: Instant) -> (String, u8) {
+fn reconcile_hold(hold: &RecordedHold, deadline: Instant) -> Outcome {
     let work_deadline = reconciliation_deadline(deadline);
     let work_leader = hold.leader.clone();
     let work_common = hold.common.clone();
@@ -330,14 +330,22 @@ fn reconcile_hold(hold: &RecordedHold, deadline: Instant) -> (String, u8) {
     })
     .unwrap_or_else(|e| vec![json!({"what": "reconcile", "why": format!("{e}")})]);
 
+    seams::fault("hold.first_pass")?;
+
     if pending.is_empty() {
-        return (
+        return Ok((
             crate::line(&json!({"hold": hold.mode, "gen": hold.generation})),
             0,
-        );
+        ));
     }
     let unconverged = std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner()));
-    pending_hold(hold, Some(true), unconverged, pending, deadline)
+    Ok(pending_hold(
+        hold,
+        Some(true),
+        unconverged,
+        pending,
+        deadline,
+    ))
 }
 
 fn pending_hold(
@@ -946,7 +954,7 @@ mod tests {
         let install = publication.into_inner().unwrap().unwrap();
         assert_eq!(install.hold.generation, 1);
         assert!(install.published);
-        let (out, code) = reconcile_hold(&hold, deadline);
+        let (out, code) = reconcile_hold(&hold, deadline).unwrap();
         let status: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(code, 4);
         assert_eq!(status["accepted"], true);

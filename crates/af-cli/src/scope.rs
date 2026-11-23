@@ -5549,7 +5549,28 @@ mod tests {
         let common =
             std::env::temp_dir().join(format!("af-scope-leaf-owner-{}", std::process::id()));
         let enter = |run, caller| {
-            fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
+            let run_dir = common.join("agent-flow").join("runs").join(run);
+            fs::create_dir_all(&run_dir).unwrap();
+            let mut genesis = crate::start::record(
+                "run.created",
+                serde_json::json!({
+                    "kit_version": "v",
+                    "render_format": "r",
+                    "pricing_digest": "p",
+                    "prompt_protocol_digest": "q",
+                    "providers": [],
+                    "host_compat": {"host": "generic", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "aaaa",
+                    "cost": {"coverage": "controller_spawned_only"},
+                }),
+                serde_json::json!({"kind": "human"}),
+                None,
+                None,
+            );
+            genesis.insert("run".into(), serde_json::json!(run));
+            let line = af_core::ledger::seal_genesis(run, genesis).unwrap();
+            fs::write(run_dir.join("ledger.jsonl"), line).unwrap();
             let dir = RunDir::open(&common, run).unwrap();
             let lock = dir.lock().unwrap();
             enter_control_scope_locked_for_caller(&dir, &common, &common, run, &lock, false, caller)

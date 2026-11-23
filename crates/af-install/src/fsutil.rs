@@ -265,6 +265,29 @@ impl Root {
     }
 
     #[cfg(target_os = "linux")]
+    fn inode_is_executing(dev: u64, ino: u64) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        for entry in fs::read_dir("/proc")? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(entry.path().join("exe"))
+                && meta.dev() == dev
+                && meta.ino() == ino
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn fence_executable_replacement(
         &self,
         rel: &Path,
@@ -282,13 +305,40 @@ impl Root {
         if replacement == Some(bytes.as_slice()) {
             return Ok(None);
         }
-        // Linux는 실행 중인 inode의 write-open과 write-open된 inode의 exec를 거부한다.
-        let fd = openat(
+        let fd = match openat(
             &dir,
             name.as_str(),
             OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-        )?;
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::ACCESS) => {
+                let ro = openat(
+                    &dir,
+                    name.as_str(),
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let open = fstat(&ro)?;
+                let named = rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                if !rustix::fs::FileType::from_raw_mode(open.st_mode).is_file()
+                    || (open.st_dev, open.st_ino) != (named.st_dev, named.st_ino)
+                {
+                    return Err(io::Error::other(
+                        "installed executable changed while opening the replacement fence",
+                    ));
+                }
+                let euid = rustix::process::geteuid().as_raw();
+                if open.st_uid != euid || (open.st_mode & 0o200) != 0 {
+                    return Err(io::Error::from(rustix::io::Errno::ACCESS));
+                }
+                if Self::inode_is_executing(open.st_dev, open.st_ino)? {
+                    return Err(io::Error::from(rustix::io::Errno::TXTBSY));
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let open = fstat(&fd)?;
         let named = rustix::fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
         if !rustix::fs::FileType::from_raw_mode(open.st_mode).is_file()
@@ -635,6 +685,64 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["f".to_owned()]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fence_executable_replacement_allows_idle_readonly_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch("fence-ro-idle");
+        let root = Root::open(&base).unwrap();
+        root.write(Path::new("bin/af"), b"old-binary", 0o555)
+            .unwrap();
+        fs::set_permissions(base.join("bin/af"), fs::Permissions::from_mode(0o555)).unwrap();
+        let fence = root
+            .fence_executable_replacement(Path::new("bin/af"), Some(b"new-binary"))
+            .unwrap();
+        assert!(fence.is_none());
+        root.write_checked(Path::new("bin/af"), b"new-binary", 0o755, None)
+            .unwrap();
+        assert_eq!(
+            root.read(Path::new("bin/af")).unwrap().unwrap(),
+            b"new-binary"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fence_executable_replacement_refuses_running_readonly_binary_with_txtbsy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch("fence-ro-busy");
+        let sleep_src = Path::new("/bin/sleep");
+        assert!(sleep_src.is_file(), "/bin/sleep required");
+        fs::create_dir_all(base.join("bin")).unwrap();
+        let installed = base.join("bin/af");
+        fs::copy(sleep_src, &installed).unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut child = std::process::Command::new(&installed)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let root = Root::open(&base).unwrap();
+        let err = root
+            .fence_executable_replacement(Path::new("bin/af"), Some(b"new-binary"))
+            .unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::TXTBSY.raw_os_error()),
+            "expected ETXTBSY, got {err}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            root.fence_executable_replacement(Path::new("bin/af"), Some(b"new-binary"))
+                .unwrap()
+                .is_none()
+        );
         fs::remove_dir_all(base).unwrap();
     }
 }

@@ -2260,8 +2260,15 @@ def test_unscoped_hold_and_pause_keep_young_index_lock(tmp_path: Path) -> None:
             env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
             timeout=15.0,
         )
-        assert pause_res.returncode == 0, f"pause rc={pause_res.returncode} {pause_res.stderr}"
+        assert pause_res.returncode == 4, f"pause rc={pause_res.returncode} {pause_res.stdout} {pause_res.stderr}"
         assert idx_lock.is_file(), "unscoped pause must not delete young index.lock"
+        pause_body = json.loads(pause_res.stdout.splitlines()[-1])
+        assert any(
+            isinstance(item, dict)
+            and item.get("what") == "index_lock"
+            and item.get("why") == "lock_too_young_unscoped"
+            for item in pause_body.get("pending", [])
+        ), f"pause pending={pause_body}"
 
         rec_res = harness.run_af_env(
             ["reconcile", "--run", rid],
@@ -2414,3 +2421,144 @@ def test_unscoped_review_retains_cost_after_reconcile_removes_owner(
         assert [c["usd"] for c in costs] == [0.9], costs
     finally:
         _kill_proc(cont)
+
+
+def _child_alive_checked(pid: int | None, start: int | None) -> bool:
+    if pid is None or start is None:
+        return False
+    if sys.platform == "linux":
+        return _proc_start_time(pid) == start
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("state", ["hold", "pause"])
+@pytest.mark.parametrize("disable_kill", [False, True])
+def test_unscoped_running_verify_stopped_and_pending_on_hold_pause(
+    tmp_path: Path, state: str, disable_kill: bool,
+) -> None:
+    binary = harness.seam_af_bin()
+    rp, body = vh.setup(
+        binary,
+        tmp_path,
+        [vh.gate("slow", ["python3", "gate.py"], timeout_s=60)],
+        files={"gate.py": "import time\ntime.sleep(30)\n"},
+    )
+    rid = body["run"]
+    assert not (rp.common / "agent-flow" / "runs" / rid / "scope.json").exists()
+    vh.work(rp, body, {"work.txt": "done\n"})
+    cont = harness.popen_af_env(
+        ["continue", "--run", rid],
+        cwd=rp.leader,
+        binary=binary,
+        home=rp.home,
+        state_root=sh.state_root(rp),
+        env=_merged_test_env({}),
+    )
+    child_pid: int | None = None
+    child_start: int | None = None
+    try:
+        def _verify_started() -> tuple[bool, str]:
+            if cont.poll() is not None:
+                return True, f"cont exited early rc={cont.returncode}"
+            files = list((sh.state_root(rp) / "verify").glob(f"*/{rid}/*/ctl/verify-*"))
+            if not files:
+                return False, "waiting for ctl/verify-*"
+            return True, str(files)
+
+        harness.wait_until(_verify_started, timeout_s=20.0)
+        assert cont.poll() is None, cont.communicate(timeout=5.0)
+        vfiles = list((sh.state_root(rp) / "verify").glob(f"*/{rid}/*/ctl/verify-*"))
+        assert len(vfiles) == 1, vfiles
+        pid_s, start_s = vfiles[0].read_text(encoding="utf-8").strip().split(":", 1)
+        child_pid, child_start = int(pid_s), int(start_s)
+        assert _child_alive_checked(child_pid, child_start)
+
+        args = ["hold", "--pause"] if state == "hold" else ["pause", "--run", rid]
+        env = dict(HUMAN_ENV)
+        if disable_kill:
+            env["AF_TEST_DISABLE"] = "cgroup_kill"
+        res = sh.af(rp, *args, extra_env=_merged_test_env(env))
+        if disable_kill:
+            assert res.returncode == 4, (res.stdout, res.stderr)
+            pending = json.loads(res.stdout.splitlines()[-1]).get("pending", [])
+            assert any(
+                isinstance(item, dict) and item.get("what") == "verify_dir"
+                for item in pending
+            ), pending
+            assert vfiles[0].is_file()
+            assert _child_alive_checked(child_pid, child_start)
+            follow = sh.af(rp, "reconcile", "--run", rid, extra_env=_merged_test_env(HUMAN_ENV))
+            assert follow.returncode == 0, (follow.stdout, follow.stderr)
+        else:
+            assert res.returncode == 0, (res.stdout, res.stderr)
+
+        assert not list((sh.state_root(rp) / "verify").glob(f"*/{rid}"))
+        out, err = cont.communicate(timeout=20.0)
+        reason = "on_hold" if state == "hold" else "is paused"
+        assert cont.returncode == 2 and reason in err, (out, err)
+        assert not _child_alive_checked(child_pid, child_start)
+        assert vh.results(rp, body) == []
+    finally:
+        _safe_kill_pid(child_pid, child_start)
+        _kill_proc(cont)
+
+
+def test_hold_first_pass_fault_after_step2(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx = harness.new_repo(tmp_path / "repo-kill", binary=af_bin)
+    rid = harness.start_run(ctx, binary=af_bin).run_id
+    log = tmp_path / "fault-kill.log"
+    crashed = harness.run_af_env(
+        ["hold", "--cancel"],
+        cwd=ctx.path,
+        binary=af_bin,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        env=_merged_test_env(
+            {
+                **HUMAN_ENV,
+                "AF_TEST_DISABLE": "guard,timer",
+                "AF_TEST_FAULT": "hold.first_pass:kill",
+                "AF_TEST_FAULT_LOG": str(log),
+            }
+        ),
+        timeout=15.0,
+    )
+    assert crashed.returncode in (-9, 137), (crashed.stdout, crashed.stderr)
+    points = [line.split()[0] for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert "hold.recorded" in points and "hold.first_pass" in points, points
+    assert (ctx.common / "agent-flow" / "runs" / rid / "abort.intent").exists()
+
+    ctx2 = harness.new_repo(tmp_path / "repo-fail", binary=af_bin)
+    _ = harness.start_run(ctx2, binary=af_bin).run_id
+    log2 = tmp_path / "fault-fail.log"
+    failed = harness.run_af_env(
+        ["hold", "--pause"],
+        cwd=ctx2.path,
+        binary=af_bin,
+        home=ctx2.home,
+        state_root=ctx2.state_root,
+        env=_merged_test_env(
+            {
+                **HUMAN_ENV,
+                "AF_TEST_FAULT": "hold.first_pass:fail",
+                "AF_TEST_FAULT_LOG": str(log2),
+            }
+        ),
+        timeout=15.0,
+    )
+    assert failed.returncode == 1 and "hold.first_pass" in failed.stderr, (failed.stdout, failed.stderr)
+    cleared = harness.run_af_env(
+        ["hold", "--clear"],
+        cwd=ctx2.path,
+        binary=af_bin,
+        home=ctx2.home,
+        state_root=ctx2.state_root,
+        env=_merged_test_env(HUMAN_ENV),
+        timeout=10.0,
+    )
+    assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)

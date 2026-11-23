@@ -145,7 +145,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 46] = [
+const KNOWN: [&str; 47] = [
     "abort",
     "boundary",
     "cancel",

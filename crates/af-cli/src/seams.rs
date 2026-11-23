@@ -60,6 +60,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "pause.frozen",
     "pause.recorded",
     "hold.recorded",
+    "hold.first_pass",
 ];
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 26 devices).
@@ -661,7 +662,7 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 48);
+        assert_eq!(points.len(), 49);
         assert_eq!(devices.len(), 36);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
@@ -669,6 +670,7 @@ mod tests {
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
         assert!(points.contains("hold.recorded"));
+        assert!(points.contains("hold.first_pass"));
         assert!(points.contains("review.before_launch"));
         assert!(points.contains("review.collected"));
         assert!(points.contains("sweep.scan_budget_elapsed"));

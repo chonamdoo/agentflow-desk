@@ -1698,8 +1698,26 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         let pidfile = base_dir
                             .join("ctl")
                             .join(format!("reviewer-{}", slot.reviewer.provider));
+                        let mut start_refused: Option<Fail> = None;
                         let mut on_start = |pid: u32, start: Option<u64>| {
-                            let _ = fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0)));
+                            if fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err()
+                                && matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped)
+                            {
+                                verify::kill_session_members(pid);
+                                start_refused.get_or_insert((
+                                    "review directory removed while run is held or paused"
+                                        .to_owned(),
+                                    2,
+                                ));
+                                return;
+                            }
+                            if matches!(scope_ctx, crate::scope::WorkScopeContext::Unscoped)
+                                && let Err(err) =
+                                    crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                            {
+                                verify::kill_session_members(pid);
+                                start_refused.get_or_insert(err);
+                            }
                         };
                         // §21 2026-10-29: the subscription login, copied for this job only.
                         let login = if slot.reviewer.provider == "codex" {
@@ -1822,6 +1840,20 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             codex_rollout =
                                 codex_rollout_usage(&l.dir, &wall_started, "9999-12-31T23:59:59Z");
                             l.finish();
+                        }
+                        if refused.is_none() {
+                            refused = start_refused;
+                        }
+                        if refused.is_none()
+                            && matches!(
+                                scope_ctx,
+                                crate::scope::WorkScopeContext::Unscoped
+                                    | crate::scope::WorkScopeContext::InWorkerLeaf
+                            )
+                            && let Err(err) =
+                                crate::scope::check_run_live(cx.dir, cx.common, cx.run)
+                        {
+                            refused = Some(err);
                         }
                         out
                     }

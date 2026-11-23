@@ -1084,6 +1084,7 @@ struct Sandbox<'a> {
     backend: Backend,
     view: SystemView,
     layout: &'a Layout,
+    job_dir: &'a Path,
     protect: Vec<PathBuf>,
     dir: &'a RunDir,
     leader: &'a Path,
@@ -1094,6 +1095,88 @@ struct Sandbox<'a> {
     leaf_seq: &'a std::cell::Cell<usize>,
     leaf_cleanup_failed: &'a std::cell::Cell<bool>,
     refused: &'a std::cell::RefCell<Option<Fail>>,
+}
+
+struct ChildReceiptGuard(Option<PathBuf>);
+
+impl Drop for ChildReceiptGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn kill_session_members(pid: u32) {
+    for member in af_sandbox::supervise::session_members(pid) {
+        if let Some(p) = rustix::process::Pid::from_raw(member as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+pub(crate) fn end_unscoped_children_until(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    deadline: std::time::Instant,
+) -> bool {
+    let pin = match pinned_state_root {
+        Some(sr) => crate::scope::PinnedStateRoot::Pinned(sr.to_path_buf()),
+        None => crate::scope::read_pinned_state_root_strict(common, run),
+    };
+    let mut live: Vec<(u32, u64)> = Vec::new();
+    for root in run_roots_by_id_with_pin(&pin, run) {
+        let Ok(jobs) = fs::read_dir(&root) else {
+            continue;
+        };
+        for job in jobs.flatten() {
+            let Ok(files) = fs::read_dir(job.path().join("ctl")) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let name = f.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("verify-") && !name.starts_with("reviewer-") {
+                    continue;
+                }
+                let Some(text) = crate::scope::read_small_regular_file(&f.path()) else {
+                    continue;
+                };
+                if let Some((pid, start)) = text.trim().split_once(':')
+                    && let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>())
+                    && pid > 0
+                    && af_sandbox::still_running(pid, start)
+                {
+                    live.push((pid, start));
+                }
+            }
+        }
+    }
+    if live.is_empty() {
+        return true;
+    }
+    if crate::seams::disabled("cgroup_kill") || std::time::Instant::now() >= deadline {
+        return false;
+    }
+    let wait_dl = deadline.min(std::time::Instant::now() + Duration::from_secs(5));
+    loop {
+        for (pid, start) in &live {
+            if af_sandbox::still_running(*pid, *start) {
+                kill_session_members(*pid);
+            }
+        }
+        let any_alive = live.iter().any(|(pid, start)| {
+            af_sandbox::still_running(*pid, *start)
+                || !af_sandbox::supervise::session_members(*pid).is_empty()
+        });
+        if !any_alive {
+            return true;
+        }
+        if std::time::Instant::now() >= wait_dl {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 enum Exec {
@@ -1301,30 +1384,66 @@ impl Sandbox<'_> {
                 }
             }
             crate::scope::WorkScopeContext::InWorkerLeaf
-            | crate::scope::WorkScopeContext::Unscoped => af_sandbox::execute_observed_checked(
-                self.backend,
-                &profile,
-                &self.protect,
-                argv,
-                limits,
-                af_sandbox::ObservedLaunch {
-                    in_worker_leaf: matches!(
-                        self.scope_ctx,
-                        crate::scope::WorkScopeContext::InWorkerLeaf
-                    ),
-                    on_start: &mut |_, _| {},
-                    before_spawn: &mut || {
-                        crate::scope::check_run_live(self.dir, self.common, self.run).map_err(
-                            |err| {
-                                *self.refused.borrow_mut() = Some(err);
-                                io::Error::other("verify launch refused")
-                            },
-                        )
+            | crate::scope::WorkScopeContext::Unscoped => {
+                let mut pidfile_guard = ChildReceiptGuard(None);
+                let child_pidfile =
+                    matches!(self.scope_ctx, crate::scope::WorkScopeContext::Unscoped).then(|| {
+                        let seq = self.leaf_seq.get();
+                        self.leaf_seq.set(seq.saturating_add(1));
+                        self.job_dir.join("ctl").join(format!("verify-{seq}"))
+                    });
+                let mut on_start = |pid: u32, start: Option<u64>| {
+                    let Some(ref pidfile) = child_pidfile else {
+                        return;
+                    };
+                    if fs::write(pidfile, format!("{pid}:{}", start.unwrap_or(0))).is_err() {
+                        kill_session_members(pid);
+                        *self.refused.borrow_mut() = Some((
+                            "verify directory removed while run is held or paused".to_owned(),
+                            2,
+                        ));
+                        return;
+                    }
+                    pidfile_guard.0 = Some(pidfile.clone());
+                    if let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
+                    {
+                        kill_session_members(pid);
+                        *self.refused.borrow_mut() = Some(err);
+                    }
+                };
+                af_sandbox::execute_observed_checked(
+                    self.backend,
+                    &profile,
+                    &self.protect,
+                    argv,
+                    limits,
+                    af_sandbox::ObservedLaunch {
+                        in_worker_leaf: matches!(
+                            self.scope_ctx,
+                            crate::scope::WorkScopeContext::InWorkerLeaf
+                        ),
+                        on_start: &mut on_start,
+                        before_spawn: &mut || {
+                            crate::scope::check_run_live(self.dir, self.common, self.run).map_err(
+                                |err| {
+                                    *self.refused.borrow_mut() = Some(err);
+                                    io::Error::other("verify launch refused")
+                                },
+                            )
+                        },
                     },
-                },
-            ),
+                )
+            }
         };
         if self.has_refused() {
+            return Exec::Unavailable("run_not_live".into());
+        }
+        if matches!(
+            self.scope_ctx,
+            crate::scope::WorkScopeContext::Unscoped | crate::scope::WorkScopeContext::InWorkerLeaf
+        ) && let Err(err) = crate::scope::check_run_live(self.dir, self.common, self.run)
+        {
+            *self.refused.borrow_mut() = Some(err);
             return Exec::Unavailable("run_not_live".into());
         }
         match exec_res {
@@ -1923,6 +2042,8 @@ fn gradle_prefetch(
             Exec::Unavailable(reason) => {
                 if !sb.leaf_cleanup_failed.get() {
                     let _ = remove_tree(&at.checkout);
+                    let _ = remove_tree(&at.ctl);
+                    let _ = remove_tree(&build);
                 }
                 return json!({"result": "not_run", "base": base, "reason": reason});
             }
@@ -2505,6 +2626,10 @@ fn host_probes(
             Exec::Unavailable(reason) => {
                 probe["result"] = json!("not_run");
                 probe["reason"] = json!(reason);
+                if sb.has_refused() {
+                    out.push(probe);
+                    break;
+                }
             }
         }
         out.push(probe);
@@ -2531,6 +2656,7 @@ fn run_stack(
         backend: group.backend,
         view: group.view.clone(),
         layout: &layout,
+        job_dir: group.job_dir,
         protect: group.protect.clone(),
         dir: group.dir,
         leader: group.leader,
@@ -2553,6 +2679,18 @@ fn run_stack(
     let mut probe_receipt = Value::Null;
     let mut toolchain_unreadable = false;
     let mut gradle_build = None;
+    let bail_stack = |reason: &str, tools_used: Vec<&'static str>| {
+        (
+            StackRun {
+                result: "unavailable",
+                reason: Some(reason.to_owned()),
+                tree_hash: job.expected_tree.to_owned(),
+                receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "result": "unavailable", "reason": reason}),
+                tools_used,
+            },
+            false,
+        )
+    };
     if let Some(decl) = &stack.gradle
         && prov.ok
     {
@@ -2601,13 +2739,18 @@ fn run_stack(
                         }
                     }
                     Exec::Unavailable(reason) => {
-                        // The sandbox itself: the gates report the same reason.
                         probe["result"] = json!("not_run");
                         probe["reason"] = json!(reason);
                     }
                 }
                 probe_receipt = probe;
             }
+        }
+        if af_sandbox::interrupted() {
+            return bail_stack("interrupted", prov.tools_used);
+        }
+        if sb.has_refused() {
+            return bail_stack("run_not_live", prov.tools_used);
         }
     }
     // The host toolchain probes (python, node), like the java one.
@@ -2616,6 +2759,12 @@ fn run_stack(
         let (out, failed) = host_probes(&sb, stack, &prov, job.tools, &base_env, &read_dirs);
         probes = out;
         toolchain_unreadable = failed;
+        if af_sandbox::interrupted() {
+            return bail_stack("interrupted", prov.tools_used);
+        }
+        if sb.has_refused() {
+            return bail_stack("run_not_live", prov.tools_used);
+        }
     }
     // §32.x feat/1b-gradle-prefetch (#103 안 A2): fill the run Gradle home
     // from the run's base commit once, before the gates.
@@ -2627,6 +2776,12 @@ fn run_stack(
     {
         prov.receipt["gradle"]["prefetch"] =
             gradle_prefetch(job, &sb, &layout, stack, &base_env, &read_dirs);
+        if af_sandbox::interrupted() {
+            return bail_stack("interrupted", prov.tools_used);
+        }
+        if sb.has_refused() {
+            return bail_stack("run_not_live", prov.tools_used);
+        }
     }
     // The verify-time isolation probe (§32.x feat/1b-network-gates): once
     // per stack of a `none_enforced` run that has a `none` gate.
@@ -2651,23 +2806,18 @@ fn run_stack(
         enforced: job.enforced,
         net_probe: net_probe.as_ref().map(Result::is_ok),
     };
-    let gates: Vec<GateRun> = stack
-        .gates
-        .iter()
-        .enumerate()
-        .map(|(i, g)| run_gate(&cx, &mut prov, g, i))
-        .collect();
+    let mut gates: Vec<GateRun> = Vec::with_capacity(stack.gates.len());
+    for (i, g) in stack.gates.iter().enumerate() {
+        gates.push(run_gate(&cx, &mut prov, g, i));
+        if af_sandbox::interrupted() || sb.has_refused() {
+            break;
+        }
+    }
     if af_sandbox::interrupted() {
-        return (
-            StackRun {
-                result: "unavailable",
-                reason: Some("interrupted".to_owned()),
-                tree_hash: job.expected_tree.to_owned(),
-                receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "result": "unavailable", "reason": "interrupted"}),
-                tools_used: prov.tools_used,
-            },
-            false,
-        );
+        return bail_stack("interrupted", prov.tools_used);
+    }
+    if sb.has_refused() {
+        return bail_stack("run_not_live", prov.tools_used);
     }
     let after = content_tree(
         job.ctl,
@@ -2779,10 +2929,17 @@ fn verify_pass(
         }));
     }
     let root = &stacks[0].pin.provision_root;
-    let uv = combine(
-        provision_lock(sb, root, job.tools, &base_env),
-        provision_npm(sb, root, job.tools, &base_env),
-    );
+    let uv_lock = provision_lock(sb, root, job.tools, &base_env);
+    if let Some(err) = sb.take_refused() {
+        return Err(err);
+    }
+    if af_sandbox::interrupted() {
+        return Err((
+            "interrupted; verify stopped and nothing was recorded".into(),
+            130,
+        ));
+    }
+    let uv = combine(uv_lock, provision_npm(sb, root, job.tools, &base_env));
     if let Some(err) = sb.take_refused() {
         return Err(err);
     }
@@ -3789,6 +3946,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 backend,
                 view: view.clone(),
                 layout: &layout,
+                job_dir: &base,
                 protect: cx.protect.clone(),
                 dir: cx.dir,
                 leader: cx.leader,
@@ -4496,6 +4654,7 @@ mod tests {
                 backend: Backend::Seatbelt,
                 view: af_sandbox::system_view(),
                 layout: &layout,
+                job_dir: &base,
                 protect: Vec::new(),
                 dir: &dir,
                 leader: &base,

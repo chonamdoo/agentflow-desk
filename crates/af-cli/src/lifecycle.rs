@@ -5238,6 +5238,19 @@ pub fn perform_pause_procedure(
         &mut pending,
     );
 
+    if !pending.is_empty() {
+        return Ok((
+            line(&json!({
+                "run": run,
+                "state": "paused",
+                "cause": cause_str,
+                "pending": pending,
+                "recovery": recovery_list(common, run, dl),
+            })),
+            4,
+        ));
+    }
+
     Ok((
         line(&json!({"run": run, "state": "paused", "cause": cause_str})),
         0,

@@ -3177,4 +3177,26 @@ mod tests {
         assert!(version_key("1.9.9") < version_key("2.0.0-alpha.0"));
         assert!(version_key("x").is_none());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_and_recover_replace_readonly_0555_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        faults::arm(None);
+        for use_recover in [false, true] {
+            let leader = repo(&format!("ro-0555-{use_recover}"));
+            let first = run(&leader, b"origin-A");
+            assert_eq!(first.code, 0, "first install stderr: {}", first.stderr);
+            fs::set_permissions(leader.join(BINARY), fs::Permissions::from_mode(0o555)).unwrap();
+            let outcome = if use_recover {
+                recover(&leader, b"origin-B")
+            } else {
+                run(&leader, b"origin-B")
+            };
+            assert_eq!(outcome.code, 0, "recover={use_recover}: {}", outcome.stderr);
+            assert_eq!(fs::read(leader.join(BINARY)).unwrap(), b"origin-B");
+            fs::remove_dir_all(&leader).unwrap();
+        }
+    }
 }

@@ -3863,7 +3863,18 @@ fn reconcile_quiescent(
             push_pending_item(pending_out, "rmdir", format!("scope_error:{why}"));
             return;
         }
-        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
+        RunScopeLookup::NoActiveScope { .. } => {}
+        RunScopeLookup::Unscoped => {
+            if !crate::verify::end_unscoped_children_until(
+                common,
+                rid,
+                lookup.pinned_state_root(),
+                dl,
+            ) {
+                push_pending_item(pending_out, "verify_dir", "unscoped_children_running");
+                return;
+            }
+        }
     }
 
     if let Err(e) =
