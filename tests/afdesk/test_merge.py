@@ -22,6 +22,7 @@ from afdesk import harness, session_driver
 PR_URL = "https://github.com/example/repo/pull/42"
 MOVED_SHA = "0123456789abcdef0123456789abcdef01234567"
 RUN_ID = "0192f3a4-5b6c-7000-8000-000000000001"
+OTHER_BRANCH = 'release/"candidate"'
 
 
 def _board(repo, run_id: str, af: Path, state: Path, home: Path) -> dict:
@@ -258,9 +259,11 @@ def _create_fake_gh(bin_dir: Path, head: str) -> Path:
     fake_gh.write_text(
         "#!/bin/sh\n"
         f"exec {shlex.quote(sys.executable)} - {shlex.quote(str(state))} \"$@\" <<'PY'\n"
-        """import json
+        f"OTHER_BRANCH = {OTHER_BRANCH!r}\n"
+        r"""import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -272,13 +275,58 @@ pr = json.loads(path.read_text(encoding="utf-8"))
 if args[:1] == ["api"]:
     pr.setdefault("preflights", []).append(args)
     path.write_text(json.dumps(pr), encoding="utf-8")
-    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or "mergeQueue" not in args[5]:
+    if args[1:5] != ["--hostname", "github.com", "graphql", "-f"] or args[6:10] != ["-f", "owner=example", "-f", "repo=repo"]:
         sys.exit("unexpected merge queue preflight")
     mode = os.environ.get("GH_QUEUE_MODE")
-    if mode == "unavailable":
-        sys.exit("queue status unavailable")
-    queue = {"id": "test-queue"} if mode == "required" else None
-    print(json.dumps({"data": {"repository": {"pullRequest": {"mergeQueue": queue}}}}))
+    branches = ["main", "invalid branch" if mode == "invalid_branch" else OTHER_BRANCH]
+    if mode == "multiple_batches":
+        branches += [f"topic/{i:02}" for i in range(25)]
+    query = args[5]
+    if 'refs(refPrefix:"refs/heads/",first:100)' in query and len(args) == 10:
+        if mode == "unavailable":
+            sys.exit("queue status unavailable")
+        repo = {"refs": {
+            "totalCount": {"partial": 3, "truncated": 101}.get(mode, len(branches)),
+            "pageInfo": {"hasNextPage": mode == "truncated"},
+            "nodes": [{"name": branch, "prefix": "refs/heads/"} for branch in branches],
+        }}
+    elif "pullRequest(number:$number)" in query and args[10:] == ["-F", "number=42"]:
+        if mode == "unavailable":
+            sys.exit("queue status unavailable")
+        repo = {"pullRequest": {
+            "baseRefName": "new-base" if mode == "new_base" else "main",
+            "mergeQueue": {"id": "test-queue"} if mode == "required" else None,
+        }}
+    elif "mergeQueue(branch:" in query and len(args) == 10:
+        aliases = re.findall(r'(q\d+):mergeQueue\(branch:("(?:[^"\\]|\\.)*")\)\{id\}', query)
+        if not aliases:
+            sys.exit("missing merge queue aliases")
+        repo = {}
+        for alias, literal in aliases:
+            branch = json.loads(literal)
+            if branch not in branches:
+                sys.exit("unexpected branch")
+            repo[alias] = {"id": "test-queue"} if mode == "other_required" and branch == OTHER_BRANCH else None
+        if mode == "timeout":
+            time.sleep(45)
+        if mode == "missing_alias":
+            repo.pop(aliases[-1][0])
+        if mode == "unexpected_alias":
+            repo["q2"] = {"id": "test-queue"}
+        if mode == "malformed":
+            print('{"data":')
+            sys.exit(0)
+        if mode == "duplicate_alias":
+            print('{"data":{"repository":{"q0":{"id":"test-queue"},"q0":null,"q1":null}}}')
+            sys.exit(0)
+        if mode == "oversize":
+            print(" " * (2 * 1024 * 1024))
+    else:
+        sys.exit("unexpected preflight query")
+    response = {"data": {"repository": repo}}
+    if mode == "graphql_errors":
+        response["errors"] = [{"message": "partial result"}]
+    print(json.dumps(response))
     sys.exit(0)
 
 pr["calls"].append(args)
@@ -343,12 +391,31 @@ def _view_call() -> list[str]:
     return ["pr", "view", PR_URL, "--json", "state,headRefOid"]
 
 
-def _queue_call() -> list[str]:
-    return [
+def _graphql_call(selection: str, *, pr: bool = False) -> list[str]:
+    variables = "$owner:String!,$repo:String!"
+    if pr:
+        variables += ",$number:Int!"
+    args = [
         "api", "--hostname", "github.com", "graphql", "-f",
-        "query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){mergeQueue{id}}}}",
-        "-f", "owner=example", "-f", "repo=repo", "-F", "number=42",
+        f"query=query({variables}){{repository(owner:$owner,name:$repo){{{selection}}}}}",
+        "-f", "owner=example", "-f", "repo=repo",
     ]
+    return args + ["-F", "number=42"] if pr else args
+
+
+def _inventory_call() -> list[str]:
+    return _graphql_call('refs(refPrefix:"refs/heads/",first:100){totalCount pageInfo{hasNextPage} nodes{name prefix}}')
+
+
+def _branch_queues_call(*branches: str) -> list[str]:
+    return _graphql_call(" ".join(
+        f"q{i}:mergeQueue(branch:{json.dumps(branch)}){{id}}"
+        for i, branch in enumerate(branches)
+    ))
+
+
+def _queue_call() -> list[str]:
+    return _graphql_call("pullRequest(number:$number){baseRefName mergeQueue{id}}", pr=True)
 
 
 def test_merge_help(tmp_path: Path):
@@ -438,6 +505,7 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
     env = {
         "PATH": f"{gh_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "AF_HUMAN_SURFACE": "1",
+        "GH_QUEUE_MODE": "multiple_batches",
     }
     res = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
@@ -457,7 +525,12 @@ def test_merge_passes_match_head_commit(tmp_path: Path):
         "state": "MERGED",
         "headRefOid": done_sha,
         "calls": [_merge_call(done_sha), _view_call()],
-        "preflights": [_queue_call()],
+        "preflights": [
+            _inventory_call(),
+            _branch_queues_call("main", OTHER_BRANCH, *(f"topic/{i:02}" for i in range(23))),
+            _branch_queues_call("topic/23", "topic/24"),
+            _queue_call(),
+        ],
     }
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
     again = harness.run_af_env(
@@ -597,17 +670,36 @@ def test_merge_refuses_head_moved_between_query_and_merge(tmp_path: Path):
         "state": "OPEN",
         "headRefOid": MOVED_SHA,
         "calls": [_view_call(), _merge_call(done_sha)],
-        "preflights": [_queue_call()],
+        "preflights": [_inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _queue_call()],
     }
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 
-@pytest.mark.parametrize(("mode", "exit_code"), [("required", 2), ("unavailable", 1)])
-def test_merge_requires_verified_direct_branch(tmp_path: Path, mode: str, exit_code: int):
+@pytest.mark.parametrize(("mode", "exit_code", "preflight_count"), [
+    ("required", 2, 3),
+    ("other_required", 2, 2),
+    ("unavailable", 1, 1),
+    ("partial", 1, 1),
+    ("truncated", 1, 1),
+    ("invalid_branch", 1, 1),
+    ("timeout", 1, 2),
+    ("missing_alias", 1, 2),
+    ("unexpected_alias", 1, 2),
+    ("duplicate_alias", 1, 2),
+    ("malformed", 1, 2),
+    ("graphql_errors", 1, 1),
+    ("oversize", 1, 2),
+    ("new_base", 1, 3),
+])
+def test_merge_requires_verified_direct_branch(
+    tmp_path: Path, mode: str, exit_code: int, preflight_count: int,
+):
     repo, run, done_sha, af, state, home = _setup_repo_and_run(tmp_path)
     _publish_pr(repo, run, done_sha, af, state, home, tmp_path)
     gh_dir = tmp_path / "gh-bin"
     pr = _create_fake_gh(gh_dir, done_sha)
+    ledger = repo.path / ".git" / "agent-flow" / "control.jsonl"
+    before = ledger.read_bytes()
     result = harness.run_af_env(
         ["merge", "--run", run.run_id, "--expect", done_sha],
         env={
@@ -616,10 +708,16 @@ def test_merge_requires_verified_direct_branch(tmp_path: Path, mode: str, exit_c
             "GH_QUEUE_MODE": mode,
         },
         cwd=repo.path, binary=af, state_root=state, home=home,
+        timeout=30,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     assert "merge queue" in result.stderr
-    assert _read_pr(pr) == {"state": "OPEN", "headRefOid": done_sha, "calls": [], "preflights": [_queue_call()]}
+    preflights = [_inventory_call(), _branch_queues_call("main", OTHER_BRANCH), _queue_call()]
+    assert _read_pr(pr) == {
+        "state": "OPEN", "headRefOid": done_sha, "calls": [],
+        "preflights": preflights[:preflight_count],
+    }
+    assert ledger.read_bytes() == before
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=False)
 
 
@@ -822,7 +920,9 @@ def test_observed_records_only_matching_sha(tmp_path: Path):
         "sha": done_sha,
         "observed": True,
     }
-    assert _read_pr(pr)["calls"] == [_view_call()] * 3
+    assert _read_pr(pr) == {
+        "state": "MERGED", "headRefOid": done_sha, "calls": [_view_call()] * 3,
+    }
     _assert_pr_state(repo, run.run_id, done_sha, af, state, home, merged=True)
 
 

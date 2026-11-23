@@ -1,9 +1,11 @@
 //! `af publish --run <id> [--base <branch>] [--draft]` — K20 PR publisher
 //! (CONTRACTS.md §3.8, §2.2 `pr.opened`, Design Change #62).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -325,22 +327,68 @@ fn ssh_option_with_value(word: &str) -> Option<(usize, u8)> {
     Some((index + 1, flags[index]))
 }
 
-fn expand_ssh_config_home(value: &str) -> Option<OsString> {
+fn isolated_git(git_bin: &Path, leader: &Path) -> Command {
+    let mut cmd = Command::new(git_bin);
+    cmd.env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(["--no-pager", "--git-dir=/dev/null"])
+        .current_dir(leader);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+fn git_shell_home_prefix(git_bin: &Path, leader: &Path, home: Option<&OsStr>) -> Option<OsString> {
+    let mut git = isolated_git(git_bin, leader);
+    git.args(["var", "GIT_SHELL_PATH"]);
+    let out = run_cmd_bounded(git, Duration::from_secs(10)).ok()?;
+    let shell = Path::new(OsStr::from_bytes(out.stdout.strip_suffix(b"\n")?));
+    if !out.success() || !shell.is_absolute() {
+        return None;
+    }
+    let mut cmd = Command::new(shell);
+    cmd.env_clear()
+        .args(["-c", "printf '%s' ~/"])
+        .current_dir(leader);
+    if let Some(home) = home {
+        cmd.env("HOME", home);
+    }
+    let out = run_cmd_bounded(cmd, Duration::from_secs(10)).ok()?;
+    out.success()
+        .then(|| OsStr::from_bytes(&out.stdout).to_owned())
+}
+
+fn expand_ssh_config_home(git_bin: &Path, leader: &Path, value: &str) -> Option<OsString> {
     let (login, suffix) = value.strip_prefix('~')?.split_once('/')?;
     let mut path = if login.is_empty() {
-        std::env::var_os("HOME")?
+        let home = std::env::var_os("HOME");
+        match home {
+            Some(mut home) if !home.is_empty() => {
+                home.push("/");
+                home
+            }
+            _ => git_shell_home_prefix(git_bin, leader, home.as_deref())?,
+        }
     } else {
         let Some(home) = af_sandbox::supervise::named_user_home(login) else {
             return Some(value.into());
         };
-        home.into_os_string()
+        let mut home = home.into_os_string();
+        home.push("/");
+        home
     };
-    path.push("/");
     path.push(suffix);
     Some(path)
 }
 
-fn add_ssh_probe_options(cmd: &mut Command, options: &[(String, bool)]) -> Option<()> {
+fn add_ssh_probe_options(
+    cmd: &mut Command,
+    options: &[(String, bool)],
+    git_bin: &Path,
+    leader: &Path,
+) -> Option<()> {
     let mut options = options.iter();
     let mut destination_seen = false;
     while let Some((word, _)) = options.next() {
@@ -368,7 +416,7 @@ fn add_ssh_probe_options(cmd: &mut Command, options: &[(String, bool)]) -> Optio
         if separate_value {
             let (value, home_prefix) = options.next()?;
             if option == b'F' && *home_prefix {
-                cmd.arg(expand_ssh_config_home(value)?);
+                cmd.arg(expand_ssh_config_home(git_bin, leader, value)?);
             } else {
                 cmd.arg(value);
             }
@@ -417,7 +465,7 @@ fn ssh_command_for_alias(git_bin: &Path, ssh_bin: &Path, leader: &Path) -> Optio
         let ((executable, _), options) = words.split_first()?;
         let mut cmd = Command::new(configured_ssh_executable(Path::new(executable), leader)?);
         cmd.arg("-G");
-        add_ssh_probe_options(&mut cmd, options)?;
+        add_ssh_probe_options(&mut cmd, options, git_bin, leader)?;
         return Some(cmd);
     }
     let executable = match std::env::var_os("GIT_SSH") {
@@ -464,28 +512,326 @@ fn resolve_github_ssh_alias(
         .then_some(slug)
 }
 
-fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &std::ffi::OsStr) -> bool {
-    let mut check = Command::new(git_bin);
-    check
+fn safe_directory_matches(git_bin: &Path, leader: &Path, target: &Path) -> Option<bool> {
+    let entries = direct_git_trust_config(git_bin, leader)?;
+    if entries.is_empty() {
+        return Some(false);
+    }
+    let version = git_version(git_bin, leader)?;
+    let normalized_target = git_path_key(target)?;
+    let target_spelling_is_supported =
+        version >= (2, 47, 0) || target.as_os_str() == normalized_target.as_os_str();
+    let bytes = entries.strip_suffix(b"\0")?;
+    let mut trusted = false;
+    for entry in bytes.split(|&byte| byte == 0) {
+        let (key, value) = match entry.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (&entry[..index], &entry[index + 1..]),
+            None => (entry, &[][..]),
+        };
+        if key != b"safe.directory" {
+            trusted = false;
+            continue;
+        }
+        match value {
+            b"" => trusted = false,
+            b"*" => trusted = true,
+            _ => {
+                let value = OsStr::from_bytes(value);
+                let expanded;
+                let path = if value.as_bytes().starts_with(b"~")
+                    || value.as_bytes().starts_with(b"%(prefix)/")
+                {
+                    expanded = expand_git_config_path(git_bin, leader, value)?;
+                    expanded.as_os_str()
+                } else {
+                    value
+                };
+                if target_spelling_is_supported {
+                    trusted |= if path == "." {
+                        version >= (2, 47, 0)
+                            && git_path_key(leader).as_deref() == Some(&normalized_target)
+                    } else {
+                        safe_directory_path_matches(Path::new(path), &normalized_target, version)
+                    };
+                }
+            }
+        }
+    }
+    Some(trusted)
+}
+
+fn direct_git_trust_config(git_bin: &Path, leader: &Path) -> Option<Vec<u8>> {
+    let mut entries = Vec::new();
+    let mut query = |mut cmd: Command| -> Option<()> {
+        cmd.args([
+            "--no-includes",
+            "--null",
+            "--get-regexp",
+            r"^(safe\.directory|include\.path|includeif\..*\.path)$",
+        ]);
+        let out = run_cmd_bounded(cmd, Duration::from_secs(10)).ok()?;
+        match out.exit_code {
+            Some(0) if out.stdout.ends_with(b"\0") => entries.extend(out.stdout),
+            Some(1) => {}
+            _ => return None,
+        }
+        Some(())
+    };
+
+    let system_disabled = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| {
+        !matches!(
+            value.to_ascii_lowercase().as_encoded_bytes(),
+            b"" | b"0" | b"false" | b"no" | b"off"
+        )
+    });
+    if !system_disabled {
+        let mut system = isolated_git(git_bin, leader);
+        system
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["config", "--system"]);
+        match std::env::var_os("GIT_CONFIG_SYSTEM") {
+            Some(path) => system.env("GIT_CONFIG_SYSTEM", path),
+            None => system.env_remove("GIT_CONFIG_SYSTEM"),
+        };
+        query(system)?;
+    }
+    for path in direct_git_global_files() {
+        if path == Path::new("/dev/null") {
+            continue;
+        }
+        match leader.join(&path).metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() => {}
+            _ => return None,
+        }
+        let mut global = isolated_git(git_bin, leader);
+        global.args(["config", "--file"]).arg(path);
+        query(global)?;
+    }
+    if std::env::var_os("GIT_CONFIG_COUNT").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+    {
+        let mut command = Command::new(git_bin);
+        command
+            .args(["--no-pager", "--git-dir=/dev/null", "config"])
+            .current_dir(leader)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TRACE", "0")
+            .env("GIT_TRACE2", "0")
+            .env("GIT_TRACE2_EVENT", "0")
+            .env("GIT_TRACE2_PERF", "0")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE");
+        query(command)?;
+    }
+    Some(entries)
+}
+
+fn direct_git_global_files() -> Vec<PathBuf> {
+    if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        return vec![PathBuf::from(path)];
+    }
+    let home = std::env::var_os("HOME");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty());
+    let xdg = xdg.map(PathBuf::from).or_else(|| {
+        let mut path = home.clone()?;
+        path.push("/.config");
+        Some(PathBuf::from(path))
+    });
+    let user = home.map(|mut path| {
+        path.push("/.gitconfig");
+        PathBuf::from(path)
+    });
+    xdg.map(|dir| dir.join("git/config"))
+        .into_iter()
+        .chain(user)
+        .collect()
+}
+
+fn git_version(git_bin: &Path, leader: &Path) -> Option<(u32, u32, u32)> {
+    let mut git = isolated_git(git_bin, leader);
+    git.arg("--version");
+    let out = run_cmd_bounded(git, Duration::from_secs(10)).ok()?;
+    out.success().then_some(())?;
+    let mut parts = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .strip_prefix("git version ")?
+        .split_ascii_whitespace()
+        .next()?
+        .split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn expand_git_config_path(git_bin: &Path, leader: &Path, value: &OsStr) -> Option<OsString> {
+    let mut git = isolated_git(git_bin, leader);
+    git.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "af.probepath")
+        .env("GIT_CONFIG_VALUE_0", value)
         .args([
-            "--git-dir=/dev/null",
-            "ls-remote",
-            "--quiet",
-            "--upload-pack=git-receive-pack --advertise-refs",
-            "--",
-        ])
-        .arg(target)
-        .arg("HEAD")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .current_dir(leader);
-    run_cmd_bounded(check, Duration::from_secs(10)).is_ok_and(|out| out.success())
+            "config",
+            "--no-includes",
+            "--null",
+            "--type=path",
+            "--get",
+            "af.probepath",
+        ]);
+    if let Some(home) = std::env::var_os("HOME") {
+        git.env("HOME", home);
+    }
+    let out = run_cmd_bounded(git, Duration::from_secs(10)).ok()?;
+    out.success().then_some(())?;
+    Some(OsStr::from_bytes(out.stdout.strip_suffix(b"\0")?).to_owned())
+}
+
+fn safe_directory_path_matches(path: &Path, target: &Path, version: (u32, u32, u32)) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let wildcard = Some(OsStr::new("*"));
+    let normalized = git_path_key(path).or_else(|| {
+        if !path.as_os_str().as_bytes().ends_with(b"/*")
+            || !path
+                .symlink_metadata()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        Some(git_path_key(path.parent()?)?.join("*"))
+    });
+    normalized.is_some_and(|normalized| {
+        if version < (2, 47, 0) && path.as_os_str() != normalized.as_os_str() {
+            return false;
+        }
+        if normalized.file_name() == wildcard && version >= (2, 45, 3) {
+            normalized
+                .parent()
+                .is_some_and(|base| target != base && target.starts_with(base))
+        } else {
+            normalized == target
+        }
+    })
+}
+
+fn git_path_key(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok()?;
+    resolve_git_path_spelling(PathBuf::new(), path, &mut 0)
+}
+
+fn resolve_git_path_spelling(
+    mut base: PathBuf,
+    path: &Path,
+    symlinks: &mut usize,
+) -> Option<PathBuf> {
+    for component in path.components() {
+        match component {
+            Component::RootDir => base = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(name) => {
+                base.push(name);
+                if base.symlink_metadata().ok()?.is_symlink() {
+                    *symlinks += 1;
+                    if *symlinks > 32 {
+                        return None;
+                    }
+                    let link = base.read_link().ok()?;
+                    base.pop();
+                    base = resolve_git_path_spelling(base, &link, symlinks)?;
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(base)
+}
+
+fn local_git_path(git_bin: &Path, leader: &Path, target: &OsStr) -> Option<PathBuf> {
+    if let Some(url) = target.as_bytes().strip_prefix(b"file://") {
+        let path = decode_git_file_url_path(url)?;
+        return Some(PathBuf::from(OsString::from_vec(path)));
+    }
+    if target.as_bytes().starts_with(b"~") {
+        let expanded = expand_git_config_path(git_bin, leader, target)?;
+        return (!expanded.is_empty()).then(|| leader.join(expanded));
+    }
+    Some(leader.join(target))
+}
+
+fn decode_git_file_url_path(mut url: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(url.len());
+    while let Some((&byte, rest)) = url.split_first() {
+        if byte == b'%'
+            && let [high, low, tail @ ..] = rest
+            && let (Some(high), Some(low)) = (hex_nibble(*high), hex_nibble(*low))
+            && high | low != 0
+        {
+            decoded.push(high << 4 | low);
+            url = tail;
+        } else {
+            decoded.push(byte);
+            url = rest;
+        }
+    }
+    let start = decoded.iter().position(|&byte| byte == b'/')?;
+    decoded.drain(..start);
+    Some(decoded)
+}
+
+fn is_local_git_repo(git_bin: &Path, leader: &Path, target: &OsStr, owner: u32) -> bool {
+    let Some(target) = local_git_path(git_bin, leader, target) else {
+        return false;
+    };
+    let mut target = target.as_os_str().as_bytes();
+    while target.len() > 1
+        && let Some(trimmed) = target.strip_suffix(b"/")
+    {
+        target = trimmed;
+    }
+    let target = PathBuf::from(OsStr::from_bytes(target));
+    let mut dot_git = target.as_os_str().to_owned();
+    dot_git.push(".git");
+    let dot_git = PathBuf::from(dot_git);
+    let sudo_uid = (owner == 0)
+        .then(|| std::env::var("SUDO_UID").ok()?.parse::<u32>().ok())
+        .flatten();
+    let owned = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|meta| meta.uid() == owner || Some(meta.uid()) == sudo_uid)
+    };
+    for candidate in [target.join(".git"), target, dot_git.join(".git"), dot_git] {
+        let Ok(meta) = candidate.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() && !meta.is_file() {
+            continue;
+        }
+        let mut probe = isolated_git(git_bin, leader);
+        probe
+            .args(["rev-parse", "--resolve-git-dir"])
+            .arg(&candidate);
+        let Ok(out) = run_cmd_bounded(probe, Duration::from_secs(10)) else {
+            return false;
+        };
+        if out.success()
+            && let Some(git_dir) = out.stdout.strip_suffix(b"\n")
+        {
+            let git_dir = Path::new(OsStr::from_bytes(git_dir));
+            return (owned(&candidate) && git_dir.canonicalize().is_ok_and(|path| owned(&path)))
+                || safe_directory_matches(git_bin, leader, &candidate) == Some(true);
+        }
+        if meta.is_file() || out.timed_out {
+            return false;
+        }
+    }
+    false
 }
 
 fn validate_origin_transport(git_bin: &Path, leader: &Path) -> Result<(), (String, u8)> {
@@ -553,13 +899,13 @@ fn resolve_origin_push_slug(
         Err(("publish: origin remote has no push URL".to_owned(), 1))
     } else if let Some(slug) = parse_github_repo_slug(first) {
         Ok(Some(slug))
-    } else if let Some(file_url) = first.strip_prefix("file://") {
-        let has_path = file_url.contains('/')
-            || file_url
-                .as_bytes()
-                .windows(3)
-                .any(|escape| escape.eq_ignore_ascii_case(b"%2f"));
-        if has_path && is_local_git_repo(git_bin, leader, std::ffi::OsStr::new(first)) {
+    } else if first.starts_with("file://") {
+        if is_local_git_repo(
+            git_bin,
+            leader,
+            OsStr::new(first),
+            rustix::process::geteuid().as_raw(),
+        ) {
             Ok(None)
         } else {
             Err((
@@ -577,12 +923,12 @@ fn resolve_origin_push_slug(
                 )
             })
     } else {
-        let local_path = if first.starts_with('~') {
-            PathBuf::from(first)
-        } else {
-            leader.join(first)
-        };
-        if is_local_git_repo(git_bin, leader, local_path.as_os_str()) {
+        if is_local_git_repo(
+            git_bin,
+            leader,
+            OsStr::new(first),
+            rustix::process::geteuid().as_raw(),
+        ) {
             Ok(None)
         } else {
             Err((
@@ -1532,22 +1878,36 @@ mod tests {
 
     #[test]
     fn resolve_origin_push_slug_preserves_home_relative_push_path() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("af-pub-home-{}", std::process::id()));
+        const FIXTURE: &str = "AF_PUBLISH_LOCAL_HOME_FIXTURE";
+        let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("af-pub-home-{}", std::process::id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "publish::tests::resolve_origin_push_slug_preserves_home_relative_push_path",
+                ])
+                .env_clear()
+                .env(FIXTURE, &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", dir.join("home"))
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        };
         let leader = dir.join("repo");
         let bare = dir.join("home/bare.git");
         std::fs::create_dir_all(&leader).unwrap();
         std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
-        let git_bin = dir.join("git");
-        std::fs::write(
-            &git_bin,
-            "#!/bin/sh\nexport HOME=\"${0%/*}/home\"\nif [ \"$1\" = --git-dir=/dev/null ] && [ \"$6\" = \"~$(id -un)\" ]; then\n    set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$HOME\" \"$7\"\nfi\nexec git \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&git_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git_bin = Path::new("git");
         let git = |args: &[&str]| {
-            let out = Command::new(&git_bin)
+            let out = Command::new(git_bin)
                 .args(args)
                 .current_dir(&leader)
                 .output()
@@ -1558,7 +1918,7 @@ mod tests {
         git(&["init", "--bare", "-q", bare.to_str().unwrap()]);
         git(&["remote", "add", "origin", "./unused-fetch.git"]);
         git(&["remote", "set-url", "--push", "origin", "~/bare.git"]);
-        let resolve = || resolve_origin_push_slug(&git_bin, Path::new("/dev/null"), &leader);
+        let resolve = || resolve_origin_push_slug(git_bin, Path::new("/dev/null"), &leader);
         assert_eq!(resolve(), Ok(None));
 
         let user = Command::new("id").arg("-un").output().unwrap();
@@ -1570,10 +1930,12 @@ mod tests {
             "-q",
             bare.parent().unwrap().to_str().unwrap(),
         ]);
-        for path in ["~", &format!("~{login}")] {
-            git(&["remote", "set-url", "--push", "origin", path]);
-            assert_eq!(resolve(), Ok(None), "{path}");
-        }
+        git(&["remote", "set-url", "--push", "origin", "~"]);
+        assert_eq!(resolve(), Ok(None));
+        assert_eq!(
+            local_git_path(git_bin, &leader, OsStr::new(&format!("~{login}"))),
+            af_sandbox::supervise::named_user_home(login),
+        );
         let named = format!(
             "~{login}/{}{}",
             "../".repeat(32),
@@ -1589,6 +1951,167 @@ mod tests {
         assert_eq!(code, 1);
         assert!(why.contains("not a local Git repository"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn local_probe_checks_protected_safe_directory_without_transport_config() {
+        const FIXTURE: &str = "AF_PUBLISH_LOCAL_CONFIG_FIXTURE";
+        let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("af-pub-local-config-{}", std::process::id()));
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "publish::tests::local_probe_checks_protected_safe_directory_without_transport_config"])
+                .env_clear()
+                .env(FIXTURE, &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &dir)
+                .env("GIT_CONFIG_GLOBAL", dir.join("global.cfg"))
+                .env("GIT_CONFIG_SYSTEM", dir.join("system.cfg"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_bin = Path::new("git");
+        for repo in ["target.git", "other.git"] {
+            let init = Command::new(git_bin)
+                .args(["init", "--bare", "-q", repo])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+        }
+        let target = dir.join("target.git");
+        let other = dir.join("other.git");
+        let config = target.join("config");
+        std::fs::write(dir.join("ignored.cfg"), "invalid syntax!\n").unwrap();
+        let base = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{base}\n[safe]\n directory = *\n[include]\n path = ../ignored.cfg\n"),
+        )
+        .unwrap();
+        let foreign_owner = u32::MAX - 1;
+        let shared =
+            |path: &Path| is_local_git_repo(git_bin, &dir, path.as_os_str(), foreign_owner);
+        assert!(is_local_git_repo(
+            git_bin,
+            &dir,
+            target.as_os_str(),
+            rustix::process::geteuid().as_raw()
+        ));
+        assert!(!shared(&target));
+        std::fs::write(
+            dir.join("system.cfg"),
+            "[include]\n path = ignored.cfg\n[safe]\n directory = *\n",
+        )
+        .unwrap();
+        let global = dir.join("global.cfg");
+        std::fs::write(
+            &global,
+            "[include]\n path = ignored.cfg\n[safe]\n directory\n directory = ~/target.git\n[url \"ext::fixture-helper\"]\n insteadOf = ./missing.git\n",
+        )
+        .unwrap();
+        assert!(shared(&target));
+        assert!(!shared(&other));
+        assert!(!shared(Path::new("./missing.git")));
+        assert!(shared(Path::new(&format!(
+            "file://localhost{}",
+            target.display()
+        ))));
+        std::fs::write(dir.join("reset.cfg"), "[safe]\n directory =\n").unwrap();
+        std::fs::write(&global, "[include]\n path = reset.cfg\n").unwrap();
+        assert!(!shared(&target));
+        let pattern = dir.join("fixtures");
+        std::fs::create_dir_all(&pattern).unwrap();
+        let child = pattern.join("child.git");
+        std::fs::rename(&target, &child).unwrap();
+        std::fs::write(
+            &global,
+            format!(
+                "[safe]\n directory =\n directory = {}/*/\n",
+                pattern.display()
+            ),
+        )
+        .unwrap();
+        assert!(!shared(&child));
+        std::fs::write(
+            &global,
+            format!(
+                "[safe]\n directory =\n directory = {}\n directory = ~invalid r15 login/unused\n",
+                child.display(),
+            ),
+        )
+        .unwrap();
+        assert!(!shared(&child));
+        std::fs::write(
+            &global,
+            format!(
+                "[safe]\n directory =\n directory = {}/*\n",
+                pattern.display()
+            ),
+        )
+        .unwrap();
+        let version = git_version(git_bin, &dir).unwrap();
+        assert_eq!(shared(&child), version >= (2, 45, 3));
+        std::os::unix::fs::symlink(&other, pattern.join("*")).unwrap();
+        assert!(!shared(&child));
+        assert_eq!(shared(&other), version >= (2, 47, 0));
+        std::fs::write(
+            &global,
+            format!(
+                "[safe]\n directory =\n directory = {}/CHILD.GIT\n",
+                pattern.display()
+            ),
+        )
+        .unwrap();
+        assert!(!shared(&child));
+        let pointer = dir.join("pointer");
+        std::fs::write(&pointer, "gitdir: other.git\n").unwrap();
+        assert!(is_local_git_repo(
+            git_bin,
+            &dir,
+            OsStr::new("pointer///"),
+            rustix::process::geteuid().as_raw(),
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_config_home_matches_the_shell_without_home() {
+        const FIXTURE: &str = "AF_PUBLISH_SSH_HOME_FIXTURE";
+        if std::env::var_os(FIXTURE).is_some() {
+            let expected = Command::new("/bin/sh")
+                .args(["-c", "printf '%s' ~/disposable-r15-config"])
+                .output()
+                .unwrap();
+            assert!(expected.status.success());
+            let actual =
+                expand_ssh_config_home(Path::new("git"), Path::new("."), "~/disposable-r15-config");
+            assert!(actual.is_some_and(|path| path.as_encoded_bytes() == expected.stdout));
+            return;
+        }
+        for home in [None, Some("")] {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            test.args([
+                "--exact",
+                "publish::tests::ssh_config_home_matches_the_shell_without_home",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env(FIXTURE, "1");
+            if let Some(home) = home {
+                test.env("HOME", home);
+            }
+            assert!(test.output().unwrap().status.success(), "HOME={home:?}");
+        }
     }
 
     #[test]
