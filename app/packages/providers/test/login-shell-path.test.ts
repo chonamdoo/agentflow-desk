@@ -1,5 +1,5 @@
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -103,11 +103,83 @@ describe.runIf(process.platform !== "win32")("readLoginShellPath", () => {
     expect(value).toBe("/from/shell/bin:/usr/bin:/bin");
   });
 
+  it("spawns the login shell with cwd set to homedir()", async () => {
+    const cwdFile = join(mkdtempSync(join(tmpdir(), "codeden-cwd-")), "cwd.txt");
+    const shell = fakeShell(
+      `pwd > "${cwdFile}"\nPATH=/from/shell/bin:/usr/bin:/bin\nexport PATH\neval "$4"`,
+    );
+    await readLoginShellPath({ env: { SHELL: shell, PATH: MINIMAL } });
+    const recordedCwd = readFileSync(cwdFile, "utf8").trim();
+    expect(recordedCwd).toBe(homedir());
+  });
+
+  it("skips spawning a shell on startup when CODEDEN_LOGIN_SHELL_APPLIED is 1 and allows subsequent refresh", async () => {
+    const counterFile = join(mkdtempSync(join(tmpdir(), "codeden-counter-")), "counter.txt");
+    const shell = fakeShell(
+      `echo "call" >> "${counterFile}"\nPATH=/from/shell/bin:/usr/bin:/bin\nexport PATH\neval "$4"`,
+    );
+    const env: NodeJS.ProcessEnv = {
+      SHELL: shell,
+      PATH: MINIMAL,
+      CODEDEN_LOGIN_SHELL_APPLIED: "1",
+    };
+    const addedOnStartup = await applyLoginShellPath({
+      platform: "darwin",
+      env,
+    });
+    expect(addedOnStartup).toEqual([]);
+    expect(existsSync(counterFile)).toBe(false);
+    expect(env.CODEDEN_LOGIN_SHELL_APPLIED).toBeUndefined();
+
+    const directPath = await readLoginShellPath({ env });
+    expect(directPath).toBe("/from/shell/bin:/usr/bin:/bin");
+    expect(existsSync(counterFile)).toBe(true);
+    expect(readFileSync(counterFile, "utf8").trim().split("\n").length).toBe(1);
+  });
+
   it("gives up on a shell that hangs, and on one that prints no PATH", async () => {
     const hangs = fakeShell("sleep 30");
     const started = Date.now();
     expect(await readLoginShellPath({ env: { SHELL: hangs }, timeoutMs: 300 })).toBeNull();
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(await readLoginShellPath({ env: { SHELL: fakeShell("exit 1") } })).toBeNull();
+  });
+
+  it("aborts a hanging login shell and kills its process group when signal aborts", async () => {
+    const pidFile = join(mkdtempSync(join(tmpdir(), "codeden-shell-abort-")), "pids.txt");
+    const hangs = fakeShell(
+      `sleep 30 &\nbg=$!\nprintf "%s\\n%s\\n" "$$" "$bg" > "${pidFile}"\nwait`,
+    );
+    const controller = new AbortController();
+    const started = Date.now();
+    const promise = readLoginShellPath({
+      env: { SHELL: hangs },
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    await vi.waitUntil(
+      () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().split("\n").length === 2,
+      {
+        timeout: 3_000,
+        interval: 20,
+      },
+    );
+    const pids = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+    controller.abort();
+    expect(await promise).toBeNull();
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const isPidAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitUntil(() => pids.every((pid) => !isPidAlive(pid)), {
+      timeout: 3_000,
+      interval: 20,
+    });
+    expect(pids.every((pid) => !isPidAlive(pid))).toBe(true);
   });
 });

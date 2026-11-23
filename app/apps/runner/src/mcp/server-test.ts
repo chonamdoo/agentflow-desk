@@ -69,8 +69,6 @@ class TailBuffer {
  */
 export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServerTestResult> {
   const started = performance.now();
-  // Before a stdio server is spawned: tells what it started from an earlier process's (`treeIn`).
-  const life = { startedAt: Date.now() };
   const elapsed = () => Math.round(performance.now() - started);
   const timeoutMs = opts.timeoutMs ?? MCP_TEST_DEFAULT_TIMEOUT_MS;
   const env = opts.env ?? childEnv();
@@ -119,7 +117,7 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
       await start();
       stage = "connect";
       if (stdio?.pid) {
-        opts.supervisor?.adopt({ pid: stdio.pid, label: "MCP server test", cwd });
+        opts.supervisor?.adopt({ pid: stdio.pid, label: "MCP server test", cwd }, stdio.life);
       }
     };
     const setVersion = transport.setProtocolVersion?.bind(transport);
@@ -154,8 +152,11 @@ export async function testMcpServer(opts: McpServerTestOptions): Promise<McpServ
   } catch (error) {
     return fail(error);
   } finally {
+    const life = stdio?.life;
     const stopTree =
-      opts.stopTree ?? ((pid: number) => killTreeAndOrphans(pid, life, { graceMs: 1_000 }));
+      opts.stopTree ??
+      ((pid: number) =>
+        life ? killTreeAndOrphans(pid, life, { graceMs: 1_000 }) : Promise.resolve());
     await stop(client, stdio?.pid ?? null, stopTree);
     if (stdio?.pid) opts.supervisor?.release(stdio.pid);
   }

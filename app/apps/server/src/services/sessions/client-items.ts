@@ -9,38 +9,41 @@ import { previewRecord } from "./preview";
 
 /** Finds the artifact behind a file path (`ArtifactService.artifactForPath`). */
 export interface ArtifactLookup {
-  artifactForPath(path: string): { id: string } | undefined;
+  artifactForPath(path: string): { id: string; name: string } | undefined;
 }
-
-const isPathImage = (a: Attachment) => a.type === "image" && a.source.type === "path";
 
 /** The last segment of a path, whichever separator it uses. */
 const fileName = (path: string) => path.split(/[\\/]/).pop() || "image";
 
 /**
- * Input as the browser sees it. Image attachments are handed to providers as file paths and
- * providers echo that input back, so a user message can hold a path into the artifacts folder
- * (older transcripts stored it that way too). Such a path becomes its artifact, which the UI
- * loads from `/api/artifacts/:id`; any other image path keeps only its file name, so no
- * filesystem path reaches the browser. Pure apart from the lookup.
+ * Input as the browser sees it. Providers echo resolved paths back. A path into the artifacts
+ * folder becomes an artifact reference the UI can load from `/api/artifacts/:id`. Other
+ * image paths keep only the file name, and workspace file references keep their path.
  */
 export function clientInput(input: UserInput, artifacts: ArtifactLookup): UserInput {
-  if (!input.attachments.some(isPathImage)) return input;
   const attachments = input.attachments.map((a): Attachment => {
-    if (a.type !== "image" || a.source.type !== "path") return a;
+    if (a.type === "file") {
+      if (a.source?.type === "artifact" || a.source?.type === "base64") return a;
+      const artifact = artifacts.artifactForPath(a.path);
+      return artifact
+        ? { ...a, path: artifact.name, source: { type: "artifact", artifactId: artifact.id } }
+        : a;
+    }
+    if (a.source.type !== "path") return a;
     const artifact = artifacts.artifactForPath(a.source.path);
     if (artifact) return { ...a, source: { type: "artifact" as const, artifactId: artifact.id } };
     return { ...a, source: { type: "path" as const, path: fileName(a.source.path) } };
   });
-  return { ...input, attachments };
+  return attachments.some((a, i) => a !== input.attachments[i]) ? { ...input, attachments } : input;
 }
 
 /** An item record as served to the browser: large outputs previewed, attachments mapped. */
 export function clientItemRecord(record: ItemRecord, artifacts: ArtifactLookup): ItemRecord {
   const previewed = previewRecord(record);
   const { item } = previewed;
-  if (item.kind !== "user_message" || !item.input.attachments.some(isPathImage)) return previewed;
-  return { ...previewed, item: { ...item, input: clientInput(item.input, artifacts) } };
+  if (item.kind !== "user_message") return previewed;
+  const input = clientInput(item.input, artifacts);
+  return input === item.input ? previewed : { ...previewed, item: { ...item, input } };
 }
 
 /** A stored event as streamed to the browser: agent items carry mapped attachments too. */
@@ -55,9 +58,10 @@ export function clientEvent(event: RawEventEnvelope, artifacts: ArtifactLookup):
   const payload = event.payload as AgentEvent;
   if (!("item" in payload) || payload.item.kind !== "user_message") return event;
   const { item } = payload;
-  if (!item.input.attachments.some(isPathImage)) return event;
+  const input = clientInput(item.input, artifacts);
+  if (input === item.input) return event;
   return {
     ...event,
-    payload: { ...payload, item: { ...item, input: clientInput(item.input, artifacts) } },
+    payload: { ...payload, item: { ...item, input } },
   };
 }

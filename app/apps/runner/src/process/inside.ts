@@ -10,6 +10,9 @@ export interface ProcessRow {
   cwd: string | null;
   /** When the process started (ms since the epoch), where the platform reports it. */
   startedAt: number | null;
+  processInstance?: string;
+  windowsCreationTime?: string;
+  argv?: string[] | null;
 }
 
 /** Path form for comparing: forward slashes, no trailing slash, lowercase on Windows. */

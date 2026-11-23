@@ -96,7 +96,9 @@ export function startReadAloud(
     const sessionId = session.id;
     if (!allowed(sessionId)) return;
     // The turn that just finished is among the latest few.
-    const state = transcriptFromSnapshot(await client.getSessionSnapshot(sessionId, { turns: 3 }));
+    const state = transcriptFromSnapshot(
+      await client.getSessionSnapshot(sessionId, { turns: 3, countEarlier: false }),
+    );
     const turnId = latestCompletedRootTurn(state);
     const text = turnId ? finalAssistantText(state, turnId) : null;
     const s = settings();

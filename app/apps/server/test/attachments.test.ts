@@ -1,51 +1,34 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { ItemRecord, RawEventEnvelope, UserInput } from "@codeden/contracts";
+import { classifyRead } from "@codeden/providers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Database, openDatabase } from "../src/db/client";
-import { EventStore } from "../src/events/store";
-import { ArtifactService } from "../src/services/artifacts";
+import { type ArtifactService, MAX_ATTACHMENT_BYTES } from "../src/services/artifacts";
 import { clientEvent, clientInput, clientItemRecord } from "../src/services/sessions/client-items";
+import { type LauncherDeps, SessionLauncher } from "../src/services/sessions/launcher";
 import { sampleSession } from "./helpers";
-import { removeTree } from "./support/remove-tree";
+import {
+  createAttachmentFixture,
+  markdown,
+  owner,
+  PNG_B64,
+  pasted,
+  uploaded,
+} from "./support/attachments";
 
-const PNG_B64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
+let fixture: ReturnType<typeof createAttachmentFixture>;
 let dir: string;
 let artifactsDir: string;
-let database: Database;
-let store: EventStore;
 let artifacts: ArtifactService;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "codeden-attach-"));
-  artifactsDir = join(dir, "artifacts");
-  database = openDatabase(join(dir, "codeden.db"));
-  store = new EventStore(database.db);
-  store.append([{ type: "session.created", sessionId: "s1", payload: { session: sampleSession } }]);
-  artifacts = new ArtifactService(database.db, store, artifactsDir);
+  fixture = createAttachmentFixture();
+  ({ dir, artifactsDir, artifacts } = fixture);
 });
 
 afterEach(async () => {
-  database.close();
-  await removeTree(dir);
+  await fixture.close();
 });
-
-const pasted: UserInput = {
-  text: "look at this",
-  attachments: [
-    {
-      type: "image",
-      mediaType: "image/png",
-      name: "image.png",
-      source: { type: "base64", data: PNG_B64 },
-    },
-    { type: "file", path: "src/app.ts", name: "app.ts" },
-  ],
-};
-const owner = { sessionId: "s1", projectId: null };
 
 /** The input as the old code stored it: the image pointing at the artifact's absolute path. */
 function legacyInput(): { input: UserInput; artifactId: string; path: string } {
@@ -85,6 +68,98 @@ const record = (input: UserInput): ItemRecord => ({
 });
 
 describe("attachment externalize / resolve", () => {
+  it("stores uploaded Markdown in the session folder and preserves workspace mentions", () => {
+    const stored = artifacts.externalizeAttachments(uploaded, owner);
+    const [artifact] = artifacts.list({ sessionId: owner.sessionId });
+    if (!artifact) throw new Error("expected a stored artifact");
+    expect(artifact).toMatchObject({ kind: "file", name: "notes.md", mediaType: "text/markdown" });
+    expect(stored.attachments).toEqual([
+      {
+        type: "file",
+        name: "notes.md",
+        path: "notes.md",
+        mediaType: "text/markdown",
+        source: { type: "artifact", artifactId: artifact.id },
+      },
+      uploaded.attachments[1],
+    ]);
+    expect(artifacts.externalizeAttachments(stored, owner)).toBe(stored);
+
+    const resolved = artifacts.resolveAttachments(stored);
+    const path = artifacts.filePath(artifact);
+    expect(dirname(path)).toBe(artifacts.sessionDir(owner.sessionId));
+    expect(readFileSync(path, "utf8")).toBe(markdown);
+    expect(resolved.attachments[0]).toEqual({
+      ...stored.attachments[0],
+      path,
+      source: { type: "path", path },
+    });
+    expect(resolved.attachments[1]).toBe(uploaded.attachments[1]);
+
+    const item = record(resolved).item;
+    const event: RawEventEnvelope = {
+      seq: 1,
+      sessionId: "s1",
+      type: "agent.item.completed",
+      ts: "2026-11-08T10:00:00.000Z",
+      payload: { type: "item.completed", threadId: "t1", turnId: "u1", item },
+    };
+    expect(clientItemRecord(record(resolved), artifacts)).toEqual(record(stored));
+    expect(clientEvent(event, artifacts).payload).toEqual({
+      type: "item.completed",
+      threadId: "t1",
+      turnId: "u1",
+      item: record(stored).item,
+    });
+  });
+
+  it("moves a shared upload into the session's readable folder when retrying a start", () => {
+    const shared = artifacts.externalizeAttachments(uploaded, { ...owner, sessionId: null });
+    const stored = artifacts.externalizeAttachments(shared, owner);
+    const resolved = artifacts.resolveAttachments(stored);
+    const path = resolved.attachments[0];
+    if (path?.type !== "file") throw new Error("expected uploaded file");
+    expect(dirname(path.path)).toBe(artifacts.sessionDir(owner.sessionId));
+    expect(readFileSync(path.path, "utf8")).toBe(markdown);
+  });
+
+  it("rejects oversized files before storing any upload in the same message", () => {
+    const tooBig = {
+      type: "file",
+      path: "large.md",
+      source: { type: "base64", data: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString("base64") },
+    } as const;
+    expect(() =>
+      artifacts.externalizeAttachments(
+        { ...uploaded, attachments: [...uploaded.attachments, tooBig] },
+        owner,
+      ),
+    ).toThrow("Attachment is larger than 20 MB");
+    expect(artifacts.list({ sessionId: owner.sessionId })).toEqual([]);
+  });
+
+  it("lets the read-only orchestrator read its own upload with launcher session options", () => {
+    const launcher = new SessionLauncher({
+      runner: { mcpProxyUrl: () => null },
+      home: dir,
+      artifacts,
+    } as unknown as LauncherDeps);
+    const options = launcher.sessionOptions({
+      ...sampleSession,
+      role: "orchestrator",
+      projectId: null,
+      cwd: join(dir, "orchestrator"),
+    });
+    const stored = artifacts.externalizeAttachments(uploaded, owner);
+    const file = artifacts.resolveAttachments(stored).attachments[0];
+    if (file?.type !== "file") throw new Error("expected uploaded file");
+    expect(options.readOnly).toBe(true);
+    expect(options.artifactsDir).toBe(dirname(file.path));
+    expect(classifyRead(file.path, options)).toEqual({ risky: false });
+    expect(classifyRead(join(dir, "artifacts", "other", "private.md"), options).risky).toBe(true);
+    expect(options.systemPrompt).toContain("You may read files attached to your conversation");
+  });
+
   it("stores pasted images as artifact references, never as a path or inline data", () => {
     const stored = artifacts.externalizeAttachments(pasted, owner);
     const image = stored.attachments[0];

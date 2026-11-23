@@ -1,14 +1,12 @@
 import { errorMessage } from "../services/errors";
 import { AfAttachLoop, type AfAttachLoopDeps } from "./attach-loop";
-import { createAfInvoker } from "./invoke";
 import { ProjectionDb } from "./projection-db";
 import { Projector } from "./projector";
 
 export function createAfRuntime(
-  options: Omit<AfAttachLoopDeps, "invoker" | "db"> & { home: string; userHome: string },
+  options: Omit<AfAttachLoopDeps, "db"> & { home: string; userHome: string },
 ) {
-  const { home, userHome, log, ...workerDeps } = options;
-  const invoker = createAfInvoker({ home, userHome });
+  const { home, userHome, invoker, log, ...workerDeps } = options;
   const projectionDb = ProjectionDb.forHome(home);
   const shutdown = new AbortController();
   const projector = new Projector({

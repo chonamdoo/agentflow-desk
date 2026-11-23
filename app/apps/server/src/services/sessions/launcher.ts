@@ -56,6 +56,7 @@ export interface LauncherDeps extends RunnerDeps {
   orchestratorDir: string;
   /** Issues the per-session MCP token handed to the agent (§8.3). */
   tokens: McpTokenStore;
+  resolveAfStateRoot?: () => Promise<string>;
   log?: (message: string) => void;
   /** How long to wait for the runner before failing a start. */
   connectTimeoutMs?: number;
@@ -329,6 +330,10 @@ export class SessionLauncher {
    * carry, rather than failing a session that is working.
    */
   private async open(runner: RunnerPort, session: Session, input: UserInput | undefined) {
+    const afStateRoot =
+      session.afScope && usesLockedAfProvider(session.provider)
+        ? await this.deps.resolveAfStateRoot?.()
+        : undefined;
     const token = runner.mcpProxyUrl()
       ? this.deps.tokens.mint({
           role: session.role,
@@ -344,7 +349,7 @@ export class SessionLauncher {
           name: "session.start",
           sessionId: session.id,
           providerId: session.provider,
-          options: this.sessionOptions(session, token),
+          options: this.sessionOptions(session, token, afStateRoot),
           input,
         },
         START_TIMEOUT_MS,
@@ -384,7 +389,11 @@ export class SessionLauncher {
    * approved reopens at its permission level. A project that turned off `CI=true` for its
    * agents (`agentCiEnv`) sends `ciEnv: false`.
    */
-  sessionOptions(session: Session, mcpToken: string | null = null): SessionOptions {
+  sessionOptions(
+    session: Session,
+    mcpToken: string | null = null,
+    afStateRoot?: string,
+  ): SessionOptions {
     const project = this.projectOf(session);
     const proxyUrl = runnerForSession(this.deps, session.id).mcpProxyUrl();
     const mcpServers: McpServerConfig[] = [];
@@ -417,6 +426,9 @@ export class SessionLauncher {
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
       ...(session.afScope ? { afScope: session.afScope } : {}),
+      ...(session.afScope && afStateRoot && usesLockedAfProvider(session.provider)
+        ? { env: { AGENT_FLOW_STATE_ROOT: afStateRoot } }
+        : {}),
     });
   }
 
@@ -567,6 +579,10 @@ function plain(cwd: string): PreparedWorkspace {
     fallback: null,
     setupNote: null,
   };
+}
+
+function usesLockedAfProvider(provider: string): boolean {
+  return provider === "claude" || provider === "codex";
 }
 
 function defaultMeta(workspace: WorkspaceRequest) {

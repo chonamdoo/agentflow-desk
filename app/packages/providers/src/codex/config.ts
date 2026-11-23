@@ -124,24 +124,35 @@ export function mcpOverride(server: McpServerConfig): Record<string, JsonValue> 
   };
 }
 
+/** The model-visible file reference accompanying a Codex mention. */
+export const codexAttachedFileText = (path: string) => `Attached file: ${path}`;
+
 /** CodeDen `UserInput` -> Codex turn input. */
 export function toCodexInput(input: UserInput): CodexUserInput[] {
   const parts: CodexUserInput[] = [{ type: "text", text: input.text, text_elements: [] }];
   for (const attachment of input.attachments) {
+    if (attachment.source?.type === "artifact") {
+      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
+    }
     if (attachment.type === "file") {
       parts.push({
         type: "mention",
         name: attachment.name ?? attachment.path,
         path: attachment.path,
       });
+      if (attachment.source?.type === "path") {
+        parts.push({
+          type: "text",
+          text: codexAttachedFileText(attachment.path),
+          text_elements: [],
+        });
+      }
       continue;
     }
     const source = attachment.source;
     if (source.type === "path") parts.push({ type: "localImage", path: source.path });
     else if (source.type === "base64") {
       parts.push({ type: "image", url: `data:${attachment.mediaType};base64,${source.data}` });
-    } else {
-      throw new Error("Artifact attachments must be resolved to a path or base64 before sending");
     }
   }
   return parts;

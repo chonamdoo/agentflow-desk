@@ -16,6 +16,7 @@ export interface TurnState {
   threadId: string;
   status: TurnStatus;
   startedAt: string;
+  rowId?: number;
   completedAt: string | null;
   error: ErrorInfo | null;
   /** Set when the conversation can be forked through this turn ("Fork from here", §9). */
@@ -61,6 +62,7 @@ export interface TranscriptState {
    * opens at its latest turns and loads earlier ones on demand (0 when it is all here).
    */
   earlierTurns: number;
+  hasMoreTurns?: boolean;
 }
 
 export function emptyTranscript(sessionId: string): TranscriptState {
@@ -86,6 +88,7 @@ export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
   state.title = snap.session.title;
   state.model = snap.session.model;
   state.earlierTurns = snap.earlierTurns;
+  state.hasMoreTurns = snap.hasMoreTurns;
   for (const t of snap.threads) {
     state.threads[t.id] = {
       id: t.id,
@@ -120,8 +123,16 @@ export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
 }
 
 /** Compare turns by when they started (ISO timestamps sort as strings). */
-export function byStart(a: { startedAt: string }, b: { startedAt: string }): number {
-  return a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : 0;
+export function byStart(
+  a: Pick<TurnState, "startedAt" | "rowId">,
+  b: Pick<TurnState, "startedAt" | "rowId">,
+): number {
+  if (a.startedAt !== b.startedAt) return a.startedAt < b.startedAt ? -1 : 1;
+  return a.rowId !== undefined && b.rowId !== undefined ? a.rowId - b.rowId : 0;
+}
+
+export function hasEarlierTurns(state: TranscriptState): boolean {
+  return state.hasMoreTurns ?? state.earlierTurns > 0;
 }
 
 function ensureThread(state: TranscriptState, id: string): ThreadState {
@@ -292,4 +303,40 @@ export function activeTurn(state: TranscriptState, threadId: string): TurnState 
     if (turn?.status === "running") return turn;
   }
   return null;
+}
+
+export function hasLoadedRootTurn(
+  transcript: TranscriptState | undefined,
+  itemId: string | undefined,
+): boolean {
+  if (!transcript || !itemId) return false;
+  const rootId = transcript.rootThreadId;
+  if (!rootId) return false;
+  const seenThreads = new Set<string>();
+  let cardsByChild: Map<string, string> | undefined;
+  let entry = transcript.items[itemId];
+  while (entry) {
+    if (entry.threadId === rootId) {
+      return transcript.threads[rootId]?.turnIds.includes(entry.turnId) ?? false;
+    }
+    if (seenThreads.has(entry.threadId)) return false;
+    seenThreads.add(entry.threadId);
+    const thread = transcript.threads[entry.threadId];
+    if (!thread?.parentItemId && !cardsByChild) {
+      cardsByChild = new Map();
+      for (const candidate of Object.values(transcript.items)) {
+        const { item } = candidate;
+        if (
+          item.kind === "subagent" &&
+          item.childThreadId &&
+          !cardsByChild.has(item.childThreadId)
+        ) {
+          cardsByChild.set(item.childThreadId, item.id);
+        }
+      }
+    }
+    const parentItemId = thread?.parentItemId || cardsByChild?.get(entry.threadId);
+    entry = parentItemId ? transcript.items[parentItemId] : undefined;
+  }
+  return false;
 }

@@ -1,6 +1,7 @@
 import type { Attachment, FileChange, Item, ItemStatus, ToolCallItem } from "@codeden/contracts";
 import { shorten, toJson, toolOutput, unixToIso } from "../util/text";
 import { type AgentNames, collabToolCall } from "./collab";
+import { codexAttachedFileText } from "./config";
 import { saveImageResult } from "./image-result";
 import type { ImageGenerationItem } from "./protocol/ImageGenerationItem";
 import type { UserInput as CodexUserInput, FileUpdateChange, ThreadItem } from "./protocol/v2";
@@ -28,9 +29,13 @@ export function userInputFromCodex(content: CodexUserInput[]): {
 } {
   const text: string[] = [];
   const attachments: Attachment[] = [];
-  for (const part of content) {
-    if (part.type === "text") text.push(part.text);
-    else if (part.type === "localImage") {
+  for (const [index, part] of content.entries()) {
+    if (part.type === "text") {
+      const previous = content[index - 1];
+      if (previous?.type !== "mention" || part.text !== codexAttachedFileText(previous.path)) {
+        text.push(part.text);
+      }
+    } else if (part.type === "localImage") {
       attachments.push({
         type: "image",
         mediaType: mediaTypeFor(part.path),

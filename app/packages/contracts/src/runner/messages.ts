@@ -177,6 +177,22 @@ export const RunnerLock = z.object({
 });
 export type RunnerLock = z.infer<typeof RunnerLock>;
 
+/**
+ * Authenticated `GET /health` payload returned (HTTP 200) while graceful runner shutdown is in
+ * progress, telling callers to wait for lock release rather than attaching or forcing recovery.
+ */
+export const RunnerShutdownHealth = z.object({
+  ok: z.literal(false),
+  shuttingDown: z.literal(true),
+});
+export type RunnerShutdownHealth = z.infer<typeof RunnerShutdownHealth>;
+
+/**
+ * Grace period once shutdown is confirmed. Callers allow the runner this long to exit or
+ * release its lock before forced recovery, even if a health probe times out during cleanup.
+ */
+export const RUNNER_SHUTDOWN_GRACE_MS = 65_000;
+
 /** `<home>/server.json`: the running server, used by the CLI (`open`, `stop`). */
 export const ServerLock = z.object({
   pid: z.int().positive(),

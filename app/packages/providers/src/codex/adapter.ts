@@ -11,15 +11,17 @@ import {
   type ProviderAdapter,
   type ProviderSession,
   type RefreshModelsOptions,
+  type WorkerStarted,
   withFork,
 } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
 import { ModelCatalog } from "../models";
+import { resolveAfProvider } from "../util/af-provider";
 import type { ResolvedCommand } from "../util/exec";
-import { type LocateOptions, quickLocate } from "../util/locate";
+import { ensureLocated, type LocateOptions, quickLocate } from "../util/locate";
 import { DEFAULT_MODEL_ID } from "../util/model";
 import type { UtilityModel } from "../utility";
-import { detectCodex } from "./detect";
+import { CODEX_MIN_VERSION, detectCodex } from "./detect";
 import { forkCodexThread } from "./fork";
 import { hideCodexHistory, listCodexHistory } from "./history";
 import { listCodexModels, visibleCodexModels } from "./models";
@@ -107,6 +109,13 @@ export class CodexAdapter implements ProviderAdapter {
     return this.options.executable ?? quickLocate("codex", this.options.locate);
   }
 
+  private async locatedExecutable(): Promise<ResolvedCommand | undefined> {
+    return (
+      this.options.executable ??
+      (await ensureLocated("codex", CODEX_MIN_VERSION, this.options.locate)).command
+    );
+  }
+
   /** Finds a working copy (validating each one), so a broken shim never wins. */
   detect(): Promise<ProviderStatus> {
     return detectCodex(
@@ -136,33 +145,41 @@ export class CodexAdapter implements ProviderAdapter {
    * recent and `codex` has not changed. Never throws.
    */
   refreshModels(opts: RefreshModelsOptions = {}): Promise<void> {
-    if (
-      opts.maxAgeMs !== undefined &&
-      this.freshness.isFresh(executableFingerprint(this.executable()), opts.maxAgeMs)
-    ) {
-      return this.refreshing ?? Promise.resolve();
-    }
-    this.refreshing ??= this.discoverModels().finally(() => {
+    this.refreshing ??= this.discoverModels(opts).finally(() => {
       this.refreshing = undefined;
     });
     return this.refreshing;
   }
 
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    const executable = this.executable();
+  async openSession(
+    opts: SessionOptions,
+    onWorkerStarted?: WorkerStarted,
+  ): Promise<ProviderSession> {
+    const scoped = opts.afScope
+      ? await resolveAfProvider({ ...opts, afScope: opts.afScope }, "codex", CODEX_MIN_VERSION)
+      : undefined;
+    const executable = scoped?.executable ?? (await this.locatedExecutable());
     if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
-    const session = new CodexSession(await withFork(this, opts), {
+    let scopedModels: ModelInfo[] = [];
+    const session = new CodexSession(await withFork(this, scoped?.options ?? opts), {
       executable,
+      onWorkerStarted,
       onModels: (models) => {
         const visible = visibleCodexModels(models);
-        if (visible.length) this.setModels(visible, executable);
+        if (!visible.length) return;
+        if (scoped) scopedModels = visible;
+        else this.setModels(visible, executable);
       },
-      modelEfforts: (model) => this.catalog.list().find((m) => m.id === model)?.efforts,
+      modelEfforts: (model) =>
+        (scoped ? scopedModels : this.catalog.list()).find((m) => m.id === model)?.efforts,
     });
     try {
       await session.start();
     } catch (error) {
       await session.close();
+      if (scoped && session.processExit && error instanceof Error) {
+        Object.assign(error, { processExit: session.processExit });
+      }
       throw error;
     }
     return session;
@@ -173,23 +190,21 @@ export class CodexAdapter implements ProviderAdapter {
    * `upTo` (a turn id), the copy ends with that turn.
    */
   async forkConversation(resumeToken: string, opts: ForkConversationOptions): Promise<string> {
-    const executable = this.executable();
-    if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
-    return forkCodexThread(executable, resumeToken, opts);
+    return forkCodexThread(await this.requireExecutable(), resumeToken, opts);
   }
 
   /** Which of these threads the Codex apps list as recents (`thread/list`, Codex's filter). */
-  listVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryEntry[]> {
-    return listCodexHistory(this.requireExecutable(), resumeTokens);
+  async listVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryEntry[]> {
+    return listCodexHistory(await this.requireExecutable(), resumeTokens);
   }
 
   /** Archive these threads (and no other): hidden from the Codex apps, still resumable. */
-  hideVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryHideResult> {
-    return hideCodexHistory(this.requireExecutable(), resumeTokens);
+  async hideVendorHistory(resumeTokens: string[]): Promise<ProviderHistoryHideResult> {
+    return hideCodexHistory(await this.requireExecutable(), resumeTokens);
   }
 
-  private requireExecutable(): ResolvedCommand {
-    const executable = this.executable();
+  private async requireExecutable(): Promise<ResolvedCommand> {
+    const executable = await this.locatedExecutable();
     if (!executable) throw new Error("Codex is not installed (no `codex` on PATH)");
     return executable;
   }
@@ -198,10 +213,16 @@ export class CodexAdapter implements ProviderAdapter {
     return new CodexUtilityModel(() => this.executable());
   }
 
-  private async discoverModels(): Promise<void> {
+  private async discoverModels(opts: RefreshModelsOptions): Promise<void> {
     // Not installed: `detect()` reports that; the fallback stays.
-    const exe = this.executable();
+    const exe = await this.locatedExecutable();
     if (!exe) return;
+    if (
+      opts.maxAgeMs !== undefined &&
+      this.freshness.isFresh(executableFingerprint(exe), opts.maxAgeMs)
+    ) {
+      return;
+    }
     try {
       const models = await listCodexModels(exe, { timeoutMs: this.options.modelListTimeoutMs });
       if (models.length) this.setModels(models, exe);

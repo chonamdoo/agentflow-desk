@@ -1,11 +1,11 @@
-import { type Attachment, ImageMediaType } from "@codeden/contracts";
+import { type Attachment, ImageMediaType, MAX_ATTACHMENT_BYTES } from "@codeden/contracts";
 import { FileText, X } from "lucide-react";
 import type { ComposerAttachment } from "@/stores/composer";
 
 let n = 0;
 const nextId = () => `att-${Date.now().toString(36)}-${n++}`;
 
-/** Composer attachments as message input: images inline as base64, files by path. */
+/** Composer uploads carry bytes; workspace mentions carry only a path. */
 export function toInputAttachments(attachments: ComposerAttachment[]): Attachment[] {
   return attachments.map((a) =>
     a.type === "image"
@@ -15,35 +15,69 @@ export function toInputAttachments(attachments: ComposerAttachment[]): Attachmen
           name: a.name,
           source: { type: "base64", data: a.data },
         }
-      : { type: "file", path: a.path, name: a.name },
+      : {
+          type: "file",
+          path: a.path,
+          name: a.name,
+          ...(a.mediaType ? { mediaType: a.mediaType } : {}),
+          ...(a.data !== undefined ? { source: { type: "base64", data: a.data } } : {}),
+        },
   );
 }
 
-/** Read dropped or pasted files into composer attachments (images inline, others as files). */
-export async function filesToAttachments(files: File[]): Promise<ComposerAttachment[]> {
-  const out: ComposerAttachment[] = [];
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(new Error("File read canceled"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Read composer uploads, keeping successful files even when another file fails. */
+export async function filesToAttachments(files: File[]): Promise<{
+  attachments: ComposerAttachment[];
+  errors: string[];
+}> {
+  const attachments: ComposerAttachment[] = [];
+  const errors: string[] = [];
   for (const file of files) {
+    const name = file.name || "attachment";
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      errors.push(`${name} is larger than 20 MB`);
+      continue;
+    }
+    let dataUrl: string;
+    try {
+      dataUrl = await readDataUrl(file);
+    } catch {
+      errors.push(`Couldn't read ${name}`);
+      continue;
+    }
+    const data = dataUrl.slice(dataUrl.indexOf(",") + 1);
     const media = ImageMediaType.safeParse(file.type);
     if (media.success) {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      out.push({
+      attachments.push({
         id: nextId(),
         type: "image",
         name: file.name || "pasted-image.png",
         mediaType: media.data,
-        data: dataUrl.slice(dataUrl.indexOf(",") + 1),
+        data,
         previewUrl: dataUrl,
       });
     } else {
-      out.push({ id: nextId(), type: "file", name: file.name, path: file.name });
+      attachments.push({
+        id: nextId(),
+        type: "file",
+        name,
+        path: name,
+        data,
+        ...(file.type ? { mediaType: file.type } : {}),
+      });
     }
   }
-  return out;
+  return { attachments, errors };
 }
 
 /** Thumbnails and file chips above the composer text. */

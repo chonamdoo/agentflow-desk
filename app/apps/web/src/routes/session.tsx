@@ -5,8 +5,9 @@ import { useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview } from "@/lib/fork-origin";
-import { useSession } from "@/lib/queries";
+import { useFocusedTranscript, useSession } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 
 /**
  * A new fork's empty transcript: where it came from and that the agent remembers it. A handoff
@@ -82,8 +83,19 @@ export function SessionPage({
 }) {
   const forkedFrom = useSession(sessionId)?.forkedFrom;
   const openChildThread = useLayoutStore((s) => s.openChildThread);
-  const childThreadId = focusThread?.threadId;
-  const childItemId = focusThread?.itemId;
+  const focused = useFocusedTranscript(sessionId, focusThread ? undefined : focusItemId);
+  const liveChildThreadId = useTranscriptsStore((s) => {
+    if (focusThread || !focusItemId) return undefined;
+    const transcript = s.byId[sessionId];
+    const threadId = transcript?.items[focusItemId]?.threadId;
+    return threadId !== transcript?.rootThreadId ? threadId : undefined;
+  });
+  const focusedThreadId = focusItemId ? focused?.items[focusItemId]?.threadId : undefined;
+  const childThreadId =
+    focusThread?.threadId ??
+    (focusedThreadId !== focused?.rootThreadId ? focusedThreadId : undefined) ??
+    liveChildThreadId;
+  const childItemId = focusThread?.itemId ?? focusItemId;
   useEffect(() => {
     if (childThreadId && childItemId) openChildThread(sessionId, childThreadId, childItemId);
   }, [sessionId, childThreadId, childItemId, openChildThread]);

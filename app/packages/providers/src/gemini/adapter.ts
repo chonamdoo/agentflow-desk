@@ -12,7 +12,7 @@ import { AcpSession } from "../acp/session";
 import { type ProviderAdapter, type ProviderSession, ProviderSessionError } from "../adapter";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
-import { findExecutable, type LocateOptions } from "../util/locate";
+import { ensureLocated, type LocateOptions } from "../util/locate";
 import { geminiSessionArgs, writeGeminiAdminPolicies } from "./admin-policy";
 import { geminiAllowListNotice } from "./allow-list";
 import {
@@ -91,32 +91,25 @@ export class GeminiAdapter implements ProviderAdapter {
   private info: AcpInitializeResult | undefined;
   /** Whether the last session listed a `plan` mode; unknown until one has. */
   private planListed: boolean | undefined;
-  private found: { command: ResolvedCommand; version: string | null } | undefined;
 
   constructor(private readonly options: GeminiAdapterOptions = {}) {}
 
-  /** The CLI to run: a given copy, the one detection found, else one looked up now. */
   private async executable(): Promise<{ command: ResolvedCommand; version: string | null }> {
     if (this.options.executable) return { command: this.options.executable, version: null };
-    if (this.found) return this.found;
-    const lookup = await findExecutable("gemini", {
+    const lookup = await ensureLocated("gemini", GEMINI_MIN_VERSION, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
-      minVersion: GEMINI_MIN_VERSION,
       ...this.options.locate,
     });
     if (!lookup.command) throw new Error("Gemini CLI is not installed (no `gemini` on PATH)");
-    this.found = { command: lookup.command, version: lookup.version };
-    return this.found;
+    return { command: lookup.command, version: lookup.version };
   }
 
   async detect(): Promise<ProviderStatus> {
-    // A reinstall or an uninstall since the last detection: look again.
-    this.found = undefined;
     const status = await detectGemini({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
       ...(this.options.locate ? { locate: this.options.locate } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
-      probe: (exe, version) => this.probe(exe, version),
+      probe: (exe) => this.probe(exe),
     });
     return status;
   }
@@ -188,9 +181,7 @@ export class GeminiAdapter implements ProviderAdapter {
     if (reported?.models.length) this.catalog.set(geminiModelInfos(reported.models));
   }
 
-  /** Detection found a supported copy: sessions run it, after the handshake shows its flags. */
-  private async probe(exe: ResolvedCommand, version: string | null): Promise<GeminiProbe> {
-    this.found = { command: exe, version };
+  private async probe(exe: ResolvedCommand): Promise<GeminiProbe> {
     const result = await probeGemini(exe, {
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
     });

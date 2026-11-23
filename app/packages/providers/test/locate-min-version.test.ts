@@ -1,4 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +14,7 @@ import { CLAUDE_MIN_VERSION, detectClaude } from "../src/claude/detect";
 import { CODEX_MIN_VERSION, detectCodex } from "../src/codex/detect";
 import {
   clearExecutableCache,
+  ensureLocated,
   findExecutable,
   type LocateOptions,
   quickLocate,
@@ -124,6 +133,19 @@ describe("findExecutable with a minimum version", () => {
     utimesSync(old, new Date(), new Date(Date.now() + 5_000));
     const found = await findExecutable("claude", o);
     expect(found).toMatchObject({ command: { path: old }, version: "2.1.400" });
+  });
+
+  it("revalidates a replacement with the same path, modification time, and size", async () => {
+    const bin = path.join(dir, "bin");
+    const first = fakeTool(bin, "codex", "codex-cli 0.170.0");
+    const replacement = fakeTool(path.join(dir, "update"), "codex", "codex-cli 0.160.0");
+    const time = new Date("2026-01-01T00:00:00.000Z");
+    utimesSync(first, time, time);
+    utimesSync(replacement, time, time);
+    const options = opts([bin]);
+    expect((await ensureLocated("codex", "0.150.0", options)).version).toBe("0.170.0");
+    renameSync(replacement, first);
+    expect((await ensureLocated("codex", "0.150.0", options)).version).toBe("0.160.0");
   });
 });
 

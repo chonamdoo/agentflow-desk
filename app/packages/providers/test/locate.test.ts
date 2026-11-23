@@ -191,15 +191,18 @@ describe("findExecutable", () => {
     expect(quickLocate("claude", o)?.path).toBe(silent);
   });
 
-  it("does not cache a timeout", async () => {
-    const tool = fakeTool(path.join(dir, "bin"), "claude", "2.1.319");
-    const validate = vi.fn(
-      async (): Promise<Validation> => ({ ok: false, reason: "timed out", retry: true }),
-    );
-    const o = { ...opts([path.dirname(tool)]), validate };
-    await findExecutable("claude", o);
-    await findExecutable("claude", o);
-    expect(validate).toHaveBeenCalledTimes(2);
+  it("skips a timed-out copy in quick lookups and retries it on the next validated lookup", async () => {
+    const first = fakeTool(path.join(dir, "bin"), "claude", "2.1.319");
+    const second = fakeTool(path.join(dir, "other-bin"), "claude", "2.1.319");
+    const validate = vi
+      .fn(async (): Promise<Validation> => ({ ok: true, version: "2.1.319" }))
+      .mockResolvedValueOnce({ ok: false, reason: "timed out", retry: true });
+    const o = { ...opts([path.dirname(first), path.dirname(second)]), validate };
+    expect((await findExecutable("claude", o)).command?.path).toBe(second);
+    expect(quickLocate("claude", o)?.path).toBe(second);
+    expect((await findExecutable("claude", o)).command?.path).toBe(first);
+    expect(quickLocate("claude", o)?.path).toBe(first);
+    expect(validate).toHaveBeenCalledTimes(3);
   });
 
   it("detects Claude Code from a native install off PATH", async () => {

@@ -1,4 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -133,7 +141,9 @@ describe("AfScope contract and worker wrapping", () => {
       admittedFile,
       JSON.stringify({ scope: "admitted", run: "run-1", leaf: "worker-1" }),
     );
-    expect(readScopeStatus(admittedFile)).toEqual({ scope: "admitted" });
+    const admittedAt = 1_700_000_000_000;
+    utimesSync(admittedFile, admittedAt / 1_000, admittedAt / 1_000);
+    expect(readScopeStatus(admittedFile)).toEqual({ scope: "admitted", admittedAt });
 
     const refusedFile = join(testDir, "refused.json");
     writeFileSync(refusedFile, JSON.stringify({ scope: "refused", code: "busy" }));

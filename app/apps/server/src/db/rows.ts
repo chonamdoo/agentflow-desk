@@ -147,7 +147,7 @@ export function rowToThread(r: typeof threads.$inferSelect): Thread {
   return r;
 }
 
-export function rowToTurn(r: typeof turns.$inferSelect): Turn {
+export function rowToTurn(r: typeof turns.$inferSelect & { rowId?: number }): Turn {
   const { usage: _usage, ...turn } = r;
   return { ...turn, status: r.status as Turn["status"] };
 }

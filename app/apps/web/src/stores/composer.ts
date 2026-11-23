@@ -12,7 +12,7 @@ export type ComposerAttachment =
       data: string;
       previewUrl: string;
     }
-  | { id: string; type: "file"; name: string; path: string };
+  | { id: string; type: "file"; name: string; path: string; data?: string; mediaType?: string };
 
 export interface Draft {
   text: string;

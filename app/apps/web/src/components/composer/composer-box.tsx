@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSnapshotData } from "@/lib/queries";
@@ -114,7 +115,9 @@ export function ComposerBox({
   }, [focusToken, ref]);
 
   const attach = async (files: File[]) => {
-    if (files.length > 0) addAttachments(draftKey, await filesToAttachments(files));
+    const { attachments, errors } = await filesToAttachments(files);
+    if (attachments.length > 0) addAttachments(draftKey, attachments);
+    for (const error of errors) toast.error(error);
   };
   const onPaste = (e: ClipboardEvent) => {
     const files = Array.from(e.clipboardData.files);

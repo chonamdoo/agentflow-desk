@@ -64,7 +64,7 @@ export function Transcript({
   // so the rows don't move when the last page arrives.
   const threadKey = `${sessionId}:${threadId}`;
   const paged = useRef<string | null>(null);
-  if (earlier && earlier.count > 0) paged.current = threadKey;
+  if (earlier?.hasMore) paged.current = threadKey;
 
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -125,7 +125,7 @@ export function Transcript({
   }, [focus, virtualizer]);
 
   const loadEarlier = () => {
-    if (!earlier || earlier.count === 0 || earlier.loading) return;
+    if (!earlier?.hasMore || earlier.loading) return;
     stick.current = false;
     earlier.load();
   };
@@ -161,7 +161,7 @@ export function Transcript({
         >
           {earlier && paged.current === threadKey && (
             <div className="flex h-11 items-start justify-center">
-              {earlier.count > 0 ? (
+              {earlier.hasMore ? (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -173,7 +173,9 @@ export function Transcript({
                   {earlier.loading ? <Loader2 className="animate-spin" /> : <ArrowUp />}
                   {earlier.loading
                     ? "Loading earlier turns…"
-                    : `${earlier.count} earlier ${earlier.count === 1 ? "turn" : "turns"}`}
+                    : earlier.count > 0
+                      ? `${earlier.count} earlier ${earlier.count === 1 ? "turn" : "turns"}`
+                      : "Load earlier turns"}
                 </Button>
               ) : (
                 <span className="pt-1 text-3xs text-muted-foreground">Start of the session</span>

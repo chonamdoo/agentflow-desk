@@ -22,7 +22,10 @@ export const RunnerEvent = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("session.process"),
     sessionId: Id,
-    state: z.enum(["starting", "ready", "exited", "crashed"]),
+    /** `worker_started` timestamps the runner's first execution witness for this scoped session. */
+    state: z.enum(["starting", "ready", "worker_started", "exited", "crashed"]),
+    /** Monotonic host timestamp (ms) recorded when the scoped worker starts or exits. */
+    workerMonotonicMs: z.number().nonnegative().optional(),
     exitCode: z.int().nullable().optional(),
     error: ErrorInfo.optional(),
     /**

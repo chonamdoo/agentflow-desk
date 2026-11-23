@@ -16,7 +16,12 @@ import type {
   SessionOptions,
   UserInput,
 } from "@codeden/contracts";
-import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
+import {
+  type ProviderSession,
+  ProviderSessionError,
+  type SessionConfigChange,
+  type WorkerStarted,
+} from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
 import { agentEnv } from "../util/agent-env";
@@ -25,6 +30,7 @@ import { interruptWithDeadline } from "../util/interrupt";
 import { explicitModel } from "../util/model";
 import { readScopeStatus } from "../util/scope";
 import { str, toJson } from "../util/text";
+import { ScopedWorkerLaunch } from "../util/worker-launch";
 import { policyHook, type ShellState } from "./hook";
 import { ClaudeEventMapper } from "./mapper";
 import { ClaudeMcpConfig } from "./mcp-config";
@@ -54,6 +60,7 @@ const COMPACT_COMMAND = "/compact";
 
 export interface ClaudeSessionConfig {
   executable: ResolvedCommand;
+  onWorkerStarted?: WorkerStarted;
   /** Called with the CLI's model list once a session is initialized. */
   onModels?: (models: Awaited<ReturnType<Query["supportedModels"]>>) => void;
   /** The SDK's `query()`, loaded by the adapter (installed on demand in the published build). */
@@ -362,6 +369,10 @@ export class ClaudeSession implements ProviderSession {
     const prompts = new AsyncQueue<SDKUserMessage>();
     const abort = new AbortController();
     const preToolUse = policyHook(this.policy, this.shell);
+    const workerLaunch =
+      this.opts.afScope && this.config.onWorkerStarted
+        ? new ScopedWorkerLaunch(this.config.onWorkerStarted)
+        : undefined;
     let q: Query;
     try {
       const options = buildQueryOptions({
@@ -372,6 +383,7 @@ export class ClaudeSession implements ProviderSession {
         abortController: abort,
         resume: this.resumeToken(),
         mcpConfigFile: this.mcpConfig.file(),
+        workerLaunch,
         stderr: (data) => {
           this.stderrTail = (this.stderrTail + data).slice(-4000);
         },
@@ -381,6 +393,7 @@ export class ClaudeSession implements ProviderSession {
       }
       q = this.config.query({ prompt: prompts, options });
     } catch (error) {
+      workerLaunch?.dispose();
       this.mcpConfig.remove();
       for (const dir of this.wrapperDirs) rmSync(dir, { recursive: true, force: true });
       this.wrapperDirs.clear();
@@ -389,7 +402,7 @@ export class ClaudeSession implements ProviderSession {
     this.q = q;
     this.prompts = prompts;
     this.abort = abort;
-    void this.pump(q);
+    void this.pump(q, workerLaunch);
     // The composer's `/` menu lists what Claude Code would run (built-in commands included).
     q.supportedCommands().then(
       (commands) => this.mapper.reportCommands(commands),
@@ -414,23 +427,26 @@ export class ClaudeSession implements ProviderSession {
     });
   }
 
-  private async pump(q: Query): Promise<void> {
+  private async pump(q: Query, workerLaunch?: ScopedWorkerLaunch): Promise<void> {
     let failure: unknown;
     try {
       for await (const message of q) {
         this.mapper.handle(message);
         this.afterMessage(message);
         const type = str(message, "type");
+        const initialized = type === "system" && str(message, "subtype") === "init";
         if (type === "rate_limit_event") this.planUsage.noteEvent(message);
         if (type === "result") this.reportPlanUsage(q);
         // Init lists the servers without errors, often while some still connect.
-        if (type === "result" || (type === "system" && str(message, "subtype") === "init")) {
+        if (type === "result" || initialized) {
           this.mcpStatus.refresh();
         }
       }
     } catch (error) {
       failure = error;
     }
+    if (workerLaunch?.finished && !this.closed) await workerLaunch.finished;
+    workerLaunch?.dispose();
     if (this.q === q) {
       this.q = undefined;
       this.prompts = undefined;
