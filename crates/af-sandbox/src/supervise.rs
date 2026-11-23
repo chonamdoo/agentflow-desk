@@ -3238,16 +3238,6 @@ enum PostAdmitWatch {
     },
 }
 
-#[cfg(target_os = "linux")]
-struct LeafSpawnParams<'a> {
-    leaf: &'a crate::cgroup::Leaf,
-    initial_ppid: libc::pid_t,
-    inherit_stdio: bool,
-    join_deadline: Instant,
-    overall_deadline: Instant,
-    boot_epoch: crate::epoch::BootEpoch,
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const INHERIT_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 

@@ -86,6 +86,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "state_root_pin",
     "auto_register",
     "guard_parallel_reconcile",
+    "start_common_checks",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]
