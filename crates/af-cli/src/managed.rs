@@ -899,8 +899,6 @@ fn launch(
         }
     }
     let scoped_task = if let Some(resolved) = resolved {
-        let receipt = crate::scope::LeafReceipt::preparing_task(&cx.run, &leaf_name, &task, n)
-            .map_err(io_fail)?;
         if crate::scope::read_receipt_checked(&cx.w.common, &cx.run, &leaf_name)
             .map_err(io_fail)?
             .is_some_and(|r| crate::scope::receipt_supervisor_alive(&r))
@@ -917,13 +915,15 @@ fn launch(
         if leaf.populated().map_err(io_fail)? {
             return Err(fail(format!("already_running: {leaf_name} is populated")));
         }
-        if let Err(e) = crate::scope::write_receipt(&cx.w.common, &cx.run, &receipt) {
-            if leaf.remove().unwrap_or(false) {
-                let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
+        match crate::scope::LeafReceipt::prepare_task(&cx.w.common, &cx.run, &leaf_name, &task, n) {
+            Ok(receipt) => Some((leaf, receipt)),
+            Err(e) => {
+                if leaf.remove().unwrap_or(false) {
+                    let _ = crate::scope::remove_receipt_checked(&cx.w.common, &cx.run, &leaf_name);
+                }
+                return Err(io_fail(e));
             }
-            return Err(io_fail(e));
         }
-        Some((leaf, receipt))
     } else {
         None
     };
@@ -1011,8 +1011,11 @@ fn launch(
             .map_err(|e| io::Error::other(e.0))?;
         cx.dir.confirm_durable(lock)?;
         if let Some((_, preparing)) = &scoped_task {
-            let receipt = preparing.admitted_task(id, &provider_path);
-            crate::scope::write_receipt(&cx.w.common, &cx.run, &receipt)?;
+            let child = crate::scope::ProcessStamp {
+                pid: id.pid,
+                start_time: id.start_time,
+            };
+            let receipt = preparing.admit_task(&cx.w.common, child, &provider_path)?;
             *admitted_receipt
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);

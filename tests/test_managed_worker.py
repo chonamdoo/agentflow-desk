@@ -1,7 +1,9 @@
 """Stop, fencing and Unknown contracts through the installed af binary."""
 from __future__ import annotations
+from contextlib import ExitStack
 import json
 import os
+import shutil
 import signal
 import subprocess
 from pathlib import Path
@@ -11,6 +13,112 @@ import start_helpers as sh
 import managed_helpers as mh
 import graph_helpers as gh
 import ledger_fixture as lf
+from afdesk import harness
+from afdesk import test_delegate as delegate
+from afdesk.matrix.scenario import wait_report
+
+
+def test_reconcile_preserves_live_managed_task(af_bin: Path, tmp_path: Path, monkeypatch):
+    _, _, delegate_env = delegate._delegate_env(tmp_path / "delegate")
+    manager_env = {
+        key: delegate_env[key]
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+        if key in delegate_env
+    }
+    for key, value in manager_env.items():
+        monkeypatch.setenv(key, value)
+    original_env = ih.env
+
+    def managed_env(home, extra=None, *, path="/usr/bin:/bin:/usr/local/bin"):
+        return original_env(home, {**manager_env, **(extra or {})}, path=path)
+
+    monkeypatch.setattr(ih, "env", managed_env)
+    root = None
+    expected_path = None
+    with ExitStack() as cleanup:
+        def configure(repo):
+            nonlocal root, expected_path
+            provider = tmp_path / "provider"
+            env = managed_env(repo.home)
+            resolved = delegate._assert_ok(ih.run(
+                repo.binary, "tools", "resolve", "--af", str(repo.binary),
+                "--claude", str(provider), "--codex", str(provider),
+                home=repo.home, cwd=repo.leader,
+            ))
+            expected_path = json.loads(resolved.stdout)["path_env"]
+            if (
+                os.geteuid() != 0
+                and not os.environ.get("AF_TEST_CGROUP_ROOT")
+                and shutil.which("systemctl", path=env["PATH"])
+                and delegate._run_cmd(
+                    ["systemctl", "--user", "show-environment"], env=env,
+                ).returncode == 0
+            ):
+                cleanup.enter_context(delegate.delegate_service_restored())
+                root = delegate._init_delegate(repo.binary, env, repo.leader)
+            else:
+                root = harness.scope_root(
+                    binary=repo.binary, state_root=repo.home / ".local/state/agent-flow",
+                    home=repo.home, env=env,
+                )
+                cleanup.callback(harness.cleanup_scope_root, root)
+
+        program = (
+            "runtime = Path(os.environ['XDG_RUNTIME_DIR'])\n"
+            "Path('ready.json').write_text(json.dumps(dict(pid=os.getpid(), path=os.environ['PATH'], "
+            "runtime=str(runtime), empty=runtime.is_dir() and not any(runtime.iterdir()), "
+            "dbus='DBUS_SESSION_BUS_ADDRESS' in os.environ)))\n"
+            "time.sleep(90)\n"
+        )
+        repo, started = mh.setup(af_bin, tmp_path, program, configure=configure)
+        assert root is not None
+        assert isinstance(expected_path, str) and expected_path
+        run = started["run"]
+        run_dir = repo.common / "agent-flow" / "runs" / run
+        config = json.loads((run_dir / "scope.json").read_text())
+        assert config["path_env"] == expected_path
+        leaf = root / f"run-{run}" / "task-t1-1"
+        runtime_parent = Path(started["ws"]["path"]).parent / f"task-{run}-t1-g1" / "scratch"
+        cmd = [str(repo.binary), "run-tasks", "--run", run, "--provider", "codex"]
+        launch_env = managed_env(repo.home, path=f"/usr/bin:/bin:{tmp_path / 'host-path'}")
+        assert launch_env["PATH"] != expected_path
+        abort = [str(repo.binary), "abort", "--run", run]
+        try:
+            runtime_parent.parent.mkdir()
+            runtime_parent.touch()
+            refused = delegate._run_cmd(cmd, env=launch_env, cwd=repo.leader)
+            assert refused.returncode != 0 and "scratch is not a directory" in refused.stderr, refused
+            assert not mh.records(repo, started, "managed.allocated")
+            runtime_parent.unlink()
+
+            with delegate._running_command(cmd, launch_env, repo.leader) as (proc, _):
+                allocation = mh.allocated(repo, started)
+                worker = wait_report(Path(allocation["path"]) / "ready.json")
+                pid = worker["pid"]
+                worker["all_pids"] = [pid]
+                delegate._assert_worker_joined(proc, worker, leaf)
+                assert worker["path"] == f"{repo.binary.parent}:{config['path_env']}"
+                assert worker["empty"] and not worker["dbus"]
+                assert Path(worker["runtime"]).parent == runtime_parent
+                receipt_path = run_dir / "scope" / "task-t1-1.json"
+                receipt = json.loads(receipt_path.read_text())
+                assert receipt["state"] == "admitted"
+                assert (receipt["run"], receipt["task"], receipt["attempt"], receipt["leaf"]) == (run, "t1", 1, leaf.name)
+                assert receipt["child"]["pid"] == pid
+                assert receipt["supervisor"]["pid"] == proc.pid
+                assert receipt["supervisor"]["start_time"] > 0
+                reconcile = [str(repo.binary), "reconcile", "--run", run]
+                result = delegate._assert_ok(delegate._run_cmd(reconcile, env=launch_env, cwd=repo.leader))
+                assert json.loads(result.stdout.splitlines()[0])["desired"] == "live"
+                delegate._assert_worker_joined(proc, worker, leaf)
+                assert json.loads(receipt_path.read_text()) == receipt
+                proc.kill()
+                proc.wait(timeout=15)
+                assert leaf.is_dir() and receipt_path.is_file()
+                delegate._assert_ok(delegate._run_cmd(reconcile, env=launch_env, cwd=repo.leader))
+                assert not leaf.exists() and not receipt_path.exists()
+        finally:
+            delegate._assert_ok(delegate._run_cmd(abort, env=launch_env, cwd=repo.leader))
 
 
 def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_path: Path):

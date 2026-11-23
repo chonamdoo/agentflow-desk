@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -14,8 +15,6 @@ import uuid
 
 import pytest
 
-import install_helpers as ih
-import managed_helpers as mh
 from afdesk import harness
 from afdesk.matrix import scenario
 
@@ -43,7 +42,10 @@ def _systemd_environment_path(value: bytes) -> Path | None:
             return bytes([int(token, 8)])
         return bytes([escapes[token[0]]])
 
-    decoded = re.sub(rb"\\(x[0-9a-fA-F]{2}|[0-3][0-7]{2}|.)", unescape, value)
+    try:
+        decoded = re.sub(rb"\\(x[0-9a-fA-F]{2}|[0-3][0-7]{2}|.)", unescape, value)
+    except (KeyError, ValueError):
+        return None
     return Path(os.fsdecode(decoded)) if decoded.startswith(b"/") and b"\0" not in decoded else None
 
 
@@ -51,19 +53,15 @@ def _real_systemd_unit_path() -> Path:
     res = subprocess.run(
         ["systemctl", "--user", "show-environment"],
         capture_output=True,
+        timeout=30,
+        check=True,
     )
-    if res.returncode == 0:
-        xdg = None
-        home = None
-        for line in res.stdout.split(b"\n"):
-            if line.startswith(b"XDG_CONFIG_HOME="):
-                xdg = _systemd_environment_path(line.split(b"=", 1)[1])
-            elif line.startswith(b"HOME="):
-                home = _systemd_environment_path(line.split(b"=", 1)[1])
-        cfg = xdg or (home / ".config" if home is not None else None)
-        if cfg is not None:
-            return cfg / "systemd" / "user" / "afdesk-root.service"
-    return Path.home() / ".config" / "systemd" / "user" / "afdesk-root.service"
+    values = dict(line.split(b"=", 1) for line in res.stdout.split(b"\n") if b"=" in line)
+    xdg = _systemd_environment_path(values.get(b"XDG_CONFIG_HOME", b""))
+    home = _systemd_environment_path(values.get(b"HOME", b""))
+    cfg = xdg or (home / ".config" if home is not None else None)
+    assert cfg is not None, "systemd user manager has no absolute config directory"
+    return cfg / "systemd" / "user" / UNIT
 
 
 def _systemctl(*args: str):
@@ -75,18 +73,27 @@ def _unit_value(property_name: str) -> str:
 
 
 def _unit_state() -> tuple[str, str]:
-    return (
-        _systemctl("is-enabled", UNIT).stdout.strip(),
-        _systemctl("is-active", UNIT).stdout.strip(),
-    )
+    enabled = _systemctl("is-enabled", UNIT)
+    active = _systemctl("is-active", UNIT)
+    assert enabled.returncode in {0, 1, 4}, enabled
+    assert active.returncode in {0, 3, 4} and active.stdout.strip(), active
+    return enabled.stdout.strip(), active.stdout.strip()
 
 
 @pytest.fixture(autouse=True)
 def _restore_delegate_service():
+    with delegate_service_restored():
+        yield
+
+
+@contextmanager
+def delegate_service_restored():
     _require_systemd_user()
     unit_path = _real_systemd_unit_path()
     enabled, active = _unit_state()
-    assert active in {"active", "inactive", "unknown", ""}, (enabled, active)
+    assert active in {"inactive", "unknown"}, (
+        f"K16 requires a user manager without a running {UNIT}: {enabled}, {active}"
+    )
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     wants = unit_path.parent / "default.target.wants" / UNIT
     had_wants = os.path.lexists(wants)
@@ -116,9 +123,10 @@ def _restore_delegate_service():
         ), f"rc={stopped.returncode}: {stopped.stdout}{stopped.stderr}"
 
     def restore_state():
-        if active == "active":
-            _assert_ok(_systemctl("start", UNIT))
-        elif _unit_state()[1] == "failed":
+        current = _unit_state()[1]
+        if current not in {"inactive", "unknown", "failed"}:
+            stop_test_unit()
+        if _unit_state()[1] == "failed":
             _assert_ok(_systemctl("reset-failed", UNIT))
         assert _unit_state() == (enabled, active)
 
@@ -126,22 +134,8 @@ def _restore_delegate_service():
         if not had_wants_dir and wants.parent.is_dir() and not any(wants.parent.iterdir()):
             wants.parent.rmdir()
 
-    if active == "active":
-        keeper = _unit_value("MainPID")
-        group = _unit_value("ControlGroup")
-        assert keeper.isdigit() and int(keeper) > 0 and group.startswith("/user.slice/")
-        service = Path("/sys/fs/cgroup") / group.lstrip("/")
-        members = {
-            pid
-            for procs in service.rglob("cgroup.procs")
-            for pid in procs.read_text().split()
-        }
-        assert members == {keeper}, f"existing {UNIT} has other processes: {members}"
-
     test_unit_installed = False
     try:
-        if active == "active":
-            _assert_ok(_systemctl("stop", UNIT))
         unit_path.unlink(missing_ok=True)
         wants.unlink(missing_ok=True)
         test_unit_installed = True
@@ -154,14 +148,17 @@ def _restore_delegate_service():
                 action()
             except Exception as err:
                 errors.append(err)
+                return False
+            return True
 
-        if test_unit_installed and os.path.lexists(unit_path):
+        if test_unit_installed:
             attempt(stop_test_unit)
-        attempt(lambda: restore_file(backup, unit_path))
+        unit_restored = attempt(lambda: restore_file(backup, unit_path))
         attempt(lambda: restore_file(wants_backup, wants))
         attempt(restore_wants_dir)
-        attempt(lambda: _assert_ok(_systemctl("daemon-reload")))
-        attempt(restore_state)
+        reloaded = attempt(lambda: _assert_ok(_systemctl("daemon-reload")))
+        if unit_restored and reloaded:
+            attempt(restore_state)
         if errors:
             raise ExceptionGroup(f"{UNIT} restoration errors. Backup: {backup_dir}", errors)
         shutil.rmtree(backup_dir)
@@ -170,7 +167,7 @@ def _restore_delegate_service():
 def _require_systemd_user():
     if sys.platform != "linux":
         pytest.fail("Linux with systemd user session is required for test_delegate.py")
-    res = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
+    res = _systemctl("is-system-running")
     if res.returncode != 0 and "running" not in res.stdout and "degraded" not in res.stdout:
         pytest.fail(f"systemd user manager is not active: rc={res.returncode} {res.stdout} {res.stderr}")
 
@@ -220,7 +217,6 @@ def _systemd_literal_option() -> list[str]:
     return ["--expand-environment=no"] if int(version) >= 254 else []
 
 
-@contextmanager
 def _login_scope(argv: list[str], env: dict, cwd: Path, *, transient: bool = True):
     unit = None
     cmd, launch_env = argv, env
@@ -236,7 +232,12 @@ def _login_scope(argv: list[str], env: dict, cwd: Path, *, transient: bool = Tru
     else:
         manager = Path(f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service")
         assert not Path(_pid_group(os.getpid())).is_relative_to(manager), "run pytest from a login shell outside the user manager"
-    proc = subprocess.Popen(cmd, env=launch_env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return _running_command(cmd, launch_env, cwd, unit)
+
+
+@contextmanager
+def _running_command(cmd, env, cwd, unit=None):
+    proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         yield proc, unit
     finally:
@@ -262,6 +263,16 @@ def _run_login(argv: list[str], env: dict, cwd: Path, *, timeout: float = 45):
     with _login_scope(argv, env, cwd) as (proc, unit):
         stdout, stderr = proc.communicate(timeout=timeout)
         return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr), unit
+
+
+def _pam_login(argv: list[str], env: dict, cwd: Path):
+    remote = shlex.join(["/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), *argv])
+    command = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "StrictHostKeyChecking=yes",
+        "localhost", f"cd {shlex.quote(str(cwd))} && exec {remote}",
+    ]
+    return _running_command(command, None, cwd)
 
 
 def _scope_exec(af_bin: Path, run: str, *argv: str) -> list[str]:
@@ -350,8 +361,14 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
         f"argv = {[str(af_bin), 'work', '--run']!r} + [run] + {['--', sys.executable, str(FAKE_WORKER), '--report', str(worker_report), '--setsid-children', '2', '--hold-index-lock', '--exit-after', '90']!r}\n"
         "os.execv(argv[0], argv)\n"
     )
-    with _login_scope([sys.executable, "-c", first_script], env, repo.path) as (proc, session1):
-        first = scenario.wait_report(report)
+    with _pam_login([sys.executable, "-c", first_script], env, repo.path) as (proc, _):
+        try:
+            first = scenario.wait_report(report)
+        except AssertionError:
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                raise AssertionError(f"ssh localhost login failed: {proc.returncode} {stdout}{stderr}")
+            raise
         root = Path(first["root"])
         run_id = first["started"]["run"]
         worktree = Path(first["started"]["ws"]["path"])
@@ -387,16 +404,17 @@ def _cross_session_run(tmp_path: Path, af_bin: Path, *, disable: bool):
                 f"        subprocess.run({abort_args[:-1]!r} + [run], check=True, stdout=subprocess.DEVNULL)\n"
                 "print(json.dumps(data))\n"
             )
-            second_result, session2 = _run_login([sys.executable, "-c", second_script], env, repo.path)
-            second = json.loads(_assert_ok(second_result).stdout)
+            with _pam_login([sys.executable, "-c", second_script], env, repo.path) as (second_proc, _):
+                stdout, stderr = second_proc.communicate(timeout=45)
+                assert second_proc.returncode == 0, f"ssh localhost login failed: {stdout}{stderr}"
+            second = json.loads(stdout)
             first_group, second_group = [
                 Path(data["group"].strip().removeprefix("0::")) for data in (first, second)
             ]
-            manager = Path(f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service")
-            assert first_group.is_relative_to(manager) and first_group.name == session1
-            assert second_group.is_relative_to(manager) and second_group.name == session2
+            user_slice = Path(f"/user.slice/user-{os.getuid()}.slice")
+            for group in (first_group, second_group):
+                assert group.parent == user_slice and re.fullmatch(r"session-.+\.scope", group.name), group
             assert first_group != second_group
-            assert session1 != session2
             assert second["rc"] == 0, second
             proc.wait(timeout=10)
             checks = [
@@ -423,96 +441,6 @@ def test_two_login_sessions_same_root(tmp_path: Path):
     _cross_session_run(tmp_path / "fixed", harness.default_af_bin(), disable=False)
     with pytest.raises(AssertionError, match="different roots across login sessions"):
         _cross_session_run(tmp_path / "unfixed", harness.seam_af_bin(), disable=True)
-
-
-def test_reconcile_preserves_live_managed_task(tmp_path: Path, monkeypatch):
-    af_bin = harness.default_af_bin()
-    _, _, delegate_env = _delegate_env(tmp_path / "delegate")
-    manager_env = {
-        key: value
-        for key, value in delegate_env.items()
-        if key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-    }
-    original_env = ih.env
-
-    def managed_env(home, extra=None, *, path="/usr/bin:/bin:/usr/local/bin"):
-        return original_env(home, {**manager_env, **(extra or {})}, path=path)
-
-    monkeypatch.setattr(ih, "env", managed_env)
-    roots = []
-    expected_paths = []
-
-    def configure(repo):
-        provider = tmp_path / "provider"
-        resolved = _assert_ok(
-            _run_cmd(
-                [
-                    str(repo.binary),
-                    "tools",
-                    "resolve",
-                    "--af",
-                    str(repo.binary),
-                    "--claude",
-                    str(provider),
-                    "--codex",
-                    str(provider),
-                ],
-                env=managed_env(repo.home),
-                cwd=repo.leader,
-            )
-        )
-        lock_doc = json.loads(resolved.stdout)
-        expected_paths.append(lock_doc["path_env"])
-        roots.append(_init_delegate(repo.binary, managed_env(repo.home), repo.leader))
-
-    program = (
-        "runtime = Path(os.environ['XDG_RUNTIME_DIR'])\n"
-        "Path('ready.json').write_text(json.dumps(dict(pid=os.getpid(), path=os.environ['PATH'], "
-        "runtime=str(runtime), empty=runtime.is_dir() and not any(runtime.iterdir()), "
-        "dbus='DBUS_SESSION_BUS_ADDRESS' in os.environ)))\n"
-        "time.sleep(90)\n"
-    )
-    repo, started = mh.setup(af_bin, tmp_path, program, configure=configure)
-    root, = roots
-    expected_path, = expected_paths
-    assert isinstance(expected_path, str) and expected_path and expected_path != "/bin"
-    run = started["run"]
-    run_dir = repo.common / "agent-flow" / "runs" / run
-    config = json.loads((run_dir / "scope.json").read_text())
-    assert config["path_env"] == expected_path
-    leaf = root / f"run-{run}" / "task-t1-1"
-    runtime_parent = Path(started["ws"]["path"]).parent / f"task-{run}-t1-g1" / "scratch"
-    runtime_parent.parent.mkdir()
-    runtime_parent.touch()
-    cmd = [str(repo.binary), "run-tasks", "--run", run, "--provider", "codex"]
-    launch_env = managed_env(repo.home, path="/bin")
-    refused, _ = _run_login(cmd, launch_env, repo.leader)
-    assert refused.returncode != 0 and "scratch is not a directory" in refused.stderr, refused
-    assert not mh.records(repo, started, "managed.allocated")
-    runtime_parent.unlink()
-
-    with _login_scope(cmd, launch_env, repo.leader) as (proc, _):
-        try:
-            allocation = mh.allocated(repo, started)
-            worker = scenario.wait_report(Path(allocation["path"]) / "ready.json")
-            pid = worker["pid"]
-            worker["all_pids"] = [pid]
-            _assert_worker_joined(proc, worker, leaf)
-            assert worker["path"] == f"{repo.binary.parent}:{config['path_env']}"
-            assert worker["empty"] and not worker["dbus"]
-            assert Path(worker["runtime"]).parent == runtime_parent
-            receipt_path = run_dir / "scope" / "task-t1-1.json"
-            receipt = json.loads(receipt_path.read_text())
-            assert receipt["state"] == "admitted"
-            assert (receipt["run"], receipt["task"], receipt["attempt"], receipt["leaf"]) == (run, "t1", 1, leaf.name)
-            assert receipt["child"]["pid"] == pid
-            result = _assert_ok(_run_cmd([str(repo.binary), "reconcile", "--run", run], env=launch_env, cwd=repo.leader))
-            assert json.loads(result.stdout.splitlines()[0])["desired"] == "live"
-            _assert_worker_joined(proc, worker, leaf)
-            assert json.loads(receipt_path.read_text()) == receipt
-        finally:
-            _assert_ok(_run_cmd([str(repo.binary), "abort", "--run", run], env=launch_env, cwd=repo.leader))
-            proc.wait(timeout=15)
 
 
 def test_worker_joins_from_login_shell(tmp_path: Path):

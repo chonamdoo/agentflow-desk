@@ -321,13 +321,14 @@ pub struct LeafReceipt {
 }
 
 impl LeafReceipt {
-    pub(crate) fn preparing_task(
+    pub(crate) fn prepare_task(
+        common: &Path,
         run: &str,
         leaf: &str,
         task: &str,
         attempt: u64,
     ) -> io::Result<Self> {
-        Ok(Self {
+        let receipt = Self {
             schema: RECEIPT_SCHEMA,
             state: "preparing".to_owned(),
             run: run.to_owned(),
@@ -340,19 +341,25 @@ impl LeafReceipt {
             created: now_unix_secs(),
             child: None,
             argv0: None,
-        })
+        };
+        write_receipt(common, run, &receipt)?;
+        Ok(receipt)
     }
 
-    pub(crate) fn admitted_task(&self, child: ProcessIdentity, argv0: &str) -> Self {
-        Self {
+    pub(crate) fn admit_task(
+        &self,
+        common: &Path,
+        child: ProcessStamp,
+        argv0: &str,
+    ) -> io::Result<Self> {
+        let receipt = Self {
             state: "admitted".to_owned(),
-            child: Some(ProcessStamp {
-                pid: child.pid,
-                start_time: child.start_time,
-            }),
+            child: Some(child),
             argv0: safe_argv0(argv0),
             ..self.clone()
-        }
+        };
+        write_receipt(common, &self.run, &receipt)?;
+        Ok(receipt)
     }
 
     fn matches_task_leaf(&self) -> bool {
