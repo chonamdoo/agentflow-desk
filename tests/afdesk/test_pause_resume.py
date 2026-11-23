@@ -2762,7 +2762,7 @@ def test_pause_and_resume_preserve_0_and_4_on_stdout_write_error(tmp_path: Path)
         assert rc_resume0 == 0, err_resume0
         resumed_row = board_row()
         assert resumed_row["card_state"] == "IDLE"
-        assert resumed_row["attempt"] == 2
+        assert resumed_row["attempt"]["n"] == 2
 
         rc_pause0, err_pause0 = run_broken_stdout(["pause", "--run", run], HUMAN_ENV)
         assert rc_pause0 == 0, err_pause0
@@ -2806,23 +2806,23 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
         )
         assert paused.returncode == 0, paused.stdout + paused.stderr
 
-        ab_dead = harness.run_af_env(
-            ["abort", "--run", run],
+        rec_dead = harness.run_af_env(
+            ["reconcile", "--run", run],
             cwd=ctx.path,
             binary=binary,
             home=ctx.home,
             state_root=ctx.state_root,
             env=_merged_test_env(
                 {
-                    "AF_TEST_FAULT": "abort.intent_linked:kill",
+                    "AF_TEST_FAULT": "reconcile.pause_cleanup:kill",
                     "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep",
                 }
             ),
             timeout=20.0,
         )
-        assert ab_dead.returncode != 0
-        dead_tmps = sorted(run_dir.glob("abort.intent.*.tmp"))
-        assert len(dead_tmps) == 1, dead_tmps
+        assert rec_dead.returncode != 0
+        owner_sidecar = run_dir / "ledger.lock.owner"
+        assert owner_sidecar.is_file(), list(run_dir.iterdir())
 
         before = board_row()
         assert before["card_state"] == "PAUSED"
@@ -2842,7 +2842,7 @@ def test_reconcile_paused_cleans_stale_files_and_board_projects_stale_files(tmp_
         assert body["converged"] is True, body
         assert body["pending"] == [], body
         assert "stale_files" in body["done"], body
-        assert not dead_tmps[0].exists()
+        assert not owner_sidecar.exists()
 
         after = board_row()
         assert after["cleanup"]["pending"] == [], after

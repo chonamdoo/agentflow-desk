@@ -3107,7 +3107,7 @@ fn reconcile_one_run_with_actor_cleanup(
     if cleanup_actors
         && !from_guard
         && (final_desired == "aborted"
-            || (final_desired == "done"
+            || (matches!(final_desired, "done" | "paused")
                 && pending_out.iter().any(is_guard_lock_held_stale_pending)))
     {
         cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
