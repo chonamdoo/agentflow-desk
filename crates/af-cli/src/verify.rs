@@ -1669,10 +1669,11 @@ impl LockNeeds {
     }
 
     fn for_node_argv(argv: &[String]) -> Self {
-        match node_inline_kind(argv) {
-            NodeInline::Version => Self::default(),
-            NodeInline::Code(code) => Self::for_node_source(&code),
-            NodeInline::Other => Self::NPM,
+        match node_invocation(argv) {
+            NodeInvocation::Version => Self::default(),
+            NodeInvocation::Inline(code) => Self::for_node_source(&code),
+            NodeInvocation::File => Self::BOTH,
+            NodeInvocation::Other => Self::NPM,
         }
     }
 
@@ -2397,6 +2398,23 @@ struct GateRun {
     mode: GateMode,
 }
 
+impl GateRun {
+    fn into_receipt(mut self, has_observe: bool) -> Value {
+        if let Some(fields) = self.receipt.as_object_mut() {
+            fields.remove("env_keys");
+            if has_observe {
+                fields.insert("mode".to_owned(), json!(self.mode.as_str()));
+                let flaky = match self.mode {
+                    GateMode::Enforce => json!(false),
+                    GateMode::Observe => Value::Null,
+                };
+                fields.insert("flaky".to_owned(), flaky);
+            }
+        }
+        self.receipt
+    }
+}
+
 struct ObserveTree<'a> {
     ctl: &'a Ctl,
     sha: &'a str,
@@ -2526,8 +2544,6 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     };
     let mut receipt = json!({
         "id": g.id, "argv": g.argv, "required": effective_required, "phase": g.phase,
-        "mode": g.mode.as_str(),
-        "flaky": if g.mode == GateMode::Observe { Value::Null } else { json!(false) },
         "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
@@ -2960,6 +2976,7 @@ fn run_stack(
         .iter()
         .enumerate()
         .partition(|(_, g)| g.mode == GateMode::Enforce);
+    let has_observe = !observe_gates.is_empty();
     // The verify-time isolation probe (§32.x feat/1b-network-gates): once
     // per stack of a `none_enforced` run that has a `none` gate.
     let mut net_probe = (job.enforced && enforce_gates.iter().any(|(_, g)| !g.network_required))
@@ -3029,7 +3046,7 @@ fn run_stack(
         (outcome.name(), aggregate_reason.map(str::to_owned))
     };
     if allow_observe && !observe_first && result == "green" && !af_sandbox::interrupted() {
-        if crate::seams::disabled("disposable_checkout") && !observe_gates.is_empty() {
+        if crate::seams::disabled("disposable_checkout") && has_observe {
             if net_probe.is_none()
                 && job.enforced
                 && observe_gates.iter().any(|(_, g)| !g.network_required)
@@ -3101,11 +3118,7 @@ fn run_stack(
         "toolchain_probe": probe_receipt, "toolchain_probes": probes,
         "network_probe": network_probe,
         "result": result, "reason": reason,
-        "gates": gates.iter().map(|g| {
-            let mut r = g.receipt.clone();
-            if let Some(o) = r.as_object_mut() { o.remove("env_keys"); }
-            r
-        }).collect::<Vec<_>>(),
+        "gates": gates.into_iter().map(|g| g.into_receipt(has_observe)).collect::<Vec<_>>(),
     });
     (
         StackRun {
@@ -3351,8 +3364,6 @@ fn observe_error_gate(
 ) -> GateRun {
     let mut receipt = json!({
         "id": g.id, "argv": g.argv, "required": false, "phase": g.phase,
-        "mode": g.mode.as_str(),
-        "flaky": Value::Null,
         "execution": g.execution, "cwd": rel_of(&stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
@@ -5856,9 +5867,10 @@ fn python_source_needs_uv(source: &str) -> bool {
     false
 }
 
-enum NodeInline {
+enum NodeInvocation {
     Version,
-    Code(String),
+    Inline(String),
+    File,
     Other,
 }
 
@@ -5868,8 +5880,9 @@ fn has_trailing_node_flag(tail: &[String]) -> bool {
         .any(|arg| arg.starts_with('-'))
 }
 
-fn node_inline_kind(args: &[String]) -> NodeInline {
+fn node_invocation(args: &[String]) -> NodeInvocation {
     let mut i = 1usize;
+    let mut can_inspect_inline = true;
     while let Some(arg) = args.get(i) {
         if matches!(
             arg.as_str(),
@@ -5884,28 +5897,39 @@ fn node_inline_kind(args: &[String]) -> NodeInline {
             continue;
         }
         if matches!(arg.as_str(), "-v" | "--version") {
-            return NodeInline::Version;
+            return if can_inspect_inline {
+                NodeInvocation::Version
+            } else {
+                NodeInvocation::Other
+            };
         }
         if matches!(arg.as_str(), "-e" | "--eval" | "-p" | "--print") {
             return match args.get(i + 1) {
-                Some(code) if !has_trailing_node_flag(&args[i + 2..]) => {
-                    NodeInline::Code(code.clone())
+                Some(code) if can_inspect_inline && !has_trailing_node_flag(&args[i + 2..]) => {
+                    NodeInvocation::Inline(code.clone())
                 }
-                _ => NodeInline::Other,
+                _ => NodeInvocation::Other,
             };
         }
         if let Some(code) = arg
             .strip_prefix("--eval=")
             .or_else(|| arg.strip_prefix("--print="))
         {
-            if has_trailing_node_flag(&args[i + 1..]) {
-                return NodeInline::Other;
+            if !can_inspect_inline || has_trailing_node_flag(&args[i + 1..]) {
+                return NodeInvocation::Other;
             }
-            return NodeInline::Code(code.to_owned());
+            return NodeInvocation::Inline(code.to_owned());
         }
-        return NodeInline::Other;
+        match arg.as_str() {
+            "--" if args.get(i + 1).is_some_and(|v| v != "-") => return NodeInvocation::File,
+            "--" | "-" => return NodeInvocation::Other,
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" => i += 2,
+            _ if arg.starts_with('-') => i += 1,
+            _ => return NodeInvocation::File,
+        }
+        can_inspect_inline = false;
     }
-    NodeInline::Other
+    NodeInvocation::Other
 }
 
 enum JsTok<'a> {
@@ -6881,6 +6905,31 @@ fn lookup_checkout_dir(checkout_canon: &Path, rel: &str) -> Option<PathBuf> {
 mod k30_r4_tests {
     use super::*;
 
+    #[test]
+    fn gate_receipts_keep_legacy_bytes_for_enforce_only_stacks() {
+        let receipt = |mode, has_observe| {
+            GateRun {
+                receipt: json!({"id": "lint", "outcome": "green", "env_keys": ["PATH"]}),
+                required: mode == GateMode::Enforce,
+                outcome: Outcome::Green,
+                mode,
+            }
+            .into_receipt(has_observe)
+        };
+        assert_eq!(
+            af_core::ledger::canonical(&receipt(GateMode::Enforce, false)),
+            br#"{"id":"lint","outcome":"green"}"#
+        );
+        assert_eq!(
+            receipt(GateMode::Enforce, true),
+            json!({"id": "lint", "outcome": "green", "mode": "enforce", "flaky": false})
+        );
+        assert_eq!(
+            receipt(GateMode::Observe, true),
+            json!({"id": "lint", "outcome": "green", "mode": "observe", "flaky": null})
+        );
+    }
+
     fn test_gate(id: &str, argv: &[&str], mode: GateMode) -> Gate {
         Gate {
             id: id.to_owned(),
@@ -6959,6 +7008,17 @@ mod k30_r4_tests {
             assert_eq!(check(&["python3", "-c", code]), LockNeeds::BOTH, "{code}");
         }
         assert_eq!(check(&["python3", "-m", "pytest"]), LockNeeds::BOTH);
+
+        for argv in [
+            vec!["node", "gate.cjs"],
+            vec!["node", "--no-warnings", "./gate.mjs"],
+            vec!["node", "--", "gate.cjs"],
+            vec!["node", "--test", "gate.cjs"],
+            vec!["node", "--require", "./setup.cjs", "gate.cjs"],
+            vec!["node", "--require=./setup.cjs", "gate.cjs", "-e"],
+        ] {
+            assert_eq!(check(&argv), LockNeeds::BOTH, "{argv:?}");
+        }
 
         for argv in [
             vec![

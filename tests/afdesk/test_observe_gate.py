@@ -251,6 +251,8 @@ def test_observe_fail_does_not_block(tmp_path: Path):
     assert r.returncode in (0, 2), r.stdout + r.stderr
     receipt = _latest_verify_receipt(ctx, started.run_id)
     assert receipt["result"] == "green"
+    enforce_gate = next(g for g in receipt["gates"] if g["id"] == "enforce-test")
+    assert (enforce_gate["mode"], enforce_gate["flaky"]) == ("enforce", False)
     obs_gate = next(g for g in receipt["gates"] if g["id"] == "observe-test")
     assert obs_gate["mode"] == "observe"
     assert obs_gate["outcome"] == "fail"
@@ -669,7 +671,10 @@ def test_observe_missing_receipt_does_not_error(tmp_path: Path):
         assert receipt["result"] == expected, (case, receipt)
         assert receipt["reason"] == ("gate_error" if expected == "error" else None)
         gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
-        assert gate["mode"] == ("observe" if case == "observe" else "enforce")
+        if case == "observe":
+            assert (gate["mode"], gate["flaky"]) == ("observe", None)
+        else:
+            assert "mode" not in gate and "flaky" not in gate
         assert gate["required"] is False
         assert (gate["outcome"], gate["reason"]) == ("error", "no_receipt")
         assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (0, None, False)
@@ -702,7 +707,10 @@ def test_observe_missing_receipt_does_not_error(tmp_path: Path):
         assert receipt["result"] == expected_stack, (case, receipt)
         assert receipt["reason"] is None
         gate = next(g for g in receipt["gates"] if g["id"] == "receipt-test")
-        assert gate["mode"] == ("observe" if case == "observe" else "enforce")
+        if case == "observe":
+            assert gate["mode"] == "observe"
+        else:
+            assert "mode" not in gate and "flaky" not in gate
         assert gate["required"] is expected_req
         assert (gate["outcome"], gate["reason"]) == ("fail", "signal_9")
         assert (gate["exit_code"], gate["signal"], gate["timed_out"]) == (None, signal.SIGKILL, False)
@@ -767,6 +775,12 @@ def test_observe_runs_after_required(tmp_path: Path):
         receipt_a = _latest_verify_receipt(ctx_a, started_a.run_id)
         assert receipt_a["result"] == "fail"
         assert "observe-test" not in [g["id"] for g in receipt_a["gates"]]
+        assert (receipt_a["gates"][0]["mode"], receipt_a["gates"][0]["flaky"]) == ("enforce", False)
+        assert all(
+            "observed" not in record["payload"]
+            for record in harness.ledger_records(ctx_a.common, started_a.run_id)
+            if record["type"] == "evidence.verify"
+        )
         assert not obs_a.exists()
 
         gates_flaky = [
@@ -1116,7 +1130,10 @@ def test_wrapper_keeps_locked_tools(tmp_path: Path, mode: str):
         assert receipt["provisioning"]["kind"] == "none"
         assert "VIRTUAL_ENV" not in receipt["env_keys"]
     else:
-        assert wrapper["mode"] == "enforce"
+        if mode == "enforce-with-observe":
+            assert (wrapper["mode"], wrapper["flaky"]) == ("enforce", False)
+        else:
+            assert "mode" not in wrapper and "flaky" not in wrapper
         assert receipt["provisioning"]["kind"] == "uv_lock"
 
 
@@ -1173,7 +1190,10 @@ def test_observe_node_wrapper_keeps_locked_tools(tmp_path: Path):
     assert wrapper["provisioning"]["kind"] == "npm_lock"
 
 
-def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path):
+@pytest.mark.parametrize(("entrypoint", "mode"), [
+    ("inline", "observe"), ("file", "observe"), ("file", "enforce"),
+])
+def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path, entrypoint: str, mode: str):
     af = harness.default_af_bin()
     node = shutil.which("node")
     assert node is not None
@@ -1188,16 +1208,14 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path):
         encoding="utf-8",
     )
     uv.chmod(0o755)
-    gates = [{
-        "id": "lint",
-        "command": [
-            "node", "-e",
-            "require('node:child_process').execFileSync('ruff', ['--version'], {stdio: 'inherit'})",
-        ],
-        "mode": "observe",
-    }]
+    source = "require('node:child_process').execFileSync('ruff', ['--version'], {stdio: 'inherit'})"
+    gate_files = {"uv.lock": "version = 1\n"}
+    if entrypoint == "file":
+        gate_files["gate.cjs"] = source
+    command = ["node", "gate.cjs"] if entrypoint == "file" else ["node", "-e", source]
+    gates = [{"id": "lint", "command": command, "mode": mode}]
     ctx, started, _ = _setup_run(
-        tmp_path, gates=gates, gate_files={"uv.lock": "version = 1\n"}, binary=af,
+        tmp_path, gates=gates, gate_files=gate_files, binary=af,
         install_args=("--ci", "--toolchain", f"node={node}", "--toolchain", f"uv={uv}"),
     )
     result = harness.run_af_env(
@@ -1207,11 +1225,17 @@ def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path):
     assert result.returncode in (0, 2), result.stdout + result.stderr
     receipt = _latest_verify_receipt(ctx, started.run_id)
     assert receipt["result"] == "green", receipt
-    assert receipt["provisioning"]["kind"] == "none"
     lint = receipt["gates"][0]
-    assert (lint["id"], lint["mode"], lint["outcome"]) == ("lint", "observe", "green"), lint
+    assert (lint["id"], lint["outcome"]) == ("lint", "green"), lint
     assert lint["stdout"] == "locked-ruff"
-    assert lint["provisioning"]["kind"] == "uv_lock"
+    if mode == "observe":
+        assert lint["mode"] == "observe"
+        assert lint["provisioning"]["kind"] == "uv_lock"
+        assert receipt["provisioning"]["kind"] == "none"
+    else:
+        assert "mode" not in lint and "flaky" not in lint
+        assert "provisioning" not in lint
+        assert receipt["provisioning"]["kind"] == "uv_lock"
 
 
 @pytest.mark.parametrize("with_observe", [False, True])
@@ -1443,8 +1467,27 @@ def test_enforce_is_default(tmp_path: Path):
     )
     receipt = _latest_verify_receipt(ctx, started.run_id)
     assert receipt["result"] == "fail"
-    g2 = next(g for g in receipt["gates"] if g["id"] == "test2")
-    assert g2["mode"] == "enforce"
+    assert [g["id"] for g in receipt["gates"]] == ["test1", "test2"]
+    legacy_gate_keys = {
+        "argv", "cases", "cwd", "execution", "exit_code", "id", "junit_source", "network",
+        "network_effective", "outcome", "phase", "reason", "required", "signal", "stderr",
+        "stdout", "tests", "timed_out",
+    }
+    for gate in receipt["gates"]:
+        assert set(gate) == legacy_gate_keys
+
+    verify_facts = [
+        record for record in harness.ledger_records(ctx.common, started.run_id)
+        if record["type"] == "evidence.verify"
+    ]
+    assert verify_facts and all("observed" not in record["payload"] for record in verify_facts)
+    pinned = [record for record in verify_facts if "receipt" in record["payload"]]
+    assert pinned
+    for record in pinned:
+        path = ctx.common / "agent-flow" / "runs" / started.run_id / "verify" / f"{record['seq']}.json"
+        body = path.read_bytes()
+        assert all(set(gate) == legacy_gate_keys for gate in json.loads(body)["gates"])
+        assert record["payload"]["receipt"] == {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
 
     legacy_prof = tmp_path / "t9" / "legacy.yaml"
     legacy_prof.write_text(_profile_yaml(gates, pid="legacy"), encoding="utf-8")
@@ -1527,7 +1570,7 @@ def test_enforce_is_default(tmp_path: Path):
     assert rec_ok["result"] == "green", rec_ok
     assert rec_ok["reason"] is None
     g_opt = next(g for g in rec_ok["gates"] if g["id"] == "opt-killed")
-    assert g_opt["mode"] == "enforce"
+    assert "mode" not in g_opt and "flaky" not in g_opt
     assert g_opt["required"] is False
     assert (g_opt["outcome"], g_opt["reason"]) == ("fail", "signal_9")
     assert (g_opt["exit_code"], g_opt["signal"], g_opt["timed_out"]) == (None, signal.SIGKILL, False)
