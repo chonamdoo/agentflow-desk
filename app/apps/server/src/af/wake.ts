@@ -17,6 +17,19 @@ export function formatWorkerReport(text: string): string {
   return `에이전트 보고(미검증): ${text}`;
 }
 
+const STEER_FALLBACK_CODES = new Set([
+  "no_turn",
+  "unsupported",
+  "compacting",
+  "turn_not_steerable",
+]);
+
+function isSteerDeclinedError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && STEER_FALLBACK_CODES.has(code);
+}
+
 export interface SendRoleInputResult extends SendMessageResponse {
   readonly queuedMessageId?: string;
 }
@@ -105,15 +118,23 @@ export async function wakeRole(
           : "codeden";
 
   if (whenBusy === "steer" && deps.steerRoleInput) {
-    await deps.steerRoleInput(session.id, input);
-    deps.recorder.recordTurn(session.id, ctx);
-    return {
-      sessionId: session.id,
-      status: "steered",
-      provenance: ctx.provenance,
-      userTurnId: ctx.userTurnId,
-      turnNo: ctx.turnNo,
-    };
+    let steered = false;
+    try {
+      await deps.steerRoleInput(session.id, input);
+      steered = true;
+    } catch (error) {
+      if (!isSteerDeclinedError(error)) throw error;
+    }
+    if (steered) {
+      deps.recorder.recordTurn(session.id, ctx);
+      return {
+        sessionId: session.id,
+        status: "steered",
+        provenance: ctx.provenance,
+        userTurnId: ctx.userTurnId,
+        turnNo: ctx.turnNo,
+      };
+    }
   }
 
   deps.recorder.stageDirectSend(input, ctx);

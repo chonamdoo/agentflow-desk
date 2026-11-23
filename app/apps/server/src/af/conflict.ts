@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { withNoAutoMaintenanceEnv } from "@codeden/providers";
 import type { Exec } from "../services/exec";
 import { isValidWorktreePath, type ProjectionDb, type ProjectionRunRecord } from "./projection-db";
 
@@ -170,6 +171,7 @@ export class AfConflictTracker {
             ["diff", "--no-ext-diff", "--no-textconv", "--name-only", `${base}..HEAD`, "--"],
             {
               cwd: worktree,
+              env: withNoAutoMaintenanceEnv(process.env),
               timeoutMs: 10_000,
               signal: this.shutdown.signal,
             },

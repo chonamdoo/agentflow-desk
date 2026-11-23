@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { GitCredential } from "@codeden/contracts";
-import { logSpawn } from "@codeden/providers";
+import { logSpawn, noAutoMaintenanceOverrides, withNoAutoMaintenanceEnv } from "@codeden/providers";
 import { CommandError } from "../errors";
 import { childEnv } from "../process/env";
 import { captureProcessLife, killTree, killTreeAndOrphans } from "../process/tree";
@@ -43,6 +43,8 @@ export function notARepo(cwd: string): CommandError {
 /** Git's own message for a folder outside any repository (`LC_ALL=C` keeps it in English). */
 const NOT_A_REPO = /^fatal: not a git repository/m;
 
+export { withNoAutoMaintenanceEnv };
+
 /**
  * Run `git` non-interactively: no terminal prompts, no credential manager windows, no pager,
  * no editor, stable output. Throws `CommandError("git_failed")` with stderr for unexpected
@@ -67,6 +69,7 @@ export function git(cwd: string, args: string[], opts: GitOptions = {}): Promise
         LC_ALL: "C",
         ...opts.env,
         ...(opts.credential ? credentialEnv(opts.credential) : {}),
+        ...noAutoMaintenanceOverrides(opts.env ?? {}),
       }),
       stdio: ["pipe", "pipe", "pipe"],
     });

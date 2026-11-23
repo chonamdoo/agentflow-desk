@@ -116,7 +116,12 @@ export class MainWindow {
     return this.origin;
   }
 
+  isDestroyed(): boolean {
+    return this.window.isDestroyed() || this.window.webContents.isDestroyed();
+  }
+
   show(): void {
+    if (this.window.isDestroyed()) return;
     if (this.window.isMinimized()) this.window.restore();
     this.window.show();
     this.window.focus();

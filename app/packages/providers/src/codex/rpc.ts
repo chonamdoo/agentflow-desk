@@ -25,6 +25,17 @@ export interface CodexRpcHandlers {
 type ClientMethod = ClientRequest["method"];
 type ParamsOf<M extends ClientMethod> = Extract<ClientRequest, { method: M }>["params"];
 
+export const DEFAULT_CODEX_RPC_TIMEOUT_MS = 120_000;
+
+export interface CodexRpcOptions {
+  readonly requestTimeoutMs?: number;
+}
+
+export interface CodexRpcRequestOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
 /**
  * JSON-RPC over the `codex app-server` stdio transport: one JSON message per line, no
  * `jsonrpc` field. Ids are numbers we allocate; server requests carry their own ids (which
@@ -34,17 +45,20 @@ export class CodexRpc {
   private nextId = 1;
   private readonly pending = new Map<
     number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; cleanup: () => void }
   >();
   private stderrTail = "";
   private exited = false;
   private readonly exitComplete = Promise.withResolvers<void>();
+  private readonly defaultTimeoutMs: number;
 
   constructor(
     private readonly child: ChildProcess,
     private readonly handlers: CodexRpcHandlers,
     launchEvidence?: Promise<void>,
+    options?: CodexRpcOptions,
   ) {
+    this.defaultTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_CODEX_RPC_TIMEOUT_MS;
     const stdout = child.stdout;
     if (!stdout || !child.stdin) throw new Error("codex app-server needs piped stdio");
     createInterface({ input: stdout }).on("line", (line) => this.onLine(line));
@@ -66,12 +80,53 @@ export class CodexRpc {
     return this.exited;
   }
 
-  request<T, M extends ClientMethod = ClientMethod>(method: M, params: ParamsOf<M>): Promise<T> {
+  request<T, M extends ClientMethod = ClientMethod>(
+    method: M,
+    params: ParamsOf<M>,
+    opts?: CodexRpcRequestOptions,
+  ): Promise<T> {
     if (this.exited)
       return Promise.reject(new CodexRpcError(-32000, "codex app-server is not running"));
+    if (opts?.signal?.aborted)
+      return Promise.reject(
+        new CodexRpcError(-32002, `codex app-server request aborted: ${method}`),
+      );
     const id = this.nextId++;
+    const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        entry.cleanup();
+        reject(new CodexRpcError(-32002, `codex app-server request aborted: ${method}`));
+      };
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        opts?.signal?.removeEventListener("abort", onAbort);
+      };
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          this.pending.delete(id);
+          entry.cleanup();
+          reject(
+            new CodexRpcError(
+              -32001,
+              `codex app-server request timed out after ${timeoutMs}ms: ${method}`,
+            ),
+          );
+          void this.close();
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, cleanup });
       this.write({ id, method, params });
     });
   }
@@ -125,6 +180,7 @@ export class CodexRpc {
       const pending = this.pending.get(msg.id as number);
       if (!pending) return;
       this.pending.delete(msg.id as number);
+      pending.cleanup();
       const error = msg.error as { code?: number; message?: string; data?: unknown } | undefined;
       if (error)
         pending.reject(
@@ -153,7 +209,10 @@ export class CodexRpc {
     this.exited = true;
     this.exitComplete.resolve();
     const error = new CodexRpcError(-32000, `codex app-server exited (code ${code ?? "unknown"})`);
-    for (const pending of this.pending.values()) pending.reject(error);
+    for (const pending of this.pending.values()) {
+      pending.cleanup();
+      pending.reject(error);
+    }
     this.pending.clear();
     this.handlers.onExit(code, this.stderrTail);
   }
