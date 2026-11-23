@@ -515,24 +515,23 @@ pub fn retirement(
     Some(check("pricing.retirement", Warning, model, message, fix))
 }
 
-fn pricing_checks(
+fn pinned_retirement_targets(
     runs: &[(String, Vec<Record>)],
     profile: Option<&Value>,
-    today: i64,
-    out: &mut Vec<Check>,
-) -> Result<(), String> {
-    let pricing = crate::host::pricing().map_err(|(e, _)| e)?;
+) -> Vec<(String, String, String)> {
     let mut pinned: Vec<(String, String, String)> = Vec::new();
     for (run, records) in runs {
         for r in records {
             if let Payload::RunCreated(created) = &r.payload {
                 for p in &created.providers {
+                    if p.role != "worker" {
+                        continue;
+                    }
                     pinned.push((
                         p.model.clone(),
-                        format!("{} of run {run}", p.role),
+                        format!("worker of run {run}"),
                         format!(
-                            "af abort --run {run}, then af start --model {}=<another model>",
-                            p.role
+                            "af abort --run {run}, then af start --model worker=<another model>"
                         ),
                     ));
                 }
@@ -552,6 +551,17 @@ fn pricing_checks(
             }
         }
     }
+    pinned
+}
+
+fn pricing_checks(
+    runs: &[(String, Vec<Record>)],
+    profile: Option<&Value>,
+    today: i64,
+    out: &mut Vec<Check>,
+) -> Result<(), String> {
+    let pricing = crate::host::pricing().map_err(|(e, _)| e)?;
+    let pinned = pinned_retirement_targets(runs, profile);
     for (model, by, fix) in pinned {
         let Some(date) = pricing
             .models
@@ -1327,6 +1337,63 @@ mod tests {
         );
         assert!(at("2025-01-01").unwrap().message.contains("retired on"));
         assert!(at("not-a-date").is_none());
+    }
+
+    #[test]
+    fn pricing_checks_skips_legacy_reviewer_provider_pin_and_keeps_worker_fix() {
+        let run = "0194b8c0-1234-7000-8000-000000000001";
+        let genesis = af_core::ledger::seal_genesis(
+            run,
+            json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [
+                        {"role": "worker", "model": "claude-sonnet-5-5"},
+                        {"role": "reviewer", "model": "claude-opus-5-5"}
+                    ],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        let records = af_core::read(&genesis, run).ledger.records;
+        let profile = json!({
+            "execution": {
+                "reviewers": [
+                    {"candidates": [{"provider": "claude", "model": "claude-opus-5-5"}]}
+                ]
+            }
+        });
+        let targets = pinned_retirement_targets(&[(run.to_owned(), records)], Some(&profile));
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    "claude-sonnet-5-5".to_owned(),
+                    format!("worker of run {run}"),
+                    format!("af abort --run {run}, then af start --model worker=<another model>"),
+                ),
+                (
+                    "claude-opus-5-5".to_owned(),
+                    "a reviewer candidate of the next start".to_owned(),
+                    "af stack check".to_owned(),
+                ),
+            ]
+        );
     }
 
     #[test]

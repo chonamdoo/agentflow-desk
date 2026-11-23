@@ -19,10 +19,132 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat,
+};
 use serde_json::{Map, Value};
 
 pub const LEDGER: &str = "ledger.jsonl";
+pub(crate) const PREPARED_LEDGER_SYNC: &str = "ledger.cleanup-sync.pending";
+
+pub(crate) fn check_cleanup_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "budget_expired"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn is_prepared_ledger_name(name: &str) -> bool {
+    let Some((pid, seq)) = name
+        .strip_prefix(".ledger.jsonl.tmp-")
+        .and_then(|suffix| suffix.split_once('-'))
+    else {
+        return false;
+    };
+    pid.parse::<u32>()
+        .is_ok_and(|n| n > 0 && n.to_string() == pid)
+        && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
+}
+
+pub(crate) fn is_owned_prepared_ledger(stat: &rustix::fs::Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode).is_file()
+        && stat.st_uid == rustix::process::geteuid().as_raw()
+        && stat.st_nlink == 1
+        && stat.st_mode & 0o077 == 0
+}
+
+fn cleanup_sync_stat(dir: &OwnedFd, name: &str) -> io::Result<Option<rustix::fs::Stat>> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if is_cleanup_sync_record(&st) => Ok(Some(st)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cleanup sync record",
+        )),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn is_cleanup_sync_record(st: &rustix::fs::Stat) -> bool {
+    is_owned_prepared_ledger(st) && st.st_mode & 0o7777 == 0o600 && st.st_size == 0
+}
+
+pub(crate) fn cleanup_sync_pending(dir: &OwnedFd, name: &str) -> io::Result<bool> {
+    Ok(cleanup_sync_stat(dir, name)?.is_some())
+}
+
+pub(crate) fn arm_cleanup_sync(
+    dir: &OwnedFd,
+    name: &str,
+    check_budget: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    check_budget()?;
+    let fd = match openat(
+        dir,
+        name,
+        OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC
+            | OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::EXIST) => {
+            cleanup_sync_stat(dir, name)?;
+            check_budget()?;
+            openat(
+                dir,
+                name,
+                OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY,
+                Mode::empty(),
+            )?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let held = fstat(&fd)?;
+    if !cleanup_sync_stat(dir, name)?.is_some_and(|st| {
+        is_cleanup_sync_record(&held) && st.st_dev == held.st_dev && st.st_ino == held.st_ino
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cleanup sync record changed",
+        ));
+    }
+    check_budget()?;
+    fsync(&fd)?;
+    check_budget()?;
+    fsync(dir)?;
+    Ok(())
+}
+
+pub(crate) fn finish_cleanup_sync(
+    dir: &OwnedFd,
+    name: &str,
+    check_budget: impl Fn() -> io::Result<()>,
+    sync: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(held) = cleanup_sync_stat(dir, name)? else {
+        return Ok(());
+    };
+    check_budget()?;
+    crate::seams::fault("cleanup.before_sync").map_err(|(msg, _)| io::Error::other(msg))?;
+    check_budget()?;
+    sync()?;
+    if !cleanup_sync_stat(dir, name)?
+        .is_some_and(|st| st.st_dev == held.st_dev && st.st_ino == held.st_ino)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cleanup sync record changed",
+        ));
+    }
+    check_budget()?;
+    unlinkat(dir, name, AtFlags::empty())?;
+    Ok(())
+}
 
 /// `(dev, ino, size, mtime_s, mtime_ns)` of the ledger ([`RunDir::ledger_stamp`]).
 pub type LedgerStamp = (u64, u64, i64, i64, i64);
@@ -283,9 +405,17 @@ impl RunDir {
     /// Directory handles survive rename: after releasing a lock for an
     /// observation, reopen the canonical path and reject an inode replacement.
     pub fn same_directory(&self, other: &Self) -> io::Result<bool> {
+        self.same_directory_fd(&other.dir)
+    }
+
+    pub(crate) fn same_directory_fd(&self, other: &OwnedFd) -> io::Result<bool> {
         let original = fstat(&self.dir)?;
-        let fresh = fstat(&other.dir)?;
+        let fresh = fstat(other)?;
         Ok(original.st_dev == fresh.st_dev && original.st_ino == fresh.st_ino)
+    }
+
+    pub(crate) fn directory_fd(&self) -> &OwnedFd {
+        &self.dir
     }
 
     /// Repository common git dir for this run.
@@ -454,24 +584,9 @@ impl RunDir {
         Ok(Some(bytes))
     }
 
-    /// The bytes of a top-level sidecar (`None` when absent).
-    pub fn read_sidecar(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let fd = match openat(
-            &self.dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(errno) => return Err(errno.into()),
-        };
-        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
-            return Err(io::Error::other(format!("{name} is not a regular file")));
-        }
-        let mut bytes = Vec::new();
-        File::from(fd).read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+    pub(crate) fn read_sidecar_bounded(&self, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
+        af_boundary::repo::read_regular_file_at(&self.dir, Path::new(name), Some(max_bytes))
+            .map(|(bytes, _)| bytes)
     }
 
     pub fn run(&self) -> &str {
@@ -915,8 +1030,11 @@ impl RunDir {
     /// Acquire the run lock with explicit `timeout` using bounded kernel-blocking
     /// `flock` slices (visible in `/proc/locks` wait chains without hanging indefinitely).
     pub fn lock_timeout(&self, timeout: std::time::Duration) -> io::Result<RunLock> {
+        self.lock_until(Instant::now() + timeout)
+    }
+
+    pub(crate) fn lock_until(&self, deadline: Instant) -> io::Result<RunLock> {
         self.ensure_lock_names(false)?;
-        let deadline = std::time::Instant::now() + timeout;
         loop {
             let (file, held) = self.open_verified_run_lock()?;
             match file.try_lock() {
@@ -1056,8 +1174,58 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(&self, lock: &RunLock, bytes: &[u8]) -> Result<(), AppendError> {
-        self.replace_file_split(lock, LEDGER, bytes)
+    pub(crate) fn cleanup_prepared_ledgers(
+        &self,
+        _lock: &RunLock,
+        deadline: Instant,
+    ) -> io::Result<bool> {
+        self.cleanup_prepared_ledgers_checked(
+            || check_cleanup_deadline(Some(deadline)),
+            || fsync(&self.dir).map_err(Into::into),
+        )
+    }
+
+    fn cleanup_prepared_ledgers_checked(
+        &self,
+        check_budget: impl Fn() -> io::Result<()>,
+        sync: impl Fn() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        check_budget()?;
+        finish_cleanup_sync(&self.dir, PREPARED_LEDGER_SYNC, &check_budget, &sync)?;
+        let entries = Dir::read_from(&self.dir)?;
+        let mut removed = false;
+        for entry in entries {
+            check_budget()?;
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if !is_prepared_ledger_name(name) {
+                continue;
+            }
+            let Some(held) = self.present(name)?.filter(is_owned_prepared_ledger) else {
+                continue;
+            };
+            if !removed {
+                arm_cleanup_sync(&self.dir, PREPARED_LEDGER_SYNC, &check_budget)?;
+            }
+            if !self.present(name)?.is_some_and(|st| {
+                is_owned_prepared_ledger(&st)
+                    && st.st_dev == held.st_dev
+                    && st.st_ino == held.st_ino
+            }) {
+                return Err(io::Error::other("prepared ledger changed before cleanup"));
+            }
+            check_budget()?;
+            unlinkat(&self.dir, name, AtFlags::empty())?;
+            removed = true;
+            crate::seams::fault("cleanup.prepared_unlinked")
+                .map_err(|(msg, _)| io::Error::other(msg))?;
+        }
+        if removed {
+            finish_cleanup_sync(&self.dir, PREPARED_LEDGER_SYNC, &check_budget, sync)?;
+        }
+        Ok(removed)
     }
 
     /// Replace the run-dir file `target` with `bytes` under the run lock
@@ -1073,18 +1241,18 @@ impl RunDir {
         _lock: &RunLock,
         target: &str,
         bytes: &[u8],
+        commit: impl FnOnce(&str) -> Result<(), AppendError>,
     ) -> Result<(), AppendError> {
         let (name, fd) = self.exclusive_temp(target)?;
-        let write_sync_rename = (|| -> io::Result<()> {
+        let write_sync_rename = (|| -> Result<(), AppendError> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
             file.sync_all()?;
-            renameat(&self.dir, name.as_str(), &self.dir, target)?;
-            Ok(())
+            commit(&name)
         })();
         if let Err(e) = write_sync_rename {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
-            return Err(AppendError::Io(e));
+            return Err(e);
         }
         #[cfg(test)]
         if TEST_FAIL_REPLACE_DIR_SYNC.with(|c| c.replace(false)) {
@@ -1101,13 +1269,16 @@ impl RunDir {
     /// Replace the run-dir file `target` with `bytes` under the run lock
     /// (staging + fsync + rename + dir fsync).
     fn replace_file(&self, lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
-        self.replace_file_split(lock, target, bytes)
-            .map_err(|e| match e {
-                AppendError::DurabilityPending(ioe) | AppendError::Io(ioe) => ioe,
-                AppendError::Conflict | AppendError::AbortedIntent => {
-                    io::Error::other("unexpected replace error")
-                }
-            })
+        self.replace_file_split(lock, target, bytes, |name| {
+            renameat(&self.dir, name, &self.dir, target)
+                .map_err(|errno| AppendError::Io(errno.into()))
+        })
+        .map_err(|e| match e {
+            AppendError::DurabilityPending(ioe) | AppendError::Io(ioe) => ioe,
+            AppendError::Conflict | AppendError::AbortedIntent => {
+                io::Error::other("unexpected replace error")
+            }
+        })
     }
 
     /// Every entry below `<subdir>/` for an export (§32.x `feat/1b-export`):
@@ -1166,6 +1337,34 @@ impl RunDir {
         self.replace_file(lock, name, bytes)
     }
 
+    pub(crate) fn mark_verify_cleanup(&self, _lock: &RunLock, deadline: Instant) -> io::Result<()> {
+        check_cleanup_deadline(Some(deadline))?;
+        match openat(
+            &self.dir,
+            "verify.cleanup.pending",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(_) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        check_cleanup_deadline(Some(deadline))?;
+        fsync(&self.dir)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_verify_cleanup(
+        &self,
+        _lock: &RunLock,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        check_cleanup_deadline(Some(deadline))?;
+        match unlinkat(&self.dir, "verify.cleanup.pending", AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// `append(record, expected_prev_hash)` for a caller that holds the run
     /// lock: seal `unsealed` as the next record if the tail hash is still
     /// `expected_prev_hash`. Returns the new record's `seq`.
@@ -1175,7 +1374,17 @@ impl RunDir {
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
     ) -> Result<u64, AppendError> {
-        self.append_locked_inner(lock, unsealed, expected_prev_hash, None)
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, None, || Ok(|| Ok(())))
+    }
+
+    pub(crate) fn append_locked_checked<F: FnOnce() -> io::Result<()>>(
+        &self,
+        lock: &RunLock,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+        before_gate: impl FnOnce() -> io::Result<F>,
+    ) -> Result<u64, AppendError> {
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, None, before_gate)
     }
 
     /// Like [`append_locked`], for a caller that ALREADY holds `commit.gate`
@@ -1187,15 +1396,18 @@ impl RunDir {
         expected_prev_hash: &str,
         held_gate: Option<&CommitGateLock>,
     ) -> Result<u64, AppendError> {
-        self.append_locked_inner(lock, unsealed, expected_prev_hash, held_gate)
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, held_gate, || {
+            Ok(|| Ok(()))
+        })
     }
 
-    fn append_locked_inner(
+    fn append_locked_inner<F: FnOnce() -> io::Result<()>>(
         &self,
         lock: &RunLock,
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
         held_gate: Option<&CommitGateLock>,
+        before_gate: impl FnOnce() -> io::Result<F>,
     ) -> Result<u64, AppendError> {
         let current = self.read_ledger()?;
         let read = af_core::read(&current, &self.run);
@@ -1212,31 +1424,32 @@ impl RunDir {
         let mut next = current;
         next.extend_from_slice(&line);
 
-        // CONTRACTS.md §2.3 & M0 I10: serialize non-abort ledger commits against
-        // `publish_abort_intent` via `commit.gate`, check `abort.intent` under the gate,
-        // fire `append.checked` (§13), and hold the gate across `replace_ledger`!
-        let _commit_gate = if kind != "run.aborted" {
-            let gate = if held_gate.is_some() {
-                None
+        self.replace_file_split(lock, LEDGER, &next, |name| {
+            let pre_rename = before_gate()?;
+            // CONTRACTS.md §2.3 & M0 I10: abort.intent 확인부터 원장 rename까지 게이트를 잡는다.
+            let commit_gate = if kind != "run.aborted" {
+                let gate = if held_gate.is_some() {
+                    None
+                } else {
+                    self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?
+                };
+                if self.has_checked("abort.intent")? {
+                    return Err(AppendError::AbortedIntent);
+                }
+                crate::seams::fault("append.checked")
+                    .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
+                gate
             } else {
-                self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?
+                None
             };
-            if self.has_checked("abort.intent")? {
-                return Err(AppendError::AbortedIntent);
+            if let Some(g) = held_gate.or(commit_gate.as_ref()) {
+                g.verify_inode()?;
             }
-            crate::seams::fault("append.checked")
-                .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
-            gate
-        } else {
-            None
-        };
-
-        if let Some(g) = held_gate.or(_commit_gate.as_ref()) {
-            g.verify_inode()?;
-        }
-        kill_seam("AF_TEST_KILL_BEFORE", &kind);
-        self.replace_ledger(lock, &next)?;
-        drop(_commit_gate);
+            kill_seam("AF_TEST_KILL_BEFORE", &kind);
+            pre_rename()?;
+            renameat(&self.dir, name, &self.dir, LEDGER)
+                .map_err(|errno| AppendError::Io(errno.into()))
+        })?;
         kill_seam("AF_TEST_KILL_AFTER", &kind);
         let seq = read.ledger.records.len() as u64 + 1;
         if kind != "run.aborted"
@@ -1483,6 +1696,47 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn prepared_unlink_cut_leaves_sync_for_the_next_pass() {
+        let root = std::env::temp_dir().join(format!("af-prepared-cut-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("agent-flow")).unwrap();
+        let dir = RunDir::create(&root, "0192f3a4-5b6c-7001-8000-000000000001").unwrap();
+        let (name, file) = dir.exclusive_temp(LEDGER).unwrap();
+        drop(file);
+        let present = || dir.has_checked(&name).unwrap();
+        assert!(present());
+
+        let result = dir.cleanup_prepared_ledgers_checked(
+            || {
+                if present() {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+            },
+            || panic!("fsync must not start after the unlink reaches the deadline"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!present());
+        assert!(cleanup_sync_pending(&dir.dir, PREPARED_LEDGER_SYNC).unwrap());
+
+        let synced = std::cell::Cell::new(false);
+        let removed = dir
+            .cleanup_prepared_ledgers_checked(
+                || Ok(()),
+                || {
+                    synced.set(true);
+                    fsync(&dir.dir).map_err(Into::into)
+                },
+            )
+            .unwrap();
+        assert!(synced.get());
+        assert!(!removed);
+        assert!(!cleanup_sync_pending(&dir.dir, PREPARED_LEDGER_SYNC).unwrap());
+        assert!(!dir.has(LEDGER));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// §14.1: the ledger name's kind, from one no-follow `fstatat` — a regular
     /// file (even an unreadable one) and an absent name are not "not regular".
     #[test]
@@ -1694,7 +1948,10 @@ mod tests {
         let dir = RunDir::open(&root, run).unwrap();
         let lock = dir.lock().unwrap();
         RunDir::inject_next_replace_dir_sync_failure();
-        let res = dir.replace_ledger(&lock, b"line-1\n");
+        let res = dir.replace_file_split(&lock, LEDGER, b"line-1\n", |name| {
+            renameat(&dir.dir, name, &dir.dir, LEDGER)
+                .map_err(|errno| AppendError::Io(errno.into()))
+        });
         assert!(
             matches!(res, Err(AppendError::DurabilityPending(_))),
             "expected DurabilityPending after injected dir fsync failure"

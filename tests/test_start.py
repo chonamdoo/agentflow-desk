@@ -182,16 +182,22 @@ def test_pin_diagnostics_never_change_the_decision_or_the_effective_stacks_diges
 
 
 def test_start_resolves_model_aliases_to_full_names_and_pins_them(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §5 `run.created.providers[]`·product-gaps G-P2: alias는 전체 모델 이름으로 resolve해 pin, 모르는 이름은 rc 2·잔류 0."""
+    """원장 해당 없음 — 설계 §5 `run.created.providers[]`·product-gaps G-P2: alias는 전체 모델 이름으로 resolve해 pin, 모르는 이름과 `--model reviewer=`는 rc 2·잔류 0."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
-    body, _ = sh.ok_start(rp, "--model", "reviewer=opus", "--model", "worker=claude-sonnet-5-5")
+    body, _ = sh.ok_start(rp, "--model", "worker=opus")
     created = sh.one(rp, body["run"], "run.created")
-    assert sorted((p["role"], p["model"]) for p in created["providers"]) == [
-        ("reviewer", "claude-opus-5-5"), ("worker", "claude-sonnet-5-5")]
+    assert created["providers"] == [{"role": "worker", "model": "claude-opus-5-5"}]
     assert created["kit_version"] == ih.kit_json(rp.leader)["kit"]["version"]
+    body2, _ = sh.ok_start(rp, "--model", "worker=claude-sonnet-5-5")
+    created2 = sh.one(rp, body2["run"], "run.created")
+    assert created2["providers"] == [{"role": "worker", "model": "claude-sonnet-5-5"}]
     before = sh.residue(rp)
-    assert sh.refused(sh.start(rp, "--model", "reviewer=opux"))["refused"] == "unknown_model"
-    assert sh.residue(rp) == before
+    for bad in ("worker=opux", "reviewer=opus", "reviewer=opux"):
+        refused = sh.refused(sh.start(rp, "--model", bad))
+        assert refused["refused"] == "unknown_model", (bad, refused)
+        if bad.startswith("reviewer="):
+            assert "execution.reviewers" in refused["message"], refused
+        assert sh.residue(rp) == before
 
 
 def test_start_pins_kit_version_render_format_and_digests(af_bin: Path, tmp_path: Path):

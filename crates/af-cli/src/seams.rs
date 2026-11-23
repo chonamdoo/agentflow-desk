@@ -9,7 +9,7 @@
 use std::io;
 use std::time::Duration;
 
-/// All fault points registered by CONTRACTS.md §13 (40 points, including 7th-ed additions).
+/// Fault points for CONTRACTS.md §13 and the ledger replacement regression tests.
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const FAULT_POINTS: &[&str] = &[
     "seams.selftest",
@@ -37,6 +37,12 @@ pub const FAULT_POINTS: &[&str] = &[
     "start.genesis",
     "continue.locked",
     "append.checked",
+    "spec_confirm.before_worktree_recheck",
+    "spec_confirm.pre_rename",
+    "spec_confirm.worktree_opened",
+    "cleanup.prepared_unlinked",
+    "cleanup.receipt_unlinked",
+    "cleanup.before_sync",
     "verify.joined",
     "verify.unlocked",
     "verify.provisioned",
@@ -94,6 +100,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "worker_env",
     "fixed_root",
     "worker_dedicated_pgrp",
+    "surface_neutral",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -667,11 +674,14 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 37);
+        assert_eq!(points.len(), 46);
+        assert_eq!(devices.len(), 38);
         assert!(devices.contains("worker_dedicated_pgrp"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
+        assert!(points.contains("cleanup.prepared_unlinked"));
+        assert!(points.contains("cleanup.receipt_unlinked"));
+        assert!(points.contains("cleanup.before_sync"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));
@@ -679,6 +689,7 @@ mod tests {
         assert!(devices.contains("observe_mode"));
         assert!(devices.contains("disposable_checkout"));
         assert!(devices.contains("observe_order"));
+        assert!(devices.contains("surface_neutral"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

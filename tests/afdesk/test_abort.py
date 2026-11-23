@@ -1535,6 +1535,9 @@ def test_done_vs_intent(tmp_path: Path) -> None:
         hhit = harness.wait_fault(hlog, "append.checked", timeout=10.0)
         hst = _proc_start_time(hhit.pid)
         _wait_stopped(hhit.pid)
+        run_dir_a = _run_dir(ctx_a.common, run_a)
+        prepared = list(run_dir_a.glob(f".ledger.jsonl.tmp-{hhit.pid}-*"))
+        assert len(prepared) == 1, prepared
 
         alog = tmp_path / "abort_a.fault.log"
         abort_a = harness.popen_af_env(
@@ -1563,6 +1566,8 @@ def test_done_vs_intent(tmp_path: Path) -> None:
         assert not any(r["type"] == "approval.spec_item" for r in recs_a), (
             "append holding commit.gate MUST NOT commit after intent won commit.gate"
         )
+        row = _board_run_row(af_bin, ctx_a, run_a)
+        assert "stale_files" in row["cleanup"]["pending"], row
 
         _safe_kill_pid(ahit.pid, ast_t, signal.SIGCONT)
         out_a, err_a = abort_a.communicate(timeout=15.0)

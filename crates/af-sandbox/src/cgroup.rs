@@ -1105,6 +1105,13 @@ mod linux {
         }
     }
 
+    fn check_remove_deadline(deadline: Option<Instant>) -> io::Result<()> {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "budget_expired"));
+        }
+        Ok(())
+    }
+
     fn same_dir_entry_ids(
         parent: &OwnedFd,
         name: &str,
@@ -2203,6 +2210,15 @@ mod linux {
         /// Callers managing run lifecycle serialize create vs remove under the
         /// run lock / ownership boundary.
         pub fn remove(&self) -> io::Result<bool> {
+            self.remove_with_deadline(None)
+        }
+
+        pub fn remove_until(&self, deadline: Instant) -> io::Result<bool> {
+            self.remove_with_deadline(Some(deadline))
+        }
+
+        fn remove_with_deadline(&self, deadline: Option<Instant>) -> io::Result<bool> {
+            check_remove_deadline(deadline)?;
             match self.populated() {
                 Ok(true) => return Ok(false),
                 Ok(false) => {}
@@ -2218,13 +2234,14 @@ mod linux {
                 Err(e) => return Err(e),
             }
             for leaf in self.leaves()? {
-                let _ = leaf.remove()?;
+                let _ = leaf.remove_with_deadline(deadline)?;
             }
             match same_dir_entry(&self.parent, &self.name, &self.dir)? {
                 None => return Ok(true),
                 Some(false) => return Ok(false),
                 Some(true) => {}
             }
+            check_remove_deadline(deadline)?;
             match unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR) {
                 Ok(()) => Ok(true),
                 Err(errno) if is_removed_errno(errno) => Ok(true),
@@ -2295,6 +2312,15 @@ mod linux {
         /// Returns `false` if populated, busy, or replaced by a different inode.
         /// Lifecycle callers serialize create vs remove under the run lock.
         pub fn remove(&self) -> io::Result<bool> {
+            self.remove_with_deadline(None)
+        }
+
+        pub fn remove_until(&self, deadline: Instant) -> io::Result<bool> {
+            self.remove_with_deadline(Some(deadline))
+        }
+
+        fn remove_with_deadline(&self, deadline: Option<Instant>) -> io::Result<bool> {
+            check_remove_deadline(deadline)?;
             match populated_at(&self.dir) {
                 Ok(true) => return Ok(false),
                 Ok(false) => {}
@@ -2314,6 +2340,7 @@ mod linux {
                 Some(false) => return Ok(false),
                 Some(true) => {}
             }
+            check_remove_deadline(deadline)?;
             match unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR) {
                 Ok(()) => Ok(true),
                 Err(errno) if is_removed_errno(errno) => Ok(true),
@@ -3292,6 +3319,10 @@ mod stub {
         pub fn remove(&self) -> io::Result<bool> {
             Ok(true)
         }
+
+        pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
+            unsupported()
+        }
     }
 
     impl Leaf {
@@ -3327,6 +3358,10 @@ mod stub {
 
         pub fn remove(&self) -> io::Result<bool> {
             Ok(true)
+        }
+
+        pub fn remove_until(&self, _deadline: Instant) -> io::Result<bool> {
+            unsupported()
         }
     }
 

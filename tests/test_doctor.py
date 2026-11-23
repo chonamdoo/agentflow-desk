@@ -338,7 +338,7 @@ def test_doctor_retirement_calendar_is_strict_and_empty_in_this_kit(af_bin: Path
         assert date is None or re.fullmatch(r"\d{4}-\d{2}-\d{2}", date), model
     rp = sh.setup(af_bin, tmp_path, files=PY, install_args=("--hosts", "none"))
     model = sorted(table["models"])[0]
-    sh.ok_start(rp, "--model", f"reviewer={model}")
+    sh.ok_start(rp, "--model", f"worker={model}")
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     assert not _rows(body, "pricing.retirement")
 

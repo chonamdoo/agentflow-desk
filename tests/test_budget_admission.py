@@ -199,10 +199,13 @@ def test_budget_status_is_read_only_and_exposes_the_supported_abort_exit(af_bin,
     line = next(x for x in status.stdout.splitlines() if x.startswith("status_json: "))
     projected = json.loads(line[len("status_json: "):])
     assert projected["reason"] == "budget"
-    assert projected["next_command"] == f"af abort --worktree int-{body['run']}"
+    command = projected["next_command"]
+    assert command == f"af abort --run {body['run']}"
+    assert sh.lines(status)["next_command"] == command
+    assert command in projected["detail"]
     assert "immutable" in projected["detail"]
     assert sh.records(rp, body["run"]) == before
-    assert sh.af(rp, "abort", "--run", body["run"]).returncode == 0
+    assert sh.af(rp, *command.split()[1:]).returncode == 0
 
 
 def test_concurrent_continue_cannot_reserve_or_launch_a_second_batch(af_bin, tmp_path):

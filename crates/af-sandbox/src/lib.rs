@@ -82,6 +82,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "worker_env",
     "fixed_root",
     "worker_dedicated_pgrp",
+    "surface_neutral",
 ];
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-seams"))]

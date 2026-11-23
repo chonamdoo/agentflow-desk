@@ -26,8 +26,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use af_boundary::repo::Registration;
 use af_core::ledger::Record;
-use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
+use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsKind, WsState};
 use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
@@ -84,21 +85,9 @@ pub(crate) fn resolve(
     required: bool,
 ) -> Result<Option<String>, (String, u8)> {
     if let Some(name) = &sel.worktree {
-        let Some(view) = runsel::by_worktree(views, name) else {
-            return Err((
-                format!(
-                    "no run has the integration workspace {name:?} (an int ws is named int-<run>)"
-                ),
-                2,
-            ));
-        };
-        if sel.run.as_ref().is_some_and(|r| *r != view.run) {
-            return Err((
-                format!("--run and --worktree {name} name different runs"),
-                2,
-            ));
-        }
-        return Ok(Some(view.run.clone()));
+        return runsel::by_worktree(views, name, sel.run.as_deref())
+            .map(|view| Some(view.run.clone()))
+            .map_err(|message| (message, 2));
     }
     if let Some(run) = &sel.run {
         return Ok(Some(run.clone()));
@@ -272,47 +261,177 @@ fn latest_ws_state(records: &[Record], ws: &str) -> WsState {
         .unwrap_or(WsState::Present)
 }
 
-/// The int ws as it is now: present (with its registration), absent, or
-/// replaced (registered under a different identity than `ws.allocated`
-/// recorded — v2.10.10; a ledger without one falls back to the claim).
-fn ws_now(
+enum WorktreeObservationError {
+    HistoricalProofMissing,
+    RegistrationUnverified,
+}
+
+enum WorktreeObservation {
+    Exact(Registration),
+    LegacyClaim(Registration),
+    Replaced(Registration),
+    Absent,
+}
+
+impl WorktreeObservation {
+    fn state_and_record_change(
+        &self,
+        records: &[Record],
+        ws: &str,
+    ) -> (WsState, Option<Map<String, Value>>) {
+        let (state, reg) = match self {
+            Self::Exact(reg) | Self::LegacyClaim(reg) => (WsState::Present, Some(reg)),
+            Self::Replaced(reg) => (WsState::Replaced, Some(reg)),
+            Self::Absent => (WsState::Absent, None),
+        };
+        let change = (state != latest_ws_state(records, ws)).then(|| {
+            let identity =
+                reg.map_or_else(String::new, |r| format!("{}:{}:{}", r.entry, r.dev, r.ino));
+            rec(
+                "ws.observed",
+                json!({"ws": ws, "state": state, "identity": identity}),
+                None,
+                None,
+            )
+        });
+        (state, change)
+    }
+
+    fn recreate_claim(
+        &self,
+        common: &Path,
+        leader: &Path,
+        run: &str,
+        ws: &str,
+        path: &Path,
+        seq: u64,
+    ) -> Result<bool, (String, u8)> {
+        let Self::Exact(reg) = self else {
+            return Ok(false);
+        };
+        if claim::exists(leader, run) {
+            return Ok(false);
+        }
+        if reg.btime_ns.is_none()
+            || af_boundary::repo::registration(common, path).as_ref() != Some(reg)
+        {
+            return Err((
+                format!(
+                    "run {run}: worktree or claim changed during recovery — retry `af continue --run {run}`"
+                ),
+                2,
+            ));
+        }
+        let bytes = claim::body(run, ws, path, reg, seq);
+        claim::publish(leader, run, &bytes)
+            .map_err(|e| (format!("cannot re-create the claim of run {run}: {e}"), 1))?;
+        Ok(true)
+    }
+}
+
+fn observe_worktree(
     common: &Path,
     leader: &Path,
     run: &str,
     path: &Path,
     records: &[Record],
-) -> (WsState, Option<af_boundary::repo::Registration>) {
-    let Some(reg) = af_boundary::repo::registration(common, path) else {
-        return (WsState::Absent, None);
-    };
-    let recorded = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::WsAllocated(a) if Path::new(&a.path) == path => Some(a.identity.clone()),
+) -> Result<WorktreeObservation, WorktreeObservationError> {
+    let Some((seq, allocation)) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::WsAllocated(a) if a.kind == WsKind::Integration => Some((r.seq, a)),
         _ => None,
-    });
-    if let Some(Some(id)) = recorded {
-        let same = id.entry == reg.entry
-            && id.dev == reg.dev
-            && id.ino == reg.ino
-            && id.btime_ns == reg.btime_ns;
-        let state = if same {
-            WsState::Present
-        } else {
-            WsState::Replaced
-        };
-        return (state, Some(reg));
+    }) else {
+        return Ok(WorktreeObservation::Absent);
+    };
+    if Path::new(&allocation.path) != path {
+        return Ok(WorktreeObservation::Absent);
     }
-    let claimed = std::fs::read(claim::path(leader, run))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if let Some(c) = claimed {
-        let id = &c["checkout_identity"];
-        if id["ino"].as_u64().is_some_and(|ino| ino != reg.ino)
-            || id["dev"].as_u64().is_some_and(|dev| dev != reg.dev)
-        {
-            return (WsState::Replaced, Some(reg));
+    let Some(reg) = af_boundary::repo::registration(common, path) else {
+        return match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorktreeObservation::Absent),
+            _ => Err(WorktreeObservationError::RegistrationUnverified),
+        };
+    };
+    observe_registered_worktree(run, seq, allocation, reg, || claim::read(leader, run))
+}
+
+fn observe_registered_worktree(
+    run: &str,
+    seq: u64,
+    allocation: &af_core::record::WsAllocated,
+    reg: Registration,
+    read_claim: impl FnOnce() -> Option<Value>,
+) -> Result<WorktreeObservation, WorktreeObservationError> {
+    if let Some(id) = &allocation.identity {
+        if id.entry != reg.entry || id.dev != reg.dev || id.ino != reg.ino {
+            return Ok(WorktreeObservation::Replaced(reg));
+        }
+        if let (Some(expected), Some(actual)) = (id.btime_ns, reg.btime_ns) {
+            return Ok(if expected == actual {
+                WorktreeObservation::Exact(reg)
+            } else {
+                WorktreeObservation::Replaced(reg)
+            });
         }
     }
-    (WsState::Present, Some(reg))
+    let claim = read_claim().ok_or(WorktreeObservationError::HistoricalProofMissing)?;
+    let id = &claim["checkout_identity"];
+    if claim["schema"].as_u64() != Some(claim::SCHEMA)
+        || claim["run"].as_str() != Some(run)
+        || claim["ws"].as_str() != Some(&allocation.ws)
+        || claim["ws_allocated_seq"].as_u64() != Some(seq)
+        || id["path"].as_str() != Some(&allocation.path)
+    {
+        return Err(WorktreeObservationError::HistoricalProofMissing);
+    }
+    let (Some(entry), Some(dev), Some(ino)) =
+        (id["entry"].as_str(), id["dev"].as_u64(), id["ino"].as_u64())
+    else {
+        return Err(WorktreeObservationError::HistoricalProofMissing);
+    };
+    if entry == reg.entry && dev == reg.dev && ino == reg.ino {
+        Ok(WorktreeObservation::LegacyClaim(reg))
+    } else if allocation.identity.is_some() {
+        Err(WorktreeObservationError::HistoricalProofMissing)
+    } else {
+        Ok(WorktreeObservation::Replaced(reg))
+    }
+}
+
+fn observe_continue_worktree(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    path: &Path,
+    records: &[Record],
+) -> Result<WorktreeObservation, (String, u8)> {
+    observe_worktree(common, leader, run, path, records).map_err(|error| {
+        let message = match error {
+            WorktreeObservationError::HistoricalProofMissing => format!(
+                "worktree_identity_unproven: run {run} has a registered integration workspace \
+                 at {} but lacks historical registration proof — to keep the checkout, run \
+                 `af abort --run {run}` then `af start --reuse-existing-worktree` from that checkout",
+                path.display()
+            ),
+            WorktreeObservationError::RegistrationUnverified => format!(
+                "worktree_registration_unverified: cannot verify the integration workspace of run {run} at {} — retry `af continue --run {run}` once the Git registration is available",
+                path.display()
+            ),
+        };
+        (message, 2)
+    })
+}
+
+pub(crate) fn verified_ws_registration(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    path: &Path,
+    records: &[Record],
+) -> Option<Registration> {
+    match observe_worktree(common, leader, run, path, records).ok()? {
+        WorktreeObservation::Exact(reg) | WorktreeObservation::LegacyClaim(reg) => Some(reg),
+        _ => None,
+    }
 }
 
 pub(crate) fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> {
@@ -323,36 +442,42 @@ pub(crate) fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> 
 }
 
 pub(crate) fn secret(dir: &RunDir) -> Option<Vec<u8>> {
-    dir.read_sidecar("secret").ok().flatten()
+    const MAX_SECRET_BYTES: u64 = 4096;
+    dir.read_sidecar_bounded("secret", MAX_SECRET_BYTES)
 }
 
 /// The token `approval_command` carries: a `revision_cap` with acks left
 /// (bound to the revision count and delta, §10.2), else the latest leader
 /// status report (§7.2).
-fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
+pub(crate) fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
     let state = af_core::next::fold(records);
-    if state.decide() == Decision::Blocked(Blocked::RevisionCap) {
-        // No token once the acks are used up (the cap is final, §6 상한 계열).
-        let (count, digest) = state.revision_ack_due()?;
-        return Some(af_core::token::revision_cap_token(
-            &secret(dir)?,
-            run,
-            count,
-            &digest,
-        ));
+    match state.decide() {
+        Decision::Blocked(Blocked::RevisionCap) => {
+            let (count, digest) = state.revision_ack_due()?;
+            Some(af_core::token::revision_cap_token(
+                &secret(dir)?,
+                run,
+                count,
+                &digest,
+            ))
+        }
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => {
+            let due = state.approval_due()?;
+            Some(af_core::token::display_token(
+                &secret(dir)?,
+                run,
+                &due.node,
+                &due.sha256,
+            ))
+        }
+        Decision::Blocked(Blocked::LeaderStatusDrift) => {
+            let (_, digest) = project::latest_report(records)?;
+            Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
+        }
+        _ => None,
     }
-    // A figure-out report waiting for the person (proposal figure-out-graph
-    // §3.4): the token of exactly the displayed report digest.
-    if let Some(due) = state.approval_due() {
-        return Some(af_core::token::display_token(
-            &secret(dir)?,
-            run,
-            &due.node,
-            &due.sha256,
-        ));
-    }
-    let (_, digest) = project::latest_report(records)?;
-    Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
 }
 
 /// The most bytes a reject reason carries (like a §35 decision answer).
@@ -1532,6 +1657,42 @@ fn continue_may_run_controller_jobs(opts: &ContinueOpts, read: &af_core::Read) -
         && !runsel::ended(&read.ledger.records)
 }
 
+fn continue_preflight(
+    w: &Where,
+    opts: &ContinueOpts,
+    run: &str,
+    records: &[Record],
+    live_path: Option<&Path>,
+    read_attempt: Option<&(String, u64)>,
+) -> Result<bool, (String, u8)> {
+    if let Some(path) = live_path {
+        observe_continue_worktree(&w.common, &w.leader, run, path, records)?;
+    }
+    let has_done = records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunDone(_)));
+    crate::leader_ff::reconcile_pending_for_run(&w.common, run, has_done)
+        .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+    // A start that died after its commit point left its journal: the run's
+    // own `continue` closes it under the run lock (§6 3차 리뷰).
+    if crate::journal::exists(&w.common, run) {
+        crate::journal::close_committed(&w.common, run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+    }
+    if opts.take_over && latest_attempt(records).as_ref() != read_attempt {
+        // Another take-over rotated first (§6 v2.10.11): one rotation per race.
+        return Err((
+            format!(
+                "run {run}: another call already took over (attempt {}) — nothing was written; \
+                 `af status --run {run}` shows the current attempt",
+                latest_attempt(records).map_or(0, |(_, a)| a)
+            ),
+            2,
+        ));
+    }
+    Ok(has_done)
+}
+
 fn continue_run(
     opts: &ContinueOpts,
     resumed: Option<&Path>,
@@ -1687,31 +1848,22 @@ fn continue_run(
     // Out-of-scope callers resolve scope strictly under lock and promote; in-scope refuse directly.
     crate::scope::check_intent_under_lock(&dir, &w.common, &run, wr.lock())?;
     wr.reload()?;
-    let has_done = wr
-        .records
-        .iter()
-        .any(|r| matches!(r.payload, Payload::RunDone(_)));
-    crate::leader_ff::reconcile_pending_for_run(&w.common, &run, has_done)
-        .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))?;
+    let ended = runsel::ended(&wr.records);
+    let ws = runsel::integration_ws(&wr.records);
+    let live_path = ws
+        .as_ref()
+        .filter(|(_, _, live, _)| *live && !ended)
+        .map(|(_, path, _, _)| path.as_path());
+    let has_done = continue_preflight(
+        &w,
+        opts,
+        &run,
+        &wr.records,
+        live_path,
+        read_attempt.as_ref(),
+    )?;
     let mut observed = Map::new();
-    // A start that died after its commit point left its journal: the run's
-    // own `continue` closes it under the run lock (§6 3차 리뷰).
-    if crate::journal::exists(&w.common, &run) {
-        crate::journal::close_committed(&w.common, &run)
-            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
-    }
-    if opts.take_over && latest_attempt(&wr.records) != read_attempt {
-        // Another take-over rotated first (§6 v2.10.11): one rotation per race.
-        return Err((
-            format!(
-                "run {run}: another call already took over (attempt {}) — nothing was written; \
-                 `af status --run {run}` shows the current attempt",
-                latest_attempt(&wr.records).map_or(0, |(_, a)| a)
-            ),
-            2,
-        ));
-    }
-    if runsel::ended(&wr.records) {
+    if ended {
         let released = if !principal::is_in_scope(Some(&w.common), Some(&run)) {
             claim::release(&w.leader, &run)
                 .map_err(|e| (format!("cannot release the claim: {e}"), 1))?
@@ -1732,29 +1884,16 @@ fn continue_run(
 
     // The int ws and its claim (D-M16: the claim is the ledger's projection;
     // the checkout identity is the one `ws.allocated` recorded).
-    let mut ws_state = None;
-    if let Some((name, path, true, seq)) = ws.clone() {
-        let (state, reg) = ws_now(&w.common, &w.leader, &run, &path, &wr.records);
-        ws_state = Some((state, reg.clone()));
-        if state != latest_ws_state(&wr.records, &name) {
-            let identity = reg
-                .as_ref()
-                .map_or_else(String::new, |r| format!("{}:{}:{}", r.entry, r.dev, r.ino));
-            wr.push(rec(
-                "ws.observed",
-                json!({"ws": name, "state": state, "identity": identity}),
-                None,
-                None,
-            ))?;
+    let ws_state = live_path
+        .map(|path| observe_continue_worktree(&w.common, &w.leader, &run, path, &wr.records))
+        .transpose()?;
+    if let (Some((name, path, true, seq)), Some(observation)) = (ws.as_ref(), ws_state.as_ref()) {
+        let (state, change) = observation.state_and_record_change(&wr.records, name);
+        if let Some(change) = change {
+            wr.push(change)?;
         }
         observed.insert("ws".into(), json!(state));
-        if state == WsState::Present
-            && !claim::exists(&w.leader, &run)
-            && let Some(reg) = reg
-        {
-            let bytes = claim::body(&run, &name, &path, &reg, seq);
-            claim::publish(&w.leader, &run, &bytes)
-                .map_err(|e| (format!("cannot re-create the claim of run {run}: {e}"), 1))?;
+        if observation.recreate_claim(&w.common, &w.leader, &run, name, path, *seq)? {
             observed.insert("claim".into(), json!("recreated"));
         }
     }
@@ -1816,8 +1955,10 @@ fn continue_run(
     // --clear-stale-lock preconditions: a refusal writes nothing more.
     let mut clear: Option<StaleLock> = None;
     if opts.clear_stale_lock {
-        let (Some((_, ws_path, true, _)), Some((WsState::Present, Some(reg)))) =
-            (ws.as_ref(), ws_state.clone())
+        let (
+            Some((_, ws_path, true, _)),
+            Some(WorktreeObservation::Exact(reg) | WorktreeObservation::LegacyClaim(reg)),
+        ) = (ws.as_ref(), ws_state.as_ref())
         else {
             return Err((format!("run {run} has no live integration workspace"), 2));
         };
@@ -1829,7 +1970,7 @@ fn continue_run(
                 2,
             ));
         };
-        clear = stale_lock(&w, &reg, ws_path, min)?;
+        clear = stale_lock(&w, reg, ws_path, min)?;
     }
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
@@ -3092,7 +3233,8 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         let present = af_boundary::repo::registration(&w.common, path).is_some();
         row["ws"] = json!({"name": name, "path": path.to_string_lossy(), "present": present, "live": view.ws_live});
         row["next_command"] = json!(
-            project::next_command(name, &decision).map(|_| format!("af status --worktree {name}"))
+            project::next_command(&view.run, name, &decision)
+                .map(|_| format!("af status --worktree {name}"))
         );
         let (_, lock) = index_lock(&w.common, name, path);
         row["stale_index_lock"] = match std::fs::symlink_metadata(&lock) {
@@ -3298,7 +3440,7 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
             && let Some(row) = rows.iter_mut().find(|r| r["run"] == json!(run))
         {
             row["observed_now"] = Value::Object(now_obs);
-            row["next_command"] = json!(project::next_command(name, &decision));
+            row["next_command"] = json!(project::next_command(run, name, &decision));
         }
     }
     let mut out = line(&report);
@@ -3566,10 +3708,8 @@ fn recovery_list(common: &Path, run: &str, dl: std::time::Instant) -> Vec<&'stat
     if crate::scope::has_live_supervisor(common, run) {
         r.push("supervisor");
     }
-    let timer_cap = dl
-        .saturating_duration_since(std::time::Instant::now())
-        .min(std::time::Duration::from_millis(250));
-    if crate::control::timer_unit_is_active_bounded(&run_dir, timer_cap) {
+    let timer_deadline = dl.min(std::time::Instant::now() + std::time::Duration::from_millis(250));
+    if crate::control::timer_unit_is_active_until(&run_dir, timer_deadline) {
         r.push("timer");
     }
     r.push("next_af_call");
@@ -3812,7 +3952,7 @@ fn abort_replaced(
         );
     }
     if !matches!(pinned_state, crate::scope::PinnedStateRoot::Invalid) {
-        let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path());
+        let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path(), None);
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
@@ -5170,6 +5310,495 @@ mod tests {
     use crate::interp::Driven;
     use af_core::Blocked;
     use serde_json::json;
+
+    mod legacy_checkout {
+        use super::super::*;
+        use af_core::ledger::{self, Ledger};
+        use std::{fs, process::Command};
+
+        const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000098";
+
+        struct Checkout {
+            root: PathBuf,
+            leader: PathBuf,
+            common: PathBuf,
+            name: String,
+            path: PathBuf,
+            base: String,
+            bytes: Vec<u8>,
+        }
+
+        impl Checkout {
+            fn new(case: &str) -> Self {
+                let root = fs::canonicalize(std::env::temp_dir())
+                    .unwrap()
+                    .join(format!("af-legacy-checkout-{case}-{}", std::process::id()));
+                fs::create_dir(&root).unwrap();
+                let leader = root.join("leader");
+                fs::create_dir(&leader).unwrap();
+                let name = format!("int-{RUN}");
+                let mut checkout = Self {
+                    common: leader.join(".git"),
+                    path: root.join(&name),
+                    root,
+                    leader,
+                    name,
+                    base: String::new(),
+                    bytes: Vec::new(),
+                };
+                checkout.git(&checkout.leader, &["init", "-q", "-b", "main"]);
+                checkout.git(
+                    &checkout.leader,
+                    &["commit", "-q", "--allow-empty", "-m", "init"],
+                );
+                checkout.base = checkout.git(&checkout.leader, &["rev-parse", "HEAD"]);
+                checkout.git(
+                    &checkout.leader,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &checkout.name,
+                        checkout.path.to_str().unwrap(),
+                    ],
+                );
+                fs::create_dir_all(checkout.common.join("agent-flow/runs").join(RUN)).unwrap();
+                let mut genesis = rec(
+                    "run.created",
+                    json!({
+                        "kit_version": VERSION, "render_format": "1", "pricing_digest": "d",
+                        "prompt_protocol_digest": "d", "providers": [],
+                        "host_compat": {"host": "generic", "registered": false, "roles": []},
+                        "enforcement": "none", "integration_base_oid": checkout.base,
+                        "cost": {"coverage": "controller_spawned_only"}, "principal": "harness",
+                    }),
+                    None,
+                    None,
+                );
+                genesis.insert("run".into(), json!(RUN));
+                checkout.bytes = ledger::seal_genesis(RUN, genesis).unwrap();
+                let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+                for (kind, payload) in [
+                    (
+                        "policy.pinned",
+                        json!({
+                            "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                            "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                            "max_node_invocations": null,
+                            "provider_retry": {"max": 3, "backoff_s": [1]},
+                            "verify": {"rerun_on_fail": 1}, "changed_paths_max": 10,
+                        }),
+                    ),
+                    (
+                        "bundle.pinned",
+                        json!({
+                            "graph": {
+                                "id": "core-stage1", "version": 1, "digest_source": "d",
+                                "digest_expanded": digest, "treatment_digest": "d", "subgraphs": {},
+                                "node_types": {}, "prompts": {}, "loader_format": "1",
+                                "source": null, "eval_status": "candidate", "selected_by": "explicit",
+                            },
+                            "team": null, "skills": {}, "skills_placements": {},
+                            "profile": {
+                                "stacks": [], "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                                "detect_rules_digest": "d", "stacks_declaration_digest": "d",
+                                "effective_digest": "d",
+                            },
+                        }),
+                    ),
+                    (
+                        "ws.allocated",
+                        json!({
+                            "ws": checkout.name, "kind": "integration", "path": checkout.path,
+                            "branch": format!("refs/heads/{}", checkout.name), "base_oid": checkout.base,
+                            "host_registrations": null,
+                        }),
+                    ),
+                    (
+                        "decision.opened",
+                        json!({
+                            "id": "d1", "question": "Free text?", "options": [],
+                            "blocking": true, "handoff_seq": 1,
+                        }),
+                    ),
+                ] {
+                    checkout.append(rec(kind, payload, None, None));
+                }
+                checkout
+            }
+
+            fn git(&self, cwd: &Path, args: &[&str]) -> String {
+                let out = Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                    .args(args)
+                    .current_dir(cwd)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            }
+
+            fn append(&mut self, mut record: Map<String, Value>) {
+                record.insert("run".into(), json!(RUN));
+                self.bytes
+                    .extend(ledger::seal_next(&self.bytes, RUN, record).unwrap());
+            }
+
+            fn ledger(&self) -> Ledger {
+                let read = ledger::read(&self.bytes, RUN);
+                assert_eq!(read.error, None);
+                read.ledger
+            }
+
+            fn registration(&self) -> Registration {
+                af_boundary::repo::registration(&self.common, &self.path).unwrap()
+            }
+
+            fn observe(&self, records: &[Record]) -> Result<WorktreeObservation, (String, u8)> {
+                observe_continue_worktree(&self.common, &self.leader, RUN, &self.path, records)
+            }
+
+            fn preflight(&self, args: &[&str], records: &[Record]) -> Result<bool, (String, u8)> {
+                let opts = parse_continue(args).unwrap();
+                let w = Where {
+                    location: af_git::locate(&self.leader).unwrap(),
+                    common: self.common.clone(),
+                    leader: self.leader.clone(),
+                };
+                let (name, path, live, _) = runsel::integration_ws(records).unwrap();
+                assert!(live);
+                let views = [RunView {
+                    run: RUN.to_owned(),
+                    claim: claim::exists(&self.leader, RUN),
+                    records: Some(records.to_vec()),
+                    active: true,
+                    ws: Some((name, path.clone())),
+                    ws_live: live,
+                }];
+                let run = resolve(&w, &views, &opts.select, true)?.unwrap();
+                continue_preflight(
+                    &w,
+                    &opts,
+                    &run,
+                    records,
+                    Some(&path),
+                    latest_attempt(records).as_ref(),
+                )
+            }
+
+            fn board_row(&self, records: &[Record]) -> Value {
+                let board = crate::board::project_board(
+                    &self.leader,
+                    &self.common,
+                    Some(RUN),
+                    &[RUN.to_owned()],
+                    &crate::control::ControlState::default(),
+                    |_| (crate::board::GenesisProbe::Present, Some(records)),
+                );
+                let rows = board["runs"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["run"], RUN);
+                assert_eq!(rows[0]["desired"], "live");
+                rows[0].clone()
+            }
+
+            fn assert_board_unavailable(&self, records: &[Record]) {
+                let row = self.board_row(records);
+                assert_eq!(row["worktree"], Value::Null);
+                assert_eq!(row["actions"], json!([]));
+                assert_eq!(row["next_command"], Value::Null);
+                self.assert_no_claim_or_ledger();
+            }
+
+            fn assert_no_claim_or_ledger(&self) {
+                assert!(!claim::exists(&self.leader, RUN));
+                assert!(
+                    !self
+                        .common
+                        .join("agent-flow/runs")
+                        .join(RUN)
+                        .join("ledger.jsonl")
+                        .exists()
+                );
+            }
+        }
+
+        impl Drop for Checkout {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn assert_refused<T>(result: Result<T, (String, u8)>, reason: &str) {
+            match result {
+                Err((message, code)) => {
+                    assert_eq!(code, 2);
+                    assert_eq!(message.split_once(':').unwrap().0, reason);
+                }
+                Ok(_) => panic!("expected {reason}"),
+            }
+        }
+
+        #[test]
+        fn registration_without_birth_time_requires_a_backed_claim() {
+            let reg = Registration {
+                entry: "int-workspace".to_owned(),
+                dev: 11,
+                ino: 22,
+                btime_ns: None,
+            };
+            let mut allocation: af_core::record::WsAllocated = serde_json::from_value(json!({
+                "ws": "int-workspace", "kind": "integration", "path": "/original",
+                "branch": "refs/heads/int-workspace", "base_oid": "a",
+                "identity": {"entry": reg.entry, "dev": reg.dev, "ino": reg.ino}
+            }))
+            .unwrap();
+            let proof = serde_json::from_slice::<Value>(&claim::body(
+                RUN,
+                &allocation.ws,
+                Path::new(&allocation.path),
+                &reg,
+                4,
+            ))
+            .unwrap();
+            let mut wrong_allocation = proof.clone();
+            wrong_allocation["ws_allocated_seq"] = json!(5);
+            let mut wrong_inode = proof.clone();
+            wrong_inode["checkout_identity"]["ino"] = json!(33);
+            for claim in [
+                None,
+                Some(json!({})),
+                Some(wrong_allocation),
+                Some(wrong_inode),
+            ] {
+                assert!(matches!(
+                    observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || claim),
+                    Err(WorktreeObservationError::HistoricalProofMissing)
+                ));
+            }
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || Some(proof.clone())),
+                Ok(WorktreeObservation::LegacyClaim(registered)) if registered == reg
+            ));
+            allocation.identity.as_mut().unwrap().btime_ns = Some(1);
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || None),
+                Err(WorktreeObservationError::HistoricalProofMissing)
+            ));
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, reg.clone(), || Some(proof)),
+                Ok(WorktreeObservation::LegacyClaim(registered)) if registered == reg
+            ));
+            let replacement = Registration {
+                btime_ns: Some(2),
+                ..reg.clone()
+            };
+            let observed = observe_registered_worktree(RUN, 4, &allocation, replacement, || {
+                panic!("a measured replacement does not need a claim lookup")
+            })
+            .ok()
+            .unwrap();
+            assert_eq!(
+                observed.state_and_record_change(&[], &allocation.ws).0,
+                WsState::Replaced
+            );
+            let original = Registration {
+                btime_ns: Some(1),
+                ..reg
+            };
+            assert!(matches!(
+                observe_registered_worktree(RUN, 4, &allocation, original, || None),
+                Ok(WorktreeObservation::Exact(_))
+            ));
+        }
+
+        #[test]
+        fn absent_checkout_records_claim_missing_once() {
+            let mut checkout = Checkout::new("absent");
+            checkout.registration();
+            checkout.git(
+                &checkout.leader,
+                &["worktree", "remove", checkout.path.to_str().unwrap()],
+            );
+            assert!(!checkout.path.exists());
+
+            let before = checkout.ledger();
+            checkout.assert_board_unavailable(&before.records);
+            assert!(
+                !checkout
+                    .preflight(&["--run", RUN], &before.records)
+                    .unwrap()
+            );
+            let observation = checkout.observe(&before.records).unwrap();
+            let (state, change) =
+                observation.state_and_record_change(&before.records, &checkout.name);
+            assert_eq!(state, WsState::Absent);
+            checkout.append(change.expect("continue must record the loss"));
+            let (_, _, _, seq) = runsel::integration_ws(&before.records).unwrap();
+            assert!(
+                !observation
+                    .recreate_claim(
+                        &checkout.common,
+                        &checkout.leader,
+                        RUN,
+                        &checkout.name,
+                        &checkout.path,
+                        seq
+                    )
+                    .unwrap()
+            );
+            let after = checkout.ledger();
+            let [added] = &after.records[before.records.len()..] else {
+                panic!("expected one observation");
+            };
+            assert_eq!(
+                added.payload,
+                Payload::WsObserved(af_core::record::WsObserved {
+                    ws: checkout.name.clone(),
+                    state: WsState::Absent,
+                    identity: String::new(),
+                }),
+            );
+            let decision = af_core::next::fold(&after.records).decide();
+            assert_eq!(decision, Decision::Blocked(Blocked::ClaimMissing));
+            assert_eq!(crate::exit_code(&decision), 2);
+            let observation = checkout.observe(&after.records).unwrap();
+            assert_eq!(
+                observation.state_and_record_change(&after.records, &checkout.name),
+                (WsState::Absent, None),
+            );
+            checkout.assert_no_claim_or_ledger();
+        }
+
+        #[test]
+        fn invalid_git_pointer_is_unverified() {
+            let checkout = Checkout::new("invalid");
+            checkout.registration();
+            let pointer = checkout.path.join(".git");
+            fs::rename(&pointer, checkout.root.join("saved-pointer")).unwrap();
+            fs::write(pointer, "invalid Git pointer\n").unwrap();
+
+            let ledger = checkout.ledger();
+            checkout.assert_board_unavailable(&ledger.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &ledger.records),
+                "worktree_registration_unverified",
+            );
+            assert!(checkout.path.is_dir());
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), ledger);
+        }
+
+        #[test]
+        fn later_observation_cannot_prove_a_legacy_checkout_but_the_original_claim_can() {
+            let mut checkout = Checkout::new("legacy");
+            let original = checkout.registration();
+            let ledger = checkout.ledger();
+            let (_, _, _, seq) = runsel::integration_ws(&ledger.records).unwrap();
+            let proof = claim::body(RUN, &checkout.name, &checkout.path, &original, seq);
+            claim::publish(&checkout.leader, RUN, &proof).unwrap();
+            let proven_row = checkout.board_row(&ledger.records);
+            assert_eq!(proven_row["worktree"], json!(checkout.path));
+            assert_eq!(proven_row["actions"][0]["op"], "decide");
+            assert!(proven_row["next_command"].is_array());
+            assert!(claim::release(&checkout.leader, RUN).unwrap());
+
+            checkout.assert_board_unavailable(&ledger.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &ledger.records),
+                "worktree_identity_unproven",
+            );
+            assert_eq!(checkout.registration(), original);
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), ledger);
+
+            let parked = checkout.root.join("parked");
+            let parked_path = parked.to_str().unwrap();
+            let path = checkout.path.to_str().unwrap().to_owned();
+            checkout.git(&checkout.leader, &["worktree", "move", &path, parked_path]);
+            checkout.git(&parked, &["switch", "--detach", &checkout.base]);
+            checkout.git(
+                &checkout.leader,
+                &["worktree", "add", "-q", &path, &checkout.name],
+            );
+            let replacement = checkout.registration();
+            assert_ne!(replacement.ino, original.ino);
+            assert_eq!(
+                checkout.git(&checkout.path, &["symbolic-ref", "HEAD"]),
+                format!("refs/heads/{}", checkout.name)
+            );
+            assert_eq!(
+                checkout.git(&checkout.path, &["rev-parse", "HEAD"]),
+                checkout.base
+            );
+            checkout.append(rec("ws.observed", json!({
+                "ws": checkout.name,
+                "state": WsState::Present,
+                "identity": format!("{}:{}:{}", replacement.entry, replacement.dev, replacement.ino),
+            }), None, None));
+            let later = checkout.ledger();
+            checkout.assert_board_unavailable(&later.records);
+            assert_refused(
+                checkout.preflight(&["--run", RUN], &later.records),
+                "worktree_identity_unproven",
+            );
+            assert_refused(
+                checkout.preflight(
+                    &["--worktree", &checkout.name, "--take-over"],
+                    &later.records,
+                ),
+                "worktree_identity_unproven",
+            );
+            assert_eq!(checkout.registration(), replacement);
+            checkout.assert_no_claim_or_ledger();
+            assert_eq!(checkout.ledger(), later);
+
+            checkout.git(&checkout.leader, &["worktree", "remove", &path]);
+            checkout.git(&checkout.leader, &["worktree", "move", parked_path, &path]);
+            checkout.git(&checkout.path, &["switch", &checkout.name]);
+            assert_eq!(checkout.registration(), original);
+            claim::publish(&checkout.leader, RUN, &proof).unwrap();
+            for records in [&ledger.records, &later.records] {
+                assert!(!checkout.preflight(&["--run", RUN], records).unwrap());
+                let observed = checkout.observe(records).unwrap();
+                assert!(
+                    matches!(&observed, WorktreeObservation::LegacyClaim(reg) if *reg == original)
+                );
+                assert_eq!(
+                    observed.state_and_record_change(records, &checkout.name),
+                    (WsState::Present, None),
+                );
+                assert!(
+                    !observed
+                        .recreate_claim(
+                            &checkout.common,
+                            &checkout.leader,
+                            RUN,
+                            &checkout.name,
+                            &checkout.path,
+                            seq
+                        )
+                        .unwrap()
+                );
+                assert_eq!(crate::exit_code(&af_core::next::fold(records).decide()), 0);
+            }
+            assert_eq!(fs::read(claim::path(&checkout.leader, RUN)).unwrap(), proof);
+            assert_eq!(checkout.ledger(), later);
+            let restored_row = checkout.board_row(&later.records);
+            for key in ["worktree", "actions", "next_command"] {
+                assert_eq!(restored_row[key], proven_row[key]);
+            }
+        }
+    }
 
     #[test]
     fn continue_report_preserves_its_collected_rows_and_status_lines() {
