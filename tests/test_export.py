@@ -752,6 +752,7 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
     command = lf.evidence_command(["make", c("EvidenceCommand", "argv")], 0)
     verify = lf.evidence_verify(lf.SHA_B, "fail")
     verify["payload"]["reason"] = c("EvidenceVerify", "reason")
+    verify["payload"]["observed"] = [{"gate": c("ObservedGateResult", "gate"), "outcome": "fail", "flaky": None}]
     handoff = lf.rec("handoff.written", {"path": ".agent-flow-scratch/handoff.json", "sha256": lf.DIGEST,
                                          "checkpoint_seq": 1, "final": False, "valid": False,
                                          "reason": c("HandoffWritten", "reason")})
@@ -793,6 +794,7 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
         ("SchemaError", "got"): [(7, "/payload/errors/0/got")],
         ("EvidenceCommand", "argv"): [(8, "/payload/argv/1")],
         ("EvidenceVerify", "reason"): [(9, "/payload/reason")],
+        ("ObservedGateResult", "gate"): [(9, "/payload/observed/0/gate")],
         ("HandoffWritten", "reason"): [(10, "/payload/reason")],
         ("DecisionOpened", "id"): [(11, "/payload/id")],
         ("DecisionOpened", "question"): [(11, "/payload/question")],

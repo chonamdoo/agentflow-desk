@@ -18,13 +18,7 @@
 //! makes the result `error`; a required `fail` makes it `fail`; otherwise
 //! `green`. Optional `unavailable`/`fail` gates are recorded only.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Green,
-    Fail,
-    Error,
-    Unavailable,
-}
+pub use af_core::record::GateOutcome as Outcome;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GateMode {
@@ -38,17 +32,6 @@ impl GateMode {
         match self {
             GateMode::Enforce => "enforce",
             GateMode::Observe => "observe",
-        }
-    }
-}
-
-impl Outcome {
-    pub fn name(self) -> &'static str {
-        match self {
-            Outcome::Green => "green",
-            Outcome::Fail => "fail",
-            Outcome::Error => "error",
-            Outcome::Unavailable => "unavailable",
         }
     }
 }

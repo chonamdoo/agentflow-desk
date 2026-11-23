@@ -62,8 +62,9 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
                     json!({"stack": stack, "result": name(&v.result), "flaky": v.flaky,
                            "receipt": v.receipt.as_ref().map(|x| json!({"sha256": x.sha256, "bytes": x.bytes}))}),
                 );
-                let mut stack_observed = Vec::new();
-                if let (Some(d), Some(pin)) = (dir, v.receipt.as_ref())
+                let mut stack_observed: Vec<Value> = v.observed.iter().map(name).collect();
+                if stack_observed.is_empty()
+                    && let (Some(d), Some(pin)) = (dir, v.receipt.as_ref())
                     && let Ok(Some(bytes)) = d.read_in("verify", &format!("{}.json", r.seq))
                     && bytes.len() as u64 == pin.bytes
                     && af_core::ledger::sha256_hex(&bytes) == pin.sha256
@@ -197,6 +198,33 @@ mod tests {
     }
 
     #[test]
+    fn summary_uses_observed_ledger_results_without_receipts() {
+        let run = "0192f3a4-5b6c-7000-8000-000000000010";
+        let sha = "a".repeat(40);
+        let observed = json!([{"gate": "e2e", "outcome": "fail", "flaky": null}]);
+        let verify = serde_json::from_value(json!({
+            "sha": sha,
+            "tree_hash": "b".repeat(40),
+            "result": "green",
+            "flaky": false,
+            "observed": observed,
+        }))
+        .unwrap();
+        let records = [
+            test_record(2, Payload::EvidenceVerify(verify)),
+            test_record(
+                3,
+                Payload::RunDone(af_core::record::RunDone {
+                    sha,
+                    disposition: None,
+                }),
+            ),
+        ];
+        let summary = card_with_dir(run, &records, None).unwrap();
+        assert_eq!(summary["summary"]["observed"], observed);
+    }
+
+    #[test]
     fn observed_summary_projects_contract_fields_from_latest_pinned_receipts() {
         let base = std::env::temp_dir().join(format!("af-summary-obs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -242,6 +270,7 @@ mod tests {
                     stack_id: Some("web".to_owned()),
                     flaky: false,
                     rerun_seq: None,
+                    observed: Vec::new(),
                     receipt: Some(af_core::record::ReceiptRef {
                         sha256: af_core::ledger::sha256_hex(&r1),
                         bytes: r1.len() as u64,
@@ -258,6 +287,7 @@ mod tests {
                     stack_id: Some("web".to_owned()),
                     flaky: false,
                     rerun_seq: None,
+                    observed: Vec::new(),
                     receipt: Some(af_core::record::ReceiptRef {
                         sha256: af_core::ledger::sha256_hex(&r2),
                         bytes: r2.len() as u64,
@@ -274,6 +304,7 @@ mod tests {
                     stack_id: Some("api".to_owned()),
                     flaky: false,
                     rerun_seq: None,
+                    observed: Vec::new(),
                     receipt: Some(af_core::record::ReceiptRef {
                         sha256: "0".repeat(64),
                         bytes: r3.len() as u64,

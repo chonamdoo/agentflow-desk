@@ -46,7 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{Payload, StackPin, VerifyNetwork, VerifyResult};
+use af_core::record::{ObservedGateResult, Payload, StackPin, VerifyNetwork, VerifyResult};
 use af_evidence::gate::{self, GateMode, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
 use af_install::kitjson::KitRecord;
@@ -1545,6 +1545,11 @@ impl LockNeeds {
         npm: false,
     };
 
+    const NPM: Self = Self {
+        uv: false,
+        npm: true,
+    };
+
     const BOTH: Self = Self {
         uv: true,
         npm: true,
@@ -1583,23 +1588,7 @@ impl LockNeeds {
         }
         match name {
             Some("python" | "python3") => Self::for_python_argv(&gate.argv),
-            Some("node") => match node_inline_kind(&gate.argv) {
-                NodeInline::Version => Self::default(),
-                NodeInline::Code(code) => {
-                    if node_source_needs_npm(&code) {
-                        Self {
-                            uv: false,
-                            npm: true,
-                        }
-                    } else {
-                        Self::default()
-                    }
-                }
-                NodeInline::Other => Self {
-                    uv: false,
-                    npm: true,
-                },
-            },
+            Some("node") => Self::for_node_argv(&gate.argv),
             Some(
                 "uv" | "pytest" | "py.test" | "ruff" | "mypy" | "coverage" | "pylint" | "poetry"
                 | "tox",
@@ -1676,6 +1665,30 @@ impl LockNeeds {
             Self::UV
         } else {
             Self::default()
+        }
+    }
+
+    fn for_node_argv(argv: &[String]) -> Self {
+        match node_inline_kind(argv) {
+            NodeInline::Version => Self::default(),
+            NodeInline::Code(code) => Self::for_node_source(&code),
+            NodeInline::Other => Self::NPM,
+        }
+    }
+
+    fn for_node_source(source: &str) -> Self {
+        let mut needs = Self::default();
+        if inspect_node_source(source, &mut needs).is_none() {
+            needs.npm = true;
+        }
+        needs
+    }
+
+    fn add_node_module(&mut self, spec: &str) {
+        if matches!(spec, "child_process" | "node:child_process") {
+            *self = Self::BOTH;
+        } else {
+            self.npm |= !is_dependency_free_node_module(spec);
         }
     }
 
@@ -2460,9 +2473,17 @@ enum JunitFile {
     Oversized,
 }
 
-fn read_junit_file(path: &Path, max_bytes: Option<u64>) -> JunitFile {
+fn read_junit_file(path: &Path, mode: GateMode) -> JunitFile {
     use std::io::Read as _;
-    let mut file = match af_install::fsutil::open_nofollow(path) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let opened = match mode {
+        GateMode::Observe => af_install::fsutil::open_nofollow(path),
+        GateMode::Enforce => fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path),
+    };
+    let mut file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return JunitFile::Missing,
         Err(_) => return JunitFile::Rejected,
@@ -2473,6 +2494,7 @@ fn read_junit_file(path: &Path, max_bytes: Option<u64>) -> JunitFile {
     if !meta.is_file() {
         return JunitFile::Rejected;
     }
+    let max_bytes = (mode == GateMode::Observe).then_some(JUNIT_MAX_BYTES);
     if max_bytes.is_some_and(|limit| meta.len() > limit) {
         return JunitFile::Oversized;
     }
@@ -2620,8 +2642,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     }
     // The gate's own JUnit file, then (a Gradle test gate) the Gradle
     // `test-results` files (§32.x feat/1b-stack-verify).
-    let junit_limit = (g.mode == GateMode::Observe).then_some(JUNIT_MAX_BYTES);
-    let (own, own_rejected) = match read_junit_file(&junit_path, junit_limit) {
+    let (own, own_rejected) = match read_junit_file(&junit_path, g.mode) {
         JunitFile::Missing => (None, false),
         JunitFile::Rejected => (None, true),
         JunitFile::Oversized => (Some(None), false),
@@ -2635,7 +2656,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         gradle_result_files(build).and_then(|files| {
             let mut cases = Vec::new();
             for file in &files {
-                let JunitFile::Bytes(bytes) = read_junit_file(file, junit_limit) else {
+                let JunitFile::Bytes(bytes) = read_junit_file(file, g.mode) else {
                     return Err(());
                 };
                 cases.extend(junit::parse(&String::from_utf8_lossy(&bytes)).ok_or(())?);
@@ -2702,6 +2723,7 @@ struct StackRun {
     reason: Option<String>,
     tree_hash: String,
     receipt: Value,
+    observed: Vec<ObservedGateResult>,
     tools_used: Vec<&'static str>,
 }
 
@@ -2736,6 +2758,7 @@ fn early(job: &Job<'_>, stack: &StackProfile, result: &'static str, reason: &str
                         "provisioning": null, "env_keys": [], "result": result, "reason": reason,
                         "toolchain_probe": null, "toolchain_probes": [], "network_probe": null,
                         "gates": []}),
+        observed: Vec::new(),
         tools_used: vec![],
     }
 }
@@ -2978,6 +3001,7 @@ fn run_stack(
                 reason: Some("interrupted".to_owned()),
                 tree_hash: job.expected_tree.to_owned(),
                 receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "result": "unavailable", "reason": "interrupted"}),
+                observed: Vec::new(),
                 tools_used: prov.tools_used,
             },
             false,
@@ -3055,6 +3079,15 @@ fn run_stack(
             "errno": errno.map_or_else(|| "child_failed".to_owned(), af_sandbox::errno_name)}),
     };
     all_gates.sort_by_key(|(i, _)| *i);
+    let observed = all_gates
+        .iter()
+        .filter(|(_, g)| g.mode == GateMode::Observe)
+        .map(|(i, g)| ObservedGateResult {
+            gate: stack.gates[*i].id.clone(),
+            outcome: g.outcome,
+            flaky: None,
+        })
+        .collect();
     let gates: Vec<GateRun> = all_gates.into_iter().map(|(_, g)| g).collect();
     let env_keys = gates
         .iter()
@@ -3082,6 +3115,7 @@ fn run_stack(
             // recorded against the job's tree (the observed tree is in the receipt).
             tree_hash: job.expected_tree.clone(),
             receipt,
+            observed,
             tools_used: prov.tools_used.clone(),
         },
         changed,
@@ -4850,16 +4884,19 @@ fn append_series(
 ) -> Result<Vec<u64>, Fail> {
     let first = &runs[0];
     let first_receipt = af_core::ledger::canonical(&first.receipt);
+    let mut payload = verify_payload(
+        sha,
+        &first.tree_hash,
+        id,
+        first.result,
+        first.reason.as_deref(),
+        false,
+        None,
+    );
+    if !first.observed.is_empty() {
+        payload["observed"] = json!(first.observed);
+    }
     if runs.len() == 1 {
-        let payload = verify_payload(
-            sha,
-            &first.tree_hash,
-            id,
-            first.result,
-            first.reason.as_deref(),
-            false,
-            None,
-        );
         return append_held(
             cx.dir,
             lock,
@@ -4869,15 +4906,6 @@ fn append_series(
         );
     }
     let mut out = Vec::new();
-    let payload = verify_payload(
-        sha,
-        &first.tree_hash,
-        id,
-        "fail",
-        first.reason.as_deref(),
-        false,
-        None,
-    );
     let firsts = append_held(
         cx.dir,
         lock,
@@ -5120,6 +5148,7 @@ mod tests {
                 flaky: false,
                 rerun_seq: None,
                 receipt: None,
+                observed: Vec::new(),
             }),
             hash: String::new(),
         };
@@ -5157,6 +5186,7 @@ mod tests {
                 flaky: false,
                 rerun_seq: None,
                 receipt: None,
+                observed: Vec::new(),
             }),
             hash: String::new(),
         };
@@ -5503,9 +5533,6 @@ fn is_python_stdlib(name: &str) -> bool {
 }
 
 fn is_dependency_free_node_module(spec: &str) -> bool {
-    if matches!(spec, "child_process" | "node:child_process") {
-        return false;
-    }
     if let Some(rest) = spec.strip_prefix("node:") {
         let top = rest.split('/').next().unwrap_or("");
         return NODE_BUILTINS.contains(&top) || NODE_PREFIX_ONLY_BUILTINS.contains(&top);
@@ -5891,7 +5918,7 @@ enum JsTok<'a> {
     Other,
 }
 
-fn node_source_needs_npm(source: &str) -> bool {
+fn inspect_node_source(source: &str, needs: &mut LockNeeds) -> Option<()> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -5920,7 +5947,7 @@ fn node_source_needs_npm(source: &str) -> bool {
                 i += 1;
             }
             if !closed {
-                return true;
+                return None;
             }
             continue;
         }
@@ -5931,15 +5958,13 @@ fn node_source_needs_npm(source: &str) -> bool {
             while i < bytes.len() {
                 let c = bytes[i];
                 if c == b'\\' {
-                    let Some(&next) = bytes.get(i + 1) else {
-                        return true;
-                    };
+                    let &next = bytes.get(i + 1)?;
                     if matches!(next, b'\'' | b'"' | b'\\' | b'/') {
                         value.push(next as char);
                         i += 2;
                         continue;
                     }
-                    return true;
+                    return None;
                 }
                 if c == b {
                     i += 1;
@@ -5947,13 +5972,13 @@ fn node_source_needs_npm(source: &str) -> bool {
                     break;
                 }
                 if c == b'\n' {
-                    return true;
+                    return None;
                 }
                 value.push(c as char);
                 i += 1;
             }
             if !closed {
-                return true;
+                return None;
             }
             tokens.push(JsTok::Str(value));
             continue;
@@ -5981,13 +6006,13 @@ fn node_source_needs_npm(source: &str) -> bool {
                 i += 1;
             }
             if !closed {
-                return true;
+                return None;
             }
             let raw = &source[start..i];
             i += 1;
             if has_expr {
                 if raw.contains("require") || raw.contains("import") || raw.contains("eval") {
-                    return true;
+                    return None;
                 }
                 tokens.push(JsTok::Other);
             } else if has_escape {
@@ -6006,7 +6031,7 @@ fn node_source_needs_npm(source: &str) -> bool {
             }
             let ident = &source[i..j];
             if matches!(ident, "eval" | "createRequire") {
-                return true;
+                return None;
             }
             tokens.push(JsTok::Ident(ident));
             i = j;
@@ -6035,17 +6060,15 @@ fn node_source_needs_npm(source: &str) -> bool {
                     idx += 2;
                 }
                 if !matches!(tokens.get(idx), Some(JsTok::LParen)) {
-                    return true;
+                    return None;
                 }
                 let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
-                    return true;
+                    return None;
                 };
                 if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
-                    return true;
+                    return None;
                 }
-                if !is_dependency_free_node_module(spec) {
-                    return true;
-                }
+                needs.add_node_module(spec);
                 idx += 3;
             }
             JsTok::Ident("import") if !preceded_by_dot => {
@@ -6056,20 +6079,16 @@ fn node_source_needs_npm(source: &str) -> bool {
                     }
                     Some(JsTok::LParen) => {
                         let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
-                            return true;
+                            return None;
                         };
                         if !matches!(tokens.get(idx + 2), Some(JsTok::RParen)) {
-                            return true;
+                            return None;
                         }
-                        if !is_dependency_free_node_module(spec) {
-                            return true;
-                        }
+                        needs.add_node_module(spec);
                         idx += 3;
                     }
                     Some(JsTok::Str(spec)) => {
-                        if !is_dependency_free_node_module(spec) {
-                            return true;
-                        }
+                        needs.add_node_module(spec);
                         idx += 1;
                     }
                     _ => {
@@ -6079,14 +6098,12 @@ fn node_source_needs_npm(source: &str) -> bool {
                             idx += 1;
                         }
                         if !matches!(tokens.get(idx), Some(JsTok::Ident("from"))) {
-                            return true;
+                            return None;
                         }
                         let Some(JsTok::Str(spec)) = tokens.get(idx + 1) else {
-                            return true;
+                            return None;
                         };
-                        if !is_dependency_free_node_module(spec) {
-                            return true;
-                        }
+                        needs.add_node_module(spec);
                         idx += 2;
                     }
                 }
@@ -6094,7 +6111,7 @@ fn node_source_needs_npm(source: &str) -> bool {
             _ => idx += 1,
         }
     }
-    false
+    Some(())
 }
 
 #[derive(Default)]
@@ -6566,15 +6583,11 @@ fn inspect_shell_body(
                     out.uv |= needs.uv;
                     out.npm |= needs.npm;
                 }
-                "node" => match node_inline_kind(rest) {
-                    NodeInline::Version => {}
-                    NodeInline::Code(code) => {
-                        if node_source_needs_npm(&code) {
-                            out.npm = true;
-                        }
-                    }
-                    NodeInline::Other => out.npm = true,
-                },
+                "node" => {
+                    let needs = LockNeeds::for_node_argv(rest);
+                    out.uv |= needs.uv;
+                    out.npm |= needs.npm;
+                }
                 name if is_uv_tool_name(name) => out.uv = true,
                 name if is_npm_tool_name(name) || ctx.npm_bins.contains(name) => out.npm = true,
                 "gradlew" | "gradle" | "java" | "javac" => out.jvm = true,
@@ -6734,9 +6747,9 @@ fn inspect_script_path(
         return;
     }
     if target_interp == "node" {
-        if node_source_needs_npm(body) {
-            out.npm = true;
-        }
+        let needs = LockNeeds::for_node_source(body);
+        out.uv |= needs.uv;
+        out.npm |= needs.npm;
         return;
     }
     if !matches!(
@@ -6970,7 +6983,6 @@ mod k30_r4_tests {
             assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
         }
         for argv in [
-            vec!["node", "-e", "require('playwright')"],
             vec![
                 "node",
                 "-e",
@@ -6981,6 +6993,16 @@ mod k30_r4_tests {
                 "-e",
                 "import { execFileSync } from 'child_process'; execFileSync('playwright')",
             ],
+            vec![
+                "node",
+                "-e",
+                "require('playwright'); require('node:child_process').execFileSync('ruff')",
+            ],
+        ] {
+            assert_eq!(check(&argv), LockNeeds::BOTH, "{argv:?}");
+        }
+        for argv in [
+            vec!["node", "-e", "require('playwright')"],
             vec!["node", "-e", "require('./local')"],
             vec!["node", "-e", "require('test')"],
             vec!["node", "-e", "import { test } from 'vitest'"],
@@ -7076,30 +7098,40 @@ mod k30_r4_tests {
     }
 
     #[test]
-    fn read_junit_file_rejects_fifo_symlink_dir_and_reads_regular() {
+    fn read_junit_file_preserves_enforce_compatibility_and_bounds_observe() {
         let dir = std::env::temp_dir().join(format!("af-junit-safe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(
-            read_junit_file(&dir.join("missing.xml"), None),
+            read_junit_file(&dir.join("missing.xml"), GateMode::Enforce),
             JunitFile::Missing
         );
 
         let regular = dir.join("ok.xml");
         fs::write(&regular, b"<testsuite tests=\"1\"/>").unwrap();
         assert_eq!(
-            read_junit_file(&regular, None),
+            read_junit_file(&regular, GateMode::Enforce),
             JunitFile::Bytes(b"<testsuite tests=\"1\"/>".to_vec())
         );
 
         let link = dir.join("link.xml");
         std::os::unix::fs::symlink(&regular, &link).unwrap();
-        assert_eq!(read_junit_file(&link, None), JunitFile::Rejected);
+        assert_eq!(
+            read_junit_file(&link, GateMode::Enforce),
+            JunitFile::Bytes(b"<testsuite tests=\"1\"/>".to_vec())
+        );
+        assert_eq!(
+            read_junit_file(&link, GateMode::Observe),
+            JunitFile::Rejected
+        );
 
         let subdir = dir.join("subdir");
         fs::create_dir(&subdir).unwrap();
-        assert_eq!(read_junit_file(&subdir, None), JunitFile::Rejected);
+        assert_eq!(
+            read_junit_file(&subdir, GateMode::Enforce),
+            JunitFile::Rejected
+        );
 
         let fifo = dir.join("pipe.xml");
         let mkfifo = std::process::Command::new("mkfifo")
@@ -7107,9 +7139,12 @@ mod k30_r4_tests {
             .output()
             .unwrap();
         assert!(mkfifo.status.success(), "{mkfifo:?}");
-        assert_eq!(read_junit_file(&fifo, None), JunitFile::Rejected);
         assert_eq!(
-            read_junit_file(&fifo, Some(JUNIT_MAX_BYTES)),
+            read_junit_file(&fifo, GateMode::Enforce),
+            JunitFile::Rejected
+        );
+        assert_eq!(
+            read_junit_file(&fifo, GateMode::Observe),
             JunitFile::Rejected
         );
 
@@ -7117,11 +7152,11 @@ mod k30_r4_tests {
         large.extend_from_slice(b"<testsuite tests=\"1\"/>");
         fs::write(&regular, &large).unwrap();
         assert_eq!(
-            read_junit_file(&regular, Some(JUNIT_MAX_BYTES)),
+            read_junit_file(&regular, GateMode::Observe),
             JunitFile::Oversized
         );
         assert!(
-            matches!(read_junit_file(&regular, None), JunitFile::Bytes(bytes) if bytes == large)
+            matches!(read_junit_file(&regular, GateMode::Enforce), JunitFile::Bytes(bytes) if bytes == large)
         );
 
         let _ = fs::remove_dir_all(&dir);

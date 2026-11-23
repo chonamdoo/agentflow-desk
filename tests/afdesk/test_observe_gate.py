@@ -1173,6 +1173,47 @@ def test_observe_node_wrapper_keeps_locked_tools(tmp_path: Path):
     assert wrapper["provisioning"]["kind"] == "npm_lock"
 
 
+def test_observe_node_wrapper_keeps_locked_uv_tools(tmp_path: Path):
+    af = harness.default_af_bin()
+    node = shutil.which("node")
+    assert node is not None
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
+        "[ \"$1\" = sync ] && [ \"$2\" = --frozen ] || exit 99\n"
+        "/bin/mkdir -p .venv/bin\n"
+        "printf '#!/bin/sh\\nprintf locked-ruff\\n' > .venv/bin/ruff\n"
+        "/bin/chmod +x .venv/bin/ruff\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    gates = [{
+        "id": "lint",
+        "command": [
+            "node", "-e",
+            "require('node:child_process').execFileSync('ruff', ['--version'], {stdio: 'inherit'})",
+        ],
+        "mode": "observe",
+    }]
+    ctx, started, _ = _setup_run(
+        tmp_path, gates=gates, gate_files={"uv.lock": "version = 1\n"}, binary=af,
+        install_args=("--ci", "--toolchain", f"node={node}", "--toolchain", f"uv={uv}"),
+    )
+    result = harness.run_af_env(
+        ["continue", "--run", started.run_id], cwd=ctx.path, binary=af,
+        home=ctx.home, state_root=ctx.state_root,
+    )
+    assert result.returncode in (0, 2), result.stdout + result.stderr
+    receipt = _latest_verify_receipt(ctx, started.run_id)
+    assert receipt["result"] == "green", receipt
+    assert receipt["provisioning"]["kind"] == "none"
+    lint = receipt["gates"][0]
+    assert (lint["id"], lint["mode"], lint["outcome"]) == ("lint", "observe", "green"), lint
+    assert lint["stdout"] == "locked-ruff"
+    assert lint["provisioning"]["kind"] == "uv_lock"
+
+
 @pytest.mark.parametrize("with_observe", [False, True])
 def test_enforce_wrapper_keeps_java_home(tmp_path: Path, with_observe: bool):
     af = harness.default_af_bin()
@@ -1326,18 +1367,21 @@ def test_summary_lists_observed(tmp_path: Path):
         home=ctx.home,
         state_root=ctx.state_root,
     )
-    sum_res = harness.run_af_env(
-        ["status", "--run", started.run_id, "--summary"],
-        cwd=ctx.path,
-        binary=af,
-        home=ctx.home,
-        state_root=ctx.state_root,
+    def observed():
+        result = harness.run_af_env(
+            ["status", "--run", started.run_id, "--summary"],
+            cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["summary"]["observed"]
+
+    expected = [{"gate": "e2e", "outcome": "fail", "flaky": None}]
+    assert observed() == expected
+    records = harness.ledger_records(ctx.common, started.run_id)
+    assert any(
+        record["type"] == "evidence.verify" and record["payload"].get("observed") == expected
+        for record in records
     )
-    assert sum_res.returncode == 0, sum_res.stderr
-    card = json.loads(sum_res.stdout)["summary"]
-    assert card["observed"] == [
-        {"gate": "e2e", "outcome": "fail", "flaky": None}
-    ]
 
 
 def test_stack_commands_resolve_gate_modes_in_local_overrides(tmp_path: Path):
