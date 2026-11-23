@@ -146,6 +146,58 @@ describe("OpenCode model discovery", () => {
     expect(adapter.models()[0]?.description).toContain("could not be loaded");
   });
 
+  it("polls /api/model when OpenCode returns an empty list on startup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codeden-opencode-delayed-"));
+    const log = join(dir, "log");
+    writeFileSync(log, "");
+    process.env.FAKE_OPENCODE_MODE = "delayed-models";
+    process.env.FAKE_OPENCODE_LOG = log;
+    try {
+      const adapter = new OpenCodeAdapter({
+        executable: fake,
+        modelWaitMs: 1_500,
+        modelPollIntervalMs: 15,
+      });
+      await adapter.refreshModels();
+      expect(adapter.models().map((m) => m.id)).toEqual([
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-5-5",
+        "openai/gpt-5.5",
+        "lmstudio/openai/gpt-oss-20b",
+      ]);
+      expect(adapter.models()[0]).toMatchObject({
+        id: "anthropic/claude-opus-5-5",
+        isDefault: true,
+      });
+      const { readFileSync } = await import("node:fs");
+      const modelCalls = readFileSync(log, "utf8")
+        .split("\n")
+        .filter((l) => l.includes('"/api/model"') && !l.includes("/api/model/default"));
+      expect(modelCalls).toHaveLength(3);
+    } finally {
+      delete process.env.FAKE_OPENCODE_LOG;
+    }
+  });
+
+  it("stops polling after the bounded wait when /api/model stays empty", async () => {
+    process.env.FAKE_OPENCODE_MODE = "empty-models";
+    const started = Date.now();
+    const probe = await probeOpenCode(fake, { modelWaitMs: 60, modelPollIntervalMs: 15 });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(probe.providers.length).toBeGreaterThan(0);
+    expect(probe.models).toEqual([]);
+
+    const adapter = new OpenCodeAdapter({
+      executable: fake,
+      modelWaitMs: 60,
+      modelPollIntervalMs: 15,
+    });
+    await adapter.refreshModels();
+    expect(adapter.models()).toHaveLength(1);
+    expect(adapter.models()[0]).toMatchObject({ id: "default", isDefault: true });
+    expect(adapter.models()[0]?.description).toContain("listed no models");
+  });
+
   it("picks the cheapest model from the default's provider for utility jobs", () => {
     const cost = (input: number, output: number, tier?: number) => ({
       ...(tier ? { tier: { type: "context", size: tier } } : {}),

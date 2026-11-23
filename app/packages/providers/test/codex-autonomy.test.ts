@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
@@ -37,6 +37,7 @@ const sessions: CodexSession[] = [];
 afterEach(async () => {
   await Promise.all(sessions.splice(0).map((s) => s.close()));
   delete process.env.FAKE_CODEX_LOG;
+  delete process.env.FAKE_CODEX_REQUESTS;
 });
 
 describe("Codex autonomy changes", () => {
@@ -78,11 +79,18 @@ describe("Codex autonomy changes", () => {
 
     const turns = requests(log).filter((r) => r.method === "turn/start");
     expect(turns.map((t) => t.params.approvalPolicy)).toEqual([
-      undefined,
+      "on-request",
       "on-request",
       "on-request",
       "untrusted",
     ]);
+    expect(turns[0]?.params.sandboxPolicy).toEqual({
+      type: "workspaceWrite",
+      writableRoots: [...osTempRoots()],
+      networkAccess: false,
+      excludeTmpdirEnvVar: false,
+      excludeSlashTmp: false,
+    });
     expect(turns[1]?.params.sandboxPolicy).toEqual({
       type: "workspaceWrite",
       writableRoots: [...osTempRoots()],
@@ -95,6 +103,106 @@ describe("Codex autonomy changes", () => {
       writableRoots: [],
       networkAccess: false,
     });
+  });
+
+  it("sends approval and sandbox policy on the first turn of new and resumed Full sessions", async () => {
+    for (const resumeToken of [undefined, "thread-1"]) {
+      const log = join(mkdtempSync(join(tmpdir(), "codeden-codex-full-")), "requests.log");
+      process.env.FAKE_CODEX_LOG = log;
+      const session = new CodexSession(
+        { ...base, autonomy: "full", ...(resumeToken ? { resumeToken } : {}) },
+        { executable: fakeCodex },
+      );
+      sessions.push(session);
+      let completed = 0;
+      void (async () => {
+        for await (const e of session.events as AsyncIterable<AgentEvent>) {
+          if (e.type === "turn.completed") completed++;
+        }
+      })();
+      await session.start();
+      await session.send({ text: "edit file", attachments: [] });
+      const deadline = Date.now() + 5000;
+      while (completed < 1) {
+        if (Date.now() > deadline) throw new Error("turn did not complete");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const turns = requests(log).filter((r) => r.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      expect(turns[0]?.params).toMatchObject({
+        approvalPolicy: "on-request",
+        sandboxPolicy: {
+          type: "workspaceWrite",
+          writableRoots: [...osTempRoots()],
+          networkAccess: true,
+          excludeTmpdirEnvVar: false,
+          excludeSlashTmp: false,
+        },
+      });
+    }
+  });
+
+  it("warns when Codex enforces a read-only sandbox on a writable session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codeden-codex-mismatch-"));
+    const script = join(dir, "requests.json");
+    writeFileSync(
+      script,
+      JSON.stringify([
+        {
+          method: "thread/settings/updated",
+          notify: true,
+          params: {
+            threadSettings: {
+              sandboxPolicy: { type: "readOnly", networkAccess: false },
+            },
+          },
+        },
+      ]),
+    );
+    process.env.FAKE_CODEX_REQUESTS = script;
+
+    const run = async (autonomy: SessionOptions["autonomy"]) => {
+      const session = new CodexSession({ ...base, autonomy }, { executable: fakeCodex });
+      sessions.push(session);
+      const events: AgentEvent[] = [];
+      let completed = 0;
+      void (async () => {
+        for await (const e of session.events as AsyncIterable<AgentEvent>) {
+          events.push(e);
+          if (e.type === "turn.completed") completed++;
+        }
+      })();
+      await session.start();
+      await session.send({ text: "check sandbox", attachments: [] });
+      const deadline = Date.now() + 5000;
+      while (completed < 1) {
+        if (Date.now() > deadline) throw new Error("turn did not complete");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return events;
+    };
+
+    const fullEvents = await run("full");
+    expect(fullEvents).toContainEqual(
+      expect.objectContaining({
+        type: "item.completed",
+        item: expect.objectContaining({
+          kind: "notice",
+          level: "warning",
+          code: "sandbox_mismatch",
+        }),
+      }),
+    );
+
+    const readOnlyEvents = await run("read_only");
+    expect(
+      readOnlyEvents.some(
+        (e) =>
+          e.type === "item.completed" &&
+          e.item.kind === "notice" &&
+          e.item.code === "sandbox_mismatch",
+      ),
+    ).toBe(false);
   });
 });
 

@@ -283,6 +283,7 @@ function send(res, status, body) {
   res.end(body === undefined ? "" : JSON.stringify(body));
 }
 
+let modelRequests = 0;
 const server = createServer((req, res) => {
   const expected = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
   if (!password || req.headers.authorization !== expected) return send(res, 401, { message: "Unauthorized" });
@@ -309,8 +310,18 @@ const server = createServer((req, res) => {
     if (path === "/api/credential") {
       return send(res, 200, { data: mode === "no-providers" ? [] : [{ id: "c1", integrationID: "anthropic", active: true }, { id: "c2", integrationID: "openai", active: false }] });
     }
-    if (path === "/api/model") return mode === "models-error" ? send(res, 500, { message: "models down" }) : send(res, 200, { data: mode === "no-providers" ? [] : MODELS });
-    if (path === "/api/model/default") return send(res, 200, { data: mode === "no-providers" ? null : MODELS[0] });
+    if (path === "/api/model") {
+      modelRequests += 1;
+      if (mode === "models-error") return send(res, 500, { message: "models down" });
+      if (mode === "no-providers" || mode === "empty-models") return send(res, 200, { data: [] });
+      if (mode === "delayed-models" && modelRequests < 3) return send(res, 200, { data: [] });
+      return send(res, 200, { data: MODELS });
+    }
+    if (path === "/api/model/default") {
+      if (mode === "no-providers" || mode === "empty-models") return send(res, 200, { data: null });
+      if (mode === "delayed-models" && modelRequests < 3) return send(res, 200, { data: null });
+      return send(res, 200, { data: MODELS[0] });
+    }
     if (path === "/api/mcp") return send(res, 200, { data: [{ name: "playwright", status: "connected" }, ...Object.keys(config.mcp?.servers ?? {}).map((name) => ({ name, status: "connected" }))] });
     if (path === "/api/command" || path === "/api/skill") {
       const directory = url.searchParams.get("location[directory]") ?? process.cwd();
