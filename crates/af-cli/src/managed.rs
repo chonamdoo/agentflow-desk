@@ -1285,7 +1285,7 @@ fn launch(
             };
             let leaf_spec = scope::LeafExecSpec {
                 leaf_name: &leaf_name,
-                role: "task",
+                role: "worker",
                 backend,
                 profile: &profile,
                 protected_parents: &[],
