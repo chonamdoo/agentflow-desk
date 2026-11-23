@@ -41,7 +41,7 @@ const QUIT_LIMIT_MS = 45_000;
 
 /**
  * The desktop app (§17): one window on the server's UI, a tray with live counts, the app
- * badge, keep-awake, native notifications and folder picking, `codeden://` links and updates
+ * badge, keep-awake, native notifications and folder picking, `agentflow-desk://` links and updates
  * from GitHub Releases. It starts the server (or attaches to a running one for the same home)
  * and leaves the runner running when it quits, as `codeden` does.
  */
@@ -193,7 +193,7 @@ export class DesktopApp {
     this.window?.show();
   }
 
-  /** A second launch (or a `codeden://` link on Windows and Linux) focuses this instance. */
+  /** A second launch (or an `agentflow-desk://` link on Windows and Linux) focuses this instance. */
   secondInstance(args: LaunchArgs): void {
     if (args.deepLink) this.openLink(args.deepLink);
     else if (!args.hidden) this.show();

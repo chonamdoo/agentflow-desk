@@ -96,7 +96,10 @@ export default {
   // Native modules are Node-API (node-pty, @napi-rs/keyring): no rebuild for Electron needed.
   npmRebuild: false,
   files: ["**/*", "!**/*.map", "!**/*.d.ts"],
-  extraResources: [{ from: "../../THIRD_PARTY_NOTICES.txt", to: "THIRD_PARTY_NOTICES.txt" }],
+  extraResources: [
+    { from: "../../THIRD_PARTY_NOTICES.txt", to: "THIRD_PARTY_NOTICES.txt" },
+    { from: "../../LICENSE", to: "LICENSE" },
+  ],
   afterPack: prepareNativeModules,
   protocols: [{ name: DESKTOP_PRODUCT_NAME, schemes: [DESKTOP_DEEP_LINK_SCHEME] }],
   publish: [

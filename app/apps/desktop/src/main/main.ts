@@ -1,10 +1,10 @@
 /**
- * CodeDen desktop app, main process entry (§17).
+ * AgentFlow Desk desktop app, main process entry (§17).
  *
- *   CodeDen [--home <dir>] [--port <n>] [--hidden] [--fake] [codeden://...]
+ *   AgentFlow Desk [--home <dir>] [--port <n>] [--hidden] [--fake] [agentflow-desk://...]
  *
- * One instance per CodeDen home: a second launch focuses the first (and hands it a
- * `codeden://` link). The Chromium profile lives in `<home>/desktop`, so an isolated
+ * One instance per home directory: a second launch focuses the first (and hands it an
+ * `agentflow-desk://` link). The Chromium profile lives in `<home>/desktop`, so an isolated
  * `--home` is a fully separate app (tests rely on this).
  */
 import { resolve } from "node:path";
@@ -25,7 +25,7 @@ if (process.platform === "win32") app.setAppUserModelId(DESKTOP_APP_ID);
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  // Register `codeden://` only for installed builds; a development run must not take it over.
+  // Register `agentflow-desk://` only for installed builds; a development run must not take it over.
   if (app.isPackaged) app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
   else if (process.env.CODEDEN_REGISTER_PROTOCOL === "1" && process.argv[1]) {
     app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [resolve(process.argv[1])]);

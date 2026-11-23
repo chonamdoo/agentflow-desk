@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { DEEP_LINK_SCHEME, deepLinkUrl, parseDeepLink } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import { buildThirdPartyNotices } from "../../../scripts/generate-third-party-notices.mjs";
@@ -13,7 +13,18 @@ import {
   DESKTOP_REPO_OWNER,
 } from "../src/shared/app-identity.mjs";
 
-const appRoot = resolve(import.meta.dirname, "../../..");
+const desktopRoot = resolve(import.meta.dirname, "..");
+const appRoot = resolve(desktopRoot, "../..");
+
+function listFilesRecursive(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFilesRecursive(full));
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
 
 describe("M5 C25 branding, identifiers, and third-party notices", () => {
   it("uses agentflow-desk scheme and provisional appId across contracts and builder config", async () => {
@@ -58,25 +69,60 @@ describe("M5 C25 branding, identifiers, and third-party notices", () => {
     expect(
       builderConfig.extraResources?.some((entry) => entry.to === "THIRD_PARTY_NOTICES.txt"),
     ).toBe(true);
+    expect(builderConfig.extraResources?.some((entry) => entry.to === "LICENSE")).toBe(true);
   });
 
-  it("does not leave dev.codeden.app or codeden:// in main process sources or desktop homepage", () => {
-    const mainTs = readFileSync(resolve(import.meta.dirname, "../src/main/main.ts"), "utf8");
-    const desktopAppTs = readFileSync(
-      resolve(import.meta.dirname, "../src/main/desktop-app.ts"),
-      "utf8",
+  it("no-codeden-branding: built desktop/server/web bundle omits codeden.app, leonvanzyl/codeden, and codeden://", () => {
+    const distDir = join(desktopRoot, "dist");
+    expect(existsSync(join(distDir, "main.js"))).toBe(true);
+    expect(existsSync(join(distDir, "server.js"))).toBe(true);
+    expect(existsSync(join(distDir, "web", "index.html"))).toBe(true);
+
+    const files = listFilesRecursive(distDir).filter(
+      (file) =>
+        (file.endsWith(".js") ||
+          file.endsWith(".cjs") ||
+          file.endsWith(".mjs") ||
+          file.endsWith(".html") ||
+          file.endsWith(".css")) &&
+        !file.endsWith(".map"),
     );
-    expect(mainTs).toContain("DESKTOP_APP_ID");
-    expect(mainTs).not.toContain("dev.codeden.app");
-    expect(desktopAppTs).not.toContain("leonvanzyl/codeden");
+    expect(files.length).toBeGreaterThan(0);
+
+    const forbidden = [
+      /leonvanzyl\/codeden/i,
+      /dev\.codeden\.app/i,
+      /www\.codeden\.app/i,
+      /codeden\.app/i,
+      /codeden:\/\//i,
+    ];
+    for (const file of files) {
+      const text = readFileSync(file, "utf8");
+      for (const pattern of forbidden) {
+        expect(text, `${file} matched ${pattern}`).not.toMatch(pattern);
+      }
+    }
+
+    const indexHtml = readFileSync(join(distDir, "web", "index.html"), "utf8");
+    expect(indexHtml).toContain("<title>AgentFlow Desk</title>");
+    expect(indexHtml).not.toContain("CodeDen");
     expect(DESKTOP_HOMEPAGE).toBe("https://github.com/chonamdoo/agentflow-desk");
   });
 
-  it("ships deterministic THIRD_PARTY_NOTICES.txt covering CodeDen MIT, agentFlow MIT, JS and Rust deps", () => {
-    const noticesPath = resolve(appRoot, "THIRD_PARTY_NOTICES.txt");
-    expect(existsSync(noticesPath)).toBe(true);
-    const notices = readFileSync(noticesPath, "utf8");
+  it("notices-present: built bundle ships THIRD_PARTY_NOTICES.txt and LICENSE with required copyrights", () => {
+    const distNoticesPath = join(desktopRoot, "dist", "THIRD_PARTY_NOTICES.txt");
+    const distLicensePath = join(desktopRoot, "dist", "LICENSE");
+    const rootNoticesPath = join(appRoot, "THIRD_PARTY_NOTICES.txt");
+    expect(existsSync(distNoticesPath)).toBe(true);
+    expect(existsSync(distLicensePath)).toBe(true);
+    expect(existsSync(rootNoticesPath)).toBe(true);
 
+    const distLicense = readFileSync(distLicensePath, "utf8");
+    expect(distLicense).toContain("MIT License");
+    expect(distLicense).toContain("Copyright (c) 2026 Leon van Zyl");
+
+    const notices = readFileSync(distNoticesPath, "utf8");
+    expect(notices).toBe(readFileSync(rootNoticesPath, "utf8"));
     expect(notices).toContain("AgentFlow Desk Third-Party Notices");
     expect(notices).toContain("Copyright (c) 2026 Leon van Zyl");
     expect(notices).toContain("Copyright (c) 2026 조남두");

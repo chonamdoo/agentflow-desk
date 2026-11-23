@@ -88,7 +88,7 @@ describe("parseGuide", () => {
         "See [a](software-factory.md#merge-checks), [b](./github.md), [c](#the-merge-queue) and [d](https://example.com/x).",
       ),
     ).toBe(
-      "See [a](https://github.com/leonvanzyl/codeden/blob/main/docs/software-factory.md#merge-checks), [b](https://github.com/leonvanzyl/codeden/blob/main/docs/github.md), [c](#the-merge-queue) and [d](https://example.com/x).",
+      "See [a](https://github.com/chonamdoo/agentflow-desk/blob/main/docs/software-factory.md#merge-checks), [b](https://github.com/chonamdoo/agentflow-desk/blob/main/docs/github.md), [c](#the-merge-queue) and [d](https://example.com/x).",
     );
     expect(guideLink("#the-merge-queue")).toEqual({ kind: "anchor", id: "the-merge-queue" });
     expect(guideLink("https://example.com/x")).toEqual({
