@@ -1233,6 +1233,15 @@ impl Sandbox<'_> {
             grace: af_sandbox::KILL_GRACE,
             output_limit: OUTPUT_LIMIT,
         };
+        if matches!(
+            self.scope_ctx,
+            crate::scope::WorkScopeContext::Unscoped | crate::scope::WorkScopeContext::InWorkerLeaf
+        ) && let Err(err) =
+            crate::scope::check_not_held_or_paused(self.dir, self.common, self.run)
+        {
+            *self.refused.borrow_mut() = Some(err);
+            return Exec::Unavailable("run_not_live".into());
+        }
         let exec_res = match self.scope_ctx {
             crate::scope::WorkScopeContext::OutsideScoped {
                 resolved,
@@ -1292,17 +1301,32 @@ impl Sandbox<'_> {
                     }
                 }
             }
-            crate::scope::WorkScopeContext::InWorkerLeaf => af_sandbox::execute_in_worker_leaf(
+            crate::scope::WorkScopeContext::InWorkerLeaf
+            | crate::scope::WorkScopeContext::Unscoped => af_sandbox::execute_observed_checked(
                 self.backend,
                 &profile,
                 &self.protect,
                 argv,
                 limits,
+                af_sandbox::ObservedLaunch {
+                    in_worker_leaf: matches!(
+                        self.scope_ctx,
+                        crate::scope::WorkScopeContext::InWorkerLeaf
+                    ),
+                    on_start: &mut |_, _| {},
+                    before_spawn: &mut || {
+                        crate::scope::check_not_held_or_paused(self.dir, self.common, self.run)
+                            .map_err(|err| {
+                                *self.refused.borrow_mut() = Some(err);
+                                io::Error::other("verify launch refused")
+                            })
+                    },
+                },
             ),
-            crate::scope::WorkScopeContext::Unscoped => {
-                af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits)
-            }
         };
+        if self.has_refused() {
+            return Exec::Unavailable("run_not_live".into());
+        }
         match exec_res {
             Ok(outcome) => Exec::Ran(outcome),
             Err(af_sandbox::ExecError::Unavailable(_)) => {
@@ -4409,6 +4433,105 @@ fn spec_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_verify_scopes_recheck_hold_pause_and_corrupt_control_before_each_child() {
+        let base =
+            std::env::temp_dir().join(format!("af-verify-child-gate-{}", std::process::id()));
+        let run = "0192f3a4-5b6c-7000-8000-000000000088";
+        let run_dir = base.join("agent-flow/runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        let mut genesis = rec(
+            "run.created",
+            json!({
+                "kit_version": crate::VERSION,
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+        );
+        genesis.insert("run".into(), json!(run));
+        let ledger = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        let mut pause = rec("run.paused", json!({"cause": "user"}));
+        pause.insert("run".into(), json!(run));
+        let paused = [
+            ledger.clone(),
+            af_core::seal_next(&ledger, run, pause).unwrap(),
+        ]
+        .concat();
+        fs::write(run_dir.join("ledger.jsonl"), &ledger).unwrap();
+        let dir = RunDir::open(&base, run).unwrap();
+        let layout = Layout::new(base.join("job"), base.join("cache"));
+        let ctl_path = crate::control::control_path(&base);
+        let ctl_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&base),
+            "verify-child-test",
+            Duration::from_secs(1),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &base,
+            &ctl_lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        let held = fs::read(&ctl_path).unwrap();
+        crate::control::append_under_lock(&base, &ctl_lock, "hold.cleared", json!({"gen": 1}))
+            .unwrap();
+        let cleared = fs::read(&ctl_path).unwrap();
+        drop(ctl_lock);
+
+        for scope_ctx in [
+            crate::scope::WorkScopeContext::Unscoped,
+            crate::scope::WorkScopeContext::InWorkerLeaf,
+        ] {
+            let sb = Sandbox {
+                backend: Backend::Seatbelt,
+                view: af_sandbox::system_view(),
+                layout: &layout,
+                protect: Vec::new(),
+                dir: &dir,
+                leader: &base,
+                common: &base,
+                run,
+                scope_ctx: &scope_ctx,
+                job_seq: 1,
+                leaf_seq: &std::cell::Cell::new(0),
+                leaf_cleanup_failed: &std::cell::Cell::new(false),
+                refused: &std::cell::RefCell::new(None),
+            };
+            for (control, records, code, message) in [
+                (held.as_slice(), ledger.as_slice(), 2, "on_hold"),
+                (cleared.as_slice(), paused.as_slice(), 2, "is paused"),
+                (
+                    b"{corrupt\n".as_slice(),
+                    ledger.as_slice(),
+                    1,
+                    "control ledger",
+                ),
+            ] {
+                fs::write(&ctl_path, control).unwrap();
+                fs::write(run_dir.join("ledger.jsonl"), records).unwrap();
+                let argv = [OsString::from("/nonexistent/verify-child")];
+                let result = sb.run(&argv, &base, Vec::new(), Vec::new(), 1);
+                assert!(
+                    matches!(result, Exec::Unavailable(ref reason) if reason == "run_not_live")
+                );
+                let (msg, rc) = sb.take_refused().unwrap();
+                assert_eq!(rc, code, "{msg}");
+                assert!(msg.contains(message), "{msg}");
+            }
+        }
+
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     /// `abort` without a ledger: a run root kept for an unconfirmed reviewer
     /// stays whole (receipt included) while another root's ended jobs go.

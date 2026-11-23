@@ -4233,14 +4233,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     // CONTRACTS.md §2.4 rule 1 (#69 M5): check `aborted.json` FIRST under `run.lock`,
     // BEFORE reading `ledger.jsonl`, so an existing `aborted.json` still converges cleanup
     // even when `ledger.jsonl` is EACCES or non-regular.
-    let has_aborted_marker = match dir.has_checked("aborted.json") {
-        Ok(b) => b,
+    let aborted_marker = match dir.aborted_marker_for_recovery() {
+        Ok(marker) => marker,
         Err(e) => {
             drop(lock);
             return step5_fail_or_reconcile(
                 &mut pending,
                 "ledger_unreadable",
-                format!("cannot stat aborted.json: {e}"),
+                format!("cannot read aborted.json: {e}"),
                 1,
             );
         }
@@ -4252,7 +4252,7 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
     let mut archive = None;
     let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
 
-    let action = if has_aborted_marker {
+    let action = if aborted_marker == scope::AbortedMarker::Valid {
         if let Err(_why) = crate::leader_ff::reconcile_pending_for_run_until(
             &w.common,
             &run,
@@ -4502,6 +4502,14 @@ pub(crate) fn abort_cmd_with_opts_with_owner(
         }
     };
 
+    if aborted_marker == scope::AbortedMarker::Invalid
+        && matches!(action, "already_ended" | "recorded")
+        && let Err(msg) = repair_recorded_abort_marker(&dir, &lock)
+    {
+        drop(lock);
+        return step5_fail_or_reconcile(&mut pending, "promote", msg, 1);
+    }
+
     // Confirm `populated 0` under `run.lock` across ALL branches.
     let (empty_confirmed, mut leaf_items) = crate::scope::confirm_empty_under_lock(
         &scope_lookup,
@@ -4639,7 +4647,11 @@ pub(crate) fn seal_and_write_corrupt_aborted_marker(
     bytes: &[u8],
     read: &af_core::ledger::Read,
 ) -> Result<Option<PathBuf>, String> {
-    if dir.has("aborted.json") {
+    if dir
+        .aborted_marker_for_recovery()
+        .map_err(|e| format!("cannot read aborted.json: {e}"))?
+        == scope::AbortedMarker::Valid
+    {
         return Ok(None);
     }
     if !dir.has("ledger.corrupt.jsonl") {
@@ -4712,6 +4724,35 @@ fn aborted_marker(run: &str, ended: &EndedLedger<'_>) -> Value {
     marker
 }
 
+pub(crate) fn repair_recorded_abort_marker(dir: &RunDir, lock: &RunLock) -> Result<(), String> {
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| format!("cannot read ledger: {e}"))?;
+    let read = af_core::read(&bytes, dir.run());
+    let terminal = read
+        .ledger
+        .records
+        .last()
+        .filter(|r| matches!(r.payload, Payload::RunAborted(_)))
+        .filter(|_| read.error.is_none())
+        .ok_or_else(|| {
+            "cannot repair aborted.json without a valid run.aborted record".to_owned()
+        })?;
+    let marker = aborted_marker(
+        dir.run(),
+        &EndedLedger {
+            last_valid_hash: Some(&terminal.hash),
+            valid_records: read.ledger.records.len(),
+            kind: "aborted",
+            archive: None,
+            sealed: None,
+            unreadable: None,
+        },
+    );
+    dir.write_sidecar(lock, "aborted.json", line(&marker).as_bytes())
+        .map_err(|e| format!("cannot write aborted.json: {e}"))
+}
+
 /// Clean verify directories for unreadable ledgers after reviewers were ended.
 fn finish_unreadable_run_cleanup(
     common: Option<&Path>,
@@ -4775,8 +4816,8 @@ fn abort_unreadable_ledger(
     {
         pending.push("promote".to_owned());
     }
-    let has_marker = match dir.has_checked("aborted.json") {
-        Ok(b) => b,
+    let has_marker = match dir.aborted_marker_for_recovery() {
+        Ok(marker) => marker == scope::AbortedMarker::Valid,
         Err(e) => {
             drop(lock);
             if intent_published {
@@ -4784,7 +4825,7 @@ fn abort_unreadable_ledger(
                 let vals: Vec<Value> = pending.into_iter().map(Value::String).collect();
                 return accepted_pending_outcome(&w.common, run, None, None, None, vals, budget_dl);
             }
-            return Err((format!("cannot stat aborted.json: {e}"), 1));
+            return Err((format!("cannot read aborted.json: {e}"), 1));
         }
     };
     let action = if has_marker {

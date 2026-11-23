@@ -951,9 +951,11 @@ pub fn dup_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
 /// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
 /// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).
 pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    spawn_detached_with_input(cmd, Stdio::null())
+}
+
+pub fn spawn_detached_with_input(cmd: &mut Command, stdin: Stdio) -> io::Result<()> {
+    cmd.stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `setsid()`, `fork()`, and `_exit()` are async-signal-safe with zero heap
     // allocation. The intermediate child exits 0 immediately after spawning the grandchild;
     // the parent reaps the intermediate child via `child.wait()` below.

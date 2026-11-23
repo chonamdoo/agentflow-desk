@@ -227,6 +227,7 @@ pub fn execute_observed(
         argv,
         limits,
         Start::Observed(on_start),
+        || Ok(()),
     )
 }
 
@@ -266,6 +267,37 @@ pub fn execute_observed_in_worker_leaf(
         argv,
         limits,
         Start::ObservedPgidOnly(on_start),
+        || Ok(()),
+    )
+}
+
+pub struct ObservedLaunch<'a> {
+    pub in_worker_leaf: bool,
+    pub on_start: &'a mut dyn FnMut(u32, Option<u64>),
+    pub before_spawn: &'a mut dyn FnMut() -> std::io::Result<()>,
+}
+
+pub fn execute_observed_checked(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    launch: ObservedLaunch<'_>,
+) -> Result<Outcome, ExecError> {
+    let start = if launch.in_worker_leaf {
+        Start::ObservedPgidOnly(launch.on_start)
+    } else {
+        Start::Observed(launch.on_start)
+    };
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        start,
+        launch.before_spawn,
     )
 }
 
@@ -287,6 +319,7 @@ pub fn execute_admitted(
         argv,
         limits,
         Start::Admitted(admit),
+        || Ok(()),
     )
 }
 
@@ -361,6 +394,7 @@ fn execute_started(
     argv: &[OsString],
     limits: Limits,
     start: Start<'_>,
+    before_spawn: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Outcome, ExecError> {
     if profile.kind == ProfileKind::ManagedWorker
         && (!matches!(&start, Start::Admitted(_))
@@ -394,6 +428,7 @@ fn execute_started(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
+    before_spawn().map_err(ExecError::Io)?;
     match start {
         Start::Observed(on_start) => supervise::run_observed(
             command,

@@ -41,6 +41,9 @@ pub const FAULT_POINTS: &[&str] = &[
     "verify.unlocked",
     "verify.provisioned",
     "verify.leaf_admitted",
+    "review.before_launch",
+    "review.collected",
+    "sweep.scan_budget_elapsed",
     "start.before_create_lock",
     "abort.tombstoned",
     "ledger.corrupt_on_read",
@@ -657,7 +660,7 @@ mod tests {
     fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
-        assert_eq!(points.len(), 44);
+        assert_eq!(points.len(), 47);
         assert_eq!(devices.len(), 36);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
@@ -665,6 +668,9 @@ mod tests {
         assert!(points.contains("pause.frozen"));
         assert!(points.contains("pause.recorded"));
         assert!(points.contains("hold.recorded"));
+        assert!(points.contains("review.before_launch"));
+        assert!(points.contains("review.collected"));
+        assert!(points.contains("sweep.scan_budget_elapsed"));
         assert!(devices.contains("origin_single_run"));
         assert!(devices.contains("start_scope_unique"));
         assert!(devices.contains("pin_verb_guard"));

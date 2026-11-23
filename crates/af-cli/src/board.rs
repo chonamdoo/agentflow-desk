@@ -20,6 +20,7 @@ use crate::control::{self, ControlState};
 use crate::lifecycle::StatusOpts;
 use crate::runsel;
 use crate::scope;
+use crate::store::RunDir;
 
 /// Schema version of `af status --board` output (CONTRACTS.md §3.7).
 pub const BOARD_SCHEMA: &str = "af-board/1";
@@ -547,7 +548,7 @@ fn analyze_run_records(
     // 3. abort.intent -> aborted (pending promotion)
     // 4. unreadable ledger without markers -> unknown
     // 5. otherwise -> live
-    let desired = if invalid_abort_sidecar {
+    let desired = if intent.is_err() {
         "unknown"
     } else if has_aborted || has_aborted_marker {
         "aborted"
@@ -857,16 +858,25 @@ pub fn pending_run_cleanups_ro_with_budget(
     only_run: Option<&str>,
     mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
 ) -> Vec<Value> {
-    let mut out = Vec::new();
     if next_timer_cap(0, 1).is_none() {
-        return out;
+        return Vec::new();
     }
+    scan_run_cleanups_ro(leader, common, only_run, next_timer_cap).0
+}
+
+pub(crate) fn scan_run_cleanups_ro(
+    leader: &Path,
+    common: &Path,
+    only_run: Option<&str>,
+    mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
+) -> (Vec<Value>, Vec<String>) {
+    let mut out = Vec::new();
     let names: Vec<String> = if let Some(rid) = only_run {
         vec![rid.to_owned()]
     } else {
         let runs_dir = common.join("agent-flow").join("runs");
         let Ok(entries) = fs::read_dir(&runs_dir) else {
-            return out;
+            return (out, Vec::new());
         };
         let mut n: Vec<String> = entries
             .flatten()
@@ -876,25 +886,33 @@ pub fn pending_run_cleanups_ro_with_budget(
         n.sort();
         n
     };
-    let views: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
-        .into_iter()
-        .filter_map(|v| Some((v.run, v.records?)))
-        .collect();
-    let active_hold = control::check_held(common).ok().flatten();
+    let active_hold = std::cell::OnceCell::new();
     let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
-    for (idx, run_id) in names.into_iter().enumerate() {
+    let mut names = names.into_iter().enumerate();
+    while let Some((idx, run_id)) = names.next() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         let Some(timer_cap) = next_timer_cap(idx_u32, total) else {
-            break;
+            let unscanned = std::iter::once(run_id)
+                .chain(names.map(|(_, name)| name))
+                .collect();
+            return (out, unscanned);
         };
+        let active_hold = active_hold.get_or_init(|| control::check_held(common).ok().flatten());
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
         let has_genesis = probe != GenesisProbe::Absent;
-        let recs = if probe == GenesisProbe::Present {
-            views.get(&run_id).map(Vec::as_slice)
-        } else {
-            None
-        };
+        let records = (probe == GenesisProbe::Present)
+            .then(|| {
+                RunDir::open(common, &run_id)
+                    .and_then(|dir| dir.read_ledger_quiet())
+                    .ok()
+            })
+            .flatten()
+            .and_then(|bytes| {
+                let read = af_core::read(&bytes, &run_id);
+                read.error.is_none().then_some(read.ledger.records)
+            });
+        let recs = records.as_deref();
         let analysis = analyze_run_records(
             common,
             &run_id,
@@ -932,7 +950,7 @@ pub fn pending_run_cleanups_ro_with_budget(
             }));
         }
     }
-    out
+    (out, Vec::new())
 }
 
 fn collect_all_run_ids(common: &Path) -> Vec<String> {

@@ -168,7 +168,7 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
     if pending.is_empty() {
         return Ok((crate::line(&body), 0));
     }
-    reconcile::handoff_run_guards(leader, common, &unconverged, deadline);
+    reconcile::handoff_run_guards(leader, common, &unconverged);
     let mut recovery = vec!["next_af_call"];
     for run in unconverged {
         for actor in lifecycle::recovery_list(common, &run, deadline) {
@@ -219,9 +219,9 @@ pub(crate) enum CancelObligation {
 }
 
 fn run_needs_cancel(common: &Path, run: &str) -> Result<bool, String> {
-    match scope::valid_aborted_marker(common, run) {
-        Ok(true) => return Ok(false),
-        Ok(false) => {}
+    match scope::aborted_marker_for_recovery(common, run) {
+        Ok(scope::AbortedMarker::Valid) => return Ok(false),
+        Ok(_) => {}
         Err(e) => return Err(format!("run {run} aborted.json is invalid: {e}")),
     }
     match board::probe_genesis_ro(common, run) {
@@ -281,6 +281,9 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
                 continue;
             }
             Ok(false) => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && board::run_desired_ro(common, &run) == "done" => {}
             Err(e) => {
                 return Err((
                     format!("hold_unfulfilled: run {run} invalid aborted.json: {e}"),
@@ -653,6 +656,94 @@ mod tests {
         let (_, code) = run_hold_clear(&common).unwrap();
         assert_eq!(code, 0);
         assert!(control::check_held(&common).unwrap().is_none());
+
+        fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
+    fn cancel_hold_rejects_a_false_terminal_marker_and_reconcile_repairs_it() {
+        let common =
+            std::env::temp_dir().join(format!("af-hold-marker-repair-{}", std::process::id()));
+        let run = "0196f3a0-1111-7222-8333-888888888891";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        let mut genesis = crate::verify::rec(
+            "run.created",
+            json!({
+                "kit_version": crate::VERSION,
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": false, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": "0".repeat(40),
+                "cost": {"coverage": "controller_spawned_only"},
+            }),
+        );
+        genesis.insert("run".into(), json!(run));
+        let ledger = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), &ledger).unwrap();
+        let hash = af_core::read(&ledger, run).ledger.tail_hash().to_owned();
+        let marker = run_dir.join("aborted.json");
+        fs::write(
+            &marker,
+            crate::line(&json!({
+                "run": run, "ts": "2026-01-01T00:00:00Z", "last_valid_hash": hash,
+                "valid_records": 1, "kind": "aborted", "corrupt": false,
+                "archive": null, "sealed": null,
+            })),
+        )
+        .unwrap();
+        let lock = control::TimedLock::acquire(
+            &control::control_lock_path(&common),
+            "hold-test",
+            STOP_LOCK_WAIT,
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        control::append_under_lock(
+            &common,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "cancel", "by": "human"}),
+        )
+        .unwrap();
+        drop(lock);
+
+        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("invalid aborted.json"), "{msg}");
+
+        let repair = || {
+            let mut pending = Vec::new();
+            let desired = reconcile::reconcile_one_run_no_actor_cleanup(
+                &common,
+                &common,
+                run,
+                false,
+                Instant::now() + STOP_LOCK_WAIT,
+                &mut Vec::new(),
+                &mut pending,
+            );
+            assert_eq!(desired, "aborted", "{pending:?}");
+            assert!(
+                scope::valid_aborted_marker(&common, run).unwrap(),
+                "{pending:?}"
+            );
+        };
+        repair();
+        let terminal_bytes = fs::read(run_dir.join("ledger.jsonl")).unwrap();
+        let terminal = af_core::read(&terminal_bytes, run);
+        assert_eq!(terminal.ledger.records.last().unwrap().kind, "run.aborted");
+
+        fs::write(&marker, b"{corrupt\n").unwrap();
+        repair();
+        assert_eq!(
+            fs::read(run_dir.join("ledger.jsonl")).unwrap(),
+            terminal_bytes
+        );
+        assert_eq!(run_hold_clear(&common).unwrap().1, 0);
 
         fs::remove_dir_all(&common).unwrap();
     }

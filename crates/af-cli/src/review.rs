@@ -1709,6 +1709,19 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 .env
                                 .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
                         }
+                        if matches!(
+                            scope_ctx,
+                            crate::scope::WorkScopeContext::Unscoped
+                                | crate::scope::WorkScopeContext::InWorkerLeaf
+                        ) && let Err(err) =
+                            crate::scope::check_not_held_or_paused(cx.dir, cx.common, cx.run)
+                        {
+                            if let Some(l) = login {
+                                l.finish();
+                            }
+                            refused = Some(err);
+                            break;
+                        }
                         let out = match &scope_ctx {
                             crate::scope::WorkScopeContext::OutsideScoped {
                                 resolved,
@@ -1764,25 +1777,34 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     }
                                 }
                             }
-                            crate::scope::WorkScopeContext::InWorkerLeaf => {
-                                af_sandbox::execute_observed_in_worker_leaf(
+                            crate::scope::WorkScopeContext::InWorkerLeaf
+                            | crate::scope::WorkScopeContext::Unscoped => {
+                                let mut before_spawn = || {
+                                    crate::seams::fault("review.before_launch")
+                                        .and_then(|()| {
+                                            crate::scope::check_not_held_or_paused(
+                                                cx.dir, cx.common, cx.run,
+                                            )
+                                        })
+                                        .map_err(|err| {
+                                            refused = Some(err);
+                                            std::io::Error::other("review launch refused")
+                                        })
+                                };
+                                af_sandbox::execute_observed_checked(
                                     backend,
                                     &profile,
                                     &cx.protect,
                                     &argv,
                                     limits,
-                                    &mut on_start,
-                                )
-                                .ok()
-                            }
-                            crate::scope::WorkScopeContext::Unscoped => {
-                                af_sandbox::execute_observed(
-                                    backend,
-                                    &profile,
-                                    &cx.protect,
-                                    &argv,
-                                    limits,
-                                    &mut on_start,
+                                    af_sandbox::ObservedLaunch {
+                                        in_worker_leaf: matches!(
+                                            scope_ctx,
+                                            crate::scope::WorkScopeContext::InWorkerLeaf
+                                        ),
+                                        on_start: &mut on_start,
+                                        before_spawn: &mut before_spawn,
+                                    },
                                 )
                                 .ok()
                             }
@@ -1993,6 +2015,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     }
 
     if let Some(err) = refused {
+        if !results.is_empty() {
+            keep_observed_costs(cx, &results)?;
+        }
         return Err(err);
     }
     // Interrupted: every launched reviewer was ended and reaped by its supervisor;
@@ -2036,10 +2061,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
+    crate::seams::fault("review.collected")?;
     // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
     let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
-    crate::scope::check_not_held(cx.common, cx.run)?;
     if af_sandbox::interrupted() {
         return Err((
             "interrupted; the reviewers were ended and nothing was recorded".into(),
@@ -2047,9 +2072,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         ));
     }
     let records = verify::read_locked(cx.dir, cx.run)?;
-    if crate::scope::is_run_paused(&records) {
-        return Err((format!("run_not_live: run {} is paused", cx.run), 2));
-    }
+    check_collection_progress(cx, &lock, &records, &results)?;
     if !verify::ended(&records)
         && budget.is_some()
         && (job(&records).map(|j| j.0) != Some(invocation.to_owned()) || !owns_job(&root))
@@ -2146,7 +2169,35 @@ fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: 
 fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
     let lock = crate::scope::lock_run_bounded_ignoring_interrupt(cx.dir, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
-    if verify::ended(&records) {
+    keep_observed_costs_locked(cx, &lock, &records, results)
+}
+
+fn check_collection_progress(
+    cx: &Context<'_>,
+    lock: &RunLock,
+    records: &[Record],
+    results: &[Collected],
+) -> Result<(), Fail> {
+    let progress = crate::scope::check_not_held(cx.common, cx.run).and_then(|()| {
+        if crate::scope::is_run_paused(records) {
+            Err((format!("run_not_live: run {} is paused", cx.run), 2))
+        } else {
+            Ok(())
+        }
+    });
+    if progress.is_err() {
+        keep_observed_costs_locked(cx, lock, records, results)?;
+    }
+    progress
+}
+
+fn keep_observed_costs_locked(
+    cx: &Context<'_>,
+    lock: &RunLock,
+    records: &[Record],
+    results: &[Collected],
+) -> Result<Vec<u64>, Fail> {
+    if verify::ended(records) {
         return Ok(Vec::new());
     }
     let mut appended = Vec::new();
@@ -2157,17 +2208,17 @@ fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u6
         if let Some(error) = &done.provider_error {
             let seqs = verify::append_held_retaining_unscoped_cost(
                 cx.dir,
-                &lock,
+                lock,
                 cx.run,
                 vec![error.clone()],
                 &[None],
             )?;
-            keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+            keep_excerpt(cx, lock, done.excerpt.as_deref(), &seqs);
             appended.extend(seqs);
         }
         appended.extend(verify::append_held_retaining_unscoped_cost(
             cx.dir,
-            &lock,
+            lock,
             cx.run,
             vec![done.call.clone()],
             &[None],

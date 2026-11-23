@@ -1156,6 +1156,29 @@ impl RunDir {
         crate::scope::read_abort_intent_in_dirfd(&self.dir, &self.run)
     }
 
+    pub(crate) fn valid_aborted_marker(&self) -> io::Result<bool> {
+        crate::scope::valid_aborted_marker_in_dirfd(&self.dir, &self.run, || {
+            if self.ledger_not_regular()?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ledger is not a regular file",
+                ));
+            }
+            self.read_ledger_quiet()
+        })
+    }
+
+    pub(crate) fn aborted_marker_for_recovery(&self) -> io::Result<crate::scope::AbortedMarker> {
+        use crate::scope::AbortedMarker;
+
+        match self.valid_aborted_marker() {
+            Ok(true) => Ok(AbortedMarker::Valid),
+            Ok(false) => Ok(AbortedMarker::Missing),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(AbortedMarker::Invalid),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Write a sidecar next to the ledger (never the ledger itself: INV-6).
     pub fn write_sidecar(&self, lock: &RunLock, name: &str, bytes: &[u8]) -> io::Result<()> {
         assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR && name != COMMIT_GATE);

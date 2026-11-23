@@ -867,6 +867,8 @@ fn run(command: &Command) -> Outcome {
             | Command::VerifyDone(_)
             | Command::Gc(true)
             | Command::Hold(_)
+            | Command::Pause(_)
+            | Command::Resume(_)
             | Command::Stack(_)
             | Command::Skill(_)
             | Command::Publish(_)
