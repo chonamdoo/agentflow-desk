@@ -263,6 +263,7 @@ export class Journal {
     } catch (error) {
       if (this.disabled) throw error;
       this.appendError = error instanceof Error ? error : new Error(String(error));
+      this.cancelPersist();
       this.opts.onAppendError?.(this.appendError);
       throw this.appendError;
     }
@@ -271,9 +272,9 @@ export class Journal {
 
   /** Acknowledge everything with `seq <= seq` (cumulative ack). */
   ack(seq: number): void {
-    if (this.disabled || this.handedOver || !this.hasOwnership()) {
+    if (this.disabled || this.handedOver || this.appendError || !this.hasOwnership()) {
       if (this.handedOver || !this.owned()) this.handOver();
-      else this.disable();
+      else if (!this.appendError) this.disable();
       return;
     }
     const upTo = Math.min(seq, this.state.lastSeq);
@@ -306,10 +307,7 @@ export class Journal {
 
   disable(): void {
     this.disabled = true;
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = undefined;
-    }
+    this.cancelPersist();
     if (this.flushTimer) {
       clearImmediate(this.flushTimer);
       this.flushTimer = undefined;
@@ -371,19 +369,23 @@ export class Journal {
     this.persistTimer.unref();
   }
 
+  private cancelPersist(): void {
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = undefined;
+  }
+
   /**
    * Write the acked position, then compact when it is due (`all`: whenever anything is acked).
    * State first, so `lastSeq` outlives the events the compaction drops.
    */
   private persist(all: boolean): void {
-    if (this.persistTimer) clearTimeout(this.persistTimer);
-    this.persistTimer = undefined;
+    this.cancelPersist();
     if (!this.hasOwnership()) {
       if (!this.owned()) this.handOver();
       else this.disable();
       return;
     }
-    if (this.appendError) throw this.appendError;
+    if (this.appendError) return;
     this.withOwnership(() => {
       this.writeState(this.state);
       if (all ? this.head > 0 : this.compactDue()) this.compact();

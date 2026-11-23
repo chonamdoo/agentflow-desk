@@ -189,6 +189,94 @@ function runnerScripts(cmd: SimpleCommand, bin: string, args: string[]): InlineS
   return out;
 }
 
+const FILE_TOOLS = new Set(["rimraf", "del", "del-cli", "cpy", "cpx", "shx"]);
+const RUNS_GIVEN =
+  /^(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|node|nodejs|deno|tsx|ts-node|perl|ruby|php|(?:python|pypy)[\d.]*|py|cross-env(?:-shell)?|dotenv)$/;
+
+const BY_NAME: Record<string, { bare: boolean; valued: readonly string[] }> = {
+  pnpm: { bare: true, valued: ["--filter", "-F", "-C", "--dir", "--reporter"] },
+  yarn: { bare: true, valued: ["--cwd"] },
+  bun: { bare: true, valued: ["--cwd", "--filter", "-F"] },
+  npm: { bare: false, valued: ["--prefix", "-w", "--workspace"] },
+};
+
+function byName(cmd: SimpleCommand, bin: string, args: string[]): InlineScript[] {
+  const spec = BY_NAME[bin];
+  if (!spec) return [];
+  let run = false;
+  let i = 0;
+  for (; i < args.length; i += 1) {
+    const arg = args[i] as string;
+    if (arg.startsWith("-")) {
+      if (spec.valued.includes(arg)) i += 1;
+    } else if (!run && (arg === "run" || arg === "run-script")) run = true;
+    else if (!run && bin === "yarn" && arg === "workspace") i += 1;
+    else break;
+  }
+  const tool = args[i]?.toLowerCase();
+  if ((!run && !spec.bare) || tool === undefined) return [];
+  if (!FILE_TOOLS.has(tool) && !RUNS_GIVEN.test(tool)) return [];
+  return [ran(cmd, [tool, ...args.slice(i + 1)])];
+}
+
+const DOTENV_VALUED = new Set(["-e", "-v", "-c", "-p", "-f", "--file"]);
+
+function dotenvScripts(cmd: SimpleCommand, args: string[]): InlineScript[] {
+  let i = 0;
+  for (let sub = false; i < args.length; i += 1) {
+    const arg = args[i] as string;
+    if (arg === "--") {
+      i += 1;
+      break;
+    }
+    if (!sub && arg === "run") sub = true;
+    else if (!arg.startsWith("-")) break;
+    else if (DOTENV_VALUED.has(arg)) i += 1;
+  }
+  return i < args.length ? [ran(cmd, args.slice(i))] : [];
+}
+
+const PARALLEL_VALUED = new Set([
+  ...["-j", "-P", "-S", "-a", "-d", "-E", "-I", "-C", "-n", "-N", "-L", "-l", "-s", "-J"],
+  ...["--jobs", "--max-procs", "--sshlogin", "--arg-file", "--delimiter", "--eof", "--colsep"],
+  ...["--joblog", "--results", "--res", "--tmpdir", "--workdir", "--wd", "--max-args"],
+  ...["--max-lines", "--max-chars", "--timeout", "--delay", "--memfree", "--load", "--env"],
+  ...["--basefile", "--bf", "--return", "--halt", "--retries", "--tagstring", "--block"],
+  ...["--recstart", "--recend", "--ssh", "--sshdelay", "--limit", "--profile", "--filter"],
+]);
+const PARALLEL_ARGS = /^::::?\+?$/;
+const REPLACEMENT = /\{[\d./#%]*\}/;
+
+function parallelScripts(cmd: SimpleCommand, args: string[], fed: string[]): InlineScript[] {
+  let i = 0;
+  let mark: string | undefined;
+  for (; i < args.length && args[i]?.startsWith("-"); i += 1) {
+    if (args[i] === "-I") mark = args[i + 1];
+    if (PARALLEL_VALUED.has(args[i] as string)) i += 1;
+  }
+  const end = args.findIndex((a, k) => k >= i && PARALLEL_ARGS.test(a));
+  const words = args.slice(i, end < 0 ? args.length : end);
+  const given: string[] = [];
+  let listed = true;
+  for (const arg of end < 0 ? [] : args.slice(end)) {
+    if (PARALLEL_ARGS.test(arg)) listed = !arg.startsWith("::::");
+    else if (listed) given.push(arg);
+  }
+  const places = (end < 0 ? fed : given).slice(0, MAX_PLACES);
+  if (words.length === 0) return places.map((place) => line(place, expands(cmd, place)));
+  const template = words.join(" ");
+  const marked = REPLACEMENT.test(template) || (mark !== undefined && template.includes(mark));
+  const all = new RegExp(REPLACEMENT.source, "g");
+  return (places.length > 0 ? places : ["{}"]).map((place) => {
+    const filled = template.replace(all, () => place);
+    const text = marked ? (mark ? filled.split(mark).join(place) : filled) : `${template} ${place}`;
+    return line(
+      text,
+      words.some((w) => expands(cmd, w)),
+    );
+  });
+}
+
 /** `[scriptblock]::Create(…)`, with the string it is given when that is written out. */
 const SCRIPT_BLOCK = /\[scriptblock\]::Create\(\s*(?:'((?:[^']|'')*)'|"((?:[^"`]|`.)*)")?/gi;
 
@@ -219,10 +307,12 @@ export function toolScripts(
   if (bin === "git") return [...blocks, ...gitScripts(cmd, args)];
   if (/^[gmn]?awk$/.test(bin)) return [...blocks, ...awkScripts(args)];
   if (bin === "find" || bin === "fd") return [...blocks, ...searchScripts(cmd, bin, args)];
-  if (bin === "xargs") {
+  if (bin === "xargs" || bin === "parallel") {
     const fed = feed.source ? listedPaths(feed.source, ctx).slice(0, MAX_PLACES) : [];
+    if (bin === "parallel") return [...blocks, ...parallelScripts(cmd, args, fed)];
     return [...blocks, ...placed(cmd, xargsCommand(args), fed, true)];
   }
+  if (bin === "dotenv") return [...blocks, ...dotenvScripts(cmd, args)];
   if (bin === "trap") {
     // `trap -l` and `trap -p` only list; `trap - EXIT` and `trap '' INT` run nothing.
     const [action, ...signals] = args[0] === "--" ? args.slice(1) : args;
@@ -233,5 +323,6 @@ export function toolScripts(
     const bodies = args.flatMap((a) => /^[^=\s]+=(.+)$/s.exec(a)?.[1] ?? []);
     return [...blocks, ...bodies.map((body) => line(body))];
   }
-  return [...blocks, ...runnerScripts(cmd, binName(bin), args)];
+  const runner = binName(bin);
+  return [...blocks, ...runnerScripts(cmd, runner, args), ...byName(cmd, runner, args)];
 }

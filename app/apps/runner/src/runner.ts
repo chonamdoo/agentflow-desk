@@ -300,7 +300,13 @@ export async function startRunner(opts: StartRunnerOptions): Promise<RunningRunn
           emit({ kind: "runner.draining", reason });
         }
         if (exitWhenDrained && !drainExit) {
-          drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(() => finish());
+          drainExit = host.drain(timeoutMs ?? DEFAULT_DRAIN_TIMEOUT).then(
+            () => finish(),
+            (error: unknown) => {
+              log(`runner drain failed: ${String(error)}`);
+              return finish(asError(error));
+            },
+          );
         }
       },
       configureMcp: ({ url, link }) => {

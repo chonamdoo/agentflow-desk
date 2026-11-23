@@ -125,8 +125,8 @@ const CODEDEN_HOME_VARS = [
  */
 function fromGitBash(value: string, temp: string | undefined): string {
   if (temp && /^\/tmp(?=$|\/)/.test(value)) return temp + value.slice(4);
-  const drive = /^\/([a-z])(?=$|\/)/i.exec(value);
-  if (drive?.[1]) return `${drive[1].toUpperCase()}:\\${value.slice(3)}`;
+  const drive = /^(?:\/mnt)?\/([a-z])(?=$|\/)/i.exec(value);
+  if (drive?.[1]) return `${drive[1].toUpperCase()}:\\${value.slice(drive[0].length + 1)}`;
   return value;
 }
 

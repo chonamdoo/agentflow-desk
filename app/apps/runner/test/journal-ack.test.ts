@@ -29,11 +29,29 @@ describe("Journal acks", () => {
     vi.useRealTimers();
   });
 
+  it("cancels ack persistence and ignores late acks after an append error", () => {
+    const dir = join(home, "failed-append-acks");
+    const journal = new Journal(dir, { compactEntries: 1 });
+    journal.append(draining("one"));
+    journal.append(draining("two"));
+    journal.ack(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    io.tearNextAppend = true;
+    expect(() => journal.append(draining("three"))).toThrow("simulated torn append");
+    expect(vi.getTimerCount()).toBe(0);
+    journal.ack(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(journal.after(0).map((event) => event.seq)).toEqual([2]);
+    expect(stateOf(dir)).toMatchObject({ lastSeq: 0, ackedSeq: 0 });
+  });
+
   it("do not rewrite the journal and its state on every ack", () => {
     const dir = join(home, "runner");
     const journal = new Journal(dir);
     const count = 2000;
-    for (let i = 0; i < count; i++) journal.append(textDelta(`token ${i} `));
+    for (let i = 0; i < count; i++) journal.queueDelta(textDelta(`token ${i} `));
+    journal.flushDeltas();
     const appended = io.bytes;
     resetIo();
 

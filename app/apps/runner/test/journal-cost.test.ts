@@ -80,6 +80,7 @@ it("refuses further writes after a torn batch and recovers its complete prefix o
   expect(reopened.after(0).map((event) => event.seq)).toEqual([1]);
   expect(reopened.append(draining("recovered")).seq).toBe(2);
   reopened.close();
+  expect(new Journal(dir).after(0).map((event) => event.seq)).toEqual([1, 2]);
 });
 
 it("completes short writes before assigning the next sequence", () => {

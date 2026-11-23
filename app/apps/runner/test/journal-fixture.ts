@@ -39,7 +39,8 @@ export function mockJournalFs(fs: typeof import("node:fs")) {
       const short = io.shortNextAppend;
       io.tearNextAppend = false;
       io.shortNextAppend = false;
-      const count = tear ? data.indexOf(10) + 8 : short ? 9 : length;
+      const nl = data.indexOf(10);
+      const count = tear ? (nl + 8 <= length ? nl + 8 : Math.min(8, length)) : short ? 9 : length;
       const written = fs.writeSync(fd, data, offset, count, position);
       io.bytes += written;
       io.appendSizes.push(written);

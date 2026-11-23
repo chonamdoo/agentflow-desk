@@ -8,7 +8,10 @@ import type { ShellDialect } from "./shell";
  * `Out-File` and `Add-Content`.
  */
 
-const COPIES = ["cp", "mv", "copy", "move", "copy-item", "move-item", "xcopy", "robocopy"];
+const COPIES = [
+  ...["cp", "mv", "copy", "move", "copy-item", "move-item", "xcopy", "robocopy"],
+  ...["cpy", "cpx"],
+];
 const WRITERS = ["tee", "set-content", "out-file", "add-content"];
 /** The context of a copy: the paths, and the shell the command runs in when it is known. */
 type CopyContext = PathContext & { shell?: ShellDialect };

@@ -1,10 +1,10 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#611`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#648`) 전수 확인 및 예방 가드 명세
 
-- **최종 갱신일**: 2026-11-23
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`), **`#611`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#612`**. upstream `main` HEAD와 기존 열린 PR(`#552`–`#611`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
-- **포크 동기화 브랜치**: `m1/upstream-codeden-sync` (`app/UPSTREAM` 고정: `#559 @548a9970`, `#578 @b46192e5`, `#580 @c71d3fe3`, `#584 @c6f54c39`, `#576 @ef08d7b8`, `#590 @97593f94`, `#591 @2864b02a`, `#592 @0c7d11b2`, `#597 @9aa52107`, `#604 @9bc3d124`)
+- **최종 갱신일**: 2026-11-24
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`), **`#648`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#649`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#644`, `#645`, `#646`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **포크 동기화 브랜치**: `m1/upstream-codeden-followup` (`app/UPSTREAM`: `upstream-commit: 774f02fafa9a13e6701e6350b3742d34e8995201`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`, `#646 @37df80f6`)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
-- **upstream 기준선**: `leonvanzyl/codeden` `main` @ `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`, *`Auto: Invoke-WebRequest … -OutFile <outside> and PowerShell's ${C:\path} file syntax read and write files outside the worktree without asking (#548)`*) `[이슈 확인]`
+- **upstream 기준선**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`) `[이슈 확인]`
 - **표기 원칙 (추론 금지)**:
   - `[이슈 확인]`: `gh issue view` / `gh api repos/leonvanzyl/codeden/...` 출력에서 직접 확인한 사실
   - `[PR diff 확인]`: `gh pr view` / `gh pr diff` 출력에서 직접 확인한 사실
@@ -501,7 +501,22 @@
   - **반영 완료**: `#582` (`aaa88754be`), `#583` (`c7cdfadab0`), `#586` (`0929e159e0`), `#553` (`a33b082546`), `#577` 백엔드/사이드바(`5a3a38a007` — 단 `af` 프로젝트에서는 `Archive project` 메뉴·다이얼로그·`setProjects` 낙관적 제거 및 `DELETE /api/projects/:id` 호출을 차단하고 `legacyGuard.assertProjectDeleteAllowed` `409 af_project_managed`를 유지), `#618` (`0e2e98590a`), `#620` (`b166e349c2` — `LockGuard`/`RunnerOwnership`/`DeltaBatcher` 유지하면서 `handOver()`·closing takeover 무기록·`checkpointsStopped`·`superseded ? 0 : closeGraceMs`·`503` 통합), `#617` (`2a09bf9960`), `#619` (`cb36ab34ad` — `WINDOWS_CWDS`/`parseWindowsCwds` 제거 + `inside` 통합), `#572` (`e91ece8ce8`), `#630` (`9e67d05abb`), `#621` (`c2b4449386` — 단 `codex/approvals.ts`는 C14 `classifyRequestCwd` 외부 worktree 강제 차단(`outside_worktree`)을 유지), `#610` (`1dac711795`, `tokenSaver` 기본 `"off"`), `#581` (`8994e827f3` — `RoleSessions` `autonomy: "supervised"` 유지), `#631` (`d4464634a7`), `#633` (`d83b00fde9`), `#634` (`363c3fdfb8`), `#626` (`1cfb1c5bdd`), `#632` (`5b290ec4df` — `prepareAttachments`/`discardUncommitted`/`realFilePath` 원자성 + `safeFileName` 디렉터리 격리 통합), `#635` (`bbc44e05bd`), `#637` (`2523d7d1ae`), `#636` (`0005dc9b32`), `#638` (`f16f740d6a`), `#639` (`f29a397a52`), `#640` (`c44877c622`), `1341dd14d9` 버전 메타데이터(`0.7.8`). 기반영분 `#578`, `#580`, `#584`, `#590`, `#591`, `#592`, `#597`과 `app/UPSTREAM` 정합 완료; 미병합 포크 기능 `#576 @ef08d7b8`·`#604 @9bc3d124` 유지.
   - **제외(`afdesk-flags.ts` / 범위 외)**: `#616` (`0c422a607b`, automations), `#579` (`eb4d63a882`, factory), `#552` (`084d8f857d`, factory), `#628` (`4f2c04c68b`, factory), `#575` (`46599b6843`, issue template), `#594` (`5032caa6d1`, Tailscale remote), `#641` (`3a346cab80`, self-update npm env).
 
-- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화)**:
+- **CodeDen `0.7.9` 및 신규 PR·이슈(`#642`–`#648`, `#604` 갱신, `#576` 종료) 후속 동기화·감사 (2026-11-24 watermark `774f02fafa9a13e6701e6350b3742d34e8995201`)** `[이슈 확인]` `[PR diff 확인]`:
+  - **반영 완료 (`PORT / FIX`)**:
+    - **`#642` (`217745ea05`, MERGED -> `0.7.9` `774f02fafa`)**: 인터프리터 원라이너(`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`)·stdin 스크립트·PowerShell `System.IO` 경로 리터럴을 직접 읽기로 분류하고, Perl/Ruby/PHP 백틱/`qx`/`%x`/pipe `open`/`shell_exec`/`proc_open`/`Open3`, 패키지 매니저(`pnpm`/`yarn`/`bun`/`npm run`)의 파일·셸·인터프리터 도구, 추가 래퍼(`wsl`, `conda run`, `mise exec`, `hatch run`, `pipenv run`, `direnv exec`, `doppler run`, `cross-env`, `fakeroot`, `unshare`, `runuser`, `gosu`, `script -c/-qc`, `su -lc`, `tmux new`, `screen`, `dotenv`, GNU `parallel`, `at`, `batch`), `crontab` 변경 분류 및 정규식 역추적 방지 반영(`packages/providers/src/policy/*`, `risk-code-reads.test.ts`, `risk-runners-wrappers.test.ts`). `0.7.9` 버전 메타데이터(`packages/contracts/src/version.ts`, `apps/cli/package.json`, `apps/desktop/package.json`) 및 `app/UPSTREAM` 동기화 완료(의존성 변경 없음 -> `THIRD_PARTY_NOTICES.txt` 변경 불필요).
+    - **`#604` 갱신 (`9bc3d124` -> `9390a1017e0a691edf8b6134983ca48a24cc2a5d`, OPEN)**: `1d00903c`(배치 픽스처 시딩) + `9390a101`(저널 append 실패 시 `cancelPersist()` 즉시 취소, 늦은 `ack()` 무시, `persist()` 조기 반환, 스트리밍 타이머 append 오류 시 깨끗한 runner 종료 회귀 시험) 반영 및 `app/UPSTREAM` 갱신.
+    - **`#646` (`37df80f6c7c0dcfc97b1eed74ebdaf85d1fa3ba1`, OPEN, 선별 유입 + AgentFlow Desk 브랜딩 정합)**: 데스크톱 창 로드 재시도·렌더러 크래시 복구 페이지·`ServerProcess` fd 누수(`closeSync(out)`) 및 60초 시작 타임아웃·종료 진단 허용목록(`Diagnostics`, 비밀/로그/경로/URL 배제, `0o600`)·`Help > Export Diagnostics` / `Retry Loading AgentFlow Desk`·CLI/서버/러너 종료 코드 `1` 전파 및 중복 시그널 가드·`drain` 실패 처리·웹 루트 `AppErrorBoundary` 및 지연 로딩 폴백 반영(`M5 C25` AgentFlow Desk 브랜딩 및 기존 `connectAbort`/`startingServer`/`DEFAULT_AFDESK_FLAGS.selfUpdate`/`onShutdown(error)` 불변식 유지). `app/UPSTREAM`에 `upstream-unmerged: #646 @37df80f6c7c0dcfc97b1eed74ebdaf85d1fa3ba1` 고정.
+  - **상태 갱신·감시**:
+    - **`#576` (`ef08d7b8`, `CLOSED` unmerged, 2026-11-23T06:36:18Z)**: upstream이 `#592`(데스크톱 인터랙티브 로그인 셸 `PATH` 상속)로 대체하여 미병합 종료함. 포크의 기존 `defaultShellArgs` 및 테스트 호환성은 유지하되 `app/UPSTREAM`에 종료 사유를 명시했다.
+    - **`#601` (OPEN, 2026-11-23T06:17:50Z)**: 소유자가 private vulnerability reporting을 활성화했으며, 이어진 보안 분류기 강화(`#637`, `#639`, `#640`, `#642`)를 모두 반영했다. `M1 C14`(`supervised` 기본 + `classifyRequestCwd`) 감시 유지.
+  - **제외 / 가드 유지 (`EXCLUDE / GUARD`)**:
+    - **`#643` (CLOSED) / PR `#644` (`3ab59d0b62`, OPEN)**: 프로젝트별 OpenCode 설정(`opencode.json`) 기반 모델·세션 탐색. AgentFlow Desk 워커 프로바이더는 `claude`/`codex` 고정(`DESIGN.md §6.5`)이므로 제외.
+    - **`#645` (`09c15d63ad`, OPEN)**: 프로젝트별 Tech Debt 탭·`project_tech_debt` SQLite 마이그레이션·`list_tech_debt` MCP·직접 세션 기동(`services/tech-debt/start.ts`). TypeScript 두 번째 코어 금지(`IMPLEMENTER-GUIDE.md §3.1, §3.8`, `S-1`–`S-4`) 및 M1–M6 범위 외로 제외.
+    - **`#647` (OPEN)**: 데스크톱 앱에서 원격 Tailscale CodeDen 서버 열기 요청. `afdesk-flags.ts` `remoteAccess: false` 및 로컬 루프백 아키텍처로 제외·가드 유지.
+    - **`#648` (OPEN)**: Dark Factory 후속 제안 다중 선택 백로그 요청. `afdesk-flags.ts` `factory: false`(`T9`)로 제외·가드 유지.
+    - **`#596` (`70fc3b02`, OPEN, SHA 변경 없음)**: 프로젝트 그룹 공유 스킬·메모리 — 기존 거부 유지.
+
+- **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)
   - PRs (`headRefOid`, `#587` 제외 모두 `OPEN`):
     - `#552` @ `9b3b77e872a74bf6662fea2759029513bbe3b741`

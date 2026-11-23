@@ -56,15 +56,21 @@ try {
     log,
     onShutdown: (error) => process.exit(error ? 1 : 0),
   });
-  const stop = () => {
-    setTimeout(() => process.exit(1), 60_000).unref();
-    void runner.close().then(
-      () => process.exit(0),
-      () => process.exit(1),
-    );
-  };
+  let stopping = false;
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] as const) {
-    process.on(signal, stop);
+    process.on(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      log(`runner: received ${signal}`);
+      setTimeout(() => process.exit(1), 60_000).unref();
+      void runner.close().then(
+        () => process.exit(0),
+        (error: unknown) => {
+          log(`runner shutdown failed: ${String(error)}`);
+          process.exit(1);
+        },
+      );
+    });
   }
 } catch (error) {
   log(`failed to start: ${error instanceof Error ? error.message : String(error)}`);
