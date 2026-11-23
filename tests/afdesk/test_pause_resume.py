@@ -1064,7 +1064,10 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             binary=af_bin,
             worker_args=["--ignore-term", "--setsid-children", "1", "--report", str(report)],
             status_file=wstatus,
-            extra_env={"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"},
+            extra_env={
+                "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch",
+                "AF_TEST_FAULT": "sup.child_exited:fail",
+            },
         )
         data = _wait_worker_report(report, sup)
 
@@ -1146,8 +1149,18 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
         assert resume_report["pending"] == [{"what": "thaw", "why": "scope_frozen"}]
         assert "next_af_call" in resume_report["recovery"]
 
-        gate_path = ctx.common / "agent-flow" / "runs" / run_id / "commit.gate"
-        before_retry = harness.ledger_records(ctx.common, run_id)
+        out, err = sup.communicate(timeout=10.0)
+        assert sup.returncode == 1 and "injected fault: sup.child_exited" in err, out + err
+        worker_leaf = scope_dir / "worker-1"
+        assert [path for path in scope_dir.iterdir() if path.is_dir()] == [worker_leaf]
+        leaf_inode = worker_leaf.stat().st_ino
+        events_path = scope_dir / "cgroup.events"
+        frozen_empty_events = events_path.read_bytes()
+        assert {b"populated 0", b"frozen 1"} <= set(frozen_empty_events.splitlines())
+        run_dir = ctx.common / "agent-flow" / "runs" / run_id
+        gate_path = run_dir / "commit.gate"
+        ledger_path = run_dir / "ledger.jsonl"
+        before_retry = ledger_path.read_bytes()
         cli = dict(cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root, timeout=15.0)
         reconcile_env = _merged_test_env({"AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"})
         resume_env = _merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"})
@@ -1161,20 +1174,23 @@ def test_stale_reconcile_after_resume(tmp_path: Path) -> None:
             assert rec_busy.returncode == 4, rec_busy.stdout + rec_busy.stderr
             rec_report = json.loads(rec_busy.stdout)
             assert rec_report["converged"] is False and rec_report["desired"] == "paused"
-            assert rec_report["pending"] == [{"what": "thaw", "why": "commit.gate is held; try again"}]
+            assert rec_report["pending"] == [{"what": "leaf", "why": "commit.gate is held; try again"}]
             resume_busy = harness.run_af_env(["resume", "--run", run_id], env=resume_env, **cli)
             assert resume_busy.returncode == 4, resume_busy.stdout + resume_busy.stderr
             resume_report = json.loads(resume_busy.stdout)
             assert resume_report["state"] == "paused"
             assert resume_report["pending"] == [{"what": "thaw", "why": "scope_frozen"}]
             assert "next_af_call" in resume_report["recovery"]
+            assert worker_leaf.stat().st_ino == leaf_inode
             assert (scope_dir / "cgroup.freeze").read_text().strip() == "1"
-            assert harness.ledger_records(ctx.common, run_id) == before_retry
+            assert events_path.read_bytes() == frozen_empty_events
+            assert ledger_path.read_bytes() == before_retry
 
         rec_clean = harness.run_af_env(["reconcile", "--run", run_id], env=reconcile_env, **cli)
         assert rec_clean.returncode == 0, rec_clean.stdout + rec_clean.stderr
+        assert not worker_leaf.exists()
         assert (scope_dir / "cgroup.freeze").read_text().strip() == "0"
-        sup.wait(timeout=10.0)
+        assert ledger_path.read_bytes() == before_retry
 
         r_res2 = harness.run_af_env(
             ["resume", "--run", run_id],
