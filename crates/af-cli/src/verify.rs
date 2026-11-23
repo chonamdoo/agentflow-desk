@@ -1259,6 +1259,7 @@ impl Sandbox<'_> {
                     crate::scope::LeafExecResult::Ran {
                         outcome,
                         leaf_cleaned,
+                        ..
                     } => {
                         if !leaf_cleaned {
                             self.leaf_cleanup_failed.set(true);

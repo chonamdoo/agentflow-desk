@@ -3432,9 +3432,7 @@ pub(crate) fn reconcile_paused(
     };
 
     if scope_empty {
-        if let Err(e) =
-            scope::remove_run_verify_and_caches(common, rid, pinned_sr.as_deref(), &records)
-        {
+        if let Err(e) = scope::remove_run_verify(common, rid, pinned_sr.as_deref(), &records) {
             push_pending_item(pending_out, "verify_dir", format!("{e}"));
         }
         let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{ManagedAllocated, Payload};
+use af_core::record::{AttemptCause, ManagedAllocated, Payload};
 use af_git::task::journal::{
     self, Intent, Journal, LaunchClaim, LaunchOwner, Preparation, Process, Request,
 };
@@ -488,7 +488,38 @@ fn at_launch<'a>(records: &'a [Record], task: &str, attempt: u64) -> &'a [Record
     at.map_or(records, |i| &records[..=i])
 }
 
-fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
+enum ManagedAction {
+    Admit,
+    Collect,
+}
+
+fn resume_only_reservations(records: &[Record], task: &str, launch: u64, attempt: u64) -> bool {
+    if af_core::next::session_task(records) != Some(task) {
+        return false;
+    }
+    let mut previous = attempt;
+    for reserved in records.iter().filter_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) if r.seq > launch => Some(a),
+        _ => None,
+    }) {
+        if reserved.task != task
+            || reserved.cause != AttemptCause::Resume
+            || reserved.supersedes_attempt != Some(previous)
+            || previous.checked_add(1) != Some(reserved.attempt)
+        {
+            return false;
+        }
+        previous = reserved.attempt;
+    }
+    previous != attempt
+}
+
+fn check_current(
+    records: &[Record],
+    task: &str,
+    a: &ManagedAllocated,
+    action: ManagedAction,
+) -> Result<(), Fail> {
     if parallel(records) {
         return check_current_task(records, task, a);
     }
@@ -512,9 +543,6 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
             _ => None,
         })
         .ok_or_else(unknown)?;
-    if latest.task != task || latest.attempt != a.attempt {
-        return Err(unknown());
-    }
     // No revision is adopted across a worker's launch binding.
     let launch = records
         .iter()
@@ -523,6 +551,13 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
                 && matches!(&r.payload, Payload::ManagedAllocated(allocated) if allocated == a)
         })
         .ok_or_else(unknown)?;
+    if latest.task != task
+        || (latest.attempt != a.attempt
+            && !(matches!(action, ManagedAction::Collect)
+                && resume_only_reservations(records, task, launch.seq, a.attempt)))
+    {
+        return Err(unknown());
+    }
     if records.iter().any(|r| {
         r.seq > launch.seq
             && matches!(
@@ -961,14 +996,14 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             "stale_attempt: {task} attempt {n} was superseded"
         )));
     }
-    check_current(&current, &task, &a)?;
+    check_current(&current, &task, &a, ManagedAction::Admit)?;
     let resolved = scope::resolve_run_scope(&cx.w.common, &cx.run).map_err(io_fail)?;
     let mut record_admission = |lock: &RunLock,
                                 id: supervise::ProcessIdentity|
      -> Result<(), Fail> {
         scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, lock)?;
         let records = cx.read()?;
-        check_current(&records, &task, &a)?;
+        check_current(&records, &task, &a, ManagedAction::Admit)?;
         af_core::budget::admission(&records, budget.as_ref(), 1)
             .map_err(|_| fail("managed worker budget admission refused"))?;
         let me = std::process::id();
@@ -1061,7 +1096,11 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                 }),
                 &mut record_admission,
             ) {
-                scope::LeafExecResult::Ran { outcome, .. } => Ok(outcome),
+                scope::LeafExecResult::Ran {
+                    outcome,
+                    deferred_task_cleanup,
+                    ..
+                } => Ok((outcome, deferred_task_cleanup)),
                 scope::LeafExecResult::Refused { msg, code, .. } => Err((msg, code)),
                 scope::LeafExecResult::ExecErr { .. } => Err(unknown()),
             }
@@ -1089,18 +1128,24 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
                     }
                 },
             );
-            result.map_err(|_| refusal.unwrap_or_else(unknown))
+            result
+                .map(|outcome| (outcome, None))
+                .map_err(|_| refusal.unwrap_or_else(unknown))
         }
     };
     supervise::interrupt_handlers(false);
     drop(journal);
-    let outcome = outcome?;
+    let (outcome, deferred_task_cleanup) = outcome?;
     let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
     let records = cx.read()?;
     if runsel::ended(&records) {
         return Err(unknown());
     }
-    let quiescent = outcome.quiescent && !outcome.unreaped && namespace()? == ns;
+    let cleanup_proven = (outcome.quiescent && !outcome.unreaped)
+        || ((outcome.exit_code.is_some() || outcome.signal.is_some())
+            && deferred_task_cleanup
+                .is_some_and(|cleanup| cleanup.confirm(&lock, &cx.w.common, &cx.run)));
+    let quiescent = cleanup_proven && namespace()? == ns;
     let stopped = json!({"generation": generation, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno});
     let usage = (provider == "claude")
         .then(|| af_review::usage::claude_json(&outcome.stdout))
@@ -1212,7 +1257,7 @@ fn collect(cx: &Context) -> Outcome {
             0,
         ));
     }
-    check_current(&records, task, a)?;
+    check_current(&records, task, a, ManagedAction::Collect)?;
     // Fresh canonical observations run outside this lock in `run`; only the
     // pending generation's Unknown may remain before any result effect.
     if af_core::next::fold(&records).decide()
@@ -1227,7 +1272,9 @@ fn collect(cx: &Context) -> Outcome {
         .rev()
         .find_map(|r| match &r.payload {
             Payload::ManagedStopped(s)
-                if s.generation == a.generation
+                if r.task.as_deref() == Some(task)
+                    && r.attempt == Some(a.attempt)
+                    && s.generation == a.generation
                     && s.invocation == a.invocation
                     && s.attempt == a.attempt =>
             {
@@ -1367,7 +1414,8 @@ fn collect(cx: &Context) -> Outcome {
         _ => None,
     });
     if previous.is_some_and(|c| {
-        c.candidate != candidate
+        c.generation != a.generation
+            || c.candidate != candidate
             || c.handoff_digest != digest
             || c.invocation != a.invocation
             || c.attempt != a.attempt
@@ -1395,7 +1443,7 @@ fn collect(cx: &Context) -> Outcome {
         cx.dir
             .write_in(&lock, "handoff", &format!("{digest}.json"), &bytes)
             .map_err(io_fail)?;
-        cx.append(&lock, "managed.collected", json!({"generation": 1, "invocation": a.invocation, "attempt": a.attempt, "candidate": candidate, "handoff_digest": digest}), task, a.attempt)?;
+        cx.append(&lock, "managed.collected", json!({"generation": a.generation, "invocation": a.invocation, "attempt": a.attempt, "candidate": candidate, "handoff_digest": digest}), task, a.attempt)?;
     }
     let int_ref = format!("refs/heads/int-{}", cx.run);
     let refs = git.publication_refs(&quarantine).map_err(io_fail)?;
@@ -1552,10 +1600,12 @@ fn collect(cx: &Context) -> Outcome {
         lock: &lock,
         records: cx.read()?,
     };
-    if interp::collect_handoff_bytes(&mut ledger, bytes)?.is_some_and(|p| p["valid"] != true) {
+    if interp::collect_handoff_bytes(&mut ledger, bytes, task, a.attempt)?
+        .is_some_and(|p| p["valid"] != true)
+    {
         return Err(unknown());
     }
-    cx.append(&lock, "managed.applied", json!({"generation": 1, "invocation": a.invocation, "attempt": a.attempt, "candidate": candidate}), task, a.attempt)?;
+    cx.append(&lock, "managed.applied", json!({"generation": a.generation, "invocation": a.invocation, "attempt": a.attempt, "candidate": candidate}), task, a.attempt)?;
     Ok((
         line(
             &json!({"run": cx.run, "result": "applied", "candidate": candidate, "path": a.path, "enforcement": "landlock_process_tree", "external_writers": "unsupported"}),
@@ -3100,6 +3150,150 @@ mod tests {
         worker_exit_cause,
     };
     use af_core::record::ManagedStopped;
+
+    #[test]
+    fn resumed_collection_uses_original_generation_without_admission() {
+        use super::{ManagedAction, check_current, interp};
+        use serde_json::{Map, Value, json};
+
+        let actor: af_core::record::Actor =
+            serde_json::from_value(crate::start::controller_actor()).unwrap();
+        let fact = |seq, kind: &str, attempt: Option<u64>, payload| Record {
+            seq,
+            ts: String::new(),
+            kind: kind.into(),
+            task: attempt.map(|_| "t1".into()),
+            attempt,
+            actor: actor.clone(),
+            payload,
+            hash: String::new(),
+        };
+        let reservation = |attempt: u64, cause: &str, supersedes_attempt: Option<u64>| {
+            Payload::AttemptReserved(
+                serde_json::from_value(json!({
+                    "task": "t1", "attempt": attempt, "cause": cause,
+                    "supersedes_attempt": supersedes_attempt, "nonce": "fixture",
+                }))
+                .unwrap(),
+            )
+        };
+        let allocation = ManagedAllocated {
+            generation: 1,
+            invocation: "i1".into(),
+            attempt: 1,
+            path: "/task".into(),
+            base_oid: "a".repeat(40),
+            task_ref: "refs/heads/af/r/t1/head".into(),
+            expected_integration: "a".repeat(40),
+            manifest_digest: "d".repeat(64),
+        };
+        let candidate = "b".repeat(40);
+        let mut records = vec![
+            fact(
+                1,
+                "attempt.reserved",
+                Some(1),
+                reservation(1, "initial", None),
+            ),
+            fact(
+                2,
+                "node.entered",
+                None,
+                Payload::NodeEntered(
+                    serde_json::from_value(json!({
+                        "invocation": "i1", "path": "work", "kind": "agent_step",
+                        "scope": "task", "cause": "start", "inputs": {},
+                    }))
+                    .unwrap(),
+                ),
+            ),
+            fact(
+                3,
+                "managed.allocated",
+                Some(1),
+                Payload::ManagedAllocated(allocation.clone()),
+            ),
+            fact(
+                4,
+                "managed.stopped",
+                Some(1),
+                Payload::ManagedStopped(stopped(Some(0), None, false)),
+            ),
+            fact(
+                5,
+                "attempt.reserved",
+                Some(2),
+                reservation(2, "resume", Some(1)),
+            ),
+            fact(
+                6,
+                "attempt.reserved",
+                Some(3),
+                reservation(3, "resume", Some(2)),
+            ),
+            fact(
+                7,
+                "evidence.tree",
+                None,
+                Payload::EvidenceTree(
+                    serde_json::from_value(json!({
+                        "sha": candidate, "clean": true,
+                        "diff": {"base_oid": allocation.base_oid, "target_oid": candidate},
+                        "changed_paths": [], "changed_paths_digest": "e".repeat(64),
+                        "changed_paths_truncated": false,
+                    }))
+                    .unwrap(),
+                ),
+            ),
+        ];
+        assert!(check_current(&records, "t1", &allocation, ManagedAction::Admit).is_err());
+        assert!(check_current(&records, "t1", &allocation, ManagedAction::Collect).is_ok());
+        let wrong_generation = ManagedAllocated {
+            generation: 2,
+            ..allocation.clone()
+        };
+        assert!(check_current(&records, "t1", &wrong_generation, ManagedAction::Collect).is_err());
+        for replacement in [
+            reservation(3, "retry", Some(2)),
+            reservation(3, "resume", Some(1)),
+        ] {
+            let original = std::mem::replace(&mut records[5].payload, replacement);
+            assert!(check_current(&records, "t1", &allocation, ManagedAction::Collect).is_err());
+            records[5].payload = original;
+        }
+
+        struct HandoffLedger(Vec<Record>, Vec<Map<String, Value>>);
+        impl interp::Ledger for HandoffLedger {
+            fn records(&self) -> &[Record] {
+                &self.0
+            }
+            fn push(&mut self, record: Map<String, Value>) -> Result<u64, super::Fail> {
+                self.1.push(record);
+                Ok(8)
+            }
+            fn write(&self, _: &str, _: &str, _: &[u8]) -> Result<(), super::Fail> {
+                Ok(())
+            }
+        }
+        let mut ledger = HandoffLedger(records, Vec::new());
+        for attempt in [3, 1] {
+            let bytes = serde_json::to_vec(&json!({
+                "schema": 1, "objective": "fixture work", "open_decisions": [], "final": true,
+                "binding": {"invocation": "i1", "attempt": attempt, "sha": candidate,
+                            "spec_rev": null, "plan_rev": null},
+            }))
+            .unwrap();
+            let recorded = interp::collect_handoff_bytes(&mut ledger, bytes, "t1", 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recorded["valid"], attempt == 1);
+            assert_eq!(ledger.1.last().unwrap()["attempt"], 1);
+        }
+        assert_eq!(
+            af_core::next::session_reserved(&ledger.0).unwrap().attempt,
+            3
+        );
+    }
 
     fn stopped(exit_code: Option<i32>, signal: Option<i32>, timed_out: bool) -> ManagedStopped {
         ManagedStopped {

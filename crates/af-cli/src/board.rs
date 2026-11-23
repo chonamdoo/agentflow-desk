@@ -730,7 +730,7 @@ fn run_cleanup_ro(
             if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
             }
-            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
+            if scope::has_residual_verify(run_id, scope_view.state_root.as_deref()) {
                 pending.push("verify_dir".to_owned());
             }
             if run_index_lock_exists(common, records) {

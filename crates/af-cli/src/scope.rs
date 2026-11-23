@@ -2002,7 +2002,7 @@ pub fn remove_run_caches_only(
         }
     };
     for sr in state_roots {
-        if let Err(e) = remove_under_sr_fd(&sr, None, run) {
+        if let Err(e) = remove_under_sr_fd(&sr, None, run, true) {
             first_err.get_or_insert(e);
         }
     }
@@ -2012,10 +2012,12 @@ pub fn remove_run_caches_only(
     }
 }
 
-/// Dirfd-only removal of `<state_root>/verify/<repo_id>/<run>` and `<state_root>/cache/<run>`
-/// starting from a SINGLE pinned `sr_fd` (zero path reopen of `sr`, `O_NOFOLLOW` on every child
-/// segment; allows symlinked state root per #185 m4 while blocking symlink traversal inside it, #184 B2).
-fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::Result<()> {
+fn remove_under_sr_fd(
+    sr: &Path,
+    repo_ids: Option<&[String]>,
+    run: &str,
+    remove_caches: bool,
+) -> io::Result<()> {
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let sr_fd = match open(
         sr,
@@ -2102,15 +2104,17 @@ fn remove_under_sr_fd(sr: &Path, repo_ids: Option<&[String]>, run: &str) -> io::
         }
     }
 
-    match openat(&sr_fd, "cache", dir_flags, Mode::empty()) {
-        Ok(cache_fd) => {
-            if let Err(e) = remove_dir_tree_from_fd(&cache_fd, run) {
-                first_err.get_or_insert(e);
+    if remove_caches {
+        match openat(&sr_fd, "cache", dir_flags, Mode::empty()) {
+            Ok(cache_fd) => {
+                if let Err(e) = remove_dir_tree_from_fd(&cache_fd, run) {
+                    first_err.get_or_insert(e);
+                }
             }
-        }
-        Err(rustix::io::Errno::NOENT) => {}
-        Err(e) => {
-            first_err.get_or_insert_with(|| e.into());
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => {
+                first_err.get_or_insert_with(|| e.into());
+            }
         }
     }
 
@@ -2125,6 +2129,25 @@ pub fn remove_run_verify_and_caches(
     run: &str,
     pinned_state_root: Option<&Path>,
     records: &[Record],
+) -> io::Result<()> {
+    remove_run_artifacts(common, run, pinned_state_root, records, true)
+}
+
+pub(crate) fn remove_run_verify(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    records: &[Record],
+) -> io::Result<()> {
+    remove_run_artifacts(common, run, pinned_state_root, records, false)
+}
+
+fn remove_run_artifacts(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    records: &[Record],
+    remove_caches: bool,
 ) -> io::Result<()> {
     let mut first_err: Option<io::Error> = None;
     let mut repo_ids: Vec<String> = Vec::new();
@@ -2158,7 +2181,7 @@ pub fn remove_run_verify_and_caches(
     match resolved_state_roots(pinned_state_root) {
         Ok(roots) => {
             for sr in roots {
-                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run) {
+                if let Err(e) = remove_under_sr_fd(&sr, Some(&repo_ids), run, remove_caches) {
                     first_err.get_or_insert(e);
                 }
             }
@@ -2167,7 +2190,8 @@ pub fn remove_run_verify_and_caches(
             first_err.get_or_insert(e);
         }
     }
-    if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
+    if remove_caches && let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run)
+    {
         first_err.get_or_insert(e);
     }
     match first_err {
@@ -2195,9 +2219,11 @@ pub(crate) fn has_residual_verify_or_cache(
     run: &str,
     pinned_state_root: Option<&Path>,
 ) -> bool {
-    if has_residual_cache(common, run, pinned_state_root) {
-        return true;
-    }
+    has_residual_cache(common, run, pinned_state_root)
+        || has_residual_verify(run, pinned_state_root)
+}
+
+pub(crate) fn has_residual_verify(run: &str, pinned_state_root: Option<&Path>) -> bool {
     for sr in resolved_state_roots(pinned_state_root).unwrap_or_default() {
         let verify_base = sr.join("verify");
         if let Ok(repos) = fs::read_dir(&verify_base) {
@@ -4685,6 +4711,7 @@ pub enum LeafExecResult {
     Ran {
         outcome: af_sandbox::Outcome,
         leaf_cleaned: bool,
+        deferred_task_cleanup: Option<Box<DeferredTaskCleanup>>,
     },
     ExecErr {
         err: af_sandbox::ExecError,
@@ -4695,6 +4722,30 @@ pub enum LeafExecResult {
         code: u8,
         leaf_cleaned: bool,
     },
+}
+
+pub struct DeferredTaskCleanup {
+    leaf: Leaf,
+    receipt: LeafReceipt,
+}
+
+impl DeferredTaskCleanup {
+    pub(crate) fn confirm(&self, lock: &RunLock, common: &Path, run: &str) -> bool {
+        confirm_deferred_task_cleanup(lock, common, run, &self.receipt, || {
+            self.leaf.absent_or_empty()
+        })
+    }
+}
+
+fn confirm_deferred_task_cleanup(
+    _lock: &RunLock,
+    common: &Path,
+    run: &str,
+    receipt: &LeafReceipt,
+    absent_or_empty: impl FnOnce() -> io::Result<bool>,
+) -> bool {
+    matches!(read_receipt_checked(common, run, &receipt.leaf), Ok(Some(current)) if current == *receipt)
+        && matches!(absent_or_empty(), Ok(true))
 }
 
 type RecordLeafAdmission<'a> =
@@ -5094,6 +5145,7 @@ pub fn execute_in_run_leaf(
 
     let intent_triggered_post = Arc::clone(&intent_triggered);
     let watch_err_post = Arc::clone(&watch_err_triggered);
+    let mut task_cleanup_timed_out = false;
     let mut post_cleanup = |cleanup_leaf: &Leaf,
                             reason: PostCleanupReason|
      -> io::Result<LeafCleanupStatus> {
@@ -5137,6 +5189,11 @@ pub fn execute_in_run_leaf(
                 let emptied = if let Some(dl) = interrupt_dl {
                     kill_leaf(cleanup_leaf, common, run, dl)?
                 } else {
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && admitted_task_receipt.get().is_some()
+                    {
+                        task_cleanup_timed_out = true;
+                    }
                     false
                 };
                 return Ok(LeafCleanupStatus {
@@ -5279,6 +5336,13 @@ pub fn execute_in_run_leaf(
         Ok(outcome) => LeafExecResult::Ran {
             outcome,
             leaf_cleaned: cleaned,
+            deferred_task_cleanup: if task_cleanup_timed_out {
+                admitted_task_receipt
+                    .into_inner()
+                    .map(|receipt| Box::new(DeferredTaskCleanup { leaf, receipt }))
+            } else {
+                None
+            },
         },
         Err(err) => LeafExecResult::ExecErr {
             err,
@@ -5449,6 +5513,92 @@ mod tests {
     use super::*;
 
     const SAMPLE_RUN: &str = "0194b8c0-1234-7000-8000-000000000001";
+
+    #[test]
+    fn deferred_task_stop_rechecks_receipt_after_run_lock_contention() {
+        let common = std::env::temp_dir().join(format!(
+            "af-deferred-task-stop-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        let run_path = scope_run_path(&common, SAMPLE_RUN);
+        fs::create_dir_all(&run_path).unwrap();
+        let dir = RunDir::open(&common, SAMPLE_RUN).unwrap();
+        let cleanup_dir = RunDir::open(&common, SAMPLE_RUN).unwrap();
+        let reconcile_lock = dir.lock_timeout(Duration::ZERO).unwrap();
+        let original = LeafReceipt {
+            schema: RECEIPT_SCHEMA,
+            state: "admitted".into(),
+            run: SAMPLE_RUN.into(),
+            leaf: "task-t1-1".into(),
+            role: "task".into(),
+            task: "t1".into(),
+            attempt: 1,
+            supervisor: self_process_stamp().unwrap(),
+            boot_id: current_boot_id(),
+            created: 1,
+            child: Some(ProcessStamp {
+                pid: 42,
+                start_time: 7,
+            }),
+            argv0: None,
+        };
+        write_receipt(&common, SAMPLE_RUN, &original).unwrap();
+        let error = cleanup_dir
+            .lock_timeout(Duration::from_millis(20))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(remove_paused_receipts_checked(&common, SAMPLE_RUN).unwrap());
+        drop(reconcile_lock);
+        let log_lock = cleanup_dir.lock_timeout(Duration::from_secs(2)).unwrap();
+        let confirm = |leaf_state| {
+            confirm_deferred_task_cleanup(&log_lock, &common, SAMPLE_RUN, &original, || leaf_state)
+        };
+        assert!(confirm(Ok(true)));
+        assert!(!confirm(Ok(false)));
+        assert!(!confirm(Err(io::Error::other("unreadable cgroup.events"))));
+        let mut foreign = original.clone();
+        foreign.supervisor.start_time += 1;
+        write_receipt(&common, SAMPLE_RUN, &foreign).unwrap();
+        assert!(!confirm(Ok(true)));
+        remove_receipt_checked(&common, SAMPLE_RUN, &original.leaf).unwrap();
+        assert!(!confirm(Ok(true)));
+        fs::write(run_path.join("scope/task-t1-1.json"), b"invalid receipt").unwrap();
+        assert!(!confirm(Ok(true)));
+        drop(log_lock);
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn paused_verify_cleanup_preserves_both_caches_for_abort() {
+        let common = std::env::temp_dir().join(format!(
+            "af-paused-caches-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        let state = common.join("state");
+        let verify = state.join("verify/repo").join(SAMPLE_RUN);
+        let state_cache = state.join("cache").join(SAMPLE_RUN);
+        let repo_cache = common.join("agent-flow/cache").join(SAMPLE_RUN);
+        for dir in [&verify, &state_cache, &repo_cache] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("marker"), b"fixture").unwrap();
+        }
+        fs::write(common.join("agent-flow/repo-id"), b"repo\n").unwrap();
+        remove_run_verify(&common, SAMPLE_RUN, Some(&state), &[]).unwrap();
+        assert!(!has_residual_verify(SAMPLE_RUN, Some(&state)));
+        for dir in [&state_cache, &repo_cache] {
+            assert_eq!(fs::read(dir.join("marker")).unwrap(), b"fixture");
+        }
+        remove_run_verify_and_caches(&common, SAMPLE_RUN, Some(&state), &[]).unwrap();
+        assert!(!has_residual_verify_or_cache(
+            &common,
+            SAMPLE_RUN,
+            Some(&state)
+        ));
+        fs::remove_dir_all(common).unwrap();
+    }
 
     #[test]
     fn paused_cleanup_keeps_only_the_live_task_supervisors_admitted_receipt() {

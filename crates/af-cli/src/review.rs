@@ -1728,6 +1728,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                     crate::scope::LeafExecResult::Ran {
                                         outcome,
                                         leaf_cleaned,
+                                        ..
                                     } => {
                                         if !leaf_cleaned {
                                             leaf_cleanup_failed = true;

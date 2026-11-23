@@ -2295,3 +2295,209 @@ def test_pause_recovers_from_stalled_unowned_ledger_lock(tmp_path: Path) -> None
         _kill_proc(sup2)
         _teardown_run(ctx2, run_id2, binary=af_bin)
         harness.cleanup_scope_root(sroot2)
+
+
+def test_resume_collects_original_successful_single_managed_candidate(tmp_path: Path) -> None:
+    import install_helpers as ih
+    import managed_helpers as mh
+    import start_helpers as sh
+
+    binary = harness.seam_af_bin()
+    repo, body = mh.setup(binary, tmp_path)
+    run = body["run"]
+    env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
+    worker = mh.start(repo, body, {**env, "AF_TEST_KILL_AFTER": "managed.stopped"})
+    try:
+        out, err = worker.communicate(timeout=45)
+        assert worker.returncode == -signal.SIGKILL, out + err
+        [allocation] = mh.records(repo, body, "managed.allocated")
+        [stop] = mh.records(repo, body, "managed.stopped")
+        assert stop["payload"]["quiescent"] and stop["payload"]["exit_code"] == 0
+        original = allocation["attempt"]
+        candidate = json.loads(
+            (Path(allocation["payload"]["path"]) / "history.json").read_text()
+        )["sha"]
+        assert not mh.records(repo, body, "managed.collected")
+        for attempt in (original + 1, original + 2):
+            paused = sh.af(repo, "pause", "--run", run, extra_env=env)
+            assert paused.returncode == 0, paused.stdout + paused.stderr
+            resumed = sh.af(repo, "resume", "--run", run, extra_env=env)
+            assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+            reservation = mh.records(repo, body, "attempt.reserved")[-1]
+            assert reservation["payload"]["cause"] == "resume"
+            assert reservation["attempt"] == attempt
+
+        collected = sh.af(repo, "run-tasks", "--collect", "--run", run, extra_env=env)
+        assert collected.returncode == 0, collected.stdout + collected.stderr
+        assert sh.report(collected)["candidate"] == candidate
+        assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == candidate
+        for kind in ("managed.collected", "managed.applied", "worker.started"):
+            [record] = mh.records(repo, body, kind)
+            assert record["attempt"] == original
+        checkpoint = mh.records(repo, body, "handoff.written")[-1]
+        assert checkpoint["payload"]["valid"] and checkpoint["attempt"] == original
+        assert mh.records(repo, body, "attempt.reserved")[-1]["attempt"] == original + 2
+
+        repeated = sh.af(repo, "run-tasks", "--collect", "--run", run, extra_env=env)
+        assert repeated.returncode == 0, repeated.stdout + repeated.stderr
+        assert sh.report(repeated)["result"] == "already_applied"
+        assert len(mh.records(repo, body, "managed.applied")) == 1
+    finally:
+        _kill_proc(worker)
+        sh.af(repo, "abort", "--run", run, extra_env=env)
+
+
+def test_pause_keeps_run_caches_until_abort(tmp_path: Path) -> None:
+    import install_helpers as ih
+
+    binary = harness.seam_af_bin()
+    ctx, root, started, _ = _setup_scoped_run(tmp_path, binary=binary)
+    run = started.run_id
+    assert run and started.ws_path
+    repo_id = (ctx.common / "agent-flow" / "repo-id").read_text().strip()
+    verify = ctx.state_root / "verify" / repo_id / run / "1" / "artifact"
+    caches = [
+        ctx.state_root / "cache" / run / "marker",
+        ctx.common / "agent-flow" / "cache" / run / "marker",
+    ]
+    git_dir = Path(ih.git(started.ws_path, "rev-parse", "--absolute-git-dir"))
+    index_lock = git_dir / "index.lock"
+    for path in [verify, *caches, index_lock]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"marker")
+
+    def af(verb: str) -> subprocess.CompletedProcess[str]:
+        return harness.run_af_env(
+            [verb, "--run", run], cwd=ctx.path, binary=binary, home=ctx.home,
+            state_root=ctx.state_root, env=HUMAN_ENV, timeout=25.0,
+        )
+
+    try:
+        paused = af("pause")
+        assert paused.returncode == 0, paused.stdout + paused.stderr
+        assert not verify.parent.parent.exists() and not index_lock.exists()
+        assert [path.read_bytes() for path in caches] == [b"marker", b"marker"]
+        board = harness.run_af_env(
+            ["status", "--board", "--run", run], cwd=ctx.path, binary=binary, home=ctx.home,
+            state_root=ctx.state_root, env=HUMAN_ENV, timeout=10.0,
+        )
+        assert board.returncode == 0, board.stdout + board.stderr
+        [row] = json.loads(board.stdout)["runs"]
+        assert row["run"] == run and row["cleanup"]["pending"] == []
+        aborted = af("abort")
+        assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+        assert all(not path.parent.exists() for path in caches)
+    finally:
+        _teardown_run(ctx, run, binary)
+        harness.cleanup_scope_root(root)
+
+
+def test_fanout_stop_rechecks_proof_after_cleanup_lock_timeout(tmp_path: Path) -> None:
+    import install_helpers as ih
+    import start_helpers as sh
+    import test_fanout_provider_error as fanout
+
+    binary = harness.seam_af_bin()
+    root = None
+
+    def scope_repo(repo) -> None:
+        nonlocal root
+        root = harness.scope_root(
+            home=repo.home, state_root=repo.home / ".local/state/agent-flow",
+            binary=binary, cwd=repo.leader,
+        )
+
+    repo, body = fanout.setup(binary, tmp_path, "time.sleep(90)\n", before_start=scope_repo)
+    run = body["run"]
+    assert root is not None
+    env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer,sup_watch"}
+    pause_fault = tmp_path / "pause.fault.log"
+    worker = fanout.launch(repo, body, "t1", {**env, "AF_TEST_KILL_AFTER": "managed.stopped"})
+    pause = None
+    try:
+        run_dir = repo.common / "agent-flow" / "runs" / run
+        receipt = run_dir / "scope" / "task-t1-1.json"
+        leaf = root / f"run-{run}" / "task-t1-1"
+        harness.wait_until(
+            lambda: (
+                receipt.is_file()
+                and json.loads(receipt.read_bytes())["state"] == "admitted"
+                and "populated 1" in (leaf / "cgroup.events").read_text(),
+                "waiting for the admitted task leaf",
+            ),
+            timeout_s=15.0,
+        )
+        before = receipt.read_bytes()
+        admitted = json.loads(before)
+        supervisor_start = _proc_start_time(worker.pid)
+        assert supervisor_start is not None
+        assert admitted["supervisor"] == {"pid": worker.pid, "start_time": supervisor_start}
+        worker.send_signal(signal.SIGSTOP)
+        _wait_stopped(worker)
+        child = admitted["child"]
+        assert _proc_start_time(child["pid"]) == child["start_time"]
+        assert str(child["pid"]) in (leaf / "cgroup.procs").read_text().splitlines()
+        assert "populated 1" in (leaf / "cgroup.events").read_text().splitlines()
+
+        pause = subprocess.Popen(
+            [str(repo.binary), "pause", "--run", run], cwd=repo.leader,
+            env=ih.env(repo.home, _merged_test_env({
+                **env, "AF_TEST_FAULT": "reconcile.pause_cleanup:hang",
+                "AF_TEST_FAULT_LOG": str(pause_fault),
+            })),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        hit = harness.wait_fault(pause_fault, "reconcile.pause_cleanup", timeout=10.0)
+        assert hit.pid == pause.pid
+        _wait_stopped(pause)
+        assert "populated 0" in (leaf / "cgroup.events").read_text().splitlines()
+        assert receipt.read_bytes() == before
+
+        lock_stat = (run_dir / "ledger.lock").stat()
+        lock_id = (os.major(lock_stat.st_dev), os.minor(lock_stat.st_dev), lock_stat.st_ino)
+
+        def lock_waiter(after: float) -> tuple[bool, str]:
+            waiters = set()
+            holders = set()
+            for line in Path("/proc/locks").read_text().splitlines():
+                fields = line.split()
+                waiting = fields[1:2] == ["->"]
+                entry = fields[2 if waiting else 1 :]
+                if len(entry) < 5 or entry[0] != "FLOCK":
+                    continue
+                major, minor, inode = entry[4].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) == lock_id:
+                    (waiters if waiting else holders).add(int(entry[3]))
+            assert holders == {pause.pid}, holders
+            assert worker.poll() is None
+            return time.monotonic() >= after and worker.pid in waiters, "waiting for task supervisor flock contention"
+
+        assert _proc_start_time(worker.pid) == supervisor_start
+        worker.send_signal(signal.SIGCONT)
+        harness.wait_until(lambda: lock_waiter(0.0), timeout_s=5.0, interval_s=0.02)
+        after_cleanup_timeout = time.monotonic() + 5.25
+        harness.wait_until(lambda: lock_waiter(after_cleanup_timeout), timeout_s=10.0, interval_s=0.02)
+        assert not fanout.causes(repo, body, "managed.stopped", "t1")
+        pause.send_signal(signal.SIGCONT)
+        out, err = pause.communicate(timeout=15)
+        assert pause.returncode == 4, out + err
+        assert json.loads(out.splitlines()[0])["pending"] == [
+            {"what": "receipt", "why": "managed_supervisor_cleanup"},
+        ]
+        assert not leaf.exists() and receipt.read_bytes() == before
+
+        out, err = worker.communicate(timeout=15)
+        assert worker.returncode == -signal.SIGKILL, out + err
+        [(attempt, stop)] = fanout.causes(repo, body, "managed.stopped", "t1")
+        assert attempt == 1 and stop["signal"] == signal.SIGKILL and stop["quiescent"]
+        resumed = sh.af(repo, "resume", "--run", run, extra_env=env)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        collected = sh.af(repo, "run-tasks", "--collect", "--run", run, "--task", "t1", extra_env=env)
+        assert collected.returncode == 2, collected.stdout + collected.stderr
+        assert sh.report(collected)["cause"] == "signal"
+        assert fanout.causes(repo, body, "task.failed", "t1") == [(1, {"cause": "signal"})]
+    finally:
+        _kill_proc(pause)
+        _kill_proc(worker)
+        sh.af(repo, "abort", "--run", run, extra_env=env)
+        harness.cleanup_scope_root(root)
