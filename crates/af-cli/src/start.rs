@@ -6216,6 +6216,29 @@ fn write_journaled(
             format!("origin {origin} already has a non-terminal run"),
         ));
     }
+    let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
+    if has_ctl || !crate::seams::disabled("start_common_checks") {
+        let eff_state = crate::capacity::resolve_effective_state_root(common)
+            .map_err(|(m, _)| fail("io", m))?;
+        let pid = crate::capacity::project_id_for_common(common)
+            .map_err(|e| io_fail("project id", e))?;
+        let max_live_runs = crate::capacity::read_project_max_live_runs(&eff_state, &pid)
+            .map_err(|m| fail("io", m))?;
+        if max_live_runs > 0 {
+            let counted = crate::board::count_capacity_runs(
+                &ctx.leader,
+                common,
+                &ctl_state,
+                Some(&plan.run),
+            );
+            if counted >= max_live_runs {
+                return Err(refuse(
+                    "at_capacity",
+                    format!("project is at live run capacity ({counted}/{max_live_runs})"),
+                ));
+            }
+        }
+    }
     if crate::seams::fault_fail("start.at_capacity") {
         return Err(refuse("at_capacity", "the repository is at capacity"));
     }

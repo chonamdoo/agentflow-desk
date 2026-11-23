@@ -223,6 +223,7 @@ pub struct ControlState {
     pub hold: Option<HoldSet>,
     last_hold_gen: u64,
     pub prs_by_run: BTreeMap<String, PrOpened>,
+    pub pr_opened_ts_by_run: BTreeMap<String, String>,
     pub merged_prs_by_run: BTreeMap<String, PrMerged>,
 }
 
@@ -550,6 +551,9 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                     )));
                 }
                 state.prs_by_run.insert(p.run.clone(), p.clone());
+                state
+                    .pr_opened_ts_by_run
+                    .insert(p.run.clone(), ts.to_owned());
                 ControlPayload::PrOpened(p)
             }
             "pr.merged" => {

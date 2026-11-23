@@ -1209,6 +1209,7 @@ fn project_board_with_self<'a>(
     let mut run_hosts: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut standalone_cards = Vec::new();
     let inside_scope = principal::classify_scope(Some(common), None) != ScopeClass::Outside;
+    let mut capacity_counted = 0u64;
 
     for run_id in all_run_ids {
         let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
@@ -1241,6 +1242,21 @@ fn project_board_with_self<'a>(
             worktree.as_deref(),
             Instant::now() + Duration::from_secs(5),
         );
+        let waiting = crate::project::compute_waiting(&crate::project::WaitingInput {
+            run_id,
+            desired: analysis.desired,
+            waiting_on: analysis.waiting_on,
+            records: recs,
+            has_active_members: scope_view.has_members,
+            pr_opened_ts: ctl_state
+                .pr_opened_ts_by_run
+                .get(run_id)
+                .map(String::as_str),
+            fallback_provider: req_meta.and_then(|r| r.provider.as_deref()),
+        });
+        if analysis.desired == "live" && crate::project::counts_against_capacity(waiting.kind) {
+            capacity_counted += 1;
+        }
         // Canonical run lock is `ledger.lock` (`store::LOCK_NAME`, CONTRACTS.md §1, §3.7, §6.5).
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
         let (pending, recovery) = run_cleanup_ro(
@@ -1507,6 +1523,13 @@ fn project_board_with_self<'a>(
                 "request_id": analysis.request_id,
                 "attempt": analysis.attempt,
                 "waiting_on": analysis.waiting_on,
+                "waiting": {
+                    "kind": waiting.kind,
+                    "since": waiting.since,
+                    "retry_at": waiting.retry_at,
+                    "retries": waiting.retries,
+                    "argv": waiting.argv,
+                },
                 "worktree": validated_worktree,
                 "actions": actions,
                 "next_command": next_cmd_val,
@@ -1700,6 +1723,14 @@ fn project_board_with_self<'a>(
     }
     let machine_digest = crate::tools::machine_digest(Path::new(&remembered_sr));
     let kit = crate::registry::kit_summary(common, leader, machine_digest.as_deref());
+    let max_live_runs = crate::capacity::resolve_effective_state_root(common)
+        .ok()
+        .and_then(|sr| {
+            crate::capacity::project_id_for_common(common)
+                .ok()
+                .and_then(|id| crate::capacity::read_project_max_live_runs(&sr, &id).ok())
+        })
+        .unwrap_or(crate::capacity::DEFAULT_MAX_LIVE_RUNS);
 
     let body = json!({
         "schema": BOARD_SCHEMA,
@@ -1714,8 +1745,82 @@ fn project_board_with_self<'a>(
         "project": proj_val,
         "kit": kit,
         "self": self_info,
+        "capacity": {
+            "max_live_runs": max_live_runs,
+            "counted": capacity_counted,
+        },
     });
     Ok(body)
+}
+
+pub(crate) fn count_capacity_runs(
+    leader: &Path,
+    common: &Path,
+    ctl_state: &control::ControlState,
+    exclude_run: Option<&str>,
+) -> u64 {
+    let all_run_ids = collect_all_run_ids(common);
+    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
+        .into_iter()
+        .filter_map(|v| Some((v.run, v.records?)))
+        .collect();
+    let mut counted = 0u64;
+    for run_id in &all_run_ids {
+        if exclude_run == Some(run_id.as_str()) {
+            continue;
+        }
+        let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
+            continue;
+        };
+        let probe = probe_genesis_ro(common, run_id);
+        let has_genesis = probe != GenesisProbe::Absent;
+        let recs = if probe == GenesisProbe::Present {
+            views_by_run.get(run_id).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let req_meta = ctl_state.request_for_run(run_id);
+        let fallback_origin = req_meta
+            .filter(|r| !r.origin.is_empty())
+            .map(|r| r.origin.clone());
+        let fallback_request = req_meta.map(|r| r.request_id.clone());
+        let analysis = analyze_run_records(
+            &run_dir,
+            has_genesis,
+            recs,
+            fallback_origin,
+            fallback_request,
+        );
+        if analysis.desired != "live" {
+            continue;
+        }
+        let worktree = recs
+            .and_then(runsel::integration_ws)
+            .map(|(_, path, _, _)| path);
+        let scope_view = inspect_run_scope_ro(
+            common,
+            &run_dir,
+            run_id,
+            worktree.as_deref(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let waiting = crate::project::compute_waiting(&crate::project::WaitingInput {
+            run_id,
+            desired: analysis.desired,
+            waiting_on: analysis.waiting_on,
+            records: recs,
+            has_active_members: scope_view.has_members,
+            pr_opened_ts: ctl_state
+                .pr_opened_ts_by_run
+                .get(run_id)
+                .map(String::as_str),
+            fallback_provider: req_meta.and_then(|r| r.provider.as_deref()),
+        });
+        if crate::project::counts_against_capacity(waiting.kind) {
+            counted += 1;
+        }
+    }
+    counted
 }
 
 #[cfg(test)]

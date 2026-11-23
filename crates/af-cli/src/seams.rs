@@ -111,6 +111,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "surface_neutral",
     "state_root_pin",
     "auto_register",
+    "start_common_checks",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -685,7 +686,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 55);
-        assert_eq!(devices.len(), 40);
+        assert_eq!(devices.len(), 41);
         assert!(devices.contains("guard_parallel_reconcile"));
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
@@ -704,6 +705,7 @@ mod tests {
         assert!(devices.contains("surface_neutral"));
         assert!(devices.contains("state_root_pin"));
         assert!(devices.contains("auto_register"));
+        assert!(devices.contains("start_common_checks"));
         assert!(!devices.contains("pin_write_guard"));
     }
 

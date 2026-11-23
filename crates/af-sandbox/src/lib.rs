@@ -84,6 +84,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "surface_neutral",
     "state_root_pin",
     "auto_register",
+    "start_common_checks",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]
