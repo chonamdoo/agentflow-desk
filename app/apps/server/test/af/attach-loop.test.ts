@@ -43,6 +43,7 @@ describe("AfAttachLoop", () => {
   let tokens: McpTokenStore;
   let runner: RunnerPort;
   let runnerShouldThrow: Error | null;
+  let runnerStartDelayMs: number;
   let simulatedTime: number;
 
   const localHost = "desktop-local-id-123";
@@ -101,6 +102,7 @@ describe("AfAttachLoop", () => {
     hostedSessionIds = new Set<string>();
     invokerCalls = [];
     runnerShouldThrow = null;
+    runnerStartDelayMs = 0;
 
     runner = {
       isConnected: () => true,
@@ -117,6 +119,7 @@ describe("AfAttachLoop", () => {
       waitForConnection: async () => true,
       request: (async (command: RunnerCommandOf<RunnerCommandName>) => {
         runnerCalls.push(command);
+        if (command.name === "session.start") simulatedTime += runnerStartDelayMs;
         if (runnerShouldThrow && command.name === "session.start") {
           throw runnerShouldThrow;
         }
@@ -211,7 +214,6 @@ describe("AfAttachLoop", () => {
     const startCmd = runnerCalls.find((c) => c.name === "session.start");
     expect(startCmd).toBeDefined();
     if (startCmd && startCmd.name === "session.start") {
-      expect(startCmd.input).toBeUndefined();
       expect(startCmd.providerId).toBe("claude");
       expect(startCmd.options.autonomy).toBe("supervised");
       expect(startCmd.options.afScope).toBeDefined();
@@ -544,7 +546,7 @@ describe("AfAttachLoop", () => {
     expect(regDecision.action).toBe("retry");
   });
 
-  it("no continue string", async () => {
+  it("starts the worker with the af entry instruction and no continue string", async () => {
     const worktreePath = join(env.dir, "int-run-nocont");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -584,10 +586,9 @@ describe("AfAttachLoop", () => {
     const loop = createLoop();
     await loop.tick();
     const startCmd = runnerCalls.find((c) => c.name === "session.start");
-    expect(startCmd).toBeDefined();
-    if (startCmd && startCmd.name === "session.start") {
-      expect(startCmd.input).toBeUndefined();
-    }
+    expect(startCmd?.input?.text).toContain("agent-flow entry skill");
+    expect(startCmd?.input?.text).toContain("af status");
+    expect(startCmd?.input?.text).not.toContain("continue");
   });
 
   it("approval is not skipped", async () => {
@@ -904,7 +905,7 @@ describe("AfAttachLoop", () => {
     const worktreePath = join(env.dir, "int-run-fastexit");
     mkdirSync(worktreePath, { recursive: true });
 
-    projDb.applySnapshot(
+    const snapshot = (state: "IDLE" | "WORKING") =>
       buildSnapshot(
         [
           {
@@ -915,7 +916,7 @@ describe("AfAttachLoop", () => {
             host: localHost,
             request_id: "req-fast-id",
             run: "run-fast",
-            card_state: "IDLE",
+            card_state: state,
           },
         ],
         [
@@ -930,12 +931,12 @@ describe("AfAttachLoop", () => {
             scope: { frozen: false, leaves: [] },
             cleanup: { pending: [], recovery: [] },
             lock: { held: false },
-            card_state: "IDLE",
+            card_state: state,
             worktree: worktreePath,
           },
         ],
-      ),
-    );
+      );
+    projDb.applySnapshot(snapshot("IDLE"));
 
     const loop = createLoop(
       {},
@@ -953,6 +954,10 @@ describe("AfAttachLoop", () => {
       const startCmd = runnerCalls.find((c) => c.name === "session.start");
       expect(startCmd).toBeDefined();
       const sessId = (startCmd as { sessionId: string }).sessionId;
+      projDb.applySnapshot(snapshot("WORKING"));
+      simulatedTime += 5_000;
+      await loop.tick();
+      simulatedTime += 3_000;
       hostedSessionIds.clear();
       loop.handleProcessEvent({
         kind: "session.process",
@@ -962,6 +967,7 @@ describe("AfAttachLoop", () => {
         error: { message: "Segmentation fault in worker", detail: "stderr trace tail line 42" },
         reason: "ended",
       });
+      projDb.applySnapshot(snapshot("IDLE"));
     }
 
     runnerCalls = [];
@@ -978,6 +984,7 @@ describe("AfAttachLoop", () => {
     expect(item.id).toBe(`af:${env.githubProject.id}:card:c-fast:attach_failed`);
     expect(item.kind).toBe("attach_failed");
     expect(item.attempts).toBe(3);
+    expect(loop.getBackoffStates()[0]?.backoffUntil).toBe(simulatedTime + 300_000);
     expect(item.requestId).toBe("req-fast-id");
     expect(item.body).toContain("exit code 1");
     expect(item.body).toContain("stderr trace tail line 42");
@@ -1004,7 +1011,7 @@ describe("AfAttachLoop", () => {
     expect(tick5.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-fast`]);
   });
 
-  it("disable proof: healthy run duration resets fast exit counter and avoids backoff", async () => {
+  it.each(["exit", "start rejection"])("resets the fast exit counter on a slow %s", async (end) => {
     const worktreePath = join(env.dir, "int-run-healthy");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -1064,6 +1071,14 @@ describe("AfAttachLoop", () => {
     });
     expect(loop.getBackoffStates()).toHaveLength(1);
     expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+
+    if (end === "start rejection") {
+      runnerStartDelayMs = 6_000;
+      runnerShouldThrow = new RunnerCommandError("turn_failed", "first turn rejected");
+      await loop.tick();
+      expect(loop.getBackoffStates()).toHaveLength(0);
+      return;
+    }
 
     runnerCalls = [];
     await loop.tick();
@@ -1236,7 +1251,7 @@ describe("AfAttachLoop", () => {
     expect(existsSync(nonExistentWorktree)).toBe(false);
   });
 
-  it("prunes stale backoff states when card leaves IDLE or changes host", async () => {
+  it("prunes stale backoff states when a card pauses or changes host", async () => {
     const worktreePath = join(env.dir, "int-run-prune");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -1309,13 +1324,13 @@ describe("AfAttachLoop", () => {
             host: localHost,
             request_id: "req-prune",
             run: "run-prune",
-            card_state: "WORKING",
+            card_state: "PAUSED",
           },
         ],
         [
           {
             run: "run-prune",
-            desired: "live",
+            desired: "paused",
             intent_pending: false,
             origin: "card:c-prune",
             request_id: "req-prune",
@@ -1324,7 +1339,7 @@ describe("AfAttachLoop", () => {
             scope: { frozen: false, leaves: [] },
             cleanup: { pending: [], recovery: [] },
             lock: { held: false },
-            card_state: "WORKING",
+            card_state: "PAUSED",
             worktree: worktreePath,
           },
         ],
