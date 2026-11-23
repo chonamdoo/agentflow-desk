@@ -17,6 +17,7 @@ vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
 afterEach(() => {
   act(() => useUiStore.getState().setAddProjectOpen(false));
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -107,7 +108,19 @@ describe("ProjectSourcePicker", () => {
 
       const onCreated = vi.fn();
       const showDialog = scenario === "late projection" || scenario === "closed dialog";
-      if (showDialog) useUiStore.getState().setAddProjectOpen(true);
+      if (showDialog) {
+        const getComputedStyle = window.getComputedStyle.bind(window);
+        vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+          const style = getComputedStyle(element, pseudo);
+          if (element.getAttribute("data-slot") === "dialog-content") {
+            Object.defineProperty(style, "animationName", {
+              get: () => (element.getAttribute("data-state") === "closed" ? "exit" : "enter"),
+            });
+          }
+          return style;
+        });
+        useUiStore.getState().setAddProjectOpen(true);
+      }
       render(
         <ClientProvider client={client}>
           <QueryClientProvider client={queryClient}>
@@ -169,6 +182,9 @@ describe("ProjectSourcePicker", () => {
           fireEvent.click(screen.getByRole("button", { name: "Close" }));
         }
         await act(() => vi.advanceTimersByTimeAsync(5000));
+        expect(
+          document.querySelector('[data-slot="dialog-content"][data-state="closed"]'),
+        ).not.toBeNull();
         await act(async () => queryClient.setQueryData(snapshotKey, { ...projectedSnapshot }));
         if (scenario === "closed dialog") {
           expect(navigate).not.toHaveBeenCalled();
