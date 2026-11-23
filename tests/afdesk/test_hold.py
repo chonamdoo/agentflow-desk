@@ -1028,9 +1028,8 @@ def test_cancel_hold_recovers_stopped_control_holder_before_owner_publication(tm
         assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
         assert holder.wait(timeout=2) == -signal.SIGKILL
         events = [json.loads(line) for line in control.read_text().splitlines()]
-        assert [(event["type"], event["payload"]["mode"]) for event in events] == [
-            ("hold.set", "cancel"),
-        ]
+        assert [event["type"] for event in events] == ["control.created", "hold.set"]
+        assert events[1]["payload"]["mode"] == "cancel"
 
 
 def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(tmp_path: Path) -> None:
@@ -1142,12 +1141,11 @@ def test_plain_start_respects_hold(tmp_path: Path) -> None:
         control_before = control.read_bytes()
         for opts in ([], ["--request-id", _uuid()]):
             for invalid_args, refusal in (
-                (["--model", "invalid"], "unknown_model"),
+                (["--composition", harness.DEFAULT_COMPOSITION, "--model", "invalid"], "unknown_model"),
                 (["--flow", "not-a-flow@1", "--reason", "invalid route"], "route_not_in_table"),
             ):
                 invalid = harness.run_af_env(
-                    ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec_path),
-                     *invalid_args, *opts],
+                    ["start", "--spec", str(spec_path), *invalid_args, *opts],
                     cwd=ctx.path, binary=af_bin, home=ctx.home, state_root=ctx.state_root,
                     env=_merged_test_env(HUMAN_ENV), timeout=10.0,
                 )
