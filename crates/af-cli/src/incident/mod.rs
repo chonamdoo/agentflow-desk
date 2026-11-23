@@ -1,4 +1,7 @@
 pub mod model;
+pub mod publish;
+#[cfg(test)]
+mod publish_tests;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -8,11 +11,15 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use crate::Outcome;
-use crate::principal::{ScopeClass, classify_scope_detail};
+use crate::principal::{Principal, ScopeClass, classify_scope_detail, derive};
 
 use model::{
     ContractId, DraftStatus, EvidenceSource, IncidentInput, NormalizedReasonCode,
     ObservationPointId, OwnerRepo,
+};
+use publish::{
+    GhCliTransport, PublishAction, PublishRequest, PublishStore, RecurrenceProvenance,
+    evaluate_reopen,
 };
 use store::IncidentStore;
 
@@ -23,7 +30,11 @@ pub const USAGE: &str = "usage: af incident report --occurrence <id> [--contract
                          | af incident reassign <draft-id> --repo core|desk|both [--status confirmed|investigating|unclassified] [--json]\n\
                          | af incident merge --into <target-id> --from <source-id> [--json]\n\
                          | af incident split <draft-id> --occurrence <id> [--occurrence <id> ...] [--json]\n\
-                         | af incident link <draft-id> --issue <owner/repo#n> [--json]";
+                         | af incident link <draft-id> --issue <owner/repo#n> [--json]\n\
+                         | af incident publish-config --target <owner/repo> --writer <id> [--registry <dir>] [--enable|--disable] [--json]\n\
+                         | af incident approve <draft-id> --target <owner/repo> --action create|update|reopen [--issue <n>] [--json]\n\
+                         | af incident publish <draft-id> --target <owner/repo> --action create|update|reopen --approval <id> [--issue <n>] [--json]\n\
+                         | af incident publish-status [--json]";
 
 #[derive(Clone, Debug)]
 pub enum Verb {
@@ -54,6 +65,27 @@ pub enum Verb {
         draft_id: String,
         issue_ref: String,
     },
+    PublishConfig {
+        target_repo: String,
+        writer_id: String,
+        registry_dir: Option<PathBuf>,
+        enable: bool,
+    },
+    Approve {
+        draft_id: String,
+        target_repo: String,
+        action: PublishAction,
+        issue_number: Option<u64>,
+    },
+    Publish {
+        draft_id: String,
+        target_repo: String,
+        action: PublishAction,
+        approval_id: String,
+        issue_number: Option<u64>,
+    },
+    PublishStatus,
+    EvaluateReopen(RecurrenceProvenance),
 }
 
 pub fn is_help_args(rest: &[String]) -> bool {
@@ -71,6 +103,9 @@ pub fn is_write_subcommand(sub: Option<&str>) -> Option<&'static str> {
         Some("merge") => Some("incident merge"),
         Some("split") => Some("incident split"),
         Some("link") => Some("incident link"),
+        Some("publish-config") => Some("incident publish-config"),
+        Some("approve") => Some("incident approve"),
+        Some("publish") => Some("incident publish"),
         _ => None,
     }
 }
@@ -86,6 +121,11 @@ pub fn parse(rest: &[&str]) -> Option<Verb> {
         "merge" => parse_merge(tail),
         "split" => parse_split(tail),
         "link" => parse_link(tail),
+        "publish-config" => parse_publish_config(tail),
+        "approve" => parse_approve(tail),
+        "publish" => parse_publish(tail),
+        "publish-status" => parse_publish_status(tail),
+        "evaluate-reopen" => parse_evaluate_reopen(tail),
         _ => None,
     }
 }
@@ -360,6 +400,222 @@ fn parse_link(tail: &[&str]) -> Option<Verb> {
     })
 }
 
+fn parse_publish_config(tail: &[&str]) -> Option<Verb> {
+    let mut target_repo: Option<String> = None;
+    let mut writer_id: Option<String> = None;
+    let mut registry_dir: Option<PathBuf> = None;
+    let mut enable = false;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i] {
+            "--target" => {
+                target_repo = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--writer" => {
+                writer_id = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--registry" => {
+                registry_dir = Some(PathBuf::from(tail.get(i + 1)?));
+                i += 2;
+            }
+            "--enable" => {
+                enable = true;
+                i += 1;
+            }
+            "--disable" => {
+                enable = false;
+                i += 1;
+            }
+            "--json" => i += 1,
+            _ => return None,
+        }
+    }
+    Some(Verb::PublishConfig {
+        target_repo: target_repo?,
+        writer_id: writer_id?,
+        registry_dir,
+        enable,
+    })
+}
+
+fn parse_approve(tail: &[&str]) -> Option<Verb> {
+    let mut draft_id: Option<String> = None;
+    let mut target_repo: Option<String> = None;
+    let mut action: Option<PublishAction> = None;
+    let mut issue_number: Option<u64> = None;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i] {
+            "--target" => {
+                target_repo = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--action" => {
+                action = Some(PublishAction::parse(tail.get(i + 1)?)?);
+                i += 2;
+            }
+            "--issue" => {
+                issue_number = Some(tail.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--json" => i += 1,
+            a if !a.starts_with('-') && draft_id.is_none() => {
+                draft_id = Some(a.to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(Verb::Approve {
+        draft_id: draft_id?,
+        target_repo: target_repo?,
+        action: action?,
+        issue_number,
+    })
+}
+
+fn parse_publish(tail: &[&str]) -> Option<Verb> {
+    let mut draft_id: Option<String> = None;
+    let mut target_repo: Option<String> = None;
+    let mut action: Option<PublishAction> = None;
+    let mut approval_id: Option<String> = None;
+    let mut issue_number: Option<u64> = None;
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i] {
+            "--target" => {
+                target_repo = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--action" => {
+                action = Some(PublishAction::parse(tail.get(i + 1)?)?);
+                i += 2;
+            }
+            "--approval" => {
+                approval_id = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--issue" => {
+                issue_number = Some(tail.get(i + 1)?.parse::<u64>().ok()?);
+                i += 2;
+            }
+            "--json" => i += 1,
+            a if !a.starts_with('-') && draft_id.is_none() => {
+                draft_id = Some(a.to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(Verb::Publish {
+        draft_id: draft_id?,
+        target_repo: target_repo?,
+        action: action?,
+        approval_id: approval_id?,
+        issue_number,
+    })
+}
+
+fn parse_publish_status(tail: &[&str]) -> Option<Verb> {
+    for &arg in tail {
+        if arg != "--json" {
+            return None;
+        }
+    }
+    Some(Verb::PublishStatus)
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_evaluate_reopen(tail: &[&str]) -> Option<Verb> {
+    let mut prov = RecurrenceProvenance {
+        binary_version: crate::VERSION.to_owned(),
+        binary_sha256: None,
+        kit_version: None,
+        kit_sha256: None,
+        desk_version: None,
+        desk_sha256: None,
+        provenance_verified: false,
+        binary_fix_included: None,
+        kit_fix_included: None,
+        desk_fix_included: None,
+        same_contract_violation: true,
+    };
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i] {
+            "--binary-version" => {
+                prov.binary_version = (*tail.get(i + 1)?).to_owned();
+                i += 2;
+            }
+            "--binary-sha256" => {
+                prov.binary_sha256 = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--kit-version" => {
+                prov.kit_version = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--kit-sha256" => {
+                prov.kit_sha256 = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--desk-version" => {
+                prov.desk_version = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--desk-sha256" => {
+                prov.desk_sha256 = Some((*tail.get(i + 1)?).to_owned());
+                i += 2;
+            }
+            "--provenance-verified" => {
+                prov.provenance_verified = true;
+                i += 1;
+            }
+            "--binary-fix-included" => {
+                prov.binary_fix_included = Some(parse_bool_flag(tail.get(i + 1)?)?);
+                i += 2;
+            }
+            "--kit-fix-included" => {
+                prov.kit_fix_included = Some(parse_bool_flag(tail.get(i + 1)?)?);
+                i += 2;
+            }
+            "--desk-fix-included" => {
+                prov.desk_fix_included = Some(parse_bool_flag(tail.get(i + 1)?)?);
+                i += 2;
+            }
+            "--different-cause" => {
+                prov.same_contract_violation = false;
+                i += 1;
+            }
+            "--json" => i += 1,
+            _ => return None,
+        }
+    }
+    Some(Verb::EvaluateReopen(prov))
+}
+
+fn require_human_outside_scope(verb: &str) -> Result<(), (String, u8)> {
+    require_outside_scope(verb)?;
+    if derive() != Principal::Human {
+        return Err((
+            format!(
+                "needs_human: `{verb}` requires a human principal outside execution scope; nothing was written"
+            ),
+            2,
+        ));
+    }
+    Ok(())
+}
+
 fn require_outside_scope(verb: &str) -> Result<(), (String, u8)> {
     require_outside_scope_with(verb, || classify_scope_detail(None, None))
 }
@@ -467,6 +723,77 @@ pub fn run(verb: Verb) -> Outcome {
             require_outside_scope("incident link")?;
             let draft = store.link(&draft_id, &issue_ref)?;
             format_json(&draft)
+        }
+        Verb::PublishConfig {
+            target_repo,
+            writer_id,
+            registry_dir,
+            enable,
+        } => {
+            require_human_outside_scope("incident publish-config")?;
+            let pub_store = PublishStore::from_process()?;
+            let cfg = pub_store.configure_target(
+                &target_repo,
+                &writer_id,
+                registry_dir.as_deref(),
+                enable,
+            )?;
+            format_json(&cfg)
+        }
+        Verb::Approve {
+            draft_id,
+            target_repo,
+            action,
+            issue_number,
+        } => {
+            require_human_outside_scope("incident approve")?;
+            let pub_store = PublishStore::from_process()?;
+            let rec = pub_store.approve(
+                &draft_id,
+                &target_repo,
+                action,
+                issue_number,
+                &now_rfc3339_utc(),
+            )?;
+            format_json(&rec)
+        }
+        Verb::Publish {
+            draft_id,
+            target_repo,
+            action,
+            approval_id,
+            issue_number,
+        } => {
+            require_outside_scope("incident publish")?;
+            let pub_store = PublishStore::from_process()?;
+            let mut transport = GhCliTransport;
+            let now = now_rfc3339_utc();
+            let req = PublishRequest {
+                draft_id: &draft_id,
+                target_repo: &target_repo,
+                action,
+                existing_issue_number: issue_number,
+                approval_id: &approval_id,
+                now_ts: &now,
+            };
+            let out = pub_store.publish_with_transport(&req, &mut transport)?;
+            format_json(&out)
+        }
+        Verb::PublishStatus => {
+            let pub_store = PublishStore::from_process()?;
+            let cfg = pub_store.read_config()?;
+            let ledger = pub_store.read_ledger()?;
+            format_json(&json!({
+                "config": cfg,
+                "ledger": ledger,
+            }))
+        }
+        Verb::EvaluateReopen(prov) => {
+            let decision = evaluate_reopen(&prov);
+            format_json(&json!({
+                "decision": decision,
+                "provenance": prov,
+            }))
         }
     }
 }
