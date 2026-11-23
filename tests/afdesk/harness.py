@@ -196,6 +196,16 @@ def old_af_bin() -> Path:
     return _require_executable(configured, "AF_OLD_BIN")
 
 
+def legacy_registry_af_bin() -> Path:
+    configured = os.environ.get("AF_LEGACY_REGISTRY_BIN", "")
+    if not configured:
+        raise AssertionError(
+            "AF_LEGACY_REGISTRY_BIN is required: set it to af built from "
+            "fd40a7f4b373e096ca5ae9afa9e8e2a95bca0cd9"
+        )
+    return _require_executable(configured, "AF_LEGACY_REGISTRY_BIN")
+
+
 def inherited_test_env(
     overrides: Mapping[str, str | os.PathLike[str] | None] | None = None,
 ) -> dict[str, str | None]:

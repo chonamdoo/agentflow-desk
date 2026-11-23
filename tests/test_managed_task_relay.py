@@ -102,6 +102,28 @@ def test_registered_private_task_never_relays_its_planted_kit(af_bin: Path, tmp_
     assert ih.tree_state(checkout) == task_before
 
 
+def test_project_selector_respects_the_calling_workspace(af_bin: Path, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    controller = ih.make_repo(tmp_path / "controller")
+    ih.ok_install(af_bin, controller, home, "--ci")
+    parent = tmp_path / "task"
+    parent.mkdir(mode=0o700)
+    checkout = ih.make_repo(parent / "checkout")
+    journal = _register(controller, checkout)
+    ordinary = ih.make_repo(tmp_path / "ordinary")
+    before = [ih.tree_state(path) for path in (controller, checkout, journal, ordinary)]
+
+    for binary in (af_bin, ih.installed_binary(controller)):
+        for selector in (("--project", str(controller)), (f"--project={ordinary}",)):
+            for args in (("status",), ("project", "add")):
+                result = ih.run(binary, *selector, *args, cwd=checkout, home=home)
+                assert result.returncode == 2, result.stdout + result.stderr
+                assert "managed_task_workspace" in result.stderr
+
+    assert [ih.tree_state(path) for path in (controller, checkout, journal, ordinary)] == before
+
+
 def test_unregistered_repository_and_copied_registration_keep_ordinary_relay_semantics(af_bin: Path, tmp_path: Path):
     home, controller, checkout = _fixture(af_bin, tmp_path)
     real = _register(controller, checkout)

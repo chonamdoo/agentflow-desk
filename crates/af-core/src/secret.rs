@@ -459,6 +459,13 @@ pub fn secret_shaped(text: &str) -> Option<&'static str> {
     words_secret(text.split_whitespace()).map(|(_, kind)| kind)
 }
 
+/// Check the whole path and its components, including assignment-shaped directory names.
+pub fn secret_shaped_path(path: &str) -> bool {
+    core::iter::once(path)
+        .chain(path.split('/'))
+        .any(|text| secret_shaped(text).is_some())
+}
+
 fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }

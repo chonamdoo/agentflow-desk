@@ -483,7 +483,12 @@ impl RunDir {
 
     /// Write the first ledger of a new run (the run lock held; the run
     /// directory has no ledger yet). `bytes` were sealed by `seal_next`.
-    pub fn write_genesis(&self, lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+    pub fn write_genesis(
+        &self,
+        lock: &RunLock,
+        bytes: &[u8],
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.has(LEDGER) {
             return Err(io::Error::other("the run already has a ledger"));
         }
@@ -491,7 +496,7 @@ impl RunDir {
         if read.error.is_some() {
             return Err(io::Error::other("the genesis ledger does not read back"));
         }
-        self.replace_file(lock, LEDGER, bytes)
+        self.replace_file_checked(lock, LEDGER, bytes, before_publish)
     }
 
     /// Walk one component at a time: NOFOLLOW on a slash-containing name
@@ -1269,7 +1274,18 @@ impl RunDir {
     /// Replace the run-dir file `target` with `bytes` under the run lock
     /// (staging + fsync + rename + dir fsync).
     fn replace_file(&self, lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
+        self.replace_file_checked(lock, target, bytes, || Ok(()))
+    }
+
+    fn replace_file_checked(
+        &self,
+        lock: &RunLock,
+        target: &str,
+        bytes: &[u8],
+        before_rename: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.replace_file_split(lock, target, bytes, |name| {
+            before_rename().map_err(AppendError::Io)?;
             renameat(&self.dir, name, &self.dir, target)
                 .map_err(|errno| AppendError::Io(errno.into()))
         })
@@ -1669,7 +1685,8 @@ mod tests {
         });
         let genesis =
             af_core::ledger::seal_genesis(run, genesis.as_object().unwrap().clone()).unwrap();
-        dir.write_genesis(&dir.lock().unwrap(), &genesis).unwrap();
+        dir.write_genesis(&dir.lock().unwrap(), &genesis, || Ok(()))
+            .unwrap();
         let report = Arc::new(Mutex::new(Vec::new()));
         dir.report_appends(report.clone());
         let record = serde_json::json!({
