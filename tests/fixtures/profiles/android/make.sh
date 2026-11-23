@@ -36,10 +36,12 @@ mkdir -p -- "$target/screen"
 cp -- "$script_dir/screen/build.gradle" "$script_dir/screen/settings.gradle" "$target/screen/"
 
 mkdir -p -- "$target/src/main/java/com/example/android"
+mkdir -p -- "$target/src/main/res/values"
 mkdir -p -- "$target/src/test/java/com/example/android"
 mkdir -p -- "$target/src/screenTest/java/com/example/android"
 
 cp -- "$script_dir/src/main/AndroidManifest.xml" "$target/src/main/AndroidManifest.xml"
+cp -- "$script_dir/src/main/res/values/ids.xml" "$target/src/main/res/values/ids.xml"
 cp -- "$script_dir/src/main/java/com/example/android/Counter.kt" "$target/src/main/java/com/example/android/Counter.kt"
 cp -- "$script_dir/src/main/java/com/example/android/MainActivity.kt" "$target/src/main/java/com/example/android/MainActivity.kt"
 cp -- "$script_dir/src/test/java/com/example/android/ItemUnitTest.kt" "$target/src/test/java/com/example/android/ItemUnitTest.kt"

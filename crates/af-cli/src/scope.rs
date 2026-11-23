@@ -569,6 +569,10 @@ pub enum RunScopeLookup {
 }
 
 impl RunScopeLookup {
+    pub fn has_no_active_scope(&self) -> bool {
+        matches!(self, Self::NoActiveScope { .. })
+    }
+
     pub fn pinned_state_root(&self) -> Option<&Path> {
         match self {
             RunScopeLookup::Active { state_root, .. }
@@ -742,6 +746,9 @@ pub(crate) fn confirm_empty_under_lock_with_mode(
 // --- Boot ID & time helpers ----------------------------------------------------------------
 
 fn read_current_boot_id() -> Option<String> {
+    if let Some(simulated) = crate::seams::test_boot_id() {
+        return Some(simulated);
+    }
     #[cfg(target_os = "macos")]
     {
         af_sandbox::epoch::current().ok().map(|e| e.to_string())
@@ -1962,7 +1969,7 @@ pub fn read_pause_request(common: &Path, run: &str) -> io::Result<Option<Observe
     read_pause_request_fd(&run_fd, run)
 }
 
-fn pause_request_is_stale(common: &Path, request: &PauseRequest) -> io::Result<bool> {
+pub(crate) fn pause_request_is_stale(common: &Path, request: &PauseRequest) -> io::Result<bool> {
     if !valid_leaf_name(&request.leaf) {
         return Ok(true);
     }
@@ -4051,6 +4058,8 @@ pub fn kill_scope(scope: &Scope, common: &Path, run: &str, deadline: Instant) ->
 
 // --- Verify / cache / stale residue cleanup (CONTRACTS.md §6.2) ----------------------------
 
+pub(crate) const VERIFY_CLEANUP_MARKER: &str = "verify.cleanup.pending";
+
 fn resolved_state_roots(pinned_state_root: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     if let Some(sr) = pinned_state_root {
         return Ok(vec![sr.to_path_buf()]);
@@ -4085,9 +4094,68 @@ pub fn remove_run_caches_only(
             first_err.get_or_insert(e);
         }
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    if check_residual_cache(common, run, pinned_state_root)? {
+        return Err(io::Error::other("cache residue remains"));
+    }
+    Ok(())
+}
+
+fn visit_verify_repo_dirs(
+    sr_fd: &OwnedFd,
+    repo_ids: &[String],
+    mut visit: impl FnMut(&OwnedFd) -> io::Result<()>,
+) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let verify_fd = match openat(sr_fd, "verify", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut first_err = None;
+    if repo_ids.is_empty() {
+        for entry in Dir::read_from(&verify_fd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let stat = match statat(&verify_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if FileType::from_raw_mode(stat.st_mode).is_dir()
+                && let Err(e) = visit_verify_repo_dir(&verify_fd, name, flags, &mut visit)
+            {
+                first_err.get_or_insert(e);
+            }
+        }
+    } else {
+        for repo_id in repo_ids {
+            if repo_id.is_empty() || repo_id == "." || repo_id == ".." || repo_id.contains('/') {
+                continue;
+            }
+            if let Err(e) = visit_verify_repo_dir(&verify_fd, repo_id.as_str(), flags, &mut visit) {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn visit_verify_repo_dir(
+    verify_fd: &OwnedFd,
+    repo_id: impl rustix::path::Arg,
+    flags: OFlags,
+    visit: &mut impl FnMut(&OwnedFd) -> io::Result<()>,
+) -> io::Result<()> {
+    match openat(verify_fd, repo_id, flags, Mode::empty()) {
+        Ok(repo_fd) => visit(&repo_fd),
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -4111,80 +4179,13 @@ fn remove_under_sr_fd(
     };
     let mut first_err: Option<io::Error> = None;
 
-    if let Some(repo_ids) = repo_ids {
-        match openat(&sr_fd, "verify", dir_flags, Mode::empty()) {
-            Ok(verify_fd) => {
-                let targets: Vec<String> = if !repo_ids.is_empty() {
-                    repo_ids.to_vec()
-                } else {
-                    let mut names = Vec::new();
-                    match Dir::read_from(&verify_fd) {
-                        Ok(mut d) => {
-                            for entry in d.by_ref() {
-                                check_cleanup_deadline(deadline)?;
-                                match entry {
-                                    Ok(e) => match e.file_name().to_str() {
-                                        Ok(name) => {
-                                            if name == "." || name == ".." || name.contains('/') {
-                                                continue;
-                                            }
-                                            names.push(name.to_owned());
-                                        }
-                                        Err(_) => {
-                                            first_err.get_or_insert_with(|| {
-                                                io::Error::new(
-                                                    io::ErrorKind::InvalidData,
-                                                    "non-utf8 entry in verify dir",
-                                                )
-                                            });
-                                        }
-                                    },
-                                    Err(e) => {
-                                        first_err.get_or_insert_with(|| e.into());
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| e.into());
-                        }
-                    }
-                    names
-                };
-                for repo_id in targets {
-                    check_cleanup_deadline(deadline)?;
-                    if repo_id.is_empty()
-                        || repo_id == "."
-                        || repo_id == ".."
-                        || repo_id.contains('/')
-                    {
-                        continue;
-                    }
-                    match openat(&verify_fd, repo_id.as_str(), dir_flags, Mode::empty()) {
-                        Ok(repo_fd) => {
-                            if let Err(e) = remove_dir_tree_from_fd(&repo_fd, run, deadline) {
-                                first_err.get_or_insert(e);
-                            }
-                        }
-                        Err(rustix::io::Errno::NOENT) => {}
-                        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-                            first_err.get_or_insert_with(|| {
-                                io::Error::other(format!(
-                                    "refusing to traverse replaced verify repo dir {repo_id}"
-                                ))
-                            });
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert_with(|| e.into());
-                        }
-                    }
-                }
-            }
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => {
-                first_err.get_or_insert_with(|| e.into());
-            }
-        }
+    if let Some(repo_ids) = repo_ids
+        && let Err(e) = visit_verify_repo_dirs(&sr_fd, repo_ids, |repo_fd| {
+            check_cleanup_deadline(deadline)?;
+            remove_dir_tree_from_fd(repo_fd, run, deadline)
+        })
+    {
+        first_err.get_or_insert(e);
     }
 
     if remove_caches {
@@ -4206,6 +4207,36 @@ fn remove_under_sr_fd(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+fn verify_repo_ids(common: &Path, records: &[Record]) -> io::Result<Vec<String>> {
+    let mut repo_ids: Vec<String> = Vec::new();
+    for rec in records {
+        if let af_core::record::Payload::RunCreated(c) = &rec.payload
+            && let Some(ref rid) = c.repo_id
+            && !rid.is_empty()
+            && !repo_ids.contains(rid)
+        {
+            repo_ids.push(rid.clone());
+        }
+    }
+    match crate::control::read_regular_file_limited(&common.join("agent-flow").join("repo-id"), 128)
+    {
+        Ok(bytes) => {
+            if let Ok(s) = std::str::from_utf8(&bytes) {
+                let rid = s.trim();
+                if !rid.is_empty() && !repo_ids.iter().any(|x| x == rid) {
+                    repo_ids.push(rid.to_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if !repo_ids.is_empty() && !repo_ids.iter().any(|x| x == "unknown") {
+        repo_ids.push("unknown".to_owned());
+    }
+    Ok(repo_ids)
 }
 
 pub fn remove_run_verify_and_caches(
@@ -4237,39 +4268,18 @@ fn remove_run_artifacts(
 ) -> io::Result<()> {
     check_cleanup_deadline(deadline)?;
     let mut first_err: Option<io::Error> = None;
-    let mut repo_ids: Vec<String> = Vec::new();
-    for rec in records {
-        if let af_core::record::Payload::RunCreated(c) = &rec.payload
-            && let Some(ref rid) = c.repo_id
-            && !rid.is_empty()
-            && !repo_ids.contains(rid)
-        {
-            repo_ids.push(rid.clone());
-        }
-    }
-    match crate::control::read_regular_file_limited(&common.join("agent-flow").join("repo-id"), 128)
-    {
-        Ok(bytes) => {
-            if let Ok(s) = std::str::from_utf8(&bytes) {
-                let rid = s.trim();
-                if !rid.is_empty() && !repo_ids.iter().any(|x| x == rid) {
-                    repo_ids.push(rid.to_owned());
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let repo_ids = match verify_repo_ids(common, records) {
+        Ok(ids) => Some(ids),
         Err(e) => {
-            first_err.get_or_insert(e);
+            first_err = Some(e);
+            None
         }
-    }
-    if !repo_ids.is_empty() && !repo_ids.iter().any(|x| x == "unknown") {
-        repo_ids.push("unknown".to_owned());
-    }
+    };
     match resolved_state_roots(pinned_state_root) {
         Ok(roots) => {
             for sr in roots {
                 if let Err(e) =
-                    remove_under_sr_fd(&sr, Some(&repo_ids), run, remove_caches, deadline)
+                    remove_under_sr_fd(&sr, repo_ids.as_deref(), run, remove_caches, deadline)
                 {
                     first_err.get_or_insert(e);
                 }
@@ -4285,10 +4295,53 @@ fn remove_run_artifacts(
     {
         first_err.get_or_insert(e);
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Some(e) = first_err {
+        return Err(e);
     }
+    if remove_caches && check_residual_verify_or_cache(common, run, pinned_state_root, records)? {
+        return Err(io::Error::other("verify or cache residue remains"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_residual_cache(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+) -> io::Result<bool> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut has_residual = false;
+    let local = match open_base_dir_nofollow(common) {
+        Ok(fd) => match openat(&fd, "agent-flow", flags | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(fd) => Some(fd),
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(e) => return Err(e.into()),
+        },
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let roots = resolved_state_roots(pinned_state_root)?;
+    let mut dirs: Vec<OwnedFd> = local.into_iter().collect();
+    for root in roots {
+        match open(&root, flags, Mode::empty()) {
+            Ok(fd) => dirs.push(fd),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for fd in dirs {
+        let cache = match openat(&fd, "cache", flags | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        match statat(&cache, run, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => has_residual = true,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(has_residual)
 }
 
 pub(crate) fn has_residual_cache(
@@ -4296,32 +4349,70 @@ pub(crate) fn has_residual_cache(
     run: &str,
     pinned_state_root: Option<&Path>,
 ) -> bool {
-    if common
-        .join("agent-flow")
-        .join("cache")
-        .join(run)
-        .try_exists()
-        .unwrap_or(true)
-    {
-        return true;
+    check_residual_cache(common, run, pinned_state_root).unwrap_or(true)
+}
+
+pub(crate) fn check_residual_verify(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    records: &[Record],
+) -> io::Result<bool> {
+    let repo_ids = verify_repo_ids(common, records)?;
+    let mut has_residual = false;
+    for sr in resolved_state_roots(pinned_state_root)? {
+        let sr_fd = match open(
+            &sr,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        visit_verify_repo_dirs(&sr_fd, &repo_ids, |repo_fd| {
+            match statat(repo_fd, run, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => has_residual = true,
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        })?;
     }
-    let Ok(roots) = resolved_state_roots(pinned_state_root) else {
-        return true;
-    };
-    roots
-        .into_iter()
-        .any(|sr| sr.join("cache").join(run).try_exists().unwrap_or(true))
+    Ok(has_residual)
+}
+
+pub(crate) fn check_residual_verify_or_cache(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    records: &[Record],
+) -> io::Result<bool> {
+    if check_residual_cache(common, run, pinned_state_root)? {
+        return Ok(true);
+    }
+    check_residual_verify(common, run, pinned_state_root, records)
+}
+
+pub(crate) fn has_residual_verify_for_run(
+    common: &Path,
+    run: &str,
+    pinned_state_root: Option<&Path>,
+    records: &[Record],
+) -> bool {
+    check_residual_verify(common, run, pinned_state_root, records).unwrap_or(true)
 }
 
 pub(crate) fn has_residual_verify_or_cache(
     common: &Path,
     run: &str,
     pinned_state_root: Option<&Path>,
+    records: &[Record],
 ) -> bool {
-    has_residual_cache(common, run, pinned_state_root)
-        || has_residual_verify(run, pinned_state_root)
+    check_residual_verify_or_cache(common, run, pinned_state_root, records).unwrap_or(true)
 }
 
+#[cfg(test)]
 pub(crate) fn has_residual_verify(run: &str, pinned_state_root: Option<&Path>) -> bool {
     let Ok(roots) = resolved_state_roots(pinned_state_root) else {
         return true;
@@ -5932,7 +6023,7 @@ fn execute_gated(
                     cleared_orphan = true;
                 }
             }
-            for existing in leaves {
+            for existing in &leaves {
                 let slot_matches = if req.role == "task" {
                     existing.name() == target_leaf
                 } else {
@@ -5942,7 +6033,7 @@ fn execute_gated(
                     continue;
                 }
                 // Propagate `populated()` errors rather than treating unreadable leaves as empty!
-                let populated = leaf_populated_for_run(&repo.common, req.run, &existing)
+                let populated = leaf_populated_for_run(&repo.common, req.run, existing)
                     .map_err(|e| (format!("scope exec: cannot read leaf populated: {e}"), 1))?;
                 let receipt = read_receipt_checked(&repo.common, req.run, existing.name())
                     .map_err(|e| (format!("scope exec: cannot read receipt: {e}"), 1))?;
@@ -5969,7 +6060,7 @@ fn execute_gated(
                         ));
                     }
                     let rem = orphan_deadline.saturating_duration_since(Instant::now());
-                    let emptied = kill_leaf(&existing, &repo.common, req.run, Instant::now() + rem)
+                    let emptied = kill_leaf(existing, &repo.common, req.run, Instant::now() + rem)
                         .map_err(|e| (format!("scope exec: kill orphan leaf: {e}"), 1))?;
                     let removed = if emptied {
                         match without_abort_intent(dir, orphan_deadline, || existing.remove())
@@ -6034,6 +6125,56 @@ fn execute_gated(
                             ),
                             1,
                         ));
+                    }
+                }
+            }
+
+            let run_fd = match open_run_dirfd(&repo.common, req.run) {
+                Ok(fd) => Some(fd),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err((format!("cannot open run dirfd: {e}"), 1));
+                }
+            };
+            if let Some(run_fd) = run_fd {
+                let scope_fd_opt = open_scope_receipts_dirfd(&run_fd, false)
+                    .map_err(|e| (format!("cannot open scope receipts dirfd: {e}"), 1))?;
+                if let Some(scope_fd) = scope_fd_opt {
+                    let dir_iter = Dir::read_from(&scope_fd)
+                        .map_err(|e| (format!("cannot read scope receipts dir: {e}"), 1))?;
+                    for entry_res in dir_iter {
+                        let entry = entry_res
+                            .map_err(|e| (format!("cannot read scope receipts entry: {e}"), 1))?;
+                        let Ok(name) = entry.file_name().to_str() else {
+                            continue;
+                        };
+                        let Some(lname) = name.strip_suffix(".json") else {
+                            continue;
+                        };
+                        if !lname.starts_with("worker-") {
+                            continue;
+                        }
+                        if leaves.iter().any(|l| l.name() == lname) {
+                            continue;
+                        }
+                        match read_receipt_checked(&repo.common, req.run, lname) {
+                            Ok(Some(r)) => {
+                                if !receipt_supervisor_alive(&r) {
+                                    remove_receipt_checked(&repo.common, req.run, lname).map_err(
+                                        |e| {
+                                            (format!("cannot remove stale receipt {lname}: {e}"), 1)
+                                        },
+                                    )?;
+                                } else if !seams::disabled("gate_live_sup") {
+                                    need_wait_for_old_sup = true;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err((format!("cannot read receipt {lname}: {e}"), 1));
+                            }
+                        }
                     }
                 }
             }
@@ -7412,17 +7553,19 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
                 pending.push("intent_durability".to_owned());
             }
         }
-        match dir.read_ledger_quiet() {
+        let records = match dir.read_ledger_quiet() {
             Ok(bytes) => {
                 let read = af_core::read(&bytes, &run_id);
                 if intent_pending_checked(&dir, &read.ledger.records).unwrap_or(true) {
                     pending.push("promote".to_owned());
                 }
+                read.ledger.records
             }
             Err(_) => {
                 pending.push("ledger_unreadable".to_owned());
+                Vec::new()
             }
-        }
+        };
         if !matches!(claim::exists_checked(leader, &run_id), Ok(false)) {
             pending.push("claim".to_owned());
         }
@@ -7430,9 +7573,15 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
             pending.push("receipt".to_owned());
         }
         let scope_lookup = lookup_run_scope(common, &run_id);
-        if !matches!(scope_lookup, RunScopeLookup::Error(_))
-            && has_residual_verify_or_cache(common, &run_id, scope_lookup.pinned_state_root())
-        {
+        let pinned_state_root = scope_lookup.pinned_state_root();
+        let verify_pending = if matches!(scope_lookup, RunScopeLookup::Error(_)) {
+            false
+        } else if matches!(scope_lookup, RunScopeLookup::Unscoped) && records.is_empty() {
+            has_residual_cache(common, &run_id, pinned_state_root)
+        } else {
+            has_residual_verify_or_cache(common, &run_id, pinned_state_root, &records)
+        };
+        if verify_pending {
             pending.push("verify_dir".to_owned());
         }
         if !matches!(crate::journal::exists_checked(common, &run_id), Ok(false)) {
@@ -10043,7 +10192,8 @@ mod tests {
         assert!(!has_residual_verify_or_cache(
             &common,
             SAMPLE_RUN,
-            Some(&state)
+            Some(&state),
+            &[],
         ));
         fs::remove_dir_all(common).unwrap();
     }
@@ -10527,6 +10677,111 @@ mod tests {
             Some(("t1-build", 2))
         );
         assert_eq!(parse_task_leaf_name("worker-1"), None);
+    }
+
+    #[test]
+    fn stale_pause_request_cannot_remove_replacement() {
+        let common = std::env::temp_dir().join(format!(
+            "af-pause-replacement-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        let run_dir = common.join("agent-flow").join("runs").join(SAMPLE_RUN);
+        fs::create_dir_all(&run_dir).unwrap();
+        let supervisor = ProcessStamp {
+            pid: std::process::id(),
+            start_time: 0,
+        };
+        let (first_lock, _) =
+            publish_pause_request(&common, SAMPLE_RUN, "worker-1", supervisor, "boot-a").unwrap();
+        drop(first_lock);
+        let observed = read_pause_request(&common, SAMPLE_RUN).unwrap().unwrap();
+        assert!(pause_request_is_stale(&common, &observed.request).unwrap());
+        let lock =
+            PauseRequestLock::acquire(&common, SAMPLE_RUN, Instant::now() + Duration::from_secs(1))
+                .unwrap();
+        std::thread::scope(|threads| {
+            let publish = threads.spawn(|| {
+                publish_pause_request(&common, SAMPLE_RUN, "worker-2", supervisor, "boot-b")
+            });
+            let remove = threads.spawn(|| {
+                remove_pause_request_if_matching(
+                    &common,
+                    SAMPLE_RUN,
+                    &observed,
+                    Instant::now() + Duration::from_millis(50),
+                )
+            });
+            assert_eq!(
+                publish.join().unwrap().err().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(
+                remove.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        });
+        drop(lock);
+        assert_eq!(
+            read_pause_request(&common, SAMPLE_RUN)
+                .unwrap()
+                .unwrap()
+                .request,
+            observed.request
+        );
+        let (second_lock, _) =
+            publish_pause_request(&common, SAMPLE_RUN, "worker-2", supervisor, "boot-b").unwrap();
+        drop(second_lock);
+
+        assert!(
+            !remove_pause_request_if_matching(
+                &common,
+                SAMPLE_RUN,
+                &observed,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap()
+        );
+        let current = read_pause_request(&common, SAMPLE_RUN).unwrap().unwrap();
+        assert_eq!(current.request.leaf, "worker-2");
+        assert_eq!(current.request.boot_id, "boot-b");
+        assert!(
+            remove_pause_request_if_matching(
+                &common,
+                SAMPLE_RUN,
+                &current,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap()
+        );
+        assert!(read_pause_request(&common, SAMPLE_RUN).unwrap().is_none());
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn verify_residual_check_matches_cleanup_repo_ids() {
+        let base = std::env::temp_dir().join(format!(
+            "af-verify-residual-{}-{}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
+        let common = base.join("common");
+        let state = base.join("state");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(common.join("agent-flow/repo-id"), b"local\n").unwrap();
+        let local = state.join("verify/local").join(SAMPLE_RUN);
+        let foreign = state.join("verify/foreign").join(SAMPLE_RUN);
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&foreign).unwrap();
+
+        assert!(check_residual_verify_or_cache(&common, SAMPLE_RUN, Some(&state), &[]).unwrap());
+        remove_run_verify_and_caches(&common, SAMPLE_RUN, Some(&state), &[], None).unwrap();
+        assert!(!local.exists());
+        assert!(foreign.is_dir());
+        assert!(!check_residual_verify_or_cache(&common, SAMPLE_RUN, Some(&state), &[]).unwrap());
+        fs::write(state.join("cache"), b"not a directory").unwrap();
+        assert!(check_residual_verify_or_cache(&common, SAMPLE_RUN, Some(&state), &[]).is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

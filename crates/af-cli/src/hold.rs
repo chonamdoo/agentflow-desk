@@ -110,12 +110,17 @@ fn prepare_hold(
 ) -> Result<HoldResult, (String, u8)> {
     let here = lifecycle::here()?;
     let scope_cls = principal::classify_scope(Some(&here.common), None);
+    if scope_cls == principal::ScopeClass::RoleScope {
+        return Err((
+            "forbidden_role: hold is forbidden inside a role scope (CONTRACTS.md §5.3); nothing was written".to_owned(),
+            2,
+        ));
+    }
     if matches!(
         scope_cls,
         principal::ScopeClass::WorkerLeaf
             | principal::ScopeClass::ControlOrTaskLeaf
             | principal::ScopeClass::StartScope
-            | principal::ScopeClass::RoleScope
             | principal::ScopeClass::Error
     ) {
         return Err((

@@ -8,6 +8,7 @@ android {
     sourceSets {
         main {
             manifest.srcFile '../src/main/AndroidManifest.xml'
+            res.srcDirs = ['../src/main/res']
             kotlin.setSrcDirs(['../src/main/java'])
         }
         test {
@@ -15,7 +16,15 @@ android {
         }
     }
 
-    testOptions.unitTests.includeAndroidResources = true
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            all {
+                systemProperty 'robolectric.graphicsMode', 'LEGACY'
+                systemProperty 'robolectric.sqliteMode', 'LEGACY'
+            }
+        }
+    }
 }
 
 dependencies {

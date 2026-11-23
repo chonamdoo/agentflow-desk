@@ -3,6 +3,8 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "typecheck": "tsc --noEmit",
     "test": "jest src/__tests__/Counter.test.ts",
     "test:screens": "jest src/screens/__tests__/AppScreen.test.tsx"
   },

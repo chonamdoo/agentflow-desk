@@ -517,6 +517,18 @@ mod imp {
         }
     }
 
+    pub fn test_boot_id() -> Option<String> {
+        env_utf8("AF_TEST_BOOT_ID")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn reboot_scope_enabled() -> bool {
+        env_utf8("AF_TEST_REBOOT_SCOPE").is_ok_and(|value| value.as_deref() == Some("1"))
+    }
+
     #[cfg(target_os = "linux")]
     pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
         [
@@ -527,6 +539,7 @@ mod imp {
             "AF_TEST_IDENTITY",
             "AF_TEST_ID_SEED",
             "AF_TEST_LOCK_DEADLINE_S",
+            "AF_TEST_BOOT_ID",
         ]
         .into_iter()
         .filter_map(|k| {
@@ -627,6 +640,11 @@ mod imp {
     }
 
     #[inline]
+    pub fn test_boot_id() -> Option<String> {
+        None
+    }
+
+    #[inline]
     #[cfg(target_os = "linux")]
     pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
         Vec::new()
@@ -722,6 +740,13 @@ pub fn owner_ttl_secs(default: u64) -> u64 {
 #[allow(dead_code)]
 pub fn lock_deadline(default: Duration) -> Duration {
     imp::lock_deadline(default)
+}
+
+#[cfg(feature = "test-seams")]
+pub(crate) use imp::reboot_scope_enabled;
+
+pub fn test_boot_id() -> Option<String> {
+    imp::test_boot_id()
 }
 
 /// Active test-seam environment variables to propagate to detached helper units.

@@ -1721,23 +1721,6 @@ fn main() -> ExitCode {
     raw.extend_from_slice(&raw_args[copied + 1..]);
 
     let verb = args.first().map(String::as_str).unwrap_or("");
-    if verb == "hold" {
-        let scope_cls = principal::classify_scope(None, None);
-        if matches!(
-            scope_cls,
-            principal::ScopeClass::WorkerLeaf
-                | principal::ScopeClass::ControlOrTaskLeaf
-                | principal::ScopeClass::StartScope
-                | principal::ScopeClass::RoleScope
-                | principal::ScopeClass::Error
-        ) {
-            return write_all(
-                "",
-                "af: forbidden_in_leaf: hold is forbidden inside a leaf (CONTRACTS.md §5.3); nothing was written\n",
-                2,
-            );
-        }
-    }
     let diagnostic = |message: &str| {
         if verb == "reconcile"
             || (verb == "project" && args.get(1).is_some_and(|word| word == "add"))
@@ -1762,6 +1745,23 @@ fn main() -> ExitCode {
         principal::caller_role_from_cgroup().map(|opt| opt.map(|(role, _, _)| role))
     }) {
         return write_all("", &format!("af: {why}\n"), code);
+    }
+    if verb == "hold" {
+        let scope_cls = principal::classify_scope(None, None);
+        if matches!(
+            scope_cls,
+            principal::ScopeClass::WorkerLeaf
+                | principal::ScopeClass::ControlOrTaskLeaf
+                | principal::ScopeClass::StartScope
+                | principal::ScopeClass::RoleScope
+                | principal::ScopeClass::Error
+        ) {
+            return write_all(
+                "",
+                "af: forbidden_in_leaf: hold is forbidden inside a leaf (CONTRACTS.md §5.3); nothing was written\n",
+                2,
+            );
+        }
     }
     if !seams::disabled("pin_verb_guard")
         && let Some((code, why)) =

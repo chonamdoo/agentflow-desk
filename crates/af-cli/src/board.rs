@@ -243,6 +243,7 @@ struct RunScopeView {
     frozen: bool,
     leaves: Vec<LeafInfo>,
     scope_exists: bool,
+    no_active_scope: bool,
     scope_error: bool,
     membership_complete: bool,
     unscoped: bool,
@@ -259,7 +260,7 @@ enum ScopeInspection {
 
 fn inspect_run_scope_ro(
     common: &Path,
-    run_dir: &Path,
+    _run_dir: &Path,
     run_id: &str,
     inspection: ScopeInspection,
     worktree: Option<&Path>,
@@ -271,6 +272,7 @@ fn inspect_run_scope_ro(
         frozen: false,
         leaves: Vec::new(),
         scope_exists: false,
+        no_active_scope: false,
         scope_error: false,
         membership_complete: true,
         unscoped: false,
@@ -279,7 +281,6 @@ fn inspect_run_scope_ro(
         grade: None,
         is_grade_d: false,
     };
-    let mut no_scope_json = false;
     match scope::read_run_scope_json(common, run_id) {
         Ok(Some(sj)) => {
             view.is_grade_d = cfg!(target_os = "macos") && sj.grade == af_sandbox::cgroup::GRADE_D;
@@ -326,9 +327,7 @@ fn inspect_run_scope_ro(
                 return view;
             }
         }
-        Ok(None) => {
-            no_scope_json = true;
-        }
+        Ok(None) => {}
         Err(_) => {
             view.scope_error = true;
             return view;
@@ -394,28 +393,15 @@ fn inspect_run_scope_ro(
             && (!allow_partial || !view.scope_error);
         return view;
     }
-    let root = match Root::from_run(run_dir) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            view.unscoped = no_scope_json;
-            return view;
-        }
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
-            view.unscoped = no_scope_json;
-            return view;
-        }
-        Err(_) => {
-            view.scope_error = true;
-            return view;
-        }
-    };
-    let sc = match root.open_scope(run_id) {
-        Ok(Some(s)) => s,
-        Ok(None) => return view,
-        Err(_) => {
-            view.scope_error = true;
-            return view;
-        }
+    let lookup = scope::lookup_run_scope(common, run_id);
+    view.no_active_scope = lookup.has_no_active_scope();
+    view.scope_error = matches!(lookup, scope::RunScopeLookup::Error(_));
+    view.unscoped = matches!(lookup, scope::RunScopeLookup::Unscoped);
+    if view.state_root.is_none() {
+        view.state_root = lookup.pinned_state_root().map(Path::to_path_buf);
+    }
+    let scope::RunScopeLookup::Active { scope: sc, .. } = lookup else {
+        return view;
     };
     view.scope_exists = true;
     match sc.frozen() {
@@ -467,9 +453,13 @@ fn inspect_run_scope_ro(
     view
 }
 
-fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, view: &RunScopeView) -> bool {
-    (view.unscoped || view.state_root.is_some())
-        && scope::has_residual_verify_or_cache(common, run_id, view.state_root.as_deref())
+fn run_verify_dir_or_cache_exists(
+    common: &Path,
+    run_id: &str,
+    state_root: Option<&Path>,
+    records: Option<&[Record]>,
+) -> bool {
+    scope::has_residual_verify_or_cache(common, run_id, state_root, records.unwrap_or_default())
 }
 
 fn read_run_receipts_dir(
@@ -754,10 +744,15 @@ fn analyze_run_records(
         "live"
     };
     let intent_pending = has_intent && !has_aborted && !has_done && !has_aborted_marker;
-    let pause_request = scope::read_pause_request(common, run_id)
-        .ok()
-        .flatten()
-        .is_some();
+    let pause_request = if let Ok(Some(preq)) = scope::read_pause_request(common, run_id) {
+        if crate::seams::disabled("req_owner_check") {
+            true
+        } else {
+            !scope::pause_request_is_stale(common, &preq.request).unwrap_or(true)
+        }
+    } else {
+        false
+    };
 
     let attempt = records.and_then(af_core::next::session_reserved).map_or(
         Value::Null,
@@ -886,36 +881,21 @@ fn run_cleanup_ro(
             if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            if run_verify_dir_or_cache_exists(common, run_id, scope_view) {
+            let verify_pending = if records.is_none() && scope_view.unscoped {
+                scope::has_residual_cache(common, run_id, scope_view.state_root.as_deref())
+            } else {
+                run_verify_dir_or_cache_exists(
+                    common,
+                    run_id,
+                    scope_view.state_root.as_deref(),
+                    records,
+                )
+            };
+            if verify_pending {
                 pending.push("verify_dir".to_owned());
             }
             if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
-            }
-            if run_index_lock_exists(common, records) {
-                pending.push("index_lock".to_owned());
-            }
-            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
-                pending.push("promote".to_owned());
-            }
-            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
-                pending.push("stale_files".to_owned());
-            }
-        }
-        "paused" => {
-            if scope_view.frozen {
-                pending.push("thaw".to_owned());
-            }
-            for leaf in &scope_view.leaves {
-                pending.push(format!("leaf:{}", leaf.name));
-            }
-            if run_receipts_exist(common, run_id) {
-                pending.push("receipt".to_owned());
-            }
-            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
-                || scope::has_residual_verify(run_id, scope_view.state_root.as_deref())
-            {
-                pending.push("verify_dir".to_owned());
             }
             if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
@@ -944,7 +924,12 @@ fn run_cleanup_ro(
                 {
                     pending.push("rmdir".to_owned());
                 }
-                if run_verify_dir_or_cache_exists(common, run_id, scope_view) {
+                if run_verify_dir_or_cache_exists(
+                    common,
+                    run_id,
+                    scope_view.state_root.as_deref(),
+                    records,
+                ) {
                     pending.push("verify_dir".to_owned());
                 }
                 if run_receipts_exist(common, run_id) {
@@ -966,6 +951,43 @@ fn run_cleanup_ro(
                 pending.push("stale_files".to_owned());
             }
         }
+        "paused" => {
+            if scope_view.frozen {
+                pending.push("thaw".to_owned());
+            }
+            for leaf in &scope_view.leaves {
+                pending.push(format!("leaf:{}", leaf.name));
+            }
+            if run_receipts_exist(common, run_id)
+                || !matches!(
+                    crate::store::RunDir::open(common, run_id)
+                        .and_then(|dir| dir.has_checked("scope")),
+                    Ok(false)
+                )
+            {
+                pending.push("receipt".to_owned());
+            }
+            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
+                || (!scope_view.scope_error
+                    && scope::has_residual_verify_for_run(
+                        common,
+                        run_id,
+                        scope_view.state_root.as_deref(),
+                        records.unwrap_or(&[]),
+                    ))
+            {
+                pending.push("verify_dir".to_owned());
+            }
+            if run_index_lock_exists(common, records) {
+                pending.push("index_lock".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
+            if run_has_stale_files(run_dir, known_holder, Some(timer_cap)) {
+                pending.push("stale_files".to_owned());
+            }
+        }
         "live" => {
             // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves and leftover
             // dead-aux verify/receipt residue (#167 M5, #189 #8, #9).
@@ -980,7 +1002,20 @@ fn run_cleanup_ro(
             if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves, records) {
                 pending.push("receipt".to_owned());
             }
-            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
+            if ((scope_view.scope_exists || scope_view.no_active_scope)
+                && !matches!(
+                    crate::store::RunDir::open(common, run_id)
+                        .and_then(|dir| dir.has_checked(scope::VERIFY_CLEANUP_MARKER)),
+                    Ok(false)
+                ))
+                || (scope_view.no_active_scope
+                    && run_verify_dir_or_cache_exists(
+                        common,
+                        run_id,
+                        scope_view.state_root.as_deref(),
+                        records,
+                    ))
+            {
                 pending.push("verify_dir".to_owned());
             }
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
@@ -1001,7 +1036,12 @@ fn run_cleanup_ro(
                 pending.push("receipt".to_owned());
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
-                || run_verify_dir_or_cache_exists(common, run_id, scope_view)
+                || run_verify_dir_or_cache_exists(
+                    common,
+                    run_id,
+                    scope_view.state_root.as_deref(),
+                    records,
+                )
             {
                 pending.push("verify_dir".to_owned());
             }
@@ -1156,9 +1196,10 @@ pub fn run_unfinished_ro(leader: &Path, common: &Path, run_id: &str) -> Result<b
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
 pub fn pending_run_cleanups_ro(leader: &Path, common: &Path) -> Vec<Value> {
-    pending_run_cleanups_ro_with_budget(leader, common, None, |_, _| {
+    pending_run_cleanups_ro_with_budget(leader, common, None, None, |_, _| {
         Some(Duration::from_millis(250))
     })
+    .0
 }
 
 /// Strictly budget-bounded read-only pending cleanups (`#189 #14`, uses `runsel::all_quiet` `#189 #19`).
@@ -1168,39 +1209,57 @@ pub fn pending_run_cleanups_ro_with_budget(
     leader: &Path,
     common: &Path,
     only_run: Option<&str>,
-    mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
-) -> Vec<Value> {
-    if next_timer_cap(0, 1).is_none() {
-        return Vec::new();
-    }
-    scan_run_cleanups_ro(leader, common, only_run, next_timer_cap).0
-}
-
-pub(crate) fn scan_run_cleanups_ro(
-    leader: &Path,
-    common: &Path,
-    only_run: Option<&str>,
+    deadline: Option<Instant>,
     mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
 ) -> (Vec<Value>, bool) {
     let mut out = Vec::new();
-    let names: BTreeSet<String> = if let Some(rid) = only_run {
-        BTreeSet::from([rid.to_owned()])
+    if next_timer_cap(0, 1).is_none() {
+        return (out, false);
+    }
+    let names: Vec<String> = if let Some(rid) = only_run {
+        vec![rid.to_owned()]
     } else {
-        if next_timer_cap(0, 1).is_none() {
+        let mut n = match runsel::directory_ids(common) {
+            Ok(names) => names,
+            Err(e) => return (vec![runsel::directory_error(e)], true),
+        };
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return (out, false);
         }
-        match runsel::directory_ids(common) {
-            Ok(names) => names.into_iter().collect(),
-            Err(e) => return (vec![runsel::directory_error(e)], true),
-        }
+        n.sort();
+        n
+    };
+    let views: BTreeMap<String, Vec<Record>> = if deadline.is_none() {
+        runsel::all_quiet(leader, common)
+            .into_iter()
+            .filter_map(|v| Some((v.run, v.records?)))
+            .collect()
+    } else {
+        BTreeMap::new()
     };
     let active_hold = std::cell::OnceCell::new();
     let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
     for (idx, run_id) in names.into_iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-        let Some(timer_cap) = next_timer_cap(idx_u32, total) else {
+        let Some(mut timer_cap) = next_timer_cap(idx_u32, total) else {
             return (out, false);
         };
+        let mut bounded_read = None;
+        if let Some(dl) = deadline
+            && probe_genesis_ro(common, &run_id) == GenesisProbe::Present
+        {
+            let now = Instant::now();
+            let read_dl = now + dl.saturating_duration_since(now) / (total - idx_u32).max(1) / 2;
+            match control::read_run_until(common, &run_id, read_dl) {
+                Ok(Some(read)) if read.error.is_none() => bounded_read = Some(read),
+                Err(why) if why == "timeout" => {
+                    out.push(json!({"run": run_id, "pending": ["ledger_timeout"], "recovery": []}));
+                    continue;
+                }
+                _ => {}
+            }
+            timer_cap = timer_cap.min(read_dl.saturating_duration_since(Instant::now()));
+        }
         let active_hold = active_hold.get_or_init(|| control::check_held(common).ok().flatten());
         if let Some(row) = pending_run_cleanup_row_with_hold(
             leader,
@@ -1209,13 +1268,10 @@ pub(crate) fn scan_run_cleanups_ro(
             timer_cap,
             active_hold.as_ref(),
             || {
-                RunDir::open(common, &run_id)
-                    .and_then(|dir| dir.read_ledger_quiet())
-                    .ok()
-                    .and_then(|bytes| {
-                        let read = af_core::read(&bytes, &run_id);
-                        read.error.is_none().then_some(read.ledger.records)
-                    })
+                bounded_read
+                    .as_ref()
+                    .map(|read| read.ledger.records.as_slice())
+                    .or_else(|| views.get(&run_id).map(Vec::as_slice))
             },
         ) {
             out.push(row);
@@ -2372,6 +2428,7 @@ mod tests {
                 owner_alive: true,
             }],
             scope_exists: true,
+            no_active_scope: false,
             scope_error: false,
             membership_complete: true,
             unscoped: false,
@@ -3127,6 +3184,7 @@ mod tests {
                 membership_complete: true,
             }],
             scope_exists: true,
+            no_active_scope: false,
             scope_error: false,
             unscoped: false,
             has_members: true,
@@ -3146,5 +3204,63 @@ mod tests {
         );
         assert!(pending.iter().any(|p| p == "leaf:task-t1-1"), "{pending:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paused_cleanup_ro_ignores_caches_and_flags_only_verify_dir() {
+        let base =
+            std::env::temp_dir().join(format!("af-board-paused-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let state = base.join("state");
+        let run = "0192f3a4-5b6c-7001-8000-0000000000aa";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(common.join("agent-flow/cache").join(run)).unwrap();
+        fs::create_dir_all(state.join("cache").join(run)).unwrap();
+        fs::write(common.join("agent-flow/repo-id"), b"repo-paused\n").unwrap();
+        let scope_view = RunScopeView {
+            frozen: false,
+            leaves: Vec::new(),
+            scope_exists: false,
+            no_active_scope: true,
+            scope_error: false,
+            membership_complete: true,
+            unscoped: false,
+            has_members: false,
+            state_root: Some(state.clone()),
+            grade: None,
+            is_grade_d: false,
+        };
+        let mut analysis = analyze_run_records(&common, run, true, Some(&[]), None, None, None);
+        analysis.desired = "paused";
+        let lock = json!({"held": false});
+        let (empty, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope_view,
+            Some(&[]),
+            &lock,
+            Duration::from_millis(50),
+        );
+        assert!(empty.is_empty(), "{empty:?}");
+
+        let verify_dir = state.join("verify/repo-paused").join(run);
+        fs::create_dir_all(&verify_dir).unwrap();
+        let (flagged, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope_view,
+            Some(&[]),
+            &lock,
+            Duration::from_millis(50),
+        );
+        assert_eq!(flagged, vec!["verify_dir".to_owned()]);
+        let _ = fs::remove_dir_all(&base);
     }
 }

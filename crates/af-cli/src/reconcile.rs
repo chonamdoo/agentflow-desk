@@ -19,7 +19,7 @@
 //!   `reconcile.rearm.lock`, working `--rearm` with exact `#62` unit name & 20-cap counter).
 //! - Strictly `<= 2s` verb-entry sweep with in-scope skip (`inleaf_no_sweep`) and guard handover.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Read as _, Seek as _, Write as _};
@@ -40,8 +40,8 @@ use crate::control::{
     self, GuardLockState, HolderKillPolicy, RunGuardPidMeta, TimedLock, TimerUnitState,
     boottime_ns, bump_rearm_counter_until, current_boot_id, inspect_guard_lock_state,
     lock_file_flock_holders_checked, read_run_ledger_checked, reconcile_request_cleanups,
-    run_guard_is_valid, sweep_request_cleanup_until, sweep_tombstoned_requests_for_run_until,
-    sweep_tombstoned_requests_until, timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
+    run_guard_is_valid, sweep_request_cleanup_until, sweep_tombstoned_requests_until,
+    timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
 };
 #[cfg(target_os = "linux")]
 use crate::control::{
@@ -70,6 +70,8 @@ const IN_SCOPE: &str = "in_scope: reconcile must be called outside worker/run sc
 const GUARD_MAX_RUN: Duration = Duration::from_secs(120);
 const GUARD_PASS_CAP: Duration = Duration::from_secs(10);
 const GUARD_TICK: Duration = Duration::from_secs(2);
+const REARM_REQUEST_BUDGET: Duration = Duration::from_millis(500);
+const REARM_RUN_BUDGET: Duration = Duration::from_secs(3);
 
 fn line(v: &Value) -> String {
     let mut s = serde_json::to_string(v).expect("json");
@@ -115,6 +117,22 @@ fn push_pending_for_run(
     };
     if !pending.contains(&entry) {
         pending.push(entry);
+    }
+}
+
+fn reconcile_committed_start_scopes(
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    let cleanup = control::cleanup_empty_committed_start_scopes(common, Some(rid), dl);
+    if cleanup.removed {
+        push_done_once(done_out, "start_scope");
+    }
+    for (_, why) in cleanup.pending {
+        push_pending_item(pending_out, "start_scope", why);
     }
 }
 
@@ -803,6 +821,12 @@ pub(crate) fn outside_git_using_worktree_checked(
     }
 }
 
+fn index_lock_old_enough(now: Duration, mtime_secs: i128, mtime_nanos: i128, min_age: u64) -> bool {
+    let mtime = mtime_secs * 1_000_000_000 + mtime_nanos;
+    let age = now.as_nanos() as i128 - mtime;
+    age >= Duration::from_secs(min_age).as_nanos() as i128
+}
+
 /// Three-condition `index.lock` removal (CONTRACTS.md §6.2, #184 B5/B6):
 /// (a) `grade_a_empty` (Step 2(b) empty-under-lock confirmed) OR Grade C/D `policy.stale_lock_min_age_s`
 /// (b) worktree is strictly two-way registered, not re-owned by another live run, and NO outside
@@ -874,12 +898,17 @@ pub fn cleanup_index_lock_3cond(
                 _ => None,
             })
             .unwrap_or(30);
-        let now_s = std::time::SystemTime::now()
+        let old_enough = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let age = now_s.saturating_sub(u64::try_from(st1.st_mtime).unwrap_or(0));
-        if age < min_age {
+            .is_ok_and(|now| {
+                index_lock_old_enough(
+                    now,
+                    i128::from(st1.st_mtime),
+                    i128::from(st1.st_mtime_nsec),
+                    min_age,
+                )
+            });
+        if !old_enough {
             push_pending_item(pending_out, "index_lock", "lock_too_young_unscoped");
             return false;
         }
@@ -1377,12 +1406,12 @@ fn cleanup_stale_files_in_run_dir_inner(
             continue;
         }
         if name == "pause.request" {
-            if !seams::disabled("req_owner_check")
-                && let Ok(Some(preq)) = scope::read_pause_request(common, rid)
-                && !scope::supervisor_process_alive(&preq.request.supervisor, &preq.request.boot_id)
-                && scope::remove_pause_request_if_matching(common, rid, &preq, deadline).is_ok()
-            {
-                removed_any = true;
+            match cleanup_stale_pause_request(common, rid, deadline) {
+                Ok(true) => removed_any = true,
+                Ok(false) => {}
+                Err(e) => {
+                    first_err.get_or_insert_with(|| format!("pause_request:{e}"));
+                }
             }
             continue;
         }
@@ -1880,26 +1909,27 @@ fn pending_run_cleanups_ro_until(
     common: &Path,
     deadline: Instant,
     only_run: Option<&str>,
-) -> Vec<Value> {
-    scan_run_cleanups_ro_until(leader, common, deadline, only_run).0
-}
-
-fn scan_run_cleanups_ro_until(
-    leader: &Path,
-    common: &Path,
-    deadline: Instant,
-    only_run: Option<&str>,
 ) -> (Vec<Value>, bool) {
-    board::scan_run_cleanups_ro(leader, common, only_run, |idx, total| {
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        let rem_runs = total.saturating_sub(idx).max(1);
-        let timer_budget =
-            (deadline.saturating_duration_since(now) / rem_runs).min(Duration::from_millis(250));
-        Some(timer_budget)
-    })
+    board::pending_run_cleanups_ro_with_budget(
+        leader,
+        common,
+        only_run,
+        Some(deadline),
+        |idx, total| {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let rem_runs = total.saturating_sub(idx).max(1);
+            Some(
+                deadline
+                    .saturating_duration_since(now)
+                    .checked_div(rem_runs)
+                    .unwrap_or_default()
+                    .min(Duration::from_millis(250)),
+            )
+        },
+    )
 }
 
 pub(crate) fn grade_c_terminal_cleanup_complete(
@@ -1926,8 +1956,10 @@ pub(crate) fn grade_c_terminal_cleanup_complete(
     if read.error.is_some() || !runsel::ended(&read.ledger.records) {
         return false;
     }
+    let (rows, complete) = pending_run_cleanups_ro_until(leader, common, deadline, Some(run));
     if !matches!(claim::exists_checked(leader, run), Ok(false))
-        || !pending_run_cleanups_ro_until(leader, common, deadline, Some(run)).is_empty()
+        || !complete
+        || !rows.is_empty()
         || Instant::now() >= deadline
     {
         return false;
@@ -1963,19 +1995,30 @@ fn run_internal_rearm_timer(
         // Brief pause for systemd to finish collecting the exited transient `.service`.
         std::thread::sleep(Duration::from_millis(120));
     }
-    let has_pending = seams::fault_fail_quiet("reconcile.read")
-        || !pending_run_cleanups_ro_until(&w.leader, &w.common, dl, Some(run)).is_empty();
-    if !has_pending {
+    if !run_needs_rearm(&w.leader, &w.common, run, dl) {
         return Ok((
             line(&json!({"rearm_timer": false, "reason": "converged", "run": run})),
             1,
         ));
     }
-    let ok = arm_os_timer_impl(&w.leader, &w.common, run, dl, true, false);
+    let registration_dl = Instant::now() + Duration::from_secs(3);
+    let ok = arm_os_timer_impl(&w.leader, &w.common, run, registration_dl, true, false);
     Ok((
         line(&json!({"rearm_timer": ok, "run": run})),
         if ok { 0 } else { 1 },
     ))
+}
+
+fn run_needs_rearm(leader: &Path, common: &Path, run: &str, dl: Instant) -> bool {
+    if seams::fault_fail_quiet("reconcile.read") {
+        return true;
+    }
+    let (rows, complete) = pending_run_cleanups_ro_until(leader, common, dl, Some(run));
+    !complete
+        || !rows.is_empty()
+        || !control::cleanup_empty_committed_start_scopes(common, Some(run), dl)
+            .pending
+            .is_empty()
 }
 
 #[cfg(target_os = "linux")]
@@ -2804,7 +2847,8 @@ fn pending_items_only_ledger_unreadable(items: &[Value]) -> bool {
     !items.is_empty()
         && items.iter().all(|v| {
             v.as_str() == Some("ledger_unreadable")
-                || v.get("what").and_then(Value::as_str) == Some("ledger_unreadable")
+                || (v.get("what").and_then(Value::as_str) == Some("ledger_unreadable")
+                    && v["why"] != "timeout")
         })
 }
 
@@ -3079,7 +3123,7 @@ fn sweep_repo_inner(
         guard_before_work,
     );
 
-    let scan_deadline = if seams::fault_fail("sweep.scan_budget_elapsed") {
+    let scan_deadline = if seams::fault_fail_quiet("sweep.scan_budget_elapsed") {
         Instant::now()
     } else {
         work_deadline.min(Instant::now() + total_rem / 4)
@@ -3110,6 +3154,7 @@ fn sweep_repo_inner(
         .unwrap_or(false);
     let mut needs_handover: Vec<String> = Vec::new();
     let mut runs_finished = scan_finished;
+    let mut scan_incomplete = !scan_finished;
 
     for (row, guarded) in &pending_runs {
         let Some(rid) = row["run"].as_str() else {
@@ -3122,8 +3167,12 @@ fn sweep_repo_inner(
             runs_finished = false;
             continue;
         }
-        if Instant::now() >= work_deadline {
-            needs_handover.push(rid.to_owned());
+        if row["pending"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "ledger_timeout"))
+        {
+            scan_incomplete = true;
+            runs_finished = false;
             continue;
         }
         if guard_before_work && !guarded && !seams::disabled("sweep_handover") {
@@ -3134,6 +3183,8 @@ fn sweep_repo_inner(
         }
 
         if Instant::now() >= work_deadline {
+            scan_incomplete = true;
+            runs_finished = false;
             needs_handover.push(rid.to_owned());
             continue;
         }
@@ -3149,6 +3200,7 @@ fn sweep_repo_inner(
             GradeCKillMode::Sweep { worktree: None },
             false,
             true,
+            None,
             &mut done_items,
             &mut pending_items,
         );
@@ -3161,16 +3213,32 @@ fn sweep_repo_inner(
         }
     }
 
+    let mut unhanded: Vec<String> = Vec::new();
     let count = needs_handover.len();
     for (index, rid) in needs_handover.into_iter().enumerate() {
         let now = Instant::now();
         let rem = sweep_deadline.saturating_duration_since(now);
         if rem.is_zero() || seams::disabled("sweep_handover") {
             runs_finished = false;
-            break;
+            unhanded.push(rid);
+            continue;
         }
         let runs_left = u32::try_from(count - index).unwrap_or(u32::MAX);
-        runs_finished &= ensure_run_guard(leader, common, &rid, now + rem / runs_left, false);
+        if !ensure_run_guard(leader, common, &rid, now + rem / runs_left, false) {
+            runs_finished = false;
+            unhanded.push(rid);
+        }
+    }
+    if (scan_incomplete || !unhanded.is_empty())
+        && !seams::disabled("sweep_handover")
+        && !seams::disabled("guard")
+    {
+        spawn_recovery_handoff(
+            leader,
+            ["sweep", exclude_run.unwrap_or("-")]
+                .into_iter()
+                .chain(unhanded.iter().map(String::as_str)),
+        );
     }
     let owners_finished = sweep_common_agent_flow_stale_owners(common, sweep_deadline);
     if Instant::now() < sweep_deadline {
@@ -3390,7 +3458,7 @@ fn caller_is_in_scope_fail_closed(
     common: &Path,
     target_run: Option<&str>,
 ) -> Result<(), (String, u8)> {
-    caller_is_in_scope_until(common, target_run, None)
+    caller_outside_scope_until(common, target_run, None).map(|_| ())
 }
 
 fn caller_is_in_scope_until(
@@ -3398,13 +3466,22 @@ fn caller_is_in_scope_until(
     target_run: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<(), (String, u8)> {
-    let check_deadline = || {
-        if deadline.is_some_and(|at| Instant::now() >= at) {
-            return Err(("in_scope: scope check deadline elapsed".to_owned(), 2));
-        }
+    if caller_outside_scope_until(common, target_run, deadline)? {
         Ok(())
-    };
-    check_deadline()?;
+    } else {
+        Err(("in_scope: scope check deadline elapsed".to_owned(), 2))
+    }
+}
+
+fn caller_outside_scope_until(
+    common: &Path,
+    target_run: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<bool, (String, u8)> {
+    let expired = || deadline.is_some_and(|dl| Instant::now() >= dl);
+    if expired() {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     {
         let cg_opt = control::self_cgroup_v2_path_opt().map_err(|e| {
@@ -3434,12 +3511,17 @@ fn caller_is_in_scope_until(
         Ok(false) => {}
     }
 
-    // 2. For `--run <rid>`: check target run ONLY if its `scope.json` is valid; if target `scope.json`
-    //    is corrupt/unreadable, allow entering `reconcile_one_run` so per-run `pending` reports it (exit 4, §3.6)!
+    let in_scope = match deadline {
+        Some(dl) => match principal::is_in_scope_until(common, target_run, dl) {
+            Some(in_scope) => in_scope,
+            None => return Ok(false),
+        },
+        None => principal::is_in_scope(Some(common), target_run),
+    };
+    if in_scope {
+        return Err((IN_SCOPE.to_owned(), 2));
+    }
     if let Some(rid) = target_run {
-        if principal::is_in_scope(Some(common), Some(rid)) {
-            return Err((IN_SCOPE.to_owned(), 2));
-        }
         let target_dir = common.join("agent-flow").join("runs").join(rid);
         if let Ok(Some(cfg)) = af_sandbox::cgroup::read_scope_json(&target_dir) {
             #[cfg(target_os = "linux")]
@@ -3451,13 +3533,12 @@ fn caller_is_in_scope_until(
             #[cfg(not(target_os = "linux"))]
             let _ = cfg;
         }
-        return Ok(());
+        return Ok(!expired());
     }
 
-    // 3. For `--all` (no specific target run): check valid pinned runs to catch custom root paths,
-    //    propagating `file_type`/`scope.json` stat/`runs/` errors fail-closed (#189 #15), while not letting
-    //    one dead run's malformed `scope.json` (`InvalidData`) wedge sibling runs (#185 M4).
-    check_deadline()?;
+    if expired() {
+        return Ok(false);
+    }
     match principal::classify_scope(Some(common), None) {
         principal::ScopeClass::Outside => {}
         principal::ScopeClass::Error => {
@@ -3469,7 +3550,9 @@ fn caller_is_in_scope_until(
     match fs::read_dir(&runs_dir) {
         Ok(entries) => {
             for entry_res in entries {
-                check_deadline()?;
+                if expired() {
+                    return Ok(false);
+                }
                 let entry = entry_res.map_err(|e| {
                     (
                         format!("in_scope: cannot read runs directory for scope check: {e}"),
@@ -3533,7 +3616,7 @@ fn caller_is_in_scope_until(
             ));
         }
     }
-    check_deadline()
+    Ok(!expired())
 }
 
 // ---------------------------------------------------------------------------
@@ -3549,10 +3632,6 @@ fn verify_root_subdir_count(pin: &crate::scope::PinnedStateRoot, rid: &str) -> u
                 .unwrap_or(0)
         })
         .sum()
-}
-
-fn run_has_any_verify_or_cache(common: &Path, rid: &str, pinned_sr: Option<&Path>) -> bool {
-    scope::has_residual_verify_or_cache(common, rid, pinned_sr)
 }
 
 fn run_has_any_receipts(common: &Path, rid: &str) -> bool {
@@ -3774,6 +3853,46 @@ fn cleanup_orphaned_dead_receipts_locked(
     }
 }
 
+fn reconcile_request_run(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    dl: Instant,
+    snapshot: Option<Option<&control::ControlState>>,
+    done: &mut Vec<String>,
+    pending: &mut Vec<Value>,
+) -> bool {
+    if let Some(snapshot) = snapshot {
+        return snapshot.is_some_and(|ctl| control::run_tombstone_status(ctl, run));
+    }
+    let ctl = match control::read_until(common, dl) {
+        Ok(Some(ctl)) => ctl,
+        Ok(None) => return false,
+        Err(e) => {
+            push_pending_item(pending, "ledger_unreadable", format!("control_ledger:{e}"));
+            return false;
+        }
+    };
+    if !control::run_tombstone_status(&ctl, run) {
+        return false;
+    }
+    let now = Instant::now();
+    let handoff_budget = (dl.saturating_duration_since(now) / 4).min(Duration::from_millis(200));
+    let work_dl = dl.checked_sub(handoff_budget).unwrap_or(dl);
+    let cleanup =
+        control::cleanup_tombstoned_requests(leader, common, &ctl, Some(run), None, work_dl);
+    if cleanup.removed {
+        push_done_once(done, "start_scope");
+    }
+    if !cleanup.pending.is_empty() {
+        let _ = control::ensure_request_guard(leader, common, dl);
+    }
+    for (_, what, why) in cleanup.pending {
+        push_pending_item(pending, what, why);
+    }
+    true
+}
+
 /// Reconcile a single run `rid` per CONTRACTS.md §6.1–§6.2.
 /// Returns the final authoritative `desired` state (`aborted`, `done`, `live`, or `unknown`).
 #[allow(clippy::too_many_arguments)]
@@ -3796,6 +3915,7 @@ pub(crate) fn reconcile_one_run(
         GradeCKillMode::Graceful,
         from_guard,
         !from_guard,
+        None,
         done_out,
         pending_out,
     )
@@ -3820,6 +3940,7 @@ pub(crate) fn reconcile_one_run_no_actor_cleanup(
         GradeCKillMode::Graceful,
         false,
         false,
+        None,
         done_out,
         pending_out,
     )
@@ -3835,6 +3956,7 @@ fn reconcile_one_run_with_actor_cleanup(
     grade_c_mode: GradeCKillMode<'_>,
     from_guard: bool,
     cleanup_actors: bool,
+    control_snapshot: Option<Option<&control::ControlState>>,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) -> &'static str {
@@ -3844,7 +3966,22 @@ fn reconcile_one_run_with_actor_cleanup(
     match open_run_dirfd_nofollow(common, rid) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            push_pending_item(pending_out, "ledger_unreadable", "run_not_found");
+            // Check tombstoned pre-genesis request matching `run == rid` (even if already cleaned up,
+            // while failing closed if `control.jsonl` is unreadable, #189 #18)!
+            if reconcile_request_run(
+                leader,
+                common,
+                rid,
+                dl,
+                control_snapshot,
+                done_out,
+                pending_out,
+            ) {
+                return "aborted";
+            }
+            if pending_out.is_empty() {
+                push_pending_item(pending_out, "ledger_unreadable", "run_not_found");
+            }
             return "unknown";
         }
         Err(e) => {
@@ -3885,16 +4022,19 @@ fn reconcile_one_run_with_actor_cleanup(
         }
     };
     let active_hold = control::check_held(common);
-    let ledger_bytes_res = read_run_ledger_checked(common, rid);
+    let ledger_read = if has_aborted_marker {
+        Ok(None)
+    } else {
+        control::read_run_until(common, rid, dl)
+    };
+    let missing_genesis = matches!(ledger_read, Ok(None));
     let mut ledger_err_msg: Option<String> = None;
     let mut initial_records: Vec<Record> = Vec::new();
-    let mut pregenesis_tombstoned = false;
     let initial_desired: &'static str = if has_aborted_marker {
         "aborted"
     } else {
-        match &ledger_bytes_res {
-            Ok(Some(bytes)) => {
-                let read = af_core::read(bytes, rid);
+        match ledger_read {
+            Ok(Some(read)) => {
                 if read.error.is_some() {
                     ledger_err_msg = Some("corrupt_ledger".to_owned());
                     if has_intent { "aborted" } else { "unknown" }
@@ -3930,27 +4070,21 @@ fn reconcile_one_run_with_actor_cleanup(
                 if has_intent {
                     "aborted"
                 } else {
-                    match control::run_tombstone_status(common, rid) {
-                        Ok(Some(_)) => {
-                            pregenesis_tombstoned = true;
-                            "aborted"
-                        }
-                        Ok(None) => "unknown",
-                        Err(why) => {
-                            ledger_err_msg = Some(format!("control_ledger:{why}"));
-                            "unknown"
-                        }
-                    }
+                    "unknown"
                 }
             }
             Err(why) => {
-                ledger_err_msg = Some(why.clone());
+                ledger_err_msg = Some(why);
                 if has_intent { "aborted" } else { "unknown" }
             }
         }
     };
 
-    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
+    #[cfg(feature = "test-seams")]
+    let skip_pause_residue = seams::reboot_scope_enabled();
+    #[cfg(not(feature = "test-seams"))]
+    let skip_pause_residue = false;
+    if !skip_pause_residue && let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());
     }
     let initial_workspace = runsel::integration_ws(&initial_records).map(|(_, path, _, _)| path);
@@ -3969,35 +4103,19 @@ fn reconcile_one_run_with_actor_cleanup(
         return initial_desired;
     }
 
-    if pregenesis_tombstoned {
-        control::sweep_tombstoned_requests_for_run_until(leader, common, dl, rid);
-        match control::run_tombstone_status(common, rid) {
-            Ok(Some(rem)) => {
-                for item in rem {
-                    let req_id = item
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown");
-                    if let Some(arr) = item.get("pending").and_then(Value::as_array) {
-                        for w_item in arr {
-                            push_pending_item(
-                                pending_out,
-                                w_item.as_str().unwrap_or("start_scope"),
-                                format!("request:{req_id}"),
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(why) => {
-                push_pending_item(
-                    pending_out,
-                    "ledger_unreadable",
-                    format!("control_ledger:{why}"),
-                );
-            }
-        }
+    if missing_genesis
+        && !has_intent
+        && !has_aborted_marker
+        && reconcile_request_run(
+            leader,
+            common,
+            rid,
+            dl,
+            control_snapshot,
+            done_out,
+            pending_out,
+        )
+    {
         let scope_lookup = scope::lookup_run_scope(common, rid);
         let empty = match &scope_lookup {
             RunScopeLookup::Active { scope: sc, .. } => {
@@ -4055,7 +4173,15 @@ fn reconcile_one_run_with_actor_cleanup(
                 push_pending_item(pending_out, "receipt", format!("{e}"));
             }
         }
-        run_step8_stale_with_guard(common, rid, dl, true, from_guard, done_out, pending_out);
+        run_step8_stale_with_guard(
+            common,
+            rid,
+            dl,
+            pending_out.is_empty(),
+            from_guard,
+            done_out,
+            pending_out,
+        );
         if cleanup_actors && !from_guard {
             cleanup_converged_abort_actors_if_ready(common, rid, dl, pending_out);
         }
@@ -4065,6 +4191,9 @@ fn reconcile_one_run_with_actor_cleanup(
         return "aborted";
     }
 
+    if control_snapshot.is_none() && !missing_genesis {
+        reconcile_committed_start_scopes(common, rid, dl, done_out, pending_out);
+    }
     let final_desired = match initial_desired {
         "aborted" => {
             if let Some(empty) = prelock_scope_empty {
@@ -4267,6 +4396,9 @@ pub(crate) fn finish_aborted_post_lock(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
+    if can_run_steps_3_to_7 {
+        reconcile_committed_start_scopes(common, rid, dl, done_out, pending_out);
+    }
     finish_aborted_post_lock_with_guard(
         leader,
         common,
@@ -4307,7 +4439,7 @@ fn finish_aborted_post_lock_with_guard(
         let had_verify = if unscoped_unreadable {
             scope::has_residual_cache(common, rid, pinned_sr.as_deref())
         } else {
-            run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref())
+            scope::has_residual_verify_or_cache(common, rid, pinned_sr.as_deref(), ledger_records)
         };
         if had_verify {
             if Instant::now() >= dl {
@@ -4774,6 +4906,33 @@ fn reconcile_quiescent(
     }
 }
 
+fn cleanup_stale_pause_request(common: &Path, rid: &str, deadline: Instant) -> io::Result<bool> {
+    if seams::disabled("req_owner_check") {
+        return Ok(false);
+    }
+    let Some(observed) = scope::read_pause_request(common, rid)? else {
+        return Ok(false);
+    };
+    if !scope::pause_request_is_stale(common, &observed.request)? {
+        return Ok(false);
+    }
+    scope::remove_pause_request_if_matching(common, rid, &observed, deadline)
+}
+
+fn reconcile_stale_pause_request(
+    common: &Path,
+    rid: &str,
+    deadline: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) {
+    match cleanup_stale_pause_request(common, rid, deadline) {
+        Ok(true) => push_done_once(done_out, "pause_request"),
+        Ok(false) => {}
+        Err(e) => push_pending_item(pending_out, "stale_files", format!("pause_request:{e}")),
+    }
+}
+
 fn confirm_ledger_durable(
     dir: &RunDir,
     lock: &crate::store::RunLock,
@@ -4969,7 +5128,7 @@ fn reconcile_paused_inner(
             }
         }
         RunScopeLookup::Error(e) => {
-            push_pending_item(pending_out, "scope_lookup", e);
+            push_pending_item(pending_out, "scope_lookup", e.clone());
             return;
         }
     };
@@ -5170,7 +5329,7 @@ fn reconcile_paused_inner(
         RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
         RunScopeLookup::Error(e) => {
             leaves_clean = false;
-            push_pending_item(pending_out, "scope_lookup", e);
+            push_pending_item(pending_out, "scope_lookup", e.clone());
         }
     }
 
@@ -5182,7 +5341,11 @@ fn reconcile_paused_inner(
         }
     }
     drop(lock2);
-    if let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
+    #[cfg(feature = "test-seams")]
+    let skip_pause_residue = seams::reboot_scope_enabled();
+    #[cfg(not(feature = "test-seams"))]
+    let skip_pause_residue = false;
+    if !skip_pause_residue && let Err(e) = scope::remove_pause_request_residue(common, rid, dl) {
         push_pending_item(pending_out, "pause.request", e.to_string());
     }
 }
@@ -5231,7 +5394,6 @@ fn abort_scope_before_lock(
         return None;
     }
 
-    // Step 1: lockless `cgroup.kill` & wait `populated 0` (skipped when `pre_record_kill` disabled).
     let mut prelock_scope_empty = true;
     if !seams::disabled("pre_record_kill") {
         match scope::lookup_run_scope(common, rid) {
@@ -5313,8 +5475,6 @@ fn reconcile_aborted_after_kill(
         }
     };
 
-    // Step 2: acquire `run.lock` (5s + §6.5(a)(b) holder kill + 5s, bounded by `dl`).
-    // Runs BEFORE bounded managed stop so a stuck lock holder doesn't starve Step 2 (#184 M19)!
     let lock_wait = dl
         .saturating_duration_since(Instant::now())
         .min(STEP_LOCK_WAIT);
@@ -5349,6 +5509,10 @@ fn reconcile_aborted_after_kill(
 
     // Under `run.lock`: authoritative scope lookup & ledger/intent inspection.
     let scope_lookup = scope::lookup_run_scope(common, rid);
+    #[cfg(feature = "test-seams")]
+    if reconcile_reboot_scope(&scope_lookup, done_out, pending_out) {
+        return;
+    }
 
     let has_intent_locked = match dir.read_abort_intent().map(|intent| intent.is_some()) {
         Ok(b) => b,
@@ -6198,7 +6362,8 @@ fn reconcile_done(
     // run §6.2 steps 3 -> 5 -> 6 -> 7 -> 8 in strict order, keeping `abort.intent` intact (§2.4(2))!
     if force_all && all_leaves_gone {
         let pending_before = pending_out.len();
-        let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
+        let had_verify =
+            scope::has_residual_verify_or_cache(common, rid, pinned_sr.as_deref(), &records);
         if let Err(e) = scope::remove_run_verify_and_caches(
             common,
             rid,
@@ -6521,6 +6686,10 @@ fn reconcile_live(
     }
 
     let scope_lookup = scope::lookup_run_scope(common, rid);
+    #[cfg(feature = "test-seams")]
+    if reconcile_reboot_scope(&scope_lookup, done_out, pending_out) {
+        return "live";
+    }
     let pinned_sr = scope_lookup.pinned_state_root().map(Path::to_path_buf);
 
     let mut active_leaf_names = Vec::new();
@@ -6889,17 +7058,38 @@ fn reconcile_live(
     }
 
     match dir.has_checked("verify.cleanup.pending") {
-        Ok(true) if can_clean_verify == Some(true) && Instant::now() < dl => {
-            let had_verify = run_has_any_verify_or_cache(common, rid, pinned_sr.as_deref());
-            let result = scope::remove_run_verify_and_caches(
-                common,
-                rid,
-                pinned_sr.as_deref(),
-                &records,
-                Some(dl),
-            )
-            .and_then(|()| dir.clear_verify_cleanup(&lock, dl));
+        Ok(marker)
+            if (marker || scope_lookup.has_no_active_scope())
+                && can_clean_verify == Some(true)
+                && Instant::now() < dl =>
+        {
+            let had_verify =
+                scope::has_residual_verify_or_cache(common, rid, pinned_sr.as_deref(), &records);
+            let result = if marker || had_verify {
+                scope::remove_run_verify_and_caches(
+                    common,
+                    rid,
+                    pinned_sr.as_deref(),
+                    &records,
+                    Some(dl),
+                )
+                .and_then(|()| {
+                    if marker {
+                        dir.clear_verify_cleanup(&lock, dl)
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                Ok(())
+            };
             if let Err(e) = result {
+                if scope_lookup.has_no_active_scope()
+                    && !marker
+                    && let Err(me) = dir.mark_verify_cleanup(&lock, dl)
+                {
+                    push_pending_item(pending_out, "verify_dir", format!("cleanup_marker:{me}"));
+                }
                 push_pending_item(pending_out, "verify_dir", e.to_string());
             } else if had_verify {
                 push_done_once(done_out, "verify_dir");
@@ -6917,8 +7107,30 @@ fn reconcile_live(
         Ok(false) => {}
     }
 
+    reconcile_stale_pause_request(common, rid, dl, done_out, pending_out);
+
     drop(lock);
     "live"
+}
+
+#[cfg(feature = "test-seams")]
+fn reconcile_reboot_scope(
+    lookup: &RunScopeLookup,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> bool {
+    if !seams::reboot_scope_enabled() {
+        return false;
+    }
+    let RunScopeLookup::Active { scope, .. } = lookup else {
+        return false;
+    };
+    match scope.remove() {
+        Ok(true) => push_done_once(done_out, "rmdir"),
+        Ok(false) => push_pending_item(pending_out, "rmdir", "scope_not_empty"),
+        Err(e) => push_pending_item(pending_out, "rmdir", format!("{e}")),
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -7186,6 +7398,202 @@ fn reconcile_all_in_state_root(
     Ok((line(&body), if converged { 0 } else { 4 }))
 }
 
+fn register_rearm(
+    runs: &[String],
+    deadline: Instant,
+    mut guard: impl FnMut(&str, Instant),
+    mut timer: impl FnMut(&str, Instant),
+) {
+    let count = runs.len();
+    for (idx, run) in runs.iter().enumerate() {
+        let now = Instant::now();
+        let budget = deadline.saturating_duration_since(now) / (count - idx) as u32;
+        if budget.is_zero() {
+            break;
+        }
+        guard(run, now + budget / 2);
+        if Instant::now() < now + budget {
+            timer(run, now + budget);
+        }
+    }
+}
+
+fn rearm_pending_runs(
+    leader: &Path,
+    common: &Path,
+    runs: &[String],
+    request_guard: bool,
+    deadline: Instant,
+) {
+    if request_guard {
+        let _ = control::ensure_request_guard(
+            leader,
+            common,
+            deadline.min(Instant::now() + REARM_REQUEST_BUDGET),
+        );
+    }
+    register_rearm(
+        runs,
+        deadline.min(Instant::now() + REARM_RUN_BUDGET),
+        |run, dl| {
+            let _ = ensure_run_guard(leader, common, run, dl, false);
+        },
+        |run, dl| {
+            let _ = arm_os_timer_with_deadline(leader, common, run, dl, true);
+        },
+    );
+}
+
+fn spawn_recovery_handoff<'a>(leader: &Path, args: impl IntoIterator<Item = &'a str>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["reconcile", "--internal-recovery-handoff"])
+        .args(args)
+        .current_dir(leader);
+    let _ = af_sandbox::spawn_detached(&mut cmd);
+}
+
+fn spawn_rearm_handoff(leader: &Path, opts: &ReconcileArgs, request_guard: bool) {
+    let mode = if request_guard {
+        "rearm-with-requests"
+    } else {
+        "rearm"
+    };
+    let end_workers = opts.end_workers.then_some("--end-workers");
+    let target = opts
+        .run
+        .as_deref()
+        .into_iter()
+        .flat_map(|run| ["--run", run]);
+    spawn_recovery_handoff(leader, [mode].into_iter().chain(end_workers).chain(target));
+}
+
+fn recovery_run_ids(common: &Path) -> impl Iterator<Item = String> + use<> {
+    fs::read_dir(common.join("agent-flow/runs"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|run| runsel::is_uuidv7(run))
+}
+
+fn sweep_handover_runs(
+    leader: &Path,
+    common: &Path,
+    exclude_run: Option<&str>,
+    pending_ids: &BTreeSet<&str>,
+    mut ensure_guard: impl FnMut(&str),
+) {
+    for &run in pending_ids {
+        if Some(run) != exclude_run && run_dir_is_real_dir(common, run) {
+            ensure_guard(run);
+        }
+    }
+    for run in recovery_run_ids(common) {
+        if Some(run.as_str()) == exclude_run
+            || pending_ids.contains(run.as_str())
+            || !run_dir_is_real_dir(common, &run)
+        {
+            continue;
+        }
+        let dl = Instant::now() + GUARD_PASS_CAP;
+        let (rows, complete) = pending_run_cleanups_ro_until(leader, common, dl, Some(&run));
+        if !complete
+            || rows
+                .iter()
+                .any(|row| !board_row_is_unactionable_unreadable(common, row))
+        {
+            ensure_guard(&run);
+        }
+    }
+}
+
+fn run_internal_recovery_handoff(args: &[String]) -> Outcome {
+    let Some((mode, args)) = args.split_first() else {
+        return Err(("reconcile: missing recovery handoff mode".to_owned(), 2));
+    };
+    let mode = mode.as_str();
+    if !matches!(mode, "sweep" | "rearm" | "rearm-with-requests") {
+        return Err(("reconcile: invalid recovery handoff mode".to_owned(), 2));
+    }
+    let w = lifecycle::here()?;
+    if mode == "sweep" {
+        let Some((exclude, pending_ids)) = args.split_first() else {
+            return Err(("reconcile: missing sweep handoff target".to_owned(), 2));
+        };
+        let exclude_run = (exclude != "-").then_some(exclude.as_str());
+        if exclude_run.is_some_and(|run| !runsel::is_uuidv7(run))
+            || pending_ids.iter().any(|run| !runsel::is_uuidv7(run))
+        {
+            return Err(("reconcile: invalid sweep handoff target".to_owned(), 2));
+        }
+        if !seams::disabled("sweep")
+            && !seams::disabled("sweep_handover")
+            && (seams::disabled("inleaf_no_sweep")
+                || caller_is_in_scope_fail_closed(&w.common, None).is_ok())
+        {
+            let pending_ids = pending_ids.iter().map(String::as_str).collect();
+            sweep_handover_runs(&w.leader, &w.common, exclude_run, &pending_ids, |rid| {
+                let dl = Instant::now() + REARM_RUN_BUDGET;
+                let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
+            });
+        }
+        return Ok((String::new(), 0));
+    }
+
+    let opts = parse_args(args)?;
+    caller_is_in_scope_fail_closed(&w.common, opts.run.as_deref())?;
+    let request_guard = mode == "rearm-with-requests";
+    if let Some(run) = opts.run {
+        if opts.end_workers {
+            reconcile_for_rearm(&w.leader, &w.common, &run, true);
+        }
+        rearm_pending_runs(
+            &w.leader,
+            &w.common,
+            &[run],
+            request_guard,
+            Instant::now() + REARM_REQUEST_BUDGET + REARM_RUN_BUDGET,
+        );
+    } else {
+        if request_guard {
+            let dl = Instant::now() + REARM_REQUEST_BUDGET;
+            let _ = control::ensure_request_guard(&w.leader, &w.common, dl);
+        }
+        for rid in recovery_run_ids(&w.common) {
+            if run_dir_is_real_dir(&w.common, &rid)
+                && reconcile_for_rearm(&w.leader, &w.common, &rid, opts.end_workers)
+            {
+                rearm_pending_runs(
+                    &w.leader,
+                    &w.common,
+                    &[rid],
+                    false,
+                    Instant::now() + REARM_RUN_BUDGET,
+                );
+            }
+        }
+    }
+    Ok((String::new(), 0))
+}
+
+fn reconcile_for_rearm(leader: &Path, common: &Path, run: &str, end_workers: bool) -> bool {
+    let mut done = Vec::new();
+    let mut pending = Vec::new();
+    reconcile_one_run(
+        leader,
+        common,
+        run,
+        end_workers,
+        Instant::now() + GUARD_PASS_CAP,
+        false,
+        &mut done,
+        &mut pending,
+    );
+    !pending.is_empty()
+}
+
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
 pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
     if let [arg, exclude_run, exclude_request, handoff] = args
@@ -7193,6 +7601,11 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         && matches!(handoff.as_str(), "" | "hold")
     {
         return run_internal_guard_handoff(exclude_run, exclude_request, handoff == "hold");
+    }
+    if let Some((flag, handoff_args)) = args.split_first()
+        && flag == "--internal-recovery-handoff"
+    {
+        return run_internal_recovery_handoff(handoff_args);
     }
     let opts = parse_args(args)?;
     let dl = saturating_deadline_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECONCILE_TIMEOUT_SECS));
@@ -7222,104 +7635,67 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         return reconcile_all_in_state_root(&sr, current_paths, &opts, dl);
     }
 
+    let work_dl = if opts.rearm {
+        dl - Duration::from_millis(50)
+    } else {
+        dl
+    };
     let w = lifecycle::here()?;
-    caller_is_in_scope_fail_closed(&w.common, opts.run.as_deref())?;
+    if !caller_outside_scope_until(
+        &w.common,
+        opts.run.as_deref(),
+        opts.rearm.then_some(work_dl),
+    )? {
+        spawn_rearm_handoff(&w.leader, &opts, true);
+        let body = json!({
+            "run": opts.run.as_deref().unwrap_or("all"),
+            "desired": if opts.run.is_some() { "unknown" } else { "all" },
+            "done": [],
+            "pending": [{"what":"ledger_unreadable","why":"scope_check_timeout"}],
+            "converged": false,
+        });
+        return Ok((line(&body), 4));
+    }
+    reconcile_in_repo(
+        &w.leader,
+        &w.common,
+        &opts,
+        work_dl,
+        |runs, request_guard, scan_complete| {
+            if runs.is_empty() && !request_guard && scan_complete {
+                return;
+            }
+            if scan_complete && can_register_rearm_inline(work_dl) {
+                rearm_pending_runs(&w.leader, &w.common, runs, request_guard, work_dl);
+            } else {
+                spawn_rearm_handoff(&w.leader, &opts, request_guard);
+            }
+        },
+    )
+}
 
+fn can_register_rearm_inline(deadline: Instant) -> bool {
+    deadline.saturating_duration_since(Instant::now()) >= REARM_REQUEST_BUDGET + REARM_RUN_BUDGET
+}
+
+fn reconcile_in_repo(
+    leader: &Path,
+    common: &Path,
+    opts: &ReconcileArgs,
+    dl: Instant,
+    mut rearm: impl FnMut(&[String], bool, bool),
+) -> Outcome {
     let mut all_done: Vec<String> = Vec::new();
     let mut all_pending: Vec<Value> = Vec::new();
     let mut unconverged_runs: Vec<String> = Vec::new();
 
     if let Some(ref rid) = opts.run {
-        if !run_dir_is_real_dir(&w.common, rid) {
-            // Check tombstoned pre-genesis request matching `run == rid` (even if already cleaned up,
-            // while failing closed if `control.jsonl` is unreadable, #189 #18)!
-            match control::run_tombstone_status(&w.common, rid) {
-                Ok(Some(reqs)) => {
-                    if !reqs.is_empty() {
-                        sweep_tombstoned_requests_for_run_until(&w.leader, &w.common, dl, rid);
-                        match control::run_tombstone_status(&w.common, rid) {
-                            Ok(Some(rem_reqs)) => {
-                                if rem_reqs.is_empty() {
-                                    push_done_once(&mut all_done, "start_scope");
-                                } else {
-                                    for item in rem_reqs {
-                                        let req_id = item
-                                            .get("request_id")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("unknown");
-                                        if let Some(arr) =
-                                            item.get("pending").and_then(Value::as_array)
-                                        {
-                                            for w_item in arr {
-                                                push_pending_item(
-                                                    &mut all_pending,
-                                                    w_item.as_str().unwrap_or("start_scope"),
-                                                    format!("request:{req_id}"),
-                                                );
-                                            }
-                                        } else {
-                                            push_pending_item(
-                                                &mut all_pending,
-                                                "start_scope",
-                                                format!("request:{req_id}"),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(None) => push_done_once(&mut all_done, "start_scope"),
-                            Err(e) => {
-                                push_pending_item(
-                                    &mut all_pending,
-                                    "ledger_unreadable",
-                                    format!("control_ledger:{e}"),
-                                );
-                            }
-                        }
-                    }
-                    let converged = all_pending.is_empty();
-                    let body = json!({
-                        "run": rid,
-                        "desired": "aborted",
-                        "done": all_done,
-                        "pending": all_pending,
-                        "converged": converged,
-                    });
-                    return Ok((line(&body), if converged { 0 } else { 4 }));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    push_pending_item(
-                        &mut all_pending,
-                        "ledger_unreadable",
-                        format!("control_ledger:{e}"),
-                    );
-                    let body = json!({
-                        "run": rid,
-                        "desired": "unknown",
-                        "done": all_done,
-                        "pending": all_pending,
-                        "converged": false,
-                    });
-                    return Ok((line(&body), 4));
-                }
-            }
-            push_pending_item(&mut all_pending, "ledger_unreadable", "run_not_found");
-            let body = json!({
-                "run": rid,
-                "desired": "unknown",
-                "done": all_done,
-                "pending": all_pending,
-                "converged": false,
-            });
-            return Ok((line(&body), 4));
-        }
         if opts.rearm {
-            let _ = evict_invalid_guard_if_present(&w.common, rid, dl);
+            let _ = evict_invalid_guard_if_present(common, rid, dl);
         }
         let desired = reconcile_one_run(
-            &w.leader,
-            &w.common,
+            leader,
+            common,
             rid,
             opts.end_workers,
             dl,
@@ -7328,18 +7704,21 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
             &mut all_pending,
         );
         if all_pending.is_empty() {
-            let _ = bump_rearm_counter_until(&w.common, rid, true, dl);
+            let _ = bump_rearm_counter_until(common, rid, true, dl);
         } else {
             unconverged_runs.push(rid.clone());
         }
         if opts.rearm && !unconverged_runs.is_empty() {
             // Ensure a valid guard is spawned too so invalid-guard eviction never strands recovery (#184 M16, #185 m6).
-            if Instant::now() < dl {
-                let _ = ensure_run_guard(&w.leader, &w.common, rid, dl, false);
-            }
-            if Instant::now() < dl {
-                let _ = arm_os_timer_with_deadline(&w.leader, &w.common, rid, dl, true);
-            }
+            let request_guard = !control::ledger_exists(common, rid)
+                || all_pending.iter().any(|item| {
+                    item["what"] == "start_journal"
+                        || (item["what"] == "start_scope"
+                            && item["why"]
+                                .as_str()
+                                .is_some_and(|why| why.starts_with("request:")))
+                });
+            rearm(&unconverged_runs, request_guard, true);
         }
         let converged = all_pending.is_empty();
         let body = json!({
@@ -7353,16 +7732,150 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
     }
 
     // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
-    reconcile_repo_internal(
-        &w.leader,
-        &w.common,
-        &opts,
-        dl,
-        &mut all_done,
-        &mut all_pending,
-        &mut unconverged_runs,
-    );
+    let now = Instant::now();
+    let start_dl = now + dl.saturating_duration_since(now) / 2;
+    let snapshot = control::read_until(common, start_dl);
+    let ctl = snapshot.as_ref().ok().and_then(Option::as_ref);
+    let mut start_pending_by_run = BTreeMap::<String, Vec<Value>>::new();
+    let mut start_cleanup = control::StartScopeCleanup::default();
+    let mut request_guard = false;
+    match &snapshot {
+        Ok(Some(ctl)) => {
+            let now = Instant::now();
+            let tombstone_dl = now + start_dl.saturating_duration_since(now) / 2;
+            let tombstones =
+                control::cleanup_tombstoned_requests(leader, common, ctl, None, None, tombstone_dl);
+            request_guard = !tombstones.pending.is_empty();
+            if tombstones.removed {
+                push_done_once(&mut all_done, "start_scope");
+            }
+            for (run, what, why) in tombstones.pending {
+                if let Some(run) = run {
+                    push_pending_item(start_pending_by_run.entry(run).or_default(), what, why);
+                } else {
+                    push_pending_for_run(&mut all_pending, None, what, why);
+                }
+            }
+            start_cleanup =
+                control::cleanup_committed_start_scopes(common, ctl, None, None, start_dl);
+        }
+        Ok(None) => {}
+        Err(e) if Instant::now() < start_dl => {
+            push_pending_for_run(
+                &mut all_pending,
+                None,
+                "ledger_unreadable",
+                format!("control_ledger:{e}"),
+            );
+        }
+        Err(_) => {
+            start_cleanup.pending.push((None, "timeout".to_owned()));
+        }
+    }
+    request_guard |= start_cleanup.pending.iter().any(|(run, _)| run.is_none());
+    if request_guard && !opts.rearm {
+        let guard_dl = dl.min(Instant::now() + Duration::from_millis(200));
+        let _ = control::ensure_request_guard(leader, common, guard_dl);
+    }
+    if start_cleanup.removed {
+        push_done_once(&mut all_done, "start_scope");
+    }
+    let mut global_start_pending = Vec::new();
+    for (run, why) in start_cleanup.pending {
+        if let Some(run) = run {
+            push_pending_item(
+                start_pending_by_run.entry(run).or_default(),
+                "start_scope",
+                why,
+            );
+        } else {
+            push_pending_item(&mut global_start_pending, "start_scope", why);
+        }
+    }
+
+    let mut run_ids: Vec<String> = Vec::new();
+    let mut scan_complete = match runsel::visit_directory_ids(common, Some(dl), |id| {
+        run_ids.push(id.to_owned());
+    }) {
+        Ok(complete) => complete,
+        Err(e) => {
+            push_pending_for_run(
+                &mut all_pending,
+                None,
+                "ledger_unreadable",
+                format!("runs_dir:{e}"),
+            );
+            true
+        }
+    };
+    if scan_complete {
+        run_ids.sort_unstable();
+    }
+
+    let run_count = run_ids.len();
+    for (idx, rid) in run_ids.iter().enumerate() {
+        let now = Instant::now();
+        let run_dl = now + dl.saturating_duration_since(now) / (run_count - idx) as u32;
+        if now >= run_dl {
+            scan_complete = false;
+            break;
+        }
+        if opts.rearm {
+            let _ = evict_invalid_guard_if_present(common, rid, run_dl);
+        }
+        let mut r_done = Vec::new();
+        let mut r_pending = global_start_pending.clone();
+        r_pending.extend(start_pending_by_run.remove(rid).unwrap_or_default());
+        reconcile_one_run_with_actor_cleanup(
+            leader,
+            common,
+            rid,
+            opts.end_workers,
+            run_dl,
+            GradeCKillMode::Graceful,
+            false,
+            true,
+            Some(ctl),
+            &mut r_done,
+            &mut r_pending,
+        );
+        for d in r_done {
+            push_done_once(&mut all_done, d);
+        }
+        if r_pending.is_empty() {
+            let _ = bump_rearm_counter_until(common, rid, true, run_dl);
+        } else {
+            unconverged_runs.push(rid.clone());
+            for p in r_pending.into_iter().skip(global_start_pending.len()) {
+                let what = p
+                    .get("what")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ledger_unreadable")
+                    .to_owned();
+                let why = p
+                    .get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_owned();
+                push_pending_for_run(&mut all_pending, Some(rid), what, why);
+            }
+        }
+    }
+    if !scan_complete {
+        push_pending_for_run(&mut all_pending, None, "lock_holder", "timeout");
+    }
+    all_pending.extend(global_start_pending);
+    for (rid, items) in start_pending_by_run {
+        for mut item in items {
+            item["run"] = json!(rid);
+            all_pending.push(item);
+        }
+    }
     crate::roles::reconcile_all_role_scopes(dl, &mut all_done, &mut all_pending);
+
+    if opts.rearm {
+        rearm(&unconverged_runs, request_guard, scan_complete);
+    }
 
     let converged = all_pending.is_empty();
     let body = json!({
@@ -7771,6 +8284,309 @@ mod k5_reconcile_unit_tests {
         assert_eq!(fs::read(&other).unwrap(), b"keep");
         assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
         fs::remove_dir_all(&common).unwrap();
+    }
+
+    #[test]
+    fn unscoped_index_lock_age_includes_fractional_seconds() {
+        let modified_secs = 100;
+        let modified_nanos = 900_000_000;
+        for (now_ms, old_enough) in [
+            (130_001, false),
+            (130_800, false),
+            (130_900, true),
+            (131_000, true),
+        ] {
+            assert_eq!(
+                index_lock_old_enough(
+                    Duration::from_millis(now_ms),
+                    modified_secs,
+                    modified_nanos,
+                    30
+                ),
+                old_enough,
+                "{now_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_start_scope_work_hands_off_guard_and_timer_registration() {
+        let common = std::env::temp_dir().join(format!("af-rearm-expired-{}", std::process::id()));
+        let rid = "0192f3a4-5b6c-7001-8000-000000000097";
+        let run_dir = common.join("agent-flow/runs").join(rid);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("ledger.jsonl"), b"{}\n").unwrap();
+        for (mode, expected_request_guard) in [(vec!["--run", rid], false), (vec!["--all"], true)] {
+            let args: Vec<String> = mode
+                .into_iter()
+                .chain(["--rearm"])
+                .map(str::to_owned)
+                .collect();
+            let opts = parse_args(&args).unwrap();
+            let work_deadline = Instant::now();
+            let mut handed_off = false;
+            let (output, rc) = reconcile_in_repo(
+                &common,
+                &common,
+                &opts,
+                work_deadline,
+                |runs, request_guard, scan_complete| {
+                    assert_eq!(request_guard, expected_request_guard);
+                    assert_eq!(scan_complete, opts.run.is_some());
+                    assert_eq!(runs.first().map(String::as_str), opts.run.as_deref());
+                    assert!(!can_register_rearm_inline(work_deadline));
+                    handed_off = true;
+                },
+            )
+            .unwrap();
+            assert_eq!(rc, 4, "{output}");
+            let body: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(body["converged"], false);
+            assert!(
+                body["pending"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| { item["what"] == "start_scope" && item["why"] == "timeout" }),
+                "{output}"
+            );
+            assert!(handed_off);
+        }
+        register_rearm(
+            &[rid.to_owned()],
+            Instant::now(),
+            |_, _| panic!("guard registration exceeded the deadline"),
+            |_, _| panic!("timer registration exceeded the deadline"),
+        );
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_removes_paused_run_index_lock_when_it_is_the_only_pending_item() {
+        use crate::start::{controller_actor, record};
+
+        let base = std::env::temp_dir().join(format!("af-paused-index-{}", std::process::id()));
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let ws = base.join("integration");
+        let gitdir = common.join("worktrees/integration");
+        let rid = "0192f3a4-5b6c-7001-8000-000000000096";
+        let run_dir = common.join("agent-flow/runs").join(rid);
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        fs::write(gitdir.join("gitdir"), format!("{}/.git\n", ws.display())).unwrap();
+
+        let unsealed = |kind, payload| {
+            let mut entry = record(kind, payload, controller_actor(), None, None);
+            entry.insert("run".into(), json!(rid));
+            entry
+        };
+        let dir = RunDir::open(&common, rid).unwrap();
+        let lock = dir.lock().unwrap();
+        let genesis = af_core::ledger::seal_genesis(
+            rid,
+            unsealed(
+                "run.created",
+                json!({
+                    "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                    "prompt_protocol_digest": "q", "providers": [],
+                    "host_compat": {"host": "generic", "registered": false, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a",
+                    "cost": {"coverage": "controller_spawned_only"}
+                }),
+            ),
+        )
+        .unwrap();
+        dir.write_genesis(&lock, &genesis, || Ok(())).unwrap();
+        let tail = af_core::read(&genesis, rid);
+        assert!(matches!(
+            dir.append_locked(
+                &lock,
+                unsealed(
+                    "ws.allocated",
+                    json!({
+                        "ws": "integration", "kind": "integration", "path": ws,
+                        "branch": "refs/heads/integration", "base_oid": "a"
+                    }),
+                ),
+                tail.ledger.tail_hash(),
+            ),
+            Ok(2)
+        ));
+        let read = af_core::read(&dir.read_ledger_quiet().unwrap(), rid);
+        assert!(matches!(
+            dir.append_locked(
+                &lock,
+                unsealed("run.paused", json!({"cause": "user"})),
+                read.ledger.tail_hash(),
+            ),
+            Ok(3)
+        ));
+        drop(lock);
+
+        let index_lock = gitdir.join("index.lock");
+        fs::write(&index_lock, b"stale index").unwrap();
+        let board = board::pending_run_cleanups_ro(&leader, &common);
+        assert_eq!(board.len(), 1);
+        assert_eq!(board[0]["run"], rid);
+        assert_eq!(board::run_desired_ro(&common, rid), "paused");
+        assert_eq!(board[0]["pending"], json!(["index_lock"]));
+
+        sweep_repo_until(
+            &leader,
+            &common,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(index_lock.exists());
+
+        File::open(&index_lock)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        sweep_repo_until(
+            &leader,
+            &common,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(!index_lock.exists());
+        assert!(board::pending_run_cleanups_ro(&leader, &common).is_empty());
+        assert_eq!(board::run_desired_ro(&common, rid), "paused");
+
+        let earlier = "0192f3a4-5b6c-7001-8000-000000000095";
+        let earlier_dir = common.join("agent-flow/runs").join(earlier);
+        fs::create_dir(&earlier_dir).unwrap();
+        fs::write(earlier_dir.join("aborted.json"), b"{}\n").unwrap();
+        fs::write(&index_lock, b"stale index").unwrap();
+        File::open(&index_lock)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let (rows, complete) = board::pending_run_cleanups_ro_with_budget(
+            &leader,
+            &common,
+            None,
+            Some(Instant::now() + Duration::from_secs(2)),
+            |idx, _| (idx == 0).then_some(Duration::ZERO),
+        );
+        assert!(rows.is_empty());
+        assert!(!complete);
+        let mut handed_off = Vec::new();
+        sweep_handover_runs(&leader, &common, None, &BTreeSet::from([earlier]), |run| {
+            handed_off.push(run.to_owned());
+            if run == earlier {
+                return;
+            }
+            assert_eq!(run, rid);
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            reconcile_one_run(
+                &leader,
+                &common,
+                run,
+                false,
+                Instant::now() + GUARD_PASS_CAP,
+                true,
+                &mut done,
+                &mut pending,
+            );
+            assert!(pending.is_empty(), "{pending:?}");
+        });
+        assert_eq!(handed_off, [earlier, rid]);
+        assert!(!index_lock.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paused_scope_error_and_residual_receipts_remain_pending() {
+        use crate::start::{controller_actor, record};
+
+        let common = std::env::temp_dir().join(format!("af-paused-cleanup-{}", std::process::id()));
+        let rid = "0192f3a4-5b6c-7001-8000-000000000095";
+        let run_dir = common.join("agent-flow/runs").join(rid);
+        let cache = common.join("agent-flow/cache").join(rid);
+        let receipt = run_dir.join("scope/verify-1.json");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&receipt).unwrap();
+        fs::write(run_dir.join("scope.json"), b"invalid scope").unwrap();
+        let mut genesis = record(
+            "run.created",
+            json!({
+                "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                "prompt_protocol_digest": "q", "providers": [],
+                "host_compat": {"host": "generic", "registered": false, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "controller_spawned_only"}
+            }),
+            controller_actor(),
+            None,
+            None,
+        );
+        genesis.insert("run".into(), json!(rid));
+        let dir = RunDir::open(&common, rid).unwrap();
+        let lock = dir.lock().unwrap();
+        let genesis = af_core::ledger::seal_genesis(rid, genesis).unwrap();
+        dir.write_genesis(&lock, &genesis, || Ok(())).unwrap();
+        let tail = af_core::read(&genesis, rid);
+        let mut paused = record(
+            "run.paused",
+            json!({"cause": "user"}),
+            controller_actor(),
+            None,
+            None,
+        );
+        paused.insert("run".into(), json!(rid));
+        assert!(matches!(
+            dir.append_locked(&lock, paused, tail.ledger.tail_hash()),
+            Ok(2)
+        ));
+        drop(lock);
+
+        let reconcile = || {
+            let mut pending = Vec::new();
+            assert_eq!(
+                reconcile_one_run(
+                    &common,
+                    &common,
+                    rid,
+                    false,
+                    Instant::now() + Duration::from_secs(2),
+                    false,
+                    &mut Vec::new(),
+                    &mut pending,
+                ),
+                "paused"
+            );
+            pending
+        };
+        let pending = reconcile();
+        assert!(
+            pending
+                .iter()
+                .any(|item| item["what"] == "scope_lookup" || item["what"] == "rmdir"),
+            "{pending:?}"
+        );
+        assert!(cache.is_dir());
+        fs::remove_file(run_dir.join("scope.json")).unwrap();
+        let pending = reconcile();
+        assert!(
+            pending.iter().any(|item| item["what"] == "receipt"),
+            "{pending:?}"
+        );
+        let board = board::pending_run_cleanups_ro(&common, &common);
+        assert_eq!(board[0]["pending"], json!(["receipt"]));
+        fs::remove_dir(&receipt).unwrap();
+        fs::write(&receipt, b"residual receipt").unwrap();
+        let pending = reconcile();
+        assert!(pending.is_empty(), "{pending:?}");
+        assert!(!receipt.exists());
+        assert!(board::pending_run_cleanups_ro(&common, &common).is_empty());
+        fs::remove_dir_all(common).unwrap();
     }
 
     #[test]
@@ -8516,8 +9332,12 @@ mod k5_reconcile_unit_tests {
         fs::create_dir_all(run_dir.join("ledger.jsonl")).unwrap();
 
         let expired = Instant::now() - Duration::from_millis(1);
-        assert!(pending_run_cleanups_ro_until(&leader, &common, expired, None).is_empty());
-        let (pending, complete) = scan_run_cleanups_ro_until(&leader, &common, expired, None);
+        assert!(
+            pending_run_cleanups_ro_until(&leader, &common, expired, None)
+                .0
+                .is_empty()
+        );
+        let (pending, complete) = pending_run_cleanups_ro_until(&leader, &common, expired, None);
         assert!(pending.is_empty());
         assert!(!complete);
 
