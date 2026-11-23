@@ -161,6 +161,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     JSON.stringify({
       git: callbacks.projectView(projection).gitDisplay(),
       containment: projection.getProjects().length > 0 ? containment.cached() : undefined,
+      doctorScope: projection.getProjects().length > 0 ? containment.diagnostics() : undefined,
     });
   let lastDisplayJson: string | undefined;
   const notifyDisplayUpdated = () => {
@@ -286,6 +287,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     refreshProjectDisplay,
     prepareProjectGit,
     getContainment: containment.cached,
+    getDoctorScope: containment.diagnostics,
     testMode: opts.testMode ?? process.env.AFDESK_TEST === "1",
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();

@@ -75,6 +75,8 @@ export const AfCardSchema = z.object({
   project: z.string().optional(),
   refused: z.string().nullable().optional(),
   cleanup: z.object({ pending: z.array(z.unknown()).default([]) }).optional(),
+  /** Epoch milliseconds when the card entered ABORTING, as observed by the server. */
+  aborting_since: z.number().optional(),
 });
 export type AfCard = z.infer<typeof AfCardSchema>;
 
@@ -142,6 +144,8 @@ export const AfProjectStateSchema = z.object({
     })
     .nullable()
     .optional(),
+  /** Host recovery timer availability reported by `af doctor`. */
+  recovery: z.object({ timer: z.boolean() }).nullable().optional(),
   state_root: z.string().optional(),
   state_root_mismatch: z.boolean().optional(),
 });
@@ -153,6 +157,17 @@ export const AfStateSchema = z.object({
   state_root_mismatch: z.boolean().optional(),
   state_root_warning: z.string().nullable().optional(),
   hold: AfHoldStateSchema.nullable().optional(),
+  /** Host scope summary reported by `af doctor`. */
+  scope: z
+    .object({
+      grade: z.string().optional(),
+      containment: z.string().optional(),
+      root: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  /** Host recovery timer availability reported by `af doctor`. */
+  recovery: z.object({ timer: z.boolean() }).nullable().optional(),
   projects: z.array(AfProjectStateSchema).default([]),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),

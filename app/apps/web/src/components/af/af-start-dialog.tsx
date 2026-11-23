@@ -1,4 +1,5 @@
 import type { AfCard } from "@codeden/contracts";
+import { ShieldAlert } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -12,17 +13,20 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import type { ExecuteAf } from "./af-card-actions";
+import { BEST_EFFORT_NOTICE } from "./af-scope-badge";
 
 export function AfStartDialog({
   projectId,
   card: startTargetCard,
   busy,
+  bestEffortNotice = false,
   onOpenChange,
   executeAf,
 }: {
   projectId: string;
   card: AfCard | null;
   busy: boolean;
+  bestEffortNotice?: boolean;
   onOpenChange: (open: boolean) => void;
   executeAf: ExecuteAf;
 }) {
@@ -69,6 +73,16 @@ export function AfStartDialog({
           <DialogTitle>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</DialogTitle>
           <DialogDescription>실행할 작업 내용과 모델 제공자를 지정하세요.</DialogDescription>
         </DialogHeader>
+        {bestEffortNotice && (
+          <div
+            role="alert"
+            data-testid="af-start-best-effort-notice"
+            className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
+          >
+            <ShieldAlert className="mt-0.5 size-4 shrink-0" />
+            <span>{BEST_EFFORT_NOTICE}</span>
+          </div>
+        )}
         <div className="space-y-3 py-2 text-sm">
           <div className="space-y-1">
             <label htmlFor="af-task-title" className="text-xs font-medium text-foreground">

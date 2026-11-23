@@ -1,7 +1,5 @@
 import {
   type ActivitySummary,
-  type AfHoldState,
-  type AfState,
   CODEDEN_VERSION,
   type HealthResponse,
   type Session,
@@ -12,14 +10,11 @@ import {
 } from "@codeden/contracts";
 import { inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import type { createContainmentReader } from "../af/containment";
+import { buildAfState } from "../af/af-state";
+import type { createContainmentReader, DoctorScopeSnapshot } from "../af/containment";
 import { type AfInboxState, getMergedInboxCounts, listMergedInbox } from "../af/inbox";
 import { af } from "../af/invoke";
-import {
-  type AfLegacyRouteGuard,
-  canonicalPath,
-  DEFAULT_AF_LEGACY_GUARD,
-} from "../af/legacy-guard";
+import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
@@ -73,6 +68,7 @@ export interface ApiContext {
   refreshProjectDisplay?: (project?: ProjectionProjectRecord) => void;
   prepareProjectGit?: PrepareProjectGit;
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
+  getDoctorScope?: ReturnType<typeof createContainmentReader>["diagnostics"];
   afInvoker?: AfInvokerLike;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
@@ -168,6 +164,7 @@ export function createApi(ctx: ApiContext) {
             machineStateRoot,
             ctx.getContainment?.(),
             inboxProjectionDb,
+            ctx.getDoctorScope?.(),
           ),
         );
       })
@@ -176,7 +173,14 @@ export function createApi(ctx: ApiContext) {
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();
         return c.json(
-          buildAfState(getProjectionDb(), machineStateRoot, ctx.getContainment?.(), ctx.log),
+          buildAfState(
+            getProjectionDb(),
+            machineStateRoot,
+            ctx.getContainment?.(),
+            ctx.log,
+            ctx.getDoctorScope?.(),
+            ctx.inboxState,
+          ),
         );
       })
       // A session's transcript: whole, or its latest root turns a page at a time (`?turns=`).
@@ -260,130 +264,6 @@ export function createApi(ctx: ApiContext) {
 
 export type ApiRoutes = ReturnType<typeof createApi>;
 
-function buildAfState(
-  projectionDb: ProjectionDb | null | undefined,
-  machineStateRoot: string | null,
-  containment: string | undefined,
-  log?: ApiContext["log"],
-): AfState {
-  if (!projectionDb?.isInitialized()) {
-    return {
-      state_root: null,
-      host_state_root: machineStateRoot,
-      state_root_mismatch: false,
-      state_root_warning: null,
-      hold: null,
-      projects: [],
-      cards: [],
-      runs: [],
-    };
-  }
-  const dump = projectionDb.dumpSnapshot();
-  const globalMetaRaw = projectionDb.getMeta("global_json");
-  let globalHold: AfHoldState | null = null;
-  if (globalMetaRaw) {
-    try {
-      const parsed = JSON.parse(globalMetaRaw);
-      globalHold = parsed?.hold ?? null;
-    } catch (err) {
-      log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
-  const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
-
-  let anyProjectMismatch = false;
-  const projects = dump.projects.map((p) => {
-    const boardMeta = projectionDb.getBoardMeta(p.id);
-    const hold = boardMeta?.control?.hold ?? null;
-    const scope =
-      boardMeta?.scope || containment !== undefined
-        ? {
-            grade: boardMeta?.scope?.grade,
-            containment,
-            root: boardMeta?.scope?.root ?? null,
-          }
-        : null;
-    const projectStateRoot = boardMeta?.project?.state_root;
-    const projectMismatch = Boolean(
-      canonMachineRoot && projectStateRoot && canonicalPath(projectStateRoot) !== canonMachineRoot,
-    );
-    if (projectMismatch) {
-      anyProjectMismatch = true;
-    }
-    const cards = dump.cards
-      .filter((c) => c.project === p.id)
-      .map((c) => {
-        const req = c.request_id
-          ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
-          : undefined;
-        return {
-          ...c,
-          cleanup: req?.cleanup ?? undefined,
-          refused: req?.refused,
-        };
-      });
-    const runs = dump.runs.filter((r) => r.project === p.id).map((r) => r.row);
-    return {
-      id: p.id,
-      path: p.path,
-      kit: p.kit,
-      cards,
-      runs,
-      hold,
-      scope,
-      state_root: projectStateRoot ?? stateRootFromMeta ?? undefined,
-      state_root_mismatch: projectMismatch,
-    };
-  });
-
-  let mismatchedPath: string | null = null;
-  const globalMismatch = Boolean(
-    canonMachineRoot && stateRootFromMeta && canonicalPath(stateRootFromMeta) !== canonMachineRoot,
-  );
-  if (globalMismatch) {
-    mismatchedPath = stateRootFromMeta;
-  } else if (anyProjectMismatch) {
-    const projMismatch = dump.projects.find((p) => {
-      const bm = projectionDb.getBoardMeta(p.id);
-      const sr = bm?.project?.state_root;
-      return canonMachineRoot && sr && canonicalPath(sr) !== canonMachineRoot;
-    });
-    if (projMismatch) {
-      const bm = projectionDb.getBoardMeta(projMismatch.id);
-      mismatchedPath = bm?.project?.state_root ?? stateRootFromMeta;
-    }
-  }
-  const stateRootMismatch = globalMismatch || anyProjectMismatch;
-  const stateRootWarning = stateRootMismatch
-    ? `Host state root (${machineStateRoot}) differs from af state root (${mismatchedPath ?? stateRootFromMeta}). Run \`af doctor\` to resolve.`
-    : null;
-
-  const allCards = dump.cards.map((c) => {
-    const boardMeta = projectionDb.getBoardMeta(c.project);
-    const req = c.request_id
-      ? boardMeta?.requests?.find((r) => (r.request_id ?? r.id) === c.request_id)
-      : undefined;
-    return {
-      ...c,
-      cleanup: req?.cleanup ?? undefined,
-      refused: req?.refused,
-    };
-  });
-  const allRuns = dump.runs.map((r) => ({ ...r.row, project: r.project }));
-
-  return {
-    state_root: stateRootFromMeta,
-    host_state_root: machineStateRoot,
-    state_root_mismatch: stateRootMismatch,
-    state_root_warning: stateRootWarning,
-    hold: globalHold,
-    projects,
-    cards: allCards,
-    runs: allRuns,
-  };
-}
-
 function buildSnapshot(
   ctx: ApiContext,
   projectionDb: ProjectionDb | null | undefined,
@@ -391,6 +271,7 @@ function buildSnapshot(
   machineStateRoot: string | null,
   containment: string | undefined,
   inboxProjectionDb: () => ProjectionDb | null | undefined,
+  doctorScope?: DoctorScopeSnapshot,
 ): Snapshot {
   const s = ctx.services;
   // Read the head first: anything appended later arrives through the WebSocket.
@@ -431,7 +312,14 @@ function buildSnapshot(
     roleSessions: s.orchestration.roles.refs(),
     af:
       projects.active || machineStateRoot !== null
-        ? buildAfState(projectionDb, machineStateRoot, containment, ctx.log)
+        ? buildAfState(
+            projectionDb,
+            machineStateRoot,
+            containment,
+            ctx.log,
+            doctorScope,
+            ctx.inboxState,
+          )
         : undefined,
     ...ctx.runnerStatus(),
   };
