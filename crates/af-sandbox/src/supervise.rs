@@ -248,11 +248,11 @@ fn parse_proc_stat(pid: u32, stat: &[u8]) -> Option<ProcStat> {
 
 #[cfg(target_os = "linux")]
 pub fn proc_stat_of(pid: u32) -> Option<ProcStat> {
-    read_proc_stat(pid).ok()
+    read_parsed_proc_stat(pid).ok()
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_stat(pid: u32) -> io::Result<ProcStat> {
+fn read_parsed_proc_stat(pid: u32) -> io::Result<ProcStat> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     parse_proc_stat(pid, &stat)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid proc stat"))
@@ -263,7 +263,7 @@ pub fn proc_stat_checked(pid: u32) -> io::Result<Option<ProcStat>> {
     use rustix::io::Errno;
     use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
-    match read_proc_stat(pid) {
+    match read_parsed_proc_stat(pid) {
         Ok(stat) => Ok(Some(stat)),
         Err(error)
             if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
