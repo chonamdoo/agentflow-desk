@@ -4449,14 +4449,17 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 pre_integrity_barrier_done = true;
                 crate::seams::verify_barrier(crate::seams::VerifyBarrier::PreIntegrity)?;
             }
-            let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree) else {
-                return Ok(Ran {
-                    appended,
-                    bundle_ok: false,
-                    cleanup_failed,
-                });
-            };
-            Some(fact)
+            match integrity_fact(cx, &records, sha, &expected_tree) {
+                Ok(fact) => Some(fact),
+                Err(IntegrityErr::BundleInvalid) => {
+                    return Ok(Ran {
+                        appended,
+                        bundle_ok: false,
+                        cleanup_failed,
+                    });
+                }
+                Err(IntegrityErr::Unavailable) => None,
+            }
         } else {
             None
         };
@@ -4953,15 +4956,21 @@ fn parse_test_diff_flags(diff: &[u8], test_patterns: &[String]) -> (Vec<String>,
 /// `base_oid..sha` with fixed options — deleted test paths, skip/xfail
 /// markers added in test paths, assert lines lost in test paths, changed
 /// composition or team pin files, paths outside the plan's write_scope.
+enum IntegrityErr {
+    BundleInvalid,
+    Unavailable,
+}
+
 fn integrity_fact(
     cx: &Context<'_>,
     records: &[Record],
     sha: &str,
     tree_hash: &str,
-) -> Option<Map<String, Value>> {
-    let base = base_oid(records)?;
+) -> Result<Map<String, Value>, IntegrityErr> {
+    let base = base_oid(records).ok_or(IntegrityErr::Unavailable)?;
     let pins = pinned_stacks(records);
-    let rule_inputs = crate::judge_rules::from_run_bundle(cx.dir, &pins)?;
+    let rule_inputs =
+        crate::judge_rules::from_run_bundle(cx.dir, &pins).ok_or(IntegrityErr::BundleInvalid)?;
     let composed = crate::judge_rules::compose(&rule_inputs);
     let stack_rules: Vec<af_evidence::judge::JudgeRules> =
         composed.into_iter().map(|(_, r)| r).collect();
@@ -4988,10 +4997,11 @@ fn integrity_fact(
                 sha,
             ],
         )
-        .ok()?;
-    let raw_entries = parse_raw_diff_z(&raw)?;
+        .map_err(|_| IntegrityErr::Unavailable)?;
+    let raw_entries = parse_raw_diff_z(&raw).ok_or(IntegrityErr::Unavailable)?;
     let (changed, deleted) = changed_and_deleted_from_raw(&raw_entries, &tests);
-    let head_tree = crate::judge_rules::read_tree(cx.ctl, cx.leader, sha).ok()?;
+    let head_tree = crate::judge_rules::read_tree(cx.ctl, cx.leader, sha)
+        .map_err(|_| IntegrityErr::Unavailable)?;
     let head_links = crate::judge_rules::head_links(&head_tree);
     let link_roots: Vec<&str> = pins
         .iter()
@@ -5056,7 +5066,7 @@ fn integrity_fact(
                 sha,
             ],
         )
-        .ok()?;
+        .map_err(|_| IntegrityErr::Unavailable)?;
     let (skips, weakened) = parse_test_diff_flags(&diff, &tests);
     let compositions: Vec<String> = changed
         .iter()
@@ -5148,7 +5158,7 @@ fn integrity_fact(
             flags.insert(name.to_owned(), json!({"paths": paths}));
         }
     }
-    Some(rec(
+    Ok(rec(
         "evidence.integrity",
         json!({"sha": sha, "tree_hash": tree_hash, "ok": flags.is_empty(), "flags": flags}),
     ))

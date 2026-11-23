@@ -41,6 +41,8 @@ FIXTURE_COMPOSITION_DIGEST = hashlib.sha256(FIXTURE_COMPOSITION).hexdigest()
 WORK_PROMPT = (Path(__file__).resolve().parent.parent / "assets" / "compositions"
                / "core-stage1" / "prompts" / "work.md").read_bytes()
 WORK_PROMPT_DIGEST = hashlib.sha256(WORK_PROMPT).hexdigest()
+JUDGE_RULES_JSON = b'{"digest":"789eb4b2fbbf4f2e66cca21e4ccd257034863659c260f69a08ee72f7c8ca1057","version":1}'
+JUDGE_RULES_DIGEST = hashlib.sha256(JUDGE_RULES_JSON).hexdigest()
 # The golden `digest_expanded` of the built-in core-stage1@1 (design §10.3·§10.4:
 # `next()` interprets only a pinned expansion the kit reproduces, #224). A kit
 # whose expansion differs reads every fixture as `blocked(bundle_invalid)`;
@@ -135,6 +137,7 @@ def write_run(common: Path, run: str, records: list[dict]) -> Path:
         (bundle / "composition.yaml").write_bytes(FIXTURE_COMPOSITION)
         (bundle / "prompts").mkdir(mode=0o700)
         (bundle / "prompts" / "work.md").write_bytes(WORK_PROMPT)
+        (bundle / "af-judge-rules.json").write_bytes(JUDGE_RULES_JSON)
     return ledger
 
 
@@ -222,7 +225,10 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
             "treatment_digest": DIGEST,
             "subgraphs": {},
             "node_types": {},
-            "prompts": {"prompts/work.md": WORK_PROMPT_DIGEST},
+            "prompts": {
+                "prompts/work.md": WORK_PROMPT_DIGEST,
+                "af-judge-rules.json": JUDGE_RULES_DIGEST,
+            },
             "loader_format": "1",
             "source": None,
             "eval_status": "candidate",
