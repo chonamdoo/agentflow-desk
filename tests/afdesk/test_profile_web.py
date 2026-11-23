@@ -127,6 +127,7 @@ def _drive_to_verify(
     base: Path,
     *,
     app_tsx_override: str | None = None,
+    file_override: tuple[str, str] | None = None,
 ) -> tuple[harness.RunResult, dict, dict]:
     started = harness.start_run(ctx, spec_text=SPEC_TEXT, binary=ctx.binary)
     ws = Path(started.ws_path)
@@ -179,7 +180,11 @@ def _drive_to_verify(
     )
     assert c2.returncode == 0, c2.stdout + c2.stderr
 
-    if app_tsx_override is None:
+    if file_override is not None:
+        rel, content = file_override
+        (ws / rel).write_text(content, encoding="utf-8")
+        harness.run_git(ws, "add", "-f", "--", rel, ".agent-flow/spec.md")
+    elif app_tsx_override is None:
         note = ws / "WORK_NOTE.txt"
         note.write_text("ok\n", encoding="utf-8")
         harness.run_git(ws, "add", "-f", "--", "WORK_NOTE.txt", ".agent-flow/spec.md")
@@ -359,3 +364,49 @@ def test_e2e_enforced_blocks(tmp_path: Path):
         assert by_id["e2e"].get("mode", "enforce") == "enforce", by_id["e2e"]
         assert by_id["e2e"]["outcome"] == "fail", by_id["e2e"]
         assert summary["summary"]["observed"] == [], summary
+
+
+def test_worker_cannot_weaken_e2e(tmp_path: Path):
+    spec_rel = "e2e/app.spec.ts"
+    weakened_spec = (
+        'import { test } from "@playwright/test"\n'
+        'test("add item appears in list", async () => {\n'
+        "})\n"
+    )
+    ctx_test, _ = _setup_web_repo(tmp_path, subdir="weaken-test")
+    with harness.scope_root_ctx(
+        binary=ctx_test.binary, state_root=ctx_test.state_root, home=ctx_test.home, repo=ctx_test
+    ):
+        started, _, _ = _drive_to_verify(
+            ctx_test, tmp_path / "weaken-test", file_override=(spec_rel, weakened_spec)
+        )
+        integrity = [
+            r["payload"]
+            for r in harness.ledger_records(ctx_test.common, started.run_id)
+            if r["type"] == "evidence.integrity"
+        ]
+        assert integrity, "expected evidence.integrity record"
+        last = integrity[-1]
+        assert last["ok"] is False, last
+        assert spec_rel in last["flags"].get("runner_tampered", {}).get("paths", []), last
+
+    ctx_cfg, _ = _setup_web_repo(tmp_path, subdir="weaken-cfg")
+    tampered_cfg = (
+        (ctx_cfg.path / "playwright.config.ts").read_text(encoding="utf-8")
+        + '\nexport const disabled = true\n'
+    )
+    with harness.scope_root_ctx(
+        binary=ctx_cfg.binary, state_root=ctx_cfg.state_root, home=ctx_cfg.home, repo=ctx_cfg
+    ):
+        started_cfg, _, _ = _drive_to_verify(
+            ctx_cfg, tmp_path / "weaken-cfg", file_override=("playwright.config.ts", tampered_cfg)
+        )
+        integrity_cfg = [
+            r["payload"]
+            for r in harness.ledger_records(ctx_cfg.common, started_cfg.run_id)
+            if r["type"] == "evidence.integrity"
+        ]
+        assert integrity_cfg, "expected evidence.integrity record"
+        last_cfg = integrity_cfg[-1]
+        assert last_cfg["ok"] is False, last_cfg
+        assert "playwright.config.ts" in last_cfg["flags"].get("runner_tampered", {}).get("paths", []), last_cfg

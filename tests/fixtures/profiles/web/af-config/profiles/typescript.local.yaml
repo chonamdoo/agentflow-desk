@@ -30,3 +30,11 @@ test_config_paths:
   - "playwright.config.*"
   - "vite.config.*"
   - "tsconfig.json"
+judge_inputs:
+  - "package.json"
+  - "package-lock.json"
+  - "playwright.config.*"
+  - "vite.config.*"
+  - "tsconfig.json"
+  - "scripts/**"
+  - "e2e/**"
