@@ -17,7 +17,7 @@ import type { EventStore } from "../events/store";
 import type { McpHandler } from "../mcp/endpoint";
 import { ServiceError } from "../services/errors";
 import { type RunnerPort, type RunnerRouter, runnerPort } from "../services/runner-port";
-import { RunnerClient } from "./client";
+import { RunnerClient, type RunnerClientOptions } from "./client";
 import type { RunnerLaunchConfig, RunnerStartTimeouts } from "./launcher";
 import type { ExecLinkConfig } from "./transport-exec";
 
@@ -59,6 +59,7 @@ export interface RunnerHubOptions {
   onStatus?: () => void;
   /** Ephemeral stream data from any runner (terminal output, browser frames). */
   onStream?: (stream: RunnerStream) => void;
+  onHomeProcessEvent?: RunnerClientOptions["onProcessEvent"];
   /** A current runner connected and is configured; `runnerId` is its journal id. */
   onReady?: (runnerId: string) => void;
   drainTimeoutMs?: number;
@@ -163,6 +164,7 @@ export class RunnerHub implements RunnerRouter {
       requestTimeoutFloorMs: this.opts.requestTimeoutFloorMs,
       onStatus: () => this.opts.onStatus?.(),
       onStream: (stream) => this.opts.onStream?.(stream),
+      onProcessEvent: record.home ? this.opts.onHomeProcessEvent : undefined,
       onReady: (runnerId) => this.opts.onReady?.(runnerId),
       log: log && ((message) => log(record.home ? message : `[${spec.id}] ${message}`)),
     });

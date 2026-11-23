@@ -10,6 +10,7 @@ import {
   type RunnerCommandResult,
   RunnerCommandResults,
   type RunnerConnectionStatus,
+  type RunnerEvent,
   type RunnerEventMessage,
   type RunnerStream,
   RunnerToServerMessage,
@@ -66,6 +67,7 @@ export interface RunnerClientOptions {
   onStatus?: (status: RunnerConnectionStatus) => void;
   /** Ephemeral stream data (terminal output, browser frames). */
   onStream?: (stream: RunnerStream) => void;
+  onProcessEvent?: (event: Extract<RunnerEvent, { kind: "session.process" }>, ts: string) => void;
   log?: (message: string) => void;
   /**
    * How long to wait for a spawned runner's lock file. A live runner is waited for well past
@@ -590,17 +592,21 @@ export class RunnerClient {
   private onEvent(msg: RunnerEventMessage): void {
     const runnerId = this.runnerId;
     if (!runnerId) return;
+    let stored = false;
     if (msg.seq > this.lastAckedSeq) {
       try {
         const guard = this.guard;
-        const { refused } = ingestRunnerEvent(this.opts.db, this.opts.store, runnerId, msg, {
+        const result = ingestRunnerEvent(this.opts.db, this.opts.store, runnerId, msg, {
           recordId: this.opts.recordId,
           untrusted: !!guard,
           ownsPty: guard && ((ptyId) => guard.ownsPty(ptyId)),
         });
+        stored = result.stored;
         // Acked like any other, so the runner stops redelivering it, but never stored.
-        if (refused) {
-          this.opts.log?.(`runner: dropped event ${msg.seq} (${msg.event.kind}): ${refused}`);
+        if (result.refused) {
+          this.opts.log?.(
+            `runner: dropped event ${msg.seq} (${msg.event.kind}): ${result.refused}`,
+          );
         } else if (msg.event.kind === "pty.exited") {
           guard?.ptyExited(msg.event.ptyId);
         }
@@ -612,6 +618,13 @@ export class RunnerClient {
       this.lastAckedSeq = msg.seq;
     }
     this.send({ type: "ack", seq: msg.seq });
+    if (stored && msg.event.kind === "session.process") {
+      try {
+        this.opts.onProcessEvent?.(msg.event, msg.ts);
+      } catch (error) {
+        this.opts.log?.(`runner: failed to handle process event ${msg.seq}: ${String(error)}`);
+      }
+    }
   }
 
   /**
