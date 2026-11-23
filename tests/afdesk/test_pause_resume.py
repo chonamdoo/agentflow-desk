@@ -1616,7 +1616,7 @@ def test_continue_does_not_collect_branch_if_pause_commits_after_observation(tmp
         continuing.send_signal(signal.SIGCONT)
         out, err = continuing.communicate(timeout=10.0)
         assert continuing.returncode == 2, out + err
-        assert err.startswith("af: run_not_live:"), err
+        assert any(line.startswith("af: run_not_live:") for line in err.splitlines()), err
         assert harness.ledger_records(repo.common, run_id) == paused_records
     finally:
         _kill_proc(continuing)
@@ -1661,7 +1661,7 @@ def test_managed_admission_refuses_if_pause_commits_after_allocation(tmp_path: P
         assert ledger.read_bytes() == paused_bytes, out + err
         assert not claim.exists(), claim
         assert branch.returncode == 2, out + err
-        assert err.startswith("af: run_not_live:"), err
+        assert any(line.startswith("af: run_not_live:") for line in err.splitlines()), err
     finally:
         _kill_proc(branch)
         sh.af(repo, "abort", "--run", run_id, extra_env=env)

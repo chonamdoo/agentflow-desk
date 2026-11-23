@@ -1037,7 +1037,7 @@ pub fn run_observed<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, on_start, None, true)
+    run_inner::<_, ()>(command, limits, confine, on_start, None, true)
 }
 
 /// Grade A in-worker-leaf execution (CONTRACTS.md §4.3(3)): runs `command` in
@@ -1052,7 +1052,7 @@ pub fn run_observed_pgid_only<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, on_start, None, false)
+    run_inner::<_, ()>(command, limits, confine, on_start, None, false)
 }
 
 /// An identified child waiting before confinement and exec.
@@ -1088,6 +1088,18 @@ pub fn run_admitted<F>(
     limits: Limits,
     confine: F,
     admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_admitted_with_guard(command, limits, confine, admit)
+}
+
+pub(crate) fn run_admitted_with_guard<F, G>(
+    command: Command,
+    limits: Limits,
+    confine: F,
+    admit: Admission<'_, G>,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -1296,7 +1308,8 @@ where
     ))
 }
 
-type Admission<'a> = &'a mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send);
+pub(crate) type Admission<'a, G = ()> =
+    &'a mut (dyn FnMut(ProcessIdentity) -> io::Result<G> + Send);
 
 fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
     if channel.as_raw_fd() > libc::STDERR_FILENO {
@@ -1574,13 +1587,21 @@ fn child_wait_admit(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
     }
 }
 
-fn spawn_admitted(
+fn send_admission<G>(channel: &mut UnixStream, guard: G) -> io::Result<()> {
+    use std::io::Write;
+
+    let sent = channel.write_all(&[1]);
+    drop(guard);
+    sent
+}
+
+fn spawn_admitted<G>(
     mut command: Command,
     channel: UnixStream,
     boot_epoch: crate::epoch::BootEpoch,
-    admit: Admission<'_>,
+    admit: Admission<'_, G>,
 ) -> Result<std::process::Child, SpawnFailure> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     // Calling (main) thread runs `command.spawn()` so `PR_SET_PDEATHSIG` binds
     // to this long-lived thread, while the scoped thread runs the admission
     // handshake and callback (CONTRACTS.md §4.5, M0 K2 #1).
@@ -1606,7 +1627,7 @@ fn spawn_admitted(
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
                 }
                 callback_ran = true;
-                admit(ProcessIdentity {
+                let guard = admit(ProcessIdentity {
                     boot_epoch,
                     pid,
                     start_time,
@@ -1615,7 +1636,7 @@ fn spawn_admitted(
                 if interrupted() {
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
                 }
-                channel.write_all(&[1])
+                send_admission(&mut channel, guard)
             })();
             drop(channel);
             (callback_ran, res)
@@ -3123,12 +3144,12 @@ where
     })
 }
 
-fn run_inner<F>(
+fn run_inner<F, G>(
     mut command: Command,
     limits: Limits,
     mut confine: F,
     on_start: &mut dyn FnMut(u32, Option<u64>),
-    admit: Option<Admission<'_>>,
+    admit: Option<Admission<'_, G>>,
     use_subreaper: bool,
 ) -> io::Result<Outcome>
 where
@@ -3309,6 +3330,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_byte_is_sent_before_the_guard_is_dropped() {
+        use std::io::Read;
+
+        struct Guard(UnixStream);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut byte = [0];
+                self.0
+                    .read_exact(&mut byte)
+                    .expect("approval before unlock");
+                assert_eq!(byte, [1]);
+            }
+        }
+
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        child.set_nonblocking(true).unwrap();
+        send_admission(&mut parent, Guard(child)).unwrap();
+    }
 
     #[test]
     fn start_time_is_field_22_counted_after_the_command_name() {

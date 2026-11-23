@@ -849,7 +849,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     drop(lock);
     let mut admission_paused = false;
     supervise::interrupt_handlers(true);
-    let outcome = af_sandbox::execute_admitted(
+    let outcome = af_sandbox::execute_admitted_with_guard(
         backend,
         &profile,
         &[],
@@ -920,7 +920,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
             verify::append_held(&cx.dir, &lock, &cx.run, facts, &[])
                 .map_err(|e| io::Error::other(e.0))?;
             cx.dir.confirm_durable(&lock)?;
-            Ok(())
+            Ok(lock)
         },
     );
     supervise::interrupt_handlers(false);
