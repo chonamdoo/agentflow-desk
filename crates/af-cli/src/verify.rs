@@ -4733,21 +4733,75 @@ const SKIP_MARKERS: [&str; 6] = [
     "@skip",
 ];
 
-fn parse_name_status_z(status: &[u8], test_patterns: &[String]) -> (Vec<String>, Vec<String>) {
-    let fields: Vec<&[u8]> = status
-        .split(|b| *b == 0)
-        .filter(|f| !f.is_empty())
-        .collect();
+struct RawDiff {
+    entry: af_evidence::judge::DiffEntry,
+    raw_path: Vec<u8>,
+}
+
+fn parse_raw_diff_z(raw: &[u8]) -> Option<Vec<RawDiff>> {
+    let fields: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+    if !fields.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(fields.len() / 2);
+    for pair in fields.chunks_exact(2) {
+        let meta = std::str::from_utf8(pair[0]).ok()?.strip_prefix(':')?;
+        let mut cols = meta.split_ascii_whitespace();
+        let src_mode_str = cols.next()?;
+        let dst_mode_str = cols.next()?;
+        let _src_oid = cols.next()?;
+        let _dst_oid = cols.next()?;
+        let status_str = cols.next()?;
+        if cols.next().is_some() {
+            return None;
+        }
+        let status = match status_str.chars().next()? {
+            'A' => af_evidence::judge::EntryStatus::Added,
+            'M' => af_evidence::judge::EntryStatus::Modified,
+            'D' => af_evidence::judge::EntryStatus::Deleted,
+            'T' => af_evidence::judge::EntryStatus::TypeChanged,
+            _ => return None,
+        };
+        let base_mode =
+            if status == af_evidence::judge::EntryStatus::Added || src_mode_str == "000000" {
+                None
+            } else {
+                Some(af_evidence::judge::parse_git_mode(src_mode_str)?)
+            };
+        let head_mode =
+            if status == af_evidence::judge::EntryStatus::Deleted || dst_mode_str == "000000" {
+                None
+            } else {
+                Some(af_evidence::judge::parse_git_mode(dst_mode_str)?)
+            };
+        let raw_path = pair[1].to_vec();
+        let path = af_core::paths::encode(&raw_path);
+        out.push(RawDiff {
+            entry: af_evidence::judge::DiffEntry {
+                path,
+                status,
+                base_mode,
+                head_mode,
+            },
+            raw_path,
+        });
+    }
+    Some(out)
+}
+
+fn changed_and_deleted_from_raw(
+    entries: &[RawDiff],
+    test_patterns: &[String],
+) -> (Vec<String>, Vec<String>) {
     let mut raw_changed: Vec<&[u8]> = Vec::new();
     let mut raw_deleted: Vec<&[u8]> = Vec::new();
-    for pair in fields.chunks_exact(2) {
-        let kind = pair[0];
-        let path = pair[1];
-        let encoded = af_core::paths::encode(path);
-        if kind.starts_with(b"D") && af_evidence::glob::any(test_patterns, &encoded) {
-            raw_deleted.push(path);
+    for item in entries {
+        if item.entry.status == af_evidence::judge::EntryStatus::Deleted
+            && af_evidence::glob::any(test_patterns, &item.entry.path)
+        {
+            raw_deleted.push(&item.raw_path);
         }
-        raw_changed.push(path);
+        raw_changed.push(&item.raw_path);
     }
     raw_changed.sort_unstable();
     raw_changed.dedup();
@@ -4830,13 +4884,14 @@ fn integrity_fact(
     if tests.is_empty() {
         tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
     }
-    let status = cx
+    let raw = cx
         .ctl
         .observe(
             cx.leader,
             &[
                 "diff",
-                "--name-status",
+                "--raw",
+                "--full-index",
                 "-z",
                 "--no-renames",
                 "--no-ext-diff",
@@ -4846,7 +4901,8 @@ fn integrity_fact(
             ],
         )
         .ok()?;
-    let (changed, deleted) = parse_name_status_z(&status, &tests);
+    let raw_entries = parse_raw_diff_z(&raw)?;
+    let (changed, deleted) = changed_and_deleted_from_raw(&raw_entries, &tests);
     let diff = cx
         .ctl
         .observe(
@@ -7848,19 +7904,53 @@ mod integrity_path_tests {
 
     #[test]
     fn non_utf8_and_percent_paths_are_encoded_ordered_and_distinct() {
-        let mut status = Vec::new();
-        for entry in [
-            b"M\0.agent-flow/profiles/bad\xff.yaml\0".as_slice(),
-            b"M\0.agent-flow/profiles/bad\xfe.yaml\0".as_slice(),
-            b"M\0.agent-flow/profiles/a.yaml\0".as_slice(),
-            b"A\0.agent-flow/profiles/100%.yaml\0".as_slice(),
-            b"D\0tests/bad\xff.py\0".as_slice(),
-            b"D\0tests/bad\xfe.py\0".as_slice(),
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let zero = "0".repeat(40);
+        let mut raw = Vec::new();
+        for (meta, path) in [
+            (
+                format!(":100644 100644 {oid_a} {oid_b} M"),
+                b".agent-flow/profiles/bad\xff.yaml".as_slice(),
+            ),
+            (
+                format!(":100644 100644 {oid_a} {oid_b} M"),
+                b".agent-flow/profiles/bad\xfe.yaml".as_slice(),
+            ),
+            (
+                format!(":100644 100644 {oid_a} {oid_b} M"),
+                b".agent-flow/profiles/a.yaml".as_slice(),
+            ),
+            (
+                format!(":000000 100644 {zero} {oid_b} A"),
+                b".agent-flow/profiles/100%.yaml".as_slice(),
+            ),
+            (
+                format!(":100644 000000 {oid_a} {zero} D"),
+                b"tests/bad\xff.py".as_slice(),
+            ),
+            (
+                format!(":100644 000000 {oid_a} {zero} D"),
+                b"tests/bad\xfe.py".as_slice(),
+            ),
+            (
+                format!(":160000 160000 {oid_a} {oid_b} M"),
+                b"submod".as_slice(),
+            ),
         ] {
-            status.extend_from_slice(entry);
+            raw.extend_from_slice(meta.as_bytes());
+            raw.push(0);
+            raw.extend_from_slice(path);
+            raw.push(0);
         }
         let tests = vec!["tests/**".to_owned()];
-        let (changed, deleted) = parse_name_status_z(&status, &tests);
+        let parsed = parse_raw_diff_z(&raw).expect("valid raw diff");
+        assert_eq!(parsed.len(), 7);
+        assert_eq!(
+            parsed[6].entry.head_mode,
+            Some(af_evidence::judge::MODE_GITLINK)
+        );
+        let (changed, deleted) = changed_and_deleted_from_raw(&parsed, &tests);
         assert_eq!(
             changed,
             vec![
@@ -7868,6 +7958,7 @@ mod integrity_path_tests {
                 ".agent-flow/profiles/a.yaml",
                 ".agent-flow/profiles/bad%FE.yaml",
                 ".agent-flow/profiles/bad%FF.yaml",
+                "submod",
                 "tests/bad%FE.py",
                 "tests/bad%FF.py",
             ]
