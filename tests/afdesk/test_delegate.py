@@ -764,11 +764,13 @@ def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateSer
     af_bin = harness.default_af_bin()
     _state_root, _home, init_env = _delegate_env(tmp_path)
     root = _init_delegate(delegate_service, af_bin, init_env, tmp_path, tmp_path)
+    (matrix_bin,) = delegate_service.executables
+    matrix_seam_bin = delegate_service.executable(harness.seam_af_bin(), tmp_path / "matrix-seams")
     matrix = Path(__file__).with_name("matrix") / "test_matrix_run.py"
     env = {
         **init_env,
-        "AF_BIN": str(af_bin),
-        "AF_SEAM_BIN": str(harness.seam_af_bin()),
+        "AF_BIN": str(matrix_bin),
+        "AF_SEAM_BIN": str(matrix_seam_bin),
         "AF_MATRIX_DELEGATED_ROOT": str(root),
     }
     res, _unit = _run_login(
@@ -778,3 +780,4 @@ def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateSer
         timeout=1200,
     )
     _assert_ok(res)
+    delegate_service.claim()
