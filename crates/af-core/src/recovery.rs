@@ -179,7 +179,6 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
         // (`check_current_task`), so a stale generation a later allocation or a
         // SPEC revision replaced is never collected and never blocks the run.
         let state = crate::next::fold(records);
-        let mut exempt = false;
         let mut refused = false;
         let mut collectible = false;
         for r in records {
@@ -222,10 +221,6 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
                 if r.task.as_deref().is_some_and(|task| {
                     crate::next::replaced_and_cancelled(records, task, a.attempt)
                 }) {
-                    // The collector may close it as `task.unknown{cancelled}`, but `next()` reads
-                    // `TaskUnknown` only for a provider error, so that close moves nothing and the
-                    // generation is never collectible.
-                    exempt = true;
                     continue;
                 }
                 return true;
@@ -259,7 +254,7 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             refused |= receipts().any(|x| !x.collector_accepts());
             collectible |= receipts().any(|x| x.collector_accepts());
         }
-        return exempt && refused && !collectible;
+        return refused && !collectible;
     }
     let pending = records
         .iter()
