@@ -163,13 +163,16 @@ export function AddProjectDialog() {
             GitHub repos get issues, PRs and evidence. Local folders work too.
           </DialogDescription>
         </DialogHeader>
-        <ProjectSourcePicker
-          onCreated={(projectId) => {
-            setOpen(false);
-            // A new project's next step is a session: open its New session view.
-            void navigate({ to: "/projects/$projectId/new", params: { projectId } });
-          }}
-        />
+        {open ? (
+          <ProjectSourcePicker
+            onCreated={(projectId) => {
+              if (!useUiStore.getState().addProjectOpen) return;
+              setOpen(false);
+              // A new project's next step is a session: open its New session view.
+              void navigate({ to: "/projects/$projectId/new", params: { projectId } });
+            }}
+          />
+        ) : null}
         <DialogFooter className="hidden" />
       </DialogContent>
     </Dialog>

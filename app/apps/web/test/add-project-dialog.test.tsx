@@ -3,21 +3,25 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
+import { AddProjectDialog, ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects } from "@/lib/api/mock/fixtures/world";
 import { snapshotKey } from "@/lib/queries";
+import { useUiStore } from "@/stores/ui";
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), info: vi.fn(), success: vi.fn() } }));
+const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
 
 afterEach(() => {
+  act(() => useUiStore.getState().setAddProjectOpen(false));
   vi.useRealTimers();
   vi.clearAllMocks();
 });
 
 describe("ProjectSourcePicker", () => {
-  it.each(["folder", "clone", "late projection", "registration failure"] as const)(
+  it.each(["folder", "clone", "late projection", "closed dialog", "registration failure"] as const)(
     "reports AF registration independently of the project list (%s)",
     async (scenario) => {
       const mockClient = createMockClient();
@@ -74,7 +78,10 @@ describe("ProjectSourcePicker", () => {
         })),
         getSnapshot: vi.fn(async (): Promise<Snapshot> => {
           const elapsed = Date.now() - registeredAt;
-          if (scenario === "late projection" && elapsed < 22_000) {
+          if (
+            (scenario === "late projection" || scenario === "closed dialog") &&
+            elapsed < 22_000
+          ) {
             throw new Error("snapshot unavailable");
           }
           if (elapsed >= 6000) return projectedSnapshot;
@@ -99,10 +106,12 @@ describe("ProjectSourcePicker", () => {
       });
 
       const onCreated = vi.fn();
+      const showDialog = scenario === "late projection" || scenario === "closed dialog";
+      if (showDialog) useUiStore.getState().setAddProjectOpen(true);
       render(
         <ClientProvider client={client}>
           <QueryClientProvider client={queryClient}>
-            <ProjectSourcePicker onCreated={onCreated} />
+            {showDialog ? <AddProjectDialog /> : <ProjectSourcePicker onCreated={onCreated} />}
           </QueryClientProvider>
         </ClientProvider>,
       );
@@ -151,16 +160,25 @@ describe("ProjectSourcePicker", () => {
       expect(onCreated).not.toHaveBeenCalled();
       expect(toast.error).not.toHaveBeenCalled();
 
-      if (scenario === "late projection") {
+      if (showDialog) {
         await act(() => vi.advanceTimersByTimeAsync(15_000));
         expect((submitBtn as HTMLButtonElement).disabled).toBe(true);
-        expect(onCreated).not.toHaveBeenCalled();
+        expect(navigate).not.toHaveBeenCalled();
         expect(screen.getByRole("status").textContent).toMatch(/waiting/i);
+        if (scenario === "closed dialog") {
+          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        }
         await act(() => vi.advanceTimersByTimeAsync(5000));
-        expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id);
         await act(async () => queryClient.setQueryData(snapshotKey, { ...projectedSnapshot }));
-        expect(onCreated).toHaveBeenCalledExactlyOnceWith(createdProj.id);
-        expect((submitBtn as HTMLButtonElement).disabled).toBe(false);
+        if (scenario === "closed dialog") {
+          expect(navigate).not.toHaveBeenCalled();
+        } else {
+          expect(navigate).toHaveBeenCalledExactlyOnceWith({
+            to: "/projects/$projectId/new",
+            params: { projectId: createdProj.id },
+          });
+        }
+        expect(useUiStore.getState().addProjectOpen).toBe(false);
       } else {
         expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.projects).toEqual([sqliteProject]);
         await act(() => vi.advanceTimersByTimeAsync(1500));
