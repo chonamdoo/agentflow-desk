@@ -452,6 +452,14 @@ fn parse(args: &[String]) -> Option<Command> {
     }
 }
 
+fn required_relay_capability(verb: &str, args: &[String]) -> &'static str {
+    if verb == "start" || (verb == "status" && has_cli_flag(args, "--board")) {
+        "afdesk/2"
+    } else {
+        "afdesk/1"
+    }
+}
+
 /// Whether the origin hands `args` to the installed binary.
 fn relayable(args: &[String]) -> bool {
     if is_help_request(args) {
@@ -724,6 +732,19 @@ fn install(args: &[String]) -> Outcome {
         Ok(Parsed::Run(opts)) => opts,
         Err(e) => return Err((format!("install: {e}"), 2)),
     };
+    let cwd = cwd()?;
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(target) = af_install::target::resolve(
+        opts.root.as_deref(),
+        &cwd,
+        af_install::state_root::home(&env).as_deref().ok(),
+    ) {
+        let common = match &target {
+            af_install::target::Target::Leader { common, .. }
+            | af_install::target::Target::Linked { common, .. } => common,
+        };
+        registry::check_state_root_pin(common, "install", args)?;
+    }
     match af_install::self_installation() {
         Some(af_install::kitjson::Installed::Present(record))
             if af_install::launcher::running_installed(&record) =>
@@ -741,7 +762,6 @@ fn install(args: &[String]) -> Outcome {
         }
         None => {}
     }
-    let cwd = cwd()?;
     let exe =
         af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -753,8 +773,9 @@ fn install(args: &[String]) -> Outcome {
         bytes: &bytes,
         version: VERSION,
     };
-    let env = af_install::state_root::Env::from_process();
-    let outcome = inst::install(&opts, &cwd, &env, &origin);
+    let outcome = inst::install_with_pin_check(&opts, &cwd, &env, &origin, |common| {
+        registry::check_state_root_pin(common, "install", args).map(|_| ())
+    });
     let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
     if outcome.code == 0 {
         Ok((outcome.stdout, 0))
@@ -1180,9 +1201,12 @@ fn main() -> ExitCode {
         }
     }
 
+    let is_install = verb == "install"
+        || (verb == "run" && args.get(1).is_some_and(|arg| arg == "install"))
+        || is_dir_shorthand(&args);
     if verb != "project"
         && verb != "state-root"
-        && verb != "install"
+        && !is_install
         && verb != "uninstall"
         && !global_all
         && !is_help_request(&args)
@@ -1225,11 +1249,8 @@ fn main() -> ExitCode {
     if relayable(&args) {
         // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
         // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
-        let required_cap = (!seams::disabled("relay_capability")).then_some(if verb == "start" {
-            "afdesk/2"
-        } else {
-            "afdesk/1"
-        });
+        let required_cap = (!seams::disabled("relay_capability"))
+            .then_some(required_relay_capability(verb, &args));
         let relay = match std::env::current_dir() {
             Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
@@ -1483,6 +1504,83 @@ mod tests {
         let ts = now_rfc3339();
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn relay_capability_table_requires_afdesk_2_for_start_and_board() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            required_relay_capability("start", &words(&["start"])),
+            "afdesk/2"
+        );
+        assert_eq!(
+            required_relay_capability("status", &words(&["status", "--board"])),
+            "afdesk/2"
+        );
+        assert_eq!(
+            required_relay_capability("status", &words(&["status", "--run", ID, "--board"])),
+            "afdesk/2"
+        );
+        assert_eq!(
+            required_relay_capability("status", &words(&["status"])),
+            "afdesk/1"
+        );
+        assert_eq!(
+            required_relay_capability("continue", &words(&["continue"])),
+            "afdesk/1"
+        );
+
+        let root_raw =
+            std::env::temp_dir().join(format!("af-main-relay-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_raw);
+        std::fs::create_dir_all(root_raw.join(".git/objects")).unwrap();
+        std::fs::write(root_raw.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = std::fs::canonicalize(&root_raw).unwrap();
+        let common = root.join(".git");
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let binary = layout.binary();
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        let bytes = b"relay capability kit fixture";
+        std::fs::write(&binary, bytes).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let digest = af_core::ledger::sha256_hex(bytes);
+        let record = json!({
+            "schema": af_install::kitjson::SCHEMA,
+            "generation": 1,
+            "kit": {
+                "version": "test",
+                "target": "test",
+                "artifact_digest": digest,
+                "capabilities": ["afdesk/1"],
+            },
+            "root": {"leader": root, "common_dir": common},
+            "binary": {"path": binary, "sha256": digest},
+            "hooks": {},
+            "managed_hooks": {},
+            "host_registrations": {},
+        });
+        std::fs::write(layout.kit_json(), record.to_string()).unwrap();
+
+        let board_relay = af_install::relay_with_cap(
+            &root,
+            Some(required_relay_capability(
+                "status",
+                &words(&["status", "--board"]),
+            )),
+        );
+        assert!(matches!(
+            board_relay,
+            af_install::Relay::KitTooOld { ref required, .. } if required == "afdesk/2"
+        ));
+
+        let status_relay = af_install::relay_with_cap(
+            &root,
+            Some(required_relay_capability("status", &words(&["status"]))),
+        );
+        assert!(matches!(status_relay, af_install::Relay::Exec(..)));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

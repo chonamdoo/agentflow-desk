@@ -1101,6 +1101,8 @@ pub fn run(refresh: bool) -> Outcome {
         }));
     }
     residue_checks(&leader, &mut checks);
+    let (state_root_json, project_json) =
+        project_registration_checks(&leader, &common, &mut checks);
     let Some(record) = record else {
         checks.push(check(
             "kit.installed",
@@ -1124,7 +1126,15 @@ pub fn run(refresh: bool) -> Outcome {
             }
         };
         let (mut body, code) = body(false, hosts, checks);
-        attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+        attach_scope_fields(
+            &mut body,
+            &leader,
+            &common,
+            &cwd,
+            pending_cleanup,
+            state_root_json,
+            project_json,
+        );
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1170,8 +1180,105 @@ pub fn run(refresh: bool) -> Outcome {
         }
     };
     let (mut body, code) = body(true, hosts, checks);
-    attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
+    attach_scope_fields(
+        &mut body,
+        &leader,
+        &common,
+        &cwd,
+        pending_cleanup,
+        state_root_json,
+        project_json,
+    );
     Ok((line(&body), code))
+}
+
+fn project_registration_checks(
+    leader: &Path,
+    common: &Path,
+    checks: &mut Vec<Check>,
+) -> (Value, Value) {
+    let env = af_install::state_root::Env::unpinned_from_process();
+    let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
+        .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
+    project_registration_checks_with_active(leader, common, &active_sr, source, checks)
+}
+
+fn project_registration_checks_with_active(
+    leader: &Path,
+    common: &Path,
+    active_sr: &Path,
+    source: &str,
+    checks: &mut Vec<Check>,
+) -> (Value, Value) {
+    let proj_id = match crate::registry::project_id(common) {
+        Ok(id) => id,
+        Err(e) => {
+            checks.push(check(
+                "project.id",
+                Warning,
+                "project",
+                format!("cannot resolve project id: {e}"),
+                "af project add --rebind",
+            ));
+            String::new()
+        }
+    };
+    let (pj, pin_error) = match crate::registry::read_project_json(common) {
+        Ok(pj) => (pj, None),
+        Err((msg, _)) => {
+            checks.push(check(
+                "project.pin",
+                Warning,
+                "project.json",
+                msg.clone(),
+                "inspect <common>/agent-flow/project.json or run `af project add --rebind`",
+            ));
+            (None, Some(msg))
+        }
+    };
+    let (pinned_sr, mismatch) = if let Some(ref p) = pj {
+        let active_canon = fs::canonicalize(active_sr).unwrap_or_else(|_| active_sr.to_path_buf());
+        let pinned_canon = fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
+        (
+            Some(p.state_root.display().to_string()),
+            active_canon != pinned_canon,
+        )
+    } else {
+        (None, false)
+    };
+    let (registered_val, reg_error) = if let Some(err) = pin_error {
+        (Value::Null, Some(err))
+    } else if proj_id.is_empty() {
+        (Value::Null, Some("missing project id".to_owned()))
+    } else {
+        match crate::registry::pin_registered(leader, &proj_id, pj.as_ref()) {
+            Ok(registered) => (json!(registered), None),
+            Err((msg, _)) => {
+                checks.push(check(
+                    "global.control.ledger",
+                    Warning,
+                    "control.jsonl",
+                    msg.clone(),
+                    "inspect <state_root>/control.jsonl",
+                ));
+                (Value::Null, Some(msg))
+            }
+        }
+    };
+    let state_root_json = json!({
+        "resolved": active_sr.display().to_string(),
+        "source": source,
+        "pinned": pinned_sr,
+        "mismatch": mismatch,
+    });
+    let mut project_json = json!({
+        "id": proj_id,
+        "registered": registered_val,
+    });
+    if let Some(err) = reg_error {
+        project_json["error"] = json!(err);
+    }
+    (state_root_json, project_json)
 }
 
 fn attach_scope_fields(
@@ -1180,6 +1287,8 @@ fn attach_scope_fields(
     common: &Path,
     cwd: &Path,
     mut req_pending: Vec<Value>,
+    state_root_json: Value,
+    project_json: Value,
 ) {
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
@@ -1227,32 +1336,6 @@ fn attach_scope_fields(
         "grade_c_d",
         "managed_task",
     ]);
-    let env = af_install::state_root::Env::unpinned_from_process();
-    let (active_sr, source) = af_install::state_root::state_root_and_source(&env)
-        .unwrap_or_else(|_| (PathBuf::new(), "unknown"));
-    let pj = crate::registry::read_project_json(common).ok().flatten();
-    let (is_registered, pinned_sr, mismatch) = if let Some(ref p) = pj {
-        let active_canon = fs::canonicalize(&active_sr).unwrap_or(active_sr.clone());
-        let pinned_canon = fs::canonicalize(&p.state_root).unwrap_or(p.state_root.clone());
-        (
-            true,
-            Some(p.state_root.display().to_string()),
-            active_canon != pinned_canon,
-        )
-    } else {
-        (false, None, false)
-    };
-    let proj_id = crate::registry::project_id(common).unwrap_or_default();
-    let state_root_json = json!({
-        "resolved": active_sr.display().to_string(),
-        "source": source,
-        "pinned": pinned_sr,
-        "mismatch": mismatch,
-    });
-    let project_json = json!({
-        "id": proj_id,
-        "registered": is_registered,
-    });
     if let Some(doc) = body
         .as_object_mut()
         .and_then(|obj| obj.get_mut("doctor"))
@@ -1395,6 +1478,98 @@ mod tests {
             "af stack confirm --from-detect --select <profile>[:<root>]"
         );
         assert_eq!(stack_fix("multi_stack"), "af stack check");
+    }
+
+    #[test]
+    fn project_registration_checks_reflect_ledger_and_errors() {
+        let base_raw = std::env::temp_dir().join(format!("af-doc-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("s1")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let s1 = base.join("s1");
+        let id = crate::registry::project_id(&common).unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let genesis = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": "0".repeat(64),
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let added = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "project.added",
+            "prev_hash": genesis["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+        let removed = seal(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:02Z",
+            "type": "project.removed",
+            "prev_hash": added["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id, "state_root": s1}).to_string(),
+        )
+        .unwrap();
+        fs::write(s1.join("control.jsonl"), format!("{genesis}\n{added}\n")).unwrap();
+
+        let mut checks = Vec::new();
+        let (_, proj_active) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert_eq!(proj_active["registered"], true);
+        assert!(checks.is_empty(), "{checks:?}");
+
+        fs::write(
+            s1.join("control.jsonl"),
+            format!("{genesis}\n{added}\n{removed}\n"),
+        )
+        .unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_removed) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert_eq!(proj_removed["registered"], false);
+        assert!(checks.is_empty(), "{checks:?}");
+
+        fs::write(s1.join("control.jsonl"), "{corrupt").unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_corrupt_ledger) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert!(proj_corrupt_ledger["registered"].is_null());
+        assert!(proj_corrupt_ledger["error"].is_string());
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "global.control.ledger" && c.severity == Warning)
+        );
+
+        fs::write(common.join("agent-flow/project.json"), "{corrupt").unwrap();
+        let mut checks = Vec::new();
+        let (_, proj_corrupt_pin) =
+            project_registration_checks_with_active(&leader, &common, &s1, "env", &mut checks);
+        assert!(proj_corrupt_pin["registered"].is_null());
+        assert!(proj_corrupt_pin["error"].is_string());
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.id == "project.pin" && c.severity == Warning)
+        );
+
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

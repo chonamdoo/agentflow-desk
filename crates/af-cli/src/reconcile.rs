@@ -4777,6 +4777,101 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
     Ok(out)
 }
 
+fn reconcile_all_in_state_root(
+    sr: &Path,
+    current: Option<(&Path, &Path)>,
+    opts: &ReconcileArgs,
+    dl: Instant,
+) -> Outcome {
+    let mut all_done: Vec<String> = Vec::new();
+    let mut all_pending: Vec<Value> = Vec::new();
+    let mut unconverged_runs: Vec<String> = Vec::new();
+
+    let projects = match crate::registry::active_projects(sr) {
+        Ok(projects) => projects,
+        Err((error, _)) if current.is_some() => {
+            push_pending_item(
+                &mut all_pending,
+                "ledger_unreadable",
+                format!("global_control_ledger:{error}"),
+            );
+            Default::default()
+        }
+        Err(error) => return Err(error),
+    };
+    let mut seen = BTreeSet::new();
+
+    for proj in projects.values() {
+        match proj.registered_common(sr) {
+            Ok(Some(common)) => {
+                let Some(leader) = af_install::target::leader_of(&common) else {
+                    all_pending.push(json!({
+                        "project": proj.id,
+                        "what": "ledger_unreadable",
+                        "why": "unsupported_repository_layout",
+                    }));
+                    continue;
+                };
+                if !seen.insert(common.clone()) {
+                    continue;
+                }
+                reconcile_repo_internal(
+                    &leader,
+                    &common,
+                    opts,
+                    dl,
+                    &mut all_done,
+                    &mut all_pending,
+                    &mut unconverged_runs,
+                );
+            }
+            Ok(None) => {}
+            Err((error, _)) => {
+                all_pending.push(json!({
+                    "project": proj.id,
+                    "what": "ledger_unreadable",
+                    "why": format!("project:{error}"),
+                }));
+            }
+        }
+    }
+    if let Some((leader, common)) = current
+        && seen.insert(common.to_path_buf())
+    {
+        match crate::registry::check_state_root_pin(common, "reconcile", &[]) {
+            Ok(pinned) => {
+                if let Some(pinned) = pinned {
+                    af_install::state_root::pin_process_state_root(pinned);
+                }
+                reconcile_repo_internal(
+                    leader,
+                    common,
+                    opts,
+                    dl,
+                    &mut all_done,
+                    &mut all_pending,
+                    &mut unconverged_runs,
+                );
+            }
+            Err((error, _)) => push_pending_item(
+                &mut all_pending,
+                "ledger_unreadable",
+                format!("state_root_pin:{error}"),
+            ),
+        }
+    }
+
+    let converged = all_pending.is_empty();
+    let body = json!({
+        "run": "all",
+        "desired": "all",
+        "done": all_done,
+        "pending": all_pending,
+        "converged": converged,
+    });
+    Ok((line(&body), if converged { 0 } else { 4 }))
+}
+
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
 pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
     let opts = parse_args(args)?;
@@ -4798,86 +4893,13 @@ pub fn run_cmd(args: &[String], global_all: bool) -> Outcome {
         } else {
             caller_is_in_scope_fail_closed_without_repo()?;
         }
-        let mut all_done: Vec<String> = Vec::new();
-        let mut all_pending: Vec<Value> = Vec::new();
-        let mut unconverged_runs: Vec<String> = Vec::new();
-
         let env = af_install::state_root::Env::from_process();
         let sr = af_install::state_root::state_root(&env)
             .map_err(|e| (format!("state root: {e}"), 78))?;
-        let projects = match crate::registry::active_projects(&sr) {
-            Ok(projects) => projects,
-            Err((error, _)) if current.is_some() => {
-                all_pending.push(json!({"pending": ["global_control_ledger"], "error": error}));
-                Default::default()
-            }
-            Err(error) => return Err(error),
-        };
-        let mut seen = BTreeSet::new();
-
-        for proj in projects.values() {
-            match proj.registered_common(&sr) {
-                Ok(Some(common)) => {
-                    let Some(leader) = af_install::target::leader_of(&common) else {
-                        all_pending.push(json!({
-                            "project": proj.id,
-                            "error": "unsupported repository layout",
-                        }));
-                        continue;
-                    };
-                    if !seen.insert(common.clone()) {
-                        continue;
-                    }
-                    reconcile_repo_internal(
-                        &leader,
-                        &common,
-                        &opts,
-                        dl,
-                        &mut all_done,
-                        &mut all_pending,
-                        &mut unconverged_runs,
-                    );
-                }
-                Ok(None) => {}
-                Err((error, _)) => {
-                    all_pending.push(json!({
-                        "project": proj.id,
-                        "error": error,
-                    }));
-                }
-            }
-        }
-        if let Some(w) = current
-            && seen.insert(w.common.clone())
-        {
-            match crate::registry::check_state_root_pin(&w.common, "reconcile", &[]) {
-                Ok(pinned) => {
-                    if let Some(pinned) = pinned {
-                        af_install::state_root::pin_process_state_root(pinned);
-                    }
-                    reconcile_repo_internal(
-                        &w.leader,
-                        &w.common,
-                        &opts,
-                        dl,
-                        &mut all_done,
-                        &mut all_pending,
-                        &mut unconverged_runs,
-                    );
-                }
-                Err((error, _)) => all_pending.push(json!({"error": error})),
-            }
-        }
-
-        let converged = all_pending.is_empty();
-        let body = json!({
-            "run": "all",
-            "desired": "all",
-            "done": all_done,
-            "pending": all_pending,
-            "converged": converged,
-        });
-        return Ok((line(&body), if converged { 0 } else { 4 }));
+        let current_paths = current
+            .as_ref()
+            .map(|w| (w.leader.as_path(), w.common.as_path()));
+        return reconcile_all_in_state_root(&sr, current_paths, &opts, dl);
     }
 
     let w = lifecycle::here()?;
@@ -5096,41 +5118,19 @@ fn reconcile_repo_internal(
         }
     }
 
-    let runs_dir = common.join("agent-flow").join("runs");
-    let mut run_ids: Vec<String> = Vec::new();
-    let mut repo_unconverged_runs: Vec<String> = Vec::new();
-    match fs::read_dir(&runs_dir) {
-        Ok(entries) => {
-            for entry_res in entries {
-                match entry_res {
-                    Ok(e) => {
-                        if let Some(name) = e.file_name().to_str()
-                            && runsel::is_uuidv7(name)
-                        {
-                            run_ids.push(name.to_owned());
-                        }
-                    }
-                    Err(e) => {
-                        push_pending_for_run(
-                            all_pending,
-                            None,
-                            "ledger_unreadable",
-                            format!("runs_readdir:{e}"),
-                        );
-                    }
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let mut run_ids = match runsel::directory_ids(common) {
+        Ok(ids) => ids,
         Err(e) => {
             push_pending_for_run(
                 all_pending,
                 None,
                 "ledger_unreadable",
-                format!("runs_opendir:{e}"),
+                format!("runs_dir:{e}"),
             );
+            Vec::new()
         }
-    }
+    };
+    let mut repo_unconverged_runs: Vec<String> = Vec::new();
     run_ids.sort();
 
     for rid in &run_ids {
@@ -5870,5 +5870,104 @@ mod k5_reconcile_unit_tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_repo_reports_runs_symlink_errors_with_contract_fields() {
+        let root_raw =
+            std::env::temp_dir().join(format!("af-reconcile-runs-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_raw);
+        fs::create_dir_all(root_raw.join(".git/objects")).unwrap();
+        fs::write(root_raw.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::canonicalize(&root_raw).unwrap();
+        let common = root.join(".git");
+        let runtime = common.join("agent-flow");
+        fs::create_dir_all(&runtime).unwrap();
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let runs = runtime.join("runs");
+        let opts = ReconcileArgs {
+            run: None,
+            all: true,
+            end_workers: false,
+            timeout_secs: None,
+            rearm: false,
+            internal_run_guard: false,
+            internal_rearm_timer: false,
+            already_detached: false,
+            internal_guard_spawner: None,
+        };
+
+        for target in [&empty, &root.join("missing")] {
+            std::os::unix::fs::symlink(target, &runs).unwrap();
+            let mut done = Vec::new();
+            let mut pending = Vec::new();
+            let mut unconverged = Vec::new();
+            reconcile_repo_internal(
+                &root,
+                &common,
+                &opts,
+                Instant::now() + Duration::from_secs(5),
+                &mut done,
+                &mut pending,
+                &mut unconverged,
+            );
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            assert_eq!(pending[0]["what"], "ledger_unreadable");
+            assert!(
+                pending[0]["why"].as_str().unwrap().starts_with("runs_dir:"),
+                "{pending:?}"
+            );
+            fs::remove_file(&runs).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_all_reports_corrupt_global_ledger_with_contract_fields() {
+        let base_raw = std::env::temp_dir().join(format!(
+            "af-reconcile-corrupt-global-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("sr")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let sr = base.join("sr");
+        fs::write(sr.join("control.jsonl"), "{corrupt").unwrap();
+
+        let opts = ReconcileArgs {
+            run: None,
+            all: true,
+            end_workers: false,
+            timeout_secs: None,
+            rearm: false,
+            internal_run_guard: false,
+            internal_rearm_timer: false,
+            already_detached: false,
+            internal_guard_spawner: None,
+        };
+        let dl = Instant::now() + Duration::from_secs(5);
+        assert!(reconcile_all_in_state_root(&sr, None, &opts, dl).is_err());
+
+        let (text, code) =
+            reconcile_all_in_state_root(&sr, Some((&leader, &common)), &opts, dl).unwrap();
+        assert_eq!(code, 4);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["converged"], false);
+        let pending = body["pending"].as_array().unwrap();
+        assert!(
+            pending.iter().any(|item| {
+                item["what"] == "ledger_unreadable"
+                    && item["why"]
+                        .as_str()
+                        .is_some_and(|why| why.starts_with("global_control_ledger:"))
+            }),
+            "{pending:?}"
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 }

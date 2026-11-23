@@ -179,6 +179,37 @@ fn host_id_in(state_root: &Path) -> io::Result<String> {
     }
 }
 
+fn verify_claim_kit(common: &Path) -> Result<(), (String, u8)> {
+    let leader = af_install::target::leader_of(common).ok_or_else(|| {
+        (
+            format!("cannot resolve leader checkout for {}", common.display()),
+            2,
+        )
+    })?;
+    let layout = af_install::kitjson::Layout::new(&leader, common);
+    match af_install::kitjson::read(&layout) {
+        af_install::kitjson::Installed::Present(rec) => {
+            if let Err(why) = af_install::verified_kit_binary(&layout, &rec) {
+                return Err((format!("kit_damaged: repository kit is damaged: {why}"), 78));
+            }
+            if !rec.has_capability("afdesk/2") {
+                return Err((
+                    "kit_too_old: kit lacks required capability afdesk/2".to_string(),
+                    78,
+                ));
+            }
+            Ok(())
+        }
+        af_install::kitjson::Installed::Missing => Err((
+            "kit_missing: repository kit is not installed".to_string(),
+            78,
+        )),
+        af_install::kitjson::Installed::Damaged(why) => {
+            Err((format!("kit_damaged: repository kit is damaged: {why}"), 78))
+        }
+    }
+}
+
 pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
     let text = match command {
         HostCommand::Normalize(host) => {
@@ -241,27 +272,7 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             let cwd =
                 std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
             let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
-            let leader = af_install::target::leader_of(&common).unwrap_or_else(|| common.clone());
-            let layout = af_install::kitjson::Layout::new(&leader, &common);
-            match af_install::kitjson::read(&layout) {
-                af_install::kitjson::Installed::Present(rec) => {
-                    if !rec.has_capability("afdesk/2") {
-                        return Err((
-                            "kit_too_old: kit lacks required capability afdesk/2".to_string(),
-                            78,
-                        ));
-                    }
-                }
-                af_install::kitjson::Installed::Missing => {
-                    return Err((
-                        "kit_missing: repository kit is not installed".to_string(),
-                        78,
-                    ));
-                }
-                af_install::kitjson::Installed::Damaged(why) => {
-                    return Err((format!("kit_damaged: repository kit is damaged: {why}"), 78));
-                }
-            }
+            verify_claim_kit(&common)?;
 
             let target_host = match host {
                 Some(host) => host.clone(),
@@ -352,6 +363,77 @@ mod tests {
         for bad in ["0", "65", "09", "-9"] {
             assert_eq!(signal(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn verify_claim_kit_requires_verified_binary_and_afdesk_2() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_raw =
+            std::env::temp_dir().join(format!("af-host-claim-kit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_raw);
+        fs::create_dir_all(root_raw.join(".git/objects")).unwrap();
+        fs::write(root_raw.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::canonicalize(&root_raw).unwrap();
+        let common = root.join(".git");
+
+        let err_missing = verify_claim_kit(&common).unwrap_err();
+        assert_eq!(err_missing.1, 78);
+        assert!(err_missing.0.contains("kit_missing"), "{err_missing:?}");
+
+        let layout = af_install::kitjson::Layout::new(&root, &common);
+        let binary = layout.binary();
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        let bytes = b"installed kit fixture";
+        let digest = af_core::ledger::sha256_hex(bytes);
+        let write_kit = |caps: &[&str]| {
+            let record = json!({
+                "schema": af_install::kitjson::SCHEMA,
+                "generation": 1,
+                "kit": {
+                    "version": "test",
+                    "target": "test",
+                    "artifact_digest": digest,
+                    "capabilities": caps,
+                },
+                "root": {"leader": root, "common_dir": common},
+                "binary": {"path": binary, "sha256": digest},
+                "hooks": {},
+                "managed_hooks": {},
+                "host_registrations": {},
+            });
+            fs::write(layout.kit_json(), record.to_string()).unwrap();
+        };
+
+        write_kit(&["afdesk/1", "afdesk/2"]);
+        let err_absent_bin = verify_claim_kit(&common).unwrap_err();
+        assert_eq!(err_absent_bin.1, 78);
+        assert!(
+            err_absent_bin.0.contains("kit_damaged"),
+            "{err_absent_bin:?}"
+        );
+
+        fs::write(&binary, bytes).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        let err_non_exec = verify_claim_kit(&common).unwrap_err();
+        assert_eq!(err_non_exec.1, 78);
+        assert!(err_non_exec.0.contains("kit_damaged"), "{err_non_exec:?}");
+
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_claim_kit(&common).is_ok());
+
+        write_kit(&["afdesk/1"]);
+        let err_old = verify_claim_kit(&common).unwrap_err();
+        assert_eq!(err_old.1, 78);
+        assert!(err_old.0.contains("kit_too_old"), "{err_old:?}");
+
+        write_kit(&["afdesk/1", "afdesk/2"]);
+        fs::write(&binary, b"tampered kit bytes").unwrap();
+        let err_tampered = verify_claim_kit(&common).unwrap_err();
+        assert_eq!(err_tampered.1, 78);
+        assert!(err_tampered.0.contains("kit_damaged"), "{err_tampered:?}");
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

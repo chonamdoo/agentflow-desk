@@ -721,7 +721,7 @@ fn run_cleanup_ro(
                 pending.push("stale_files".to_owned());
             }
         }
-        "live" | "held" => {
+        "live" => {
             // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves and leftover
             // dead-aux verify/receipt residue (#167 M5, #189 #8, #9).
             if scope_view.frozen {
@@ -737,6 +737,31 @@ fn run_cleanup_ro(
             }
             if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
                 pending.push("verify_dir".to_owned());
+            }
+            if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
+                pending.push("promote".to_owned());
+            }
+            if run_has_stale_files(run_dir, timer_cap) {
+                pending.push("stale_files".to_owned());
+            }
+        }
+        "paused" | "held" => {
+            if scope_view.frozen {
+                pending.push("thaw".to_owned());
+            }
+            for leaf in &scope_view.leaves {
+                pending.push(format!("leaf:{}", leaf.name));
+            }
+            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+                pending.push("receipt".to_owned());
+            }
+            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok()
+                || run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
+            {
+                pending.push("verify_dir".to_owned());
+            }
+            if run_index_lock_exists(common, records) {
+                pending.push("index_lock".to_owned());
             }
             if !matches!(crate::leader_ff::has_pending_in_run_dir(run_dir), Ok(false)) {
                 pending.push("promote".to_owned());
@@ -1074,6 +1099,11 @@ pub fn build_board_for_repo(
         });
         run_card_states.insert(run_id.clone(), state);
 
+        let run_host = match analysis.origin.as_deref() {
+            Some(origin) => ctl_state.host_for_origin(origin),
+            None => req_meta.and_then(|req| req.host.as_deref()),
+        };
+
         if analysis.has_genesis && analysis.origin.is_none() {
             standalone_cards.push(json!({
                 "key": format!("run:{run_id}"),
@@ -1083,7 +1113,7 @@ pub fn build_board_for_repo(
                 "request_id": analysis.request_id,
                 "run": run_id,
                 "card_state": state,
-                "host": null,
+                "host": run_host,
             }));
         }
 
@@ -1099,10 +1129,6 @@ pub fn build_board_for_repo(
                     })
                 })
                 .collect();
-            let run_host = analysis
-                .origin
-                .as_deref()
-                .and_then(|origin| ctl_state.host_for_origin(origin));
             runs_json.push(json!({
                 "run": run_id,
                 "desired": analysis.desired,
@@ -1212,10 +1238,12 @@ pub fn build_board_for_repo(
         |hold| json!({"gen": hold.generation, "mode": hold.mode, "scope": "repo", "drained": true}),
     );
 
-    let repo_id = crate::registry::project_id(common).unwrap_or_default();
+    let repo_id = crate::registry::project_id(common)
+        .map_err(|e| (format!("status --board: project id: {e}"), 1))?;
     let abs_repo = std::fs::canonicalize(leader).unwrap_or_else(|_| leader.to_path_buf());
     let pj = crate::registry::read_project_json(common)?;
-    let is_registered = pj.is_some();
+    let is_registered = crate::registry::pin_registered(leader, &repo_id, pj.as_ref())
+        .map_err(|(msg, code)| (format!("status --board: {msg}"), code))?;
     let remembered_sr = pj
         .map(|p| p.state_root.display().to_string())
         .unwrap_or_else(|| {
@@ -1280,6 +1308,181 @@ mod tests {
             "{pending:?}"
         );
         fs::remove_dir_all(leader).unwrap();
+    }
+
+    #[test]
+    fn held_runs_report_live_leaves_and_index_lock() {
+        let base_raw =
+            std::env::temp_dir().join(format!("af-board-held-leaf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let run = "01a1dcbe-1912-7b48-862d-19996bdc1a78";
+        let dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(dir.join("scope")).unwrap();
+        fs::write(dir.join("verify.cleanup.pending"), []).unwrap();
+        let dead_receipt = json!({
+            "schema": 1,
+            "state": "admitted",
+            "run": run,
+            "leaf": "worker-2",
+            "role": "worker",
+            "task": "main",
+            "attempt": 1,
+            "supervisor": {"pid": 999999999u32, "start_time": 1u64},
+            "boot_id": "test-boot",
+            "created": 1u64
+        });
+        fs::write(dir.join("scope/worker-2.json"), dead_receipt.to_string()).unwrap();
+
+        let wt = base.join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let wt_entry = common.join("worktrees/wt");
+        fs::create_dir_all(&wt_entry).unwrap();
+        fs::write(
+            wt_entry.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_entry.display())).unwrap();
+        fs::write(wt_entry.join("index.lock"), []).unwrap();
+
+        let recs = vec![Record {
+            seq: 1,
+            ts: "2026-11-23T00:00:00Z".to_owned(),
+            kind: "ws.allocated".to_owned(),
+            task: None,
+            attempt: None,
+            actor: af_core::record::Actor {
+                kind: af_core::record::ActorKind::Controller,
+                host: None,
+                host_version: None,
+                session_id: None,
+                agent_id: None,
+                user: None,
+            },
+            payload: Payload::WsAllocated(af_core::record::WsAllocated {
+                ws: format!("int-{run}"),
+                kind: af_core::record::WsKind::Integration,
+                path: wt.to_string_lossy().into_owned(),
+                branch: "main".to_owned(),
+                base_oid: "0".repeat(40),
+                host_registrations: None,
+                skill_exports: None,
+                identity: None,
+            }),
+            hash: "0".repeat(64),
+        }];
+        let mut analysis = analyze_run_records(&dir, true, Some(&recs), None, None);
+        analysis.desired = "held";
+        let scope = RunScopeView {
+            frozen: false,
+            leaves: vec![LeafInfo {
+                name: "worker-1".to_owned(),
+                members: 1,
+                populated: true,
+                supervisor_alive: true,
+                owner_alive: true,
+            }],
+            scope_exists: true,
+            scope_error: false,
+            unscoped: false,
+            has_members: true,
+            state_root: None,
+        };
+        let (pending, _) = run_cleanup_ro(
+            &leader,
+            &common,
+            run,
+            &analysis,
+            &scope,
+            Some(&recs),
+            false,
+            Duration::from_millis(1),
+        );
+        assert!(
+            pending.iter().any(|item| item == "leaf:worker-1"),
+            "{pending:?}"
+        );
+        assert!(
+            pending.iter().any(|item| item == "index_lock"),
+            "{pending:?}"
+        );
+        assert!(
+            pending.iter().any(|item| item == "verify_dir"),
+            "{pending:?}"
+        );
+        assert!(pending.iter().any(|item| item == "receipt"), "{pending:?}");
+        assert!(!pending.iter().any(|item| item == "claim"), "{pending:?}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn board_registered_reflects_global_ledger_membership() {
+        let base_raw = std::env::temp_dir().join(format!("af-board-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_raw);
+        fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(base_raw.join("s1")).unwrap();
+        let base = fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let s1 = base.join("s1");
+        let id = crate::registry::project_id(&common).unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let genesis = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": af_core::ledger::GENESIS,
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let added = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "project.added",
+            "prev_hash": genesis["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+        let removed = seal(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:02Z",
+            "type": "project.removed",
+            "prev_hash": added["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id, "state_root": s1}).to_string(),
+        )
+        .unwrap();
+
+        fs::write(s1.join("control.jsonl"), format!("{genesis}\n{added}\n")).unwrap();
+        let active_board = build_board_for_repo(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(active_board["project"]["registered"], true);
+
+        fs::write(
+            s1.join("control.jsonl"),
+            format!("{genesis}\n{added}\n{removed}\n"),
+        )
+        .unwrap();
+        let removed_board = build_board_for_repo(&common, &leader, None, &json!({})).unwrap();
+        assert_eq!(removed_board["project"]["registered"], false);
+
+        fs::write(s1.join("control.jsonl"), "{corrupt").unwrap();
+        assert!(build_board_for_repo(&common, &leader, None, &json!({})).is_err());
+
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn base_live() -> CardStateInput {

@@ -201,23 +201,39 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
 
     added = af_at(s1, ["project", "add"])
     assert added.returncode == 0, added.stderr
+
+    interrupted_add = af_at(s2, ["project", "add", "--rebind"], {"AF_TEST_FAULT": "project.added:fail"})
+    assert interrupted_add.returncode == 1, interrupted_add.stdout + interrupted_add.stderr
+    assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
+    added_record = json.loads((s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert added_record["type"] == "project.added" and added_record["payload"]["id"] == project_id
+    s1_records = [json.loads(line) for line in (s1 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert not any(r["type"] == "project.removed" for r in s1_records)
+    assert json.loads(af_at(s2, ["project", "list"]).stdout)["projects"] == []
+    assert [p["id"] for p in json.loads(af_at(s1, ["project", "list"]).stdout)["projects"]] == [project_id]
+    board_s1 = af_at(s1, ["status", "--board"])
+    assert board_s1.returncode == 0, board_s1.stderr
+    assert json.loads(board_s1.stdout)["project"]["registered"] is True
+    doc_s1 = af_at(s1, ["doctor"])
+    assert doc_s1.returncode in (0, 1), doc_s1.stderr
+    assert json.loads(doc_s1.stdout)["doctor"]["project"]["registered"] is True
+
     interrupted = af_at(s2, ["project", "add", "--rebind"], {"AF_TEST_FAULT": "project.rebind.removed:kill"})
     assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
     assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
     removed_bytes = (s1 / "control.jsonl").read_bytes()
     removed_record = json.loads(removed_bytes.splitlines()[-1])
     assert removed_record["type"] == "project.removed" and removed_record["payload"]["id"] == project_id
-    assert not (s2 / "control.jsonl").exists()
-
-    interrupted = af_at(s2, ["project", "add", "--rebind"], {"AF_TEST_FAULT": "project.added:fail"})
-    assert interrupted.returncode == 1, interrupted.stdout + interrupted.stderr
-    assert (s1 / "control.jsonl").read_bytes() == removed_bytes
-    assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
-    added_record = json.loads((s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-    assert added_record["type"] == "project.added" and added_record["payload"]["id"] == project_id
-    unconfirmed = af_at(s2, ["project", "list"])
-    assert unconfirmed.returncode == 0, unconfirmed.stderr
-    assert json.loads(unconfirmed.stdout)["projects"] == []
+    added_records = [json.loads(line) for line in (s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r for r in added_records if r["type"] == "project.added"] == [added_record]
+    assert [p["id"] for p in json.loads(af_at(s2, ["project", "list"]).stdout)["projects"]] == [project_id]
+    assert json.loads(af_at(s1, ["project", "list"]).stdout)["projects"] == []
+    board_s1_after = af_at(s1, ["status", "--board"])
+    assert board_s1_after.returncode == 0, board_s1_after.stderr
+    assert json.loads(board_s1_after.stdout)["project"]["registered"] is False
+    doc_s1_after = af_at(s1, ["doctor"])
+    assert doc_s1_after.returncode in (0, 1), doc_s1_after.stderr
+    assert json.loads(doc_s1_after.stdout)["doctor"]["project"]["registered"] is False
 
     retried = af_at(s2, ["project", "add", "--rebind"])
     assert retried.returncode == 0, retried.stdout + retried.stderr
@@ -225,6 +241,12 @@ def test_project_rebind_retries_after_add_record(tmp_path: Path):
     assert (s1 / "control.jsonl").read_bytes() == removed_bytes
     added_records = [json.loads(line) for line in (s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r for r in added_records if r["type"] == "project.added"] == [added_record]
+    board_s2 = af_at(s2, ["status", "--board"])
+    assert board_s2.returncode == 0, board_s2.stderr
+    assert json.loads(board_s2.stdout)["project"]["registered"] is True
+    doc_s2 = af_at(s2, ["doctor"])
+    assert doc_s2.returncode in (0, 1), doc_s2.stderr
+    assert json.loads(doc_s2.stdout)["doctor"]["project"]["registered"] is True
 
     moved = tmp_path / "moved"
     repo.path.rename(moved)
@@ -267,6 +289,12 @@ def test_project_remove_retries_after_removal_record(tmp_path: Path):
     assert _read_project_json(repo.common)["id"] == project_id
     listed = harness.run_af_env(["project", "list"], cwd=home, state_root=state, home=home, binary=af)
     assert listed.returncode == 0 and json.loads(listed.stdout)["projects"] == [], listed.stderr
+    board_after_rm = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert board_after_rm.returncode == 0, board_after_rm.stderr
+    assert json.loads(board_after_rm.stdout)["project"]["registered"] is False
+    doc_after_rm = harness.run_af_env(["doctor"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert doc_after_rm.returncode in (0, 1), doc_after_rm.stderr
+    assert json.loads(doc_after_rm.stdout)["doctor"]["project"]["registered"] is False
 
     retried = harness.run_af_env(
         ["project", "remove", str(repo.path)], cwd=home, state_root=state, home=home, binary=af,
@@ -290,16 +318,78 @@ def test_remove_checks_busy_after_interrupted_rebind(tmp_path: Path):
     )
     assert interrupted.returncode == -signal.SIGKILL, interrupted.stdout + interrupted.stderr
 
-    removed = harness.run_af_env(
-        ["project", "remove", project_id], cwd=home, state_root=s1, home=home, binary=af,
-    )
-    assert removed.returncode == 2, removed.stdout + removed.stderr
-    assert "project_busy" in removed.stderr
+    for sr in (s1, s2):
+        removed = harness.run_af_env(
+            ["project", "remove", project_id], cwd=home, state_root=sr, home=home, binary=af,
+        )
+        assert removed.returncode == 2, removed.stdout + removed.stderr
+        assert "project_busy" in removed.stderr
     assert _read_project_json(repo.common)["state_root"] == str(s1.resolve())
     aborted = harness.run_af_env(
         ["abort", "--run", run.run_id], cwd=repo.path, state_root=s1, home=home, binary=af,
     )
     assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+
+
+def test_rebind_interrupt_keeps_active_run_discoverable_by_reconcile_all(tmp_path: Path):
+    af = harness.seam_af_bin()
+    s1, s2 = tmp_path / "state1", tmp_path / "state2"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=s1, home=home)
+    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af)
+    disable_env = {"AF_TEST_DISABLE": "guard,sup_watch,timer,sweep"}
+
+    req1 = _req_id()
+    run1 = harness.start_run(repo, request_id=req1, binary=af, state_root=s1, home=home, env=disable_env)
+    assert run1.run_id is not None
+    aborted1 = harness.run_af_env(
+        ["abort", "--request", req1],
+        cwd=repo.path,
+        state_root=s1,
+        home=home,
+        binary=af,
+        env={**disable_env, "AF_TEST_FAULT": "abort.intent_written:kill"},
+    )
+    assert aborted1.returncode == -signal.SIGKILL, aborted1.stderr
+
+    interrupted_add = harness.run_af_env(
+        ["project", "add", "--rebind"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+        env={"AF_TEST_FAULT": "project.added:fail"},
+    )
+    assert interrupted_add.returncode == 1, interrupted_add.stderr
+    rec_s1 = harness.run_af_env(["reconcile", "--all"], cwd=home, state_root=s1, home=home, binary=af)
+    assert rec_s1.returncode == 0, rec_s1.stdout + rec_s1.stderr
+    assert any(r["type"] == "run.aborted" for r in harness.ledger_records(repo.common, run1.run_id))
+
+    req2 = _req_id()
+    run2 = harness.start_run(repo, request_id=req2, binary=af, state_root=s1, home=home, env=disable_env)
+    assert run2.run_id is not None
+    aborted2 = harness.run_af_env(
+        ["abort", "--request", req2],
+        cwd=repo.path,
+        state_root=s1,
+        home=home,
+        binary=af,
+        env={**disable_env, "AF_TEST_FAULT": "abort.intent_written:kill"},
+    )
+    assert aborted2.returncode == -signal.SIGKILL, aborted2.stderr
+
+    interrupted_rm = harness.run_af_env(
+        ["project", "add", "--rebind"],
+        cwd=repo.path,
+        state_root=s2,
+        home=home,
+        binary=af,
+        env={"AF_TEST_FAULT": "project.rebind.removed:kill"},
+    )
+    assert interrupted_rm.returncode == -signal.SIGKILL, interrupted_rm.stderr
+    rec_s2 = harness.run_af_env(["reconcile", "--all"], cwd=home, state_root=s2, home=home, binary=af)
+    assert rec_s2.returncode == 0, rec_s2.stdout + rec_s2.stderr
+    assert any(r["type"] == "run.aborted" for r in harness.ledger_records(repo.common, run2.run_id))
 
 
 def test_auto_register_on_first_start(tmp_path: Path):
@@ -619,12 +709,17 @@ def test_project_selectors_and_uninstall_respect_state_root_pin(tmp_path: Path):
         (["uninstall", "--root", str(repo.path), "--purge-state", "--apply"], home),
         (["--project", " repo ", "uninstall", "--purge-state", "--apply"], tmp_path),
         (["--project", project_id, "uninstall", "--purge-state", "--apply"], repo.path),
+        (["install", "--ci"], repo.path),
+        (["install", "--root", str(repo.path), "--ci"], home),
+        (["--project", " repo ", "install", "--ci"], tmp_path),
+        (["--project", project_id, "install", "--ci"], repo.path),
     ):
         result = harness.run_af_env(args, cwd=cwd, state_root=s2, home=home, binary=af)
         assert result.returncode == 78, result.stdout + result.stderr
         assert "state_root_mismatch" in result.stderr
         assert str(s1.resolve()) in result.stderr and str(s2.resolve()) in result.stderr
     assert not (s2 / "archive").exists()
+    assert not (repo.common / "agent-flow" / "kit" / "kit.json").exists()
 
 
 def test_state_root_pin(tmp_path: Path):
@@ -706,9 +801,13 @@ def test_state_root_pin(tmp_path: Path):
             assert held.returncode == 0, held.stdout + held.stderr
             held_board = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=s2, home=home, binary=af)
             assert held_board.returncode == 0, held_board.stderr
-            assert json.loads(held_board.stdout)["control"]["hold"] == {
+            held_data = json.loads(held_board.stdout)
+            assert held_data["control"]["hold"] == {
                 "gen": 1, "mode": "pause", "scope": "repo", "drained": True,
             }
+            held_row = next(row for row in held_data["runs"] if row["run"] == r.run_id)
+            assert held_row["desired"] == "held"
+            assert any(item.startswith("leaf:") for item in held_row["cleanup"]["pending"]), held_row
 
             held_exec = harness.run_af_env(
                 ["scope", "exec", "--run", r.run_id, "--role", "worker", "--attempt", "1", "--", "true"],
@@ -1347,3 +1446,67 @@ def test_path_env_pinned_to_run(tmp_path: Path):
         assert res_exec2.returncode == 0, res_exec2.stderr
         expected_p2 = f"{af.resolve().parent}:{p2}"
         assert res_exec2.stdout == expected_p2, f"worker PATH was {res_exec2.stdout!r}, expected {expected_p2!r}"
+
+
+def test_originless_request_preserves_host(tmp_path: Path):
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+    harness.run_af_env(["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af)
+    project_id = _repo_id(repo.common)
+
+    req_id = _req_id()
+    started = harness.run_af_env(
+        ["start", "--request-id", req_id, "--host", "desktop-originless", "--composition", "core-stage1"],
+        cwd=repo.path,
+        state_root=state,
+        home=home,
+        binary=af,
+    )
+    assert started.returncode == 0, started.stdout + started.stderr
+    run_id = json.loads(started.stdout.splitlines()[0])["run"]
+
+    single_res = harness.run_af_env(["status", "--board"], cwd=repo.path, state_root=state, home=home, binary=af)
+    assert single_res.returncode == 0, single_res.stderr
+    single_board = json.loads(single_res.stdout)
+
+    all_res = harness.run_af_env(["status", "--all", "--board"], cwd=home, state_root=state, home=home, binary=af)
+    assert all_res.returncode == 0, all_res.stderr
+    all_board = next(p["board"] for p in json.loads(all_res.stdout)["projects"] if p["id"] == project_id)
+
+    for board in (single_board, all_board):
+        run_row = next(r for r in board["runs"] if r["run"] == run_id)
+        assert run_row["origin"] is None
+        assert run_row["host"] == "desktop-originless"
+        card = next(c for c in board["cards"] if c["key"] == f"run:{run_id}")
+        assert card["origin"] is None
+        assert card["run"] == run_id
+        assert card["host"] == "desktop-originless"
+
+
+def test_manual_registry_records_caller_principal(tmp_path: Path):
+    af = harness.default_af_bin()
+    s1 = tmp_path / "state1"
+    s2 = tmp_path / "state2"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=s1, home=home, install=False)
+    project_id = _repo_id(repo.common)
+
+    ci_env = {"AF_HUMAN_SURFACE": None, "CI": "1"}
+    human_env = {"AF_HUMAN_SURFACE": "1"}
+
+    assert harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s1, home=home, binary=af, env=ci_env).returncode == 0
+    assert harness.run_af_env(["project", "add", "--rebind"], cwd=repo.path, state_root=s2, home=home, binary=af, env=ci_env).returncode == 0
+    assert harness.run_af_env(["project", "remove", project_id], cwd=home, state_root=s2, home=home, binary=af, env=ci_env).returncode == 0
+
+    s1_records = [json.loads(line) for line in (s1 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
+    s2_records = [json.loads(line) for line in (s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["payload"]["by"] for r in s1_records if r["type"] in ("project.added", "project.removed")] == ["ci", "ci"]
+    assert [r["payload"]["by"] for r in s2_records if r["type"] in ("project.added", "project.removed")] == ["ci", "ci"]
+
+    assert harness.run_af_env(["project", "add"], cwd=repo.path, state_root=s2, home=home, binary=af, env=human_env).returncode == 0
+    assert harness.run_af_env(["project", "remove", project_id], cwd=home, state_root=s2, home=home, binary=af, env=human_env).returncode == 0
+
+    s2_after = [json.loads(line) for line in (s2 / "control.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["payload"]["by"] for r in s2_after if r["type"] in ("project.added", "project.removed")] == ["ci", "ci", "human", "human"]

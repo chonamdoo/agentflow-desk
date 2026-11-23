@@ -44,11 +44,35 @@ impl RegisteredProject {
         state_root: &Path,
     ) -> Result<Option<PathBuf>, (String, u8)> {
         let common = self.common_dir()?;
-        let pin = read_project_json(&common)?;
-        Ok(pin
-            .filter(|pin| pin.id == self.id && same_state_root(&pin.state_root, state_root))
-            .map(|_| common))
+        let Some(pin) = read_project_json(&common)? else {
+            return Ok(None);
+        };
+        if pin.id == self.id && same_state_root(&pin.state_root, state_root) {
+            return Ok(Some(common));
+        }
+        if !active_projects(&pin.state_root)?.contains_key(&pin.id) {
+            return Ok(Some(common));
+        }
+        Ok(None)
     }
+}
+
+pub(crate) fn pin_registered(
+    leader: &Path,
+    repo_id: &str,
+    pin: Option<&ProjectJson>,
+) -> Result<bool, (String, u8)> {
+    let Some(pin) = pin else {
+        return Ok(false);
+    };
+    if pin.id != repo_id {
+        return Ok(false);
+    }
+    let projects = active_projects(&pin.state_root)?;
+    let Some(project) = projects.get(&pin.id) else {
+        return Ok(false);
+    };
+    Ok(canonical_or_original(&project.path) == canonical_or_original(leader))
 }
 
 pub fn project_id(common: &Path) -> io::Result<String> {
@@ -169,7 +193,27 @@ pub struct GlobalLedgerValidation {
     pub changes: Vec<RegistryChange>,
     pub last_seq: u64,
     last_hash: String,
+    hashes: Vec<String>,
     bytes: Vec<u8>,
+}
+
+impl GlobalLedgerValidation {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn genesis_hash(&self) -> Option<&str> {
+        self.hashes.first().map(String::as_str)
+    }
+
+    pub(crate) fn hash_at(&self, seq: u64) -> Option<&str> {
+        let index = usize::try_from(seq.checked_sub(1)?).ok()?;
+        self.hashes.get(index).map(String::as_str)
+    }
+
+    pub(crate) fn tail_hash(&self) -> &str {
+        &self.last_hash
+    }
 }
 
 pub struct RegistryChange {
@@ -220,6 +264,7 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
     let mut changes = Vec::new();
     let mut last_seq = 0;
     let mut last_hash = String::new();
+    let mut hashes = Vec::new();
 
     for (idx, raw_line) in body.split('\n').enumerate() {
         let lineno = idx + 1;
@@ -301,6 +346,7 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
         expected_prev = hash.to_owned();
         last_seq = seq;
         last_hash = hash.to_owned();
+        hashes.push(last_hash.clone());
 
         let rec_type = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
             (
@@ -425,6 +471,7 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
         changes,
         last_seq,
         last_hash,
+        hashes,
         bytes,
     })
 }
@@ -643,21 +690,18 @@ pub fn project_add(path_arg: Option<&str>, rebind: bool) -> Outcome {
         Some(project) if !rebind => return Err(project_moved(project)),
         Some(_) => true,
     };
+    let by = crate::principal::derive().kind();
+    if added {
+        append_global_record(&sr, "project.added", registry_payload(&id, &leader, by))?;
+        crate::seams::fault("project.added")?;
+    }
     if let Some((pin, previous)) = previous_pin.zip(previous) {
         append_global_record(
             &pin.state_root,
             "project.removed",
-            registry_payload(&previous.id, &previous.path, "human"),
+            registry_payload(&previous.id, &previous.path, by),
         )?;
         crate::seams::fault("project.rebind.removed")?;
-    }
-    if added {
-        append_global_record(
-            &sr,
-            "project.added",
-            registry_payload(&id, &leader, "human"),
-        )?;
-        crate::seams::fault("project.added")?;
     }
     for root in &roots {
         sync_global_directory(root)?;
@@ -914,10 +958,11 @@ pub fn project_remove(target: &str) -> Outcome {
     }
 
     if active.is_some() {
+        let by = crate::principal::derive().kind();
         append_global_record(
             &sr,
             "project.removed",
-            registry_payload(&proj.id, &proj.path, "human"),
+            registry_payload(&proj.id, &proj.path, by),
         )?;
         crate::seams::fault("project.removed")?;
     }
