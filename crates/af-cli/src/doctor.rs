@@ -1703,7 +1703,10 @@ fn attach_scope_fields(
         ),
     > = BTreeMap::new();
     let mut other_entries = Vec::new();
-    for entry in pending_run_cleanup_entries(leader, common) {
+    for entry in pending_run_cleanup_entries(leader, common)
+        .into_iter()
+        .chain(crate::roles::pending_role_cleanup_entries())
+    {
         if let Some(rid) = entry["run"].as_str() {
             let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
             if let Some(arr) = entry["pending"].as_array() {

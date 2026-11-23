@@ -5925,6 +5925,98 @@ fn no_start_scope(message: String) -> Refusal {
     }
 }
 
+fn latest_origin_cancelled_or_aborted(
+    common: &Path,
+    ctl_state: &crate::control::ControlState,
+    origin: &str,
+    exclude_req: Option<&str>,
+    exclude_run: Option<&str>,
+) -> Option<(String, bool)> {
+    let mut latest: Option<(String, bool)> = None;
+    let mut consider = |run_id: String, cancelled_or_aborted: bool| {
+        let replace = match &latest {
+            None => true,
+            Some((prev_run, prev_bad)) => {
+                run_id > *prev_run || (run_id == *prev_run && cancelled_or_aborted && !prev_bad)
+            }
+        };
+        if replace {
+            latest = Some((run_id, cancelled_or_aborted));
+        }
+    };
+
+    for req_id in &ctl_state.request_order {
+        let Some(req) = ctl_state.requests_by_id.get(req_id) else {
+            continue;
+        };
+        if req.origin != origin
+            || exclude_req == Some(req.request_id.as_str())
+            || exclude_run == Some(req.run.as_str())
+        {
+            continue;
+        }
+        let cancelled = ctl_state.cancellation(&req.request_id).is_some();
+        let aborted = (crate::control::ledger_exists(common, &req.run)
+            && crate::control::run_desired(common, &req.run) == "aborted")
+            || crate::scope::read_abort_intent(common, &req.run).is_ok_and(|i| i.is_some());
+        consider(req.run.clone(), cancelled || aborted);
+    }
+
+    let runs_dir = common.join("agent-flow").join("runs");
+    if let Ok(entries) = std::fs::read_dir(runs_dir) {
+        for entry in entries.flatten() {
+            let rid = entry.file_name().to_string_lossy().into_owned();
+            if exclude_run == Some(rid.as_str())
+                || !crate::runsel::is_uuidv7(&rid)
+                || !crate::control::ledger_exists(common, &rid)
+            {
+                continue;
+            }
+            let (run_origin, _) = crate::control::run_created_meta(common, &rid);
+            if run_origin.as_deref() == Some(origin) {
+                let aborted = crate::control::run_desired(common, &rid) == "aborted"
+                    || crate::scope::read_abort_intent(common, &rid).is_ok_and(|i| i.is_some());
+                consider(rid, aborted);
+            }
+        }
+    }
+
+    latest
+}
+
+fn pm_cancelled_origin_needs_human(
+    common: &Path,
+    ctl_state: &crate::control::ControlState,
+    origin: &str,
+    exclude_req: Option<&str>,
+    exclude_run: Option<&str>,
+) -> R<()> {
+    let is_pm = match crate::principal::caller_role_from_cgroup() {
+        Ok(Some((role, _, _))) => role == "pm",
+        Ok(None) => false,
+        Err(e) => {
+            return Err(refuse(
+                "needs_human",
+                format!("cannot confirm caller role from /proc/self/cgroup: {e}"),
+            ));
+        }
+    };
+    if !is_pm {
+        return Ok(());
+    }
+    if let Some((run_id, true)) =
+        latest_origin_cancelled_or_aborted(common, ctl_state, origin, exclude_req, exclude_run)
+    {
+        return Err(refuse(
+            "needs_human",
+            format!(
+                "origin {origin} latest run/request ({run_id}) was cancelled or aborted; human approval needed"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn legacy_start_root_may_be_delegated(root: &Path) -> bool {
     root.parent()
         .and_then(Path::file_name)
@@ -6139,6 +6231,13 @@ fn prepare_request(
 
     // Step 4: origin conflict check (single pending request / single non-terminal run per origin).
     if let Some(origin) = &opts.origin {
+        pm_cancelled_origin_needs_human(
+            &ctx.common,
+            &ctl_state,
+            origin,
+            opts.request_id.as_deref(),
+            None,
+        )?;
         if let Some(latest) = ctl_state.latest_request_for_origin(origin)
             && opts.request_id.as_deref() != Some(latest.request_id.as_str())
         {
@@ -6742,14 +6841,16 @@ fn write_journaled(
         crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
         crate::control::LedgerState::Absent => {}
     }
-    if let Some(origin) = &plan.origin
-        && !crate::seams::disabled("origin_single_run")
-        && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
-    {
-        return Err(refuse(
-            "conflict_state",
-            format!("origin {origin} already has a non-terminal run"),
-        ));
+    if let Some(origin) = &plan.origin {
+        pm_cancelled_origin_needs_human(common, &ctl_state, origin, None, Some(&plan.run))?;
+        if !crate::seams::disabled("origin_single_run")
+            && crate::control::has_live_run_for_origin(common, &ctl_state, origin, Some(&plan.run))
+        {
+            return Err(refuse(
+                "conflict_state",
+                format!("origin {origin} already has a non-terminal run"),
+            ));
+        }
     }
     let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
     if has_ctl || !crate::seams::disabled("start_common_checks") {
@@ -9358,5 +9459,80 @@ mod tests {
         assert_eq!(err.code, "composition_conflicts_team_pin");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn latest_origin_cancelled_or_aborted_sees_untracked_aborted_runs_and_tombstones() {
+        let tmp = std::env::temp_dir().join(format!("af-k21-origin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let r1 = "0194b8c0-0001-7000-8000-000000000001";
+        let r2 = "0194b8c0-0002-7000-8000-000000000002";
+        let run1_dir = tmp.join("agent-flow").join("runs").join(r1);
+        fs::create_dir_all(&run1_dir).expect("mkdir run1");
+        let mk_genesis = |run: &str| {
+            serde_json::json!({
+                "schema": 1,
+                "run": run,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": {"kind": "human"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": "2.0.0-alpha.0",
+                    "render_format": "1",
+                    "pricing_digest": "0".repeat(64),
+                    "prompt_protocol_digest": "0".repeat(64),
+                    "providers": [],
+                    "host_compat": {"host": "claude", "registered": false, "roles": []},
+                    "enforcement": "none",
+                    "integration_base_oid": "0".repeat(40),
+                    "cost": {"coverage": "controller_spawned_only"},
+                    "origin": "orig-abort"
+                }
+            })
+        };
+        let gen1 = af_core::ledger::seal_genesis(
+            r1,
+            mk_genesis(r1).as_object().expect("genesis1").clone(),
+        )
+        .expect("seal r1");
+        let abort_rec = serde_json::json!({
+            "schema": 1,
+            "run": r1,
+            "ts": "2026-01-01T00:00:01Z",
+            "actor": {"kind": "human"},
+            "type": "run.aborted",
+            "payload": {
+                "cause": "user",
+                "authorized_by": {"kind": "human", "channel": "chat"},
+                "recorded_by": {"kind": "controller"}
+            }
+        });
+        let rec1 =
+            af_core::ledger::seal_next(&gen1, r1, abort_rec.as_object().expect("abort").clone())
+                .expect("seal abort");
+        let mut ledger1 = gen1;
+        ledger1.extend_from_slice(&rec1);
+        fs::write(run1_dir.join("ledger.jsonl"), ledger1).expect("write ledger1");
+
+        let ctl_empty = crate::control::ControlState::default();
+        assert_eq!(
+            latest_origin_cancelled_or_aborted(&tmp, &ctl_empty, "orig-abort", None, None),
+            Some((r1.to_owned(), true))
+        );
+
+        let run2_dir = tmp.join("agent-flow").join("runs").join(r2);
+        fs::create_dir_all(&run2_dir).expect("mkdir run2");
+        let gen2 = af_core::ledger::seal_genesis(
+            r2,
+            mk_genesis(r2).as_object().expect("genesis2").clone(),
+        )
+        .expect("seal r2");
+        fs::write(run2_dir.join("ledger.jsonl"), gen2).expect("write ledger2");
+        assert_eq!(
+            latest_origin_cancelled_or_aborted(&tmp, &ctl_empty, "orig-abort", None, None),
+            Some((r2.to_owned(), false))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

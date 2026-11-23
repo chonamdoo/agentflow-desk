@@ -2036,6 +2036,7 @@ fn project_board_with_self<'a>(
         "runs": runs_json,
         "requests": requests_json,
         "cards": cards,
+        "roles": crate::roles::board_roles_for_repo_ro(common),
         "prs": prs,
         "scope": scope_top,
         "control": {
