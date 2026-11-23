@@ -14,7 +14,7 @@ export interface AfBoardKit {
   version: string | null;
   digest: string | null;
   capabilities: string[];
-  differs_from_machine: boolean;
+  differs_from_machine: boolean | null;
 }
 
 export interface AfBoardLeaf {

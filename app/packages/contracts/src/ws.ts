@@ -52,7 +52,7 @@ export const AfBoardKitSchema = z.object({
   version: z.string().nullable(),
   digest: z.string().nullable().optional(),
   capabilities: z.array(z.string()).default([]),
-  differs_from_machine: z.boolean().default(false),
+  differs_from_machine: z.boolean().nullable().default(false),
 });
 export type AfBoardKit = z.infer<typeof AfBoardKitSchema>;
 

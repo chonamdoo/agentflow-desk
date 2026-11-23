@@ -588,7 +588,7 @@ describe("ui websocket", () => {
     roundTrip(ServerToClientMessage, { type: "resync", reason: "gap", seq: 10 });
   });
 
-  it("round-trips a snapshot", () => {
+  it.each([true, false, null])("round-trips a snapshot with kit difference %s", (differs) => {
     const card = { key: "card:refused", card_state: "CANCELLED", refused: "dirty_leader" };
     roundTrip(Snapshot, {
       seq: 3,
@@ -605,7 +605,7 @@ describe("ui websocket", () => {
           {
             id: sampleProject.id,
             path: sampleProject.path,
-            kit: { version: null, digest: null, capabilities: [], differs_from_machine: false },
+            kit: { version: null, digest: null, capabilities: [], differs_from_machine: differs },
             cards: [card],
             runs: [],
           },

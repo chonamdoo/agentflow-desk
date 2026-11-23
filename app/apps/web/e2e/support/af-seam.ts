@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, mkdtempSync, rmdirSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmdirSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { AfProjectRegistration } from "@codeden/contracts";
@@ -56,6 +56,19 @@ export async function startAfSeamServer() {
       (await runFile(server.afBin, argv, { cwd, env: afEnv, timeout: 30_000 })).stdout;
     const readBoard = async () => JSON.parse(await af(["status", "--board"])) as NativeBoard;
     try {
+      const manifest = { name: "demo-repo", version: "1.0.0" };
+      writeFileSync(
+        join(server.repo, "package-lock.json"),
+        JSON.stringify({
+          ...manifest,
+          lockfileVersion: 3,
+          requires: true,
+          packages: { "": manifest },
+        }),
+      );
+      const git = (argv: string[]) => runFile("git", argv, { cwd: server.repo, env: afEnv });
+      await git(["add", "--", "package-lock.json"]);
+      await git(["commit", "-m", "Declare the fixture package lock"]);
       const scope = JSON.parse(await af(["scope", "init", "--root", scopeRoot], server.home));
       if (scope.grade !== "A") throw new Error(`AF C13 requires grade A: ${JSON.stringify(scope)}`);
       await af(["install", "--ci"]);
