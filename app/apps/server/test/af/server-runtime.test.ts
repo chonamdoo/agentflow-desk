@@ -156,6 +156,12 @@ it("projects and attaches af workers at startup, forwards exits to the inbox, an
   const opened: ProviderSession[] = [];
   const open = provider.openSession.bind(provider);
   vi.spyOn(provider, "openSession").mockImplementation(async (options) => {
+    const scope = options.afScope;
+    if (!scope) throw new Error("Missing AF scope for attached worker");
+    writeFileSync(
+      scope.statusFile,
+      JSON.stringify({ scope: "admitted", run: scope.run, leaf: "worker-1", pid: 123 }),
+    );
     const session = await open(options);
     opened.push(session);
     return session;
