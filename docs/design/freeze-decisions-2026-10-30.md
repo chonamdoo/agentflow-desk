@@ -92,7 +92,7 @@
 | O1 | `status --watch`와 OTel | `--timeout 3600`·`--max-events 1000`(`watch.rs` 일치), 500 ms `fstatat` 감지, token 없음. OTel은 `af-events/1` stdout까지만, reviewer env 0 | 무제한 / inotify / reviewer `OTEL_RESOURCE_ATTRIBUTES` | 유지한다 (무제한이면 하네스 turn을 막는다) | N |
 | O2 | `managed_hooks_present`의 값 | 로컬 managed 파일이 없으면 `false`(원격 관리 설정은 관측하지 않음). Codex는 `null` | 양성 관측만 bool, 그 밖은 `null` | **양성 관측만 bool**로 바꾼다 (원격 설정을 보지 못했는데 `false`라고 하는 것은 "미관측은 null" 측정 규칙과 어긋난다) | N |
 | O3 | doctor severity | 팀 pin과 탐지가 불일치하는 W-P2만 warning이고 다른 스택 배너는 info. host toolchain digest 변화는 info, provider CLI digest 변화는 warning. 편집본은 info, stale origin은 warning. 네트워크 점검 없음 | 전부 warning / 전부 info | 유지한다 (새 저장소가 늘 rc 1이 되지 않는다) | N |
-| O4 | 은퇴 모델 처리 | 창은 30일 이내·은퇴 뒤 warning. 내장 세 모델은 출처 있는 날짜가 없어 `null`. **run 중 모델을 바꾸는 override 키는 없음**(`OVERRIDE_KEYS` = provider_retry.max·max_schema_errors·render.max_tokens·decisions.max_total). doctor 안내는 `af abort` 뒤 `af start --model <role>=<다른 모델>` | `model.<role>` override 키 추가 / 추정 날짜 | 유지한다 (pin 레코드 불변. 은퇴는 드물고 abort·재시작으로 충분하다) | N |
+| O4 | 은퇴 모델 처리 | 창은 30일 이내·은퇴 뒤 warning. 내장 세 모델은 출처 있는 날짜가 없어 `null`. **run 중 모델을 바꾸는 override 키는 없음**(`OVERRIDE_KEYS` = provider_retry.max·max_schema_errors·render.max_tokens·decisions.max_total). doctor 안내는 활성 run worker는 `af abort` 뒤 `af start --model worker=<다른 모델>`, 리뷰어 후보는 profile `execution.reviewers` 교체 뒤 `af stack check` | `model.<role>` override 키 추가 / 추정 날짜 | 유지한다 (pin 레코드 불변. 은퇴는 드물고 abort·재시작으로 충분하다) | N |
 
 ## 동결 후 후보 — 외부 글 적대적 리뷰(2026-10-30, 사용자 지시 "추천대로 진행")
 
