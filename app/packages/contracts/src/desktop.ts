@@ -7,7 +7,7 @@ import { BrowserCookie, BrowserHandoffTab, BrowserRelayEndpoint } from "./runner
 /**
  * The desktop app (§17): an Electron shell around the same server and UI. Everything that
  * crosses between its processes (main <-> server child over Node IPC, main <-> UI through the
- * preload bridge, the OS <-> main through `codeden://` links) is defined here.
+ * preload bridge, the OS <-> main through `agentflow-desk://` links) is defined here.
  */
 
 // ---------------------------------------------------------------- activity (tray, badge)
@@ -107,12 +107,12 @@ export const DesktopHostMessage = z.discriminatedUnion("type", [
 ]);
 export type DesktopHostMessage = z.infer<typeof DesktopHostMessage>;
 
-// ---------------------------------------------------------------- codeden:// links
+// ---------------------------------------------------------------- agentflow-desk:// links
 
 /** The custom URL scheme the desktop app registers. */
-export const DEEP_LINK_SCHEME = "codeden";
+export const DEEP_LINK_SCHEME = "agentflow-desk";
 
-/** Where a `codeden://` link points. */
+/** Where an `agentflow-desk://` link points. */
 export const DeepLinkTarget = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("home") }),
   z.object({ kind: z.literal("inbox") }),
@@ -125,8 +125,8 @@ export type DeepLinkTarget = z.infer<typeof DeepLinkTarget>;
 const SEGMENT = /^[A-Za-z0-9_-]{1,200}$/;
 
 /**
- * Parse `codeden://session/<id>`, `codeden://project/<id>`, `codeden://inbox`,
- * `codeden://settings[/<section>]` or `codeden://` (home). Anything else, including other
+ * Parse `agentflow-desk://session/<id>`, `agentflow-desk://project/<id>`, `agentflow-desk://inbox`,
+ * `agentflow-desk://settings[/<section>]` or `agentflow-desk://` (home). Anything else, including other
  * schemes and ids with unexpected characters, is null.
  */
 export function parseDeepLink(raw: string): DeepLinkTarget | null {
@@ -137,7 +137,6 @@ export function parseDeepLink(raw: string): DeepLinkTarget | null {
     return null;
   }
   if (url.protocol !== `${DEEP_LINK_SCHEME}:`) return null;
-  // `codeden://session/abc` parses with host "session"; `codeden:session/abc` without.
   const parts = [url.host, ...url.pathname.split("/")].filter(Boolean).map(decodeSegment);
   if (parts.some((p) => p === null || !SEGMENT.test(p))) return null;
   const [kind, id, ...rest] = parts as string[];
@@ -183,7 +182,7 @@ export function deepLinkPath(target: DeepLinkTarget): string {
   }
 }
 
-/** The `codeden://` link for a target (the inverse of `parseDeepLink`). */
+/** The `agentflow-desk://` link for a target (the inverse of `parseDeepLink`). */
 export function deepLinkUrl(target: DeepLinkTarget): string {
   const base = `${DEEP_LINK_SCHEME}://`;
   switch (target.kind) {
@@ -248,7 +247,7 @@ export interface CodedenDesktopApi {
   openExternal(url: string): void;
   /** Unread count on the app icon (dock badge, taskbar overlay, Unity launcher). */
   setBadge(count: number): void;
-  /** Called with a UI route (e.g. `/sessions/<id>`) when a `codeden://` link is opened. */
+  /** Called with a UI route (e.g. `/sessions/<id>`) when an `agentflow-desk://` link is opened. */
   onNavigate(listener: (path: string) => void): () => void;
   /** Native browser views (§17 Phase 2); absent from older apps. */
   browser?: CodedenDesktopBrowserApi;

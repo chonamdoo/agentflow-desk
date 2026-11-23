@@ -95,14 +95,18 @@ describe("desktop update state and IPC", () => {
   });
 });
 
-describe("codeden:// links", () => {
+describe("agentflow-desk:// links", () => {
   const cases: Array<[string, DeepLinkTarget, string]> = [
-    ["codeden://", { kind: "home" }, "/"],
-    ["codeden://inbox", { kind: "inbox" }, "/inbox"],
-    ["codeden://session/s_123", { kind: "session", sessionId: "s_123" }, "/sessions/s_123"],
-    ["codeden://project/p-9", { kind: "project", projectId: "p-9" }, "/projects/p-9"],
-    ["codeden://settings", { kind: "settings", section: null }, "/settings"],
-    ["codeden://settings/desktop", { kind: "settings", section: "desktop" }, "/settings/desktop"],
+    ["agentflow-desk://", { kind: "home" }, "/"],
+    ["agentflow-desk://inbox", { kind: "inbox" }, "/inbox"],
+    ["agentflow-desk://session/s_123", { kind: "session", sessionId: "s_123" }, "/sessions/s_123"],
+    ["agentflow-desk://project/p-9", { kind: "project", projectId: "p-9" }, "/projects/p-9"],
+    ["agentflow-desk://settings", { kind: "settings", section: null }, "/settings"],
+    [
+      "agentflow-desk://settings/desktop",
+      { kind: "settings", section: "desktop" },
+      "/settings/desktop",
+    ],
   ];
 
   it("parses links into targets and routes", () => {
@@ -114,19 +118,23 @@ describe("codeden:// links", () => {
   });
 
   it("accepts trailing slashes and the scheme in any case", () => {
-    expect(parseDeepLink("codeden://session/abc/")).toEqual({ kind: "session", sessionId: "abc" });
-    expect(parseDeepLink("CODEDEN://inbox")).toEqual({ kind: "inbox" });
+    expect(parseDeepLink("agentflow-desk://session/abc/")).toEqual({
+      kind: "session",
+      sessionId: "abc",
+    });
+    expect(parseDeepLink("AGENTFLOW-DESK://inbox")).toEqual({ kind: "inbox" });
   });
 
   it("rejects other schemes, unknown targets and odd ids", () => {
     for (const url of [
       "https://example.com/session/abc",
-      "codeden://unknown",
-      "codeden://session",
-      "codeden://session/a/b",
-      "codeden://session/..%2F..%2Fapi",
-      "codeden://session/%3Cscript%3E",
-      "codeden://inbox/extra",
+      "codeden://inbox",
+      "agentflow-desk://unknown",
+      "agentflow-desk://session",
+      "agentflow-desk://session/a/b",
+      "agentflow-desk://session/..%2F..%2Fapi",
+      "agentflow-desk://session/%3Cscript%3E",
+      "agentflow-desk://inbox/extra",
       "not a url",
     ]) {
       expect(parseDeepLink(url), url).toBeNull();

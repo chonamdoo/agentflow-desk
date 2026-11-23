@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Arch, build, Platform } from "electron-builder";
 import config, { keyringBinary } from "../electron-builder.config.mjs";
+import { DESKTOP_HOMEPAGE, DESKTOP_PRODUCT_NAME } from "../src/shared/app-identity.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const { values } = parseArgs({
@@ -49,13 +50,13 @@ writeFileSync(
   join(stage, "package.json"),
   `${JSON.stringify(
     {
-      name: "codeden",
-      productName: "AgentFlow Desk",
+      name: "agentflow-desk",
+      productName: DESKTOP_PRODUCT_NAME,
       version: pkg.version,
       description: "A local-first harness for coding agents.",
-      author: "Leon van Zyl",
+      author: "chonamdoo (based on CodeDen by Leon van Zyl)",
       license: "MIT",
-      homepage: "https://www.codeden.app",
+      homepage: DESKTOP_HOMEPAGE,
       type: "module",
       main: "dist/main.js",
       dependencies: pkg.dependencies,
@@ -68,6 +69,11 @@ for (const file of ["LICENSE"]) {
   const from = resolve(root, "..", "cli", file);
   if (existsSync(from)) cpSync(from, join(stage, file));
 }
+const noticesFile = resolve(root, "..", "..", "THIRD_PARTY_NOTICES.txt");
+if (!existsSync(noticesFile)) {
+  throw new Error(`Missing ${noticesFile}; generate third-party notices first`);
+}
+cpSync(noticesFile, join(stage, "THIRD_PARTY_NOTICES.txt"));
 
 // 2. Runtime dependencies (native modules are Node-API: the same binaries work in Electron).
 const npm = (args) => {

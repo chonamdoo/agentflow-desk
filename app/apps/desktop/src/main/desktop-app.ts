@@ -7,6 +7,7 @@ import {
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "@codeden/server/afdesk-flags";
 import { app, dialog, Menu, Notification, shell } from "electron";
+import { DESKTOP_HOMEPAGE } from "../shared/app-identity.mjs";
 import { CHANNELS } from "../shared/channels";
 import { ActivityMonitor, type ServerStatus } from "./activity";
 import type { LaunchArgs } from "./args";
@@ -34,7 +35,7 @@ import { loadUpdater, waitForRunnerExit } from "./updates/updater";
 import { MainWindow } from "./window";
 import { windowShot } from "./window-shot";
 
-const DOCS_URL = "https://github.com/leonvanzyl/codeden/blob/main/docs/desktop.md";
+const DOCS_URL = `${DESKTOP_HOMEPAGE}/blob/main/docs/desktop.md`;
 /** Longest a quit may take (browser hand-off 15 s + server stop up to 30 s) before it's forced. */
 const QUIT_LIMIT_MS = 45_000;
 

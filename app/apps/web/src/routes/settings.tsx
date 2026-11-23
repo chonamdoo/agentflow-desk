@@ -60,6 +60,10 @@ function About() {
               A local-first harness for coding agents. Open source under the MIT license. No
               accounts, no telemetry.
             </p>
+            <p className="mt-1 text-2xs text-muted-foreground">
+              Built on CodeDen (Copyright © 2026 Leon van Zyl, MIT) and agentFlow (MIT). See{" "}
+              <code className="font-mono">THIRD_PARTY_NOTICES.txt</code> for third-party notices.
+            </p>
             <UpdateCheck />
             {isMockMode && (
               <p className="mt-1 text-2xs text-status-waiting">

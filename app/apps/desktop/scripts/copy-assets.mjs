@@ -9,6 +9,7 @@ const assets = [
   ["../server/templates", "dist/templates"],
   ["../web/dist", "dist/web"],
   ["assets", "dist/assets"],
+  ["../../THIRD_PARTY_NOTICES.txt", "dist/THIRD_PARTY_NOTICES.txt"],
 ];
 for (const [from, to] of assets) {
   const src = resolve(root, from);

@@ -87,7 +87,7 @@ describe("platform selection (§13)", () => {
     expect(onClick).toHaveBeenCalledTimes(1);
   });
 
-  it("passes codeden:// navigation on to the UI", () => {
+  it("passes agentflow-desk:// navigation on to the UI", () => {
     const desktop = fakeDesktop();
     const p = selectPlatform({ codedenDesktop: desktop.api });
     const seen: string[] = [];

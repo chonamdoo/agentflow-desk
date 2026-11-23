@@ -10,6 +10,7 @@
 import { resolve } from "node:path";
 import { DEEP_LINK_SCHEME } from "@codeden/contracts";
 import { app } from "electron";
+import { DESKTOP_APP_ID, DESKTOP_PRODUCT_NAME } from "../shared/app-identity.mjs";
 import { parseLaunchArgs } from "./args";
 import { DesktopApp } from "./desktop-app";
 import { forceExit } from "./exit";
@@ -17,9 +18,9 @@ import { redactToken } from "./security";
 import { homeFiles } from "./server-plan";
 
 const args = parseLaunchArgs(process.argv.slice(1));
-app.setName("AgentFlow Desk");
+app.setName(DESKTOP_PRODUCT_NAME);
 app.setPath("userData", homeFiles(args.home).desktop);
-if (process.platform === "win32") app.setAppUserModelId("dev.codeden.app");
+if (process.platform === "win32") app.setAppUserModelId(DESKTOP_APP_ID);
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
