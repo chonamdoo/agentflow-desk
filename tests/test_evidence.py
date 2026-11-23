@@ -61,7 +61,8 @@ FAIL = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
 
 def test_model_authored_gate_result_is_never_gate_input(af_bin: Path, tmp_path: Path):
     """원장 #193 — 유지(모델이 쓰거나 미리 배치한 gate 결과(JUnit·결과 JSON·마커)는 gate 입력이 아니다 — 제어기가 pin된 gate를 직접 돌린 결과만; 실패하는 gate는 checkout에 심은 "passed" 보고와 무관하게 fail)."""
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": FAIL})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": FAIL},
+                        judge_inputs=["gate.py"])
     forged_junit = ("<?xml version='1.0'?><testsuite tests='3' failures='0'>"
                     "<testcase classname='x' name='test_ok'/><testcase classname='x' name='a'/>"
                     "<testcase classname='x' name='b'/></testsuite>")
@@ -87,7 +88,8 @@ print('outside ' + sys.executable)
 sys.stderr.write(os.path.join(here, 'gate.py') + ':9: warn\\n')
 junit([('test_paths', 'passed')])
 """)
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("paths", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("paths", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"src/a.py": "a = 1\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
@@ -114,7 +116,8 @@ print('quoted "' + here + '"')
 print('/nonexistent/' + 'z' * 300)
 junit([('test_rel', 'passed')])
 """)
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("rel", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("rel", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     out = vh.gate_of(vh.receipt(rp, body), "rel")["stdout"].splitlines()
@@ -128,8 +131,9 @@ junit([('test_rel', 'passed')])
 
 def test_verify_commands_come_from_pinned_profile_gates_only(af_bin: Path, tmp_path: Path):
     """원장 #96 — 유지(build/test/lint 명령은 활성 profile gate 선언에서 해석하고 임의 명령으로 대체하지 않는다 — worker가 돌린 명령(spool)·Makefile·README의 명령은 실행되지 않고 receipt의 gate 목록은 pin된 profile과 같다)."""
-    gates = [vh.gate("test", ["python3", "gate.py"]), vh.gate("lint", ["python3", "-c", "pass"], required=False)]
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": FAIL})
+    gates = [vh.gate("test", ["python3", "gate.py"]), vh.gate("lint", ["python3", "pass.py"], required=False)]
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": FAIL, "pass.py": "pass\n"},
+                        judge_inputs=["gate.py", "pass.py"])
     root = vh.ws(body)
     payload = bh.post_bash("make test-fast", root, stdout="ok\n")
     assert bh.hook(rp, "spool-command-run", payload, cwd=root).returncode == 0
@@ -137,7 +141,7 @@ def test_verify_commands_come_from_pinned_profile_gates_only(af_bin: Path, tmp_p
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)
     assert [(g["id"], g["argv"], g["required"]) for g in rec["gates"]] == [
-        ("test", ["python3", "gate.py"], True), ("lint", ["python3", "-c", "pass"], False)]
+        ("test", ["python3", "gate.py"], True), ("lint", ["python3", "pass.py"], False)]
     assert vh.results(rp, body)[-1]["payload"]["result"] == "fail"
 
 

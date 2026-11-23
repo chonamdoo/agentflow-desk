@@ -442,7 +442,7 @@ def test_automatic_attempt_rotation_keeps_the_bound_owner(af_bin: Path, tmp_path
     fail = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": fail})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
     run, ws = body["run"], sh.ws_of(body)
     sh.to_work(rp, run, ws=ws)
@@ -539,7 +539,7 @@ def test_render_prefix_is_byte_stable_within_a_node_invocation_family(af_bin: Pa
     fail = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": fail})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
     run, ws = body["run"], sh.ws_of(body)
     sh.to_work(rp, run, ws=ws)

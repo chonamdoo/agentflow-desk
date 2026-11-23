@@ -34,7 +34,7 @@ print('VENV=' + str(sys.prefix.endswith('.venv')))
 
 
 def _profile(pid: str, gates: list[dict], *, base: str = "main", provision: list[str] | None = None) -> str:
-    text = vh.profile_yaml(gates, pid=pid, provision=provision)
+    text = vh.profile_yaml(gates, pid=pid, provision=provision, judge_inputs=["**/*.py", "README.md"])
     return text if base == "main" else text.replace("  base: main", f"  base: {base}", 1)
 
 
@@ -205,7 +205,8 @@ def test_test_criteria_are_judged_on_the_union_of_every_affected_stack(af_bin, t
 
 def test_build_tool_conflict_in_a_root_requires_local_gates(af_bin, tmp_path: Path):
     """원장 해당 없음(v1 `test_server_build_tool_and_local_gate_precedence` 이관, #286 계보) — 설계 §32.x `feat/1b-stack-verify`(R15 K-P3): 스택 root에 Maven(`pom.xml`)과 Gradle(`build.gradle.kts`) 표지가 함께 있고 그 스택의 gate가 JVM build tool을 부르면, override가 `gates`를 선언하지 않는 한 `start`는 rc 2 `build_tool_conflict`(잔류 0); `@<stack>.local.yaml`의 gate 선언이 우선해 통과하고, JVM build tool을 부르지 않는 스택은 표지가 있어도 판정 밖이다."""
-    files = {"svc/pom.xml": "<project/>\n", "svc/build.gradle.kts": "plugins { java }\n", "svc/gradlew": "#!/bin/sh\n"}
+    files = {"svc/pom.xml": "<project/>\n", "svc/build.gradle.kts": "plugins { java }\n", "svc/gradlew": "#!/bin/sh\n",
+             "svc/checks": "#!/bin/sh\nexit 0\n"}
     rp = sh.setup(af_bin, tmp_path / "conflict", files=files)
     sh.team(rp, "schema: 1\nstacks:\n  - {id: svc, profile: spring, root: svc}\n")
     before = sh.residue(rp)
@@ -215,7 +216,7 @@ def test_build_tool_conflict_in_a_root_requires_local_gates(af_bin, tmp_path: Pa
     assert "gates" in refused["message"]
     assert sh.residue(rp) == before
     sh.write(rp.leader / ".agent-flow" / "profiles" / "spring@svc.local.yaml",
-             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\n")
+             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\njudge_inputs: [svc/checks]\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     [stack] = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
     assert (stack["id"], stack["profile"], stack["local_override_digest"] is not None) == ("svc", "spring", True)
@@ -229,7 +230,8 @@ def test_build_tool_conflict_in_a_root_requires_local_gates(af_bin, tmp_path: Pa
 
 def test_stack_check_previews_the_build_tool_conflict_start_refuses(af_bin, tmp_path: Path):
     """원장 해당 없음(v1 `test_server_build_tool_and_local_gate_precedence` 계보) — 설계 §32.x `feat/1b-stack-apply`(`build_tool_conflict`의 위치): 판정 함수는 하나 — `start`는 base commit의 tree, `af stack check`(따라서 `doctor`의 `stack.declaration`)는 leader `HEAD`의 tree에서 같은 규칙으로 판정한다(커밋되지 않은 표지는 미리보기 밖); override `gates`가 있으면 둘 다 통과한다."""
-    files = {"svc/pom.xml": "<project/>\n", "svc/build.gradle.kts": "plugins { java }\n", "svc/gradlew": "#!/bin/sh\n"}
+    files = {"svc/pom.xml": "<project/>\n", "svc/build.gradle.kts": "plugins { java }\n", "svc/gradlew": "#!/bin/sh\n",
+             "svc/checks": "#!/bin/sh\nexit 0\n"}
     rp = sh.setup(af_bin, tmp_path / "conflict", files=files)
     sh.team(rp, "schema: 1\nstacks:\n  - {id: svc, profile: spring, root: svc}\n")
     check = sh.af(rp, "stack", "check")
@@ -241,7 +243,7 @@ def test_stack_check_previews_the_build_tool_conflict_start_refuses(af_bin, tmp_
     rows = [c for c in json.loads(doctor.stdout)["doctor"]["checks"] if c["id"] == "stack.declaration"]
     assert [(c["subject"], c["severity"], c["fix"]) for c in rows] == [("build_tool_conflict", "warning", "af stack check")]
     sh.write(rp.leader / ".agent-flow" / "profiles" / "spring@svc.local.yaml",
-             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\n")
+             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\njudge_inputs: [svc/checks]\n")
     check = sh.af(rp, "stack", "check")
     assert check.returncode == 0, check.stdout + check.stderr
 
@@ -255,8 +257,9 @@ def test_stack_check_previews_the_build_tool_conflict_start_refuses(af_bin, tmp_
 
 def test_stacks_that_disagree_on_run_sections_are_refused(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1b-stack-verify` "아직 거부하는 것": run은 base·target·reviewer 규칙을 하나만 가지므로 스택마다 resolve된 `branching`·`pr`·`execution`이 다르면 `start` rc 2 `stack_conflict`(섹션·스택 id 명시, 잔류 0); 같으면 pin한다."""
-    gates = [vh.gate("test", ["python3", "-c", "pass"])]
-    rp = sh.setup(af_bin, tmp_path, files={"a/README": "a\n", "b/README": "b\n"})
+    gates = [vh.gate("test", ["python3", "pass.py"])]
+    rp = sh.setup(af_bin, tmp_path, files={"a/README": "a\n", "b/README": "b\n",
+                                           "a/pass.py": "pass\n", "b/pass.py": "pass\n"})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml", _profile("fa", gates))
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fb.yaml", _profile("fb", gates, base="develop"))
     sh.team(rp, "schema: 1\nstacks:\n  - {id: a, profile: fa, root: a}\n  - {id: b, profile: fb, root: b}\n")
@@ -292,13 +295,15 @@ def test_a_host_toolchain_that_cannot_start_under_the_verify_profile_is_unavaila
     cases = {
         "python": (["python3", "gate.py"], "python", "/usr/bin/python3", "Python 3.12.0",
                    ["python", "-I", "-c", "pass"]),
-        "node": (["node", "-e", "process.exit(0)"], "node", None, "v22.0.0", ["node", "-e", "0"]),
+        "node": (["node", "gate.js"], "node", None, "v22.0.0", ["node", "-e", "0"]),
     }
     for case, (argv, pin, real, version, probe_argv) in cases.items():
         tool = _fake_tool(tmp_path / case / "tool", pin, real, version)
         gate = vh.gate_script("junit([('test_ok', 'passed')])")
-        rp, body = vh.setup(af_bin, tmp_path / case / "run", [vh.gate("test", argv)], files={"gate.py": gate},
-                            install_args=("--toolchain", f"{pin}={tool}"))
+        rp, body = vh.setup(af_bin, tmp_path / case / "run", [vh.gate("test", argv)],
+                            files={"gate.py": gate, "gate.js": "process.exit(0)\n"},
+                            install_args=("--toolchain", f"{pin}={tool}"),
+                            judge_inputs=["gate.js"] if case == "node" else ["gate.py"])
         vh.work(rp, body, {"a.txt": "a\n"})
         result = vh.cont(rp, body)
         assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, (case, result.stdout)
@@ -327,7 +332,8 @@ def test_a_host_toolchain_that_cannot_start_under_the_verify_profile_is_unavaila
 def test_single_stack_receipt_keeps_its_shape_with_the_new_fields(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1b-stack-verify` receipt: 단일 스택에서도 receipt는 `provision_root`·`provisioning.shared_with: []`·`toolchain_probes[]`를 갖고, 나머지 필드는 1a 그대로다."""
     gate = vh.gate_script("junit([('test_ok', 'passed')])")
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": gate})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": gate},
+                        judge_inputs=["gate.py"])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     rec = vh.receipt(rp, body)

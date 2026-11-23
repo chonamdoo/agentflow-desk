@@ -824,20 +824,95 @@ fn check_report(h: &Here) -> Result<(Value, Option<StackPins>), (String, u8)> {
     Ok(check_with(h, &decls, &views))
 }
 
+fn ctl_for(h: &Here) -> crate::gitctl::Ctl {
+    crate::gitctl::Ctl {
+        path: h.tool.clone(),
+        gitconfig: h.common.join("agent-flow").join("gitconfig"),
+    }
+}
+
 /// Whether `rel` is in the tree of the leader's `HEAD` (the `af stack check`
 /// preview of `start`'s base-tree build-tool rule, §32.x feat/1b-stack-apply);
 /// no `HEAD` or a git that does not answer is "absent".
 fn in_head(h: &Here, rel: &str) -> bool {
-    let ctl = crate::gitctl::Ctl {
-        path: h.tool.clone(),
-        gitconfig: h.common.join("agent-flow").join("gitconfig"),
+    ctl_for(h)
+        .run(
+            &h.leader,
+            crate::gitctl::Mode::Observe,
+            &["cat-file", "-e", &format!("HEAD:{rel}")],
+        )
+        .is_ok_and(|(code, _, _)| code == 0)
+}
+
+fn check_judge_preview(h: &Here, pinned: &[start::Pinned], out: &mut Value) {
+    let ctl = ctl_for(h);
+    let judge_inputs = crate::judge_rules::from_pinned(pinned);
+    let head_tree = match ctl.commit_of(&h.leader, "HEAD") {
+        Ok(Some(oid)) => match crate::judge_rules::read_tree(&ctl, &h.leader, &oid) {
+            Ok(tree) => tree,
+            Err(why) => {
+                out["errors"]
+                    .as_array_mut()
+                    .expect("errors is an array")
+                    .push(json!({"code": "git", "message": why}));
+                return;
+            }
+        },
+        Ok(None) => Vec::new(),
+        Err(why) => {
+            out["errors"]
+                .as_array_mut()
+                .expect("errors is an array")
+                .push(json!({"code": "git", "message": why.to_string()}));
+            return;
+        }
     };
-    ctl.run(
-        &h.leader,
-        crate::gitctl::Mode::Observe,
-        &["cat-file", "-e", &format!("HEAD:{rel}")],
-    )
-    .is_ok_and(|(code, _, _)| code == 0)
+    let mut read_blob = |oid: &str| {
+        ctl.observe(&h.leader, &["cat-file", "blob", oid])
+            .map_err(|e| e.to_string())
+    };
+    match crate::judge_rules::check_declared(&judge_inputs, &head_tree, &mut read_blob) {
+        Ok(findings) => {
+            let errors = out["errors"].as_array_mut().expect("errors is an array");
+            for f in findings {
+                errors.push(json!({"code": f.code, "message": f.message}));
+            }
+        }
+        Err(why) => {
+            out["errors"]
+                .as_array_mut()
+                .expect("errors is an array")
+                .push(json!({"code": "git", "message": why}));
+        }
+    }
+    let link_count = crate::judge_rules::out_of_root_link_count(&judge_inputs, &head_tree);
+    if link_count > 0 {
+        out["warnings"]
+            .as_array_mut()
+            .expect("warnings is an array")
+            .push(json!({
+                "code": "W-LINKS",
+                "text": crate::judge_rules::link_banner_text(link_count),
+            }));
+    }
+    match crate::judge_rules::dirty_declaration_paths(&ctl, &h.leader) {
+        Ok(dirty) if !dirty.is_empty() => {
+            out["warnings"]
+                .as_array_mut()
+                .expect("warnings is an array")
+                .push(json!({
+                    "code": "W-DECL-DIRTY",
+                    "text": crate::judge_rules::decl_dirty_banner_text(&dirty),
+                }));
+        }
+        Ok(_) => {}
+        Err(why) => {
+            out["errors"]
+                .as_array_mut()
+                .expect("errors is an array")
+                .push(json!({"code": "git", "message": why}));
+        }
+    }
 }
 
 /// The `af stack check` report of `decls` (and the pins of the next `start`
@@ -865,14 +940,14 @@ pub(crate) fn check_with(
             None,
         ),
     };
-    // The build-tool rule `start` judges on its base tree, previewed on HEAD's.
-    if let Some(p) = &pins
-        && let Err(r) = start::build_tool_conflict(&p.pinned, &mut |rel| in_head(h, rel))
-    {
-        out["errors"]
-            .as_array_mut()
-            .expect("errors is an array")
-            .push(refusal_value(&r));
+    if let Some(p) = &pins {
+        if let Err(r) = start::build_tool_conflict(&p.pinned, &mut |rel| in_head(h, rel)) {
+            out["errors"]
+                .as_array_mut()
+                .expect("errors is an array")
+                .push(refusal_value(&r));
+        }
+        check_judge_preview(h, &p.pinned, &mut out);
     }
     // Staged declarations this selection does not use still pass V29.
     for message in start::staged_violations(&h.leader, &h.leader, decls) {

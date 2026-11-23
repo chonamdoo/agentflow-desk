@@ -105,7 +105,7 @@ def test_default_verify_stacks_is_all_and_affected_requires_team_declaration(af_
     """원장 해당 없음 — 설계 §9 R15 D-P5·§7.1: `policy.verify.stacks` 기본은 `all`이고 `affected`는 팀 envelope 선언이 있을 때만 pin된다; 1a 단일 스택에서 verify가 도는 스택은 그 스택 하나(affected 함수 연결)이고 cwd는 그 스택의 root다."""
     gates = [vh.gate("test", ["python3", "gate.py"])]
     rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": PASS},
-                        extra_env={"AGENT_FLOW_VERIFY_STACKS": "affected"})
+                        extra_env={"AGENT_FLOW_VERIFY_STACKS": "affected"}, judge_inputs=["gate.py"])
     pinned = sh.one(rp, body["run"], "bundle.pinned")["profile"]
     assert pinned["policy"]["verify"]["stacks"] == "all"
     vh.work(rp, body, {"src/a.py": "a = 1\n"})
@@ -118,7 +118,8 @@ def test_default_verify_stacks_is_all_and_affected_requires_team_declaration(af_
     # A team declaration may choose `affected`; the single stack still runs at its root.
     team = tmp_path / "team"
     rp2 = sh.setup(af_bin, team, files={"svc/gate.py": PASS})
-    sh.write(rp2.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(gates))
+    sh.write(rp2.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml(gates, judge_inputs=["svc/gate.py"]))
     sh.team(rp2, "schema: 1\nstacks:\n  - {id: svc, profile: fixture, root: svc}\n"
                  "policy_envelope:\n  verify: {stacks: affected}\n")
     body2, _ = sh.ok_start(rp2, "--spec", str(sh.spec_file(rp2)))
@@ -148,7 +149,8 @@ junit([('test_ok', 'failed')])
 raise SystemExit(1)
 """)
     try:
-        rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+        rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script},
+                            judge_inputs=["gate.py"])
         assert sh.one(rp, body["run"], "policy.pinned")["verify"]["rerun_on_fail"] == 1
         head = vh.work(rp, body, {"a.txt": "a\n"})
         result = vh.cont(rp, body)
@@ -183,7 +185,8 @@ junit([('test_env', 'passed')])
                # Not secret-shaped, still outside the allowlist: provider routing and leaked env.
                "ANTHROPIC_BASE_URL": "https://proxy.invalid", "PYTHONPATH": "/leader/src",
                "AF_FIXTURE_UNLISTED": "plain"}
-    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script},
+                        judge_inputs=["gate.py"])
     created = sh.one(rp, body["run"], "run.created")
     assert created["cost"] == {"coverage": "controller_spawned_only"}
     # 1b (§32.x feat/1b-network-gates): the start probe pins the mode — `none_enforced` where
@@ -230,7 +233,7 @@ def test_verify_cannot_read_credential_canaries_outside_the_enumerated_set(af_bi
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("CANARY-SECRET\n")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("probe", ["python3", "probe.py"])]))
+             vh.profile_yaml([vh.gate("probe", ["python3", "probe.py"])], judge_inputs=["README.md"]))
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty", "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     canaries["ledger"] = sh.ledger_path(rp, body["run"])
@@ -273,7 +276,7 @@ raise SystemExit(0 if ok else 1)
 """)
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": script})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     spec = sh.write(tmp_path / "spec.md", "# SPEC\n\n"
                     "- S1: adds a flag (verify: test test_flag)\n"
                     "- S2: the option string exists (verify: symbol --flag)\n"
@@ -306,7 +309,7 @@ raise SystemExit(0 if ok else 1)
 """)
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": script})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     spec = sh.write(tmp_path / "spec.md", "# SPEC\n\n"
                     "- S1: the class works (verify: test fixture)\n"
                     "- S2: one case works (verify: test fixture.test_a)\n"

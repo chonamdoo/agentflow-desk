@@ -243,6 +243,9 @@ impl Context {
         if lifecycle::pinned_kit(&records).as_deref() != Some(VERSION) {
             return Err(fail("managed run kit mismatch"));
         }
+        if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+            return Err(fail(format!("managed run judge_rules mismatch: {reason}")));
+        }
         Ok(records)
     }
     fn append(

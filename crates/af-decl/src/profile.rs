@@ -98,6 +98,7 @@ const TOP: &[&str] = &[
     "skill_sources",
     "test_paths",
     "test_config_paths",
+    "judge_inputs",
     "provision",
     "retention",
 ];
@@ -113,6 +114,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "review_angles",
     "test_paths",
     "test_config_paths",
+    "judge_inputs",
 ];
 
 fn list_of<'a>(
@@ -759,7 +761,7 @@ fn section(cx: &Cx, key: &str, node: &Node, pid: &str) -> R<J> {
             }
             Ok(())
         })?,
-        "test_paths" | "test_config_paths" => globs(cx, node, path)?,
+        "test_paths" | "test_config_paths" | "judge_inputs" => globs(cx, node, path)?,
         "provision" => {
             let o = obj(cx, node, path, &["packages", "gradle"])?;
             if let Some(v) = o.get("packages") {
@@ -1207,5 +1209,49 @@ mod tests {
         .unwrap();
         assert!(!uses_gate_mode(&no_mode.profile));
         assert!(!no_mode.uses_gate_mode);
+    }
+
+    #[test]
+    fn judge_inputs_is_accepted_overridable_and_changes_digests() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let base_only = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\nbranching: {base: main, integration: main}\njudge_inputs: [tools/**]\n",
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            base_only.profile["judge_inputs"],
+            serde_json::json!(["tools/**"])
+        );
+        let overridden = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                "id: p\nbranching: {base: main, integration: main}\njudge_inputs: [tools/**]\n",
+            )),
+            Some(src("p.local.yaml", "judge_inputs: [scripts/**]\n")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.profile["judge_inputs"],
+            serde_json::json!(["scripts/**"])
+        );
+        assert_eq!(overridden.digest, base_only.digest);
+        assert_ne!(overridden.local_override_digest, Some(base_only.digest));
+        assert_eq!(
+            overridden.local_override_digest,
+            Some(canonical_digest(&overridden.profile))
+        );
     }
 }

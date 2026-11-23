@@ -496,6 +496,12 @@ fn locked_records(
             f.run
         )));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+        return Err(refuse(format!(
+            "run {}: incompatible judge_rules ({reason})",
+            f.run
+        )));
+    }
     crate::scope::check_not_held(&f.common, &f.run)?;
     if crate::scope::is_run_paused(&records) {
         return Err((format!("run_not_live: run {} is paused", f.run), 2));
@@ -1728,7 +1734,10 @@ mod tests {
                         "treatment_digest": "d",
                         "subgraphs": {},
                         "node_types": {},
-                        "prompts": {},
+                        "prompts": {
+                            crate::judge_rules::RESERVED_KEY:
+                                af_evidence::judge::judge_rules_ledger_digest(),
+                        },
                         "loader_format": "1",
                         "source": null,
                         "eval_status": "candidate",

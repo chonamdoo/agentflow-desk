@@ -10,6 +10,10 @@ repository.workspace = true
 
 [dependencies]
 af-core.workspace = true
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+toml = { workspace = true, features = ["parse", "std", "serde"] }
+yaml-rust2.workspace = true
 
 [lints]
 workspace = true

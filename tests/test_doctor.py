@@ -244,7 +244,8 @@ def test_doctor_reports_toolchain_and_provider_pin_drift(af_bin: Path, tmp_path:
 
 def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1b-doctor`·R15 W-P2("doctor 불일치")·K-P7: 다음 `start`의 배너를 `af stack check`와 같은 해석기로 내고 W-P2만 warning; 거부될 선언(다중 스택 verify 뒤에도 거부되는 `stack_conflict`)은 `af stack check`와 같은 행의 `stack.declaration` warning — 차단·쓰기 0."""
-    rp = sh.setup(af_bin, tmp_path, files={**PY, **NEXT_WEB}, install_args=("--hosts", "none"))
+    rp = sh.setup(af_bin, tmp_path, files={**PY, **NEXT_WEB, "pass.py": "pass\n", "web/pass.py": "pass\n"},
+                  install_args=("--hosts", "none"))
     sh.team(rp, "schema: 1\nprofile: python\n")
     check = json.loads(sh.af(rp, "stack", "check").stdout)
     before = _state(rp)
@@ -260,10 +261,10 @@ def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path,
     # A declaration that is still refused under multi-stack verify (§32.x `feat/1b-stack-verify`):
     # two stacks whose resolved `branching` differs (`stack_conflict`). Doctor reports whatever the
     # single start resolver reports — the same rows as `af stack check`.
-    gates = [vh.gate("test", ["python3", "-c", "pass"])]
+    gates = [vh.gate("test", ["python3", "pass.py"])]
     profiles = rp.leader / ".agent-flow" / "profiles"
-    sh.write(profiles / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
-    sh.write(profiles / "fb.yaml", vh.profile_yaml(gates, pid="fb").replace("  base: main", "  base: develop", 1))
+    sh.write(profiles / "fa.yaml", vh.profile_yaml(gates, pid="fa", judge_inputs=["README.md"]))
+    sh.write(profiles / "fb.yaml", vh.profile_yaml(gates, pid="fb", judge_inputs=["README.md"]).replace("  base: main", "  base: develop", 1))
     sh.team(rp, "schema: 1\nstacks:\n  - {id: api, profile: fa, root: .}\n  - {id: web, profile: fb, root: web}\n")
     check = sh.af(rp, "stack", "check")
     assert check.returncode == 2, check.stdout + check.stderr
@@ -277,12 +278,13 @@ def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path,
 
 def test_doctor_names_a_gate_that_runs_gradle_through_a_wrapper(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 동결표 G2(v1 agent-flow #473 비교): verify의 JUnit 수집은 argv가 `gradlew`/`gradle`로 시작하는 gate에만 켜진다 — 다른 프로그램으로 감싼 Gradle gate는 `no_tests`로 끝나므로 doctor가 그 gate id를 `gate.gradle_wrapped` warning으로 말한다(문법을 늘려 인식하지 않는다); 직접 실행·Gradle 아닌 gate는 행이 없다. 쓰기 0."""
-    rp = sh.setup(af_bin, tmp_path, files=PY, install_args=("--hosts", "none"))
+    rp = sh.setup(af_bin, tmp_path, files={**PY, "pass.py": "pass\n"}, install_args=("--hosts", "none"))
     gates = [vh.gate("wrapped", ["python3", "tools/gradle_run.py", "--", "./gradlew", "test"]),
              vh.gate("shell", ["sh", "-c", "cd app && gradle test"]),
              vh.gate("direct", ["./gradlew", ":app:test"]),
-             vh.gate("py", ["python3", "-c", "pass"])]
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
+             vh.gate("py", ["python3", "pass.py"])]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml",
+             vh.profile_yaml(gates, pid="fa", judge_inputs=["README.md"]))
     sh.team(rp, "schema: 1\nprofile: fa\n")
     before = _state(rp)
     code, body, _ = _doctor(af_bin, rp.leader, rp.home)

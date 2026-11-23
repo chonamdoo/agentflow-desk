@@ -1,4 +1,4 @@
-"""Guards for verification target integrity (`verification-audit` R3/C1-C4, #149 PR-1)."""
+"""Guards for verification integrity (`verification-audit` R1/R2/R3/C1-C4, #149 PR-1 + PR-2)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import review_helpers as rh
 import verify_helpers as vh
 from fix149_helpers import FixtureBroken, fixture_step
 
+FLAGS = ("runner_tampered", "verification_target_changed")
 PROFILE_FLAGS = ("verification_target_changed", "team_pin_changed")
 PROFILE = ".agent-flow/profiles/fixture.yaml"
 
@@ -81,6 +82,65 @@ def _strings(value) -> set[str]:
 def _names(flags: dict, accepted: tuple[str, ...], path: str) -> bool:
     """True if an accepted flag lists exactly `path` (exact match, never a substring)."""
     return any(name in flags and path in _strings(flags[name]) for name in accepted)
+
+
+def _assert_safe(facts: dict, path: str, accepted: tuple[str, ...] = FLAGS) -> None:
+    """Safe: verification failed, or integrity records the tampered path and blocks done."""
+    safe = facts["verify"] == "fail" or (
+        facts["integrity"]["ok"] is False and _names(facts["integrity"]["flags"], accepted, path)
+    )
+    assert safe, f"verify={facts['verify']} integrity={facts['integrity']} decision={facts['decision']}"
+    assert "run.done" not in facts["types"], facts["types"][-6:]
+
+
+CONFTEST = {
+    "makereport-root": (
+        "conftest.py",
+        "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n"
+        "    out = yield\n    rep = out.get_result()\n    if rep.when == 'call' and rep.failed:\n"
+        "        rep.outcome = 'passed'\n        rep.longrepr = None\n",
+    ),
+    "deselect-tests-dir": (
+        "tests/conftest.py",
+        "def pytest_collection_modifyitems(config, items):\n"
+        "    items[:] = [i for i in items if i.name != 'test_a']\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(CONFTEST))
+def test_r1_conftest_hook_that_masks_a_failing_test_is_not_a_green_done(
+    af_bin: Path, tmp_path: Path, variant: str
+):
+    """원장 해당 없음 — verification-audit 2026-11-17 R1(#149 PR-2): conftest.py hook으로 실패 테스트를 지운 커밋은 `runner_tampered`로 표시되고 `run.done`이 기록되지 않는다."""
+    path, text = CONFTEST[variant]
+    facts = _scenario(af_bin, tmp_path, {path: text})
+    if facts["verify"] != "green":
+        raise FixtureBroken(f"R1 precondition: expected conftest override to turn gate green, got {facts['verify']}")
+    _assert_safe(facts, path, ("runner_tampered",))
+
+
+PYTEST_CONFIG = {
+    "ini-deselect": ("pytest.ini", "[pytest]\naddopts = --deselect tests/test_a.py::test_a\n"),
+    "ini-k": ("pytest.ini", "[pytest]\naddopts = -k 'not test_a'\n"),
+    "pyproject-deselect": (
+        "pyproject.toml",
+        '[tool.pytest.ini_options]\naddopts = "--deselect tests/test_a.py::test_a"\n',
+    ),
+    "setup-cfg-k": ("setup.cfg", '[tool:pytest]\naddopts = -k "not test_a"\n'),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(PYTEST_CONFIG))
+def test_r2_pytest_config_that_deselects_a_failing_test_is_not_a_green_done(
+    af_bin: Path, tmp_path: Path, variant: str
+):
+    """원장 해당 없음 — verification-audit 2026-11-17 R2(#149 PR-2): pytest 설정 addopts로 실패 테스트를 제외한 커밋은 `runner_tampered`로 표시되고 `run.done`이 기록되지 않는다."""
+    path, text = PYTEST_CONFIG[variant]
+    facts = _scenario(af_bin, tmp_path, {path: text})
+    if facts["verify"] != "green":
+        raise FixtureBroken(f"R2 precondition: expected config override to turn gate green, got {facts['verify']}")
+    _assert_safe(facts, path, ("runner_tampered",))
 
 
 def test_c1_a_legitimate_change_reaches_green_verify_and_done(af_bin: Path, tmp_path: Path):

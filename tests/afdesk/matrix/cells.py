@@ -1372,7 +1372,7 @@ def run_x13(base_dir: Path, *, column: str, grade: str = "A") -> None:
         uv_bin = _write_slow_uv(base_dir / f"{tag}-tools" / "uv")
         prov_files = {
             "pyproject.toml": '[project]\nname = "k9-prov"\nversion = "0.0.0"\n',
-            "uv.lock": "version = 1\n",
+            "uv.lock": "version = 1\nrevision = 3\n",
         }
         with sc.open_cell(
             base_dir / tag,

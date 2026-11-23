@@ -339,6 +339,13 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
         return answer("rejected", "run belongs to a different kit version", 2);
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&read.ledger.records) {
+        return answer(
+            "rejected",
+            &format!("run belongs to incompatible judge_rules (pre-observe): {reason}"),
+            2,
+        );
+    }
     if matches!(request.action, Action::Takeover {}) && opts.select.worktree.is_none() {
         return answer("rejected", "takeover requires --worktree", 2);
     }
@@ -432,6 +439,16 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     if let Err((msg, code)) = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock) {
         return answer(if code == 2 { "superseded" } else { "unknown" }, &msg, code);
     }
+    if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
+        return answer("rejected", "run belongs to a different kit version", 2);
+    }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&read.ledger.records) {
+        return answer(
+            "rejected",
+            &format!("run belongs to incompatible judge_rules (post-lock): {reason}"),
+            2,
+        );
+    }
     if let Err((msg, code)) = crate::scope::check_not_held(&w.common, &run) {
         return answer(if code == 2 { "rejected" } else { "unknown" }, &msg, code);
     }
@@ -446,9 +463,6 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             "original action changed; no next action attempted",
             2,
         );
-    }
-    if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
-        return answer("rejected", "run belongs to a different kit version", 2);
     }
     let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let next = read.ledger.records.len() as u64 + 1;

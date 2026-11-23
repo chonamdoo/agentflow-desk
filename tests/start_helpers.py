@@ -45,7 +45,7 @@ def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,
     # `pytest` gate is a project tool); these guards are not about provisioning.
     for rel in list(files):
         if rel.endswith("pyproject.toml"):
-            files.setdefault(rel[: -len("pyproject.toml")] + "uv.lock", "version = 1\n")
+            files.setdefault(rel[: -len("pyproject.toml")] + "uv.lock", "version = 1\nrevision = 3\n")
     for rel, text in {"README.md": "base\n", **files}.items():
         path = leader / rel
         path.parent.mkdir(parents=True, exist_ok=True)

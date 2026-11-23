@@ -1843,6 +1843,14 @@ fn continue_run_in(
             2,
         ));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&read.ledger.records) {
+        return Err((
+            format!(
+                "run {run}: incompatible judge_rules ({reason}) — status, abort and replay run on any kit"
+            ),
+            2,
+        ));
+    }
     if opts.take_over && crate::managed::enabled(&read.ledger.records) {
         return Err((
             "managed attempts are controller-owned; takeover is not supported by the first unit"
@@ -3081,6 +3089,17 @@ pub fn verify_done_cmd(sel: &Select) -> Outcome {
             format!(
                 "run {run} was started by kit {pinned}; this kit is {VERSION} (kit mismatch) — verify it \
                  with the kit that started it (status, abort and replay run on any kit)"
+            ),
+            2,
+        ));
+    }
+    if read.error.is_none()
+        && let Err(reason) = crate::judge_rules::judge_rules_compat(&read.ledger.records)
+    {
+        return Err((
+            format!(
+                "run {run}: incompatible judge_rules ({reason}) (verify-done judge_rules mismatch) — \
+                 status, abort and replay run on any kit"
             ),
             2,
         ));

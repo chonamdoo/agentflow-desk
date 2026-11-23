@@ -843,6 +843,14 @@ pub fn run(opts: &PlanOpts) -> Outcome {
             2,
         ));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+        return Err((
+            format!(
+                "run {run}: incompatible judge_rules ({reason}) — plan refused, nothing was recorded"
+            ),
+            2,
+        ));
+    }
     crate::scope::check_not_held(&w.common, &run)?;
     if crate::scope::is_run_paused(&records) {
         return Err((format!("run_not_live: run {run} is paused"), 2));
