@@ -22,6 +22,7 @@ import {
 } from "../scripts/af-bundle.mjs";
 import { ensureBundledAfInstalled } from "../src/main/first-run";
 import {
+  boundedQuitStopBudget,
   QUIT_SERVER_WAIT_MS,
   runningWorkersQuitNotice,
   stopServersWithLimit,
@@ -401,20 +402,54 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     expect(readlinkSync(join(binDir, "afx"))).toBe("af");
   });
 
-  it("desktop quit policy waits at most 5s, never stops runner, and formats running workers notice", async () => {
+  it("resolves first-run af state-root through the user login shell so GUI launches honor rc-exported XDG_STATE_HOME", async () => {
+    const root = createTempDir("c24-gui-shell-");
+    const homeDir = join(root, "home");
+    const rcXdgState = join(root, "rc-xdg-state");
+    const bundled = join(root, "bundle", "af");
+    const logFile = join(root, "af-gui.jsonl");
+    mkdirSync(homeDir, { recursive: true });
+    writeFakeAfBinary(bundled, logFile);
+    writeFileSync(
+      join(homeDir, ".profile"),
+      `export XDG_STATE_HOME=${JSON.stringify(rcXdgState)}\n`,
+      "utf8",
+    );
+
+    const result = await ensureBundledAfInstalled({
+      bundledBinary: bundled,
+      platform: "darwin",
+      env: { HOME: homeDir, SHELL: "/bin/sh", PATH: "/usr/bin:/bin" },
+      readLoginShellPath: async () => "/opt/gui-login-bin",
+    });
+
+    const expectedRoot = join(rcXdgState, "agent-flow");
+    expect(result?.stateRoot).toBe(expectedRoot);
+    expect(existsSync(result?.installedBinary ?? "")).toBe(true);
+    const toolsLock = JSON.parse(readFileSync(join(expectedRoot, "tools.lock.json"), "utf8")) as {
+      af?: { path?: string };
+    };
+    expect(toolsLock.af?.path).toBe(result?.installedBinary);
+  });
+
+  it("desktop quit policy bounds server stop within 5s, never stops runner, handles late rejections, and formats running workers notice", async () => {
     expect(QUIT_SERVER_WAIT_MS).toBe(5_000);
+    const defaultBudget = boundedQuitStopBudget(QUIT_SERVER_WAIT_MS);
+    expect(defaultBudget.timeoutMs + 2 * defaultBudget.graceMs).toBeLessThanOrEqual(
+      QUIT_SERVER_WAIT_MS,
+    );
     expect(runningWorkersQuitNotice(0)).toBeNull();
     expect(runningWorkersQuitNotice(3)).toBe("도는 작업 3개가 계속된다");
 
-    const stopCalls: Array<{ stopRunner: boolean }> = [];
+    const stopCalls: Array<{ stopRunner: boolean; timeoutMs?: number; graceMs?: number }> = [];
     const logs: string[] = [];
-    let releaseStuckServer: (() => void) | undefined;
+    let rejectStuckServer: ((error: Error) => void) | undefined;
 
     const fakeServer = {
-      stop(opts: { stopRunner: boolean }) {
+      stop(opts: { stopRunner: boolean; timeoutMs?: number; graceMs?: number }) {
         stopCalls.push(opts);
-        return new Promise<void>((resolve) => {
-          releaseStuckServer = resolve;
+        return new Promise<void>((_resolve, reject) => {
+          rejectStuckServer = reject;
         });
       },
     };
@@ -425,8 +460,21 @@ describe("M5 C24 vendor bundle, first-run installer, and desktop quit", () => {
     });
 
     expect(timedOut).toBe(true);
-    expect(stopCalls).toEqual([{ stopRunner: false }]);
+    expect(stopCalls).toEqual([{ stopRunner: false, timeoutMs: 20, graceMs: 10 }]);
     expect(logs.some((line) => line.includes("continuing quit"))).toBe(true);
-    releaseStuckServer?.();
+
+    let unhandled: unknown = null;
+    const onUnhandled = (reason: unknown) => {
+      unhandled = reason;
+    };
+    process.once("unhandledRejection", onUnhandled);
+    try {
+      rejectStuckServer?.(new Error("late stop error"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toBeNull();
+      expect(logs.some((line) => line.includes("late stop error"))).toBe(true);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { mergeShellPath, readLoginShellPath, usesLoginShellPath } from "@codeden/providers";
-import { runAfBootstrap } from "@codeden/server/af-bootstrap";
+import { resolveAfBootstrapStateRoot, runAfBootstrap } from "@codeden/server/af-bootstrap";
 
 export interface ResolveBundledOptions {
   isPackaged: boolean;
@@ -332,15 +332,13 @@ export async function ensureBundledAfInstalled(
     ...(mergedPath ? { PATH: mergedPath } : {}),
   };
 
-  const stateRootResult = explicitRoot
-    ? null
-    : await runAfBootstrap({ executable: bundledBinary, argv: ["state-root"], env: bootstrapEnv });
-  if (stateRootResult && (stateRootResult.timedOut || stateRootResult.code !== 0)) {
-    throw new Error(
-      `Bundled state-root check failed (${stateRootResult.code}): ${stateRootResult.stderr || stateRootResult.stdout}`.trim(),
-    );
-  }
-  const stateRoot = explicitRoot || parseStateRootOutput(stateRootResult?.stdout ?? "");
+  const stateRoot =
+    explicitRoot ||
+    (await resolveAfBootstrapStateRoot({
+      executable: bundledBinary,
+      env: bootstrapEnv,
+      platform,
+    }));
 
   const versionResult = await runAfBootstrap({
     executable: bundledBinary,

@@ -1,7 +1,18 @@
 export const QUIT_SERVER_WAIT_MS = 5_000;
 
 export interface QuitServerHandle {
-  stop(opts: { stopRunner: boolean }): Promise<void>;
+  stop(opts: { stopRunner: boolean; timeoutMs?: number; graceMs?: number }): Promise<void>;
+}
+
+export function boundedQuitStopBudget(limitMs: number): {
+  timeoutMs: number;
+  graceMs: number;
+} {
+  const clamped = Math.max(10, Math.floor(limitMs));
+  const timeoutMs = Math.max(1, Math.floor(clamped * 0.5));
+  const remaining = Math.max(2, clamped - timeoutMs);
+  const graceMs = Math.max(1, Math.floor(remaining / 2));
+  return { timeoutMs, graceMs };
 }
 
 export function runningWorkersQuitNotice(activeWorkers: number): string | null {
@@ -14,20 +25,33 @@ export async function stopServersWithLimit(
   opts: { timeoutMs?: number; log?: (message: string) => void } = {},
 ): Promise<boolean> {
   if (servers.length === 0) return false;
-  const timeoutMs = opts.timeoutMs ?? QUIT_SERVER_WAIT_MS;
+  const limitMs = opts.timeoutMs ?? QUIT_SERVER_WAIT_MS;
+  const stopBudget = boundedQuitStopBudget(limitMs);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const stopAll = Promise.all(servers.map((server) => server.stop({ stopRunner: false }))).then(
-    () => false,
-  );
+  const stopAll = Promise.all(
+    servers.map((server) =>
+      Promise.resolve()
+        .then(() =>
+          server.stop({
+            stopRunner: false,
+            timeoutMs: stopBudget.timeoutMs,
+            graceMs: stopBudget.graceMs,
+          }),
+        )
+        .catch((error: unknown) => {
+          opts.log?.(`app: server stop failed: ${String(error)}`);
+        }),
+    ),
+  ).then(() => false);
   const limit = new Promise<boolean>((resolve) => {
     timer = setTimeout(() => {
       timedOut = true;
       opts.log?.(
-        `app: server still stopping after ${Math.round(timeoutMs / 1000)} s; continuing quit`,
+        `app: server still stopping after ${Math.round(limitMs / 1000)} s; continuing quit`,
       );
       resolve(true);
-    }, timeoutMs);
+    }, limitMs);
     timer.unref?.();
   });
   try {
