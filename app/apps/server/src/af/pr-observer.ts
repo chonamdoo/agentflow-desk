@@ -63,7 +63,22 @@ export class AfPrObserver {
     this.inbox = new PrObserverInbox(deps, this.unreachableThresholdMs, (state) =>
       this.checkOutage(state),
     );
-    this.merge = new PrObserverMerge(deps.invoker, this.pollIntervalMs, () => this.now(), deps.log);
+    this.merge = new PrObserverMerge(
+      deps.invoker,
+      this.pollIntervalMs,
+      () => this.now(),
+      deps.log,
+      () => {
+        this.inbox.emitChange();
+        if (this.deps.refreshBoard) {
+          void this.deps.refreshBoard(this.abortController.signal).catch((error) => {
+            this.deps.log?.(
+              `PR observer board refresh after merge refusal failed: ${String(error)}`,
+            );
+          });
+        }
+      },
+    );
   }
 
   onInboxChange(listener: () => void): () => void {
@@ -110,6 +125,17 @@ export class AfPrObserver {
 
   getPollState(project: string, run: string): PrPollState | undefined {
     return this.states.get(`${project}:${run}`);
+  }
+
+  invalidatePr(project: string, run: string): boolean {
+    const state = this.states.get(`${project}:${run}`);
+    if (!state) return false;
+    state.etag = undefined;
+    state.mergedEtag = null;
+    state.observedMergePending = false;
+    this.merge.resetBackoff(state);
+    this.inbox.emitChange();
+    return true;
   }
 
   tick(): Promise<PrObserverTickResult> {

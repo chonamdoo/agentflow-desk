@@ -35,7 +35,14 @@ export interface AfRouteDeps {
   newRequestId?: () => string;
   newCardId?: () => string;
   onBackgroundError?: (op: string, error: unknown) => void;
-  onAfterOp?: (op: string) => void;
+  onAfterOp?: (
+    op: string,
+    context?: {
+      readonly input: Readonly<Record<string, unknown>>;
+      readonly code: number | null;
+      readonly timedOut: boolean;
+    },
+  ) => void;
   diagnostics?: AfDiagnosticsTracker;
   log?: AfLogger;
 }
@@ -367,7 +374,11 @@ export function afRoutes(deps: AfRouteDeps) {
         return c.json(executed.body, executed.status);
       }
       const body = entry.mapResult?.(executed.body, call) ?? executed.body;
-      deps.onAfterOp?.(op);
+      deps.onAfterOp?.(op, {
+        input: inputRecord,
+        code: executed.body.code,
+        timedOut: executed.body.timedOut,
+      });
       return c.json(body, 200);
     });
 }

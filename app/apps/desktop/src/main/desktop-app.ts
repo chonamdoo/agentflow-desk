@@ -291,7 +291,8 @@ export class DesktopApp {
   }
 
   show(): void {
-    this.window?.show();
+    if (!this.window || this.window.isDestroyed()) return;
+    this.window.show();
   }
 
   /** A second launch (or an `agentflow-desk://` link on Windows and Linux) focuses this instance. */
@@ -314,6 +315,10 @@ export class DesktopApp {
   }
 
   private navigate(path: string): void {
+    if (!this.window || this.window.isDestroyed()) {
+      this.pendingPath = path;
+      return;
+    }
     this.show();
     if (this.loaded) this.window.window.webContents.send(CHANNELS.navigate, path);
     else this.pendingPath = path;

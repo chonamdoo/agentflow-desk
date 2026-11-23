@@ -393,10 +393,13 @@ export class SessionService {
     from: QueueSender = "user",
   ): Promise<SendMessageResponse & { queuedMessageId?: string }> {
     const session = this.deps.repo.get(id);
-    this.deps.legacyGuard?.assertAfSessionLive(session, "messages");
-    assertProjectActive(this.deps.projects, session);
     // A newer session holds the role: this one stays archived (§8.1).
     if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
+    if (session.archivedAt && this.isAfSession(session)) {
+      throw conflict("Session is archived", "archived_session");
+    }
+    this.deps.legacyGuard?.assertAfSessionLive(session, "messages");
+    assertProjectActive(this.deps.projects, session);
     if (NOT_STARTED.has(session.status)) return this.enqueue(id, req.input, from);
     // A turn on its way to the runner counts as running, though there is nothing to steer yet.
     // So does a session being retired: the message moves on with its queue (`stopKeepingQueue`).
@@ -444,6 +447,8 @@ export class SessionService {
     options?: { queued?: boolean; queuedMessageId?: string },
   ): Promise<void> {
     const session = this.deps.repo.get(id);
+    if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
+    if (session.archivedAt) throw conflict("Session is archived", "archived_session");
     this.deps.legacyGuard?.assertAfSessionLive(session, "steer");
     assertProjectActive(this.deps.projects, session);
     if (!BUSY.has(session.status)) throw conflict("No turn is running", "no_turn");
@@ -512,7 +517,9 @@ export class SessionService {
 
   /** Answer a question or approval; `by` is who answered a question (the user or the PM). */
   async respond(id: string, req: RespondRequest, by: Answerer = "user"): Promise<void> {
-    this.deps.repo.get(id);
+    const session = this.deps.repo.get(id);
+    if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
+    if (session.archivedAt) throw conflict("Session is archived", "archived_session");
     // Questions asked through CodeDen's ask_user tool are answered here, not by the provider.
     if (await this.deps.questions.respond(id, req.requestId, req.response, by)) return;
     await this.runnerOf(id)

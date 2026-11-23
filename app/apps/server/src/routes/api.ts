@@ -139,7 +139,18 @@ export function createApi(ctx: ApiContext) {
     homeDir: s.paths.home,
     testMode: ctx.testMode ?? process.env.AFDESK_TEST === "1",
     diagnostics,
-    onAfterOp: ctx.onAfterOp,
+    onAfterOp: (op, opCtx) => {
+      if (
+        op === "merge" &&
+        opCtx &&
+        (opCtx.code !== 0 || opCtx.timedOut) &&
+        typeof opCtx.input.project === "string" &&
+        typeof opCtx.input.run === "string"
+      ) {
+        s.prObserver?.invalidatePr(opCtx.input.project, opCtx.input.run);
+      }
+      ctx.onAfterOp?.(op);
+    },
     log: ctx.log,
   };
 

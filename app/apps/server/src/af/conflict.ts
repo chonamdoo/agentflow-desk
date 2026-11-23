@@ -23,6 +23,32 @@ export interface AfConflictTrackerDeps {
 
 const LIVE_CONFLICT_STATES = new Set(["WORKING", "IDLE", "PAUSED", "NEEDS_YOU"]);
 
+function withNoAutoMaintenanceEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const rawCount = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10);
+  const count = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+  const hasEntry = (key: string, value: string): boolean => {
+    for (let i = count - 1; i >= 0; i -= 1) {
+      if (env[`GIT_CONFIG_KEY_${i}`]?.toLowerCase() === key) {
+        return env[`GIT_CONFIG_VALUE_${i}`] === value;
+      }
+    }
+    return false;
+  };
+  const additions: Array<[string, string]> = [];
+  if (!hasEntry("maintenance.auto", "false")) additions.push(["maintenance.auto", "false"]);
+  if (!hasEntry("gc.auto", "0")) additions.push(["gc.auto", "0"]);
+  if (additions.length === 0) return env;
+  const next: NodeJS.ProcessEnv = { ...env };
+  let idx = count;
+  for (const [key, value] of additions) {
+    next[`GIT_CONFIG_KEY_${idx}`] = key;
+    next[`GIT_CONFIG_VALUE_${idx}`] = value;
+    idx += 1;
+  }
+  next.GIT_CONFIG_COUNT = String(idx);
+  return next;
+}
+
 function isSafeGitRef(value: string): boolean {
   return (
     value.length > 0 &&
@@ -170,6 +196,7 @@ export class AfConflictTracker {
             ["diff", "--no-ext-diff", "--no-textconv", "--name-only", `${base}..HEAD`, "--"],
             {
               cwd: worktree,
+              env: withNoAutoMaintenanceEnv(process.env),
               timeoutMs: 10_000,
               signal: this.shutdown.signal,
             },

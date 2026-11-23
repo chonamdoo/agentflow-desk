@@ -30,6 +30,7 @@ import type { ProjectionProjectRecord } from "../af/projection-db";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
+import { archivedRoleRefusal, isArchivedRoleSession } from "../services/sessions/archived-role";
 import { clientItemRecord } from "../services/sessions/client-items";
 import { exportSessionTranscript } from "../services/sessions/transcript-export";
 import { jsonBody, queryOf } from "./validate";
@@ -116,6 +117,10 @@ export function sessionRoutes(
       .post("/:id/messages", jsonBody(SendMessageRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
+        if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
+        if (session.archivedAt && s.sessions.isAfSession(session)) {
+          throw conflict("Session is archived", "archived_session");
+        }
         afGuard.assertAfSessionLive(session, "messages");
         const req = c.req.valid("json");
         if (session.role === "pm" || session.role === "orchestrator") {
@@ -141,6 +146,8 @@ export function sessionRoutes(
       .post("/:id/steer", jsonBody(SteerRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
+        if (isArchivedRoleSession(session)) throw archivedRoleRefusal(session);
+        if (session.archivedAt) throw conflict("Session is archived", "archived_session");
         afGuard.assertAfSessionLive(session, "steer");
         const { input } = c.req.valid("json");
         if (session.role === "pm" || session.role === "orchestrator") {

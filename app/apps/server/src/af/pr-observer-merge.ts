@@ -11,6 +11,7 @@ export class PrObserverMerge {
     private readonly pollIntervalMs: number,
     private readonly now: () => number,
     private readonly log?: (message: string) => void,
+    private readonly onMergeRefused?: (state: CardPollState) => void,
   ) {}
 
   resetBackoff(state: CardPollState): void {
@@ -33,6 +34,20 @@ export class PrObserverMerge {
         signal,
       });
       signal.throwIfAborted();
+      if (!result.timedOut && result.code === 2) {
+        if (state.requestUrl === requestUrl) {
+          state.etag = undefined;
+          state.mergedEtag = null;
+          state.observedMergePending = false;
+          this.resetBackoff(state);
+          const detail = (result.stderr || result.stdout || "refused").trim();
+          this.log?.(
+            `Observed merge refused for ${state.project}/${state.run} (code=2): ${detail}`,
+          );
+          this.onMergeRefused?.(state);
+        }
+        return "polled";
+      }
       if (result.code !== 0 || result.timedOut) {
         throw new Error(`af merge exited with code=${result.code} timedOut=${result.timedOut}`);
       }
