@@ -654,7 +654,7 @@ pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> af_core::record
 
 /// The stack's profile from the bundle copy, re-resolved and checked
 /// against the pin's digests (`None`: missing or not the pinned profile).
-fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
+fn resolve_pinned_profile(dir: &RunDir, pin: &StackPin) -> Option<af_decl::profile::Resolved> {
     let bytes = dir.read_in("bundle", &profile_copy_name(&pin.id)).ok()??;
     let copy: Value = serde_json::from_slice(&bytes).ok()?;
     let resolved = decl::resolve_copy(&pin.profile, &copy).ok()?;
@@ -662,6 +662,20 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
     {
         return None;
     }
+    Some(resolved)
+}
+
+pub(crate) fn bundle_uses_gate_mode(common: &Path, run: &str, records: &[Record]) -> bool {
+    let Ok(dir) = RunDir::open(common, run) else {
+        return false;
+    };
+    pinned_stacks(records)
+        .iter()
+        .any(|pin| resolve_pinned_profile(&dir, pin).is_some_and(|p| p.uses_gate_mode))
+}
+
+fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
+    let resolved = resolve_pinned_profile(dir, pin)?;
     let p = &resolved.profile;
     let strings = |v: &Value| -> Vec<String> {
         v.as_array()
@@ -1526,6 +1540,11 @@ struct LockNeeds {
 }
 
 impl LockNeeds {
+    const UV: Self = Self {
+        uv: true,
+        npm: false,
+    };
+
     const BOTH: Self = Self {
         uv: true,
         npm: true,
@@ -1563,23 +1582,7 @@ impl LockNeeds {
             return Self::from_inspection(info);
         }
         match name {
-            Some("python" | "python3") => match python_inline_kind(&gate.argv) {
-                PythonInline::Version => Self::default(),
-                PythonInline::Code(code) => {
-                    if python_source_needs_uv(&code) {
-                        Self {
-                            uv: true,
-                            npm: false,
-                        }
-                    } else {
-                        Self::default()
-                    }
-                }
-                PythonInline::Other => Self {
-                    uv: true,
-                    npm: false,
-                },
-            },
+            Some("python" | "python3") => Self::for_python_argv(&gate.argv),
             Some("node") => match node_inline_kind(&gate.argv) {
                 NodeInline::Version => Self::default(),
                 NodeInline::Code(code) => {
@@ -1612,10 +1615,7 @@ impl LockNeeds {
                 npm: true,
             },
             Some("git" | "gradle" | "gradlew" | "java" | "javac") => Self::default(),
-            Some(name) if name.ends_with(".py") => Self {
-                uv: true,
-                npm: false,
-            },
+            Some(name) if name.ends_with(".py") => Self::BOTH,
             Some(name)
                 if name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs") =>
             {
@@ -1630,6 +1630,52 @@ impl LockNeeds {
             },
             _ if is_project_tool(&gate.argv) => Self::BOTH,
             _ => Self::default(),
+        }
+    }
+
+    fn for_python_argv(argv: &[String]) -> Self {
+        match python_inline_kind(argv) {
+            PythonInline::Version => Self::default(),
+            PythonInline::Code(code) => Self::for_python_source(&code),
+            PythonInline::Other => Self::BOTH,
+        }
+    }
+
+    fn for_python_source(source: &str) -> Self {
+        if source
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                matches!(
+                    word,
+                    "subprocess"
+                        | "system"
+                        | "popen"
+                        | "posix_spawn"
+                        | "posix_spawnp"
+                        | "spawnl"
+                        | "spawnle"
+                        | "spawnlp"
+                        | "spawnlpe"
+                        | "spawnv"
+                        | "spawnve"
+                        | "spawnvp"
+                        | "spawnvpe"
+                        | "execl"
+                        | "execle"
+                        | "execlp"
+                        | "execlpe"
+                        | "execv"
+                        | "execve"
+                        | "execvp"
+                        | "execvpe"
+                )
+            })
+        {
+            Self::BOTH
+        } else if python_source_needs_uv(source) {
+            Self::UV
+        } else {
+            Self::default()
         }
     }
 
@@ -3011,6 +3057,7 @@ fn run_stack(
     let gates: Vec<GateRun> = all_gates.into_iter().map(|(_, g)| g).collect();
     let env_keys = gates
         .iter()
+        .filter(|g| g.mode == GateMode::Enforce)
         .find_map(|g| g.receipt.get("env_keys").cloned())
         .unwrap_or_else(|| json!(base_env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()));
     let receipt = json!({
@@ -6510,15 +6557,11 @@ fn inspect_shell_body(
                 .and_then(|n| n.to_str())
                 .unwrap_or(cmd.as_str());
             match cmd_name {
-                "python" | "python3" => match python_inline_kind(rest) {
-                    PythonInline::Version => {}
-                    PythonInline::Code(code) => {
-                        if python_source_needs_uv(&code) {
-                            out.uv = true;
-                        }
-                    }
-                    PythonInline::Other => out.uv = true,
-                },
+                "python" | "python3" => {
+                    let needs = LockNeeds::for_python_argv(rest);
+                    out.uv |= needs.uv;
+                    out.npm |= needs.npm;
+                }
                 "node" => match node_inline_kind(rest) {
                     NodeInline::Version => {}
                     NodeInline::Code(code) => {
@@ -6681,9 +6724,9 @@ fn inspect_script_path(
         out.jvm = true;
     }
     if target_interp.starts_with("python") {
-        if python_source_needs_uv(body) {
-            out.uv = true;
-        }
+        let needs = LockNeeds::for_python_source(body);
+        out.uv |= needs.uv;
+        out.npm |= needs.npm;
         return;
     }
     if target_interp == "node" {
@@ -6844,7 +6887,7 @@ mod k30_r4_tests {
     }
 
     #[test]
-    fn inline_python_and_node_stdlib_scripts_do_not_require_lock_provisioning() {
+    fn inline_gate_code_uses_locks_for_dependencies_and_delegated_commands() {
         let dir = std::env::temp_dir().join(format!("af-inline-needs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -6866,7 +6909,7 @@ mod k30_r4_tests {
                 "-c",
                 "from pathlib import Path\nimport os, json\n",
             ],
-            vec!["python", "-c", "import subprocess, re, math; print(1)"],
+            vec!["python", "-c", "import re, math; print(1)"],
             vec!["python3", "-V"],
         ] {
             assert_eq!(check(&argv), LockNeeds::default(), "{argv:?}");
@@ -6881,7 +6924,6 @@ mod k30_r4_tests {
                 "-c",
                 "import importlib; importlib.import_module('sys')",
             ],
-            vec!["python3", "-m", "pytest"],
         ] {
             assert_eq!(
                 check(&argv),
@@ -6892,6 +6934,14 @@ mod k30_r4_tests {
                 "{argv:?}"
             );
         }
+        for code in [
+            "import subprocess; subprocess.run(['pytest'], check=True)",
+            "from subprocess import run; run(['playwright'], check=True)",
+            "import os as runner; runner.system('pytest')",
+        ] {
+            assert_eq!(check(&["python3", "-c", code]), LockNeeds::BOTH, "{code}");
+        }
+        assert_eq!(check(&["python3", "-m", "pytest"]), LockNeeds::BOTH);
 
         for argv in [
             vec![

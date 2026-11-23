@@ -3019,7 +3019,7 @@ pub(crate) fn selected_profile_uses_gate_mode(
             && selection
                 .stacks
                 .iter()
-                .map_while(|stack| resolve_one(top, leader, stack).ok())
+                .filter_map(|stack| resolve_one(top, leader, stack).ok())
                 .any(|stack| stack.resolved.uses_gate_mode)
     })
 }
@@ -6280,23 +6280,62 @@ mod tests {
             "schema: 1\nprofile: python\n",
         )
         .unwrap();
-        let stack_check = [String::from("stack"), String::from("check")];
-        let capability = crate::required_relay_cap(&root, &stack_check);
-        assert_eq!(capability, Some("afdesk/4"));
-        assert!(matches!(
-            af_install::relay_with_cap(&root, capability),
-            af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
-        ));
+        let stack_commands = [
+            vec!["stack", "check"],
+            vec!["stack", "list"],
+            vec!["stack", "list", "--json"],
+            vec!["decl", "stacks"],
+            vec!["doctor"],
+        ];
+        for command in &stack_commands {
+            let words = command.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let capability = crate::required_relay_cap(&root, &words);
+            assert_eq!(capability, Some("afdesk/4"), "{command:?}");
+            assert!(matches!(
+                af_install::relay_with_cap(&root, capability),
+                af_install::Relay::KitTooOld { required, .. } if required == "afdesk/4"
+            ));
+        }
+        let pinned_list = [
+            "stack",
+            "list",
+            "--json",
+            "--run",
+            "0192f3a4-5b6c-7000-8000-000000000001",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            crate::required_relay_cap(&root, &pinned_list),
+            Some("afdesk/1")
+        );
+
+        fs::write(
+            root.join(".agent-flow/team.yaml"),
+            "schema: 1\nstacks:\n  - {id: missing, profile: nonexistent-profile, root: .}\n  - {id: default, profile: python, root: .}\n",
+        )
+        .unwrap();
+        for command in &stack_commands {
+            let words = command.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                crate::required_relay_cap(&root, &words),
+                Some("afdesk/4"),
+                "{command:?}"
+            );
+        }
 
         fs::write(
             root.join(".agent-flow/team.yaml"),
             "schema: 1\nprofile: generic\n",
         )
         .unwrap();
-        assert_eq!(
-            crate::required_relay_cap(&root, &stack_check),
-            Some("afdesk/1")
-        );
+        for command in &stack_commands {
+            let words = command.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                crate::required_relay_cap(&root, &words),
+                Some("afdesk/1"),
+                "{command:?}"
+            );
+        }
         let capability = crate::required_relay_cap(&root, &args);
         assert_eq!(capability, Some("afdesk/1"));
         assert!(matches!(
@@ -6312,6 +6351,21 @@ mod tests {
             Some("python"),
             || panic!("team selection must not invoke detection"),
         ));
+        fs::write(
+            root.join(".agent-flow/team.yaml"),
+            "schema: 1\nprofile: python\npolicy_envelope:\n  stacks:\n    allow_override: [local]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".agent-flow/stacks.local.yaml"),
+            "remove: [default]\n",
+        )
+        .unwrap();
+        let decl_stacks = ["decl".to_owned(), "stacks".to_owned()];
+        assert_eq!(
+            crate::required_relay_cap(&root, &decl_stacks),
+            Some("afdesk/1")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

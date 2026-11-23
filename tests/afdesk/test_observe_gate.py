@@ -62,17 +62,18 @@ def _setup_run(
         binary=binary,
         state_root=base / "state",
         home=base / "home",
-        files={".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n"},
+        files={
+            ".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n",
+            f".agent-flow/profiles/{pid}.yaml": _profile_yaml(gates, pid=pid, provision=provision),
+        },
         install_args=install_args,
     )
     return _prepare_run(
         ctx,
         base,
-        gates=gates,
         gate_files=gate_files,
         binary=binary,
         pid=pid,
-        provision=provision,
         executable_files=executable_files,
     )
 
@@ -81,20 +82,11 @@ def _prepare_run(
     ctx: harness.RepoContext,
     base: Path,
     *,
-    gates: list[dict],
     gate_files: dict[str, str],
     binary: Path,
     pid: str = PROFILE_ID,
-    provision: dict | None = None,
     executable_files: tuple[str, ...] = (),
 ) -> tuple[harness.RepoContext, harness.RunResult, Path]:
-    prof_path = ctx.path / ".agent-flow" / "profiles" / f"{pid}.yaml"
-    prof_path.parent.mkdir(parents=True, exist_ok=True)
-    prof_path.write_text(
-        _profile_yaml(gates, pid=pid, provision=provision),
-        encoding="utf-8",
-    )
-
     started = harness.start_run(ctx, profile=pid, binary=binary)
     ws = Path(started.ws_path)
 
@@ -502,6 +494,10 @@ if INDEX:
         "    sys.exit(3)\n"
         "sys.exit(0)\n"
     )
+    pref_gates = [
+        {"id": "enforce-gradle", "command": ["./gradlew", "enforceTask"], "required": True},
+        {"id": "e2e", "command": ["./gradlew", "e2eTest"], "mode": "observe", "timeout_s": 10},
+    ]
     pref_ctx = harness.new_repo(
         pref_base / "repo",
         binary=af,
@@ -509,6 +505,9 @@ if INDEX:
         home=pref_base / "home",
         files={
             ".agent-flow/team.yaml": "schema: 1\npolicy_envelope:\n  verify: {rerun_on_fail: 1}\n",
+            ".agent-flow/profiles/k30pref.yaml": _profile_yaml(
+                pref_gates, pid="k30pref", provision={"gradle": {"prefetch": True}},
+            ),
             "gradlew": base_gradlew,
         },
         install=False,
@@ -535,10 +534,6 @@ if INDEX:
         home=pref_ctx.home,
     )
     assert inst.returncode == 0, inst.stdout + inst.stderr
-    pref_gates = [
-        {"id": "enforce-gradle", "command": ["./gradlew", "enforceTask"], "required": True},
-        {"id": "e2e", "command": ["./gradlew", "e2eTest"], "mode": "observe", "timeout_s": 10},
-    ]
     pref_files = {
         "gradlew": (
             "#!/usr/bin/python3\n"
@@ -556,11 +551,9 @@ if INDEX:
     pref_ctx, pref_started, _ = _prepare_run(
         pref_ctx,
         pref_base,
-        gates=pref_gates,
         gate_files=pref_files,
         binary=af,
         pid="k30pref",
-        provision={"gradle": {"prefetch": True}},
         executable_files=("gradlew",),
     )
     pref_res = harness.run_af_env(
@@ -1078,8 +1071,8 @@ def test_observe_runs_after_required(tmp_path: Path):
         ord_c.unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize("with_observe", [False, True])
-def test_enforce_wrapper_keeps_locked_tools(tmp_path: Path, with_observe: bool):
+@pytest.mark.parametrize("mode", ["enforce", "enforce-with-observe", "observe"])
+def test_wrapper_keeps_locked_tools(tmp_path: Path, mode: str):
     af = harness.default_af_bin()
     uv = tmp_path / "uv"
     uv.write_text(
@@ -1087,7 +1080,7 @@ def test_enforce_wrapper_keeps_locked_tools(tmp_path: Path, with_observe: bool):
         "if [ \"$1\" = --version ]; then echo 'uv fixture'; exit 0; fi\n"
         "if [ \"$1\" != sync ]; then exit 99; fi\n"
         "/bin/mkdir -p .venv/bin\n"
-        "printf '#!/bin/sh\\nexit 0\\n' > .venv/bin/pytest\n"
+        "printf '#!/bin/sh\\nprintf locked-pytest\\n' > .venv/bin/pytest\n"
         "/bin/chmod +x .venv/bin/pytest\n",
     )
     uv.chmod(0o755)
@@ -1096,7 +1089,10 @@ def test_enforce_wrapper_keeps_locked_tools(tmp_path: Path, with_observe: bool):
         "command": ["python3", "-c", "import subprocess; subprocess.run(['pytest'], check=True)"],
         "required": True,
     }]
-    if with_observe:
+    if mode == "observe":
+        gates[0]["mode"] = "observe"
+        del gates[0]["required"]
+    elif mode == "enforce-with-observe":
         gates.append({"id": "e2e", "command": ["python3", "-c", "pass"], "mode": "observe"})
     ctx, started, _ = _setup_run(
         tmp_path, gates=gates, gate_files={"uv.lock": "version = 1\n"}, binary=af,
@@ -1109,8 +1105,17 @@ def test_enforce_wrapper_keeps_locked_tools(tmp_path: Path, with_observe: bool):
     assert result.returncode in (0, 2), result.stdout + result.stderr
     receipt = _latest_verify_receipt(ctx, started.run_id)
     assert receipt["result"] == "green", receipt
-    assert receipt["provisioning"]["kind"] == "uv_lock"
-    assert (receipt["gates"][0]["id"], receipt["gates"][0]["exit_code"]) == ("unit", 0)
+    wrapper = receipt["gates"][0]
+    assert (wrapper["id"], wrapper["outcome"], wrapper["exit_code"]) == ("unit", "green", 0)
+    assert wrapper["stdout"] == "locked-pytest"
+    if mode == "observe":
+        assert wrapper["mode"] == "observe"
+        assert wrapper["provisioning"]["kind"] == "uv_lock"
+        assert receipt["provisioning"]["kind"] == "none"
+        assert "VIRTUAL_ENV" not in receipt["env_keys"]
+    else:
+        assert wrapper["mode"] == "enforce"
+        assert receipt["provisioning"]["kind"] == "uv_lock"
 
 
 @pytest.mark.parametrize("with_observe", [False, True])
@@ -1280,13 +1285,13 @@ def test_summary_lists_observed(tmp_path: Path):
     ]
 
 
-def test_stack_commands_relay_only_when_queried_profiles_are_supported(tmp_path: Path):
+def test_stack_commands_resolve_gate_modes_in_local_overrides(tmp_path: Path):
     af = harness.default_af_bin()
     base_profile = _profile_yaml([{"id": "unit", "command": ["python3", "-c", "pass"]}])
     override = 'gates:\n  - id: unit\n    command: ["python3", "-c", "pass"]\n    mode: enforce\n'
     stack_team = f"schema: 1\nstacks:\n  - {{id: default, profile: {PROFILE_ID}, root: .}}\n"
 
-    def repo(name: str, team: str, *, local_override: bool = False, capable: bool = False) -> harness.RepoContext:
+    def repo(name: str, team: str, *, local_override: bool = False) -> harness.RepoContext:
         files = {
             ".agent-flow/team.yaml": team,
             f".agent-flow/profiles/{PROFILE_ID}.yaml": base_profile,
@@ -1295,41 +1300,12 @@ def test_stack_commands_relay_only_when_queried_profiles_are_supported(tmp_path:
             files[f".agent-flow/profiles/{PROFILE_ID}.local.yaml"] = override
         if name == "removed":
             files[".agent-flow/stacks.local.yaml"] = "remove: [default]\n"
-        ctx = harness.new_repo(tmp_path / name / "repo", binary=af, files=files)
-        if not capable:
-            kit_path = ctx.common / "agent-flow" / "kit" / "kit.json"
-            kit = json.loads(kit_path.read_text(encoding="utf-8"))
-            kit["kit"]["capabilities"].remove("afdesk/4")
-            kit_path.write_text(json.dumps(kit), encoding="utf-8")
-        return ctx
+        return harness.new_repo(tmp_path / name / "repo", binary=af, files=files)
 
     def run(ctx: harness.RepoContext, args: list[str]) -> subprocess.CompletedProcess:
         return harness.run_af_env(
             args, cwd=ctx.path, binary=af, home=ctx.home, state_root=ctx.state_root,
         )
-
-    commands = (["stack", "check"], ["decl", "stacks"])
-    legacy = repo("legacy", stack_team)
-    for args in commands:
-        result = run(legacy, args)
-        assert result.returncode == 0, result.stdout + result.stderr
-
-    requires_mode = repo("requires-mode", stack_team, local_override=True)
-    for args in commands:
-        result = run(requires_mode, args)
-        assert result.returncode == 78, result.stdout + result.stderr
-        assert result.stderr.startswith("af: kit_too_old:")
-        assert "afdesk/4" in result.stderr
-        assert result.stdout == ""
-
-    missing = repo(
-        "missing", stack_team + "  - {id: missing, profile: nonexistent-profile, root: other}\n",
-        local_override=True,
-    )
-    for args in commands:
-        result = run(missing, args)
-        assert result.returncode == 78, result.stdout + result.stderr
-        assert result.stderr.startswith("af: kit_too_old:")
 
     removed = repo(
         "removed",
@@ -1340,10 +1316,12 @@ def test_stack_commands_relay_only_when_queried_profiles_are_supported(tmp_path:
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(result.stdout)["stacks"] == []
 
-    capable = repo("capable", stack_team, local_override=True, capable=True)
+    commands = (["stack", "check"], ["stack", "list", "--json"], ["decl", "stacks"])
+    capable = repo("capable", stack_team, local_override=True)
     for args in commands:
         result = run(capable, args)
         assert result.returncode == 0, result.stdout + result.stderr
+        assert json.loads(result.stdout)["stacks"][0]["profile"] == PROFILE_ID
 
 
 def test_enforce_is_default(tmp_path: Path):
@@ -1461,17 +1439,18 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
     af = harness.default_af_bin()
     base = tmp_path / "t10"
     base.mkdir(parents=True, exist_ok=True)
+    gates = [
+        {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
+        {"id": "observe-test", "command": ["python3", "hang_gate.py"], "mode": "observe"},
+    ]
     ctx = harness.new_repo(
         base / "repo",
         binary=af,
         state_root=base / "state",
         home=base / "home",
+        files={f".agent-flow/profiles/{PROFILE_ID}.yaml": _profile_yaml(gates)},
         install_args=("--ci",),
     )
-    gates = [
-        {"id": "enforce-test", "command": ["python3", "pass_gate.py"], "required": True},
-        {"id": "observe-test", "command": ["python3", "hang_gate.py"], "mode": "observe"},
-    ]
     gate_files = {
         "pass_gate.py": "import os\np = os.environ.get('AF_VERIFY_JUNIT')\nif p:\n    with open(p, 'w') as f: f.write('<testsuite tests=\"1\"><testcase name=\"p\"/></testsuite>')\n",
         "hang_gate.py": "import time\ntime.sleep(60)\n",
@@ -1480,7 +1459,7 @@ def test_observe_gate_killed_by_cancel(tmp_path: Path):
         binary=af, state_root=ctx.state_root, home=ctx.home, repo=ctx
     ) as scope_root:
         ctx, started, ws = _prepare_run(
-            ctx, base, gates=gates, gate_files=gate_files, binary=af
+            ctx, base, gate_files=gate_files, binary=af
         )
         t = threading.Thread(
             target=lambda: harness.run_af_env(

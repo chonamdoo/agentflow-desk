@@ -959,10 +959,16 @@ fn required_relay_cap(cwd: &Path, args: &[String]) -> Option<&'static str> {
             decl::profile_arg_uses_gate_mode(cwd, id, Some(stack))
         }
         ["decl", "stacks"] => decl::stacks_use_gate_mode(cwd),
-        ["stack", "check"] => decl::stack_check_uses_gate_mode(cwd),
+        ["stack", ..] => stack_staging::parse(&args[1..])
+            .is_ok_and(|verb| decl::stack_uses_gate_mode(cwd, &verb)),
+        ["doctor"] | ["doctor", "--refresh"] => decl::stack_preview_uses_gate_mode(cwd),
         ["start", ..] => {
             start::parse(&args[1..]).is_ok_and(|opts| decl::start_uses_gate_mode(cwd, &opts))
         }
+        ["continue", rest @ ..] => lifecycle::parse_continue(rest)
+            .is_some_and(|opts| decl::run_uses_gate_mode(cwd, &opts.select)),
+        ["status", rest @ ..] => lifecycle::parse_status(rest)
+            .is_some_and(|opts| opts.summary && decl::run_uses_gate_mode(cwd, &opts.select)),
         _ => false,
     };
     Some(if needs_afdesk4 {
