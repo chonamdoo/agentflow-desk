@@ -642,6 +642,16 @@ function validateExplicitStateRoot(value: string, sourceLabel: string): string {
   return trimmed;
 }
 
+function isSecretStartRefusal(result: AfResult): boolean {
+  if (result.code !== 2) return false;
+  try {
+    const refusal = JSON.parse(result.stdout) as { refused?: unknown } | null;
+    return refusal?.refused === "secret_shaped";
+  } catch {
+    return false;
+  }
+}
+
 export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
   let cachedStateRootPromise: Promise<string> | undefined;
   let lastStateRootFailure: { at: number; error: unknown } | undefined;
@@ -713,18 +723,22 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
     return cachedStateRootPromise;
   };
 
-  const appendCallRecord = (call: AfCall, exe: string, code: number): void => {
+  const appendCallRecord = (call: AfCall, exe: string, result: AfResult): void => {
     const home = currentHome();
     const logPath = join(home, "af-calls.jsonl");
     try {
       mkdirSync(dirname(logPath), { recursive: true });
       const seq = peekNextSeq(logPath, reportLogError);
+      const argv =
+        resolveAfVerb(call.argv) === "start" && isSecretStartRefusal(result)
+          ? ["start", "[redacted]"]
+          : [...call.argv];
       const entry = {
         seq,
         kind: call.kind,
-        argv: [...call.argv],
+        argv,
         exe,
-        code,
+        code: result.code,
         human: call.human === true,
       };
       appendFileSync(logPath, `${JSON.stringify(entry)}\n`, "utf8");
@@ -774,7 +788,7 @@ export function createAfInvoker(opts: AfInvokerOptions = {}): AfInvoker {
       killGraceMs,
       maxStreamingOutputBytes,
     );
-    appendCallRecord(call, exe, result.code);
+    appendCallRecord(call, exe, result);
     return result;
   };
 
