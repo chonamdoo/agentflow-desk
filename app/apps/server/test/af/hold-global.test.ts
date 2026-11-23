@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildAfState } from "../../src/af/af-state";
+import { createContainmentReader } from "../../src/af/containment";
 import { ProjectionDb } from "../../src/af/projection-db";
 import { AF_PM_ROUTES, AF_ROUTES, type AfCall } from "../../src/af/routes-table";
 import { afRoutes } from "../../src/routes/af";
@@ -126,7 +127,27 @@ describe("M3 C22 hold-global route and unregistered scopes projection", () => {
         projects: [],
       });
 
-      const state = buildAfState(db, dir, undefined);
+      const state = buildAfState(db, dir, undefined, undefined, {
+        containment: "landlock",
+        unregistered_scopes: [
+          {
+            leaf: "run-orphan-1",
+            project: "unreg-repo",
+            path: "/tmp/unreg-repo",
+            run: "run-orphan-1",
+            members: 2,
+            supervisor_alive: true,
+          },
+          {
+            leaf: "run-doctor-2",
+            project: "doctor-repo",
+            path: "/tmp/doctor-repo",
+            run: "run-doctor-2",
+            members: 1,
+            supervisor_alive: true,
+          },
+        ],
+      });
       expect(state.hold).toEqual({ gen: 2, mode: "pause", scope: "global", drained: true });
       expect(state.unregistered_scopes).toEqual([
         {
@@ -137,7 +158,137 @@ describe("M3 C22 hold-global route and unregistered scopes projection", () => {
           members: 2,
           supervisor_alive: true,
         },
+        {
+          leaf: "run-doctor-2",
+          project: "doctor-repo",
+          path: "/tmp/doctor-repo",
+          run: "run-doctor-2",
+          members: 1,
+          supervisor_alive: true,
+        },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("extracts unregistered_scopes from af doctor via createContainmentReader", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "af-c22-doctor-"));
+    dirs.push(dir);
+    const repoDir = join(dir, "repo-1");
+    mkdirSync(repoDir, { recursive: true });
+    const db = new ProjectionDb(join(dir, "projection.db"));
+    try {
+      db.applySnapshot({
+        schema: "af-board/1",
+        state_root: dir,
+        projects: [
+          {
+            id: "proj-1",
+            path: repoDir,
+            board: { schema: "af-board/1", cards: [], runs: [] },
+          },
+        ],
+      });
+
+      const reader = createContainmentReader(async () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          doctor: {
+            scope: { grade: "A", containment: "landlock", root: "/sys/fs/cgroup/af" },
+            recovery: { timer: true },
+            unregistered_scopes: [
+              {
+                leaf: "run-doctor-only",
+                project: "outside-repo",
+                path: "/tmp/outside-repo",
+                run: "run-doctor-only",
+                members: 2,
+                supervisor_alive: true,
+              },
+            ],
+          },
+        }),
+        stderr: "",
+        timedOut: false,
+      }));
+      await reader.refresh(db);
+
+      const diag = reader.diagnostics();
+      expect(diag?.unregistered_scopes).toEqual([
+        {
+          leaf: "run-doctor-only",
+          project: "outside-repo",
+          path: "/tmp/outside-repo",
+          run: "run-doctor-only",
+          members: 2,
+          supervisor_alive: true,
+        },
+      ]);
+
+      const state = buildAfState(db, dir, undefined, undefined, diag);
+      expect(state.unregistered_scopes).toEqual(diag?.unregistered_scopes);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("queries af doctor --all from fallbackCwd with 0 projects and clears unregistered_scopes after invalidate()", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "af-c22-doctor-zero-"));
+    dirs.push(dir);
+    const db = new ProjectionDb(join(dir, "projection.db"));
+    try {
+      db.applySnapshot({
+        schema: "af-board/1",
+        state_root: dir,
+        projects: [],
+      });
+
+      const doctorCalls: AfCall[] = [];
+      let registered = false;
+      const reader = createContainmentReader(
+        async (call) => {
+          doctorCalls.push(call);
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              doctor: {
+                scope: { grade: "A", containment: "landlock", root: "/sys/fs/cgroup/af" },
+                unregistered_scopes: registered
+                  ? []
+                  : [
+                      {
+                        leaf: "run-zero-proj",
+                        project: "stray",
+                        path: "/tmp/stray",
+                        run: "run-zero-proj",
+                        members: 1,
+                        supervisor_alive: true,
+                      },
+                    ],
+              },
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        },
+        { fallbackCwd: dir },
+      );
+
+      await reader.refresh(db);
+      expect(doctorCalls).toHaveLength(1);
+      expect(doctorCalls[0]?.argv).toEqual(["doctor", "--all"]);
+      expect(doctorCalls[0]?.cwd).toBe(dir);
+      expect(reader.diagnostics()?.unregistered_scopes).toHaveLength(1);
+
+      registered = true;
+      await reader.refresh(db);
+      expect(doctorCalls).toHaveLength(1);
+
+      reader.invalidate();
+      await reader.refresh(db);
+      expect(doctorCalls).toHaveLength(2);
+      expect(reader.diagnostics()?.unregistered_scopes).toBeUndefined();
     } finally {
       db.close();
     }

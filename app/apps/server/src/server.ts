@@ -266,7 +266,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     prepareProjectGit: af.prepareProjectGit,
     getContainment: af.getContainment,
     getDoctorScope: af.getDoctorScope,
-    onAfterOp: () => {
+    onAfterOp: (op) => {
+      if (op === "project-add" || op === "project-remove" || op === "hold-global") {
+        af.invalidateDoctorScope();
+      }
       void projector?.refresh();
     },
     testMode: af.testMode,

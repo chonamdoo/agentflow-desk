@@ -1,4 +1,4 @@
-import { InboxItem, type Project, type Snapshot } from "@codeden/contracts";
+import { InboxItem, type Project, type Session, type Snapshot } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -61,10 +61,32 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
     const template = base.projects[0] as Project;
     const projA = makeProject(template, "proj-a", "Alpha Repo", "/repos/alpha");
     const projB = makeProject(template, "proj-b", "Beta Repo", "/repos/beta");
+    const sessionTemplate = (base.sessions.find((s) => s.role === "agent") ??
+      base.sessions[0]) as Session;
+    const attachedSession: Session = {
+      ...sessionTemplate,
+      id: "sess-attached-a1",
+      projectId: "proj-a",
+      role: "agent",
+      status: "running",
+      title: "Attached worker a1",
+      af_run: "run-a1",
+      archivedAt: null,
+    };
+    const standaloneSession: Session = {
+      ...sessionTemplate,
+      id: "sess-standalone-a1",
+      projectId: "proj-a",
+      role: "agent",
+      status: "running",
+      title: "Standalone worker a1",
+      af_run: null,
+      archivedAt: null,
+    };
     const snapshot: Snapshot = {
       ...base,
       projects: [projA, projB],
-      sessions: [],
+      sessions: [attachedSession, standaloneSession],
       inbox: [
         makeInboxItem("in-a1", "proj-a", "Approve Alpha 1", "approval"),
         makeInboxItem("in-a2", "proj-a", "Notice Alpha 2", "message"),
@@ -133,6 +155,12 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
     expect(cards[0]?.textContent).toContain("WORKING");
     expect(cards[1]?.textContent).toContain("Beta card one");
     expect(cards[1]?.textContent).toContain("NEEDS_YOU");
+    const attachedLinks = screen
+      .getAllByRole("link")
+      .filter((el) => el.getAttribute("href") === "/sessions/sess-attached-a1");
+    expect(attachedLinks).toHaveLength(1);
+    expect(screen.queryByText("Attached worker a1")).toBeNull();
+    expect(screen.getByText("Standalone worker a1")).toBeTruthy();
   });
 
   it("global hold defaults to pause, requires confirmation for cancel, and clears global hold", async () => {
@@ -170,6 +198,7 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
     renderWithClient(
       <>
         <AfHoldBanner globalOnly />
+        <AfHoldBanner projectId="proj-a" />
         <AfGlobalHoldButton />
       </>,
       createHttpClient("http://desk"),
@@ -181,6 +210,8 @@ describe("M3 C22 UI: 3-tier tree, per-project INBOX badges, global hold, and unr
       expect(opCalls).toContainEqual(expect.objectContaining({ body: { mode: "pause" } }));
     });
     expect(await screen.findByTestId("af-global-hold-banner")).toBeTruthy();
+    expect(screen.queryByTestId("af-hold-banner")).toBeNull();
+    expect(screen.getAllByTestId("af-global-hold-clear")).toHaveLength(1);
 
     fireEvent.click(screen.getByTestId("af-global-hold-cancel-trigger"));
     const dialog = await screen.findByTestId("af-global-cancel-hold-dialog");

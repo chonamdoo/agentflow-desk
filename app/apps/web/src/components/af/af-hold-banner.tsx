@@ -31,11 +31,15 @@ export function AfHoldBanner({
     !globalOnly && projectId ? afState?.projects?.find((p) => p.id === projectId)?.hold : null;
   const projectHold = rawProjectHold?.scope !== "global" ? rawProjectHold : null;
   const globalHold = afState?.hold ?? null;
-  const hold = globalOnly ? globalHold : (projectHold ?? globalHold ?? rawProjectHold ?? null);
+  const hold = globalOnly
+    ? globalHold
+    : projectId
+      ? projectHold
+      : (projectHold ?? globalHold ?? null);
 
   if (!hold) return null;
 
-  const isGlobal = !projectHold;
+  const isGlobal = globalOnly || !projectHold;
   const modeLabel = hold.mode === "pause" ? "일시정지" : "취소";
   const title = isGlobal ? `전체 보류 중 (${modeLabel})` : `저장소 보류 중 (${modeLabel})`;
 
@@ -387,7 +391,7 @@ export function AfUnregisteredScopesBanner() {
               <span>{label}</span>
               {scope.run && <span className="opacity-75">({scope.run})</span>}
               {typeof scope.members === "number" && (
-                <span className="opacity-75">{scope.members}명</span>
+                <span className="opacity-75">프로세스 {scope.members}</span>
               )}
               {scope.path && (
                 <button

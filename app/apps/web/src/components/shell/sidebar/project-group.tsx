@@ -100,7 +100,13 @@ export function ProjectGroup({
   const agents = sortSessions(sessions.filter((s) => s.role === "agent" && !s.archivedAt));
   // Counted by the server: the snapshot carries only the recently archived sessions.
   const archived = useSnapshotData((s) => s.archivedSessionCounts[project.id] ?? 0, 0);
-  const visible = showAll ? agents : agents.slice(0, LIMIT);
+  const attachedCardSessionIds = new Set(
+    afCards
+      .map((card) => (card.run ? agents.find((s) => s.af_run === card.run)?.id : undefined))
+      .filter((id): id is string => Boolean(id)),
+  );
+  const standaloneAgents = agents.filter((s) => !attachedCardSessionIds.has(s.id));
+  const visible = showAll ? standaloneAgents : standaloneAgents.slice(0, LIMIT);
   const attention = agents.some((s) => s.status === "waiting");
   const running = agents.filter((s) => statusTone[s.status] === "running").length;
 
@@ -286,13 +292,13 @@ export function ProjectGroup({
           {visible.map((s) => (
             <SessionRow key={s.id} session={s} />
           ))}
-          {agents.length > LIMIT && (
+          {standaloneAgents.length > LIMIT && (
             <button
               type="button"
               onClick={() => setShowAll((v) => !v)}
               className={cn(rowBase, childRow, "h-7 text-xs text-muted-foreground")}
             >
-              {showAll ? "Show less" : `Show ${agents.length - LIMIT} more`}
+              {showAll ? "Show less" : `Show ${standaloneAgents.length - LIMIT} more`}
             </button>
           )}
           <ProjectAutomations projectId={project.id} />

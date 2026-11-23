@@ -39,6 +39,7 @@ const ALL_OPS = [
   "gc",
   "publish",
   "hold",
+  "hold-global",
   "claim",
   "project-add",
   "project-remove",
@@ -564,6 +565,13 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
         expectedTimeoutMs: 60_000,
       },
       {
+        op: "hold-global",
+        body: { mode: "pause" },
+        expectedArgv: ["hold", "--global", "--pause"],
+        expectedCwd: "/tmp/af-home",
+        expectedTimeoutMs: 600_000,
+      },
+      {
         op: "claim",
         body: { project: "proj-1", card: "c-10" },
         expectedArgv: ["host", "claim", "--origin", "card:c-10"],
@@ -712,15 +720,7 @@ describe("M1 C5 AF_ROUTES and /api/af/:op handler", () => {
 
     const h = createHarness();
 
-    for (const op of [
-      "unknown",
-      "rebase",
-      "hold-global",
-      "status",
-      "toString",
-      "constructor",
-      "__proto__",
-    ]) {
+    for (const op of ["unknown", "rebase", "status", "toString", "constructor", "__proto__"]) {
       const res = await postOp(h.app, op, { project: "proj-1" });
       expect(res.status).toBe(404);
       expect(res.json).toMatchObject({ error: { code: "unknown_af_op" } });

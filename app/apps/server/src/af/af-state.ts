@@ -40,6 +40,22 @@ function parseUnregisteredScopes(raw: unknown): AfUnregisteredScope[] {
   return items;
 }
 
+function mergeUnregisteredScopes(
+  fromGlobal: readonly AfUnregisteredScope[],
+  fromDoctor?: readonly AfUnregisteredScope[],
+): AfUnregisteredScope[] {
+  const seen = new Set<string>();
+  const merged: AfUnregisteredScope[] = [];
+  for (const list of [fromGlobal, fromDoctor ?? []]) {
+    for (const item of list) {
+      if (seen.has(item.leaf)) continue;
+      seen.add(item.leaf);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 export function buildAfState(
   projectionDb: ProjectionDb | null | undefined,
   machineStateRoot: string | null,
@@ -51,6 +67,7 @@ export function buildAfState(
 ): AfState {
   const presets = listPresetSummaries(homeDir);
   if (!projectionDb?.isInitialized()) {
+    const doctorUnregistered = doctorScope?.unregistered_scopes ?? [];
     return {
       state_root: null,
       host_state_root: machineStateRoot,
@@ -58,6 +75,7 @@ export function buildAfState(
       state_root_warning: null,
       hold: null,
       ...(presets.length > 0 ? { presets } : {}),
+      ...(doctorUnregistered.length > 0 ? { unregistered_scopes: doctorUnregistered } : {}),
       projects: [],
       cards: [],
       runs: [],
@@ -66,18 +84,22 @@ export function buildAfState(
   const dump = projectionDb.dumpSnapshot();
   const globalMetaRaw = projectionDb.getMeta("global_json");
   let globalHold: AfHoldState | null = null;
-  let unregisteredScopes: AfUnregisteredScope[] = [];
+  let globalUnregistered: AfUnregisteredScope[] = [];
   if (globalMetaRaw) {
     try {
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
-      unregisteredScopes = parseUnregisteredScopes(
+      globalUnregistered = parseUnregisteredScopes(
         parsed?.unregistered_scopes ?? parsed?.unregistered,
       );
     } catch (err) {
       log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  const unregisteredScopes = mergeUnregisteredScopes(
+    globalUnregistered,
+    doctorScope?.unregistered_scopes,
+  );
   const stateRootFromMeta = projectionDb.getMeta("state_root") || null;
   const canonMachineRoot = machineStateRoot ? canonicalPath(machineStateRoot) : null;
   const resolvedContainment = containment ?? doctorScope?.containment;
