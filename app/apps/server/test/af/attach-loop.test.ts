@@ -7,6 +7,7 @@ import {
   type RunnerCommandOf,
   type Session,
 } from "@codeden/contracts";
+import { wrapCommand } from "@codeden/providers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AfAttachLoop,
@@ -16,6 +17,7 @@ import {
 } from "../../src/af/attach-loop";
 import type { AfCall, AfInvoker, AfResult } from "../../src/af/invoke";
 import { type AfBoardAllSnapshot, ProjectionDb } from "../../src/af/projection-db";
+import { createAfRuntime } from "../../src/af/runtime";
 import type { TurnRecord } from "../../src/events/reducer/types";
 import { McpTokenStore } from "../../src/mcp/tokens";
 import { RunnerCommandError } from "../../src/runner/client";
@@ -27,6 +29,7 @@ import { SessionLauncher } from "../../src/services/sessions/launcher";
 import { SessionRecovery } from "../../src/services/sessions/recovery";
 import type { StoredStartMeta } from "../../src/services/sessions/repo";
 import type { SessionService } from "../../src/services/sessions/session-service";
+import { SettingsStore } from "../../src/settings-store";
 import { sampleSession } from "../helpers";
 import { createGithubEnv, type GithubEnv } from "../support/github-env";
 import { admitWorker, attachSnapshot } from "./attach-loop-fixture";
@@ -1622,7 +1625,7 @@ describe("AfAttachLoop", () => {
     });
   });
 
-  it("request_timeout preserves token and statusFile on adoption, and cleans up when unhosted", async () => {
+  it("timeout preserves token, session state, and statusFile on adoption, and cleans up when unhosted", async () => {
     const worktreePath = join(env.dir, "int-run-timeout");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -1674,7 +1677,7 @@ describe("AfAttachLoop", () => {
         if (command.name === "session.start") {
           runnerCalls.push(command);
           if (failWithTimeout) {
-            throw new RunnerCommandError("request_timeout", "Session start timed out");
+            throw new RunnerCommandError("timeout", "Runner command session.start timed out");
           }
           hostedSessionIds.add(command.sessionId);
           return { resumeToken: `resume-${command.sessionId}` };
@@ -1705,6 +1708,7 @@ describe("AfAttachLoop", () => {
     const startCmd = runnerCalls.find((c) => c.name === "session.start");
     expect(startCmd).toBeDefined();
     const sessionId = (startCmd as { sessionId: string }).sessionId;
+    expect(env.repo.get(sessionId).status).toBe("starting");
     let tokenStr = "";
     if (startCmd && startCmd.name === "session.start") {
       const mcp = startCmd.options.mcpServers?.[0];
@@ -1729,15 +1733,222 @@ describe("AfAttachLoop", () => {
     const res2 = await loop.tick();
     expect(res2.attachedCardKeys).toEqual([]);
     expect(runnerCalls).toHaveLength(0);
+    expect(env.repo.get(sessionId).status).toBe("starting");
     expect(tokens.verify(rawToken)).toBeDefined();
     expect(existsSync(statusFilePath)).toBe(true);
 
     hostedSessionIds.clear();
     failWithTimeout = false;
     const res3 = await loop.tick();
+    expect(env.repo.get(sessionId).status).toBe("stopped");
     expect(tokens.verify(rawToken)).toBeUndefined();
     expect(existsSync(statusFilePath)).toBe(false);
     expect(res3.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-timeout`]);
     expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(1);
+  });
+
+  it("omits task from afScope and scopeExecPrefix when projection omits task", async () => {
+    const worktreePath = join(env.dir, "int-run-notask");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-notask",
+            origin: "card:c-notask",
+            title: "Task Omitted",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-notask",
+            run: "run-notask",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-notask",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-notask",
+            request_id: "req-notask",
+            attempt: null,
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    const loop = createLoop();
+    const res = await loop.tick();
+    expect(res.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-notask`]);
+
+    const startCmd = runnerCalls.find((c) => c.name === "session.start");
+    expect(startCmd).toBeDefined();
+    if (startCmd && startCmd.name === "session.start") {
+      const afScope = startCmd.options.afScope;
+      expect(afScope).toBeDefined();
+      expect(afScope?.run).toBe("run-notask");
+      expect(afScope?.task).toBeUndefined();
+      expect(afScope && "task" in afScope).toBe(false);
+      if (afScope) {
+        expect(wrapCommand(afScope, "/usr/bin/true").args).not.toContain("--task");
+      }
+    }
+  });
+
+  it("skips IDLE card cleanly when card.run is missing without falling back to card.key", async () => {
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-norun",
+            origin: "card:c-norun",
+            title: "Missing Run",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-norun",
+            run: null,
+            card_state: "IDLE",
+          },
+        ],
+        [],
+      ),
+    );
+
+    const loop = createLoop();
+    const res = await loop.tick();
+    expect(res.attachedCardKeys).toEqual([]);
+    expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:c-norun`]);
+    expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(0);
+  });
+
+  it("reads attach backoff host settings live through createAfRuntime and honors disabling", async () => {
+    runnerAdmitsWorker = true;
+    const worktreePath = join(env.dir, "int-run-settings");
+    mkdirSync(worktreePath, { recursive: true });
+
+    projDb.applySnapshot(
+      buildSnapshot(
+        [
+          {
+            key: "card:c-settings",
+            origin: "card:c-settings",
+            title: "Host Settings Backoff",
+            provider: "claude",
+            host: localHost,
+            request_id: "req-settings",
+            run: "run-settings",
+            card_state: "IDLE",
+          },
+        ],
+        [
+          {
+            run: "run-settings",
+            desired: "live",
+            intent_pending: false,
+            origin: "card:c-settings",
+            request_id: "req-settings",
+            attempt: { task: "t1", n: 1 },
+            waiting_on: "none",
+            scope: { frozen: false, leaves: [] },
+            cleanup: { pending: [], recovery: [] },
+            lock: { held: false },
+            card_state: "IDLE",
+            worktree: worktreePath,
+          },
+        ],
+      ),
+    );
+
+    const settingsStore = new SettingsStore(join(env.dir, "settings.json"));
+    settingsStore.update({
+      af: {
+        attach: {
+          fastExitThresholdMs: 2_000,
+          maxFastExits: 2,
+          backoffMs: 45_000,
+        },
+      },
+    });
+
+    const runtime = createAfRuntime({
+      db: projDb,
+      invoker: fakeInvoker,
+      runner,
+      tokens,
+      launcher,
+      repo: env.repo,
+      stateRoot: env.dir,
+      settings: settingsStore,
+      lockedAfPath: "/opt/af/bin/af",
+      statusDir: join(env.dir, "af-status-settings"),
+      now: () => simulatedTime,
+    });
+    const loop = runtime.attachLoop;
+    const compositeKey = `${env.githubProject.id}:card:c-settings`;
+
+    const startAndExit = async (durationMs: number) => {
+      runnerCalls = [];
+      const tickRes = await loop.tick();
+      expect(tickRes.attachedCardKeys).toEqual([compositeKey]);
+      const startCmd = runnerCalls.find((c) => c.name === "session.start");
+      expect(startCmd).toBeDefined();
+      const sessionId = (startCmd as { sessionId: string }).sessionId;
+      loop.handleProcessEvent(
+        { kind: "session.process", sessionId, state: "worker_started" },
+        simulatedTime,
+      );
+      simulatedTime += durationMs;
+      hostedSessionIds.clear();
+      loop.handleProcessEvent(
+        {
+          kind: "session.process",
+          sessionId,
+          state: "exited",
+          exitCode: 1,
+          reason: "ended",
+        },
+        simulatedTime,
+      );
+    };
+
+    await startAndExit(3_000);
+    expect(loop.getBackoffStates()).toEqual([]);
+
+    await startAndExit(1_000);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+    expect(loop.isBackedOff(compositeKey)).toBe(false);
+
+    await startAndExit(1_000);
+    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(2);
+    expect(loop.getBackoffStates()[0]?.backoffUntil).toBe(simulatedTime + 45_000);
+    expect(loop.isBackedOff(compositeKey)).toBe(true);
+    expect(getAttachFailedInboxItems(loop, projDb, localHost)).toHaveLength(1);
+
+    settingsStore.update({ af: { attach: { maxFastExits: 0 } } });
+    expect(loop.isBackedOff(compositeKey)).toBe(false);
+    expect(getAttachFailedInboxItems(loop, projDb, localHost)).toEqual([]);
+    await startAndExit(500);
+    expect(loop.getBackoffStates()).toEqual([]);
+
+    settingsStore.update({ af: { attach: { maxFastExits: 1 } } });
+    const prevBOff = process.env.AFDESK_B_OFF;
+    process.env.AFDESK_B_OFF = "1";
+    try {
+      await startAndExit(500);
+      expect(loop.getBackoffStates()).toEqual([]);
+      expect(loop.isBackedOff(compositeKey)).toBe(false);
+    } finally {
+      if (prevBOff === undefined) delete process.env.AFDESK_B_OFF;
+      else process.env.AFDESK_B_OFF = prevBOff;
+    }
+
+    await runtime.stop();
   });
 });

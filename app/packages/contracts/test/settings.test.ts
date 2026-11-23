@@ -118,3 +118,44 @@ describe("Settings.sessions", () => {
     expect(Settings.safeParse({ sessions: { prFeedback: "yes" } }).success).toBe(false);
   });
 });
+
+describe("Settings.af.attach", () => {
+  it("provides attach backoff defaults so older settings files still parse", () => {
+    expect(defaultSettings().af.attach).toEqual({
+      fastExitThresholdMs: 10_000,
+      maxFastExits: 3,
+      backoffMs: 300_000,
+    });
+    expect(Settings.parse({ worktrees: { cleanup: false } }).af.attach).toEqual({
+      fastExitThresholdMs: 10_000,
+      maxFastExits: 3,
+      backoffMs: 300_000,
+    });
+    expect(Settings.parse({ af: { attach: { maxFastExits: 5 } } }).af.attach).toEqual({
+      fastExitThresholdMs: 10_000,
+      maxFastExits: 5,
+      backoffMs: 300_000,
+    });
+  });
+
+  it("round-trips custom and zero values and rejects negative or non-integer values", () => {
+    const custom = { fastExitThresholdMs: 2_500, maxFastExits: 2, backoffMs: 60_000 };
+    const parsed = Settings.parse({ af: { attach: custom } });
+    expect(parsed.af.attach).toEqual(custom);
+    expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+
+    const disabled = Settings.parse({
+      af: { attach: { fastExitThresholdMs: 0, maxFastExits: 0, backoffMs: 0 } },
+    });
+    expect(disabled.af.attach).toEqual({
+      fastExitThresholdMs: 0,
+      maxFastExits: 0,
+      backoffMs: 0,
+    });
+
+    expect(Settings.safeParse({ af: { attach: { fastExitThresholdMs: -1 } } }).success).toBe(false);
+    expect(Settings.safeParse({ af: { attach: { maxFastExits: -1 } } }).success).toBe(false);
+    expect(Settings.safeParse({ af: { attach: { backoffMs: -100 } } }).success).toBe(false);
+    expect(Settings.safeParse({ af: { attach: { maxFastExits: 1.5 } } }).success).toBe(false);
+  });
+});

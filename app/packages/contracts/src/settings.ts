@@ -90,6 +90,13 @@ const CustomModelList = z
     message: "Custom model ids must be unique",
   });
 
+export const AfAttachBackoffSettings = z.object({
+  fastExitThresholdMs: z.int().nonnegative().default(10_000),
+  maxFastExits: z.int().nonnegative().default(3),
+  backoffMs: z.int().nonnegative().default(300_000),
+});
+export type AfAttachBackoffSettings = z.infer<typeof AfAttachBackoffSettings>;
+
 /**
  * User settings persisted in `<home>/settings.json` (non-secret; API keys live in the OS
  * keychain). Every field has a default, so `Settings.parse({})` yields a complete object and
@@ -332,6 +339,11 @@ export const Settings = z.object({
     .object({
       completed: z.boolean().default(false),
       completedAt: z.iso.datetime().nullable().default(null),
+    })
+    .prefault({}),
+  af: z
+    .object({
+      attach: AfAttachBackoffSettings.prefault({}),
     })
     .prefault({}),
 });
