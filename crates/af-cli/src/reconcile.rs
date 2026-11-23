@@ -40,7 +40,7 @@ use crate::claim;
 use crate::control::{
     self, GuardLockState, HolderKillPolicy, RunGuardPidMeta, TimedLock, TimerUnitState,
     boottime_ns, bump_rearm_counter_until, current_boot_id, inspect_guard_lock_state,
-    lock_file_flock_holders_checked, pending_request_cleanups, read_run_ledger_checked,
+    lock_file_flock_holders_checked, read_run_ledger_checked, reconcile_request_cleanups,
     run_guard_is_valid, sweep_tombstoned_requests_for_run_until, sweep_tombstoned_requests_until,
     timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
 };
@@ -2583,6 +2583,7 @@ fn sweep_with_handoff(
             cwd,
             exclude_run,
             exclude_request,
+            false,
             move || std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner())),
             deadline,
         )
@@ -2669,6 +2670,7 @@ pub(crate) fn handoff_run_guards<R: IntoIterator<Item = String>>(
     cwd: &Path,
     exclude_run: Option<&str>,
     exclude_request: Option<&str>,
+    sync_hold: bool,
     known_pending: impl FnOnce() -> R + Send + 'static,
     deadline: Instant,
 ) -> io::Result<()> {
@@ -2697,6 +2699,7 @@ pub(crate) fn handoff_run_guards<R: IntoIterator<Item = String>>(
                 "--internal-guard-handoff",
                 &exclude_run,
                 &exclude_request,
+                if sync_hold { "hold" } else { "" },
             ])
             .current_dir(&cwd);
             af_sandbox::supervise::spawn_detached_with_input(
@@ -2736,13 +2739,55 @@ fn guard_handoff_input() -> io::Result<File> {
     Ok(input)
 }
 
-fn run_internal_guard_handoff(exclude_run: &str, exclude_request: &str) -> Outcome {
+fn sync_repo_hold_until(
+    common: &Path,
+    deadline: Instant,
+    lock_before_probe: bool,
+) -> Result<(), String> {
+    let common = common.to_path_buf();
+    run_before_deadline(deadline, move || {
+        if !lock_before_probe {
+            if matches!(control::check_held(&common), Ok(Some(_))) {
+                control::sync_control_dir(&common).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let lock = control::TimedLock::acquire_until(
+            &control::control_lock_path(&common),
+            "hold-durability",
+            deadline,
+            control::HolderKillPolicy::Never,
+        )
+        .map_err(|e| e.to_string())?;
+        lock.verify_lock_inode().map_err(|e| e.to_string())?;
+        if control::check_held(&common)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            control::sync_control_ledger(&common, &lock).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?
+}
+
+fn run_internal_guard_handoff(
+    exclude_run: &str,
+    exclude_request: &str,
+    sync_hold: bool,
+) -> Outcome {
     let w = lifecycle::here()?;
     if !seams::disabled("inleaf_no_sweep") {
         caller_is_in_scope_fail_closed(&w.common, None)?;
     }
     if seams::disabled("guard") {
         return Ok((String::new(), 0));
+    }
+    if let Err(why) = sync_repo_hold_until(&w.common, Instant::now() + SWEEP_CAP, sync_hold) {
+        return Ok((
+            line(&json!({"pending": [{"what": "control_durability", "why": why}]})),
+            4,
+        ));
     }
     let mut failed = Vec::new();
     let mut dispatched = BTreeSet::new();
@@ -2794,11 +2839,6 @@ fn run_internal_guard_handoff(exclude_run: &str, exclude_request: &str) -> Outco
         if failed.is_empty() { 0 } else { 4 },
     ))
 }
-
-// ---------------------------------------------------------------------------
-// Caller In-Scope Check (fail-closed WITHOUT letting 1 corrupt dead run wedge `--all`,
-// #185 M4/m9, #184 B9)
-// ---------------------------------------------------------------------------
 
 fn caller_is_in_scope_fail_closed(
     common: &Path,
@@ -3546,7 +3586,6 @@ fn finish_aborted_post_lock_with_guard(
             }
         }
 
-        // Step 5: start journal rollback under `worktree-create.lock` (keep open if git missing or `left > 0`, #184 M12).
         if matches!(journal::exists_checked(common, rid), Ok(true) | Err(_)) {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "start_journal", "budget_expired");
@@ -3555,7 +3594,6 @@ fn finish_aborted_post_lock_with_guard(
             }
         }
 
-        // Step 6: 3-condition `index.lock` cleanup.
         let grade_a_empty = !matches!(scope_lookup, RunScopeLookup::Unscoped);
         if Instant::now() >= dl {
             if let Some((_, wt_path, _, _)) = runsel::integration_ws(ledger_records)
@@ -3582,7 +3620,6 @@ fn finish_aborted_post_lock_with_guard(
             }
         }
 
-        // Step 7: rmdir empty leaves & run scope.
         if let RunScopeLookup::Active { scope: sc, .. } = scope_lookup {
             if Instant::now() >= dl {
                 push_pending_item(pending_out, "rmdir", "budget_expired");
@@ -3643,7 +3680,22 @@ fn reconcile_stopped(
             return "unknown";
         }
     };
-    if let Some(active) = active_hold.filter(|h| h.mode == "cancel")
+    if active_hold.as_ref().is_some_and(|hold| {
+        desired == "held" || (hold.mode == "cancel" && crate::hold::cancel_covers(desired))
+    }) {
+        let common = common.to_path_buf();
+        let sync = run_before_deadline(dl, move || control::sync_control_dir(&common))
+            .and_then(|result| result);
+        if let Err(why) = sync {
+            push_pending_item(
+                pending_out,
+                "ledger_unreadable",
+                format!("control_durability:{why}"),
+            );
+            return desired;
+        }
+    }
+    if let Some(active) = active_hold.as_ref().filter(|h| h.mode == "cancel")
         && crate::hold::cancel_covers(desired)
     {
         match crate::hold::publish_cancel_obligation(common, rid, active.r#gen, dl) {
@@ -3670,13 +3722,23 @@ fn reconcile_stopped(
     } else {
         scope::DesiredState::Held
     };
-    reconcile_quiescent(common, rid, target, dl, done_out, pending_out);
+    let hold_generation = active_hold.map(|hold| hold.r#gen);
+    reconcile_quiescent(
+        common,
+        rid,
+        target,
+        hold_generation,
+        dl,
+        done_out,
+        pending_out,
+    );
     desired
 }
 
 fn quiescent_records(
     dir: &RunDir,
     target: scope::DesiredState,
+    hold_generation: Option<u64>,
     pending_out: &mut Vec<Value>,
 ) -> Option<Vec<Record>> {
     if seams::disabled("relock_recheck") {
@@ -3709,6 +3771,13 @@ fn quiescent_records(
                     None
                 }
                 Ok(None) if target == scope::DesiredState::Held => None,
+                Ok(Some(active))
+                    if target == scope::DesiredState::Held
+                        && Some(active.r#gen) != hold_generation =>
+                {
+                    push_pending_item(pending_out, "control_ledger", "hold_generation_changed");
+                    None
+                }
                 Ok(_) => Some(read.ledger.records),
                 Err(e) => {
                     push_pending_item(pending_out, "control_ledger", format!("{e}"));
@@ -3736,6 +3805,7 @@ fn reconcile_quiescent(
     common: &Path,
     rid: &str,
     target: scope::DesiredState,
+    hold_generation: Option<u64>,
     dl: Instant,
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
@@ -3760,7 +3830,7 @@ fn reconcile_quiescent(
             return;
         }
     };
-    let Some(records) = quiescent_records(&dir, target, pending_out) else {
+    let Some(records) = quiescent_records(&dir, target, hold_generation, pending_out) else {
         return;
     };
 
@@ -3823,7 +3893,7 @@ fn reconcile_quiescent(
             return;
         }
     };
-    if quiescent_records(&dir, target, pending_out).is_none() {
+    if quiescent_records(&dir, target, hold_generation, pending_out).is_none() {
         return;
     }
     match scope::lookup_run_scope(common, rid) {
@@ -3870,7 +3940,6 @@ fn reconcile_quiescent(
     }
 }
 
-/// CONTRACTS.md §6.2 `aborted` reconciliation (steps 0–8).
 fn reconcile_aborted(
     leader: &Path,
     common: &Path,
@@ -5364,10 +5433,11 @@ fn parse_args(args: &[String]) -> Result<ReconcileArgs, (String, u8)> {
 
 /// Public CLI handler for `af reconcile (--run <id> | --all) [--end-workers] [--timeout <s=30>] [--rearm]`.
 pub fn run_cmd(args: &[String]) -> Outcome {
-    if let [arg, exclude_run, exclude_request] = args
+    if let [arg, exclude_run, exclude_request, handoff] = args
         && arg == "--internal-guard-handoff"
+        && matches!(handoff.as_str(), "" | "hold")
     {
-        return run_internal_guard_handoff(exclude_run, exclude_request);
+        return run_internal_guard_handoff(exclude_run, exclude_request, handoff == "hold");
     }
     let opts = parse_args(args)?;
     let dl = saturating_deadline_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECONCILE_TIMEOUT_SECS));
@@ -5511,53 +5581,29 @@ pub fn run_cmd(args: &[String]) -> Outcome {
         return Ok((line(&body), if converged { 0 } else { 4 }));
     }
 
-    // `--all`: reconcile tombstoned requests (continuing to independent runs even if control ledger is corrupt, #184 M13).
-    match pending_request_cleanups(&w.common) {
-        Ok(initial_reqs) if !initial_reqs.is_empty() => {
-            sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
-            match pending_request_cleanups(&w.common) {
-                Ok(remaining_reqs) if remaining_reqs.is_empty() => {
-                    push_done_once(&mut all_done, "start_scope");
-                }
-                Ok(remaining_reqs) => {
-                    for item in remaining_reqs {
-                        let req_id = item
-                            .get("request_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown");
-                        let run_opt = item.get("run").and_then(Value::as_str);
-                        if let Some(arr) = item.get("pending").and_then(Value::as_array) {
-                            for w_item in arr {
-                                let what = w_item.as_str().unwrap_or("start_scope");
-                                push_pending_for_run(
-                                    &mut all_pending,
-                                    run_opt,
-                                    what,
-                                    format!("request:{req_id}"),
-                                );
-                            }
-                        } else {
-                            push_pending_for_run(
-                                &mut all_pending,
-                                run_opt,
-                                "start_scope",
-                                format!("request:{req_id}"),
-                            );
-                        }
+    let requests = reconcile_request_cleanups(&w.common, dl).and_then(|initial| {
+        sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+        reconcile_request_cleanups(&w.common, dl).map(|remaining| (!initial.is_empty(), remaining))
+    });
+    match requests {
+        Ok((had_pending, remaining)) => {
+            if had_pending && remaining.is_empty() {
+                push_done_once(&mut all_done, "start_scope");
+            }
+            for item in remaining {
+                let req_id = item["request_id"].as_str().unwrap_or("unknown");
+                let run = item["run"].as_str();
+                if let Some(pending) = item["pending"].as_array() {
+                    for what in pending {
+                        push_pending_for_run(
+                            &mut all_pending,
+                            run,
+                            what.as_str().unwrap_or("start_scope"),
+                            format!("request:{req_id}"),
+                        );
                     }
                 }
-                Err(e) => {
-                    push_pending_for_run(
-                        &mut all_pending,
-                        None,
-                        "ledger_unreadable",
-                        format!("control_ledger:{e}"),
-                    );
-                }
             }
-        }
-        Ok(_) => {
-            sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
         }
         Err(e) => {
             push_pending_for_run(
@@ -6579,6 +6625,7 @@ mod k5_reconcile_unit_tests {
             &common,
             rid,
             scope::DesiredState::Held,
+            Some(1),
             Instant::now() + Duration::from_secs(5),
             &mut done,
             &mut pending,

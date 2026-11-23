@@ -1093,7 +1093,11 @@ def test_hold_clear_allows_queued_request_without_residue(tmp_path: Path, scoped
                 ["reconcile", "--all"], cwd=ctx.path, binary=af_bin, home=ctx.home,
                 state_root=ctx.state_root, env=_merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "guard,timer"}),
             )
-            assert sweep.returncode == 0, (sweep.stdout, sweep.stderr)
+            assert sweep.returncode == 4, (sweep.stdout, sweep.stderr)
+            assert any(
+                row["what"] == "start_scope" and row["why"] == f"request:{request_id}"
+                for row in json.loads(sweep.stdout)["pending"]
+            )
             assert str(starter.pid) in (leaf / "cgroup.procs").read_text().split()
             blocked = run(["hold", "--clear"])
             assert blocked.returncode == 2 and "hold_unfulfilled" in blocked.stderr
@@ -1424,21 +1428,27 @@ def test_held_orphan_start_descendant_is_reaped_without_cancelling(tmp_path: Pat
     spec = tmp_path / "spec.md"
     spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
     pid_file = tmp_path / "descendant.pid"
+    (tmp_path / "start").write_text(
+        "import os, signal\n"
+        f"with open({str(pid_file)!r}, 'w') as report:\n"
+        "    print(os.getpid(), file=report)\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
     hook = ctx.common / "hooks" / "post-checkout"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text(
         f"""#!/usr/bin/env python3
 import os
-import signal
+import sys
 
 if os.fork() == 0:
     os.setsid()
     fd = os.open(os.devnull, os.O_RDWR)
     for stream in (0, 1, 2):
         os.dup2(fd, stream)
-    with open({str(pid_file)!r}, "w") as report:
-        print(os.getpid(), file=report)
-    signal.pause()
+    os.chdir({str(tmp_path)!r})
+    os.execv(sys.executable, ["af", "start"])
 """, encoding="utf-8",
     )
     hook.chmod(0o755)
@@ -1468,12 +1478,17 @@ if os.fork() == 0:
         descendant = int(pid_file.read_text())
         stamp = _proc_start_time(descendant)
         assert stamp is not None
+        assert Path(f"/proc/{descendant}/cmdline").read_bytes().split(b"\0")[:2] == [b"af", b"start"]
         members = (leaf / "cgroup.procs").read_text().split()
         assert str(descendant) in members and str(starter.pid) in members
         mode = "--pause" if cleaner == "reconcile" else "--cancel"
         assert run(["hold", mode], isolated).returncode == 0
         active = run(["reconcile", "--all"])
-        assert active.returncode == 0, (active.stdout, active.stderr)
+        assert active.returncode == 4, (active.stdout, active.stderr)
+        assert any(
+            row["what"] == "start_scope" and row["why"] == f"request:{req}"
+            for row in json.loads(active.stdout)["pending"]
+        )
         assert _proc_start_time(descendant) == stamp
         assert str(starter.pid) in (leaf / "cgroup.procs").read_text().split()
 
@@ -1487,7 +1502,8 @@ if os.fork() == 0:
         with (runtime / "worktree-create.lock").open("rb") as create:
             fcntl.flock(create, fcntl.LOCK_EX)
             blocked = run(["reconcile", "--all"])
-            assert blocked.returncode == 0, (blocked.stdout, blocked.stderr)
+            assert blocked.returncode == 4, (blocked.stdout, blocked.stderr)
+            assert {"run": rid, "what": "start_scope", "why": f"request:{req}"} in json.loads(blocked.stdout)["pending"]
             assert str(descendant) in (leaf / "cgroup.procs").read_text().split()
 
         cleanup = run(["reconcile", "--all"] if cleaner == "reconcile" else ["hold", "--clear"])
@@ -1603,6 +1619,13 @@ def test_hold_fsync_interruption_hands_run_to_guard(
             else:
                 assert f"os error {error}" in fault["why"], body
 
+            handoff_sync = syncs.wait_for(runtime)
+            assert handoff_sync.tid != hold.pid
+            assert not guard_lock.exists() and ledger.read_bytes() == before_ledger
+            if stage == "publication":
+                assert not intent.exists()
+            syncs.sync_directory(handoff_sync)
+
             guard_registration = syncs.wait_for(run_dir)
             guard = json.loads(guard_pid.read_text())
             assert guard_registration.tid == guard["pid"] != hold.pid
@@ -1629,6 +1652,34 @@ def test_hold_fsync_interruption_hands_run_to_guard(
     finally:
         _teardown_run(ctx, rid, binary=binary)
         _cleanup_sroot(sroot)
+
+
+def test_same_mode_hold_retry_requires_control_durability(tmp_path: Path) -> None:
+    binary = harness.seam_af_bin()
+    ctx = harness.new_repo(tmp_path / "repo", binary=binary)
+    runtime = ctx.common / "agent-flow"
+    env = harness._build_env(
+        _merged_test_env({**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}),
+        state_root=ctx.state_root, home=ctx.home,
+    )
+    cmd = [str(binary), "hold", "--pause"]
+    for error in (errno.EIO, errno.EIO, None):
+        with watch_fsync(cmd, cwd=ctx.path, env=env) as (hold, syncs):
+            control_sync = syncs.wait_for(runtime)
+            records = (runtime / "control.jsonl").read_bytes()
+            if error is None:
+                syncs.sync_directory(control_sync)
+            else:
+                syncs.reply(control_sync.id, error)
+            out, err = hold.communicate(timeout=5.0)
+            body = json.loads(out)
+            if error is None:
+                assert hold.returncode == 0 and body == {"hold": "pause", "gen": 1, "already": True}, (out, err)
+            else:
+                assert hold.returncode == 4 and body["gen"] == 1 and body["accepted"] is True, (out, err)
+                assert any(row["what"] == "control_durability" for row in body["pending"]), body
+            assert (runtime / "control.jsonl").read_bytes() == records
+            assert [json.loads(line)["type"] for line in records.splitlines()] == ["control.created", "hold.set"]
 
 
 def test_durable_intent_ends_workers_before_aborted_marker_io(tmp_path: Path) -> None:

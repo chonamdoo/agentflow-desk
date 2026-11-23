@@ -50,20 +50,24 @@ pub fn run(opts: &HoldOpts) -> Outcome {
         reconciliation_deadline(deadline)
     };
     let opts = opts.clone();
-    let publication = Arc::new(Mutex::new(None));
-    let record_publication = Arc::clone(&publication);
+    let installation = Arc::new(Mutex::new(None));
+    let record_installation = Arc::clone(&installation);
     let prepared = reconcile::run_before_deadline(admission_deadline, move || {
-        prepare_hold(&opts, admission_deadline, &record_publication)
+        prepare_hold(&opts, admission_deadline, &record_installation)
     });
     let result = match prepared
         .unwrap_or_else(|e| Err((format!("hold result could not be confirmed: {e}"), 1)))
     {
         Ok(result) => result,
         Err(err) => {
-            let published = publication.lock().unwrap_or_else(|e| e.into_inner()).take();
-            return match published {
-                Some(hold) => Ok(pending_hold(
-                    &hold,
+            let installing = installation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            return match installing {
+                Some(install) => Ok(pending_hold(
+                    &install.hold,
+                    install.published.then_some(true),
                     BTreeSet::new(),
                     vec![json!({"what": "control_durability", "why": err.0})],
                     deadline,
@@ -94,10 +98,15 @@ struct RecordedHold {
     generation: u64,
 }
 
+struct HoldInstallation {
+    hold: RecordedHold,
+    published: bool,
+}
+
 fn prepare_hold(
     opts: &HoldOpts,
     deadline: Instant,
-    publication: &Mutex<Option<RecordedHold>>,
+    installation: &Mutex<Option<HoldInstallation>>,
 ) -> Result<HoldResult, (String, u8)> {
     let here = lifecycle::here()?;
     let scope_cls = principal::classify_scope(Some(&here.common), None);
@@ -148,7 +157,7 @@ fn prepare_hold(
         principal.kind(),
         mode,
         deadline,
-        publication,
+        installation,
     )
 }
 
@@ -171,7 +180,7 @@ fn record_hold(
     by: &str,
     mode: &'static str,
     deadline: Instant,
-    publication: &Mutex<Option<RecordedHold>>,
+    installation: &Mutex<Option<HoldInstallation>>,
 ) -> Result<HoldResult, (String, u8)> {
     let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
@@ -190,6 +199,20 @@ fn record_hold(
 
     if let Some(active) = ctl.active_hold() {
         if active.mode == mode {
+            let hold = RecordedHold {
+                leader: leader.to_path_buf(),
+                common: common.to_path_buf(),
+                mode,
+                generation: active.r#gen,
+            };
+            *installation.lock().unwrap_or_else(|e| e.into_inner()) = Some(HoldInstallation {
+                hold,
+                published: true,
+            });
+            ctl_lock
+                .verify_lock_inode()
+                .and_then(|()| control::sync_control_ledger(common, &ctl_lock))
+                .map_err(|e| (format!("control sync: {e}"), 1))?;
             return Ok(HoldResult::Complete((
                 crate::line(&json!({"hold": mode, "gen": active.r#gen, "already": true})),
                 0,
@@ -221,16 +244,29 @@ fn record_hold(
         json!({"gen": generation, "mode": mode, "by": by}),
         || {
             ctl_lock.verify_lock_inode()?;
+            let candidate = hold.clone();
+            let mut installation = installation.lock().unwrap_or_else(|e| e.into_inner());
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "hold deadline elapsed",
                 ));
             }
+            *installation = Some(HoldInstallation {
+                hold: candidate,
+                published: false,
+            });
             Ok(())
         },
-        || {
-            *publication.lock().unwrap_or_else(|e| e.into_inner()) = Some(hold.clone());
+        |renamed| {
+            let mut installation = installation.lock().unwrap_or_else(|e| e.into_inner());
+            if renamed {
+                if let Some(install) = installation.as_mut() {
+                    install.published = true;
+                }
+            } else {
+                *installation = None;
+            }
         },
     )
     .map_err(|e| (format!("control append: {e}"), 1))?;
@@ -260,11 +296,12 @@ fn reconcile_hold(hold: &RecordedHold, deadline: Instant) -> (String, u8) {
         );
     }
     let unconverged = std::mem::take(&mut *known_pending.lock().unwrap_or_else(|e| e.into_inner()));
-    pending_hold(hold, unconverged, pending, deadline)
+    pending_hold(hold, Some(true), unconverged, pending, deadline)
 }
 
 fn pending_hold(
     hold: &RecordedHold,
+    accepted: Option<bool>,
     unconverged: BTreeSet<String>,
     mut pending: Vec<Value>,
     deadline: Instant,
@@ -275,6 +312,7 @@ fn pending_hold(
         &hold.leader,
         None,
         None,
+        accepted.is_none(),
         move || runs.iter().cloned().collect::<Vec<_>>(),
         deadline,
     ) {
@@ -296,7 +334,7 @@ fn pending_hold(
     let body = json!({
         "hold": hold.mode,
         "gen": hold.generation,
-        "accepted": true,
+        "accepted": accepted,
         "pending": pending,
         "recovery": recovery,
     });
@@ -834,7 +872,9 @@ mod tests {
         else {
             panic!("new hold was not recorded");
         };
-        assert_eq!(publication.into_inner().unwrap().unwrap().generation, 1);
+        let install = publication.into_inner().unwrap().unwrap();
+        assert_eq!(install.hold.generation, 1);
+        assert!(install.published);
         let (out, code) = reconcile_hold(&hold, deadline);
         let status: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(code, 4);

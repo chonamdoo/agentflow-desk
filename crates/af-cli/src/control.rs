@@ -613,6 +613,11 @@ pub fn sync_control_ledger(common: &Path, _lock: &TimedLock) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn sync_control_dir(common: &Path) -> io::Result<()> {
+    let dir_fd = open_runtime_dir_fd(common, false)?;
+    fsync(&dir_fd).map_err(io::Error::from)
+}
+
 fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
     let ts = crate::seams::record_ts();
     let mut obj = Map::new();
@@ -632,7 +637,7 @@ fn write_control_atomic(
     dir_fd: &OwnedFd,
     bytes: &[u8],
     before_rename: impl FnOnce() -> io::Result<()>,
-    after_rename: impl FnOnce(),
+    after_rename: impl FnOnce(bool),
 ) -> io::Result<()> {
     let pid = std::process::id();
     let (tmp_name, tmp_fd) = loop {
@@ -655,8 +660,9 @@ fn write_control_atomic(
         f.sync_all()?;
         drop(f);
         before_rename()?;
-        renameat(dir_fd, &tmp_name, dir_fd, CONTROL_LEDGER).map_err(io::Error::from)?;
-        after_rename();
+        let renamed = renameat(dir_fd, &tmp_name, dir_fd, CONTROL_LEDGER);
+        after_rename(renamed.is_ok());
+        renamed.map_err(io::Error::from)?;
         fsync(dir_fd).map_err(io::Error::from)?;
         Ok(())
     })();
@@ -674,7 +680,7 @@ pub fn append_under_lock(
     kind: &str,
     payload: Value,
 ) -> Result<ControlState, ControlError> {
-    append_under_lock_observing_rename(common, lock, kind, payload, || Ok(()), || {})
+    append_under_lock_observing_rename(common, lock, kind, payload, || Ok(()), |_| {})
 }
 
 pub(crate) fn append_under_lock_observing_rename(
@@ -683,7 +689,7 @@ pub(crate) fn append_under_lock_observing_rename(
     kind: &str,
     payload: Value,
     before_rename: impl FnOnce() -> io::Result<()>,
-    after_rename: impl FnOnce(),
+    after_rename: impl FnOnce(bool),
 ) -> Result<ControlState, ControlError> {
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
@@ -2324,7 +2330,6 @@ pub fn self_in_scope_checked(
     Ok(false)
 }
 
-/// Check if any member PID of `leaf` looks like a live `af start` starter process.
 pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Leaf) -> bool {
     let Ok(members) = leaf.members() else {
         return true;
@@ -2344,14 +2349,60 @@ pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Le
         {
             return true;
         }
-        match fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(cmdline) if cmdline.split(|b| *b == 0).nth(1) == Some(b"start") => return true,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        match start_member_may_be_starter(common, pid) {
+            Ok(false) => {}
+            Ok(true) => return true,
+            Err(_) if leaf.members().is_ok_and(|current| !current.contains(&pid)) => {}
             Err(_) => return true,
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn start_member_may_be_starter(common: &Path, pid: u32) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let process = rustix::fs::open(
+        format!("/proc/{pid}"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut cmdline = Vec::new();
+    File::from(openat(
+        &process,
+        "cmdline",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+    .read_to_end(&mut cmdline)?;
+    if !cmdline.is_empty() && cmdline.split(|b| *b == 0).nth(1) != Some(b"start") {
+        return Ok(false);
+    }
+    let exe = statat(&process, "exe", AtFlags::empty())?;
+    let matches_exe = |m: &fs::Metadata| (m.dev(), m.ino()) == (exe.st_dev, exe.st_ino);
+    if matches_exe(&fs::metadata(af_install::self_exe()?)?) {
+        return Ok(true);
+    }
+    let installed = af_install::kitjson::Layout::new(common, common).binary();
+    let installed_meta = fs::symlink_metadata(&installed)?;
+    if !installed_meta.is_file() || matches_exe(&installed_meta) {
+        return Ok(true);
+    }
+    let path = rustix::fs::readlinkat(&process, "exe", Vec::new())?;
+    let path = path.as_bytes();
+    Ok(!path.starts_with(b"/")
+        || path.ends_with(b" (deleted)")
+        || path.rsplit(|b| *b == b'/').next().is_some_and(|name| {
+            af_boundary::LAUNCHER_NAMES
+                .iter()
+                .any(|launcher| name == launcher.as_bytes())
+        }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_member_may_be_starter(_common: &Path, _pid: u32) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// Check if any process OTHER than `self_pid` is currently a member of `start-<req_id>`.
@@ -2433,10 +2484,12 @@ fn cleanup_queued_start_leaf(common: &Path, req: &StartRequested, deadline: Inst
     {
         return;
     }
-    if leaf.populated().ok() == Some(true)
-        && (crate::seams::disabled("cgroup_kill") || leaf.kill(deadline).ok() != Some(true))
-    {
-        return;
+    match leaf.populated() {
+        Ok(false) => {}
+        Ok(true)
+            if !crate::seams::disabled("cgroup_kill") && leaf.kill(deadline).ok() == Some(true) => {
+        }
+        _ => return,
     }
     let _ = leaf.remove();
 }
@@ -3109,7 +3162,7 @@ pub(crate) fn pending_start_cleanup(
     {
         pending.push("start_scope".to_owned());
     }
-    if crate::journal::exists(common, &req.run) {
+    if !matches!(crate::journal::exists_checked(common, &req.run), Ok(false)) {
         pending.push("start_journal".to_owned());
     }
     pending
@@ -3118,17 +3171,43 @@ pub(crate) fn pending_start_cleanup(
 /// Read-only list of pending request cleanups for `af doctor`.
 /// Propagates `ControlError` so `af doctor` reports a corrupt control ledger (#83 #13, #113 #9).
 pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlError> {
+    request_cleanups(common, None)
+}
+
+pub(crate) fn reconcile_request_cleanups(
+    common: &Path,
+    deadline: Instant,
+) -> Result<Vec<Value>, ControlError> {
+    request_cleanups(common, Some(deadline))
+}
+
+fn request_cleanups(
+    common: &Path,
+    reconcile_deadline: Option<Instant>,
+) -> Result<Vec<Value>, ControlError> {
     let Some(ctl_state) = read(common)? else {
         return Ok(Vec::new());
     };
     let guard_ok = request_guard_is_valid(common);
     let mut out = Vec::new();
     for req_id in &ctl_state.request_order {
+        if reconcile_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(ControlError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "start request scan deadline elapsed",
+            )));
+        }
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = pending_for_request(common, req, cancelled, true);
+        let mut pending = pending_for_request(common, req, cancelled, true);
+        if reconcile_deadline.is_some()
+            && pending.is_empty()
+            && !matches!(open_recorded_start_leaf(req), Ok(None))
+        {
+            pending.push("start_scope".to_owned());
+        }
         if !pending.is_empty() {
             let mut recovery = Vec::new();
             if guard_ok {
