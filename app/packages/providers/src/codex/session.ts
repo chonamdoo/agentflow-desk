@@ -75,9 +75,8 @@ export class CodexSession implements ProviderSession {
   private turnPending = false;
   /** Model/effort changes from `configure`, applied on every following turn. */
   private nextTurn: SessionConfigChange = {};
-  /** Current autonomy; after `setAutonomy`, every following `turn/start` carries it. */
   private autonomy: AutonomyLevel;
-  private autonomyChanged = false;
+  private sandboxMismatchWarned = false;
   private closed = false;
   /** The model the thread started with (the user's Codex config when none was chosen). */
   private threadModel: string | undefined;
@@ -133,7 +132,7 @@ export class CodexSession implements ProviderSession {
    */
   async setAutonomy(level: AutonomyLevel): Promise<void> {
     this.autonomy = level;
-    this.autonomyChanged = true;
+    this.sandboxMismatchWarned = false;
   }
 
   hasLiveWorker(): boolean {
@@ -169,7 +168,7 @@ export class CodexSession implements ProviderSession {
         ...(clientUserMessageId ? { clientUserMessageId } : {}),
         ...(effort ? { effort } : {}),
         ...(model !== undefined ? { model } : {}),
-        ...(this.autonomyChanged ? this.policyOverride() : {}),
+        ...this.policyOverride(),
       };
       const res = await startTurn(rpc, params, async () => {
         await this.openThread(rpc);
@@ -451,12 +450,47 @@ export class CodexSession implements ProviderSession {
     }
   }
 
-  private noticeOutsideTurn(message: string): void {
-    // Notices need a turn; surface resume problems at the start of the next turn instead.
-    this.pendingNotice = message;
+  private noticeOutsideTurn(message: string, code = "resume_failed"): void {
+    this.pendingNotices.push({ code, message });
   }
 
-  private pendingNotice: string | undefined;
+  private pendingNotices: Array<{ code: string; message: string }> = [];
+
+  private emitWarningNotice(turnId: string, code: string, message: string): void {
+    this.events.push({
+      type: "item.completed",
+      threadId: this.mapper.rootThreadId,
+      turnId,
+      item: {
+        id: `${code === "resume_failed" ? "resume" : code}-${turnId}`,
+        kind: "notice",
+        status: "completed",
+        level: "warning",
+        code,
+        message,
+      },
+    });
+  }
+
+  private checkEffectiveSandboxPolicy(effectiveType: string | undefined): void {
+    if (!effectiveType) return;
+    if (effectiveType !== "readOnly") {
+      this.sandboxMismatchWarned = false;
+      this.pendingNotices = this.pendingNotices.filter((n) => n.code !== "sandbox_mismatch");
+      return;
+    }
+    if (!this.turnPending && !this.mapper.currentTurnId) return;
+    const expected = codexSandboxPolicy(this.currentOptions());
+    if (expected.type !== "workspaceWrite" || this.sandboxMismatchWarned) return;
+    this.sandboxMismatchWarned = true;
+    const message = `Codex enforced a read-only sandbox even though session permissions are set to ${this.autonomy}. Check your Codex config or managed policy.`;
+    const activeTurnId = this.mapper.currentTurnId;
+    if (activeTurnId) {
+      this.emitWarningNotice(activeTurnId, "sandbox_mismatch", message);
+    } else {
+      this.noticeOutsideTurn(message, "sandbox_mismatch");
+    }
+  }
 
   private onNotification(n: ServerNotification): void {
     if (n.method === "item/started" && n.params.item.type === "fileChange") {
@@ -465,23 +499,26 @@ export class CodexSession implements ProviderSession {
         n.params.item.changes.map((c) => c.path),
       );
     }
-    if (n.method === "turn/started" && this.pendingNotice) {
+    if (
+      n.method === "thread/settings/updated" &&
+      (!n.params.threadId ||
+        !this.mapper.codexThreadId ||
+        n.params.threadId === this.mapper.codexThreadId)
+    ) {
+      this.checkEffectiveSandboxPolicy(n.params.threadSettings?.sandboxPolicy?.type);
+    }
+    if (
+      n.method === "turn/started" &&
+      this.pendingNotices.length > 0 &&
+      (!n.params.threadId ||
+        !this.mapper.codexThreadId ||
+        n.params.threadId === this.mapper.codexThreadId)
+    ) {
       this.mapper.beginTurn(n.params.turn.id);
-      const message = this.pendingNotice;
-      this.pendingNotice = undefined;
-      this.events.push({
-        type: "item.completed",
-        threadId: this.mapper.rootThreadId,
-        turnId: n.params.turn.id,
-        item: {
-          id: `resume-${n.params.turn.id}`,
-          kind: "notice",
-          status: "completed",
-          level: "warning",
-          code: "resume_failed",
-          message,
-        },
-      });
+      const notices = this.pendingNotices.splice(0);
+      for (const notice of notices) {
+        this.emitWarningNotice(n.params.turn.id, notice.code, notice.message);
+      }
     }
     this.mapper.handle(n);
     if (n.method === "turn/started" && n.params.threadId === this.mapper.codexThreadId) {

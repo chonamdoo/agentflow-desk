@@ -1,7 +1,7 @@
 # CodeDen Upstream 이슈·PR(`#552`–`#648`) 전수 확인 및 예방 가드 명세
 
 - **최종 갱신일**: 2026-11-24
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`), **`#648`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#649`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#644`, `#645`, `#646`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`), **`#654`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#655`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#644`, `#645`, `#646`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
 - **포크 동기화 브랜치**: `m1/upstream-codeden-followup` (`app/UPSTREAM`: `upstream-commit: 774f02fafa9a13e6701e6350b3742d34e8995201`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`, `#646 @37df80f6`)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
 - **upstream 기준선**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`) `[이슈 확인]`
@@ -515,6 +515,16 @@
     - **`#647` (OPEN)**: 데스크톱 앱에서 원격 Tailscale CodeDen 서버 열기 요청. `afdesk-flags.ts` `remoteAccess: false` 및 로컬 루프백 아키텍처로 제외·가드 유지.
     - **`#648` (OPEN)**: Dark Factory 후속 제안 다중 선택 백로그 요청. `afdesk-flags.ts` `factory: false`(`T9`)로 제외·가드 유지.
     - **`#596` (`70fc3b02`, OPEN, SHA 변경 없음)**: 프로젝트 그룹 공유 스킬·메모리 — 기존 거부 유지.
+
+- **신규 upstream 이슈(`#649`–`#654`) 감사 및 선제 반영 (2026-11-24, `main` @ `774f02fafa` 변동 없음)** `[이슈 확인]`:
+  - **제외 / 가드 유지 (`EXCLUDE / GUARD`)**:
+    - **`#649` (OPEN)**, **`#650` (OPEN)**: Dark Factory / Software Factory 전용 이슈. `afdesk-flags.ts` `factory: false`(`T9`)로 제외·가드 유지.
+  - **반영 완료 (`fix/codeden-651-654-provider-bugs`)**:
+    - **`#651` (OPEN)**: OpenCode 2.4.x `opencode serve --stdio`가 `{"url":...}` 출력 직후 `/api/model`을 비동기 로드해 초기 빈 배열 `[]`을 반환하는 문제. `packages/providers/src/opencode/probe.ts`에 유계 폴링(`OPENCODE_MODEL_WAIT_MS = 5_000`, `OPENCODE_MODEL_POLL_INTERVAL_MS = 200`, `server.exited`/`AbortSignal` 즉시 해제, 모델 도착 시 `/api/provider`·`/api/model/default` 1회 재조회)과 `opencode-detect.test.ts` 회귀 시험 추가.
+    - **`#654` (OPEN)**: Codex 세션이 Details → Autonomy에 `Full`을 표시하면서도 초기/재개 턴에서 `sandbox_mode: read-only`로 실행되던 문제. `packages/providers/src/codex/session.ts`의 `send()`가 `autonomyChanged` 여부에 관계없이 모든 `turn/start`에 `approvalPolicy`·`sandboxPolicy`(`policyOverride()`)를 항상 전달하도록 수정하고, Codex가 `thread/settings/updated`로 `readOnly` 강제를 통지할 때 경고 `notice`(`sandbox_mismatch`)를 표면화하는 가드 및 `codex-autonomy.test.ts`·`read-only-level.test.ts` 회귀 시험 추가.
+  - **후속 PR 예정 (`feat/codeden-652-653-provider-disable-timestamps`)**:
+    - **`#652` (OPEN)**: 프로바이더 비활성화/제거 설정, API·UI 토글, 자동 선택/기본 라우팅/새 세션 선택기 제외 및 기존 세션 안전 처리.
+    - **`#653` (OPEN)**: PM / Orchestrator 채팅 스레드 메시지 타임스탬프 표시.
 
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)

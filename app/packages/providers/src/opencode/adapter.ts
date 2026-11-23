@@ -51,6 +51,8 @@ export interface OpenCodeAdapterOptions {
   executable?: ResolvedCommand;
   /** Max time for a probe (model discovery, detection), server start-up included. */
   probeTimeoutMs?: number;
+  modelWaitMs?: number;
+  modelPollIntervalMs?: number;
   /** Skip the env-guard plugin (tests with a fake server). */
   noGuardPlugin?: boolean;
 }
@@ -155,7 +157,11 @@ export class OpenCodeAdapter implements ProviderAdapter {
 
   /** One probe at a time; its models replace the catalog. Rejects on failure. */
   private probe(exe: ResolvedCommand): Promise<OpenCodeProbe> {
-    this.probing ??= probeOpenCode(exe, { timeoutMs: this.options.probeTimeoutMs })
+    this.probing ??= probeOpenCode(exe, {
+      timeoutMs: this.options.probeTimeoutMs,
+      modelWaitMs: this.options.modelWaitMs,
+      modelPollIntervalMs: this.options.modelPollIntervalMs,
+    })
       .then(
         (result) => {
           if (result.models.length) this.setModels(result.models, exe);

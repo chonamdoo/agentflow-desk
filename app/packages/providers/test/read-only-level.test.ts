@@ -161,6 +161,10 @@ describe("the read_only permission level on Codex (stubbed, §11.2)", () => {
     await session.setAutonomy("auto");
     await turn("now fix it");
     const turns = logged().filter((r) => r.method === "turn/start");
+    expect(turns[0]?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly", networkAccess: false },
+    });
     expect(turns[1]?.params).toMatchObject({
       approvalPolicy: "on-request",
       sandboxPolicy: { type: "workspaceWrite" },
