@@ -715,7 +715,14 @@ fn legacy_relay_uses_local_status(common: &Path, verb: &str) -> Result<bool, (St
         } else {
             None
         };
-    match control::read(common) {
+    legacy_relay_status_policy(verb, control::read(common))
+}
+
+fn legacy_relay_status_policy(
+    verb: &str,
+    state: Result<Option<control::ControlState>, control::ControlError>,
+) -> Result<bool, (String, u8)> {
+    match state {
         Ok(state) if state.as_ref().is_none_or(|state| state.latest_hold_gen == 0) => Ok(false),
         _ if verb == "status" => Ok(true),
         Ok(_) => Err((
@@ -1066,7 +1073,7 @@ fn main() -> ExitCode {
                 start_args_m0,
             } => {
                 let mut recover_status_here = false;
-                if !hold_protocol || seams::disabled("hold_protocol") {
+                if !hold_protocol {
                     if args[0] == "start"
                         && start_args_m0
                         && let Err(r) = start::validate_legacy_relay(&args[1..])
@@ -1315,6 +1322,7 @@ mod tests {
         assert!(!relayable(&words(&["scope", "init"])));
         assert!(!relayable(&words(&["work"])));
         assert!(!relayable(&words(&["abort"])));
+        assert!(!relayable(&words(&["reconcile"])));
         assert!(!relayable(&words(&["pause"])));
         assert!(!relayable(&words(&["resume"])));
         assert!(!relayable(&words(&["hold"])));
@@ -1333,6 +1341,39 @@ mod tests {
         }
         for verb in af_boundary::LIFECYCLE_EXEMPT {
             assert!(KNOWN.contains(&verb));
+        }
+    }
+
+    #[test]
+    fn legacy_relay_refuses_execution_after_a_hold_even_when_cleared() {
+        let active_hold = control::HoldSet {
+            r#gen: 1,
+            mode: "pause".into(),
+            by: "human".into(),
+        };
+        for verb in ["status", "start", "continue", "run-tasks", "hook"] {
+            assert_eq!(legacy_relay_status_policy(verb, Ok(None)), Ok(false));
+            assert_eq!(
+                legacy_relay_status_policy(verb, Ok(Some(control::ControlState::default()))),
+                Ok(false)
+            );
+        }
+        for active_hold in [Some(active_hold), None] {
+            let state = control::ControlState {
+                active_hold,
+                latest_hold_gen: 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                legacy_relay_status_policy("status", Ok(Some(state.clone()))),
+                Ok(true)
+            );
+            for verb in ["start", "continue", "run-tasks", "hook"] {
+                let (why, code) =
+                    legacy_relay_status_policy(verb, Ok(Some(state.clone()))).unwrap_err();
+                assert_eq!(code, 78, "{verb}");
+                assert!(why.starts_with("kit_too_old:"), "{why}");
+            }
         }
     }
 

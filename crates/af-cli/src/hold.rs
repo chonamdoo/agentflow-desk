@@ -169,7 +169,7 @@ fn prepare_hold(
 const HOLD_PROTOCOL_REQUIRED: &str = "kit_too_old: the installed kit does not verify as hold-capable; install a compatible kit after active runs end";
 
 fn verify_hold_protocol(leader: &Path, common: &Path) -> io::Result<()> {
-    if !seams::disabled("hold_protocol") && af_install::verified_hold_protocol(leader, common) {
+    if af_install::verified_hold_protocol(leader, common) {
         Ok(())
     } else {
         Err(io::Error::new(

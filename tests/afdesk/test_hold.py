@@ -866,22 +866,24 @@ def test_hold_requires_human(tmp_path: Path) -> None:
 def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
     binary = harness.seam_af_bin()
     exact_legacy = os.environ.get("AF_K11_LEGACY_BIN")
-    legacy = Path(exact_legacy) if exact_legacy else binary
+    assert exact_legacy, "AF_K11_LEGACY_BIN must point to a test-seams build of 1383c435"
+    legacy = Path(exact_legacy)
     ctx = harness.new_repo(tmp_path / "repo", binary=legacy)
     runtime = ctx.common / "agent-flow"
     installed = runtime / "kit" / "bin" / "af"
     manifest = runtime / "kit" / "kit.json"
+    control = runtime / "control.jsonl"
     manifest_before = manifest.read_bytes()
     record = json.loads(manifest_before)
+    legacy_digest = hashlib.sha256(legacy.read_bytes()).hexdigest()
+    current_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    assert legacy_digest != current_digest
     assert record["kit"]["capabilities"] == ["afdesk/1"]
-    if exact_legacy:
-        assert "start_checks_hold" not in record["kit"]
+    assert "start_checks_hold" not in record["kit"]
     spec = tmp_path / "spec.md"
     spec.write_text(harness.DEFAULT_SPEC, encoding="utf-8")
     args = ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec)]
     env = {**HUMAN_ENV, "AF_TEST_DISABLE": "sweep,guard,timer"}
-    if not exact_legacy:
-        env["AF_TEST_DISABLE"] += ",hold_protocol,start_common_checks"
     fault_log = tmp_path / "legacy.log"
     start = None
     runs = []
@@ -896,40 +898,45 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
         status = run(["status", "--board"])
         assert status.returncode == 0, (status.stdout, status.stderr)
         board = json.loads(status.stdout)
-        assert board["self"]["sha256"] == hashlib.sha256(installed.read_bytes()).hexdigest()
+        assert board["self"]["sha256"] == legacy_digest
         return board
 
+    def check_installed_legacy() -> None:
+        assert manifest.read_bytes() == manifest_before
+        assert hashlib.sha256(installed.read_bytes()).hexdigest() == legacy_digest
+
     try:
+        check_installed_legacy()
         check_board()
         invalid = run([*args, "--request-id", "invalid"])
         assert invalid.returncode == 2 and json.loads(invalid.stdout)["refused"] == "invalid_request_id"
-        assert not (runtime / "control.jsonl").exists()
+        invalid_model = run([*args, "--request-id", _uuid(), "--model", "invalid"])
+        assert invalid_model.returncode == 2 and json.loads(invalid_model.stdout)["refused"] == "unknown_model"
+        assert not control.exists()
 
-        launcher = ctx.path / ".agent-flow" / "bin" / "af" if exact_legacy else binary
         start = harness.popen_af_env(
-            args, cwd=ctx.path, binary=launcher, home=ctx.home, state_root=ctx.state_root,
+            args, cwd=ctx.path, binary=binary, home=ctx.home, state_root=ctx.state_root,
             env=_merged_test_env({**env, "AF_TEST_FAULT": "start.worktree:hang",
                                   "AF_TEST_FAULT_LOG": str(fault_log)}),
         )
         hit = harness.wait_fault(fault_log, "start.worktree")
         assert hit.pid == start.pid
-        if sys.platform == "linux":
-            assert os.path.samefile(f"/proc/{start.pid}/exe", installed)
+        assert os.path.samefile(f"/proc/{start.pid}/exe", installed)
         _wait_stopped(start.pid)
         for mode in ("--pause", "--cancel", "--clear"):
             refused = run(["hold", mode])
             assert refused.returncode == 78 and "kit_too_old" in refused.stderr, (
                 refused.stdout, refused.stderr,
             )
-            assert not (runtime / "control.jsonl").exists()
-            assert manifest.read_bytes() == manifest_before
+            assert not control.exists()
+            check_installed_legacy()
         _wait_stopped(start.pid)
-        if exact_legacy:
-            migration = run(["install", "--ci"])
-            assert migration.returncode == 3 and "installed kit is executing" in migration.stderr, (
-                migration.stdout, migration.stderr,
-            )
-        assert manifest.read_bytes() == manifest_before
+        migration = run(["install", "--ci"])
+        assert migration.returncode == 3 and "installed kit is executing" in migration.stderr, (
+            migration.stdout, migration.stderr,
+        )
+        check_installed_legacy()
+        assert not control.exists()
 
         start.send_signal(signal.SIGCONT)
         out, err = start.communicate(timeout=15)
@@ -940,32 +947,37 @@ def test_legacy_kit_refuses_hold_and_keeps_working(tmp_path: Path) -> None:
         kicked = run(requested)
         assert kicked.returncode == 0, (kicked.stdout, kicked.stderr)
         runs.append(harness.parse_report(kicked)["run"])
-        control_before = (runtime / "control.jsonl").read_bytes()
+        control_before = control.read_bytes()
         before = [harness.ledger_records(ctx.common, rid) for rid in runs]
         refused = run(["hold", "--cancel"])
         assert refused.returncode == 78 and "kit_too_old" in refused.stderr
-        assert (runtime / "control.jsonl").read_bytes() == control_before
+        assert control.read_bytes() == control_before
         assert [harness.ledger_records(ctx.common, rid) for rid in runs] == before
         migration = run(["install", "--ci"])
         assert migration.returncode == 2 and "active run" in migration.stderr, (
             migration.stdout, migration.stderr,
         )
-        assert manifest.read_bytes() == manifest_before
         assert {row["run"] for row in check_board()["runs"]} == set(runs)
         replayed = run(requested)
         assert replayed.returncode == 0 and harness.parse_report(replayed)["run"] == runs[-1]
+        continued = run(["continue", "--run", runs[-1]])
+        assert continued.returncode == 0 and harness.parse_report(continued)["run"] == runs[-1], (
+            continued.stdout, continued.stderr,
+        )
+        assert control.read_bytes() == control_before
+        check_installed_legacy()
 
-        if exact_legacy:
-            for rid in runs:
-                ended = run(["abort", "--run", rid])
-                assert ended.returncode == 0, (ended.stdout, ended.stderr)
-            upgraded = run(["install", "--ci", "--force-managed"])
-            assert upgraded.returncode == 0, (upgraded.stdout, upgraded.stderr)
-            assert installed.read_bytes() == binary.read_bytes()
-            paused = run(["hold", "--pause"])
-            assert paused.returncode == 0, (paused.stdout, paused.stderr)
-            cleared = run(["hold", "--clear"])
-            assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
+        for rid in runs:
+            ended = run(["abort", "--run", rid])
+            assert ended.returncode == 0, (ended.stdout, ended.stderr)
+        check_installed_legacy()
+        upgraded = run(["install", "--ci", "--force-managed"])
+        assert upgraded.returncode == 0, (upgraded.stdout, upgraded.stderr)
+        assert hashlib.sha256(installed.read_bytes()).hexdigest() == current_digest
+        paused = run(["hold", "--pause"])
+        assert paused.returncode == 0, (paused.stdout, paused.stderr)
+        cleared = run(["hold", "--clear"])
+        assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
     finally:
         _kill_proc(start)
         for rid in runs:
@@ -984,7 +996,14 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
     control = rp.common / "agent-flow" / "control.jsonl"
     ledger = vh.run_dir(rp, body) / "ledger.jsonl"
     holder = None
+
+    def desired() -> str:
+        status = sh.af(rp, "status", "--board", extra_env=env)
+        assert status.returncode == 0, (status.stdout, status.stderr)
+        return next(row["desired"] for row in json.loads(status.stdout)["runs"] if row["run"] == rid)
+
     try:
+        assert hashlib.sha256(rp.binary.read_bytes()).digest() == hashlib.sha256(binary.read_bytes()).digest()
         assert install_lock.is_file()
         holder = subprocess.Popen([
             sys.executable, "-c",
@@ -997,35 +1016,28 @@ def test_compatible_hold_blocks_verify_with_unidentified_stopped_install_owner(t
 
         paused = sh.af(rp, "hold", "--pause", extra_env=env)
         assert paused.returncode == 0, (paused.stdout, paused.stderr)
+        assert desired() == "held"
         _wait_stopped(holder.pid)
+        history = control.read_bytes()
         before = ledger.read_bytes()
         blocked = vh.cont(rp, body, extra_env=env)
         assert blocked.returncode == 2 and "on_hold" in blocked.stderr, (blocked.stdout, blocked.stderr)
         assert ledger.read_bytes() == before
         assert vh.of_type(rp, body, "evidence.verify") == []
-
-        history = control.read_bytes()
-        old_env = {**env, "AF_TEST_DISABLE": "hold_protocol,guard,timer"}
-        legacy = vh.cont(rp, body, extra_env=old_env, timeout=15)
-        assert legacy.returncode == 78 and "kit_too_old" in legacy.stderr, (legacy.stdout, legacy.stderr)
-        refused = sh.af(rp, "hold", "--clear", extra_env=old_env)
-        assert refused.returncode == 78 and "kit_too_old" in refused.stderr
-        status = sh.af(rp, "status", "--board", extra_env=old_env)
-        assert status.returncode == 0, (status.stdout, status.stderr)
-        assert next(row for row in json.loads(status.stdout)["runs"] if row["run"] == rid)["desired"] == "held"
-        assert ledger.read_bytes() == before and control.read_bytes() == history
+        assert control.read_bytes() == history
 
         cleared = sh.af(rp, "hold", "--clear", extra_env=env)
         assert cleared.returncode == 0, (cleared.stdout, cleared.stderr)
-        legacy = vh.cont(rp, body, extra_env=old_env, timeout=15)
-        assert legacy.returncode == 78 and "kit_too_old" in legacy.stderr, (legacy.stdout, legacy.stderr)
+        assert json.loads(cleared.stdout) == {"cleared": True, "gen": json.loads(paused.stdout)["gen"]}
+        assert desired() == "live"
+        _wait_stopped(holder.pid)
         resumed = vh.cont(rp, body, extra_env=env)
         assert resumed.returncode == 0, (resumed.stdout, resumed.stderr)
         assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
 
-        aborted = sh.af(rp, "abort", "--run", rid, extra_env=old_env)
+        aborted = sh.af(rp, "abort", "--run", rid, extra_env=env)
         assert aborted.returncode == 0, (aborted.stdout, aborted.stderr)
-        reconciled = sh.af(rp, "reconcile", "--all", extra_env=old_env)
+        reconciled = sh.af(rp, "reconcile", "--all", extra_env=env)
         assert reconciled.returncode == 0, (reconciled.stdout, reconciled.stderr)
         _wait_stopped(holder.pid)
     finally:
