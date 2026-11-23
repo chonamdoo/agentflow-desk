@@ -12,6 +12,7 @@ import {
   canonicalPath,
   createAfLegacyRouteGuard,
 } from "./legacy-guard";
+import type { AfProgressLoop } from "./progress-loop";
 import { isValidWorktreePath, type ProjectionDb, runRequiresWorktree } from "./projection-db";
 import type { AfInvokeFn } from "./routes-table";
 
@@ -23,6 +24,7 @@ export function createLiveAfLegacyGuard(
   worktreesReady = () => projectionDb.isInitialized(),
   getAttachLoop: () => AfAttachLoop | undefined = () => undefined,
   inboxState?: AfInboxState,
+  getProgressLoop: () => AfProgressLoop | undefined = () => undefined,
 ): AfLegacyRouteGuard {
   const sessionRun = (session: Session): string | null => {
     const s = session as { af_run?: string | null; afScope?: { run?: string | null } | null };
@@ -92,6 +94,7 @@ export function createLiveAfLegacyGuard(
     const items = computeAfInboxItems(projectionDb, filter, {
       state: inboxState,
       attachLoop: getAttachLoop(),
+      progressLoop: getProgressLoop(),
     });
     return items
       .filter((item) => !filter.kinds || filter.kinds.includes(item.kind))

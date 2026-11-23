@@ -28,6 +28,7 @@ import {
   isNotNull,
   isNull,
   lt,
+  notInArray,
   or,
   type SQL,
   sql,
@@ -520,6 +521,29 @@ export class SessionRepo {
       .where(and(eq(turns.sessionId, sessionId), eq(turns.id, turnId)))
       .get();
     return row ? rowToTurn(row) : null;
+  }
+
+  runningAfWorkerTurnStartedAt(projectId: string, run: string): number | null {
+    const row = this.db
+      .select({ startedAt: turns.startedAt })
+      .from(turns)
+      .innerJoin(sessions, eq(turns.sessionId, sessions.id))
+      .where(
+        and(
+          eq(sessions.projectId, projectId),
+          eq(sessions.afRun, run),
+          isNull(sessions.endedAt),
+          isNull(sessions.archivedAt),
+          notInArray(sessions.status, ["stopped", "failed", "completed"]),
+          eq(turns.status, "running"),
+        ),
+      )
+      .orderBy(asc(turns.startedAt))
+      .limit(1)
+      .get();
+    if (!row) return null;
+    const parsed = Date.parse(row.startedAt);
+    return Number.isNaN(parsed) ? null : parsed;
   }
 
   /** The index of the checkpoint written when a turn ended (§9), or null when there is none. */

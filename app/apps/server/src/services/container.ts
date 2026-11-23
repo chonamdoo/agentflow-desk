@@ -562,6 +562,13 @@ export function createServices(opts: ServicesOptions): AppServices {
           launcher,
           repo: sessionRepo,
           settings: opts.settings,
+          getRunningWorkerTurnStartedAt: (projectId, run) =>
+            sessionRepo.runningAfWorkerTurnStartedAt(projectId, run),
+          onProgressCompleted: opts.refreshBoard
+            ? () => {
+                void opts.refreshBoard?.(new AbortController().signal).catch(() => undefined);
+              }
+            : undefined,
           exec,
           log: opts.log,
         })

@@ -17,6 +17,7 @@ import { computeAfInboxItems, createAfInboxState } from "./inbox";
 import { createAfInvoker, raceWithAbort } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
 import { createLiveAfLegacyGuard } from "./live-legacy-guard";
+import type { AfProgressLoop } from "./progress-loop";
 import { ProjectionDb, type ProjectionProjectRecord, projectionDbPath } from "./projection-db";
 import { projectionSnapshot } from "./projection-snapshot";
 import { Projector } from "./projector";
@@ -101,6 +102,7 @@ interface AfServerCallbacks {
   onInboxReady?: () => void;
   workerIsActive: (session: Session) => Promise<boolean>;
   getAttachLoop?: () => AfAttachLoop | undefined;
+  getProgressLoop?: () => AfProgressLoop | undefined;
 }
 
 function openProjection(
@@ -261,6 +263,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           () => projectionStatus() === "ready",
           callbacks.getAttachLoop,
           inboxState,
+          callbacks.getProgressLoop,
         )
       : createAfLegacyRouteGuard({ registeredWorktrees: () => null }));
 

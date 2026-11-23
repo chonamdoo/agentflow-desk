@@ -142,6 +142,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     },
     workerIsActive: (session) => runnerHasLiveAfWorker(runners.forSession(session.id), session.id),
     getAttachLoop: () => services.afRuntime?.attachLoop,
+    getProgressLoop: () => services.afRuntime?.progressLoop,
   });
   const { afInvoker, projectionDb, projector, afGuard } = af;
 

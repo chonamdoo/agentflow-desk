@@ -6,6 +6,7 @@ import { getAttachFailedInboxItems } from "./attach-loop";
 import type { AfConflictTracker } from "./conflict";
 import { type AfInboxState, collectCardInboxItems, getOrCreateInboxState } from "./inbox-cards";
 import { type AfPrObserver, getPrUnreachableInboxItems } from "./pr-observer";
+import { type AfProgressLoop, getWaitDeadlineInboxItems } from "./progress-loop";
 import { ProjectionDb, projectionDbPath } from "./projection-db";
 
 export {
@@ -22,6 +23,7 @@ export interface AfInboxComputeOptions {
   readonly now?: number | (() => number);
   readonly abortThresholdSec?: number;
   readonly attachLoop?: AfAttachLoop;
+  readonly progressLoop?: AfProgressLoop;
   readonly prObserver?: AfPrObserver;
   readonly conflictTracker?: AfConflictTracker;
 }
@@ -54,6 +56,9 @@ export function computeAfInboxItems(
   const items = options?.attachLoop
     ? getAttachFailedInboxItems(options.attachLoop, db, undefined, nowMs, query)
     : [];
+  if (options?.progressLoop) {
+    items.push(...getWaitDeadlineInboxItems(options.progressLoop, db, nowMs, query));
+  }
   const { activeAbortingKeys, activeItemIds } = collectCardInboxItems(
     db,
     cards,
@@ -177,6 +182,7 @@ export function computeMergedAfInbox(
   return withProjectionDb(s, projectionDb, (db) =>
     computeAfInboxItems(db, query, {
       attachLoop: s.afRuntime?.attachLoop,
+      progressLoop: s.afRuntime?.progressLoop,
       prObserver: s.prObserver,
       conflictTracker: s.afRuntime?.conflictTracker,
       ...options,
