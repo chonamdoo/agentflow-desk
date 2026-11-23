@@ -5106,7 +5106,7 @@ mod k5_reconcile_unit_tests {
         };
         assert_eq!(read(), preparing);
         let admitted = preparing
-            .admit_task(&common, child_stamp, "/bin/cat")
+            .admit_task_then(&common, child_stamp, "/bin/cat", Ok)
             .unwrap();
         assert_eq!(admitted.child, Some(child_stamp));
         assert_eq!(

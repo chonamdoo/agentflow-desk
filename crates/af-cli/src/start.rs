@@ -4881,47 +4881,127 @@ enum PreparedRequest {
         run_id: Option<String>,
         scope_root: Option<String>,
         scope_delegated: bool,
+        caller_in_scope: bool,
     },
 }
 
-/// Steps 1-5 and 5a (CONTRACTS.md §3.4, §4.6).
-fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<PreparedRequest> {
-    let state = state_root()?;
-    if let Some(why) = unsafe_dir(&state) {
-        return Err(refuse("state_root", why));
-    }
-    let scope_error = |message: String| Refusal {
+fn no_start_scope(message: String) -> Refusal {
+    Refusal {
         rc: 78,
         code: "no_scope",
-        message: format!("scope.json: {message}"),
+        message,
         extra: Map::new(),
-    };
-    let template_scope =
-        af_sandbox::cgroup::read_scope_json(&state).map_err(|e| scope_error(e.to_string()))?;
-    let template_scope_root = if let Some(config) = &template_scope {
-        #[cfg(target_os = "linux")]
-        if config.delegated {
-            af_sandbox::cgroup::Root::inspect_grade_a_root(config)
-                .map_err(|e| scope_error(e.to_string()))?;
-        }
-        let root = af_sandbox::cgroup::Root::open_existing_path(&config.root)
-            .map_err(|e| scope_error(e.to_string()))?
-            .ok_or_else(|| scope_error(format!("root {} does not exist", config.root.display())))?;
-        Some(root.path().to_string_lossy().into_owned())
-    } else {
-        None
-    };
-    let template_delegated = template_scope.is_some_and(|cfg| cfg.delegated);
+    }
+}
 
+fn legacy_start_root_may_be_delegated(root: &Path) -> bool {
+    root.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|unit| unit == "afdesk-root.service")
+        && root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == "afdesk"
+                    || (cfg!(feature = "test-seams") && name.starts_with("afdesk-unfixed-"))
+            })
+}
+
+fn start_scope(
+    common: &Path,
+    state: &Path,
+    request: Option<&crate::control::StartRequested>,
+) -> R<(Option<af_sandbox::cgroup::Root>, bool)> {
+    use af_sandbox::cgroup::{GRADE_A, Root, SCOPE_SCHEMA, ScopeJson, read_scope_json};
+
+    let config = if let Some(request) = request {
+        let Some(path) = request.scope_root.as_deref().map(Path::new) else {
+            return Ok((None, false));
+        };
+        let delegated = match crate::control::read_start_scope_pin(common, request)
+            .map_err(|e| no_start_scope(format!("start scope pin: {e}")))?
+        {
+            Some(delegated) => delegated,
+            None if legacy_start_root_may_be_delegated(path) => {
+                return Err(no_start_scope(
+                    "recorded keeper root has no start scope pin".into(),
+                ));
+            }
+            None => false,
+        };
+        ScopeJson {
+            schema: SCOPE_SCHEMA,
+            root: path.to_path_buf(),
+            grade: GRADE_A.to_string(),
+            delegated,
+            state_root: None,
+            path_env: None,
+        }
+    } else {
+        let Some(config) =
+            read_scope_json(state).map_err(|e| no_start_scope(format!("scope.json: {e}")))?
+        else {
+            return Ok((None, false));
+        };
+        config
+    };
+    #[cfg(target_os = "linux")]
+    if config.delegated {
+        Root::inspect_grade_a_root(&config).map_err(|e| no_start_scope(e.to_string()))?;
+    }
+    let root = Root::open_existing_path(&config.root)
+        .map_err(|e| no_start_scope(format!("start scope root: {e}")))?
+        .ok_or_else(|| {
+            no_start_scope(format!(
+                "start scope root {} is unavailable",
+                config.root.display()
+            ))
+        })?;
+    if request.is_some() && root.path() != config.root {
+        return Err(no_start_scope("recorded start scope root changed".into()));
+    }
+    Ok((Some(root), config.delegated))
+}
+
+fn terminal_start_request(
+    common: &Path,
+    state: &crate::control::ControlState,
+    request_id: &str,
+) -> R<Option<String>> {
+    if state.cancellation(request_id).is_some() {
+        return Err(refuse(
+            "start_cancelled",
+            format!("start request {request_id} was cancelled"),
+        ));
+    }
+    let Some(request) = state.request(request_id) else {
+        return Ok(None);
+    };
+    match crate::control::run_ledger_state(common, &request.run) {
+        crate::control::LedgerState::Valid(_, _) => Ok(Some(request.run.clone())),
+        crate::control::LedgerState::Corrupt(why) => Err(fail("io", why)),
+        crate::control::LedgerState::Absent => Ok(None),
+    }
+}
+
+fn prepare_request(opts: &mut Options, ctx: &Ctx, state: &Path) -> R<PreparedRequest> {
+    let classify = |root| {
+        crate::control::self_in_scope_checked(None, None, root)
+            .map_err(|e| no_start_scope(format!("scope check failed: {e}")))
+    };
     if opts.request_id.is_none() && opts.origin.is_none() {
+        let (root, delegated) = start_scope(&ctx.common, state, None)?;
+        let scope_root = root.map(|root| root.path().to_string_lossy().into_owned());
+        let caller_in_scope = classify(scope_root.as_deref())?;
         return Ok(PreparedRequest::Proceed {
             run_id: None,
-            scope_root: template_scope_root,
-            scope_delegated: template_delegated,
+            scope_root,
+            scope_delegated: delegated,
+            caller_in_scope,
         });
     }
 
-    let ctl_policy = if caller_in_scope {
+    let ctl_policy = if classify(None).unwrap_or(true) {
         crate::control::HolderKillPolicy::Never
     } else {
         crate::control::HolderKillPolicy::AfterOwnerAge
@@ -4946,33 +5026,16 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         .map_err(|e| fail("io", format!("{e}")))?
         .unwrap_or_default();
 
-    // Step 2: tombstone check.
     if let Some(req_id) = &opts.request_id
-        && ctl_state.cancellation(req_id).is_some()
+        && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
     {
-        return Err(refuse(
-            "start_cancelled",
-            format!("start request {req_id} was cancelled"),
-        ));
+        return Ok(PreparedRequest::AlreadyCommitted(run));
     }
-
-    // Step 3: existing start.requested for this request_id.
     let existing = opts
         .request_id
         .as_deref()
-        .and_then(|id| ctl_state.request(id))
-        .cloned();
-    if let Some(ref req) = existing {
-        match crate::control::run_ledger_state(&ctx.common, &req.run) {
-            crate::control::LedgerState::Valid(_, _) => {
-                drop(ctl_lock);
-                return Ok(PreparedRequest::AlreadyCommitted(req.run.clone()));
-            }
-            crate::control::LedgerState::Corrupt(why) => {
-                return Err(fail("io", why));
-            }
-            crate::control::LedgerState::Absent => {}
-        }
+        .and_then(|id| ctl_state.request(id));
+    if let Some(req) = existing {
         // Preserve recorded origin on retry; reject explicit mismatch (#83 #11, #85 #9).
         if let Some(ref caller_origin) = opts.origin
             && caller_origin != &req.origin
@@ -5028,36 +5091,24 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         }
     }
 
+    let (root, request_delegated) = start_scope(&ctx.common, state, existing)?;
+    let scope_root = root
+        .as_ref()
+        .map(|root| root.path().to_string_lossy().into_owned());
+    let caller_in_scope = classify(scope_root.as_deref())?;
     let Some(req_id) = opts.request_id.as_deref() else {
-        drop(ctl_lock);
         return Ok(PreparedRequest::Proceed {
             run_id: None,
-            scope_root: template_scope_root,
-            scope_delegated: template_delegated,
+            scope_root,
+            scope_delegated: request_delegated,
+            caller_in_scope,
         });
     };
 
-    let request_root = match &existing {
-        Some(req) => req.scope_root.as_deref(),
-        None => template_scope_root.as_deref(),
-    };
-    let request_delegated = existing.as_ref().map_or(template_delegated, |req| {
-        req.scope_delegated.unwrap_or(false)
-    });
     if !caller_in_scope
         && !crate::seams::disabled("start_scope")
-        && let Some(root) = request_root
         && crate::scope::needs_systemd_reexec(request_delegated)
     {
-        let no_scope = |message| Refusal {
-            rc: 78,
-            code: "no_scope",
-            message,
-            extra: Map::new(),
-        };
-        crate::control::open_root_for_scope_checked(Some(&state), Some(root))
-            .map_err(|e| no_scope(e.to_string()))?
-            .ok_or_else(|| no_scope(format!("start scope root {root:?} unavailable")))?;
         drop(ctl_lock);
         let (message, rc) = crate::scope::reexec_via_systemd();
         return Err(Refusal {
@@ -5069,9 +5120,8 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     }
 
     // Step 5: allocate or reuse run_id, append `start.requested`, release control.lock, flush requested line.
-    // On retry, preserve the originally recorded `scope_root` exactly (never adopt a new root, #83 #11).
-    let (run_id, scope_root, origin_str) = match existing {
-        Some(req) => (req.run, req.scope_root, req.origin),
+    let (run_id, origin_str) = match existing {
+        Some(req) => (req.run.clone(), req.origin.clone()),
         None => {
             let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
             let origin_str = opts.origin.clone().unwrap_or_default();
@@ -5087,17 +5137,21 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
             if let Some(provider) = &opts.provider {
                 payload["provider"] = json!(provider);
             }
-            if let Some(sr) = &template_scope_root {
+            if let Some(sr) = &scope_root {
+                crate::control::pin_start_scope(
+                    &ctx.common,
+                    &ctl_lock,
+                    req_id,
+                    &run,
+                    sr,
+                    request_delegated,
+                )
+                .map_err(|e| fail("io", format!("start scope pin: {e}")))?;
                 payload["scope_root"] = json!(sr);
             }
-            crate::control::append_start_requested_under_lock(
-                &ctx.common,
-                &ctl_lock,
-                payload,
-                template_delegated,
-            )
-            .map_err(|e| fail("io", format!("{e}")))?;
-            (run, template_scope_root, origin_str)
+            crate::control::append_under_lock(&ctx.common, &ctl_lock, "start.requested", payload)
+                .map_err(|e| fail("io", format!("{e}")))?;
+            (run, origin_str)
         }
     };
     drop(ctl_lock);
@@ -5117,67 +5171,46 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     // Step 5a: join start scope `start-<request_id>` (CONTRACTS.md §4.6, Design Change #62).
     // Fail closed with §11 `no_scope` if scope check or active root validation fails (#113 #1/#10, #125 B2).
     if !crate::seams::disabled("start_scope")
-        && let Some(ref sr) = scope_root
+        && let Some(root) = root
         && !caller_in_scope
+        && !classify(scope_root.as_deref())?
     {
-        let in_scope_now = crate::control::self_in_scope_checked(None, Some(&state), Some(sr))
-            .map_err(|e| Refusal {
-                rc: 78,
-                code: "no_scope",
-                message: format!("start scope check failed: {e}"),
-                extra: Map::new(),
-            })?;
-        if !in_scope_now {
-            let root = crate::control::open_root_for_scope_checked(Some(&state), Some(sr))
-                .map_err(|e| Refusal {
-                    rc: 78,
-                    code: "no_scope",
-                    message: format!("start scope root: {e}"),
+        let start_leaf = root
+            .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
+            .map_err(|e| fail("io", format!("start scope: {e}")))?;
+        let populated = start_leaf
+            .populated()
+            .map_err(|e| fail("io", format!("start scope populated: {e}")))?;
+        if populated {
+            if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
+                return Err(Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: format!(
+                        "start request {req_id} already has a live starter in its start scope"
+                    ),
                     extra: Map::new(),
-                })?
-                .ok_or_else(|| Refusal {
-                    rc: 78,
-                    code: "no_scope",
-                    message: format!("start scope root {sr:?} unavailable"),
-                    extra: Map::new(),
-                })?;
-            let start_leaf = root
-                .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
-                .map_err(|e| fail("io", format!("start scope: {e}")))?;
-            let populated = start_leaf
-                .populated()
-                .map_err(|e| fail("io", format!("start scope populated: {e}")))?;
-            if populated {
-                if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
-                    return Err(Refusal {
-                        rc: 3,
-                        code: "busy",
-                        message: format!(
-                            "start request {req_id} already has a live starter in its start scope"
-                        ),
-                        extra: Map::new(),
-                    });
-                }
-                let emptied = start_leaf
-                    .kill(std::time::Instant::now() + std::time::Duration::from_secs(5))
-                    .map_err(|e| fail("io", format!("start scope orphan kill: {e}")))?;
-                let still_populated = start_leaf
-                    .populated()
-                    .map_err(|e| fail("io", format!("start scope populated after kill: {e}")))?;
-                if !emptied || still_populated {
-                    return Err(fail(
-                        "io",
-                        format!(
-                            "failed to prove start scope for request {req_id} empty before joining"
-                        ),
-                    ));
-                }
+                });
             }
-            start_leaf
-                .join_self()
-                .map_err(|e| fail("io", format!("start scope join: {e}")))?;
-            seam_fault("start.scope_joined")?;
+            let emptied = start_leaf
+                .kill(std::time::Instant::now() + std::time::Duration::from_secs(5))
+                .map_err(|e| fail("io", format!("start scope orphan kill: {e}")))?;
+            let still_populated = start_leaf
+                .populated()
+                .map_err(|e| fail("io", format!("start scope populated after kill: {e}")))?;
+            if !emptied || still_populated {
+                return Err(fail(
+                    "io",
+                    format!(
+                        "failed to prove start scope for request {req_id} empty before joining"
+                    ),
+                ));
+            }
         }
+        start_leaf
+            .join_self()
+            .map_err(|e| fail("io", format!("start scope join: {e}")))?;
+        seam_fault("start.scope_joined")?;
     }
 
     seam_fault("start.before_create_lock")?;
@@ -5186,6 +5219,7 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
         run_id: Some(run_id),
         scope_root,
         scope_delegated: request_delegated,
+        caller_in_scope,
     })
 }
 
@@ -5662,18 +5696,17 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         let ctx = context(&opts)?;
         // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         validate_step0(&mut opts, &ctx)?;
-        // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
+        if let Some(req_id) = &opts.request_id
+            && let Some(ctl_state) =
+                crate::control::read(&ctx.common).map_err(|e| fail("io", format!("{e}")))?
+            && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
+        {
+            return existing_run_report(&ctx, &run);
+        }
         let state = state_root()?;
         if let Some(why) = unsafe_dir(&state) {
             return Err(refuse("state_root", why));
         }
-        let caller_in_scope = crate::control::self_in_scope_checked(None, Some(&state), None)
-            .map_err(|e| Refusal {
-                rc: 78,
-                code: "no_scope",
-                message: format!("scope check failed: {e}"),
-                extra: Map::new(),
-            })?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
@@ -5683,8 +5716,8 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
         // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
-        let (pre_run, scope_root, scope_delegated) =
-            match prepare_request(&mut opts, &ctx, caller_in_scope)? {
+        let (pre_run, scope_root, scope_delegated, caller_in_scope) =
+            match prepare_request(&mut opts, &ctx, &state)? {
                 PreparedRequest::AlreadyCommitted(run_id) => {
                     return existing_run_report(&ctx, &run_id);
                 }
@@ -5692,7 +5725,8 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     run_id,
                     scope_root,
                     scope_delegated,
-                } => (run_id, scope_root, scope_delegated),
+                    caller_in_scope,
+                } => (run_id, scope_root, scope_delegated, caller_in_scope),
             };
         let create_policy = if caller_in_scope {
             crate::control::HolderKillPolicy::Never

@@ -100,9 +100,17 @@ pub struct StartRequested {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_root: Option<String>,
-    #[serde(skip)]
-    pub scope_delegated: Option<bool>,
     pub by: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartScopePin {
+    schema: u32,
+    request_id: String,
+    run: String,
+    scope_root: String,
+    delegated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -347,11 +355,6 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "start.requested" => {
                 let mut p: StartRequested = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if let Some(value) = obj.get("scope_delegated") {
-                    p.scope_delegated = Some(value.as_bool().ok_or_else(|| {
-                        ControlError::Corrupt(format!("line {lineno}: invalid scope_delegated"))
-                    })?);
-                }
                 let Some(canon_req) = canonicalize_uuid(&p.request_id) else {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid request_id {:?}",
@@ -551,13 +554,7 @@ pub fn sync_control_ledger(common: &Path, _lock: &TimedLock) -> io::Result<()> {
     Ok(())
 }
 
-fn seal_control_line(
-    seq: u64,
-    prev_hash: &str,
-    kind: &str,
-    payload: Value,
-    scope_delegated: Option<bool>,
-) -> (Vec<u8>, String) {
+fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
     let ts = crate::seams::record_ts();
     let mut obj = Map::new();
     obj.insert("seq".into(), json!(seq));
@@ -565,9 +562,6 @@ fn seal_control_line(
     obj.insert("type".into(), json!(kind));
     obj.insert("prev_hash".into(), json!(prev_hash));
     obj.insert("payload".into(), payload);
-    if let Some(delegated) = scope_delegated {
-        obj.insert("scope_delegated".into(), json!(delegated));
-    }
     let hash = sha256_hex(&canonical(&Value::Object(obj.clone())));
     obj.insert("hash".into(), json!(hash));
     let mut line = canonical(&Value::Object(obj));
@@ -575,11 +569,16 @@ fn seal_control_line(
     (line, hash)
 }
 
-fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
+fn write_control_atomic(
+    dir_fd: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    replace: bool,
+) -> io::Result<()> {
     let pid = std::process::id();
     let (tmp_name, tmp_fd) = loop {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = format!(".control.jsonl.tmp-{pid}-{n}");
+        let candidate = format!(".{name}.tmp-{pid}-{n}");
         match openat(
             dir_fd,
             &candidate,
@@ -596,7 +595,12 @@ fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        renameat(dir_fd, &tmp_name, dir_fd, CONTROL_LEDGER).map_err(io::Error::from)?;
+        if replace {
+            renameat(dir_fd, &tmp_name, dir_fd, name)?;
+        } else {
+            linkat(dir_fd, &tmp_name, dir_fd, name, AtFlags::empty())?;
+            unlinkat(dir_fd, &tmp_name, AtFlags::empty())?;
+        }
         fsync(dir_fd).map_err(io::Error::from)?;
         Ok(())
     })();
@@ -606,6 +610,87 @@ fn write_control_atomic(dir_fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
     write_res
 }
 
+fn start_scope_pin_name(request_id: &str, run: &str) -> io::Result<String> {
+    let id = canonicalize_uuid(request_id)
+        .ok_or_else(|| io::Error::other("invalid start scope request id"))?;
+    if !crate::is_uuidv7(run) {
+        return Err(io::Error::other("invalid start scope run id"));
+    }
+    Ok(format!("start-{id}-{run}.scope.json"))
+}
+
+fn open_start_scope_dir(common: &Path) -> io::Result<OwnedFd> {
+    let dir = open_runtime_dir_fd(common, false)?;
+    let st = fstat(&dir)?;
+    if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o022 != 0 {
+        return Err(io::Error::other(
+            "invalid start scope pin directory ownership",
+        ));
+    }
+    Ok(dir)
+}
+
+pub(crate) fn pin_start_scope(
+    common: &Path,
+    _lock: &TimedLock,
+    request_id: &str,
+    run: &str,
+    scope_root: &str,
+    delegated: bool,
+) -> io::Result<()> {
+    let name = start_scope_pin_name(request_id, run)?;
+    let pin = StartScopePin {
+        schema: 1,
+        request_id: request_id.to_owned(),
+        run: run.to_owned(),
+        scope_root: scope_root.to_owned(),
+        delegated,
+    };
+    let mut bytes = serde_json::to_vec(&pin).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    write_control_atomic(&open_start_scope_dir(common)?, &name, &bytes, false)
+}
+
+pub(crate) fn read_start_scope_pin(
+    common: &Path,
+    request: &StartRequested,
+) -> io::Result<Option<bool>> {
+    let dir = open_start_scope_dir(common)?;
+    let fd = match openat(
+        &dir,
+        start_scope_pin_name(&request.request_id, &request.run)?,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let st = fstat(&fd)?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
+        || st.st_uid != rustix::process::geteuid().as_raw()
+        || st.st_mode & 0o022 != 0
+        || st.st_nlink != 1
+        || st.st_size > 8192
+    {
+        return Err(io::Error::other("invalid start scope pin file"));
+    }
+    let mut bytes = Vec::new();
+    File::from(fd).take(8193).read_to_end(&mut bytes)?;
+    let pin: StartScopePin = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if bytes.len() > 8192
+        || pin.schema != 1
+        || pin.request_id != request.request_id
+        || pin.run != request.run
+        || Some(pin.scope_root.as_str()) != request.scope_root.as_deref()
+    {
+        return Err(io::Error::other(
+            "start scope pin does not match the recorded request",
+        ));
+    }
+    Ok(Some(pin.delegated))
+}
+
 /// Append one record to `<common>/agent-flow/control.jsonl` atomically.
 /// Caller MUST hold `control.lock`. Initializes `control.created` when absent.
 pub fn append_under_lock(
@@ -613,29 +698,6 @@ pub fn append_under_lock(
     _lock: &TimedLock,
     kind: &str,
     payload: Value,
-) -> Result<ControlState, ControlError> {
-    append_control(common, kind, payload, None)
-}
-
-pub(crate) fn append_start_requested_under_lock(
-    common: &Path,
-    _lock: &TimedLock,
-    payload: Value,
-    scope_delegated: bool,
-) -> Result<ControlState, ControlError> {
-    append_control(
-        common,
-        "start.requested",
-        payload,
-        scope_delegated.then_some(true),
-    )
-}
-
-fn append_control(
-    common: &Path,
-    kind: &str,
-    payload: Value,
-    scope_delegated: Option<bool>,
 ) -> Result<ControlState, ControlError> {
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
@@ -654,18 +716,17 @@ fn append_control(
                 GENESIS,
                 "control.created",
                 json!({"schema": 1, "scope": "repo"}),
-                None,
             );
             out.extend_from_slice(&genesis_line);
             (2, genesis_hash)
         }
     };
 
-    let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload, scope_delegated);
+    let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload);
     out.extend_from_slice(&rec_line);
 
     let parsed = parse_control_bytes(&out)?;
-    write_control_atomic(&dir_fd, &out).map_err(ControlError::Io)?;
+    write_control_atomic(&dir_fd, CONTROL_LEDGER, &out, true).map_err(ControlError::Io)?;
     Ok(parsed)
 }
 
@@ -4217,33 +4278,60 @@ mod tests {
     }
 
     #[test]
-    fn start_request_delegation_is_hash_chained_outside_the_strict_payload() {
-        let request_id = "0196f3a0-1111-7222-8333-444444444443";
-        let root = "/sys/fs/cgroup/afdesk";
-        let payload = json!({
-            "request_id": request_id,
-            "origin": "card:delegation",
-            "run": "0196f3a0-2222-7333-8444-555555555555",
-            "scope_root": root,
-            "by": "human",
-        });
-        let (genesis, hash) = seal_control_line(
-            1,
-            GENESIS,
-            "control.created",
-            json!({"schema": 1, "scope": "repo"}),
-            None,
-        );
-        for delegated in [None, Some(false), Some(true)] {
-            let (row, _) =
-                seal_control_line(2, &hash, "start.requested", payload.clone(), delegated);
-            let envelope: Value = serde_json::from_slice(&row).unwrap();
-            assert_eq!(envelope["payload"], payload);
-            let ctl = parse_control_bytes(&[genesis.as_slice(), row.as_slice()].concat()).unwrap();
-            let request = ctl.request(request_id).unwrap();
-            assert_eq!(request.scope_root.as_deref(), Some(root));
-            assert_eq!(request.scope_delegated, delegated);
+    fn start_scope_pins_distinguish_manual_and_delegated_requests_at_the_same_path() {
+        let common = std::env::temp_dir().join(crate::start::nonce().unwrap());
+        fs::create_dir(&common).unwrap();
+        let lock = TimedLock::acquire(
+            &control_lock_path(&common),
+            "test",
+            Duration::from_secs(5),
+            HolderKillPolicy::Never,
+        )
+        .unwrap();
+        let root = "/sys/fs/cgroup/user.slice/user-501.slice/user@501.service/app.slice/afdesk-root.service/afdesk";
+        for (id, delegated) in [
+            ("0196f3a0-1111-7222-8333-444444444443", false),
+            ("0196f3a0-1111-7222-8333-444444444444", true),
+        ] {
+            let run = crate::start::uuidv7().unwrap();
+            let payload = json!({"request_id": id, "origin": "", "run": run, "scope_root": root, "by": "human"});
+            pin_start_scope(&common, &lock, id, &run, root, delegated).unwrap();
+            assert_eq!(
+                pin_start_scope(&common, &lock, id, &run, root, !delegated)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            let ctl =
+                append_under_lock(&common, &lock, "start.requested", payload.clone()).unwrap();
+            let request = ctl.request(id).unwrap();
+            assert_eq!(
+                read_start_scope_pin(&common, request).unwrap(),
+                Some(delegated)
+            );
+            let raw: Value = serde_json::from_slice(
+                ctl.raw_bytes
+                    .split(|b| *b == b'\n')
+                    .rfind(|line| !line.is_empty())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(raw["payload"], payload);
+            assert_eq!(raw.as_object().unwrap().len(), 6);
+
+            let mut different_run = request.clone();
+            different_run.run = crate::start::uuidv7().unwrap();
+            assert_eq!(read_start_scope_pin(&common, &different_run).unwrap(), None);
+            fs::copy(
+                runtime_dir_path(&common).join(start_scope_pin_name(id, &run).unwrap()),
+                runtime_dir_path(&common)
+                    .join(start_scope_pin_name(id, &different_run.run).unwrap()),
+            )
+            .unwrap();
+            assert!(read_start_scope_pin(&common, &different_run).is_err());
         }
+        drop(lock);
+        fs::remove_dir_all(common).unwrap();
     }
 
     #[test]
@@ -4267,8 +4355,7 @@ mod tests {
             "scope_root": "/sys/fs/cgroup/manual",
             "by": "human"
         });
-        let st1 =
-            append_start_requested_under_lock(&common, &lock, payload.clone(), false).unwrap();
+        let st1 = append_under_lock(&common, &lock, "start.requested", payload.clone()).unwrap();
         assert_eq!(st1.records.len(), 2);
         assert_eq!(st1.records[0].kind, "control.created");
         assert_eq!(st1.records[1].kind, "start.requested");

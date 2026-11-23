@@ -1449,22 +1449,6 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
         && crate::scope::run_uses_delegated_scope(&w.common, &run);
     if !ledger_approval
-        && continue_may_run_controller_jobs(opts, &read)
-        && crate::scope::run_needs_systemd_reexec(&w.common, &run)
-    {
-        let lock = crate::scope::acquire_run_lock(&dir, &run)?;
-        read = read_records(&dir)?;
-        if continue_may_run_controller_jobs(opts, &read) {
-            crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock)?;
-            if !dir
-                .has_checked("aborted.json")
-                .map_err(|e| (e.to_string(), 1))?
-            {
-                crate::scope::reexec_for_run(&w.common, &run, false)?;
-            }
-        }
-    }
-    if !ledger_approval
         && !opts.observe_only
         && !opts.take_over
         && read.error.is_none()
@@ -5006,7 +4990,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn continue_reexec_is_only_eligible_for_a_readable_live_run() {
+    fn controller_jobs_are_only_eligible_for_a_readable_live_run() {
         use super::*;
 
         let run = "0192f3a4-5b6c-7000-8000-000000000078";

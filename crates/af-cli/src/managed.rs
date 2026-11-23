@@ -1144,49 +1144,57 @@ fn launch(
                 pgid: id.pgid,
             },
         };
-        if let Some((_, preparing, runtime)) = &scoped_task {
+        let publish = |receipt| {
+            if let Some(receipt) = receipt {
+                if let Some((_, _, Some(runtime))) = &scoped_task {
+                    runtime.publish_alias()?;
+                }
+                *admitted_receipt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+            }
+            if let Some(fact) = allocation_fact.take() {
+                verify::append_held(&cx.dir, lock, &cx.run, vec![fact], &[])
+                    .map_err(|e| io::Error::other(e.0))?;
+            }
+            if journal
+                .claim_launch(&intent, &allocation, owner)
+                .map_err(io::Error::other)?
+                != LaunchClaim::Granted
+            {
+                return Err(io::Error::other("generation already launched"));
+            }
+            let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
+            let mut facts = std::mem::take(&mut launch_facts);
+            facts.extend([
+                rec("managed.started", started, &task, n),
+                rec(
+                    "worker.started",
+                    json!({"kind": "spawned", "pid": id.pid, "start_time": id.start_time, "pgid": id.pgid}),
+                    &task,
+                    n,
+                ),
+            ]);
+            if spawn.is_none() {
+                facts.push(rec("cost.call", call.clone(), &task, n));
+            }
+            verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
+                .map_err(|e| io::Error::other(e.0))?;
+            cx.dir.confirm_durable(lock)
+        };
+        if let Some((_, preparing, _)) = &scoped_task {
             let child = crate::scope::ProcessStamp {
                 pid: id.pid,
                 start_time: id.start_time,
             };
-            let receipt = preparing.admit_task(&cx.w.common, child, &provider_path)?;
-            if let Some(runtime) = runtime {
-                runtime.publish(&cx.w.common, &cx.run, &leaf_name)?;
-            }
-            *admitted_receipt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+            preparing.admit_task_then(&cx.w.common, child, &provider_path, |receipt| {
+                publish(Some(receipt))
+            })
+        } else {
+            publish(None)
         }
-        if let Some(fact) = allocation_fact.take() {
-            verify::append_held(&cx.dir, lock, &cx.run, vec![fact], &[])
-                .map_err(|e| io::Error::other(e.0))?;
-        }
-        if journal
-            .claim_launch(&intent, &allocation, owner)
-            .map_err(io::Error::other)?
-            != LaunchClaim::Granted
-        {
-            return Err(io::Error::other("generation already launched"));
-        }
-        let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
-        let mut facts = std::mem::take(&mut launch_facts);
-        facts.extend([
-            rec("managed.started", started, &task, n),
-            rec(
-                "worker.started",
-                json!({"kind": "spawned", "pid": id.pid, "start_time": id.start_time, "pgid": id.pgid}),
-                &task,
-                n,
-            ),
-        ]);
-        if spawn.is_none() {
-            facts.push(rec("cost.call", call.clone(), &task, n));
-        }
-        verify::append_held(&cx.dir, lock, &cx.run, facts, &[])
-            .map_err(|e| io::Error::other(e.0))?;
-        cx.dir.confirm_durable(lock)?;
-        Ok(())
     };
+
     let mut after_admit = || {
         let _ = admission_lock
             .lock()
@@ -3211,27 +3219,29 @@ pub fn run(opts: &Options) -> Outcome {
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
         Options::Launch { provider, task, .. } => {
-            crate::scope::reexec_for_run(&cx.w.common, run, true)?;
+            crate::scope::reexec_for_run(&cx.w.common, run)?;
             lifecycle::observe_for_managed(run)?;
             let lock = crate::scope::lock_run_bounded(&cx.dir, run)?;
-            let scope = match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {
-                crate::principal::ScopeClass::WorkerLeaf
-                | crate::principal::ScopeClass::RoleScope
-                | crate::principal::ScopeClass::StartScope => {
-                    return Err((
-                        "forbidden_in_leaf: run afx run-tasks outside the worker leaf".to_owned(),
-                        2,
-                    ));
-                }
-                _ => crate::scope::enter_control_scope_locked(
-                    &cx.dir,
-                    &cx.w.leader,
-                    &cx.w.common,
-                    run,
-                    &lock,
-                    false,
-                )?,
-            };
+            let (scope, lock) =
+                match crate::principal::classify_scope(Some(&cx.w.common), Some(run)) {
+                    crate::principal::ScopeClass::WorkerLeaf
+                    | crate::principal::ScopeClass::RoleScope
+                    | crate::principal::ScopeClass::StartScope => {
+                        return Err((
+                            "forbidden_in_leaf: run afx run-tasks outside the worker leaf"
+                                .to_owned(),
+                            2,
+                        ));
+                    }
+                    _ => crate::scope::enter_control_scope_locked(
+                        &cx.dir,
+                        &cx.w.leader,
+                        &cx.w.common,
+                        run,
+                        lock,
+                        false,
+                    )?,
+                };
             drop(lock);
             let resolved = match &scope {
                 crate::scope::WorkScopeContext::OutsideScoped { resolved, .. } => {

@@ -826,21 +826,62 @@ def test_continue_requires_keeper_only_when_it_has_control_work(
         scenario.open_cell(tmp_path / "waiting", done_capable=True) as waiting_cell,
         scenario.open_cell(tmp_path / "verifying", done_capable=True) as cell,
     ):
-        waiting = waiting_cell.start_run(origin="card:k16-human")
+        request = str(uuid.uuid4())
+        waiting = waiting_cell.start_run(origin="card:k16-human", request_id=request)
         verifying = cell.start_run(origin="card:k16-verifying")
         assert waiting.run_id and waiting.ws_path and verifying.run_id and verifying.ws_path
         scenario.prepare_work_handoff(cell, verifying.run_id, verifying.ws_path)
         command = ["continue", "--run", waiting.run_id]
         (waiting_cell.repo.path / "README.md").write_text("changed by the user\n", encoding="utf-8")
-        baseline = waiting_cell.run_af(command, cwd=waiting.ws_path)
+        fault_log = tmp_path / "continue.faults"
+        fault_log.touch()
+        attempt_env = {"AF_TEST_FAULT_LOG": str(fault_log)}
+        with _login_scope(
+            [str(waiting_cell.seam_bin), *command], waiting_cell.env(attempt_env),
+            waiting.ws_path, transient=False,
+        ) as (proc, _):
+            stdout, stderr = proc.communicate(timeout=15)
+            baseline = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
         assert baseline.returncode == 2, baseline
         before = harness.parse_report(baseline)
         assert before["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, before
 
+        assert "reexec " not in fault_log.read_text()
+
+        def start_args(fixture, request_id, origin):
+            return [
+                "start", "--spec", str(fixture.spec_file), "--composition",
+                harness.DEFAULT_COMPOSITION, "--profile", "fixture", "--request-id",
+                request_id, "--origin", origin,
+            ]
+
+        committed = start_args(waiting_cell, request, "card:k16-human")
+        cancelled_id = str(uuid.uuid4())
+        cancelled = start_args(cell, cancelled_id, "card:k16-cancelled")
+        pending = cell.run_af(cancelled, env={"AF_TEST_FAULT": "start.requested:fail"}, timeout=15)
+        assert pending.returncode != 0 and "injected fault: start.requested" in pending.stderr, pending
+        _assert_ok(cell.run_af(["abort", "--request", cancelled_id], timeout=15))
+
+        ledger = waiting_cell.repo.common / "agent-flow" / "control.jsonl"
+        before_bytes = ledger.read_bytes()
+        [requested] = [
+            row for line in before_bytes.splitlines()
+            if (row := json.loads(line))["type"] == "start.requested"
+        ]
+        assert set(requested) == {"seq", "ts", "type", "prev_hash", "hash", "payload"}
+        assert set(requested["payload"]) == {"request_id", "origin", "run", "by", "scope_root"}
+        assert requested["payload"]["scope_root"] == str(root)
+
         delegate_service.stop()
         harness.wait_until(lambda: (not root.exists(), f"{root} still exists"), timeout_s=10)
-        fault_log = tmp_path / "continue.faults"
-        attempt_env = {"AF_TEST_FAULT_LOG": str(fault_log)}
+        replayed = _assert_ok(waiting_cell.run_af(committed, timeout=15))
+        report = harness.parse_report(replayed)
+        assert report["run"] == waiting.run_id and report["idempotent"] is True
+        assert ledger.read_bytes() == before_bytes
+
+        tombstone = cell.run_af(cancelled, timeout=15)
+        assert tombstone.returncode == 2 and "start_cancelled" in tombstone.stderr, tombstone
+
         retry = waiting_cell.run_af(command, cwd=waiting.ws_path, env=attempt_env, timeout=15)
         assert retry.returncode == baseline.returncode, retry
         assert harness.parse_report(retry)["decision"] == before["decision"]

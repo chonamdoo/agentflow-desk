@@ -349,12 +349,13 @@ impl LeafReceipt {
         Ok(receipt)
     }
 
-    pub(crate) fn admit_task(
+    pub(crate) fn admit_task_then<T>(
         &self,
         common: &Path,
         child: ProcessStamp,
         argv0: &str,
-    ) -> io::Result<Self> {
+        publish: impl FnOnce(Self) -> io::Result<T>,
+    ) -> io::Result<T> {
         let receipt = Self {
             state: "admitted".to_owned(),
             child: Some(child),
@@ -363,7 +364,7 @@ impl LeafReceipt {
         };
         seams::fault("scope.admitted").map_err(|(m, _)| io::Error::other(m))?;
         write_receipt(common, &self.run, &receipt)?;
-        Ok(receipt)
+        publish(receipt)
     }
 
     fn matches_task_leaf(&self) -> bool {
@@ -664,7 +665,9 @@ pub fn pin_run_scope(
     if dir.has("scope.json") {
         return Ok(());
     }
-    let template_path = read_scope_json(&state)?
+    let template_path = read_scope_json(&state)
+        .ok()
+        .flatten()
         .filter(|config| config.root == root)
         .and_then(|config| config.path_env);
     let path_env = crate::tools::resolved_path_env(&state).or(template_path);
@@ -773,6 +776,22 @@ fn read_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>
             io::ErrorKind::InvalidData,
             format!("receipt {name} is not a regular file"),
         ));
+    }
+    if name.ends_with(".runtime") {
+        let uid = rustix::process::geteuid().as_raw();
+        let scope = fstat(scope_fd)?;
+        if scope.st_uid != uid
+            || scope.st_mode & 0o022 != 0
+            || st.st_uid != uid
+            || st.st_mode & 0o022 != 0
+            || st.st_nlink != 1
+            || st.st_size > MAX_SMALL_FILE_BYTES as i64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid worker runtime sidecar ownership or size",
+            ));
+        }
     }
     let file = File::from(fd);
     let mut bytes = Vec::new();
@@ -883,37 +902,12 @@ pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Resul
     Ok(())
 }
 
-fn runtime_parent(common: &Path, run: &str, leaf: &str) -> io::Result<PathBuf> {
-    let Some(task_leaf) = leaf.strip_prefix("task-") else {
-        return Ok(common
-            .join("agent-flow")
-            .join("runs")
-            .join(run)
-            .join("scope"));
-    };
-    let (task, attempt) = task_leaf
-        .rsplit_once('-')
-        .filter(|(task, _)| !task.is_empty())
-        .ok_or_else(|| io::Error::other("invalid managed worker runtime leaf"))?;
-    let attempt = attempt.parse::<u64>().map_err(io::Error::other)?;
-    let dir = RunDir::open(common, run)?;
-    let bytes = dir.read_ledger_quiet()?;
-    let read = af_core::read(&bytes, run);
-    let records = &read.ledger.records;
-    let workspace = runsel::integration_ws(records)
-        .ok_or_else(|| io::Error::other("managed worker runtime has no integration workspace"))?;
-    let parent = workspace
-        .1
-        .parent()
-        .ok_or_else(|| io::Error::other("managed worker runtime has no workspace parent"))?;
-    let generation = if crate::managed::parallel(records) {
-        attempt
-    } else {
-        1
-    };
-    Ok(parent
-        .join(format!("task-{run}-{task}-g{generation}"))
-        .join("scratch"))
+fn worker_runtime_parent(common: &Path, run: &str) -> PathBuf {
+    common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("scope")
 }
 
 fn unlink_scope_entry(scope_fd: &OwnedFd, name: &str) -> io::Result<()> {
@@ -941,13 +935,7 @@ fn remove_worker_runtime_at(
         return Ok(false);
     };
     let runtime: WorkerRuntimeDir = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    let expected = runtime_parent(common, run, leaf)?;
-    let expected = fs::canonicalize(&expected).unwrap_or(expected);
-    if runtime.parent != expected {
-        return Err(io::Error::other(
-            "worker runtime parent is outside its run allocation",
-        ));
-    }
+    runtime.check_owner(common, run, leaf)?;
     runtime.cleanup()?;
     unlink_scope_entry(scope_fd, &runtime_name)?;
     Ok(true)
@@ -2712,27 +2700,11 @@ pub(crate) fn run_needs_systemd_reexec(common: &Path, run: &str) -> bool {
     needs_systemd_reexec(run_uses_delegated_scope(common, run))
 }
 
-pub(crate) fn reexec_for_run(
-    common: &Path,
-    run: &str,
-    require_ready: bool,
-) -> Result<(), (String, u8)> {
+pub(crate) fn reexec_for_run(common: &Path, run: &str) -> Result<(), (String, u8)> {
     if run_needs_systemd_reexec(common, run) {
         match resolve_run_scope(common, run) {
-            Ok(Some(resolved)) if resolved.json.delegated => {
-                #[cfg(target_os = "linux")]
-                if !require_ready
-                    && crate::control::run_systemctl_bounded(
-                        &["--user", "is-active", "--quiet", "afdesk-root.service"],
-                        Duration::from_secs(1),
-                    ) != Some(0)
-                {
-                    return Ok(());
-                }
-                return Err(reexec_via_systemd());
-            }
+            Ok(Some(resolved)) if resolved.json.delegated => return Err(reexec_via_systemd()),
             Ok(_) => {}
-            Err(_) if !require_ready => {}
             Err(InitError::NoScope(why)) => return Err((format!("no_scope: {why}"), 78)),
             Err(InitError::Io(e)) => return Err((format!("scope: {e}"), 1)),
         }
@@ -3333,7 +3305,7 @@ fn execute_gated(
         &repo.common,
         req.run,
         &leaf_name,
-        &runtime_parent(&repo.common, req.run, &leaf_name).map_err(|e| (e.to_string(), 1))?,
+        &worker_runtime_parent(&repo.common, req.run),
     )
     .map_err(|e| {
         let _ = leaf.remove();
@@ -3621,7 +3593,7 @@ fn execute_gated(
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
         if let Some(runtime) = &runtime {
-            runtime.publish(&repo.common, req.run, &leaf_name)?;
+            runtime.publish_alias()?;
         }
         write_status_line(
             req.status,
@@ -3728,11 +3700,20 @@ fn execute_gated(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkerRuntimeDir {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<WorkerRuntimeOwner>,
     parent: PathBuf,
     parent_id: (u64, u64),
     token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerRuntimeOwner {
+    run: String,
+    leaf: String,
 }
 
 impl WorkerRuntimeDir {
@@ -3742,12 +3723,31 @@ impl WorkerRuntimeDir {
         leaf: &str,
         parent: &Path,
     ) -> io::Result<Option<Self>> {
+        if !valid_leaf_name(leaf) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid worker runtime leaf",
+            ));
+        }
         let Some(mut runtime) = Self::plan(parent)? else {
             return Ok(None);
         };
         let run_fd = open_run_dirfd(common, run)?;
         let scope_fd = open_scope_receipts_dirfd(&run_fd, false)?
             .ok_or_else(|| io::Error::other("worker runtime requires a preparing receipt"))?;
+        let supervisor = self_process_stamp()?;
+        if read_receipt_at(&scope_fd, run, leaf)?
+            .is_none_or(|receipt| receipt.state != "preparing" || receipt.supervisor != supervisor)
+        {
+            return Err(io::Error::other(
+                "worker runtime requires a preparing receipt",
+            ));
+        }
+        runtime.owner = Some(WorkerRuntimeOwner {
+            run: run.to_owned(),
+            leaf: leaf.to_owned(),
+        });
+        runtime.check_owner(common, run, leaf)?;
         let name = format!("{leaf}.runtime");
         if read_scope_entry(&scope_fd, &name)?.is_some() {
             return Err(io::Error::new(
@@ -3757,7 +3757,10 @@ impl WorkerRuntimeDir {
         }
         write_scope_entry(common, run, leaf, "runtime", &runtime)?;
         match runtime.create() {
-            Ok(()) => Ok(Some(runtime)),
+            Ok(()) => {
+                write_scope_entry(common, run, leaf, "runtime", &runtime)?;
+                Ok(Some(runtime))
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 unlink_scope_entry(&scope_fd, &name)?;
                 fsync(&scope_fd)?;
@@ -3767,14 +3770,49 @@ impl WorkerRuntimeDir {
         }
     }
 
-    pub(crate) fn publish(&self, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
-        write_scope_entry(common, run, leaf, "runtime", self)?;
-        self.publish_alias()
+    fn check_owner(&self, common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.run != run || owner.leaf != leaf)
+        {
+            return Err(io::Error::other(
+                "worker runtime belongs to a different scope leaf",
+            ));
+        }
+        let matches = if let Some(task_leaf) = leaf.strip_prefix("task-") {
+            let (task, attempt) = task_leaf
+                .rsplit_once('-')
+                .filter(|(task, attempt)| {
+                    !task.is_empty() && attempt.parse::<u64>().is_ok_and(|n| n > 0)
+                })
+                .ok_or_else(|| io::Error::other("invalid managed worker runtime leaf"))?;
+            let allocation = self.parent.parent().and_then(Path::file_name);
+            self.parent.ends_with("scratch")
+                && [
+                    format!("task-{run}-{task}-g1"),
+                    format!("task-{run}-{task}-g{attempt}"),
+                ]
+                .iter()
+                .any(|name| allocation == Some(std::ffi::OsStr::new(name)))
+        } else {
+            let expected = worker_runtime_parent(common, run);
+            self.parent == fs::canonicalize(&expected).unwrap_or(expected)
+        };
+        if !matches {
+            return Err(io::Error::other(
+                "worker runtime parent is outside its run allocation",
+            ));
+        }
+        Ok(())
     }
 
     fn plan(parent: &Path) -> io::Result<Option<Self>> {
         if seams::disabled("worker_env") {
             return Ok(None);
+        }
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err(io::Error::other("worker runtime parent is not a directory"));
         }
         let parent = fs::canonicalize(parent)?;
         let fd = open(&parent, dir_nofollow_flags(), Mode::empty())?;
@@ -3786,6 +3824,7 @@ impl WorkerRuntimeDir {
             ));
         }
         let runtime = Self {
+            owner: None,
             parent,
             parent_id: (st.dev(), st.ino()),
             token: start::nonce()?,
@@ -3839,7 +3878,7 @@ impl WorkerRuntimeDir {
         Ok(())
     }
 
-    fn publish_alias(&self) -> io::Result<()> {
+    pub(crate) fn publish_alias(&self) -> io::Result<()> {
         if self.identity.is_none() {
             return Err(io::Error::other("worker runtime has no directory identity"));
         }
@@ -3907,12 +3946,12 @@ impl WorkerRuntimeDir {
                 self.remove_runtime_tree(&parent, &name, &fd)?
             }
             Some(_) => return Ok(()),
-            None if st.mode() & 0o777 == 0o700 => {
+            None if self.owner.is_some() && st.mode() & 0o777 == 0o700 => {
                 ignore_missing(unlinkat(&parent, &name, AtFlags::REMOVEDIR).map_err(Into::into))?;
             }
             None => {
                 return Err(io::Error::other(
-                    "unpublished worker runtime directory changed",
+                    "unpublished worker runtime directory lacks a matching reservation",
                 ));
             }
         }
@@ -4903,9 +4942,9 @@ pub fn enter_control_scope_locked(
     leader: &Path,
     common: &Path,
     run: &str,
-    lock: &RunLock,
+    lock: RunLock,
     emit_verify_joined: bool,
-) -> Result<WorkScopeContext, (String, u8)> {
+) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     enter_control_scope_locked_for_caller(
         dir,
         leader,
@@ -4922,10 +4961,10 @@ fn enter_control_scope_locked_for_caller(
     leader: &Path,
     common: &Path,
     run: &str,
-    lock: &RunLock,
+    lock: RunLock,
     emit_verify_joined: bool,
     (cls, owner): (principal::ScopeClass, principal::CallerScope),
-) -> Result<WorkScopeContext, (String, u8)> {
+) -> Result<(WorkScopeContext, RunLock), (String, u8)> {
     match cls {
         principal::ScopeClass::Error => Err((
             "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
@@ -4953,8 +4992,8 @@ fn enter_control_scope_locked_for_caller(
                     ));
                 }
             }
-            check_intent_under_lock(dir, common, run, lock)?;
-            Ok(WorkScopeContext::InWorkerLeaf)
+            check_intent_under_lock(dir, common, run, &lock)?;
+            Ok((WorkScopeContext::InWorkerLeaf, lock))
         }
         principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
             // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
@@ -4962,8 +5001,8 @@ fn enter_control_scope_locked_for_caller(
             if !seams::disabled("run_scope_pin") {
                 match read_scope_json(&run_dir) {
                     Ok(None) => {
-                        check_intent_under_lock(dir, common, run, lock)?;
-                        return Ok(WorkScopeContext::Unscoped);
+                        check_intent_under_lock(dir, common, run, &lock)?;
+                        return Ok((WorkScopeContext::Unscoped, lock));
                     }
                     Ok(Some(_)) => {}
                     Err(e) => {
@@ -4973,7 +5012,7 @@ fn enter_control_scope_locked_for_caller(
             }
 
             // Step 2 (pre-join): check abort.intent (promotes ONLY if still Outside!) & desired == live.
-            check_intent_under_lock(dir, common, run, lock)?;
+            check_intent_under_lock(dir, common, run, &lock)?;
             let bytes = dir
                 .read_ledger()
                 .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -4991,38 +5030,43 @@ fn enter_control_scope_locked_for_caller(
                 return Err((format!("run_not_live: run {run} is not live"), 2));
             }
 
-            if run_needs_systemd_reexec(common, run) {
-                return Err((
-                    format!("no_scope: run {run} requires a ready delegated scope from this login"),
-                    78,
-                ));
-            }
             let resolved = match resolve_run_scope(common, run) {
                 Ok(Some(r)) => r,
-                Ok(None) => return Ok(WorkScopeContext::Unscoped),
+                Ok(None) => return Ok((WorkScopeContext::Unscoped, lock)),
                 Err(InitError::NoScope(msg)) => return Err((format!("no_scope: {msg}"), 78)),
                 Err(InitError::Io(e)) => return Err((format!("scope error: {e}"), 1)),
             };
+
+            if needs_systemd_reexec(resolved.json.delegated) {
+                drop(lock);
+                return Err(reexec_via_systemd());
+            }
 
             // Fault point right after lock check, BEFORE joining `control-<pid>` (CONTRACTS.md §13).
             seams::fault("control.checked")?;
 
             if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
-                return Ok(WorkScopeContext::OutsideScoped {
-                    resolved: Box::new(resolved),
-                    in_control_leaf: true,
-                    takeover_on_drop: None,
-                    _control_guard: None,
-                });
+                return Ok((
+                    WorkScopeContext::OutsideScoped {
+                        resolved: Box::new(resolved),
+                        in_control_leaf: true,
+                        takeover_on_drop: None,
+                        _control_guard: None,
+                    },
+                    lock,
+                ));
             }
 
             if seams::disabled("control_leaf") {
-                return Ok(WorkScopeContext::OutsideScoped {
-                    resolved: Box::new(resolved),
-                    in_control_leaf: false,
-                    takeover_on_drop: None,
-                    _control_guard: None,
-                });
+                return Ok((
+                    WorkScopeContext::OutsideScoped {
+                        resolved: Box::new(resolved),
+                        in_control_leaf: false,
+                        takeover_on_drop: None,
+                        _control_guard: None,
+                    },
+                    lock,
+                ));
             }
 
             #[cfg(target_os = "linux")]
@@ -5140,12 +5184,15 @@ fn enter_control_scope_locked_for_caller(
                 return Err(err);
             }
 
-            Ok(WorkScopeContext::OutsideScoped {
-                resolved: Box::new(resolved),
-                in_control_leaf: true,
-                takeover_on_drop: Some(takeover_on_drop),
-                _control_guard: Some(Box::new(guard)),
-            })
+            Ok((
+                WorkScopeContext::OutsideScoped {
+                    resolved: Box::new(resolved),
+                    in_control_leaf: true,
+                    takeover_on_drop: Some(takeover_on_drop),
+                    _control_guard: Some(Box::new(guard)),
+                },
+                lock,
+            ))
         }
     }
 }
@@ -5890,7 +5937,8 @@ mod tests {
             fs::create_dir_all(common.join("agent-flow").join("runs").join(run)).unwrap();
             let dir = RunDir::open(&common, run).unwrap();
             let lock = dir.lock().unwrap();
-            enter_control_scope_locked_for_caller(&dir, &common, &common, run, &lock, false, caller)
+            enter_control_scope_locked_for_caller(&dir, &common, &common, run, lock, false, caller)
+                .map(|(ctx, _)| ctx)
         };
         let worker = (
             principal::ScopeClass::WorkerLeaf,
@@ -6052,13 +6100,14 @@ XDG_CONFIG_HOME=''
     #[test]
     fn worker_runtime_sidecar_can_cleanup_with_a_corrupt_leaf_receipt() {
         let common = std::env::temp_dir().join(start::nonce().unwrap());
-        let parent = runtime_parent(&common, SAMPLE_RUN, "worker-1").unwrap();
+        let parent = worker_runtime_parent(&common, SAMPLE_RUN);
         fs::create_dir_all(&parent).unwrap();
-        fs::write(parent.join("worker-1.json"), b"corrupt").unwrap();
+        LeafReceipt::prepare_task(&common, SAMPLE_RUN, "worker-1", "t1", 1).unwrap();
         let runtime = WorkerRuntimeDir::prepare(&common, SAMPLE_RUN, "worker-1", &parent)
             .unwrap()
             .unwrap();
-        runtime.publish(&common, SAMPLE_RUN, "worker-1").unwrap();
+        runtime.publish_alias().unwrap();
+        fs::write(parent.join("worker-1.json"), b"corrupt").unwrap();
         let alias = runtime.alias();
         assert!(alias.is_dir());
 
@@ -6066,6 +6115,88 @@ XDG_CONFIG_HOME=''
         assert!(!alias.is_symlink());
         assert!(!parent.exists());
         fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn task_scope_admission_precedes_launch_publication() {
+        let common = std::env::temp_dir().join(start::nonce().unwrap());
+        let scope = worker_runtime_parent(&common, SAMPLE_RUN);
+        fs::create_dir_all(&scope).unwrap();
+        let leaf = "task-t1-1";
+        let receipt = LeafReceipt::prepare_task(&common, SAMPLE_RUN, leaf, "t1", 1).unwrap();
+        let receipt_path = scope.join(format!("{leaf}.json"));
+        fs::remove_file(&receipt_path).unwrap();
+        fs::create_dir(&receipt_path).unwrap();
+        let published = std::cell::Cell::new(false);
+        let publish = |admitted| {
+            assert_eq!(
+                read_receipt_checked(&common, SAMPLE_RUN, leaf)?,
+                Some(admitted)
+            );
+            published.set(true);
+            Ok(())
+        };
+        let child = receipt.supervisor;
+        assert!(
+            receipt
+                .admit_task_then(&common, child, "provider", publish)
+                .is_err()
+        );
+        assert!(!published.get());
+
+        fs::remove_dir(receipt_path).unwrap();
+        receipt
+            .admit_task_then(&common, child, "provider", publish)
+            .unwrap();
+        assert!(published.get());
+        fs::remove_dir_all(common).unwrap();
+    }
+
+    #[test]
+    fn task_runtime_can_be_reclaimed_after_the_ledger_prefix_is_lost() {
+        let root = std::env::temp_dir().join(start::nonce().unwrap());
+        let common = root.join("repo");
+        let scope = worker_runtime_parent(&common, SAMPLE_RUN);
+        fs::create_dir_all(&scope).unwrap();
+        let ledger = scope.parent().unwrap().join("ledger.jsonl");
+        let leaf = "task-t1-2";
+        let parent = root
+            .join(format!("task-{SAMPLE_RUN}-t1-g2"))
+            .join("scratch");
+        fs::create_dir_all(&parent).unwrap();
+        LeafReceipt::prepare_task(&common, SAMPLE_RUN, leaf, "t1", 2).unwrap();
+        let runtime = WorkerRuntimeDir::prepare(&common, SAMPLE_RUN, leaf, &parent)
+            .unwrap()
+            .unwrap();
+        runtime.publish_alias().unwrap();
+        let runtime_path = runtime.alias().canonicalize().unwrap();
+        fs::write(runtime_path.join("owned"), b"data").unwrap();
+        fs::write(ledger, b"corrupt\n").unwrap();
+
+        let sidecar_path = scope.join(format!("{leaf}.runtime"));
+        let sidecar = fs::read(&sidecar_path).unwrap();
+        let mut wrong_owner: Value = serde_json::from_slice(&sidecar).unwrap();
+        wrong_owner["owner"]["leaf"] = json!("task-t1-3");
+        fs::write(&sidecar_path, serde_json::to_vec(&wrong_owner).unwrap()).unwrap();
+        assert!(
+            remove_worker_runtime_at(
+                &open(&scope, dir_nofollow_flags(), Mode::empty()).unwrap(),
+                &common,
+                SAMPLE_RUN,
+                leaf,
+            )
+            .is_err()
+        );
+        assert!(runtime_path.join("owned").exists());
+        assert!(runtime.alias().is_symlink());
+
+        fs::write(sidecar_path, sidecar).unwrap();
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        remove_all_receipts_checked(&common, SAMPLE_RUN).unwrap();
+        assert!(!runtime.alias().is_symlink());
+        assert!(!runtime_path.exists());
+        assert!(!scope.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
