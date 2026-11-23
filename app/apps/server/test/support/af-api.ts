@@ -88,6 +88,7 @@ export function mountAfApi(
     refreshProjectDisplay: wiring.refreshProjectDisplay,
     prepareProjectGit: wiring.prepareProjectGit,
     getContainment: wiring.getContainment,
+    getDoctorScope: wiring.getDoctorScope,
     log,
   });
   const app = new Hono().route("/api", api);

@@ -5,11 +5,13 @@ import { MobileNavButton } from "@/components/shell/mobile-nav";
 export function PageHeader({
   icon,
   title,
+  badges,
   meta,
   actions,
 }: {
   icon?: ReactNode;
   title: ReactNode;
+  badges?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
 }) {
@@ -18,6 +20,7 @@ export function PageHeader({
       <MobileNavButton />
       {icon && <span className="text-muted-foreground [&_svg]:size-4">{icon}</span>}
       <h1 className="min-w-[5rem] flex-1 truncate text-[14px] font-medium sm:flex-none">{title}</h1>
+      {badges && <div className="flex shrink-0 items-center gap-1.5">{badges}</div>}
       {meta && (
         <div className="hidden truncate text-2xs text-muted-foreground sm:block">{meta}</div>
       )}

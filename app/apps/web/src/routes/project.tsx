@@ -13,6 +13,7 @@ import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
+import { AfScopeHeaderBadge, resolveAfScopeHeader } from "@/components/af/af-scope-badge";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
 import { SectionLabel } from "@/components/common/bits";
 import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
@@ -92,12 +93,14 @@ export function ProjectPage({
     data.af?.runs?.filter((r) => r.project === effectiveAfProjId || r.project === projectId) ??
     [];
   const selectedRun = selectedRunId ? runs.find((r) => r.run === selectedRunId) : null;
+  const scopeHeaderInfo = resolveAfScopeHeader(data.af, afProject, runs, selectedRun);
 
   return (
     <>
       <PageHeader
         icon={<ProjectTile project={project} className="size-5 text-2xs" />}
         title={project.name}
+        badges={<AfScopeHeaderBadge info={scopeHeaderInfo} />}
         meta={
           <span className="flex items-center gap-2">
             {project.kind === "github" ? (

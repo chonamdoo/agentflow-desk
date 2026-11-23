@@ -1,6 +1,6 @@
 import type { AfCard } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Plus, ShieldAlert, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
 import { afPendingMessage } from "./af-feedback";
+import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog } from "./af-start-dialog";
 
 export { cardStateBadgeClass } from "./af-card-row";
@@ -27,11 +28,21 @@ export function AfCardList({
   const afState = useSnapshotData((s) => s.af, undefined);
   const [pending, setPending] = useState(() => new Set<string>());
   const [startCard, setStartCard] = useState<AfCard | null | undefined>(undefined);
+  const [hasShownStartNotice, setHasShownStartNotice] = useState(false);
+  const [bestEffortNotice, setBestEffortNotice] = useState<{
+    seq: number;
+    trigger: "start" | "cancel";
+  } | null>(null);
   const project = afState?.projects.find((p) => p.id === projectId);
   const cards = project?.cards ?? afState?.cards.filter((card) => card.project === projectId) ?? [];
   const runs = project?.runs ?? afState?.runs.filter((run) => run.project === projectId) ?? [];
   const runMap = new Map(runs.map((run) => [run.run, run]));
   const empty = cards.length === 0 && runs.length === 0;
+  const scopeGrade =
+    project?.scope?.grade ??
+    runs.find((run) => run.scope?.grade)?.scope?.grade ??
+    afState?.scope?.grade;
+  const bestEffortEnv = isBestEffortGrade(scopeGrade);
 
   const startKey = `${projectId}:start`;
   const executeAf =
@@ -42,6 +53,17 @@ export function AfCardList({
       try {
         const result = await client.afOp(op, body);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
+        const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
+        if (op === "start" && result.code === 0 && resultBestEffort && !hasShownStartNotice) {
+          setHasShownStartNotice(true);
+          setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "start" }));
+        } else if (
+          (op === "abort" || op === "abort-run") &&
+          (result.code === 0 || result.code === 4) &&
+          resultBestEffort
+        ) {
+          setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "cancel" }));
+        }
         if (result.code === 4 && op === "resume") {
           toast.warning("정리가 남아 있어 작업을 재개하지 못했습니다.");
         } else if (result.code === 4) {
@@ -77,6 +99,28 @@ export function AfCardList({
 
   return (
     <>
+      {bestEffortNotice && (
+        <div
+          key={bestEffortNotice.seq}
+          role="alert"
+          data-testid="af-best-effort-notice"
+          className="mb-3 flex items-start justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-500"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="mt-0.5 size-4 shrink-0" />
+            <span>{BEST_EFFORT_NOTICE}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-2xs"
+            data-testid="af-best-effort-dismiss"
+            onClick={() => setBestEffortNotice(null)}
+          >
+            <X className="size-3" />
+          </Button>
+        </div>
+      )}
       {empty ? (
         <div
           data-testid="af-cards-empty"
@@ -107,8 +151,8 @@ export function AfCardList({
                 projectId={projectId}
                 card={card}
                 matchingRun={run}
-                grade={run?.scope?.grade ?? project?.scope?.grade}
-                containment={project?.scope?.containment}
+                grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
+                containment={project?.scope?.containment ?? afState?.scope?.containment}
                 selectedRunId={selectedRunId}
                 onSelectRun={onSelectRun}
                 onRestart={() => setStartCard(card)}
@@ -125,6 +169,7 @@ export function AfCardList({
           projectId={projectId}
           card={startCard}
           busy={pending.has(startKey)}
+          bestEffortNotice={bestEffortEnv && !hasShownStartNotice}
           executeAf={executeAf(startKey)}
           onOpenChange={(open) => {
             if (!open) setStartCard(undefined);

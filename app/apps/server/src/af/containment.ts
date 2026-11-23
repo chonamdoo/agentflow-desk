@@ -4,17 +4,33 @@ import { z } from "zod";
 import type { ProjectionDb } from "./projection-db";
 import type { AfInvokeFn } from "./routes-table";
 
-const DoctorContainment = z.object({
-  doctor: z.object({ scope: z.object({ containment: z.enum(["landlock", "none"]) }) }),
+const DoctorDiagnosticsSchema = z.object({
+  doctor: z.object({
+    scope: z.object({
+      grade: z.string().optional(),
+      containment: z.enum(["landlock", "none"]),
+      root: z.string().nullable().optional(),
+    }),
+    recovery: z.object({ timer: z.boolean() }).optional(),
+  }),
 });
-type Containment = z.infer<typeof DoctorContainment>["doctor"]["scope"]["containment"];
+
+type Containment = z.infer<typeof DoctorDiagnosticsSchema>["doctor"]["scope"]["containment"];
+
+export interface DoctorScopeSnapshot {
+  grade?: string;
+  containment: Containment;
+  root?: string | null;
+  timer?: boolean;
+}
+
 const DOCTOR_TIMEOUT_MS = 5000;
 
-async function readContainment(
+async function readDoctorDiagnostics(
   invoke: AfInvokeFn,
   cwd: string,
   scanSignal: AbortSignal,
-): Promise<Containment | undefined> {
+): Promise<DoctorScopeSnapshot | undefined> {
   const deadline = new AbortController();
   const signal = AbortSignal.any([scanSignal, deadline.signal]);
   if (signal.aborted) return;
@@ -31,8 +47,15 @@ async function readContainment(
     if (!result || signal.aborted || result.timedOut || (result.code !== 0 && result.code !== 1)) {
       return;
     }
-    const parsed = DoctorContainment.safeParse(JSON.parse(result.stdout));
-    if (parsed.success) return parsed.data.doctor.scope.containment;
+    const parsed = DoctorDiagnosticsSchema.safeParse(JSON.parse(result.stdout));
+    if (!parsed.success) return undefined;
+    const { scope, recovery } = parsed.data.doctor;
+    return {
+      ...(scope.grade !== undefined ? { grade: scope.grade } : {}),
+      containment: scope.containment,
+      ...(scope.root !== undefined ? { root: scope.root } : {}),
+      ...(recovery?.timer !== undefined ? { timer: recovery.timer } : {}),
+    };
   } catch {
     return undefined;
   } finally {
@@ -42,7 +65,7 @@ async function readContainment(
 }
 
 export function createContainmentReader(invoke: AfInvokeFn) {
-  let cached: Containment | undefined;
+  let cached: DoctorScopeSnapshot | undefined;
   let inFlight: Promise<Containment | undefined> | undefined;
   let activeScan: AbortController | undefined;
   let retryAfter = 0;
@@ -60,10 +83,10 @@ export function createContainmentReader(invoke: AfInvokeFn) {
     inFlight = (async () => {
       for (const path of paths) {
         if (scan.signal.aborted) return;
-        const containment = await readContainment(invoke, path, scan.signal);
-        if (containment !== undefined) {
-          cached = containment;
-          return containment;
+        const diagnostics = await readDoctorDiagnostics(invoke, path, scan.signal);
+        if (diagnostics !== undefined) {
+          cached = diagnostics;
+          return diagnostics.containment;
         }
       }
       if (!scan.signal.aborted) retryAfter = Date.now() + 10_000;
@@ -73,5 +96,10 @@ export function createContainmentReader(invoke: AfInvokeFn) {
     });
     return inFlight;
   };
-  return { refresh, cached: () => cached, cancel: () => activeScan?.abort() };
+  return {
+    refresh,
+    cached: () => cached?.containment,
+    diagnostics: () => cached,
+    cancel: () => activeScan?.abort(),
+  };
 }
