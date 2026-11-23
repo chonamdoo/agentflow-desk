@@ -113,6 +113,74 @@ describe("AgentFlow UI operations", () => {
     await waitFor(() => expect(firstPause.disabled).toBe(false));
   });
 
+  it("allows cancelling a replacement request on the same card while an earlier cancel is pending", async () => {
+    const req1 = "req-1";
+    const req2 = "req-2";
+    const run2 = "run-2";
+    const firstSnapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        { key: "card:task", origin: "card:task", request_id: req1, run, card_state: "WORKING" },
+      ],
+    });
+    const replacementSnapshot = await snapshotResponse({
+      ...projectState,
+      cards: [
+        {
+          key: "card:task",
+          origin: "card:task",
+          request_id: req2,
+          run: run2,
+          card_state: "WORKING",
+        },
+      ],
+    });
+    const firstAbort = Promise.withResolvers<Response>();
+    const secondAbort = Promise.withResolvers<Response>();
+    let abortCount = 0;
+    const ops = vi.fn<(op: string, body: unknown) => void>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) {
+          return Response.json(abortCount === 0 ? firstSnapshot : replacementSnapshot);
+        }
+        const op = url.split("/").at(-1) ?? "";
+        ops(op, JSON.parse(String(init.body)));
+        abortCount += 1;
+        return abortCount === 1 ? firstAbort.promise : secondAbort.promise;
+      }),
+    );
+    const view = renderWithClient(
+      <AfCardList projectId={project} />,
+      createHttpClient("http://desk"),
+    );
+
+    const row = within(await screen.findByTestId("af-card-card:task"));
+    const firstBtn = row.getByTestId<HTMLButtonElement>("af-action-abort");
+    fireEvent.click(firstBtn);
+    expect(firstBtn.disabled).toBe(true);
+    fireEvent.click(firstBtn);
+    expect(ops).toHaveBeenCalledTimes(1);
+
+    await view.queryClient.refetchQueries();
+    await waitFor(() => {
+      const btn = screen.getByTestId<HTMLButtonElement>("af-action-abort");
+      expect(btn.disabled).toBe(false);
+    });
+    const secondBtn = screen.getByTestId<HTMLButtonElement>("af-action-abort");
+    fireEvent.click(secondBtn);
+    expect(secondBtn.disabled).toBe(true);
+    expect(ops.mock.calls).toEqual([
+      ["abort", { project, card: "task" }],
+      ["abort", { project, card: "task" }],
+    ]);
+
+    firstAbort.resolve(Response.json(cliSuccess));
+    secondAbort.resolve(Response.json(cliSuccess));
+    await waitFor(() => expect(secondBtn.disabled).toBe(false));
+  });
+
   it("cancels a queued card by origin and retries its cleanup by request", () => {
     const executeAf = vi.fn(async () => true);
     const requestId = "19d80c32-a467-4f0d-9e95-3e7c287d24e4";
@@ -301,9 +369,45 @@ describe("AgentFlow UI operations", () => {
     await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByTestId("af-hold-button-pause"));
     expect((await screen.findByTestId("af-hold-banner")).textContent).toContain("저장소 보류 중");
-    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(fetchSnapshot).toHaveBeenCalledTimes(2));
     expect(info).toHaveBeenCalledExactlyOnceWith("보류 변경이 접수되었습니다 (조정 대기 중)");
     expect(error).not.toHaveBeenCalled();
+  });
+
+  it("upgrades a pause hold directly to cancel hold while keeping cancel hold clear-only", async () => {
+    const pauseHoldSnapshot = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 1, mode: "pause", scope: "repo", drained: false },
+    });
+    const cancelHoldSnapshot = await snapshotResponse({
+      ...projectState,
+      hold: { gen: 2, mode: "cancel", scope: "repo", drained: false },
+    });
+    const holdCalls: unknown[] = [];
+    let snapshotIndex = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) {
+          const snap = snapshotIndex === 0 ? pauseHoldSnapshot : cancelHoldSnapshot;
+          snapshotIndex += 1;
+          return Response.json(snap);
+        }
+        expect(url).toBe("http://desk/api/af/hold");
+        holdCalls.push(JSON.parse(String(init.body)));
+        return Response.json(cliSuccess);
+      }),
+    );
+    renderWithClient(<AfHoldButton projectId={project} />, createHttpClient("http://desk"));
+
+    expect(await screen.findByTestId("af-hold-button-clear")).toBeTruthy();
+    const cancelTrigger = screen.getByTestId("af-hold-button-cancel-trigger");
+    fireEvent.click(cancelTrigger);
+    fireEvent.click(await screen.findByTestId("af-cancel-hold-confirm"));
+
+    await waitFor(() => expect(holdCalls).toEqual([{ project, mode: "cancel" }]));
+    await waitFor(() => expect(screen.queryByTestId("af-hold-button-cancel-trigger")).toBeNull());
+    expect(screen.getByTestId("af-hold-button-clear")).toBeTruthy();
   });
 
   it.each(["card", "inbox"] as const)(

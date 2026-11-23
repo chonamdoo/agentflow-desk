@@ -93,8 +93,13 @@ export function AfCardList({
           </div>
           {cards.map((card) => {
             const run = card.run ? runMap.get(card.run) : undefined;
-            const actionKey = `${projectId}:card:${card.key}`;
-            const cancelKey = `${projectId}:cancel:${card.key}`;
+            const cancelTarget = card.request_id
+              ? `req:${card.request_id}`
+              : card.run
+                ? `run:${card.run}`
+                : `key:${card.key}`;
+            const actionKey = `${projectId}:card:${card.key}:${cancelTarget}`;
+            const cancelKey = `${projectId}:cancel:${card.key}:${cancelTarget}`;
             const cancelBusy = pending.has(cancelKey);
             return (
               <AfCardRow
