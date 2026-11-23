@@ -42,7 +42,6 @@ export interface PlatformBridge {
   onNavigate(listener: (path: string) => void): () => void;
   /** Launch at login is possible on this OS (only meaningful with `osIntegration`). */
   launchAtLoginSupported(): Promise<boolean>;
-  /** First-run `af` PATH / `af scope init` hints surfaced by the desktop host; null elsewhere. */
   firstRunAfNotice(): Promise<DesktopFirstRunAfNotice | null>;
 }
 

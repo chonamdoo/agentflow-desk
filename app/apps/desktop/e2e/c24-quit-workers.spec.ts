@@ -56,7 +56,21 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 if (args[0] === "--version") { process.stdout.write("af 0.9.1\\n"); process.exit(0); }
+if (args[0] === "host" && args[1] === "id") { process.stdout.write("e2e-host-id\\n"); process.exit(0); }
 if (args[0] === "state-root") { process.stdout.write(JSON.stringify({ resolved: ${JSON.stringify(spacedStateRoot)} }) + "\\n"); process.exit(0); }
+if (args[0] === "status" && args.includes("--watch")) {
+  process.stdout.write(JSON.stringify({ event: "ready" }) + "\\n");
+  setInterval(() => {}, 60_000);
+  return;
+}
+if (args[0] === "status" && args.includes("--board")) {
+  process.stdout.write(JSON.stringify({ schema: "af-board/1", host: "e2e-host-id", projects: [] }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "doctor") {
+  process.stdout.write(JSON.stringify({ doctor: { scope: { grade: "D", containment: "none", root: null }, recovery: { timer: false } } }) + "\\n");
+  process.exit(0);
+}
 if (args[0] === "tools" && args[1] === "resolve") {
   const sr = process.env.AGENT_FLOW_STATE_ROOT || ${JSON.stringify(spacedStateRoot)};
   const idx = args.indexOf("--af");

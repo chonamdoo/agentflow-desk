@@ -203,15 +203,11 @@ export function deepLinkUrl(target: DeepLinkTarget): string {
 
 // ---------------------------------------------------------------- the preload bridge
 
-/** Guidance surfaced after installing the bundled `af` binary on first desktop launch. */
 export const DesktopFirstRunAfNotice = z.object({
   stateRoot: z.string(),
   currentLink: z.string(),
-  /** Shell export command to add `<state>/install/current` to `PATH` when missing. */
   pathExportLine: z.string().nullable(),
-  /** Prompt asking the user to run `af scope init` when `<state>/scope.json` is absent. */
   scopeInitPrompt: z.string().nullable(),
-  /** Non-null when `af tools resolve --af <versioned>` failed during first run. */
   toolsResolveError: z.string().nullable(),
 });
 export type DesktopFirstRunAfNotice = z.infer<typeof DesktopFirstRunAfNotice>;
@@ -231,7 +227,6 @@ export const DesktopInfo = z.object({
    * `CodedenDesktopApi.browser`. Absent from older apps.
    */
   nativeBrowser: z.boolean().optional(),
-  /** Bundled `af` first-run setup guidance when PATH or scope initialization needs attention. */
   firstRunAf: DesktopFirstRunAfNotice.nullable().optional(),
 });
 export type DesktopInfo = z.infer<typeof DesktopInfo>;
