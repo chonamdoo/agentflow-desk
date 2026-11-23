@@ -111,6 +111,7 @@ async function confirmWindowsTree(
     known.set(identity(expected), expected);
     save(expected);
   }
+  let rootGoneBeforeInventory = !ops.isAlive(pid);
   let rows = await readInventory(ops, deadline);
   const root = expected ?? rows?.find((row) => row.pid === pid);
   if (!rows || !root || root.startedAt === null) return false;
@@ -135,7 +136,7 @@ async function confirmWindowsTree(
     const canRecover = windowsRootTerminationRequested || rootEndedAt !== undefined;
     const rootGone =
       (!pidAlive && (!currentRoot || (sameRoot && canRecover))) ||
-      (canRecover && isLaterWindowsProcess(root, currentRoot));
+      isLaterWindowsProcess(root, currentRoot);
     if (
       verify?.(!rootGone && pidAlive, currentRoot?.startedAt ?? null, currentRoot) === false ||
       (!rootGone && !sameRoot)
@@ -185,8 +186,27 @@ async function confirmWindowsTree(
       if (firstRows !== rows) collect(firstRows, firstObservedAt);
       collect(rows, observedAt);
       save(root);
+    } else if (!canRecover) {
+      for (const row of previous?.known ?? []) known.set(identity(row), row);
+      for (const child of previous?.windowsUnverified ?? []) unverified.add(child);
+      collectDescendants(rows, known, unverified, root, {
+        observedAt,
+        rootObservedAt: observedAt,
+        checkUnverifiedParentStarts: false,
+      });
+      const mayStillBeAlive = (candidate: number) =>
+        current.has(candidate) || ops.isAlive(candidate);
+      const descendants = [...known.values()].filter((row) => row.pid !== pid);
+      if (
+        [...unverified].some(mayStillBeAlive) ||
+        hasPending(descendants, current, mayStillBeAlive)
+      ) {
+        save(root);
+        return false;
+      }
+      if (rootGoneBeforeInventory) return deadline.remaining() <= 0 ? false : undefined;
+      rootGoneBeforeInventory = true;
     } else {
-      if (!canRecover) return false;
       collect(rows, observedAt);
       if (
         unverified.size > 0 &&
@@ -249,9 +269,16 @@ function collectDescendants(
     rootObservedAt: number;
     rootEndedAt?: number;
     rechecked?: ReadonlyMap<number, ProcessEntry>;
+    checkUnverifiedParentStarts?: boolean;
   },
 ): void {
-  const { observedAt, rootObservedAt, rootEndedAt, rechecked } = evidence;
+  const {
+    observedAt,
+    rootObservedAt,
+    rootEndedAt,
+    rechecked,
+    checkUnverifiedParentStarts = true,
+  } = evidence;
   const children = new Map<number, ProcessEntry[]>();
   const current = new Map(rows.map((row) => [row.pid, row]));
   for (const row of rows) {
@@ -306,7 +333,11 @@ function collectDescendants(
     for (const child of children.get(pid) ?? []) {
       if (
         !known.has(identity(child)) &&
-        !(parent?.startedAt != null && startTime(child) < startTime(parent))
+        !(
+          checkUnverifiedParentStarts &&
+          parent?.startedAt != null &&
+          startTime(child) < startTime(parent)
+        )
       )
         unverified.add(child.pid);
     }

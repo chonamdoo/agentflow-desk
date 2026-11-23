@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 export interface AfScope {
@@ -81,22 +81,26 @@ export function wrapperScript(scope: AfScope, exe: string, afPath?: string): str
   return `#!/bin/sh\nexec ${escapedBinary} ${prefix} ${shellQuote(exe)} "$@"\n`;
 }
 
-export function readScopeStatus(
-  statusFile: string,
-): { scope: "admitted" | "refused"; code?: string } | null {
+type ScopeStatus = ({ scope: "admitted"; admittedAt: number } | { scope: "refused" }) & {
+  code?: string;
+};
+
+export function readScopeStatus(statusFile: string): ScopeStatus | null {
   try {
-    if (!existsSync(statusFile)) return null;
-    const content = readFileSync(statusFile, "utf8").trim();
-    if (!content) return null;
-    const parsed = JSON.parse(content) as unknown;
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const scope = (parsed as { scope?: unknown }).scope;
-    if (scope !== "admitted" && scope !== "refused") return null;
-    const code = (parsed as { code?: unknown }).code;
-    return {
-      scope,
-      ...(typeof code === "string" ? { code } : {}),
-    };
+    const fd = openSync(statusFile, "r");
+    try {
+      const content = readFileSync(fd, "utf8").trim();
+      if (!content) return null;
+      const parsed = JSON.parse(content) as unknown;
+      if (typeof parsed !== "object" || parsed === null) return null;
+      const { scope, code } = parsed as { scope?: unknown; code?: unknown };
+      const reason = typeof code === "string" ? { code } : {};
+      if (scope === "refused") return { scope, ...reason };
+      if (scope === "admitted") return { scope, admittedAt: fstatSync(fd).mtimeMs, ...reason };
+      return null;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }

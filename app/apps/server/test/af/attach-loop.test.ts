@@ -1,4 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -44,9 +52,11 @@ describe("AfAttachLoop", () => {
   let runner: RunnerPort;
   let runnerDraining: boolean;
   let runnerAdmitsWorker: boolean;
+  let onSuccessfulStart: ((command: RunnerCommandOf<"session.start">) => void) | undefined;
   let onRejectedStart: ((command: RunnerCommandOf<"session.start">) => void) | undefined;
   let runnerShouldThrow: Error | null;
   let runnerStartDelayMs: number;
+  let runnerAfterAdmissionMs: number;
   let simulatedTime: number;
 
   const localHost = "desktop-local-id-123";
@@ -106,9 +116,11 @@ describe("AfAttachLoop", () => {
     invokerCalls = [];
     runnerDraining = false;
     runnerAdmitsWorker = false;
+    onSuccessfulStart = undefined;
     onRejectedStart = undefined;
     runnerShouldThrow = null;
     runnerStartDelayMs = 0;
+    runnerAfterAdmissionMs = 0;
 
     runner = {
       isConnected: () => true,
@@ -133,6 +145,8 @@ describe("AfAttachLoop", () => {
               scope.statusFile,
               JSON.stringify({ scope: "admitted", run: scope.run, leaf: "worker-1", pid: 123 }),
             );
+            utimesSync(scope.statusFile, simulatedTime / 1_000, simulatedTime / 1_000);
+            simulatedTime += runnerAfterAdmissionMs;
           }
         }
         if (runnerShouldThrow && command.name === "session.start") {
@@ -147,6 +161,7 @@ describe("AfAttachLoop", () => {
         }
         if (command.name === "session.start") {
           hostedSessionIds.add(command.sessionId);
+          onSuccessfulStart?.(command);
           return { resumeToken: `resume-${command.sessionId}` };
         }
         return {};
@@ -920,6 +935,7 @@ describe("AfAttachLoop", () => {
 
   it("fast exit backs off and exposes valid attach_failed inbox items", async () => {
     runnerAdmitsWorker = true;
+    runnerStartDelayMs = 10_001;
     const worktreePath = join(env.dir, "int-run-fastexit");
     mkdirSync(worktreePath, { recursive: true });
 
@@ -965,7 +981,21 @@ describe("AfAttachLoop", () => {
       },
     );
 
-    for (let i = 1; i <= 3; i++) {
+    const exitWorker = (sessionId: string, exitedAt = simulatedTime) => {
+      hostedSessionIds.clear();
+      loop.handleProcessEvent(
+        {
+          kind: "session.process",
+          sessionId,
+          state: "exited",
+          exitCode: 1,
+          error: { message: "Segmentation fault in worker", detail: "stderr trace tail line 42" },
+          reason: "ended",
+        },
+        exitedAt,
+      );
+    };
+    for (let i = 1; i <= 2; i++) {
       runnerCalls = [];
       const tickRes = await loop.tick();
       expect(tickRes.attachedCardKeys).toHaveLength(1);
@@ -976,17 +1006,19 @@ describe("AfAttachLoop", () => {
       simulatedTime += 5_000;
       await loop.tick();
       simulatedTime += 3_000;
-      hostedSessionIds.clear();
-      loop.handleProcessEvent({
-        kind: "session.process",
-        sessionId: sessId,
-        state: "exited",
-        exitCode: 1,
-        error: { message: "Segmentation fault in worker", detail: "stderr trace tail line 42" },
-        reason: "ended",
-      });
+      exitWorker(sessId);
+      expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(i);
       projDb.applySnapshot(snapshot("IDLE"));
     }
+
+    onSuccessfulStart = (command) => {
+      const exitedAt = simulatedTime + 1;
+      simulatedTime += 11_000;
+      exitWorker(command.sessionId, exitedAt);
+      expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(3);
+    };
+    expect((await loop.tick()).attachedCardKeys).toHaveLength(1);
+    onSuccessfulStart = undefined;
 
     runnerCalls = [];
     const tick4 = await loop.tick();
@@ -1029,96 +1061,102 @@ describe("AfAttachLoop", () => {
     expect(tick5.attachedCardKeys).toEqual([`${env.githubProject.id}:card:c-fast`]);
   });
 
-  it.each(["exit", "start rejection"])("resets the fast exit counter on a slow %s", async (end) => {
-    runnerAdmitsWorker = true;
-    const worktreePath = join(env.dir, "int-run-healthy");
-    mkdirSync(worktreePath, { recursive: true });
+  it.each(["exit", "start rejection", "hosted worker"])(
+    "resets the fast exit counter after 10 seconds of admitted runtime (%s)",
+    async (end) => {
+      runnerAdmitsWorker = true;
+      const worktreePath = join(env.dir, "int-run-healthy");
+      mkdirSync(worktreePath, { recursive: true });
 
-    projDb.applySnapshot(
-      buildSnapshot(
-        [
-          {
-            key: "card:c-healthy",
-            origin: "card:c-healthy",
-            title: "Task Healthy",
-            provider: "claude",
-            host: localHost,
-            request_id: "req-healthy",
-            run: "run-healthy",
-            card_state: "IDLE",
-          },
-        ],
-        [
-          {
-            run: "run-healthy",
-            desired: "live",
-            intent_pending: false,
-            origin: "card:c-healthy",
-            request_id: "req-healthy",
-            attempt: { task: "t1", n: 1 },
-            waiting_on: "none",
-            scope: { frozen: false, leaves: [] },
-            cleanup: { pending: [], recovery: [] },
-            lock: { held: false },
-            card_state: "IDLE",
-            worktree: worktreePath,
-          },
-        ],
-      ),
-    );
+      projDb.applySnapshot(
+        buildSnapshot(
+          [
+            {
+              key: "card:c-healthy",
+              origin: "card:c-healthy",
+              title: "Task Healthy",
+              provider: "claude",
+              host: localHost,
+              request_id: "req-healthy",
+              run: "run-healthy",
+              card_state: "IDLE",
+            },
+          ],
+          [
+            {
+              run: "run-healthy",
+              desired: "live",
+              intent_pending: false,
+              origin: "card:c-healthy",
+              request_id: "req-healthy",
+              attempt: { task: "t1", n: 1 },
+              waiting_on: "none",
+              scope: { frozen: false, leaves: [] },
+              cleanup: { pending: [], recovery: [] },
+              lock: { held: false },
+              card_state: "IDLE",
+              worktree: worktreePath,
+            },
+          ],
+        ),
+      );
 
-    const loop = createLoop(
-      {},
-      {
-        fastExitThresholdMs: 5_000,
-        maxFastExits: 2,
-      },
-    );
+      const loop = createLoop(
+        {},
+        {
+          maxFastExits: 2,
+        },
+      );
 
-    await loop.tick();
-    const start1 = runnerCalls.find((c) => c.name === "session.start");
-    expect(start1).toBeDefined();
-    const sess1 = (start1 as { sessionId: string }).sessionId;
-    hostedSessionIds.clear();
-
-    loop.handleProcessEvent({
-      kind: "session.process",
-      sessionId: sess1,
-      state: "exited",
-      exitCode: 1,
-      reason: "ended",
-    });
-    expect(loop.getBackoffStates()).toHaveLength(1);
-    expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
-
-    if (end === "start rejection") {
-      runnerStartDelayMs = 6_000;
-      runnerShouldThrow = new RunnerCommandError("turn_failed", "first turn rejected");
       await loop.tick();
+      const start1 = runnerCalls.find((c) => c.name === "session.start");
+      expect(start1).toBeDefined();
+      const sess1 = (start1 as { sessionId: string }).sessionId;
+      hostedSessionIds.clear();
+
+      loop.handleProcessEvent({
+        kind: "session.process",
+        sessionId: sess1,
+        state: "exited",
+        exitCode: 1,
+        reason: "ended",
+      });
+      expect(loop.getBackoffStates()).toHaveLength(1);
+      expect(loop.getBackoffStates()[0]?.consecutiveFastExits).toBe(1);
+
+      if (end === "start rejection") {
+        runnerAfterAdmissionMs = 10_001;
+        runnerShouldThrow = new RunnerCommandError("turn_failed", "first turn rejected");
+        await loop.tick();
+        expect(loop.getBackoffStates()).toHaveLength(0);
+        return;
+      }
+
+      runnerCalls = [];
+      await loop.tick();
+      const start2 = runnerCalls.find((c) => c.name === "session.start");
+      expect(start2).toBeDefined();
+      const sess2 = (start2 as { sessionId: string }).sessionId;
+      simulatedTime += 10_001;
+
+      if (end === "hosted worker") {
+        await loop.tick();
+        expect(hostedSessionIds.has(sess2)).toBe(true);
+      } else {
+        hostedSessionIds.clear();
+        loop.handleProcessEvent({
+          kind: "session.process",
+          sessionId: sess2,
+          state: "exited",
+          exitCode: 0,
+          reason: "ended",
+        });
+      }
+
       expect(loop.getBackoffStates()).toHaveLength(0);
-      return;
-    }
-
-    runnerCalls = [];
-    await loop.tick();
-    const start2 = runnerCalls.find((c) => c.name === "session.start");
-    expect(start2).toBeDefined();
-    const sess2 = (start2 as { sessionId: string }).sessionId;
-    hostedSessionIds.clear();
-
-    simulatedTime += 6_000;
-
-    loop.handleProcessEvent({
-      kind: "session.process",
-      sessionId: sess2,
-      state: "exited",
-      exitCode: 0,
-      reason: "ended",
-    });
-
-    expect(loop.getBackoffStates()).toHaveLength(0);
-    expect(loop.isBackedOff(`${env.githubProject.id}:card:c-healthy`)).toBe(false);
-  });
+      expect(loop.isBackedOff(`${env.githubProject.id}:card:c-healthy`)).toBe(false);
+    },
+  );
 
   it.each(["reply first", "event first"])(
     "deduplicates launch rejection with handleProcessEvent exit (%s)",
@@ -1161,6 +1199,7 @@ describe("AfAttachLoop", () => {
       );
 
       runnerShouldThrow = new RunnerCommandError("open_failed", "failed to spawn process");
+      runnerStartDelayMs = 10_001;
 
       const loop = createLoop();
       const exit = (command: RunnerCommandOf<"session.start">) =>

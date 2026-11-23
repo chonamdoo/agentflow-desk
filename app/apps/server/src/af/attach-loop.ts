@@ -84,7 +84,6 @@ export class AfAttachLoop {
   private readonly inFlightLaunches = new Set<string>();
   private readonly sessionToCardMap = new Map<string, string>();
   private readonly cardToSessionMap = new Map<string, string>();
-  private readonly sessionStartTimes = new Map<string, number>();
   private readonly sessionStatusFiles = new Map<string, string>();
   private readonly sessionTokens = new Map<string, string>();
   private readonly cardDetails = new Map<string, CardIdentity>();
@@ -198,13 +197,11 @@ export class AfAttachLoop {
       }
       const sessionId = this.cardToSessionMap.get(key);
       if (!sessionId || !hostedSessions.has(sessionId)) continue;
-      const startedAt = this.sessionStartTimes.get(sessionId);
       const statusFile = this.sessionStatusFiles.get(sessionId);
+      const scopeStatus = statusFile ? readScopeStatus(statusFile) : null;
       if (
-        startedAt !== undefined &&
-        statusRequestedAt - startedAt > this.fastExitThresholdMs &&
-        statusFile &&
-        readScopeStatus(statusFile)?.scope === "admitted"
+        scopeStatus?.scope === "admitted" &&
+        statusRequestedAt - scopeStatus.admittedAt > this.fastExitThresholdMs
       ) {
         this.backoffStates.delete(key);
       }
@@ -340,10 +337,6 @@ export class AfAttachLoop {
         this.sessionToCardMap.set(match.id, compositeKey);
         if (match.afScope?.statusFile)
           this.sessionStatusFiles.set(match.id, match.afScope.statusFile);
-        const parsedStart = Date.parse(match.createdAt);
-        if (!Number.isNaN(parsedStart)) {
-          this.sessionStartTimes.set(match.id, parsedStart);
-        }
         return true;
       }
     }
@@ -460,8 +453,6 @@ export class AfAttachLoop {
 
     this.sessionToCardMap.set(sessionId, compositeKey);
     this.cardToSessionMap.set(compositeKey, sessionId);
-    const startedAt = this.now();
-    this.sessionStartTimes.set(sessionId, startedAt);
     this.sessionStatusFiles.set(sessionId, statusFile);
     this.sessionTokens.set(sessionId, token);
 
@@ -517,7 +508,6 @@ export class AfAttachLoop {
         this.sessionTokens.delete(sessionId);
         this.cardToSessionMap.delete(compositeKey);
         this.sessionToCardMap.delete(sessionId);
-        this.sessionStartTimes.delete(sessionId);
         this.sessionStatusFiles.delete(sessionId);
         if (existsSync(statusFile)) {
           try {
@@ -563,7 +553,7 @@ export class AfAttachLoop {
         this.recordWorkerExit(compositeKey, {
           exitCode,
           stderrTail,
-          durationMs: Math.max(0, exitedAt - startedAt),
+          durationMs: Math.max(0, exitedAt - scopeStatus.admittedAt),
           exitedAt,
         });
       }
@@ -584,17 +574,14 @@ export class AfAttachLoop {
     const isStoppedOrRunnerExit = event.reason === "stopped" || event.reason === "runner_exit";
 
     if (scopeStatus?.scope === "admitted" && !isStoppedOrRunnerExit) {
-      const startTime = this.sessionStartTimes.get(event.sessionId);
-      if (startTime !== undefined) {
-        const stderrTail = event.error?.detail ?? event.error?.message ?? "";
-        this.recordWorkerExit(compositeKey, {
-          exitCode:
-            event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
-          stderrTail,
-          durationMs: Math.max(0, exitedAt - startTime),
-          exitedAt,
-        });
-      }
+      const stderrTail = event.error?.detail ?? event.error?.message ?? "";
+      this.recordWorkerExit(compositeKey, {
+        exitCode:
+          event.exitCode === undefined ? (event.state === "crashed" ? 1 : 0) : event.exitCode,
+        stderrTail,
+        durationMs: Math.max(0, exitedAt - scopeStatus.admittedAt),
+        exitedAt,
+      });
     }
 
     this.cleanupSession(event.sessionId, compositeKey, statusFile);
@@ -640,7 +627,6 @@ export class AfAttachLoop {
       this.cardToSessionMap.delete(key);
     }
     this.sessionToCardMap.delete(sessionId);
-    this.sessionStartTimes.delete(sessionId);
     const targetStatusFile = statusFile ?? this.sessionStatusFiles.get(sessionId);
     this.sessionStatusFiles.delete(sessionId);
     this.deps.tokens.revokeSession(sessionId);

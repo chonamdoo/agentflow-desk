@@ -144,71 +144,128 @@ describe("starting beside a runner that does not answer (#588)", () => {
     }
   });
 
-  it("keeps the Windows lock when the verified owner exits before the first CIM inventory", async () => {
-    const { home } = fixture;
-    const lockFile = join(home, "runner", "runner.json");
-    const lock = lockOf({ pid: 500_000 });
-    const root = {
-      pid: lock.pid,
-      ppid: 1,
-      startedAt: Date.parse(lock.startedAt) - 1_000,
-      windowsCreationTime: "133444736000000000",
-    };
-    fixture.writeLockFile(lock);
-    let rootAlive = true;
-    const ops: tree.KillTreeOps = {
-      platform: "win32",
-      isAlive: (pid) => pid === root.pid && rootAlive,
-      isGroupAlive: () => false,
-      now: () => Date.parse(lock.startedAt) + 1,
-      sleep: async () => {},
-      windowsTable: async () => {
-        if (!rootAlive) return [];
-        rootAlive = false;
-        throw new Error("CIM unavailable");
-      },
-      posixTable: async () => [],
-      signal: vi.fn(),
-      terminateWindowsProcess: vi.fn(),
-    };
-    const killTree = tree.killTree;
-    const kill = vi
-      .spyOn(tree, "killTree")
-      .mockImplementation((pid, grace, verify, options) =>
-        killTree(pid, grace, verify, { ...options, ops }),
-      );
-    const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
-    const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
-    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
-    const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
-      {
+  it.each(["vacant", "reused", "live descendant", "unknown descendant"])(
+    "takes over after the first CIM failure and self-exit only when safe (%s)",
+    async (scenario) => {
+      const { home } = fixture;
+      const lockFile = join(home, "runner", "runner.json");
+      const epoch = 1_700_000_000_000;
+      const lock = lockOf({ pid: 500_000, startedAt: new Date(epoch + 1_000).toISOString() });
+      const root = {
+        pid: lock.pid,
+        ppid: 1,
+        startedAt: epoch,
+        windowsCreationTime: "133444736000000000",
+      };
+      fixture.writeLockFile(lock);
+      const replacement = {
         ...root,
-        argv: [process.execPath, "runner.js", "--home", home],
-        exe: null,
-        commandLine: null,
-        cwd: null,
-      },
-    ]);
-    try {
-      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
-        "Failed to stop previous runner",
-      );
-      expect(readTreeCleanup(lockFile, lock)?.root).toEqual(root);
-      expect(readTreeCleanup(lockFile, lock)?.windowsRootTerminationRequested).toBeUndefined();
-      await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
-        "Failed to stop previous runner",
-      );
-      expect(readLock(lockFile)).toEqual(lock);
-      expect(ops.terminateWindowsProcess).not.toHaveBeenCalled();
-      expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
-    } finally {
-      lookup.mockRestore();
-      fetch.mockRestore();
-      start.mockRestore();
-      alive.mockRestore();
-      kill.mockRestore();
-    }
-  });
+        startedAt: epoch + 2_000,
+        windowsCreationTime: "133444736020000000",
+      };
+      const descendant = {
+        pid: root.pid + 1,
+        ppid: root.pid,
+        startedAt: scenario === "unknown descendant" ? null : epoch + 1_500,
+      };
+      const grandchild = { pid: root.pid + 2, ppid: descendant.pid, startedAt: epoch + 1_600 };
+      const unrelated = { pid: root.pid + 3, ppid: root.pid, startedAt: epoch - 100 };
+      const replacementChild = { ...grandchild, ppid: root.pid, startedAt: epoch + 2_100 };
+      const hasDescendant = scenario === "live descendant" || scenario === "unknown descendant";
+      let rows: tree.ProcessEntry[] = [root];
+      let now = epoch + 1_200;
+      const windowsTable = vi
+        .fn(async (_deadline: number) => rows)
+        .mockImplementationOnce(async () => {
+          rows = [];
+          now = epoch + 2_500;
+          throw new Error("CIM unavailable");
+        });
+      const ops: tree.KillTreeOps = {
+        platform: "win32",
+        isAlive: (pid) => rows.some((row) => row.pid === pid),
+        isGroupAlive: () => false,
+        now: () => now,
+        sleep: async (ms) => {
+          now += ms;
+        },
+        windowsTable,
+        posixTable: async () => [],
+        signal: vi.fn(),
+        terminateWindowsProcess: vi.fn(),
+      };
+      const killTree = tree.killTree;
+      const kill = vi
+        .spyOn(tree, "killTree")
+        .mockImplementation((pid, grace, verify, options) =>
+          killTree(pid, grace, verify, { ...options, ops }),
+        );
+      const alive = vi.spyOn(tree, "isAlive").mockImplementation(ops.isAlive);
+      const start = vi.spyOn(tree, "getProcessStartTime").mockResolvedValue(root.startedAt);
+      const wait = vi.spyOn(tree, "waitForExit").mockResolvedValue(false);
+      const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Runner is silent"));
+      const lookup = vi.spyOn(table, "processTable").mockResolvedValue([
+        {
+          ...root,
+          argv: [process.execPath, "runner.js", "--home", home],
+          exe: null,
+          commandLine: null,
+          cwd: null,
+        },
+      ]);
+      const restorePlatform = setPlatform("win32");
+      try {
+        await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+          "Failed to stop previous runner",
+        );
+        expect(readTreeCleanup(lockFile, lock)?.root).toEqual(root);
+        expect(readTreeCleanup(lockFile, lock)?.windowsRootTerminationRequested).toBeUndefined();
+        const replacements = [replacement, replacementChild, unrelated];
+        if (scenario === "reused") {
+          rows = replacements;
+          windowsTable.mockImplementationOnce(async () => {
+            rows = [...replacements, descendant];
+            return replacements;
+          });
+          await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+            "Failed to stop previous runner",
+          );
+          expect(readLock(lockFile)).toEqual(lock);
+          expect(windowsTable.mock.calls.slice(-2)).toEqual([[now + 5_000], [now + 5_000]]);
+        }
+        if (hasDescendant) {
+          rows = [descendant, grandchild];
+          await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+            "Failed to stop previous runner",
+          );
+          expect(readLock(lockFile)).toEqual(lock);
+
+          rows = [grandchild];
+          await expect(assertSingleInstance(lockFile, home)).rejects.toThrow(
+            "Failed to stop previous runner",
+          );
+          expect(readLock(lockFile)).toEqual(lock);
+        }
+        rows = scenario === "reused" ? replacements : [];
+        const retryDeadline = now + 5_000;
+        (await assertSingleInstance(lockFile, home)).release();
+        expect(windowsTable).toHaveBeenLastCalledWith(retryDeadline);
+        expect(readTreeCleanup(lockFile, lock)).toBeUndefined();
+        expect(ops.terminateWindowsProcess).not.toHaveBeenCalled();
+        expect(ops.signal).not.toHaveBeenCalled();
+        expect(wait).not.toHaveBeenCalled();
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(root.pid);
+      } finally {
+        restorePlatform();
+        wait.mockRestore();
+        lookup.mockRestore();
+        fetch.mockRestore();
+        start.mockRestore();
+        alive.mockRestore();
+        kill.mockRestore();
+      }
+    },
+  );
 
   it("retains Windows descendant identities when CIM fails after the runner dies", async () => {
     const { home } = fixture;
