@@ -8,6 +8,7 @@ import {
 import type { QueryClient } from "@tanstack/react-query";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 import { ApiRequestError } from "./api/http";
 import { syncSessionQueries } from "./archived-sessions";
@@ -115,6 +116,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const requestedGeneration = generation;
     const read = snapshotReadGuard(queryClient);
     const snap = await client.getSnapshot();
+    recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
@@ -141,6 +143,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const read = snapshotReadGuard(queryClient);
     try {
       const snap = await client.getSnapshot();
+      recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
       if (stopped) return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),

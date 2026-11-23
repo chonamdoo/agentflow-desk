@@ -1,5 +1,6 @@
 import type { Snapshot } from "@codeden/contracts";
 import { queryOptions, replaceEqualDeep } from "@tanstack/react-query";
+import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
 
 export const snapshotKey = ["snapshot"] as const;
@@ -18,9 +19,11 @@ export function newerSnapshot(current: Snapshot | undefined, incoming: Snapshot)
 export function snapshotQuery(client: CodeDenClient) {
   return queryOptions({
     queryKey: snapshotKey,
-    queryFn: ({ signal }) => {
+    queryFn: async ({ signal }) => {
       signal.throwIfAborted();
-      return client.getSnapshot();
+      const snap = await client.getSnapshot();
+      recordAfSnapshotCards(snap.af);
+      return snap;
     },
     structuralSharing: (current, incoming) =>
       replaceEqualDeep(

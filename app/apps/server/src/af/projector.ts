@@ -75,11 +75,20 @@ export interface ProjectorStats {
 
 type ProjectionStatus = "pending" | "unavailable" | "ready";
 
+export type ProjectorSnapshotSource = "startup" | "watch" | "poll" | "manual";
+
+export interface ProjectorSnapshotMeta {
+  source: ProjectorSnapshotSource;
+  watchNotifiedAtMono: number | null;
+  boardObservedAtMono: number;
+}
+
 export interface ProjectorOptions {
   db: ProjectionDb;
   invoke: ProjectorInvoker;
   watch?: WatchSpawner;
   cwd?: string;
+  monoNow?: () => number;
   pollIntervalMs?: number;
   reconcileIntervalMs?: number;
   reconcileTimeoutS?: number;
@@ -87,7 +96,7 @@ export interface ProjectorOptions {
   watchBackoffBaseMs?: number;
   watchBackoffMaxMs?: number;
   watchHealthyAfterMs?: number;
-  onSnapshot?: (snapshot: AfBoardAllSnapshot) => void;
+  onSnapshot?: (snapshot: AfBoardAllSnapshot, meta: ProjectorSnapshotMeta) => void;
   onWatchError?: (notice: WatchErrorNotice) => void;
   onWatchRecovered?: () => void;
   onError?: (error: unknown) => void;
@@ -106,6 +115,7 @@ export class Projector {
   private readonly invoke: ProjectorInvoker;
   private readonly watchSpawner: WatchSpawner | undefined;
   private readonly cwd: string;
+  private readonly monoNow: () => number;
   private readonly pollIntervalMs: number;
   private readonly reconcileIntervalMs: number;
   private readonly reconcileTimeoutS: number;
@@ -113,7 +123,9 @@ export class Projector {
   private readonly watchBackoffBaseMs: number;
   private readonly watchBackoffMaxMs: number;
   private readonly watchHealthyAfterMs: number;
-  private readonly onSnapshot: ((snapshot: AfBoardAllSnapshot) => void) | undefined;
+  private readonly onSnapshot:
+    | ((snapshot: AfBoardAllSnapshot, meta: ProjectorSnapshotMeta) => void)
+    | undefined;
   private readonly onWatchError: ((notice: WatchErrorNotice) => void) | undefined;
   private readonly onWatchRecovered: (() => void) | undefined;
   private readonly onError: ((error: unknown) => void) | undefined;
@@ -131,6 +143,8 @@ export class Projector {
 
   private inFlightRefresh: Promise<void> | null = null;
   private pendingRefresh = false;
+  private pendingRefreshSource: ProjectorSnapshotSource = "manual";
+  private pendingWatchNotifiedAtMono: number | null = null;
   private nextRefreshWaiters: Array<() => void> = [];
   private inFlightReconcile: Promise<void> | null = null;
   private refreshToken: symbol | null = null;
@@ -155,6 +169,7 @@ export class Projector {
     this.invoke = options.invoke;
     this.watchSpawner = options.watch;
     this.cwd = options.cwd ?? homedir();
+    this.monoNow = options.monoNow ?? (() => performance.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.reconcileTimeoutS = options.reconcileTimeoutS ?? DEFAULT_RECONCILE_TIMEOUT_S;
@@ -187,7 +202,7 @@ export class Projector {
     this.lastError = null;
 
     const startup = (async () => {
-      await this.refresh(epoch);
+      await this.refresh(epoch, undefined, { source: "startup", watchNotifiedAtMono: null });
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
 
       void this.runWatchLoopSafely(epoch);
@@ -195,7 +210,7 @@ export class Projector {
 
       this.pollTimer = setInterval(() => {
         if (this.stopped || this.lifecycleEpoch !== epoch) return;
-        void this.refresh(epoch);
+        void this.refresh(epoch, undefined, { source: "poll", watchNotifiedAtMono: null });
       }, this.pollIntervalMs);
 
       this.reconcileTimer = setInterval(() => {
@@ -254,13 +269,30 @@ export class Projector {
     }
   }
 
-  refresh(expectedEpoch?: number, signal?: AbortSignal): Promise<void> {
+  refresh(
+    expectedEpoch?: number,
+    signal?: AbortSignal,
+    meta?: { source?: ProjectorSnapshotSource; watchNotifiedAtMono?: number | null },
+  ): Promise<void> {
     const epoch = expectedEpoch ?? this.lifecycleEpoch;
-    if (this.stopped || this.lifecycleEpoch !== epoch) {
+    if (signal?.aborted || this.stopped || this.lifecycleEpoch !== epoch) {
       return Promise.resolve();
     }
+    const source = meta?.source ?? "manual";
+    const watchNotifiedAtMono =
+      source === "watch" ? (meta?.watchNotifiedAtMono ?? this.monoNow()) : null;
     if (this.inFlightRefresh !== null) {
       this.pendingRefresh = true;
+      if (
+        source === "watch" ||
+        this.pendingRefreshSource === "poll" ||
+        this.pendingRefreshSource === "manual"
+      ) {
+        this.pendingRefreshSource = source;
+        if (source === "watch") {
+          this.pendingWatchNotifiedAtMono = this.pendingWatchNotifiedAtMono ?? watchNotifiedAtMono;
+        }
+      }
       return new Promise<void>((resolve) => {
         this.nextRefreshWaiters.push(resolve);
       });
@@ -268,7 +300,7 @@ export class Projector {
 
     const token = Symbol("refresh");
     this.refreshToken = token;
-    const loopPromise = this.executeRefreshLoop(epoch, token, signal);
+    const loopPromise = this.executeRefreshLoop(epoch, token, source, watchNotifiedAtMono, signal);
     if (this.refreshToken === token) {
       this.inFlightRefresh = loopPromise;
     }
@@ -333,9 +365,9 @@ export class Projector {
     }
   }
 
-  private safeNotifySnapshot(snapshot: AfBoardAllSnapshot): void {
+  private safeNotifySnapshot(snapshot: AfBoardAllSnapshot, meta: ProjectorSnapshotMeta): void {
     try {
-      this.onSnapshot?.(snapshot);
+      this.onSnapshot?.(snapshot, meta);
     } catch (err) {
       this.safeReportError(err);
     }
@@ -360,14 +392,28 @@ export class Projector {
   private async executeRefreshLoop(
     epoch: number,
     token: symbol,
+    initialSource: ProjectorSnapshotSource,
+    initialWatchNotifiedAtMono: number | null,
     signal?: AbortSignal,
   ): Promise<void> {
+    let currentSource = initialSource;
+    let currentWatchNotifiedAtMono = initialWatchNotifiedAtMono;
+    let firstPass = true;
     try {
       while (!this.stopped && this.lifecycleEpoch === epoch) {
+        const passSignal = firstPass ? signal : undefined;
+        firstPass = false;
         this.pendingRefresh = false;
+        this.pendingRefreshSource = "manual";
+        this.pendingWatchNotifiedAtMono = null;
         const waitersForThisPass = this.nextRefreshWaiters.splice(0);
         try {
-          await this.executeSingleBoardRefresh(epoch, signal);
+          await this.executeSingleBoardRefresh(
+            epoch,
+            currentSource,
+            currentWatchNotifiedAtMono,
+            passSignal,
+          );
         } finally {
           for (const resolve of waitersForThisPass) {
             resolve();
@@ -376,11 +422,15 @@ export class Projector {
         if (!this.pendingRefresh || this.stopped || this.lifecycleEpoch !== epoch) {
           break;
         }
+        currentSource = this.pendingRefreshSource;
+        currentWatchNotifiedAtMono = this.pendingWatchNotifiedAtMono;
       }
     } finally {
       if (this.refreshToken === token) {
         this.refreshToken = null;
         this.inFlightRefresh = null;
+        this.pendingRefreshSource = "manual";
+        this.pendingWatchNotifiedAtMono = null;
         const remainingWaiters = this.nextRefreshWaiters.splice(0);
         for (const resolve of remainingWaiters) {
           resolve();
@@ -389,7 +439,12 @@ export class Projector {
     }
   }
 
-  private async executeSingleBoardRefresh(epoch: number, signal?: AbortSignal): Promise<void> {
+  private async executeSingleBoardRefresh(
+    epoch: number,
+    source: ProjectorSnapshotSource,
+    watchNotifiedAtMono: number | null,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (signal?.aborted || this.stopped || this.lifecycleEpoch !== epoch) return;
     this.refreshCount += 1;
     try {
@@ -412,16 +467,21 @@ export class Projector {
       }
       const snapshot = parseBoardSnapshot(result.stdout);
       if (this.stopped || this.lifecycleEpoch !== epoch) return;
+      const meta: ProjectorSnapshotMeta = {
+        source,
+        watchNotifiedAtMono: source === "watch" ? watchNotifiedAtMono : null,
+        boardObservedAtMono: this.monoNow(),
+      };
       try {
         this.db.applySnapshot(snapshot);
         this.boardStatus = hasCompleteWorktreeProjection(snapshot) ? "ready" : "unavailable";
         this.lastRefreshAt = Date.now();
-        this.safeNotifySnapshot(snapshot);
+        this.safeNotifySnapshot(snapshot, meta);
       } catch (applyErr) {
         this.boardStatus = "unavailable";
         if (applyErr instanceof SnapshotValidationError) {
           this.lastRefreshAt = Date.now();
-          this.safeNotifySnapshot(applyErr.committedSnapshot);
+          this.safeNotifySnapshot(applyErr.committedSnapshot, meta);
         }
         this.safeReportError(applyErr);
       }
@@ -551,13 +611,14 @@ export class Projector {
           human: false,
           onLine: (line) => {
             if (this.stopped || this.lifecycleEpoch !== epoch || line.trim().length === 0) return;
+            const watchNotifiedAtMono = this.monoNow();
             if (isValidJsonWatchLine(line)) {
               validJsonLinesReceived += 1;
               if (this.consecutiveErrors > 0 || this.inboxAlert) {
                 this.resetWatchHealth(epoch);
               }
             }
-            void this.refresh(epoch);
+            void this.refresh(epoch, undefined, { source: "watch", watchNotifiedAtMono });
           },
         });
         if (this.stopped || this.lifecycleEpoch !== epoch) {
@@ -592,7 +653,10 @@ export class Projector {
       if (isQualifiedExitOne) {
         this.exitOneRestarts += 1;
         this.resetWatchHealth(epoch);
-        void this.refresh(epoch);
+        void this.refresh(epoch, undefined, {
+          source: "watch",
+          watchNotifiedAtMono: this.monoNow(),
+        });
         continue;
       }
 

@@ -8,6 +8,7 @@ import {
 } from "@codeden/contracts";
 import type { z } from "zod";
 import { conflict, ServiceError } from "../services/errors";
+import type { DiagnosticTargetRef } from "./diagnostics";
 import { resolveStartProvider } from "./presets";
 import {
   type ActInput,
@@ -122,6 +123,11 @@ export interface AfRouteEntry<TInput = unknown> {
   readonly responseMode: AfResponseMode;
   readonly mapResult?: (result: AfOperationResult, call: AfCall) => AfOperationResult;
   readonly buildCall: (input: TInput, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
+  readonly diagnosticTarget?: (
+    input: TInput,
+    startTarget?: AfStartTarget,
+    body?: AfOperationResult,
+  ) => DiagnosticTargetRef | null;
 }
 
 const AF_WRITE_TIMEOUT_MS = 60_000;
@@ -253,6 +259,11 @@ function defineRoute<TSchema extends z.ZodType>(entry: {
   readonly responseMode: AfResponseMode;
   readonly mapResult?: AfRouteEntry["mapResult"];
   readonly buildCall: (input: z.infer<TSchema>, ctx: AfBuildContext) => AfCall | Promise<AfCall>;
+  readonly diagnosticTarget?: (
+    input: z.infer<TSchema>,
+    startTarget?: AfStartTarget,
+    body?: AfOperationResult,
+  ) => DiagnosticTargetRef | null;
 }): AfRouteEntry {
   return Object.freeze({
     schema: entry.schema,
@@ -260,10 +271,14 @@ function defineRoute<TSchema extends z.ZodType>(entry: {
     responseMode: entry.responseMode,
     mapResult: entry.mapResult,
     buildCall: entry.buildCall as (input: unknown, ctx: AfBuildContext) => AfCall | Promise<AfCall>,
+    diagnosticTarget: entry.diagnosticTarget as AfRouteEntry["diagnosticTarget"],
   });
 }
 
-function runScopedRoute(buildArgv: (run: string) => string[]): AfRouteEntry {
+function runScopedRoute(
+  buildArgv: (run: string) => string[],
+  diagnosticTarget?: AfRouteEntry<z.infer<typeof RunScopedSchema>>["diagnosticTarget"],
+): AfRouteEntry {
   return defineRoute({
     schema: RunScopedSchema,
     cwdScope: "project",
@@ -274,6 +289,7 @@ function runScopedRoute(buildArgv: (run: string) => string[]): AfRouteEntry {
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,
     }),
+    diagnosticTarget,
   });
 }
 
@@ -340,8 +356,15 @@ const ROUTE_DEFINITIONS = {
       kind: "write",
       timeoutMs: AF_WRITE_TIMEOUT_MS,
     }),
+    diagnosticTarget: (input) =>
+      "request_id" in input
+        ? { projectId: input.project, requestId: input.request_id }
+        : { projectId: input.project, origin: `card:${input.card}` },
   }),
-  "abort-run": runScopedRoute((run) => ["abort", "--run", run]),
+  "abort-run": runScopedRoute(
+    (run) => ["abort", "--run", run],
+    (input) => ({ projectId: input.project, runId: input.run }),
+  ),
   pause: runScopedRoute((run) => ["pause", "--run", run]),
   resume: runScopedRoute((run) => ["resume", "--run", run]),
   act: defineRoute({

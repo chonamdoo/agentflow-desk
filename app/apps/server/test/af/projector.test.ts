@@ -1788,4 +1788,51 @@ describe("M1 C4 projector & projection.db (deterministic fake invoker; real AF_S
 
     db.close();
   });
+
+  it("drains queued watch/poll refreshes even when an earlier manual caller signal aborts (#77)", async () => {
+    const home = makeTempHome();
+    const db = new ProjectionDb(projectionDbPath(home));
+    const initialSnap = makeBoardSnapshot();
+    const watchSnap = makeBoardSnapshot({ cardState: "CANCELLED", desired: "aborted" });
+    const firstPassStarted = Promise.withResolvers<void>();
+    const releaseFirstPass = Promise.withResolvers<void>();
+    let refreshNum = 0;
+
+    const invoke = async (call: ProjectorCall): Promise<ProjectorResult> => {
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        refreshNum += 1;
+        if (refreshNum === 1) {
+          return { code: 0, stdout: JSON.stringify(initialSnap), stderr: "", timedOut: false };
+        }
+        if (refreshNum === 2) {
+          firstPassStarted.resolve();
+          await releaseFirstPass.promise;
+          return { code: 0, stdout: JSON.stringify(initialSnap), stderr: "", timedOut: false };
+        }
+        return { code: 0, stdout: JSON.stringify(watchSnap), stderr: "", timedOut: false };
+      }
+      return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+    };
+
+    const { watchSpawner, watches } = createControlledWatchFactory();
+    const projector = new Projector({ db, invoke, watch: watchSpawner, cwd: home });
+    try {
+      await projector.start();
+      const manualCtrl = new AbortController();
+      const manualPromise = projector.refresh(undefined, manualCtrl.signal);
+      await firstPassStarted.promise;
+
+      watches[0]?.emitLine(JSON.stringify({ type: "run.aborted" }));
+      manualCtrl.abort();
+      releaseFirstPass.resolve();
+
+      await manualPromise;
+      await vi.waitFor(() => {
+        expect(db.getCard("proj-alpha", "card:c-1")?.card_state).toBe("CANCELLED");
+      });
+    } finally {
+      projector.stop();
+      db.close();
+    }
+  });
 });
