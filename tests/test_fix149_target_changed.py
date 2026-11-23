@@ -160,9 +160,6 @@ def test_b1_submodule_gitlink_with_gitmodules_ignore_all_is_flagged_and_not_done
         gitmodules = f'[submodule "prof"]\n\tpath = {sub_path}\n\turl = {sub}\n\tignore = all\n'
         rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE, ".gitmodules": gitmodules},
                       install_args=rh.install_args(paths))
-        rp.git("update-index", "--add", "--cacheinfo", f"160000,{s1},{sub_path}")
-        rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "pin submodule")
-        (rp.leader / sub_path).mkdir(parents=True, exist_ok=True)
         sh.write(rp.leader / PROFILE, rh.profile_yaml())
         spec = sh.write(tmp_path / "spec.md", rh.SPEC)
         body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
@@ -173,7 +170,7 @@ def test_b1_submodule_gitlink_with_gitmodules_ignore_all_is_flagged_and_not_done
         ws = vh.ws(body)
         (ws / "flag.txt").write_text("x\n", encoding="utf-8")
         rp.git("add", "flag.txt", cwd=ws)
-        rp.git("update-index", "--cacheinfo", f"160000,{s2},{sub_path}", cwd=ws)
+        rp.git("update-index", "--add", "--cacheinfo", f"160000,{s2},{sub_path}", cwd=ws)
         rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "bump submodule", cwd=ws)
         vh.attest_handoff(rp, body)
         head = rp.git("rev-parse", "HEAD", cwd=ws)

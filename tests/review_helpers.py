@@ -243,8 +243,12 @@ def install_args(paths: dict[str, Path]) -> tuple[str, ...]:
     return tuple(args)
 
 
-def profile_yaml(*, reviewers: str | None = None, angles: str | None = None) -> str:
-    text = vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])])
+def profile_yaml(*, reviewers: str | None = None, angles: str | None = None,
+                 judge_inputs: list[str] | None = None) -> str:
+    text = vh.profile_yaml(
+        [vh.gate("test", ["python3", "gate.py"])],
+        judge_inputs=["**/gate.py"] if judge_inputs is None else judge_inputs,
+    )
     if reviewers:
         text += reviewers
     if angles:

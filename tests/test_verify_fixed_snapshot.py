@@ -45,7 +45,8 @@ raise SystemExit(0 if ok else 1)
 """)
     rp, body = vh.setup(binary, case / "fixture", [vh.gate("test", ["python3", "gate.py"])],
                         files={"gate.py": program, "answer.txt": f"{answer}\n",
-                               "lib/fixture_helper.py": "def value():\n    return 0\n"})
+                               "lib/fixture_helper.py": "def value():\n    return 0\n"},
+                        judge_inputs=["gate.py"])
     sha = vh.work(rp, body, {"work.txt": "fixed work\n"})
     ws = vh.ws(body)
     tree = rp.git("rev-parse", f"{sha}^{{tree}}", cwd=ws)

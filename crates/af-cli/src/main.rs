@@ -54,6 +54,7 @@ mod incident;
 mod integrate;
 mod interp;
 mod journal;
+mod judge_rules;
 mod kit;
 mod leader_ff;
 mod lifecycle;

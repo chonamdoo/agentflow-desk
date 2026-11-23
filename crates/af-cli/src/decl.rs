@@ -14,9 +14,9 @@
 //! - `stacks`: the checkout's stack declaration (team ∪ `stacks.local.yaml`)
 //!   checked as a set, with the staging entry count and the declaration digest.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use af_decl::profile::{self, Resolved, Source};
 use af_decl::schema::{Cx, is_name};
@@ -326,18 +326,98 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, DeclError> {
     }
 }
 
-/// A declaration file that may be absent. Absent means no entry at the path
-/// and no dangling symlink on the way to it: a symlink whose target is gone
-/// is damage, reported with its path, never read as "not declared" (which
-/// would silently fall back to the catalog or drop the declaration).
+fn reject_symlink_component(cur: &Path) -> Result<Option<std::fs::Metadata>, DeclError> {
+    match std::fs::symlink_metadata(cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::metadata(cur).is_err() {
+                Err(DeclError::file(
+                    &cur.display().to_string(),
+                    "dangling symlink (its target does not exist)",
+                ))
+            } else {
+                Err(DeclError::file(
+                    &cur.display().to_string(),
+                    "is a symbolic link (not followed)",
+                ))
+            }
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DeclError::file(
+            &cur.display().to_string(),
+            format_args!("cannot inspect: {e}"),
+        )),
+    }
+}
+
+fn read_nofollow_file(path: &Path, label: &str) -> Result<Source, DeclError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(DeclError::file(label, "is a symbolic link (not followed)"));
+        }
+        Err(e) => return Err(DeclError::file(label, format_args!("cannot read: {e}"))),
+    };
+    let mut file = std::fs::File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| DeclError::file(label, format_args!("cannot read: {e}")))?;
+    if !meta.is_file() {
+        return Err(DeclError::file(label, "not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| DeclError::file(label, format_args!("cannot read: {e}")))?;
+    Ok(Source {
+        label: label.to_owned(),
+        bytes,
+    })
+}
+
+pub(crate) fn read_optional_under(anchor: &Path, rel: &Path) -> Result<Option<Source>, DeclError> {
+    let label = anchor.join(rel).display().to_string();
+    let comps: Vec<Component<'_>> = rel.components().collect();
+    let mut cur = anchor.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(part) = comp else {
+            return Err(DeclError::file(&label, "invalid relative declaration path"));
+        };
+        cur.push(part);
+        let Some(meta) = reject_symlink_component(&cur)? else {
+            return Ok(None);
+        };
+        let last = idx + 1 == comps.len();
+        if last {
+            if !meta.is_file() {
+                return Err(DeclError::file(&label, "not a regular file"));
+            }
+            return read_nofollow_file(&cur, &label).map(Some);
+        }
+        if !meta.is_dir() {
+            return Err(DeclError::file(
+                &cur.display().to_string(),
+                "cannot read: not a directory",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
     let label = path.display().to_string();
-    match std::fs::metadata(path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(DeclError::file(&label, "not a regular file"));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+    if path.is_relative() {
+        return read_optional_under(Path::new("."), path);
+    }
+    match reject_symlink_component(path)? {
+        Some(meta) if !meta.is_file() => Err(DeclError::file(&label, "not a regular file")),
+        Some(_) => read_nofollow_file(path, &label).map(Some),
+        None => {
             for ancestor in path.ancestors() {
                 let link =
                     std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink());
@@ -348,13 +428,8 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
                     ));
                 }
             }
-            return Ok(None);
+            Ok(None)
         }
-        Err(e) => return Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
-    }
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(Source { label, bytes })),
-        Err(e) => Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
     }
 }
 
@@ -501,11 +576,19 @@ pub(crate) fn profile_sources(
         label: format!("kit:profiles/{id}.yaml"),
         bytes: bytes.to_vec(),
     });
-    let dir = root.join(".agent-flow").join("profiles");
-    let project = read_optional(&dir.join(format!("{id}.yaml")))?;
-    let local = read_optional(&dir.join(format!("{id}.local.yaml")))?;
+    let project = read_optional_under(
+        root,
+        &PathBuf::from(format!(".agent-flow/profiles/{id}.yaml")),
+    )?;
+    let local = read_optional_under(
+        root,
+        &PathBuf::from(format!(".agent-flow/profiles/{id}.local.yaml")),
+    )?;
     let stack_local = match stack {
-        Some(s) if is_name(s) => read_optional(&dir.join(format!("{id}@{s}.local.yaml")))?,
+        Some(s) if is_name(s) => read_optional_under(
+            root,
+            &PathBuf::from(format!(".agent-flow/profiles/{id}@{s}.local.yaml")),
+        )?,
         Some(s) => return Err(DeclError::bare(format_args!("'{s}' is not a stack id"))),
         None => None,
     };
@@ -629,16 +712,15 @@ fn stacks_at(cwd: &Path, uses_mode: &mut bool) -> Result<J, (String, u8)> {
     let root = checkout_root(cwd)?;
     let common = af_git::common_dir(cwd).map_err(|e| (e.to_string(), 2))?;
     let mut cx = Cx::new();
-    let dir = root.join(".agent-flow");
-    let load = |cx: &mut Cx, path: PathBuf| -> Result<Option<yaml::Node>, DeclError> {
-        let Some(source) = read_optional(&path)? else {
+    let load = |cx: &mut Cx, rel: &str| -> Result<Option<yaml::Node>, DeclError> {
+        let Some(source) = read_optional_under(&root, Path::new(rel))? else {
             return Ok(None);
         };
         let src = cx.add(source.label.clone());
         yaml::load(&source.bytes, &source.label, src).map(Some)
     };
-    let team_node = load(&mut cx, dir.join("team.yaml")).map_err(refused)?;
-    let local_node = load(&mut cx, dir.join("stacks.local.yaml")).map_err(refused)?;
+    let team_node = load(&mut cx, ".agent-flow/team.yaml").map_err(refused)?;
+    let local_node = load(&mut cx, ".agent-flow/stacks.local.yaml").map_err(refused)?;
     let team = match &team_node {
         Some(n) => Some(team::validate(&cx, n).map_err(refused)?),
         None => None,

@@ -387,9 +387,12 @@ pub fn run(drop_seq: Option<u64>, dry_run: bool) -> Outcome {
     let team_bytes = read_decl(&r.root, TEAM)?;
     let local_bytes = read_decl(&r.root, LOCAL)?;
     let skills = SkillInputs {
-        local: decl::read_optional(&h.leader.join(".agent-flow").join("skills.local.yaml"))
-            .map_err(|e| (format!("stack: {e}"), 2))?
-            .map(|s| s.bytes),
+        local: decl::read_optional_under(
+            &h.leader,
+            std::path::Path::new(".agent-flow/skills.local.yaml"),
+        )
+        .map_err(|e| (format!("stack: {e}"), 2))?
+        .map(|s| s.bytes),
         staging: staging::read(&h.common, Kind::Skills)
             .map_err(|e| (format!("stack: {e}"), 2))?
             .entries,

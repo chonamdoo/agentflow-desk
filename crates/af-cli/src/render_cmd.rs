@@ -90,6 +90,14 @@ pub fn run(opts: &RenderOpts) -> Outcome {
             2,
         ));
     }
+    if let Err(reason) = crate::judge_rules::judge_rules_compat(&records) {
+        return Err((
+            format!(
+                "run {run}: incompatible judge_rules ({reason}) (render bytes belong to the run's judge_rules)"
+            ),
+            2,
+        ));
+    }
     let presented = std::env::var("AF_ATTEMPT_TOKEN").unwrap_or_default();
     if !token_valid(&dir, &records, &opts.task, presented.trim()) {
         eprintln!("{}", withheld("render", &run, &records));

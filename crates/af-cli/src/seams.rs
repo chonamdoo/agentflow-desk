@@ -523,6 +523,37 @@ mod imp {
         })
         .collect()
     }
+
+    pub fn verify_barrier(barrier: super::VerifyBarrier) -> Result<(), (String, u8)> {
+        let env_name = match barrier {
+            super::VerifyBarrier::PreLock => "AF_TEST_VERIFY_PRE_LOCK_BARRIER",
+            super::VerifyBarrier::PreIntegrity => "AF_TEST_VERIFY_PRE_INTEGRITY_BARRIER",
+        };
+        let Some(dir) = std::env::var_os(env_name) else {
+            return Ok(());
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("ready"))
+            .map_err(|e| (format!("verify barrier {env_name}: {e}"), 1))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.join("release").exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err((format!("verify barrier {env_name} timed out"), 1));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    pub fn verify_reservation_after_rename_fault() -> bool {
+        std::env::var("AF_TEST_VERIFY_RESERVATION_FAULT")
+            .ok()
+            .as_deref()
+            == Some("after_rename")
+    }
 }
 
 #[cfg(not(feature = "test-seams"))]
@@ -585,6 +616,16 @@ mod imp {
     #[cfg(target_os = "linux")]
     pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
         Vec::new()
+    }
+
+    #[inline]
+    pub fn verify_barrier(_barrier: super::VerifyBarrier) -> Result<(), (String, u8)> {
+        Ok(())
+    }
+
+    #[inline]
+    pub fn verify_reservation_after_rename_fault() -> bool {
+        false
     }
 }
 
@@ -673,6 +714,20 @@ pub fn lock_deadline(default: Duration) -> Duration {
 #[cfg(target_os = "linux")]
 pub(crate) fn active_test_env_pairs() -> Vec<(&'static str, String)> {
     imp::active_test_env_pairs()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VerifyBarrier {
+    PreLock,
+    PreIntegrity,
+}
+
+pub(crate) fn verify_barrier(barrier: VerifyBarrier) -> Result<(), (String, u8)> {
+    imp::verify_barrier(barrier)
+}
+
+pub(crate) fn verify_reservation_after_rename_fault() -> bool {
+    imp::verify_reservation_after_rename_fault()
 }
 
 /// `af doctor --seam-selftest`: exercises `seams.selftest` and reports registered tables.

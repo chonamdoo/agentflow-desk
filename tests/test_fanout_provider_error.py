@@ -54,7 +54,7 @@ def setup(af_bin: Path, tmp_path: Path, worker: str, *, before_start=None):
     rp = sh.setup(af_bin, tmp_path, files=files,
                   install_args=("--toolchain", f"codex={pins / 'codex'}", "--toolchain", f"claude={pins / 'claude'}"))
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
-             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], judge_inputs=["gate.py"]))
     if before_start is not None:
         before_start(rp)
     body, _ = sh.ok_start(rp, "--managed", "--profile", vh.PROFILE, "--model", "worker=claude:claude-sonnet-5-5",

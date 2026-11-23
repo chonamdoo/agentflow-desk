@@ -1250,13 +1250,14 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(
+    fn replace_ledger_with_fault(
         &self,
         lock: &RunLock,
         bytes: &[u8],
+        reservation_fault: bool,
         before_rename: impl FnOnce() -> Result<Option<CommitGateLock>, AppendError>,
     ) -> Result<(), AppendError> {
-        self.replace_file_split(lock, LEDGER, bytes, |name| {
+        self.replace_file_split_with_fault(lock, LEDGER, bytes, reservation_fault, |name| {
             let gate = before_rename()?;
             renameat(&self.dir, name, &self.dir, LEDGER)
                 .map_err(|errno| AppendError::Io(errno.into()))?;
@@ -1329,9 +1330,20 @@ impl RunDir {
 
     fn replace_file_split(
         &self,
+        lock: &RunLock,
+        target: &str,
+        bytes: &[u8],
+        commit: impl FnOnce(&str) -> Result<(), AppendError>,
+    ) -> Result<(), AppendError> {
+        self.replace_file_split_with_fault(lock, target, bytes, false, commit)
+    }
+
+    fn replace_file_split_with_fault(
+        &self,
         _lock: &RunLock,
         target: &str,
         bytes: &[u8],
+        reservation_fault: bool,
         commit: impl FnOnce(&str) -> Result<(), AppendError>,
     ) -> Result<(), AppendError> {
         let (name, fd) = self.exclusive_temp(target)?;
@@ -1354,6 +1366,14 @@ impl RunDir {
         #[cfg(feature = "test-seams")]
         if target == LEDGER
             && std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename")
+        {
+            return Err(AppendError::DurabilityPending(io::Error::other(
+                "injected command directory sync failure",
+            )));
+        }
+        if target == LEDGER
+            && reservation_fault
+            && crate::seams::verify_reservation_after_rename_fault()
         {
             return Err(AppendError::DurabilityPending(io::Error::other(
                 "injected command directory sync failure",
@@ -1578,7 +1598,35 @@ impl RunDir {
         records: Vec<Map<String, Value>>,
         expected_prev_hash: &str,
     ) -> Result<(), AppendError> {
-        if records.is_empty() {
+        self.append_batch_with_bound(lock, records, expected_prev_hash, None, false)
+            .map(|_| ())
+    }
+
+    pub fn append_verify_reservation_locked(
+        &self,
+        lock: &RunLock,
+        records: Vec<Map<String, Value>>,
+        expected_prev_hash: &str,
+        pin_stacks: usize,
+    ) -> Result<Vec<u64>, AppendError> {
+        self.append_batch_with_bound(
+            lock,
+            records,
+            expected_prev_hash,
+            Some(1usize.saturating_add(pin_stacks)),
+            true,
+        )
+    }
+
+    fn append_batch_with_bound(
+        &self,
+        lock: &RunLock,
+        records: Vec<Map<String, Value>>,
+        expected_prev_hash: &str,
+        max_len: Option<usize>,
+        reservation_fault: bool,
+    ) -> Result<Vec<u64>, AppendError> {
+        if records.is_empty() || max_len.is_some_and(|max| records.len() > max) {
             return Err(io::Error::other("invalid action batch size").into());
         }
         let mut bytes = self.read_ledger()?;
@@ -1586,6 +1634,8 @@ impl RunDir {
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
             return Err(AppendError::Conflict);
         }
+        let base_seq = read.ledger.records.len() as u64;
+        let count = records.len() as u64;
         let kinds: Vec<String> = records
             .iter()
             .map(|r| {
@@ -1599,7 +1649,7 @@ impl RunDir {
             let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
             bytes.extend_from_slice(&line);
         }
-        self.replace_ledger(lock, &bytes, || {
+        self.replace_ledger_with_fault(lock, &bytes, reservation_fault, || {
             let gate = if kinds.iter().any(|k| k != "run.aborted") {
                 let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
                 if self.has_checked("abort.intent")? {
@@ -1622,7 +1672,7 @@ impl RunDir {
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_AFTER", kind);
         }
-        Ok(())
+        Ok(((base_seq + 1)..=(base_seq + count)).collect())
     }
 
     /// Fsync the run directory fd (without taking a new run lock).
