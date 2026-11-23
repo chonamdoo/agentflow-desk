@@ -765,7 +765,9 @@ def test_matrix_run_column_as_user(tmp_path: Path, delegate_service: DelegateSer
     _state_root, _home, init_env = _delegate_env(tmp_path)
     root = _init_delegate(delegate_service, af_bin, init_env, tmp_path, tmp_path)
     (matrix_bin,) = delegate_service.executables
-    matrix_seam_bin = delegate_service.executable(harness.seam_af_bin(), tmp_path / "matrix-seams")
+    seams_dir = tmp_path / "matrix-seams"
+    seams_dir.mkdir()
+    matrix_seam_bin = delegate_service.executable(harness.seam_af_bin(), seams_dir)
     matrix = Path(__file__).with_name("matrix") / "test_matrix_run.py"
     env = {
         **init_env,
