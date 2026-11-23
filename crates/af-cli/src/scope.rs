@@ -1263,6 +1263,11 @@ pub fn valid_aborted_marker(common: &Path, run: &str) -> io::Result<bool> {
 }
 
 pub(crate) fn valid_aborted_marker_in_dirfd(run_fd: &OwnedFd, dir: &RunDir) -> io::Result<bool> {
+    if seams::fault_fail_quiet("reconcile.aborted_marker_io") {
+        return Err(io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+    }
     let run = dir.run();
     let marker_bytes = read_run_sidecar(run_fd, "aborted.json").map_err(|e| {
         if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
@@ -1499,7 +1504,11 @@ fn read_run_sidecar(run_fd: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>>
 /// Returns `Err(TimedOut)` if `commit.gate` is held past 1s (`af abort` exits `3 busy`).
 #[cfg(test)]
 pub fn publish_abort_intent(common: &Path, run: &str, cause: AbortCause) -> io::Result<bool> {
-    publish_abort_intent_with_opts(common, run, cause, None, None)
+    let res = publish_abort_intent_with_opts_status(common, run, cause, None, None)?;
+    if let Some(err) = res.post_publish_err {
+        return Err(io::Error::other(err));
+    }
+    Ok(res.durable)
 }
 
 #[derive(Clone, Debug)]
@@ -1608,6 +1617,18 @@ pub fn publish_abort_intent_with_opts_status(
     by: Option<&str>,
     budget_deadline: Option<Instant>,
 ) -> io::Result<AbortIntentPublish> {
+    publish_abort_intent_if(common, run, cause, by, budget_deadline, || Ok(true))?
+        .ok_or_else(|| io::Error::other("unconditional abort publication was not admitted"))
+}
+
+pub(crate) fn publish_abort_intent_if(
+    common: &Path,
+    run: &str,
+    cause: AbortCause,
+    by: Option<&str>,
+    budget_deadline: Option<Instant>,
+    admit: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<AbortIntentPublish>> {
     let run_fd = open_run_dirfd(common, run)?;
 
     // Hold `commit.gate` across checking/linking `abort.intent` + `abort.intent_linked`
@@ -1615,6 +1636,10 @@ pub fn publish_abort_intent_with_opts_status(
     // between checking `abort.intent` and renaming `ledger.jsonl`.
     let commit_gate =
         lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline, true)?;
+
+    if !admit()? {
+        return Ok(None);
+    }
 
     // Pre-check an already-published `abort.intent` BEFORE attempting temp-file creation
     // so retrying `af abort` on an already-accepted abort (e.g. read-only/full fs) still
@@ -1624,7 +1649,11 @@ pub fn publish_abort_intent_with_opts_status(
             if let Some(g) = commit_gate.as_ref() {
                 g.verify_inode()?;
             }
-            return Ok(finish_intent_publish_post_link(&run_fd, commit_gate, None));
+            return Ok(Some(finish_intent_publish_post_link(
+                &run_fd,
+                commit_gate,
+                None,
+            )));
         }
         Ok(None) => {}
         Err(ve) => {
@@ -1709,24 +1738,7 @@ pub fn publish_abort_intent_with_opts_status(
         }
     }
     let res = finish_intent_publish_post_link(&run_fd, commit_gate, Some(&tmp_name));
-    Ok(res)
-}
-
-/// Publish `<run_dir>/abort.intent` atomically under `commit.gate` (1s + §6.5(e)
-/// holder eviction + 1s, bounded by `budget_deadline`), recording caller principal
-/// kind in `by` when supplied (CONTRACTS.md §2.3, §5.3(2), §6.4 step 2).
-pub fn publish_abort_intent_with_opts(
-    common: &Path,
-    run: &str,
-    cause: AbortCause,
-    by: Option<&str>,
-    budget_deadline: Option<Instant>,
-) -> io::Result<bool> {
-    let res = publish_abort_intent_with_opts_status(common, run, cause, by, budget_deadline)?;
-    if let Some(err) = res.post_publish_err {
-        return Err(io::Error::other(err));
-    }
-    Ok(res.durable)
+    Ok(Some(res))
 }
 
 /// Confirm `frozen 1` on `lookup` under `run.lock` before recording `run.aborted`

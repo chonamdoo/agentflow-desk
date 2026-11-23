@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, io};
@@ -43,6 +43,42 @@ pub fn parse(args: &[&str]) -> Option<HoldOpts> {
 }
 
 pub fn run(opts: &HoldOpts) -> Outcome {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let admission_deadline = if opts.clear {
+        deadline
+    } else {
+        reconciliation_deadline(deadline)
+    };
+    let opts = opts.clone();
+    let result = reconcile::run_before_deadline(admission_deadline, move || {
+        prepare_hold(&opts, admission_deadline)
+    })
+    .map_err(|e| (format!("hold result could not be confirmed: {e}"), 1))??;
+    match result {
+        HoldResult::Complete(output) => Ok(output),
+        HoldResult::Recorded {
+            leader,
+            common,
+            mode,
+            generation,
+        } => {
+            seams::fault("hold.recorded")?;
+            Ok(reconcile_hold(&leader, &common, mode, generation, deadline))
+        }
+    }
+}
+
+enum HoldResult {
+    Complete((String, u8)),
+    Recorded {
+        leader: PathBuf,
+        common: PathBuf,
+        mode: &'static str,
+        generation: u64,
+    },
+}
+
+fn prepare_hold(opts: &HoldOpts, deadline: Instant) -> Result<HoldResult, (String, u8)> {
     let here = lifecycle::here()?;
     let scope_cls = principal::classify_scope(Some(&here.common), None);
     if matches!(
@@ -66,28 +102,64 @@ pub fn run(opts: &HoldOpts) -> Outcome {
         ));
     }
 
-    if opts.pause {
-        run_hold_set(&here.leader, &here.common, principal.kind(), "pause")
+    reconcile::sweep_repo_until(
+        &here.leader,
+        &here.common,
+        None,
+        deadline.min(Instant::now() + Duration::from_secs(2)),
+    );
+    if opts.clear {
+        return run_hold_clear(&here.leader, &here.common, deadline).map(HoldResult::Complete);
+    }
+    let mode = if opts.pause {
+        "pause"
     } else if opts.cancel {
-        run_hold_set(&here.leader, &here.common, principal.kind(), "cancel")
-    } else if opts.clear {
-        run_hold_clear(&here.common)
+        "cancel"
     } else {
-        Err((
+        return Err((
             "invalid_hold_mode: exactly one of --pause, --cancel, or --clear is required"
                 .to_owned(),
             2,
-        ))
+        ));
+    };
+    let (generation, already) = record_hold(&here.common, principal.kind(), mode, deadline)?;
+    if already {
+        return Ok(HoldResult::Complete((
+            crate::line(&json!({"hold": mode, "gen": generation, "already": true})),
+            0,
+        )));
     }
+    Ok(HoldResult::Recorded {
+        leader: here.leader,
+        common: here.common,
+        mode,
+        generation,
+    })
 }
 
 const STOP_LOCK_WAIT: Duration = Duration::from_secs(5);
 
-fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
-    let ctl_lock = control::TimedLock::acquire(
+fn reconciliation_deadline(deadline: Instant) -> Instant {
+    deadline - Duration::from_millis(300)
+}
+
+fn ensure_hold_budget(deadline: Instant) -> Result<(), (String, u8)> {
+    if Instant::now() >= deadline {
+        return Err(("hold deadline elapsed".to_owned(), 1));
+    }
+    Ok(())
+}
+
+fn record_hold(
+    common: &Path,
+    by: &str,
+    mode: &str,
+    deadline: Instant,
+) -> Result<(u64, bool), (String, u8)> {
+    let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-set",
-        STOP_LOCK_WAIT,
+        deadline.min(Instant::now() + seams::lock_deadline(STOP_LOCK_WAIT)),
         control::HolderKillPolicy::AfterOwnerAge,
     )
     .map_err(|e| match e {
@@ -101,10 +173,7 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
 
     if let Some(active) = ctl.active_hold() {
         if active.mode == mode {
-            return Ok((
-                crate::line(&json!({"hold": mode, "gen": active.r#gen, "already": true})),
-                0,
-            ));
+            return Ok((active.r#gen, true));
         }
         if active.mode == "cancel" {
             return Err((
@@ -118,6 +187,7 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
         .latest_hold_gen
         .checked_add(1)
         .ok_or_else(|| ("control ledger: hold generation exhausted".to_owned(), 1))?;
+    ensure_hold_budget(deadline)?;
     control::append_under_lock(
         common,
         &ctl_lock,
@@ -125,12 +195,7 @@ fn run_hold_set(leader: &Path, common: &Path, by: &str, mode: &str) -> Outcome {
         json!({"gen": next_gen, "mode": mode, "by": by}),
     )
     .map_err(|e| (format!("control append: {e}"), 1))?;
-    drop(ctl_lock);
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    seams::fault("hold.recorded")?;
-
-    Ok(reconcile_hold(leader, common, mode, next_gen, deadline))
+    Ok((next_gen, false))
 }
 
 fn reconcile_hold(
@@ -140,7 +205,7 @@ fn reconcile_hold(
     generation: u64,
     deadline: Instant,
 ) -> (String, u8) {
-    let work_deadline = deadline - Duration::from_millis(300);
+    let work_deadline = reconciliation_deadline(deadline);
     let work_leader = leader.to_path_buf();
     let work_common = common.to_path_buf();
     let known_pending = Arc::new(Mutex::new(BTreeSet::new()));
@@ -219,6 +284,9 @@ fn reconcile_hold_runs(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run.clone());
+        if seams::fault_fail("hold.reconcile_delay") {
+            std::thread::sleep(Duration::from_secs(12));
+        }
         let mut run_pending = Vec::new();
         reconcile::reconcile_one_run(
             leader,
@@ -307,36 +375,50 @@ pub(crate) fn publish_cancel_obligation(
     generation: u64,
     deadline: Instant,
 ) -> Result<CancelObligation, String> {
-    let lock = control::TimedLock::acquire_until(
-        &control::control_lock_path(common),
-        "hold-obligation",
-        deadline.min(Instant::now() + STOP_LOCK_WAIT.saturating_mul(2)),
-        control::HolderKillPolicy::AfterWaitOrAge(STOP_LOCK_WAIT),
-    )
-    .map_err(|e| format!("control.lock: {e}"))?;
-    let active = control::check_held(common).map_err(|e| format!("control ledger: {e}"))?;
-    if !active.is_some_and(|h| h.mode == "cancel" && h.r#gen == generation)
-        || !run_needs_cancel(common, run)?
-    {
-        return Ok(CancelObligation::NotApplicable);
-    }
-
-    lock.verify_lock_inode()
-        .map_err(|e| format!("control.lock: {e}"))?;
-    let durable = scope::publish_abort_intent_with_opts(
+    let published = scope::publish_abort_intent_if(
         common,
         run,
         scope::AbortCause::Hold,
         Some("human"),
         Some(deadline),
+        || {
+            if !run_needs_cancel(common, run).map_err(io::Error::other)? {
+                return Ok(false);
+            }
+            let active = control::check_held(common)
+                .map_err(|e| io::Error::other(format!("control ledger: {e}")))?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "hold deadline elapsed",
+                ));
+            }
+            Ok(active.is_some_and(|h| h.mode == "cancel" && h.r#gen == generation))
+        },
     )
     .map_err(|e| format!("{e}"))?;
-    Ok(CancelObligation::Published { durable })
+    let Some(published) = published else {
+        return Ok(CancelObligation::NotApplicable);
+    };
+    if let Some(err) = published.post_publish_err {
+        return Err(err);
+    }
+    Ok(CancelObligation::Published {
+        durable: published.durable,
+    })
 }
 
-fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<(), (String, u8)> {
-    let runs = repo_run_ids(common, None).map_err(|e| (format!("cannot list runs: {e}"), 1))?;
+fn check_cancel_fulfilled(
+    leader: &Path,
+    common: &Path,
+    ctl: &control::ControlState,
+    ctl_lock: &control::TimedLock,
+    deadline: Instant,
+) -> Result<(), (String, u8)> {
+    let runs =
+        repo_run_ids(common, Some(deadline)).map_err(|e| (format!("cannot list runs: {e}"), 1))?;
     for run in runs {
+        ensure_hold_budget(deadline)?;
         match scope::valid_aborted_marker(common, &run) {
             Ok(true) => {
                 scope::sync_run_dir(common, &run).map_err(|e| {
@@ -393,7 +475,7 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
                 )
             })?;
         } else if desired == "aborted" {
-            let sync_dl = Instant::now() + crate::store::COMMIT_GATE_TIMEOUT;
+            let sync_dl = deadline.min(Instant::now() + crate::store::COMMIT_GATE_TIMEOUT);
             match scope::ensure_abort_intent_durable(common, &run, Some(sync_dl)) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -412,6 +494,7 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
         }
     }
     for req in ctl.requests_by_id.values() {
+        ensure_hold_budget(deadline)?;
         match board::probe_genesis_ro(common, &req.run) {
             GenesisProbe::Present => continue,
             GenesisProbe::Unreadable => match scope::valid_aborted_marker(common, &req.run) {
@@ -450,27 +533,26 @@ fn check_cancel_fulfilled(common: &Path, ctl: &control::ControlState) -> Result<
         }
         let journal_exists = crate::journal::exists_checked(common, &req.run)
             .map_err(|e| (format!("cannot check journal for run {}: {e}", req.run), 1))?;
-        let scope_pending = if ctl.cancellation(&req.request_id).is_some() {
-            !control::pending_start_cleanup(common, req, true).is_empty()
-        } else {
-            queued_start_scope_populated(req).map_err(|e| {
-                (
-                    format!(
-                        "hold_unfulfilled: starting run {} request {}: {e}",
-                        req.run, req.request_id
-                    ),
-                    2,
-                )
-            })?
-        };
-        if scope_pending || journal_exists {
-            return Err((
+        let unfulfilled = |why: String| {
+            (
                 format!(
-                    "hold_unfulfilled: starting run {} request {} is unfulfilled",
+                    "hold_unfulfilled: starting run {} request {}: {why}",
                     req.run, req.request_id
                 ),
                 2,
-            ));
+            )
+        };
+        if ctl.cancellation(&req.request_id).is_some() {
+            if journal_exists || !control::pending_start_cleanup(common, req, true).is_empty() {
+                return Err(unfulfilled("cancelled request cleanup pending".to_owned()));
+            }
+            continue;
+        }
+        if queued_start_scope_populated(req).map_err(&unfulfilled)? {
+            return Err(unfulfilled("start scope still populated".to_owned()));
+        }
+        if journal_exists {
+            rollback_queued_start(leader, common, ctl_lock, req, deadline).map_err(unfulfilled)?;
         }
     }
     Ok(())
@@ -480,8 +562,11 @@ fn queued_start_scope_populated(req: &control::StartRequested) -> Result<bool, S
     let Some(scope_root) = req.scope_root.as_deref() else {
         return Ok(false);
     };
-    let root = control::open_root_for_scope_checked(None, Some(scope_root))?
-        .ok_or_else(|| format!("start scope root {scope_root:?} unavailable"))?;
+    let Some(root) = af_sandbox::cgroup::Root::open_recorded_path(Path::new(scope_root))
+        .map_err(|e| format!("start scope root {scope_root:?}: {e}"))?
+    else {
+        return Ok(false);
+    };
     let leaf = root
         .open_start_scope_with_prefix(&req.request_id, control::use_legacy_start_scope_prefix())
         .map_err(|e| format!("open start scope: {e}"))?;
@@ -493,11 +578,51 @@ fn queued_start_scope_populated(req: &control::StartRequested) -> Result<bool, S
     }
 }
 
-fn run_hold_clear(common: &Path) -> Outcome {
-    let ctl_lock = control::TimedLock::acquire(
+fn rollback_queued_start(
+    leader: &Path,
+    common: &Path,
+    ctl_lock: &control::TimedLock,
+    req: &control::StartRequested,
+    deadline: Instant,
+) -> Result<(), String> {
+    let create_lock = control::TimedLock::acquire_until(
+        &crate::journal::lock_path(common),
+        "hold-clear-start",
+        deadline.min(Instant::now() + Duration::from_millis(100)),
+        control::HolderKillPolicy::Never,
+    )
+    .map_err(|e| format!("worktree-create.lock: {e}"))?;
+    if board::probe_genesis_ro(common, &req.run) != GenesisProbe::Absent
+        || queued_start_scope_populated(req)?
+    {
+        return Err("cannot prove pregenesis start scope is empty".to_owned());
+    }
+    ctl_lock.verify_lock_inode().map_err(|e| e.to_string())?;
+    create_lock.verify_lock_inode().map_err(|e| e.to_string())?;
+    let layout = af_install::kitjson::Layout::new(leader, common);
+    let af_install::kitjson::Installed::Present(record) = af_install::kitjson::read(&layout) else {
+        return Err("cannot read installed kit for start rollback".to_owned());
+    };
+    let git = crate::gitctl::Ctl::from_record(&record, common)
+        .ok_or_else(|| "cannot verify git for start rollback".to_owned())?;
+    let undone =
+        crate::journal::rollback_verified_request(&git, leader, common, &req.run, deadline)?;
+    if undone.committed {
+        return Err("start committed during rollback".to_owned());
+    }
+    if !undone.left.is_empty() {
+        return Err(undone.left.join("; "));
+    }
+    Ok(())
+}
+
+fn run_hold_clear(leader: &Path, common: &Path, deadline: Instant) -> Outcome {
+    let ctl_lock = control::TimedLock::acquire_until(
         &control::control_lock_path(common),
         "hold-clear",
-        Duration::from_secs(control::DEFAULT_LOCK_SECS),
+        deadline.min(
+            Instant::now() + seams::lock_deadline(Duration::from_secs(control::DEFAULT_LOCK_SECS)),
+        ),
         control::HolderKillPolicy::AfterOwnerAge,
     )
     .map_err(|e| match e {
@@ -521,9 +646,10 @@ fn run_hold_clear(common: &Path) -> Outcome {
     };
 
     if active.mode == "cancel" && !seams::disabled("hold_obligation") {
-        check_cancel_fulfilled(common, &ctl)?;
+        check_cancel_fulfilled(leader, common, &ctl, &ctl_lock, deadline)?;
     }
 
+    ensure_hold_budget(deadline)?;
     let payload = json!({
         "gen": active.r#gen,
     });
@@ -545,6 +671,10 @@ fn run_hold_clear(common: &Path) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clear_hold_for_test(common: &Path) -> Outcome {
+        run_hold_clear(common, common, Instant::now() + STOP_LOCK_WAIT)
+    }
 
     #[test]
     fn run_enumeration_stops_at_the_hold_deadline() {
@@ -574,6 +704,8 @@ mod tests {
         };
         assert!(!queued_start_scope_populated(&req).unwrap());
         req.scope_root = Some("/nonexistent/afdesk-start-scope".to_owned());
+        assert!(queued_start_scope_populated(&req).is_err());
+        req.scope_root = Some("/sys/fs/cgroup/../not-a-cgroup".to_owned());
         assert!(queued_start_scope_populated(&req).is_err());
     }
 
@@ -662,7 +794,10 @@ mod tests {
         fs::create_dir_all(common.join("agent-flow")).unwrap();
         fs::write(common.join("agent-flow").join("runs"), b"not a directory").unwrap();
 
-        let (out, code) = run_hold_set(&common, &common, "human", "pause").unwrap();
+        let deadline = Instant::now() + STOP_LOCK_WAIT;
+        let (generation, already) = record_hold(&common, "human", "pause", deadline).unwrap();
+        assert!(!already);
+        let (out, code) = reconcile_hold(&common, &common, "pause", generation, deadline);
         let status: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(code, 4);
         assert_eq!(status["accepted"], true);
@@ -756,7 +891,7 @@ mod tests {
         assert!(scope::publish_abort_intent(&common, run, scope::AbortCause::Hold).unwrap());
 
         scope::inject_next_intent_dir_sync_failure();
-        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        let (msg, code) = clear_hold_for_test(&common).unwrap_err();
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("hold_unfulfilled"), "{msg}");
         assert!(control::check_held(&common).unwrap().is_some());
@@ -773,13 +908,13 @@ mod tests {
         .unwrap();
         let held_gate =
             crate::store::lock_commit_gate_in(&dir_fd, crate::store::COMMIT_GATE_TIMEOUT).unwrap();
-        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        let (msg, code) = clear_hold_for_test(&common).unwrap_err();
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("hold_unfulfilled"), "{msg}");
         assert!(control::check_held(&common).unwrap().is_some());
 
         drop(held_gate);
-        let (_, code) = run_hold_clear(&common).unwrap();
+        let (_, code) = clear_hold_for_test(&common).unwrap();
         assert_eq!(code, 0);
         assert!(control::check_held(&common).unwrap().is_none());
 
@@ -837,7 +972,7 @@ mod tests {
         .unwrap();
         drop(lock);
 
-        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        let (msg, code) = clear_hold_for_test(&common).unwrap_err();
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("invalid aborted.json"), "{msg}");
 
@@ -876,7 +1011,7 @@ mod tests {
             fs::read(run_dir.join("ledger.jsonl")).unwrap(),
             terminal_bytes
         );
-        assert_eq!(run_hold_clear(&common).unwrap().1, 0);
+        assert_eq!(clear_hold_for_test(&common).unwrap().1, 0);
 
         fs::remove_dir_all(&common).unwrap();
     }
@@ -922,7 +1057,7 @@ mod tests {
         .unwrap();
         drop(lock);
 
-        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        let (msg, code) = clear_hold_for_test(&common).unwrap_err();
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("hold_unfulfilled"), "{msg}");
 
@@ -931,7 +1066,7 @@ mod tests {
             serde_json::to_vec(&json!({"run": run, "kind": "corrupt", "corrupt": true})).unwrap(),
         )
         .unwrap();
-        let (msg, code) = run_hold_clear(&common).unwrap_err();
+        let (msg, code) = clear_hold_for_test(&common).unwrap_err();
         assert_eq!(code, 2, "{msg}");
         assert!(msg.contains("hold_unfulfilled"), "{msg}");
 
@@ -947,7 +1082,7 @@ mod tests {
             "sealed": run_dir.join("archive"),
         });
         fs::write(&marker, crate::line(&unbacked)).unwrap();
-        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        assert_eq!(clear_hold_for_test(&common).unwrap_err().1, 2);
 
         unbacked["unreadable"] = json!("directory");
         unbacked["last_valid_hash"] = Value::Null;
@@ -955,7 +1090,7 @@ mod tests {
         unbacked["sealed"] = Value::Null;
         seed_run_genesis(&common, run);
         fs::write(&marker, crate::line(&unbacked)).unwrap();
-        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        assert_eq!(clear_hold_for_test(&common).unwrap_err().1, 2);
 
         let ledger = run_dir.join("ledger.jsonl");
         let bytes = b"{corrupt\n";
@@ -979,12 +1114,12 @@ mod tests {
         fs::write(&marker, crate::line(&unbacked)).unwrap();
         assert!(scope::valid_aborted_marker(&common, run).unwrap());
         fs::write(sealed.join("ledger.jsonl"), b"unrelated").unwrap();
-        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        assert_eq!(clear_hold_for_test(&common).unwrap_err().1, 2);
         fs::write(sealed.join("ledger.jsonl"), bytes).unwrap();
         seed_run_genesis(&common, run);
-        assert_eq!(run_hold_clear(&common).unwrap_err().1, 2);
+        assert_eq!(clear_hold_for_test(&common).unwrap_err().1, 2);
         fs::write(&ledger, bytes).unwrap();
-        let (_, code) = run_hold_clear(&common).unwrap();
+        let (_, code) = clear_hold_for_test(&common).unwrap();
         assert_eq!(code, 0);
         assert!(control::check_held(&common).unwrap().is_none());
 

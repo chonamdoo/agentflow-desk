@@ -3163,6 +3163,14 @@ fn reconcile_one_run_with_actor_cleanup(
             return "unknown";
         }
     };
+    let prelock_scope_empty = if has_intent {
+        let Some(empty) = abort_scope_before_lock(common, rid, dl, done_out, pending_out) else {
+            return "aborted";
+        };
+        Some(empty)
+    } else {
+        None
+    };
     let has_aborted_marker = match scope::aborted_marker_for_recovery(common, rid) {
         Ok(marker) => marker == scope::AbortedMarker::Valid,
         Err(e) => {
@@ -3171,7 +3179,7 @@ fn reconcile_one_run_with_actor_cleanup(
                 "ledger_unreadable",
                 format!("stat_aborted:{e}"),
             );
-            return "unknown";
+            return if has_intent { "aborted" } else { "unknown" };
         }
     };
     let active_hold = control::check_held(common);
@@ -3307,7 +3315,20 @@ fn reconcile_one_run_with_actor_cleanup(
 
     let final_desired = match initial_desired {
         "aborted" => {
-            reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+            if let Some(empty) = prelock_scope_empty {
+                reconcile_aborted_after_kill(
+                    leader,
+                    common,
+                    rid,
+                    dl,
+                    from_guard,
+                    done_out,
+                    pending_out,
+                    empty,
+                );
+            } else {
+                reconcile_aborted(leader, common, rid, dl, from_guard, done_out, pending_out);
+            }
             "aborted"
         }
         "paused" | "held" => reconcile_stopped(
@@ -3859,17 +3880,29 @@ fn reconcile_aborted(
     done_out: &mut Vec<String>,
     pending_out: &mut Vec<Value>,
 ) {
-    // Step 0: if `abort.intent` exists, fsync run_dir (durability, #184 M12).
-    if !verify_abort_intent_durability(common, rid, pending_out) {
-        return;
-    }
-    if let Err(e) = scope::aborted_marker_for_recovery(common, rid) {
-        push_pending_item(
+    if let Some(empty) = abort_scope_before_lock(common, rid, dl, done_out, pending_out) {
+        reconcile_aborted_after_kill(
+            leader,
+            common,
+            rid,
+            dl,
+            from_guard,
+            done_out,
             pending_out,
-            "ledger_unreadable",
-            format!("aborted_check:{e}"),
+            empty,
         );
-        return;
+    }
+}
+
+fn abort_scope_before_lock(
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> Option<bool> {
+    if !verify_abort_intent_durability(common, rid, pending_out) {
+        return None;
     }
 
     // Step 1: lockless `cgroup.kill` & wait `populated 0` (skipped when `pre_record_kill` disabled).
@@ -3897,7 +3930,7 @@ fn reconcile_aborted(
                 }
                 if let Err((msg, _)) = seams::fault("reconcile.killed") {
                     push_pending_item(pending_out, "rmdir", msg);
-                    return;
+                    return None;
                 }
             }
             RunScopeLookup::Error(why) => {
@@ -3907,7 +3940,23 @@ fn reconcile_aborted(
             RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => {}
         }
     }
+    Some(prelock_scope_empty)
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares the aborted reconciliation context and result buffers"
+)]
+fn reconcile_aborted_after_kill(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    dl: Instant,
+    from_guard: bool,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+    prelock_scope_empty: bool,
+) {
     let dir = match RunDir::open(common, rid) {
         Ok(d) => d,
         Err(e) => {

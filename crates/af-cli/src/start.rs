@@ -5037,6 +5037,40 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
                 extra: Map::new(),
             })?;
         if !in_scope_now {
+            let join_lock = crate::control::TimedLock::acquire(
+                &crate::control::control_lock_path(&ctx.common),
+                "start-scope-join",
+                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                ctl_policy,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+            })?;
+            let ctl_state = crate::control::read(&ctx.common)
+                .map_err(|e| fail("io", format!("{e}")))?
+                .unwrap_or_default();
+            if ctl_state.is_held() {
+                return Err(refuse("on_hold", "repository is on hold"));
+            }
+            if ctl_state.cancellation(req_id).is_some() {
+                return Err(refuse(
+                    "start_cancelled",
+                    format!("start request {req_id} was cancelled"),
+                ));
+            }
+            match crate::control::run_ledger_state(&ctx.common, &run_id) {
+                crate::control::LedgerState::Valid(_, _) => {
+                    return Ok(PreparedRequest::AlreadyCommitted(run_id));
+                }
+                crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+                crate::control::LedgerState::Absent => {}
+            }
             let root = crate::control::open_root_for_scope_checked(Some(&state), Some(sr))
                 .map_err(|e| Refusal {
                     rc: 78,
@@ -5082,9 +5116,13 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
                     ));
                 }
             }
+            join_lock
+                .verify_lock_inode()
+                .map_err(|e| fail("io", format!("control.lock: {e}")))?;
             start_leaf
                 .join_self()
                 .map_err(|e| fail("io", format!("start scope join: {e}")))?;
+            drop(join_lock);
             seam_fault("start.scope_joined")?;
         }
     }

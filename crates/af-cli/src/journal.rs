@@ -862,33 +862,47 @@ pub fn rollback_request_with_policy(
     deadline: std::time::Instant,
     evict_run_lock: bool,
 ) -> Result<Undone, String> {
+    rollback_request_inner(ctl, leader, common, run, deadline, evict_run_lock, false)
+}
+
+pub(crate) fn rollback_verified_request(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+) -> Result<Undone, String> {
+    rollback_request_inner(ctl, leader, common, run, deadline, false, true)
+}
+
+fn rollback_request_inner(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+    evict_run_lock: bool,
+    require_verified_journal: bool,
+) -> Result<Undone, String> {
     let has_journal = exists_checked(common, run)
         .map_err(|e| format!("cannot stat start journal for {run}: {e}"))?;
     let journal = if has_journal {
         let jpath = path(common, run);
-        match af_install::fsutil::read_regular(&jpath)
+        let verified = af_install::fsutil::read_regular(&jpath)
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
-        {
-            Some(j) => {
-                let caller_expect = Expect::of(leader, common);
-                if j.validate(run, &caller_expect).is_ok() {
-                    Some(j)
-                } else if let Some(starter_state) = infer_starter_state_root(&j.ws, common, run)
-                    && j.validate(
-                        run,
-                        &Expect::with_state(leader, common, Some(starter_state)),
-                    )
-                    .is_ok()
-                {
-                    Some(j)
-                } else {
-                    derived(leader, common, run)
-                }
-            }
-            None => derived(leader, common, run),
+            .filter(|j| {
+                j.validate(run, &Expect::of(leader, common)).is_ok()
+                    || infer_starter_state_root(&j.ws, common, run).is_some_and(|state| {
+                        j.validate(run, &Expect::with_state(leader, common, Some(state)))
+                            .is_ok()
+                    })
+            });
+        if require_verified_journal && verified.is_none() {
+            return Err(format!("cannot verify start journal for {run}"));
         }
+        verified.or_else(|| derived(leader, common, run))
     } else {
         None
     };
@@ -910,6 +924,9 @@ pub fn rollback_request_with_policy(
     };
     let _git_deadline = crate::gitctl::DeadlineGuard::enter(deadline);
     let done = match &journal {
+        Some(j) if require_verified_journal => {
+            j.undo_with_deadline(ctl, leader, common, Mode::Abort, Some(deadline))
+        }
         Some(j) => j.undo(ctl, leader, common, Mode::Abort),
         None => Undone::default(),
     };
