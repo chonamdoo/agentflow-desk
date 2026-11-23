@@ -458,7 +458,7 @@ export function computeAfInboxItems(
     if (query?.projectId && entry.project !== query.projectId) {
       continue;
     }
-    if (!activeAbortingKeys.has(key) && db.canReadProjectSnapshot(entry.project)) {
+    if (!activeAbortingKeys.has(key) && db.hasAuthoritativeProject(entry.project)) {
       state.abortingSince.delete(key);
     }
   }
@@ -466,7 +466,7 @@ export function computeAfInboxItems(
     if (query?.projectId && seen.project !== query.projectId) {
       continue;
     }
-    if (!activeItemIds.has(id) && db.canReadProjectSnapshot(seen.project)) {
+    if (!activeItemIds.has(id) && db.hasAuthoritativeProject(seen.project)) {
       state.itemFirstSeenAt.delete(id);
     }
   }
@@ -487,7 +487,7 @@ export function computeAfInboxItems(
   );
   for (const [id, item] of state.confirmedItems) {
     if (query?.projectId && query.projectId !== item.projectId) continue;
-    if (item.projectId && db.canReadProjectSnapshot(item.projectId) && !confirmedItems.has(id)) {
+    if (item.projectId && db.hasAuthoritativeProject(item.projectId) && !confirmedItems.has(id)) {
       state.confirmedItems.delete(id);
     }
   }

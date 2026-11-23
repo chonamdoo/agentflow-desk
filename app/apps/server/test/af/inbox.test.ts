@@ -726,6 +726,7 @@ describe("C12 computed af INBOX module", () => {
     );
     const mockDb = {
       canReadProjectSnapshot: (project: string) => projDb.canReadProjectSnapshot(project),
+      hasAuthoritativeProject: (project: string) => projDb.hasAuthoritativeProject(project),
       getCards: () => mutatedCards,
       getRun: (p: string, r: string) => {
         const actual = projDb.getRun(p, r);

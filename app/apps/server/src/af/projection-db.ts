@@ -261,6 +261,8 @@ const EXPECTED_TABLES: Record<string, ReadonlyArray<{ name: string; type: string
 };
 
 const SQLITE_HEADER = "SQLite format 3\0";
+const PROJECT_BOARD_PREFIX = "project_board:";
+const SNAPSHOT_VERIFIED_PATH = "$.snapshot_verified";
 
 export function projectionDbPath(home: string): string {
   return join(home, "projection.db");
@@ -535,7 +537,7 @@ export class ProjectionDb {
   private openedIno: number | null = null;
   private rebuildCount = 0;
   private rebuiltOnOpen = false;
-  private snapshotCoverage: "reopened" | Set<string> = new Set();
+  private snapshotCoverage = new Set<string>();
   private registeredProjectIds: ReadonlySet<string> | null = null;
   private closed = false;
   private readonly changeListeners = new Set<() => void>();
@@ -558,19 +560,17 @@ export class ProjectionDb {
 
   hasAuthoritativeProject(projectId: string): boolean {
     return (
-      (this.snapshotCoverage instanceof Set && this.snapshotCoverage.has(projectId)) ||
-      this.registeredProjectIds?.has(projectId) === false
+      this.canReadProjectSnapshot(projectId) || this.registeredProjectIds?.has(projectId) === false
     );
   }
 
   canReadProjectSnapshot(projectId: string): boolean {
-    return this.snapshotCoverage === "reopened" || this.hasAuthoritativeProject(projectId);
+    return this.snapshotCoverage.has(projectId);
   }
 
   needsRebuildSnapshot(): boolean {
     return (
       this.rebuildCount > 0 &&
-      this.snapshotCoverage instanceof Set &&
       this.snapshotCoverage.size === 0 &&
       this.registeredProjectIds === null
     );
@@ -583,7 +583,7 @@ export class ProjectionDb {
         this.writeProjectInActiveTxn(entry);
       });
     });
-    if (this.snapshotCoverage instanceof Set) this.snapshotCoverage.add(entry.id);
+    this.snapshotCoverage.add(entry.id);
     this.notifyChange();
   }
 
@@ -631,10 +631,14 @@ export class ProjectionDb {
     const { committedEntries, writeErrors } = this.withRecovery(() => {
       const attemptCommitted: AfBoardProjectEntry[] = [];
       const attemptErrors: string[] = [];
+      this.client
+        .prepare(`UPDATE meta SET v = json_remove(v, '${SNAPSHOT_VERIFIED_PATH}')
+          WHERE k GLOB ? AND json_type(CASE WHEN json_valid(v) THEN v END, '${SNAPSHOT_VERIFIED_PATH}') = 'true'`)
+        .run(`${PROJECT_BOARD_PREFIX}*`);
       for (const entry of validEntries) {
         try {
           runInTransaction(this.client, () => {
-            this.writeProjectInActiveTxn(entry);
+            this.writeProjectInActiveTxn(entry, !duplicateIds.has(entry.id));
           });
           attemptCommitted.push(entry);
         } catch (err) {
@@ -738,9 +742,11 @@ export class ProjectionDb {
     return this.withRecovery(() => {
       const row = this.client
         .prepare("SELECT v FROM meta WHERE k = ?")
-        .get(`project_board:${projectId}`) as { v: string } | undefined;
+        .get(`${PROJECT_BOARD_PREFIX}${projectId}`) as { v: string } | undefined;
       if (!row) return null;
-      const meta = JSON.parse(row.v) as ProjectionProjectBoardMeta;
+      const { snapshot_verified: _snapshotVerified, ...meta } = JSON.parse(
+        row.v,
+      ) as ProjectionProjectBoardMeta & { snapshot_verified?: true };
       validatePrRows(meta.prs, projectId);
       return meta;
     });
@@ -808,7 +814,7 @@ export class ProjectionDb {
       this.client.prepare("DELETE FROM runs WHERE project = ?").run(id);
       this.client.prepare("DELETE FROM cards WHERE project = ?").run(id);
       this.client.prepare("DELETE FROM projects WHERE id = ?").run(id);
-      this.client.prepare("DELETE FROM meta WHERE k = ?").run(`project_board:${id}`);
+      this.client.prepare("DELETE FROM meta WHERE k = ?").run(`${PROJECT_BOARD_PREFIX}${id}`);
     }
   }
 
@@ -868,7 +874,7 @@ export class ProjectionDb {
           .all()) as unknown as ProjectionCardRecord[];
   }
 
-  private writeProjectInActiveTxn(entry: AfBoardProjectEntry): void {
+  private writeProjectInActiveTxn(entry: AfBoardProjectEntry, snapshotVerified = false): void {
     this.client
       .prepare("INSERT OR REPLACE INTO projects (id, path, kit_json) VALUES (?, ?, ?)")
       .run(entry.id, entry.path, JSON.stringify(entry.kit ?? entry.board.kit ?? null));
@@ -917,7 +923,10 @@ export class ProjectionDb {
     };
     this.client
       .prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)")
-      .run(`project_board:${entry.id}`, JSON.stringify(boardMeta));
+      .run(
+        `${PROJECT_BOARD_PREFIX}${entry.id}`,
+        JSON.stringify({ ...boardMeta, snapshot_verified: snapshotVerified || undefined }),
+      );
   }
 
   private openOrRebuild(): void {
@@ -943,7 +952,13 @@ export class ProjectionDb {
       }
       this.client = candidate;
       this.openedIno = statSync(this.dbPath).ino;
-      this.snapshotCoverage = "reopened";
+      const provenProjects = candidate
+        .prepare(
+          `SELECT projects.id FROM projects JOIN meta ON meta.k = ? || projects.id
+          WHERE json_type(CASE WHEN json_valid(meta.v) THEN meta.v END, '${SNAPSHOT_VERIFIED_PATH}') = 'true'`,
+        )
+        .all(PROJECT_BOARD_PREFIX) as Array<{ id: string }>;
+      this.snapshotCoverage = new Set(provenProjects.map(({ id }) => id));
     } catch (err) {
       if (candidate?.isOpen) {
         candidate.close();

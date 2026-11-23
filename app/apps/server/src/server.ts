@@ -240,10 +240,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const sentAfInboxIds = new Set<string>();
   const openInbox = { status: "open" } as const;
   let lastAfInbox: InboxItem[] = [];
+  let rebuildWithInboxUpdate: number | undefined;
   const readAfInbox = () => {
     const items = computeMergedAfInbox(services, openInbox);
     if (services.projectionDb.needsRebuildSnapshot()) {
-      throw new Error("Rebuilt AF projection is waiting for a board snapshot");
+      const { rebuildCount } = services.projectionDb.getStats();
+      if (rebuildWithInboxUpdate !== rebuildCount) {
+        if (isDeepStrictEqual(items, lastAfInbox)) {
+          throw new Error("Rebuilt AF projection is waiting for a board snapshot");
+        }
+        rebuildWithInboxUpdate = rebuildCount;
+      }
     }
     lastAfInbox = items;
     return lastAfInbox;
