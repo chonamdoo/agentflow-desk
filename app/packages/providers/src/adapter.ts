@@ -1,6 +1,7 @@
 import type {
   AgentEvent,
   AutonomyLevel,
+  ErrorInfo,
   ErrorKind,
   ModelInfo,
   ProviderCapabilities,
@@ -93,6 +94,7 @@ export interface RefreshModelsOptions {
 export interface ProviderSession {
   /** Normalized event stream. Ends after `close()` or when the provider process exits. */
   readonly events: AsyncIterable<AgentEvent>;
+  readonly processExit?: { exitCode: number | null; error: ErrorInfo };
   /** Start a turn. Rejects if a turn is already running. */
   send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void>;
   hasLiveWorker?(): boolean;

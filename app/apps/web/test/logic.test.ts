@@ -133,6 +133,13 @@ describe("inbox grouping", () => {
       "cleanup_failed",
     ]);
   });
+  it("includes AF worker attachment failures in the problems tab", () => {
+    const base = inboxItems.find((i) => i.kind === "run_failed");
+    if (!base) throw new Error("fixture");
+    const item = { ...base, id: "af:p1:card-1:attach_failed", kind: "attach_failed" as const };
+    expect(groupInbox([item], "problems")).toMatchObject([{ id: "attach_failed", items: [item] }]);
+    expect(inboxCounts([item], 0)).toEqual({ all: 1, asks: 0, reviews: 0, problems: 1 });
+  });
 });
 
 describe("shortcuts", () => {

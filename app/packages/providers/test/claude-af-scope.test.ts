@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Options, Query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent, SessionOptions } from "@codeden/contracts";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildQueryOptions } from "../src/claude/options";
 import { ClaudeSession } from "../src/claude/session";
 
@@ -190,18 +190,19 @@ describe("Claude worker under af scope exec", () => {
     );
   });
 
-  it("disable proof: an admitted scope that dies mid-turn is still provider_exited", async () => {
+  it("ends the worker event stream when an admitted scope dies mid-turn", async () => {
     const sdk = stubSdk();
     const { session, events } = open(sdk, scoped("/opt/af/bin/af"));
     await session.send({ text: "hello", attachments: [] });
     writeFileSync(statusFile, JSON.stringify({ scope: "admitted" }));
 
     sdk.exit();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(() => expect(session.events.isClosed).toBe(true));
 
     expect(events.find((e) => e.type === "turn.failed")).toMatchObject({
       error: { code: "provider_exited" },
     });
+    expect(session.processExit?.error.code).toBe("provider_exited");
   });
 
   it("refuses queued turns after the admitted worker exits while the AF wrapper lives", async () => {

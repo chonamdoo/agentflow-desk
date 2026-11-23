@@ -187,17 +187,25 @@ export class SessionHost {
     const { session, checkpoints } = hosted;
     if (checkpoints) this.checkpoint(cmd.sessionId, hosted, undefined, true);
     this.emit({ kind: "session.process", sessionId: cmd.sessionId, state: "ready" });
-    void this.pump(cmd.sessionId, hosted);
+    const pumping = this.pump(cmd.sessionId, hosted);
     if (cmd.input) {
       // The baseline must capture the tree before the first turn touches it.
       await hosted.checkpointChain;
-      await session.send(cmd.input);
+      try {
+        await session.send(cmd.input);
+      } catch (error) {
+        if (hosted.afScope && this.sessions.has(cmd.sessionId)) {
+          await this.stop(cmd.sessionId);
+          await pumping;
+        }
+        throw error;
+      }
     }
     return { resumeToken: session.resumeToken() ?? null };
   }
 
   async send(cmd: RunnerCommandOf<"session.send">): Promise<void> {
-    const hosted = this.get(cmd.sessionId);
+    const hosted = this.get(cmd.sessionId, cmd.requireLiveWorker);
     await hosted.checkpointChain;
     if (cmd.requireLiveWorker) this.assertLiveWorker(hosted);
     // A message's turn is work, never a compaction.
@@ -227,8 +235,7 @@ export class SessionHost {
   }
 
   async steer(cmd: RunnerCommandOf<"session.steer">): Promise<void> {
-    const hosted = this.get(cmd.sessionId);
-    if (cmd.requireLiveWorker) this.assertLiveWorker(hosted);
+    const hosted = this.get(cmd.sessionId, cmd.requireLiveWorker);
     const { session } = hosted;
     if (!session.steer) throw new CommandError("unsupported", "This provider cannot steer turns");
     // A compaction has no conversation turn to fold a message into (Codex refuses outright).
@@ -352,8 +359,9 @@ export class SessionHost {
     }
   }
 
-  private get(sessionId: string): Hosted {
+  private get(sessionId: string, requireLiveWorker?: boolean): Hosted {
     const hosted = this.sessions.get(sessionId);
+    if (requireLiveWorker) this.assertLiveWorker(hosted);
     if (!hosted) throw new CommandError("unknown_session", `Session ${sessionId} is not running`);
     return hosted;
   }
@@ -367,8 +375,8 @@ export class SessionHost {
     );
   }
 
-  private assertLiveWorker(hosted: Hosted): void {
-    if (!this.hasLiveWorker(hosted)) {
+  private assertLiveWorker(hosted: Hosted | undefined): void {
+    if (!hosted || !this.hasLiveWorker(hosted)) {
       throw new CommandError(
         "af_no_live_worker",
         "Cannot send queued message: af session has no live worker",
@@ -410,11 +418,13 @@ export class SessionHost {
         this.emit({ kind: "agent", sessionId, event });
       }
       await hosted.checkpointChain;
+      const processExit = hosted.session.processExit;
       this.emit({
         kind: "session.process",
         sessionId,
         state: "exited",
-        exitCode: 0,
+        exitCode: processExit ? processExit.exitCode : 0,
+        ...(processExit ? { error: processExit.error } : {}),
         reason: hosted.closeReason ?? "ended",
         ...(hosted.closeReason === "runner_exit"
           ? { interruptedTurn: hosted.turnCutOff || hosted.drainInterrupted }

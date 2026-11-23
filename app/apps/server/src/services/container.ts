@@ -5,6 +5,7 @@ import { createImageEngineRegistry, type ImageEngineRegistry } from "@codeden/pr
 import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-guard";
 import type { ProjectionDb } from "../af/projection-db";
 import type { AfInvokerLike } from "../af/routes-table";
+import { createAfRuntime } from "../af/runtime";
 import {
   type AfdeskFlagOverrides,
   type AfdeskFlags,
@@ -144,6 +145,10 @@ export interface ServicesOptions {
   afLegacyGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   afInvoker?: AfInvokerLike;
+  afRuntime?: Pick<
+    Parameters<typeof createAfRuntime>[0],
+    "db" | "invoker" | "isProjectionReady" | "onBackoffChanged"
+  >;
   log?: (message: string) => void;
 }
 
@@ -157,6 +162,7 @@ export interface AppServices {
   afLegacyGuard?: AfLegacyRouteGuard;
   projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   afInvoker?: AfInvokerLike;
+  afRuntime?: ReturnType<typeof createAfRuntime>;
   /** The home runner (global work). Session work goes through `runners.forSession`. */
   runner: RunnerPort;
   /** Which runner serves each session. */
@@ -494,6 +500,16 @@ export function createServices(opts: ServicesOptions): AppServices {
     afLegacyGuard: opts.afLegacyGuard,
     projectionDb: opts.projectionDb,
     afInvoker: opts.afInvoker,
+    afRuntime: opts.afRuntime
+      ? createAfRuntime({
+          ...opts.afRuntime,
+          runner: opts.runner,
+          tokens: mcpTokens,
+          launcher,
+          repo: sessionRepo,
+          log: opts.log,
+        })
+      : undefined,
     runner: opts.runner,
     runners,
     sandboxes,

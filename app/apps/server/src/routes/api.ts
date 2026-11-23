@@ -392,7 +392,9 @@ function buildSnapshot(
     projects: projects.active ? projects.list() : s.projects.list(),
     sessions: snapshotSessions(s.db).map(projects.publicSession),
     archivedSessionCounts: mappedArchivedCounts,
-    inbox: listMergedInbox(s, { status: "open" }, () => projectionDb),
+    inbox: listMergedInbox(s, { status: "open" }, () => projectionDb, {
+      attachLoop: s.afRuntime?.attachLoop,
+    }),
     automations: isAfdeskFeatureEnabled(s.flags, "automations")
       ? s.db.select().from(automations).all().map(rowToAutomation)
       : [],
@@ -415,7 +417,9 @@ function buildActivity(s: AppServices, projectionDb?: ProjectionDb | null): Acti
     .from(sessions)
     .where(inArray(sessions.status, ["starting", "running", "waiting"]))
     .all() as Array<{ status: Session["status"] }>;
-  const mergedCounts = getMergedInboxCounts(s, () => projectionDb);
+  const mergedCounts = getMergedInboxCounts(s, () => projectionDb, {
+    attachLoop: s.afRuntime?.attachLoop,
+  });
   const open = Array.from({ length: mergedCounts.open }, () => ({
     status: "open" as const,
   }));

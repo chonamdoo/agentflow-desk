@@ -184,6 +184,31 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
     expect(host.isAfSession("s-af-crash")).toBe(true);
   });
 
+  it("releases an af session when sending its first turn fails", async () => {
+    const provider = new FakeProvider();
+    const sessionId = "s-af-start-rejected";
+    const sessionOptions = options(sessionId, join(baseDir, "status-start-rejected.json"));
+    const worker = await provider.openSession(sessionOptions);
+    vi.spyOn(worker, "send").mockRejectedValue(new Error("turn start rejected"));
+    vi.spyOn(provider, "openSession").mockResolvedValue(worker);
+    const { host } = hostWith(provider);
+
+    try {
+      await expect(
+        host.start({
+          name: "session.start",
+          sessionId,
+          providerId: "fake",
+          options: sessionOptions,
+          input: { text: "Run af status", attachments: [] },
+        }),
+      ).rejects.toThrow("turn start rejected");
+      expect(host.list()).toEqual([]);
+    } finally {
+      await host.closeAll();
+    }
+  });
+
   it("disable proof: a regular session crash is still reported as crashed", async () => {
     const { host, events } = hostWith(new CrashingProvider());
     await host.start({
@@ -263,7 +288,7 @@ describe("SessionHost afScope integration and leaf cleanup", () => {
       expect(host.list().map((session) => session.sessionId)).toEqual(["worker", "reviewer"]);
       expect(host.list().some((session) => session.liveWorker)).toBe(false);
 
-      for (const sessionId of ["worker", "reviewer"]) {
+      for (const sessionId of ["worker", "reviewer", "exited-worker"]) {
         await expect(
           host.send({ name: "session.send", sessionId, input, requireLiveWorker: true }),
         ).rejects.toMatchObject({ code: "af_no_live_worker" });

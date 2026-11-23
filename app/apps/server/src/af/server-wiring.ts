@@ -5,6 +5,7 @@ import type { StartServerOptions } from "../server-types";
 import { errorMessage } from "../services/errors";
 import type { afProjectView } from "../services/projects/af-projects";
 import type { RegisteredGithubDisplay } from "../services/projects/detect";
+import type { AfAttachLoop } from "./attach-loop";
 import { createContainmentReader } from "./containment";
 import { createAfInvoker } from "./invoke";
 import { canonicalPath, createAfLegacyRouteGuard } from "./legacy-guard";
@@ -33,7 +34,7 @@ async function resolveHostId(homeDir: string, invoke: AfInvokeFn): Promise<strin
 
 type AfServerOptions = Pick<
   StartServerOptions,
-  "afInvoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode"
+  "afInvoker" | "projectionDb" | "afLegacyGuard" | "hostId" | "testMode" | "userHome"
 >;
 
 interface AfServerCallbacks {
@@ -42,6 +43,7 @@ interface AfServerCallbacks {
   detectRegisteredGithub: (path: string) => Promise<RegisteredGithubDisplay | undefined>;
   onProjectionUpdated: () => void;
   workerIsActive: (session: Session) => Promise<boolean>;
+  getAttachLoop?: () => AfAttachLoop | undefined;
 }
 
 function openProjection(
@@ -90,11 +92,12 @@ function githubDisplayRefresh(projection: ProjectionDb, callbacks: AfServerCallb
 }
 
 export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfServerCallbacks) {
-  const scopedInvoker = createAfInvoker({ home });
+  const scopedInvoker = createAfInvoker({ home, userHome: opts.userHome });
   const afInvoker: AfInvokerLike = opts.afInvoker ?? scopedInvoker;
   const invoke: AfInvokeFn =
     typeof afInvoker === "function" ? afInvoker : (call) => afInvoker.af(call);
   const projectionDb = openProjection(home, opts.projectionDb, callbacks.log);
+  const shutdown = new AbortController();
   const containment = createContainmentReader(invoke);
   const refreshGithubDisplay = projectionDb && githubDisplayRefresh(projectionDb, callbacks);
   const displayJson = (projection: ProjectionDb) =>
@@ -125,7 +128,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
   const projector: Projector | undefined = projectionDb
     ? new Projector({
         db: projectionDb,
-        invoke,
+        invoke: (call) => invoke({ ...call, signal: call.signal ?? shutdown.signal }),
         cwd: home,
         onSnapshot: (snapshot) => {
           const json = JSON.stringify(snapshot);
@@ -170,6 +173,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
           home,
           callbacks.workerIsActive,
           () => projector?.isWorktreeProjectionReady() ?? false,
+          callbacks.getAttachLoop,
         )
       : createAfLegacyRouteGuard({ registeredWorktrees: () => null }));
 
@@ -181,11 +185,13 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
       return resolvedHostId ?? "";
     });
 
+  const resolveStateRoot = () =>
+    typeof afInvoker !== "function" && afInvoker.resolveStateRoot
+      ? afInvoker.resolveStateRoot()
+      : scopedInvoker.resolveStateRoot();
   const getMachineStateRoot = async (): Promise<string | null> => {
     try {
-      return typeof afInvoker !== "function" && afInvoker.resolveStateRoot
-        ? await afInvoker.resolveStateRoot()
-        : await scopedInvoker.resolveStateRoot();
+      return await resolveStateRoot();
     } catch (error) {
       callbacks.log(`Failed to resolve machine state root: ${errorMessage(error)}`);
       return null;
@@ -196,6 +202,7 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
 
   return {
     afInvoker,
+    attachInvoker: { af: invoke, resolveStateRoot },
     projectionDb,
     projector,
     afGuard,
@@ -208,11 +215,14 @@ export function wireAfServer(opts: AfServerOptions, home: string, callbacks: AfS
     start() {
       if (projectionDb) callbacks.projectView(projectionDb).migrateLegacyLinks();
       void getMachineStateRoot();
-      void projector?.start();
+      return projector?.start();
     },
     stop() {
       projector?.stop();
+      shutdown.abort();
       containment.cancel();
+    },
+    close() {
       if (!opts.projectionDb) projectionDb?.close();
     },
     getProjectionSnapshot: () =>

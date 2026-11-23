@@ -61,6 +61,7 @@ export { codexEffort };
  */
 export class CodexSession implements ProviderSession {
   readonly events = new AsyncQueue<AgentEvent>();
+  processExit: ProviderSession["processExit"];
   private readonly mapper: CodexEventMapper;
   private readonly broker: ApprovalBroker;
   private rpc: CodexRpc | undefined;
@@ -134,7 +135,6 @@ export class CodexSession implements ProviderSession {
   }
 
   async send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void> {
-    if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
     const liveRpc = options?.requireLiveWorker ? this.liveWorkerRpc() : undefined;
     if (options?.requireLiveWorker && !liveRpc) {
       throw new ProviderSessionError(
@@ -142,6 +142,7 @@ export class CodexSession implements ProviderSession {
         "Cannot send queued message: af session has no live worker",
       );
     }
+    if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
     if (this.turnPending || this.mapper.currentTurnId) {
       throw new ProviderSessionError("turn_running", "A turn is already running");
     }
@@ -493,18 +494,23 @@ export class CodexSession implements ProviderSession {
         message: `Scope execution refused: ${scopeStatus.code ?? "scope_refused"}`,
       });
       this.turnPending = false;
+      void this.close();
       return;
     }
-    // Sub-agents ran in the same process: their turns end with it.
-    this.mapper.endAll({
-      type: "failed",
+    const error = {
       code: "provider_exited",
-      // The next message starts app-server again and resumes the thread.
-      kind: "transient",
+      kind: "transient" as const,
       message: `codex app-server exited (code ${code ?? "unknown"})`,
       ...(stderr ? { detail: stderr.slice(-2000) } : {}),
-    });
+    };
+    // Sub-agents ran in the same process: their turns end with it.
+    this.mapper.endAll({ type: "failed", ...error });
     this.turnPending = false;
+    if (this.opts.afScope) {
+      this.processExit = { exitCode: code, error };
+      void this.close();
+      return;
+    }
     this.archiveAfterExit(exited);
   }
 

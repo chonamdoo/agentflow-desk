@@ -72,6 +72,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (stream.kind === "pty.output") terminals.onStream(stream);
       else browserBridge.onStream(stream);
     },
+    onHomeProcessEvent: (event, ts) => {
+      services.afRuntime?.attachLoop.handleProcessEvent(event, Date.parse(ts));
+    },
     onReady: (runnerId) => {
       services.checksLoop.onRunnerReady();
       void services.recovery.onRunnerReady(runnerId);
@@ -123,6 +126,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       ),
     onProjectionUpdated: () => hub.broadcastResync("projection_updated"),
     workerIsActive: (session) => runnerHasLiveAfWorker(runners.forSession(session.id), session.id),
+    getAttachLoop: () => services.afRuntime?.attachLoop,
   });
   const { afInvoker, projectionDb, projector, afGuard } = af;
 
@@ -158,9 +162,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     afLegacyGuard: afGuard,
     projectionDb: projectionDb ?? undefined,
     afInvoker,
+    afRuntime:
+      opts.runner !== false && projectionDb
+        ? {
+            db: projectionDb,
+            invoker: af.attachInvoker,
+            isProjectionReady: () => af.projectionStatus() === "ready",
+            onBackoffChanged: () => hub.broadcastResync("projection_updated"),
+          }
+        : undefined,
     log,
   });
-  af.start();
+  const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
   void services.images.refresh();
   services.lifecycle.start();
@@ -330,11 +343,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     else started.catch((error: unknown) => log(`runner: ${String(error)}`));
   }
 
+  void services.afRuntime?.start(afStarted);
+
   // Sessions in containers from before this start continue there, through new links.
   if (isAfdeskFeatureEnabled(flags, "dockerBackend")) void sandboxes.reattach();
 
   async function close(closeOpts: { stopRunner?: boolean } = {}): Promise<void> {
     closing ??= (async () => {
+      const afStopped = services.afRuntime?.stop();
+      af.stop();
       services.lifecycle.stop();
       services.orchestration.stop();
       services.github.stop();
@@ -357,11 +374,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       stopUpdateEvents();
       stopTerminalEvents();
       await runners.close({ stopHome: closeOpts.stopRunner });
+      await afStopped;
       hub.close();
       wss.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
-      af.stop();
+      af.close();
       database.close();
       rmSync(paths.serverLock, { force: true });
     })();

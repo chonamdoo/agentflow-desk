@@ -83,6 +83,7 @@ function claudeHomes(env: Record<string, string> | undefined): {
  */
 export class ClaudeSession implements ProviderSession {
   readonly events = new AsyncQueue<AgentEvent>();
+  processExit: ProviderSession["processExit"];
   private readonly mapper: ClaudeEventMapper;
   private readonly broker: ApprovalBroker;
   private readonly policy: ClaudePolicy;
@@ -219,7 +220,9 @@ export class ClaudeSession implements ProviderSession {
   }
 
   async send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void> {
-    if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
+    if (this.closed && !options?.requireLiveWorker) {
+      throw new ProviderSessionError("closed", "Session is closed");
+    }
     if (this.mapper.turnId)
       throw new ProviderSessionError("turn_running", "A turn is already running");
     const message = toSdkUserMessage(input);
@@ -483,20 +486,17 @@ export class ClaudeSession implements ProviderSession {
       await this.close();
       return;
     }
-    if (this.mapper.turnId) {
-      const message =
-        failure instanceof Error ? failure.message : "Claude Code exited unexpectedly";
-      this.mapper.endTurn({
-        type: "failed",
-        error: {
-          code: "provider_exited",
-          message,
-          retryable: true,
-          // The next message starts Claude Code again and resumes the conversation.
-          kind: "transient",
-          ...(this.stderrTail ? { detail: this.stderrTail } : {}),
-        },
-      });
+    const error = {
+      code: "provider_exited",
+      message: failure instanceof Error ? failure.message : "Claude Code exited unexpectedly",
+      retryable: !this.opts.afScope,
+      kind: "transient" as const,
+      ...(this.stderrTail ? { detail: this.stderrTail } : {}),
+    };
+    if (this.mapper.turnId) this.mapper.endTurn({ type: "failed", error });
+    if (this.opts.afScope) {
+      this.processExit = { exitCode: null, error };
+      await this.close();
     }
   }
 

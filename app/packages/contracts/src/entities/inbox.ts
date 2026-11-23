@@ -35,6 +35,7 @@ export const InboxItemKind = z.enum([
    * Dismissed: still held, and not asked again.
    */
   "setup_change",
+  "attach_failed",
 ]);
 export type InboxItemKind = z.infer<typeof InboxItemKind>;
 

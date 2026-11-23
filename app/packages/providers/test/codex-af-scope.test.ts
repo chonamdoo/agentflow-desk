@@ -130,6 +130,8 @@ describe("Codex worker under af scope exec", () => {
     await expect(
       session.send({ text: "queued work", attachments: [] }, { requireLiveWorker: true }),
     ).rejects.toMatchObject({ code: "af_no_live_worker" });
+    expect(session.events.isClosed).toBe(true);
+    expect(session.processExit?.error.code).toBe("provider_exited");
     await new Promise((resolve) => setTimeout(resolve, 400));
 
     expect(archived()).toEqual([]);

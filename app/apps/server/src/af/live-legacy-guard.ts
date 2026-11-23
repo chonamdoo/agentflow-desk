@@ -1,6 +1,7 @@
 import type { InboxDismissFilter, Session } from "@codeden/contracts";
 import { ServiceError } from "../services/errors";
 import { sessionWorkdir } from "../services/sessions/workdir";
+import type { AfAttachLoop } from "./attach-loop";
 import { computeAfInboxItems, isAfInboxId } from "./inbox";
 import {
   type AfInboxOriginInfo,
@@ -20,6 +21,7 @@ export function createLiveAfLegacyGuard(
   homeDir: string,
   workerIsHosted: (session: Session) => Promise<boolean> = async () => false,
   worktreesReady = () => projectionDb.isInitialized(),
+  getAttachLoop: () => AfAttachLoop | undefined = () => undefined,
 ): AfLegacyRouteGuard {
   const sessionRun = (session: Session): string | null => {
     const s = session as { af_run?: string | null; afScope?: { run?: string | null } | null };
@@ -85,8 +87,12 @@ export function createLiveAfLegacyGuard(
   });
 
   const afInboxIdsForFilter = (filter: InboxDismissFilter): readonly string[] => {
-    const items = computeAfInboxItems(projectionDb, filter);
-    return items.map((i) => i.id);
+    const items = computeAfInboxItems(projectionDb, filter, {
+      attachLoop: worktreesReady() ? getAttachLoop() : undefined,
+    });
+    return items
+      .filter((item) => !filter.kinds || filter.kinds.includes(item.kind))
+      .map((i) => i.id);
   };
 
   const resolveProjectCwd = (runId: string, session: Session): string => {

@@ -7,6 +7,7 @@ import {
   type ListInboxQuery,
 } from "@codeden/contracts";
 import type { AppServices } from "../services/container";
+import { type AfAttachLoop, getAttachFailedInboxItems } from "./attach-loop";
 import {
   type AfBoardAction,
   type ProjectionCardRecord,
@@ -78,6 +79,7 @@ export interface AfInboxComputeOptions {
   readonly state?: AfInboxState;
   readonly now?: number | (() => number);
   readonly abortThresholdSec?: number;
+  readonly attachLoop?: AfAttachLoop;
 }
 
 export function isAfInboxId(id: string): boolean {
@@ -157,7 +159,9 @@ export function computeAfInboxItems(
   const nowMs = typeof options?.now === "function" ? options.now() : (options?.now ?? Date.now());
   const nowIso = new Date(nowMs).toISOString();
   const cards = db.getCards(query?.projectId);
-  const items: InboxItem[] = [];
+  const items = options?.attachLoop
+    ? getAttachFailedInboxItems(options.attachLoop, db, undefined, nowMs, query)
+    : [];
   const activeAbortingKeys = new Set<string>();
   const activeItemIds = new Set<string>();
 
