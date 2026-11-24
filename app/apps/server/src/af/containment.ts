@@ -5,27 +5,101 @@ import { z } from "zod";
 import type { ProjectionDb } from "./projection-db";
 import type { AfInvokeFn } from "./routes-table";
 
-const DoctorDiagnosticsSchema = z.object({
-  doctor: z.object({
-    scope: z.object({
-      grade: z.string().optional(),
-      containment: z.enum(["landlock", "none"]),
-      root: z.string().nullable().optional(),
-    }),
-    recovery: z.object({ timer: z.boolean() }).optional(),
-    unregistered_scopes: z.array(AfUnregisteredScopeSchema).optional(),
-    unregistered: z.array(AfUnregisteredScopeSchema).optional(),
-  }),
+const CoreUnregisteredLiveScopeSchema = z.object({
+  run: z.string().min(1),
+  scope: z.string().optional(),
+  populated: z.boolean().optional(),
 });
 
-type Containment = z.infer<typeof DoctorDiagnosticsSchema>["doctor"]["scope"]["containment"];
+const DoctorCheckSchema = z.object({
+  id: z.string(),
+  severity: z.string().optional(),
+  subject: z.string().optional(),
+  message: z.string().optional(),
+});
+
+const ContainmentSchema = z.enum(["landlock", "none"]);
+
+const DoctorDiagnosticsSchema = z.object({
+  doctor: z
+    .object({
+      scope: z
+        .object({
+          grade: z.string().optional(),
+          containment: ContainmentSchema.optional(),
+          root: z.string().nullable().optional(),
+        })
+        .optional(),
+      recovery: z.object({ timer: z.boolean() }).optional(),
+      checks: z.array(DoctorCheckSchema).optional(),
+      unregistered_scopes: z.array(AfUnregisteredScopeSchema).optional(),
+      unregistered: z.array(AfUnregisteredScopeSchema).optional(),
+      unregistered_live_scopes: z.array(CoreUnregisteredLiveScopeSchema).optional(),
+    })
+    .optional(),
+  global: z
+    .object({
+      unregistered_scopes: z.array(AfUnregisteredScopeSchema).optional(),
+      unregistered: z.array(AfUnregisteredScopeSchema).optional(),
+      unregistered_live_scopes: z.array(CoreUnregisteredLiveScopeSchema).optional(),
+    })
+    .optional(),
+});
+
+type Containment = z.infer<typeof ContainmentSchema>;
 
 export interface DoctorScopeSnapshot {
   grade?: string;
-  containment: Containment;
+  containment?: Containment;
   root?: string | null;
   timer?: boolean;
   unregistered_scopes?: AfUnregisteredScope[];
+}
+
+const LIVE_SCOPE_MESSAGE_RE = /live scope \(([^)]+)\)/;
+
+function normalizeCoreLiveScope(
+  entry: z.infer<typeof CoreUnregisteredLiveScopeSchema>,
+): AfUnregisteredScope {
+  const leaf = entry.scope && entry.scope.length > 0 ? entry.scope : `run-${entry.run}`;
+  return {
+    leaf,
+    path: null,
+    run: entry.run,
+    supervisor_alive: entry.populated === true,
+  };
+}
+
+function extractCheckUnregisteredScopes(
+  checks: readonly z.infer<typeof DoctorCheckSchema>[] | undefined,
+): AfUnregisteredScope[] {
+  if (!checks) return [];
+  const items: AfUnregisteredScope[] = [];
+  for (const check of checks) {
+    if (check.id !== "scope.unregistered_live_scopes") continue;
+    const run = check.subject?.trim();
+    if (!run) continue;
+    const scopeDir = check.message ? LIVE_SCOPE_MESSAGE_RE.exec(check.message)?.[1]?.trim() : "";
+    const leaf = scopeDir && scopeDir.length > 0 ? scopeDir : `run-${run}`;
+    items.push({
+      leaf,
+      path: null,
+      run,
+      supervisor_alive: true,
+    });
+  }
+  return items;
+}
+
+function dedupeUnregisteredScopes(items: readonly AfUnregisteredScope[]): AfUnregisteredScope[] {
+  const seen = new Set<string>();
+  const out: AfUnregisteredScope[] = [];
+  for (const item of items) {
+    if (seen.has(item.leaf)) continue;
+    seen.add(item.leaf);
+    out.push(item);
+  }
+  return out;
 }
 
 const DOCTOR_TIMEOUT_MS = 5000;
@@ -55,16 +129,25 @@ async function readDoctorDiagnostics(
     }
     const parsed = DoctorDiagnosticsSchema.safeParse(JSON.parse(result.stdout));
     if (!parsed.success) return undefined;
-    const { scope, recovery, unregistered_scopes, unregistered } = parsed.data.doctor;
-    const unregisteredScopes = unregistered_scopes ?? unregistered;
+    const { doctor, global } = parsed.data;
+    if (!doctor && !global) return undefined;
+    const scope = doctor?.scope;
+    const recovery = doctor?.recovery;
+    const unregisteredScopes = dedupeUnregisteredScopes([
+      ...(doctor?.unregistered_scopes ?? []),
+      ...(doctor?.unregistered ?? []),
+      ...(doctor?.unregistered_live_scopes ?? []).map(normalizeCoreLiveScope),
+      ...extractCheckUnregisteredScopes(doctor?.checks),
+      ...(global?.unregistered_scopes ?? []),
+      ...(global?.unregistered ?? []),
+      ...(global?.unregistered_live_scopes ?? []).map(normalizeCoreLiveScope),
+    ]);
     return {
-      ...(scope.grade !== undefined ? { grade: scope.grade } : {}),
-      containment: scope.containment,
-      ...(scope.root !== undefined ? { root: scope.root } : {}),
+      ...(scope?.grade !== undefined ? { grade: scope.grade } : {}),
+      ...(scope?.containment !== undefined ? { containment: scope.containment } : {}),
+      ...(scope?.root !== undefined ? { root: scope.root } : {}),
       ...(recovery?.timer !== undefined ? { timer: recovery.timer } : {}),
-      ...(unregisteredScopes && unregisteredScopes.length > 0
-        ? { unregistered_scopes: unregisteredScopes }
-        : {}),
+      ...(unregisteredScopes.length > 0 ? { unregistered_scopes: unregisteredScopes } : {}),
     };
   } catch {
     return undefined;

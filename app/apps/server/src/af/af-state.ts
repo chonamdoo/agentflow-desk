@@ -35,7 +35,23 @@ function parseUnregisteredScopes(raw: unknown): AfUnregisteredScope[] {
   const items: AfUnregisteredScope[] = [];
   for (const entry of raw) {
     const parsed = AfUnregisteredScopeSchema.safeParse(entry);
-    if (parsed.success) items.push(parsed.data);
+    if (parsed.success) {
+      items.push(parsed.data);
+      continue;
+    }
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const rec = entry as { run?: unknown; scope?: unknown; populated?: unknown };
+      if (typeof rec.run === "string" && rec.run.length > 0) {
+        const leaf =
+          typeof rec.scope === "string" && rec.scope.length > 0 ? rec.scope : `run-${rec.run}`;
+        items.push({
+          leaf,
+          path: null,
+          run: rec.run,
+          supervisor_alive: rec.populated === true,
+        });
+      }
+    }
   }
   return items;
 }
@@ -90,7 +106,7 @@ export function buildAfState(
       const parsed = JSON.parse(globalMetaRaw);
       globalHold = parsed?.hold ?? null;
       globalUnregistered = parseUnregisteredScopes(
-        parsed?.unregistered_scopes ?? parsed?.unregistered,
+        parsed?.unregistered_scopes ?? parsed?.unregistered ?? parsed?.unregistered_live_scopes,
       );
     } catch (err) {
       log?.(`Failed to parse global_json: ${err instanceof Error ? err.message : String(err)}`);
@@ -105,10 +121,15 @@ export function buildAfState(
   const resolvedContainment = containment ?? doctorScope?.containment;
   const doctorRecovery =
     doctorScope?.timer !== undefined ? { timer: doctorScope.timer } : undefined;
-  const doctorTopScope = doctorScope
+  const hasDoctorScopeFields =
+    doctorScope !== undefined &&
+    (doctorScope.grade !== undefined ||
+      doctorScope.containment !== undefined ||
+      doctorScope.root !== undefined);
+  const doctorTopScope = hasDoctorScopeFields
     ? {
         ...(doctorScope.grade !== undefined ? { grade: doctorScope.grade } : {}),
-        containment: doctorScope.containment,
+        ...(doctorScope.containment !== undefined ? { containment: doctorScope.containment } : {}),
         ...(doctorScope.root !== undefined ? { root: doctorScope.root } : {}),
       }
     : resolvedContainment !== undefined

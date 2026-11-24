@@ -492,6 +492,26 @@ describe("M5 C27 installed-bundle conformance (release vs test variants)", () =>
       }).ok,
     ).toBe(false);
 
+    const warnDoctorBin = join(wsRoot, "afx-warn-doctor");
+    const warnSha = "b".repeat(64);
+    const warnSums = join(wsRoot, "SHA256SUMS.warn");
+    writeFileSync(warnSums, `${warnSha}  darwin-arm64/af\n`);
+    writeFileSync(
+      warnDoctorBin,
+      `#!/bin/sh\nprintf '{"doctor":{"scope":{"grade":"B"},"self":{"sha256":"${warnSha}"}}}\\n'\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const warnC1 = verifyHooklessCheck1DoctorAndHash({
+      afxPath: warnDoctorBin,
+      sha256SumsPath: warnSums,
+      sha256Key: "darwin-arm64/af",
+      cwd: wsRoot,
+      env: baseEnv,
+    });
+    expect(warnC1.ok, warnC1.reason).toBe(true);
+    expect(warnC1.grade).toBe("B");
+    expect(warnC1.selfSha).toBe(warnSha);
+
     writeFileSync(
       join(stateRoot, "tools.lock.json"),
       JSON.stringify({

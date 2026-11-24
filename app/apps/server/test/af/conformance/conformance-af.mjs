@@ -140,6 +140,27 @@ function projectJsonPath(repoPath) {
   return join(repoAfDir(repoPath), "project.json");
 }
 
+function readGlobalHoldState(stateRoot) {
+  const recs = readJsonl(globalControlPath(stateRoot));
+  let hold = null;
+  let holdGen = 0;
+  for (const r of recs) {
+    if (r.type === "hold.set") {
+      holdGen = typeof r.gen === "number" ? r.gen : holdGen + 1;
+      hold = { gen: holdGen, mode: r.mode, scope: "global", drained: false };
+    } else if (r.type === "hold.drained") {
+      if (hold && r.gen === hold.gen) hold.drained = true;
+    } else if (r.type === "hold.cleared") {
+      hold = null;
+    }
+  }
+  return { hold, lastGen: holdGen };
+}
+
+function readGlobalHold(stateRoot) {
+  return readGlobalHoldState(stateRoot).hold;
+}
+
 function listRegisteredProjects(stateRoot) {
   const recs = readJsonl(globalControlPath(stateRoot));
   const map = new Map();
@@ -180,6 +201,7 @@ function writeKit(repoPath, version = selfVersion, digest = selfSha) {
 
 function computeRepoBoard(repoPath, stateRoot, projectId) {
   const controlRecs = readJsonl(repoControlPath(repoPath));
+  const globalHold = readGlobalHold(stateRoot);
   let hold = null;
   let holdGen = 0;
   const requests = new Map();
@@ -278,7 +300,7 @@ function computeRepoBoard(repoPath, stateRoot, projectId) {
       }
     }
 
-    if (hold && desired === "live") {
+    if ((hold || globalHold) && desired === "live") {
       desired = "held";
       cardState = "PAUSED";
     }
@@ -590,7 +612,7 @@ if (verb === "status") {
       return { id: p.id, path: p.path, kit: board.kit, board };
     });
     process.stdout.write(
-      `${JSON.stringify({ schema: "af-board/1", state_root: stateRoot, projects, global: { hold: null, roles: [] } })}\n`,
+      `${JSON.stringify({ schema: "af-board/1", state_root: stateRoot, projects, global: { hold: readGlobalHold(stateRoot), roles: [] } })}\n`,
     );
     process.exit(0);
   } else if (flags.board) {
@@ -640,7 +662,7 @@ if (verb === "start") {
   ensureRegistered(repo, stateRoot, true);
 
   const boardBefore = computeRepoBoard(repo, stateRoot, id);
-  if (boardBefore.control.hold) {
+  if (boardBefore.control.hold || readGlobalHold(stateRoot)) {
     fail("on_hold", 2);
   }
 
@@ -759,6 +781,50 @@ if (verb === "resume") {
 
 if (verb === "hold") {
   const { flags } = parseArgs(raw.slice(1));
+  if (flags.global) {
+    mkdirSync(stateRoot, { recursive: true });
+    if (flags.clear) {
+      appendJsonl(globalControlPath(stateRoot), {
+        type: "hold.cleared",
+        ...actorForCurrentCall(),
+      });
+      process.stdout.write('{"hold":null}\n');
+      process.exit(0);
+    }
+    const mode = flags.cancel ? "cancel" : "pause";
+    const nextGen = readGlobalHoldState(stateRoot).lastGen + 1;
+    appendJsonl(globalControlPath(stateRoot), {
+      type: "hold.set",
+      gen: nextGen,
+      mode,
+      scope: "global",
+      ...actorForCurrentCall(),
+    });
+    if (mode === "cancel") {
+      for (const proj of listRegisteredProjects(stateRoot)) {
+        const board = computeRepoBoard(proj.path, stateRoot, proj.id);
+        for (const r of board.runs) {
+          if (r.desired !== "aborted" && r.desired !== "done") {
+            appendJsonl(runLedgerPath(proj.path, r.run), {
+              type: "run.aborted",
+              run: r.run,
+              cause: "hold",
+              ...actorForCurrentCall(),
+            });
+          }
+        }
+      }
+    }
+    appendJsonl(globalControlPath(stateRoot), {
+      type: "hold.drained",
+      gen: nextGen,
+      ...actorForCurrentCall(),
+    });
+    process.stdout.write(
+      `${JSON.stringify({ hold: { gen: nextGen, mode, scope: "global", drained: true } })}\n`,
+    );
+    process.exit(0);
+  }
   const repo = resolveTargetRepo(flags, stateRoot);
   if (flags.clear) {
     appendJsonl(repoControlPath(repo), {
