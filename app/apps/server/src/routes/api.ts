@@ -36,6 +36,7 @@ import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { afIncidentsRoutes } from "./af-incidents";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
+import { apiBodyLimitMiddleware } from "./body-limit";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
@@ -165,6 +166,7 @@ export function createApi(ctx: ApiContext) {
   return (
     new Hono()
       .onError((error, c) => errorResponse(error, c, ctx.log))
+      .use("*", apiBodyLimitMiddleware())
       .get("/health", (c) => {
         const body: HealthResponse = {
           ok: true,

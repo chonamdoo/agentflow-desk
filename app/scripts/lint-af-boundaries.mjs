@@ -1,6 +1,34 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+let cachedParseSync = null;
+
+function getAstParseSync() {
+  if (cachedParseSync) return cachedParseSync;
+  const requireFromVitest = createRequire(import.meta.resolve("vitest"));
+  const viteEntry = requireFromVitest.resolve("vite");
+  const requireFromVite = createRequire(viteEntry);
+  const rolldownExp = requireFromVite("rolldown/experimental");
+  if (typeof rolldownExp?.parseSync !== "function") {
+    throw new Error("lint-af-boundaries: rolldown/experimental parseSync unavailable");
+  }
+  cachedParseSync = rolldownExp.parseSync;
+  return cachedParseSync;
+}
+
+function parserFilenameFor(relPosix) {
+  const ext = extname(relPosix).toLowerCase();
+  if (ext === ".tsx" || ext === ".jsx" || ext === ".ts" || ext === ".js") return relPosix;
+  if (ext === ".mts" || ext === ".cts") return `${relPosix}.ts`;
+  return `${relPosix}.js`;
+}
+
+function parseSourceAst(source, relPosix) {
+  return getAstParseSync()(parserFilenameFor(relPosix), source);
+}
 
 const ALLOWED_FILES = new Set(["apps/server/src/af/invoke.ts", "scripts/lint-af-boundaries.mjs"]);
 
@@ -17,9 +45,19 @@ const SKIP_DIRS = new Set([
   "__tests__",
 ]);
 
+const TEST_WALK_SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  ".git",
+  ".turbo",
+  "drizzle",
+  "fixtures",
+]);
+
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".mjs", ".js", ".cjs"]);
 
 const PROCESS_MODULE_SPECIFIER_RE = /^(?:node:)?child_process$|^cross-spawn$|^execa(?:\/.*)?$/;
+const FS_MODULE_SPECIFIER_RE = /^(?:node:)?fs(?:\/promises)?$/;
 
 const NODE_CP_FNS = new Set([
   "spawn",
@@ -56,6 +94,39 @@ const KNOWN_HELPERS = new Set([
   "crossSpawn",
 ]);
 
+const FS_WRITE_FNS = new Set([
+  "writeFile",
+  "writeFileSync",
+  "appendFile",
+  "appendFileSync",
+  "rename",
+  "renameSync",
+  "rm",
+  "rmSync",
+  "unlink",
+  "unlinkSync",
+  "truncate",
+  "truncateSync",
+  "open",
+  "openSync",
+  "createWriteStream",
+]);
+
+const AF_LEDGER_EXACT_TOKENS = new Set([
+  "ledger.jsonl",
+  "control.jsonl",
+  "abort.intent",
+  "tools.lock.json",
+  "run.lock",
+]);
+
+const AF_LEDGER_FRAGMENT_RE =
+  /(?:^|[\\/])\.agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
+
+const TEST_ROOT_NAMES = new Set(["it", "test", "describe", "suite", "context", "specify"]);
+const FOCUSED_TEST_IDENTIFIERS = new Set(["fit", "fdescribe"]);
+const SKIPPED_TEST_IDENTIFIERS = new Set(["xit", "xdescribe", "xtest"]);
+
 const NON_CALL_KEYWORDS = new Set([
   "if",
   "for",
@@ -82,6 +153,16 @@ const STRING_LITERAL_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`
 
 const SHELL_PREFIX_WORDS = new Set(["exec", "command", "env", "nohup", "time", "nice", "sudo"]);
 
+const COMMENT_ISSUE_REF_RE = /#\d+|\b(?:RFC|ADR|SPEC)[-\s]?\d+|https?:\/\/|§\d+/i;
+const COMMENT_BANNER_RE = /^(?:[-=*#~_]{4,}.*|.*[-=*#~_]{4,})$/;
+const COMMENT_TODO_RE = /\b(?:TODO|FIXME|HACK|XXX)\b/i;
+const COMMENT_EXCUSE_RE =
+  /\b(?:do not remove|don't remove|too risky|fine for now|temporary hack|quick hack|workaround for our)\b/i;
+const COMMENT_NARRATING_RE =
+  /^(?:increment|decrement|return (?:the )?(?:result|value)|set (?:the )?\w+ to|initialize (?:the )?\w+|loop (?:over|through)|check if|import |helper function|end of )/i;
+const COMMENT_CODE_RE =
+  /^(?:const|let|var|return|import|export|function|class|if|for|while|switch|try|catch|await)\b.*(?:[=({;]|=>)/;
+
 function shouldCheckFile(relPosix) {
   if (ALLOWED_FILES.has(relPosix)) return false;
   if (
@@ -93,6 +174,20 @@ function shouldCheckFile(relPosix) {
     return false;
   }
   return CHECKED_EXTENSIONS.has(extname(relPosix));
+}
+
+function shouldCheckTestFile(relPosix) {
+  if (relPosix.endsWith(".d.ts") || relPosix.endsWith(".d.mts")) return false;
+  if (!CHECKED_EXTENSIONS.has(extname(relPosix))) return false;
+  return relPosix.includes(".test.") || relPosix.includes(".spec.");
+}
+
+function isAfOwnedCommentChecked(relPosix) {
+  if (relPosix.startsWith("apps/server/src/af/")) return true;
+  if (relPosix === "apps/server/src/routes/body-limit.ts") return true;
+  if (relPosix === "scripts/desk-metrics.mjs") return true;
+  if (relPosix === "scripts/lint-af-boundaries.mjs") return true;
+  return false;
 }
 
 function collectSourceFiles(rootDir, currentDir = rootDir, out = []) {
@@ -107,6 +202,24 @@ function collectSourceFiles(rootDir, currentDir = rootDir, out = []) {
     if (!entry.isFile()) continue;
     const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
     if (shouldCheckFile(relPosix)) {
+      out.push({ fullPath, relPosix });
+    }
+  }
+  return out;
+}
+
+function collectTestFiles(rootDir, currentDir = rootDir, out = []) {
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    const fullPath = join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      if (!TEST_WALK_SKIP_DIRS.has(entry.name)) {
+        collectTestFiles(rootDir, fullPath, out);
+      }
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
+    if (shouldCheckTestFile(relPosix)) {
       out.push({ fullPath, relPosix });
     }
   }
@@ -509,7 +622,8 @@ function isPrecededByMemberOrDecl(text, index) {
 
 function lineNumberAt(text, index) {
   let line = 1;
-  for (let i = 0; i < index; i += 1) {
+  const bound = Math.min(index, text.length);
+  for (let i = 0; i < bound; i += 1) {
     if (text[i] === "\n") line += 1;
   }
   return line;
@@ -539,12 +653,456 @@ function scanRoleWakeViolations(relPosix, stripped, violations) {
   }
 }
 
+function walkEstree(node, visitor, parent = null) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkEstree(item, visitor, parent);
+    return;
+  }
+  if (typeof node.type !== "string") return;
+  visitor(node, parent);
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "start" || key === "end" || key === "loc" || key === "range") continue;
+    if (value && typeof value === "object") {
+      walkEstree(value, visitor, node);
+    }
+  }
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (cur.type === "ChainExpression" ||
+      cur.type === "ParenthesizedExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSTypeAssertion")
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function memberPropertyName(memberNode) {
+  if (memberNode?.type !== "MemberExpression") return null;
+  if (!memberNode.computed && memberNode.property?.type === "Identifier") {
+    return memberNode.property.name;
+  }
+  if (
+    memberNode.computed &&
+    memberNode.property?.type === "Literal" &&
+    typeof memberNode.property.value === "string"
+  ) {
+    return memberNode.property.value;
+  }
+  return null;
+}
+
+function collectStringFragments(rawNode, constBindings, out, depth = 0) {
+  if (!rawNode || depth > 5) return;
+  const node = unwrapExpr(rawNode);
+  if (!node) return;
+  if (node.type === "Literal" && typeof node.value === "string") {
+    out.push(node.value);
+    return;
+  }
+  if (node.type === "TemplateLiteral") {
+    for (const quasi of node.quasis ?? []) {
+      const text = quasi.value?.cooked ?? quasi.value?.raw ?? "";
+      if (text) out.push(text);
+    }
+    for (const expr of node.expressions ?? []) {
+      collectStringFragments(expr, constBindings, out, depth + 1);
+    }
+    return;
+  }
+  if (node.type === "Identifier") {
+    const init = constBindings.get(node.name);
+    if (init) collectStringFragments(init, constBindings, out, depth + 1);
+    return;
+  }
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    collectStringFragments(node.left, constBindings, out, depth + 1);
+    collectStringFragments(node.right, constBindings, out, depth + 1);
+    return;
+  }
+  if (node.type === "CallExpression") {
+    for (const arg of node.arguments ?? []) {
+      collectStringFragments(arg, constBindings, out, depth + 1);
+    }
+  }
+}
+
+function fragmentsReferenceAfLedger(fragments) {
+  for (const raw of fragments) {
+    const normalized = raw.trim().toLowerCase();
+    if (!normalized) continue;
+    if (AF_LEDGER_EXACT_TOKENS.has(normalized)) return true;
+    if (normalized === ".agent-flow") return true;
+    if (AF_LEDGER_FRAGMENT_RE.test(normalized)) return true;
+  }
+  return false;
+}
+
+function isReadOnlyOpenMode(callNode) {
+  const modeArg = unwrapExpr(callNode.arguments?.[1]);
+  if (!modeArg) return false;
+  if (modeArg.type === "Literal" && typeof modeArg.value === "string") {
+    return modeArg.value === "r";
+  }
+  if (
+    modeArg.type === "TemplateLiteral" &&
+    modeArg.expressions.length === 0 &&
+    modeArg.quasis.length === 1
+  ) {
+    return (modeArg.quasis[0]?.value?.cooked ?? "") === "r";
+  }
+  return false;
+}
+
+export function scanDirectAfLedgerWrites(source, relPosix, parsed = null) {
+  const ast = parsed ?? parseSourceAst(source, relPosix);
+  const violations = [];
+  const fsCallables = new Map();
+  const fsNamespaces = new Set();
+  const constBindings = new Map();
+
+  for (const stmt of ast.program.body ?? []) {
+    if (stmt.type !== "ImportDeclaration") continue;
+    if (stmt.importKind === "type") continue;
+    const spec = stmt.source?.value;
+    if (typeof spec !== "string" || !FS_MODULE_SPECIFIER_RE.test(spec)) continue;
+    for (const item of stmt.specifiers ?? []) {
+      if (item.type === "ImportDefaultSpecifier" || item.type === "ImportNamespaceSpecifier") {
+        fsNamespaces.add(item.local.name);
+      } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
+        const imported =
+          item.imported.type === "Identifier" ? item.imported.name : String(item.imported.value);
+        if (FS_WRITE_FNS.has(imported)) {
+          fsCallables.set(item.local.name, imported);
+        }
+      }
+    }
+  }
+
+  walkEstree(ast.program, (node) => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      constBindings.set(node.id.name, node.init);
+      const init = unwrapExpr(node.init);
+      if (
+        init?.type === "CallExpression" &&
+        init.callee?.type === "Identifier" &&
+        init.callee.name === "require" &&
+        init.arguments?.length === 1 &&
+        init.arguments[0]?.type === "Literal" &&
+        typeof init.arguments[0].value === "string" &&
+        FS_MODULE_SPECIFIER_RE.test(init.arguments[0].value)
+      ) {
+        fsNamespaces.add(node.id.name);
+      }
+    }
+  });
+
+  function resolveFsWriteName(rawCallee) {
+    const callee = unwrapExpr(rawCallee);
+    if (!callee) return null;
+    if (callee.type === "Identifier") {
+      return fsCallables.get(callee.name) ?? null;
+    }
+    if (callee.type === "MemberExpression") {
+      const prop = memberPropertyName(callee);
+      if (!prop || !FS_WRITE_FNS.has(prop)) return null;
+      const obj = unwrapExpr(callee.object);
+      if (obj?.type === "Identifier" && fsNamespaces.has(obj.name)) {
+        return `${obj.name}.${prop}`;
+      }
+      if (obj?.type === "MemberExpression" && memberPropertyName(obj) === "promises") {
+        const rootObj = unwrapExpr(obj.object);
+        if (rootObj?.type === "Identifier" && fsNamespaces.has(rootObj.name)) {
+          return `${rootObj.name}.promises.${prop}`;
+        }
+      }
+    }
+    return null;
+  }
+
+  walkEstree(ast.program, (node) => {
+    if (node.type !== "CallExpression") return;
+    const writeName = resolveFsWriteName(node.callee);
+    if (!writeName) return;
+    const baseFn = writeName.split(".").pop() ?? writeName;
+    if ((baseFn === "open" || baseFn === "openSync") && isReadOnlyOpenMode(node)) return;
+    const pathArgs =
+      baseFn === "rename" || baseFn === "renameSync"
+        ? (node.arguments ?? []).slice(0, 2)
+        : (node.arguments ?? []).slice(0, 1);
+    const fragments = [];
+    for (const arg of pathArgs) {
+      collectStringFragments(arg, constBindings, fragments);
+    }
+    if (fragmentsReferenceAfLedger(fragments)) {
+      violations.push({
+        rule: "no-direct-af-ledger-write",
+        file: relPosix,
+        line: lineNumberAt(source, node.start ?? 0),
+        call: writeName,
+      });
+    }
+  });
+
+  return violations;
+}
+
+function collectMemberChain(rawExpr) {
+  const props = [];
+  let cur = unwrapExpr(rawExpr);
+  while (cur?.type === "MemberExpression") {
+    const prop = memberPropertyName(cur);
+    if (!prop) return null;
+    props.unshift({ name: prop, start: cur.start ?? 0 });
+    cur = unwrapExpr(cur.object);
+  }
+  if (cur?.type !== "Identifier") return null;
+  return { root: cur.name, props };
+}
+
+function isStringLiteralExpr(rawNode) {
+  const node = unwrapExpr(rawNode);
+  if (!node) return false;
+  if (node.type === "Literal" && typeof node.value === "string") return true;
+  if (node.type === "TemplateLiteral" && node.expressions.length === 0) return true;
+  return false;
+}
+
+function isNonEmptyStringLiteralExpr(rawNode) {
+  const node = unwrapExpr(rawNode);
+  if (!node) return false;
+  if (node.type === "Literal" && typeof node.value === "string") {
+    return node.value.trim().length > 0;
+  }
+  if (node.type === "TemplateLiteral") {
+    return (node.quasis ?? []).some(
+      (q) => (q.value?.cooked ?? q.value?.raw ?? "").trim().length > 0,
+    );
+  }
+  return false;
+}
+
+function isPlaywrightConditionalReasonedSkip(callNode, chain) {
+  if (chain.root !== "test") return false;
+  if (chain.props.length !== 1 || chain.props[0]?.name !== "skip") return false;
+  const args = callNode.arguments ?? [];
+  if (args.length !== 2) return false;
+  if (isStringLiteralExpr(args[0])) return false;
+  return isNonEmptyStringLiteralExpr(args[1]);
+}
+
+function isAlwaysTruthySkipIf(callNode) {
+  const arg = unwrapExpr(callNode.arguments?.[0]);
+  if (!arg) return true;
+  if (arg.type === "Literal") {
+    return Boolean(arg.value);
+  }
+  if (arg.type === "UnaryExpression" && arg.operator === "!") {
+    const inner = unwrapExpr(arg.argument);
+    if (inner?.type === "Literal") return !inner.value;
+  }
+  return false;
+}
+
+export function scanTestHygieneAst(source, relPosix, parsed = null) {
+  const ast = parsed ?? parseSourceAst(source, relPosix);
+  const violations = [];
+
+  walkEstree(ast.program, (node) => {
+    if (node.type !== "CallExpression") return;
+    const callee = unwrapExpr(node.callee);
+    if (!callee) return;
+
+    if (callee.type === "Identifier") {
+      if (FOCUSED_TEST_IDENTIFIERS.has(callee.name)) {
+        violations.push({
+          rule: "no-focused-test",
+          file: relPosix,
+          line: lineNumberAt(source, node.start ?? 0),
+          call: callee.name,
+        });
+      } else if (SKIPPED_TEST_IDENTIFIERS.has(callee.name)) {
+        violations.push({
+          rule: "no-unreasoned-test-skip",
+          file: relPosix,
+          line: lineNumberAt(source, node.start ?? 0),
+          call: callee.name,
+        });
+      }
+      return;
+    }
+
+    if (callee.type === "MemberExpression") {
+      const chain = collectMemberChain(callee);
+      if (!chain || !TEST_ROOT_NAMES.has(chain.root)) return;
+      for (const prop of chain.props) {
+        if (prop.name === "only") {
+          violations.push({
+            rule: "no-focused-test",
+            file: relPosix,
+            line: lineNumberAt(source, node.start ?? 0),
+            call: `${chain.root}.only`,
+          });
+          return;
+        }
+        if (prop.name === "todo") {
+          violations.push({
+            rule: "no-unreasoned-test-skip",
+            file: relPosix,
+            line: lineNumberAt(source, node.start ?? 0),
+            call: `${chain.root}.todo`,
+          });
+          return;
+        }
+        if (prop.name === "skipIf") {
+          if (isAlwaysTruthySkipIf(node)) {
+            violations.push({
+              rule: "no-unreasoned-test-skip",
+              file: relPosix,
+              line: lineNumberAt(source, node.start ?? 0),
+              call: `${chain.root}.skipIf`,
+            });
+          }
+          return;
+        }
+        if (prop.name === "skip") {
+          if (!isPlaywrightConditionalReasonedSkip(node, chain)) {
+            violations.push({
+              rule: "no-unreasoned-test-skip",
+              file: relPosix,
+              line: lineNumberAt(source, node.start ?? 0),
+              call: `${chain.root}.skip`,
+            });
+          }
+          return;
+        }
+      }
+    }
+  });
+
+  return violations;
+}
+
+function classifyLowValueComment(comment) {
+  const isSingleLine = comment.type === "Line";
+  if (!isSingleLine && comment.value.startsWith("*")) return null;
+  const body = isSingleLine
+    ? comment.value.trim()
+    : comment.value
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\s*\*\s?/, "").trim())
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+
+  if (!body) return "empty-comment";
+  if (/\b(?:SPDX-License-Identifier|Copyright|Licensed under)\b/i.test(body)) return null;
+  if (/^@ts-(?:ignore|nocheck)\b/.test(body)) return "unsafe-ts-suppression";
+  if (/^@ts-expect-error\b/.test(body) && !COMMENT_ISSUE_REF_RE.test(body)) {
+    return "unlinked-ts-expect-error";
+  }
+  if (/^(?:eslint-disable|biome-ignore)\b/.test(body)) {
+    if (!/:\s*\S+/.test(body)) return "unjustified-lint-suppression";
+    return null;
+  }
+  if (COMMENT_BANNER_RE.test(body)) return "section-banner";
+  if (COMMENT_TODO_RE.test(body) && !COMMENT_ISSUE_REF_RE.test(body)) return "unlinked-todo";
+  if (COMMENT_EXCUSE_RE.test(body)) return "constraint-excuse";
+  if (isSingleLine && COMMENT_NARRATING_RE.test(body)) return "narrating-comment";
+  if (isSingleLine && COMMENT_CODE_RE.test(body)) return "commented-out-code";
+  return null;
+}
+
+export function scanLowValueComments(source, relPosix, parsed = null) {
+  const ast = parsed ?? parseSourceAst(source, relPosix);
+  const violations = [];
+  for (const comment of ast.comments ?? []) {
+    const reason = classifyLowValueComment(comment);
+    if (reason) {
+      violations.push({
+        rule: "no-low-value-comments",
+        file: relPosix,
+        line: lineNumberAt(source, comment.start ?? 0),
+        call: reason,
+      });
+    }
+  }
+  return violations;
+}
+
+export function scanDiffLowValueComments(rootDir, baseRef = "HEAD") {
+  const diff = execFileSync("git", ["diff", "--unified=0", baseRef, "--", "."], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const addedLinesByFile = new Map();
+  let currentFile = null;
+  let currentLine = 0;
+
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++ b/")) {
+      currentFile = line.slice(6);
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      currentLine = Number(hunk[1]);
+      continue;
+    }
+    if (!currentFile) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      let set = addedLinesByFile.get(currentFile);
+      if (!set) {
+        set = new Set();
+        addedLinesByFile.set(currentFile, set);
+      }
+      set.add(currentLine);
+      currentLine += 1;
+    } else if (!line.startsWith("-")) {
+      currentLine += 1;
+    }
+  }
+
+  const violations = [];
+  for (const [relFile, lineSet] of addedLinesByFile.entries()) {
+    if (!CHECKED_EXTENSIONS.has(extname(relFile))) continue;
+    const candidate = resolve(rootDir, relFile);
+    let raw;
+    try {
+      raw = readFileSync(candidate, "utf8");
+    } catch {
+      continue;
+    }
+    for (const v of scanLowValueComments(raw, relFile)) {
+      if (lineSet.has(v.line)) {
+        violations.push(v);
+      }
+    }
+  }
+  return violations;
+}
+
 export function scanAfBoundaries(rootDir) {
   const violations = [];
   for (const { fullPath, relPosix } of collectSourceFiles(rootDir)) {
     const raw = readFileSync(fullPath, "utf8");
+    const parsed = parseSourceAst(raw, relPosix);
     const stripped = stripCommentsPreservingStrings(raw);
     scanRoleWakeViolations(relPosix, stripped, violations);
+    violations.push(...scanDirectAfLedgerWrites(raw, relPosix, parsed));
+    if (isAfOwnedCommentChecked(relPosix)) {
+      violations.push(...scanLowValueComments(raw, relPosix, parsed));
+    }
+
     const bindings = collectTrackedBindings(stripped);
     const seenOffsets = new Set();
 
@@ -606,15 +1164,37 @@ export function scanAfBoundaries(rootDir) {
       record(idx, expr, openIdx);
     }
   }
+
+  for (const { fullPath, relPosix } of collectTestFiles(rootDir)) {
+    const raw = readFileSync(fullPath, "utf8");
+    violations.push(...scanTestHygieneAst(raw, relPosix));
+  }
+
   return violations;
 }
 
-function parseRootArg(argv) {
-  const idx = argv.indexOf("--root");
-  if (idx !== -1 && argv[idx + 1]) {
-    return resolve(argv[idx + 1]);
-  }
-  return fileURLToPath(new URL("..", import.meta.url));
+function parseCliArgs(argv) {
+  const rootIdx = argv.indexOf("--root");
+  const rootDir =
+    rootIdx !== -1 && argv[rootIdx + 1]
+      ? resolve(argv[rootIdx + 1])
+      : fileURLToPath(new URL("..", import.meta.url));
+  const diffIdx = argv.indexOf("--check-diff-comments");
+  const checkDiffComments = diffIdx !== -1;
+  const baseRef =
+    diffIdx !== -1 && argv[diffIdx + 1] && !argv[diffIdx + 1].startsWith("-")
+      ? argv[diffIdx + 1]
+      : "HEAD";
+  return { rootDir, checkDiffComments, baseRef };
+}
+
+function formatViolationKind(rule) {
+  if (rule === "no-role-input-outside-wake") return "role input outside wake.ts";
+  if (rule === "no-direct-af-ledger-write") return "direct .agent-flow ledger/control write";
+  if (rule === "no-focused-test") return "focused test (.only/fit/fdescribe)";
+  if (rule === "no-unreasoned-test-skip") return "skipped or todo test";
+  if (rule === "no-low-value-comments") return "ADR-0001 low-value comment";
+  return "af/afx invocation";
 }
 
 function isCliEntrypoint() {
@@ -628,19 +1208,19 @@ function isCliEntrypoint() {
 }
 
 if (isCliEntrypoint()) {
-  const targetRoot = parseRootArg(process.argv.slice(2));
-  if (!statSync(targetRoot).isDirectory()) {
-    console.error(`no-af-outside-invoker: target is not a directory: ${targetRoot}`);
+  const { rootDir, checkDiffComments, baseRef } = parseCliArgs(process.argv.slice(2));
+  if (!statSync(rootDir).isDirectory()) {
+    console.error(`lint-af-boundaries: target is not a directory: ${rootDir}`);
     process.exit(1);
   }
-  const violations = scanAfBoundaries(targetRoot);
+  const violations = checkDiffComments
+    ? scanDiffLowValueComments(rootDir, baseRef)
+    : scanAfBoundaries(rootDir);
   if (violations.length > 0) {
     for (const v of violations) {
-      const kind =
-        v.rule === "no-role-input-outside-wake"
-          ? "role input outside wake.ts"
-          : "af/afx invocation";
-      console.error(`[${v.rule}] ${v.file}:${v.line} forbidden ${kind} via ${v.call}()`);
+      console.error(
+        `[${v.rule}] ${v.file}:${v.line} forbidden ${formatViolationKind(v.rule)} via ${v.call}`,
+      );
     }
     process.exit(1);
   }

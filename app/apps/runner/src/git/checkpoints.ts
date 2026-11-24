@@ -1,11 +1,10 @@
-import { randomBytes } from "node:crypto";
-import { copyFile, rm, stat, utimes } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DiffFileStat } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { diffTrees, parseNameStatus } from "./diff";
-import { git, gitText } from "./exec";
+import { git, gitOutLine, gitText } from "./exec";
 
 /** Root of all checkpoint refs. */
 export const CHECKPOINT_ROOT = "refs/codeden/checkpoints";
@@ -36,7 +35,7 @@ export interface CheckpointInfo {
 
 /** Repository top level of `cwd`, as a native absolute path. */
 export async function topLevel(cwd: string): Promise<string> {
-  return resolve(await gitText(cwd, ["rev-parse", "--show-toplevel"]));
+  return resolve(await gitOutLine(cwd, ["rev-parse", "--show-toplevel"]));
 }
 
 /**
@@ -64,20 +63,20 @@ async function copyIndex(realIndex: string, tmp: string): Promise<void> {
  */
 export async function snapshotTree(cwd: string, sessionId?: string): Promise<string> {
   const top = await topLevel(cwd);
-  const realIndex = await gitText(
+  const realIndex = await gitOutLine(
     top,
     ["rev-parse", "--path-format=absolute", "--git-path", "index"],
     { sessionId },
   );
-  const tmp = join(tmpdir(), `codeden-index-${randomBytes(8).toString("hex")}`);
+  const tmpDir = await mkdtemp(join(tmpdir(), "codeden-index-"));
+  const tmp = join(tmpDir, "index");
   try {
     await copyIndex(realIndex, tmp);
-    const env = { GIT_INDEX_FILE: tmp };
+    const env = { GIT_INDEX_FILE: tmp, TMPDIR: tmpDir };
     await git(top, ["add", "-A", "--", "."], { env, timeoutMs: 10 * 60_000, sessionId });
     return await gitText(top, ["write-tree"], { env, sessionId });
   } finally {
-    await rm(tmp, { force: true });
-    await rm(`${tmp}.lock`, { force: true });
+    await rm(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -205,9 +204,10 @@ export async function restoreFiles(
 
   for (const path of deleted) await rm(join(top, path), { force: true });
   if (restored.length > 0) {
-    const tmp = join(tmpdir(), `codeden-index-${randomBytes(8).toString("hex")}`);
+    const tmpDir = await mkdtemp(join(tmpdir(), "codeden-index-"));
+    const tmp = join(tmpDir, "index");
     try {
-      const env = { GIT_INDEX_FILE: tmp };
+      const env = { GIT_INDEX_FILE: tmp, TMPDIR: tmpDir };
       await git(top, ["read-tree", commit], { env, sessionId });
       await git(top, ["checkout-index", "-f", "-z", "--stdin"], {
         env,
@@ -215,7 +215,7 @@ export async function restoreFiles(
         sessionId,
       });
     } finally {
-      await rm(tmp, { force: true });
+      await rm(tmpDir, { recursive: true, force: true });
     }
   }
   return { restored, deleted };

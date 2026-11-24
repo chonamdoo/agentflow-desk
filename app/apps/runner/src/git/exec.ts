@@ -121,6 +121,10 @@ export async function gitText(cwd: string, args: string[], opts?: GitOptions): P
   return (await git(cwd, args, opts)).stdout.toString("utf8").trim();
 }
 
+export async function gitOutLine(cwd: string, args: string[], opts?: GitOptions): Promise<string> {
+  return (await git(cwd, args, opts)).stdout.toString("utf8").replace(/[\r\n]+$/, "");
+}
+
 /** `git ...` returning true on exit 0, false on any failure. */
 export async function gitOk(cwd: string, args: string[]): Promise<boolean> {
   try {
