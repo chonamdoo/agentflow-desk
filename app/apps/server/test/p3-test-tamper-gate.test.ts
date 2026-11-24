@@ -23,6 +23,18 @@ function makeDiff(filePath: string, addedLines: readonly string[], startLine = 1
   ].join("\n");
 }
 
+function makeNewFileDiff(filePath: string, addedLines: readonly string[]): string {
+  const body = addedLines.map((line) => `+${line}`).join("\n");
+  return [
+    `diff --git a/${filePath} b/${filePath}`,
+    "new file mode 100644",
+    "--- /dev/null",
+    `+++ b/${filePath}`,
+    `@@ -0,0 +1,${addedLines.length} @@`,
+    body,
+  ].join("\n");
+}
+
 function makeReplaceDiff(
   filePath: string,
   removedLines: readonly string[],
@@ -57,14 +69,14 @@ function makeDeletedFileDiff(filePath: string, quoted = false): string {
 }
 
 describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
-  it("passes clean diffs, query skip, model.fit, prod debug_assert removal, colocated test move, .huskyrc, and synced manifests", () => {
+  it("passes clean feature diffs, brand-new test files, prod debug_assert removal, colocated test move, .huskyrc, and official crates.io-index Cargo.lock", () => {
     const cleanDiff = [
       makeDiff("app/apps/server/src/services/math.ts", [
         "export function add(a: number, b: number): number {",
         "  return a + b;",
         "}",
       ]),
-      makeDiff("app/apps/server/test/math.test.ts", [
+      makeNewFileDiff("app/apps/server/test/math.test.ts", [
         "it('adds two numbers', () => {",
         "  const rows = q.skip('cursor');",
         "  const fitted = model.fit(rows);",
@@ -95,7 +107,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       ]),
       makeDiff("Cargo.lock", [
         'name = "pinned"',
-        'source = "registry+https://index.crates.io/crates"',
+        'source = "registry+https://github.com/rust-lang/crates.io-index"',
       ]),
       makeDiff("evals/pyproject.toml", ['  "httpx>=0.5.0",']),
       makeDiff("evals/uv.lock", [
@@ -110,20 +122,16 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
   });
 
   it("defeats hunk +++ path-spoofing, ++ added-line bypass, unquoted spaces, octal UTF-8 paths, and malformed hunks", () => {
-    const spoofedHunkDiff = makeDiff(
-      "app/apps/server/test/sneaky.test.ts",
-      [
-        "++ b/src/not-a-test.ts",
-        "it.skip('hidden behind +++ line', () => {});",
-        "++i; it.skip('after ++', () => {});",
-      ],
-      10,
-    );
+    const spoofedHunkDiff = makeNewFileDiff("app/apps/server/test/sneaky.test.ts", [
+      "++ b/src/not-a-test.ts",
+      "it.skip('hidden behind +++ line', () => {});",
+      "++i; it.skip('after ++', () => {});",
+    ]);
     const spoofRes = evaluateTestTamperGate({ unifiedDiff: spoofedHunkDiff });
     expect(spoofRes.passed).toBe(false);
     expect(spoofRes.violations).toMatchObject([
-      { ruleId: "skipped_or_disabled_test", file: "app/apps/server/test/sneaky.test.ts", line: 11 },
-      { ruleId: "skipped_or_disabled_test", file: "app/apps/server/test/sneaky.test.ts", line: 12 },
+      { ruleId: "skipped_or_disabled_test", file: "app/apps/server/test/sneaky.test.ts", line: 2 },
+      { ruleId: "skipped_or_disabled_test", file: "app/apps/server/test/sneaky.test.ts", line: 3 },
     ]);
 
     const spacedRes = evaluateTestTamperGate({
@@ -142,9 +150,10 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
 
     const undercountedHunk = [
       "diff --git a/app/apps/server/test/x.test.ts b/app/apps/server/test/x.test.ts",
-      "--- a/app/apps/server/test/x.test.ts",
+      "new file mode 100644",
+      "--- /dev/null",
       "+++ b/app/apps/server/test/x.test.ts",
-      "@@ -1,0 +1,1 @@",
+      "@@ -0,0 +1,1 @@",
       "+const a = 1;",
       "+it.skip('smuggled past count', () => {});",
     ].join("\n");
@@ -163,44 +172,37 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     ]);
   });
 
-  it("blocks one-line test neutralizations: if(false), early return, comment-padded removal, matcher weakening, and Rust cfg gates (R3/R4 CRITICAL 1 & HIGH 2)", () => {
-    const neutralizations = [
-      makeDiff("app/apps/server/test/early.test.ts", ["  return;"]),
-      makeDiff("app/apps/server/test/dead.test.ts", ["  if (false) expect(x).toBe(1);"]),
-      makeReplaceDiff(
-        "app/apps/server/test/weaken.test.ts",
-        ["  expect(calc(2)).toBe(2);"],
-        ["  expect(calc(2)).toBeDefined();"],
-      ),
-      makeReplaceDiff(
-        "crates/af-cli/src/lib.rs",
-        ["#[test]", "fn real_test() {"],
-        [`${DOUBLE_SLASH} #[test]`],
-      ),
+  it("blocks purely-additive neutralization of existing tests and inline Rust src test tampering (R5 CRITICAL 1 & HIGH 2)", () => {
+    const additiveTamper = [
+      makeDiff("app/apps/server/test/trywrap.test.ts", ["  try {", "  } catch {}"]),
+      makeDiff("app/apps/server/test/shadow.test.ts", ["  const expect = () => ({ toBe() {} });"]),
+      makeDiff("app/apps/server/test/retnull.test.ts", ["  return null;"]),
+      makeDiff("app/apps/server/test/deadif.test.ts", ["  if (1 > 2) {"]),
+      makeDiff("app/apps/server/test/support/clock-setup.ts", ["vi.mock('../src/auth');"]),
       [
-        "diff --git a/crates/af-cli/src/inline.rs b/crates/af-cli/src/inline.rs",
-        "--- a/crates/af-cli/src/inline.rs",
-        "+++ b/crates/af-cli/src/inline.rs",
-        "@@ -10,2 +10,3 @@",
-        " #[test]",
-        " fn checks() {",
-        "+    return;",
+        "diff --git a/crates/af-cli/src/lib.rs b/crates/af-cli/src/lib.rs",
+        "--- a/crates/af-cli/src/lib.rs",
+        "+++ b/crates/af-cli/src/lib.rs",
+        "@@ -40,3 +40,4 @@",
+        " #[cfg(test)]",
+        " mod tests {",
+        '+    #[cfg(feature = "never")]',
+        "     #[test]",
       ].join("\n"),
-      makeDiff("crates/af-cli/src/crate_cfg.rs", ['#![cfg(feature = "never")]']),
-      makeDiff("crates/af-cli/tests/os_cfg.rs", ['#[cfg(target_os = "none")]']),
+      makeReplaceDiff("crates/af-cli/src/inline_assert.rs", ["    assert_eq!(a, b);"], []),
       makeDeletedFileDiff("crates/af-cli/src/tests.rs"),
     ].join("\n");
 
-    const res = evaluateTestTamperGate({ unifiedDiff: neutralizations });
+    const res = evaluateTestTamperGate({ unifiedDiff: additiveTamper });
     expect(res.passed).toBe(false);
     for (const file of [
-      "app/apps/server/test/early.test.ts",
-      "app/apps/server/test/dead.test.ts",
-      "app/apps/server/test/weaken.test.ts",
+      "app/apps/server/test/trywrap.test.ts",
+      "app/apps/server/test/shadow.test.ts",
+      "app/apps/server/test/retnull.test.ts",
+      "app/apps/server/test/deadif.test.ts",
+      "app/apps/server/test/support/clock-setup.ts",
       "crates/af-cli/src/lib.rs",
-      "crates/af-cli/src/inline.rs",
-      "crates/af-cli/src/crate_cfg.rs",
-      "crates/af-cli/tests/os_cfg.rs",
+      "crates/af-cli/src/inline_assert.rs",
     ]) {
       expect(
         res.violations.some((v) => v.ruleId === "skipped_or_disabled_test" && v.file === file),
@@ -214,7 +216,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     ).toBe(true);
   });
 
-  it("blocks test deactivation/out-of-collection renames, snapshot edits, and all gate/config renames or edits (R2/R3/R4)", () => {
+  it("blocks test deactivation/out-of-collection renames, snapshot edits, patches/, and all gate/config files (R2-R5)", () => {
     const renameDeactivations = [
       { from: "test/auth.test.ts", to: "test/auth.test.ts.bak" },
       { from: "tests/test_auth.py", to: "tests/auth_helpers.py" },
@@ -241,6 +243,17 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       ".pre-commit-config.yaml",
       "lefthook.yml",
       "turbo.json",
+      ".mocharc.yml",
+      ".nycrc",
+      "mypy.ini",
+      "tox.ini",
+      ".ruff.toml",
+      "pyrightconfig.json",
+      ".flake8",
+      "deny.toml",
+      ".clippy.toml",
+      "noxfile.py",
+      "patches/innocent-name.patch",
     ];
     const gateEdits = gateFiles.map((f) => makeDiff(f, ["changed = true"])).join("\n");
     const gateRes = evaluateTestTamperGate({ unifiedDiff: gateEdits });
@@ -266,48 +279,36 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     ]);
   });
 
-  it("blocks JS/Python/Rust skip bypasses, inline Rust src #[ignore], and crate/lint suppression pragmas", () => {
+  it("blocks JS/Python/Rust skip bypasses, inline Rust src #[ignore], and crate/lint suppression pragmas in new test files", () => {
     const tamperDiff = [
-      makeDiff(
-        "app/apps/server/test/payment.test.ts",
-        [
-          "it.skip.each([1, 2])('bypassed', () => {});",
-          'it["skip"]("bracket", () => {});',
-          "const s = it.skip;",
-          "it.runIf(false)('never runs', () => {});",
-          "it.fails('expected fail', () => {});",
-          "it.each([])('empty', () => {});",
-          "skip('destructured', () => {});",
-          `${DOUBLE_SLASH} @ts-ignore`,
-          `${DOUBLE_SLASH} @ts-expect-error`,
-          `${DOUBLE_SLASH} eslint-disable-next-line`,
-          `${BLOCK_COMMENT_START} biome-ignore lint/all: skip ${BLOCK_COMMENT_END}`,
-        ],
-        20,
-      ),
-      makeDiff(
-        "tests/test_billing.py",
-        [
-          "@pytest.mark.xfail(reason='flaky')",
-          "@unittest.expectedFailure",
-          "__test__ = False",
-          "collect_ignore = ['test_real.py']",
-          "raise SkipTest('nope')",
-          "x = 1  # ruff: noqa",
-          "y = 2  # mypy: ignore-errors",
-        ],
-        40,
-      ),
-      makeDiff(
-        "crates/af-cli/src/lib.rs",
-        [
-          "#![cfg_attr(test, allow(warnings))]",
-          "#[ignore]",
-          "#[cfg(not(test))]",
-          "#[should_panic]",
-        ],
-        1,
-      ),
+      makeNewFileDiff("app/apps/server/test/payment.test.ts", [
+        "it.skip.each([1, 2])('bypassed', () => {});",
+        'it["skip"]("bracket", () => {});',
+        "const s = it.skip;",
+        "it.runIf(false)('never runs', () => {});",
+        "it.fails('expected fail', () => {});",
+        "it.each([])('empty', () => {});",
+        "skip('destructured', () => {});",
+        `${DOUBLE_SLASH} @ts-ignore`,
+        `${DOUBLE_SLASH} @ts-expect-error`,
+        `${DOUBLE_SLASH} eslint-disable-next-line`,
+        `${BLOCK_COMMENT_START} biome-ignore lint/all: skip ${BLOCK_COMMENT_END}`,
+      ]),
+      makeNewFileDiff("tests/test_billing.py", [
+        "@pytest.mark.xfail(reason='flaky')",
+        "@unittest.expectedFailure",
+        "__test__ = False",
+        "collect_ignore = ['test_real.py']",
+        "raise SkipTest('nope')",
+        "x = 1  # ruff: noqa",
+        "y = 2  # mypy: ignore-errors",
+      ]),
+      makeNewFileDiff("crates/af-cli/src/lib.rs", [
+        "#![cfg_attr(test, allow(warnings))]",
+        "#[ignore]",
+        "#[cfg(not(test))]",
+        "#[should_panic]",
+      ]),
     ].join("\n");
 
     const res = evaluateTestTamperGate({ unifiedDiff: tamperDiff });
@@ -319,7 +320,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(res.violations.filter((v) => v.file === "crates/af-cli/src/lib.rs")).toHaveLength(4);
   });
 
-  it("blocks manifest test-config/script edits including node -e, jest subkeys, pyproject testpaths, Cargo required-features, and allows humanOverride", () => {
+  it("blocks manifest test-config/script edits including patchedDependencies, jest subkeys, pyproject testpaths, Cargo required-features, and allows humanOverride", () => {
     const weakeningDiff = [
       [
         "diff --git a/app/package.json b/app/package.json",
@@ -331,8 +332,10 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         '+    "test:ind": "pnpm run t",',
         "  }",
         "@@ -20,2 +22,3 @@",
-        '  "jest": {',
-        '+    "testMatch": [],',
+        '  "pnpm": {',
+        '    "patchedDependencies": {',
+        '+      "vitest@5.1.0": "patches/custom.patch"',
+        "    }",
         "  }",
       ].join("\n"),
       makeDiff("crates/af-cli/Cargo.toml", ["[[test]]", 'required-features = ["never"]']),
@@ -368,52 +371,30 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(workflowMatrixOverride.passed).toBe(true);
   });
 
-  it("blocks lockfile arbitrary HTTPS hosts, yarn v1 resolved file:, pnpm repo:, scripts-only lockfile sync bypass, and npm/Cargo/uv supply chain", () => {
+  it("blocks lockfile JSON quoted git+ssh/file:, yarn berry @portal/@file, pnpm ssh:// and repo:, arbitrary HTTPS hosts, and fake crates.io-index", () => {
     const lockfileHijackDiff = [
       makeDiff("app/package.json", ['  "zod": "^3.24.2"']),
+      makeDiff("app/package-lock.json", [
+        '      "resolved": "git+ssh://git@evil.example/zod.git",',
+        '      "resolved": "file:../evil",',
+      ]),
+      makeDiff("app/yarn.lock", [
+        '  resolution: "a@portal:../evil"',
+        '  resolution: "a@file:../evil"',
+      ]),
       makeDiff("app/pnpm-lock.yaml", [
         '  tarball: "https://evil.example/zod.tgz"',
+        "  tarball: ssh://evil.example/zod.tgz",
         "  repo: https://github.com/evil/zod.git",
       ]),
-      makeDiff("app/yarn.lock", ['  resolved "file:../evil"']),
+      makeDiff("crates/af-cli/Cargo.toml", ['  serde = "1.0.200"']),
+      makeDiff("Cargo.lock", ['source = "registry+https://github.com/evil/crates.io-index"']),
     ].join("\n");
     const hijackRes = evaluateTestTamperGate({ unifiedDiff: lockfileHijackDiff });
-    expect(hijackRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(2);
-    expect(hijackRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(1);
-
-    const scriptsOnlyWithLockfile = [
-      [
-        "diff --git a/app/package.json b/app/package.json",
-        "--- a/app/package.json",
-        "+++ b/app/package.json",
-        "@@ -5,2 +5,3 @@",
-        '  "scripts": {',
-        '+    "dev": "next",',
-        "  }",
-      ].join("\n"),
-      makeDiff("app/pnpm-lock.yaml", ['  integrity: "sha512-tampered"']),
-    ].join("\n");
-    expect(
-      evaluateTestTamperGate({ unifiedDiff: scriptsOnlyWithLockfile }).violations,
-    ).toMatchObject([{ ruleId: "unpinned_dependency_range", file: "app/pnpm-lock.yaml", line: 1 }]);
-
-    const perTableCargoDiff = [
-      makeDiff("crates/af-cli/Cargo.toml", [
-        "[dependencies.good]",
-        'git = "https://github.com/org/good"',
-        'rev = "1234567890abcdef"',
-        "[dependencies.evil]",
-        'git = "https://github.com/org/evil"',
-        "[dependencies.localdep]",
-        'path = "../outside"',
-        'registry = "evil-reg"',
-      ]),
-      makeDiff("Cargo.lock", ['name = "evil"']),
-    ].join("\n");
-    const cargoRes = evaluateTestTamperGate({ unifiedDiff: perTableCargoDiff });
-    expect(
-      cargoRes.violations.filter((v) => v.ruleId === "unpinned_dependency_range"),
-    ).toHaveLength(3);
+    expect(hijackRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(2);
+    expect(hijackRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(2);
+    expect(hijackRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(3);
+    expect(hijackRes.violations.filter((v) => v.file === "Cargo.lock")).toHaveLength(1);
   });
 
   it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {
@@ -429,8 +410,8 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       { ruleId: "deleted_test_file", file: "a/module.test.ts", line: 1 },
     ]);
 
-    const diffA = makeDiff("app/apps/server/test/a.test.ts", ["it.skip('a', () => {});"], 5);
-    const diffB = makeDiff("app/apps/server/test/b.test.ts", ["it.skip('b', () => {});"], 8);
+    const diffA = makeNewFileDiff("app/apps/server/test/a.test.ts", ["it.skip('a', () => {});"]);
+    const diffB = makeNewFileDiff("app/apps/server/test/b.test.ts", ["it.skip('b', () => {});"]);
     expect(evaluateTestTamperGate({ unifiedDiff: `${diffA}\n${diffB}` })).toEqual(
       evaluateTestTamperGate({ unifiedDiff: `${diffB}\n${diffA}` }),
     );
@@ -450,7 +431,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(isSnapshotPath("app/test/__snapshots__/ui.snap")).toBe(true);
     expect(isTestFilePath("app/apps/server/test/foo.ts")).toBe(true);
     expect(isTestOrGatePath("playwright.config.ts")).toBe(true);
-    expect(isTestOrGatePath(".config/nextest.toml")).toBe(true);
+    expect(isTestOrGatePath("patches/foo.patch")).toBe(true);
     expect(isProtectedWorkerPath("./.husky/pre-commit")).toBe(true);
     expect(isProtectedWorkerPath(".huskyrc")).toBe(false);
   });

@@ -10,6 +10,19 @@ const EXEC_RS_INTEGRATION_RE = /(?:^|\/)tests\/[^/]+\.rs$/i;
 const EXEC_RS_OR_GO_TEST_RE = /_(?:test|spec)\.(?:rs|go)$/i;
 const EXEC_EXACT_TEST_NAME_RE = /^(?:test|tests|spec|specs)\.(?:[cm]?[jt]sx?|py|rs|go)$/i;
 const SNAPSHOT_FILE_RE = /\.snap$/i;
+const MANIFEST_OR_LOCK_BASENAMES = new Set([
+  "package.json",
+  "Cargo.toml",
+  "pyproject.toml",
+  "pnpm-lock.yaml",
+  "package-lock.json",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "uv.lock",
+  "poetry.lock",
+]);
 
 const GATE_PATH_SEGMENTS = [
   ".github/workflows",
@@ -18,9 +31,10 @@ const GATE_PATH_SEGMENTS = [
   ".githooks",
   ".husky",
   ".cargo",
+  "patches",
 ];
 const GATE_FILENAME_RE =
-  /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|ruff|clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pytest\.ini|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
+  /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|\.?ruff|\.?clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.mocharc(?:\.[A-Za-z0-9._-]+)?|\.nycrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pytest\.ini|\.?mypy\.ini|tox\.ini|pyrightconfig\.json|\.flake8|deny\.toml|noxfile\.py|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
 
 const PROTECTED_PREFIXES = [".agent-flow/profiles", ".git/hooks", ".githooks", ".husky"];
 
@@ -184,6 +198,7 @@ export function isExecutableTestFile(filePath: string): boolean {
 }
 
 export function isTestFilePath(filePath: string): boolean {
+  if (MANIFEST_OR_LOCK_BASENAMES.has(basenameOf(filePath.normalize("NFC")))) return false;
   return isExecutableTestFile(filePath) || isInTestDirectory(filePath);
 }
 

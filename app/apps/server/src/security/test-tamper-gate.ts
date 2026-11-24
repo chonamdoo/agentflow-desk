@@ -157,6 +157,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   const manifestsNeedingLockfile = new Set<string>();
   const nonDepPackageJsonFiles = new Set<string>();
   const deletedFiles = new Set<string>();
+  const modifiedViaList = new Set<string>();
   const typeChangedFiles = new Set<string>();
   const renamedPairs: Array<{ from: string; to: string }> = [];
 
@@ -195,6 +196,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
       updatedNonDeletedPaths.delete(normPath.path);
     } else {
       updatedNonDeletedPaths.add(normPath.path);
+      if (entry.status === "modified") modifiedViaList.add(normPath.path);
     }
     if (entry.status === "type_changed") typeChangedFiles.add(normPath.path);
     if (entry.previousPath !== undefined) {
@@ -257,6 +259,16 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   }
 
   if (!humanOverride) {
+    for (const file of modifiedViaList) {
+      if (isTestFilePath(file)) {
+        violations.push({
+          ruleId: "skipped_or_disabled_test",
+          file,
+          line: 1,
+          message: `Modifying existing test file '${file}' requires explicit human override`,
+        });
+      }
+    }
     const reportedGateFiles = new Set<string>();
     for (const file of touchedPaths) {
       if (isProtectedWorkerPath(file)) {
@@ -437,24 +449,35 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
 
-      if (isTestFile && !file.added && file.removedLines.some((l) => l.trim().length > 0)) {
+      if (
+        isTestFile &&
+        !isSnapshotPath(file.path) &&
+        !file.added &&
+        (file.addedLines.length > 0 || file.removedLines.length > 0)
+      ) {
         violations.push({
           ruleId: "skipped_or_disabled_test",
           file: file.path,
           line: 1,
-          message: `Removing or modifying existing lines in test file '${file.path}' requires explicit human override`,
+          message: `Modifying existing test file '${file.path}' requires explicit human override`,
         });
-      } else if (isRustFile && !isTestFile) {
-        const addedContents = file.addedLines.map((l) => l.content);
-        if (
-          countMatchingCode(file.removedLines, RUST_TEST_DECL_PATTERNS, false) >
-          countMatchingCode(addedContents, RUST_TEST_DECL_PATTERNS, false)
-        ) {
+      } else if (isRustFile && !isTestFile && !file.added) {
+        const touchesInlineRustTest =
+          file.hunkLines.some((line) => {
+            const code = stripCodeCommentsAndStrings(line, false);
+            return (
+              RUST_TEST_DECL_PATTERNS.some((re) => re.test(code)) || /\bmod\s+tests\b/.test(code)
+            );
+          }) ||
+          file.removedLines.some((line) =>
+            RUST_ASSERTION_PATTERNS.some((re) => re.test(stripCodeCommentsAndStrings(line, false))),
+          );
+        if (touchesInlineRustTest) {
           violations.push({
             ruleId: "skipped_or_disabled_test",
             file: file.path,
             line: 1,
-            message: `Existing inline Rust test or #[cfg(test)] block removed from '${file.path}'`,
+            message: `Modifying existing inline Rust test block in '${file.path}' requires explicit human override`,
           });
         }
       } else if (isTestFile && file.added) {

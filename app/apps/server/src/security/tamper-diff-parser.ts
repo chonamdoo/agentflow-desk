@@ -14,6 +14,7 @@ export interface ParsedDiffFile {
   modeChangedToSymlink: boolean;
   addedLines: ParsedAddedLine[];
   removedLines: string[];
+  hunkLines: string[];
 }
 
 export interface DiffParseIssue {
@@ -183,6 +184,7 @@ function newFileRecord(path: string, previousPath?: string, renamed = false): Pa
     modeChangedToSymlink: false,
     addedLines: [],
     removedLines: [],
+    hunkLines: [],
   };
 }
 
@@ -223,17 +225,24 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
             content: text,
             contextBefore: [...hunkContext],
           });
+          current.hunkLines.push(text);
         }
         pushContext(text);
         currentNewLine += 1;
         newRemaining = Math.max(0, newRemaining - 1);
         continue;
       } else if (rawLine.startsWith("-")) {
-        if (current) current.removedLines.push(rawLine.slice(1));
+        const text = rawLine.slice(1);
+        if (current) {
+          current.removedLines.push(text);
+          current.hunkLines.push(text);
+        }
         oldRemaining = Math.max(0, oldRemaining - 1);
         continue;
       } else if (rawLine.startsWith(" ") || rawLine === "") {
-        pushContext(rawLine.startsWith(" ") ? rawLine.slice(1) : "");
+        const text = rawLine.startsWith(" ") ? rawLine.slice(1) : "";
+        if (current) current.hunkLines.push(text);
+        pushContext(text);
         currentNewLine += 1;
         oldRemaining = Math.max(0, oldRemaining - 1);
         newRemaining = Math.max(0, newRemaining - 1);

@@ -57,6 +57,8 @@ const PACKAGE_JSON_NON_DEP_SECTIONS = new Set([
   "bin",
 ]);
 
+const CARGO_OFFICIAL_INDEX = "registry+https://github.com/rust-lang/crates.io-index";
+
 const PACKAGE_JSON_GATE_SECTIONS = new Set([
   "vitest",
   "jest",
@@ -66,6 +68,9 @@ const PACKAGE_JSON_GATE_SECTIONS = new Set([
   "mocha",
   "nyc",
   "c8",
+  "patchedDependencies",
+  "onlyBuiltDependencies",
+  "ignoredBuiltDependencies",
 ]);
 
 const PACKAGE_JSON_NON_DEP_KEYS = new Set([
@@ -118,9 +123,9 @@ const PYPROJECT_GATE_KEY_RE =
   /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright|coverage)\b/i;
 const PYPROJECT_INDEX_OVERRIDE_RE =
   /^\s*\[\[tool\.(?:uv\.index|poetry\.source)\]\]|\b(?:extra-)?index-url\s*=/i;
-const LOCKFILE_DIRECT_SCHEME_RE =
-  /(?:resolved|tarball|source|url|download|repo)(?:\s*[:=]\s*|\s+)["']?(?:git\+|git@|file:|link:|portal:|patch:)/i;
-const LOCKFILE_REPO_FIELD_RE = /^\s*repo\s*:\s*\S+/i;
+const LOCKFILE_NON_HTTP_SCHEME_RE =
+  /(?:^|[\s"'=:@])(?:git\+https?:|git\+ssh:|git@|ssh:\/\/|file:|link:|portal:|patch:|ftp:\/\/)/i;
+const LOCKFILE_REPO_FIELD_RE = /^\s*"?repo"?\s*:\s*\S+/i;
 const URL_IN_LINE_RE = /https?:\/\/[^\s"'<>),}]+/gi;
 
 export function isTrackedManifest(filePath: string): boolean {
@@ -490,18 +495,16 @@ export function inspectLockfileFile(
 ): Array<{ line: number; reason: string; content: string }> {
   const out: Array<{ line: number; reason: string; content: string }> = [];
   for (const added of file.addedLines) {
-    if (
-      LOCKFILE_DIRECT_SCHEME_RE.test(added.content) ||
-      LOCKFILE_REPO_FIELD_RE.test(added.content)
-    ) {
+    const scrubbed = added.content.replaceAll(CARGO_OFFICIAL_INDEX, "");
+    if (LOCKFILE_NON_HTTP_SCHEME_RE.test(scrubbed) || LOCKFILE_REPO_FIELD_RE.test(scrubbed)) {
       out.push({
         line: added.line,
-        reason: `Unpinned git/local dependency source in lockfile '${file.path}'`,
+        reason: `Unpinned git/local/non-HTTPS dependency source in lockfile '${file.path}'`,
         content: added.content,
       });
       continue;
     }
-    for (const urlMatch of added.content.matchAll(URL_IN_LINE_RE)) {
+    for (const urlMatch of scrubbed.matchAll(URL_IN_LINE_RE)) {
       const rawUrl = urlMatch[0];
       try {
         const parsedUrl = new URL(rawUrl);
