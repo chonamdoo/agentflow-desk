@@ -1,51 +1,34 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
-  chmodSync,
-  closeSync,
-  constants,
-  fchmodSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname } from "node:path";
-import { z } from "zod";
+  CHANNEL_ALLOWED_SCOPES,
+  CHANNEL_FORBIDDEN_SCOPES,
+  CHANNEL_PROVIDERS,
+  ChannelGatewayError,
+  type ChannelGatewayStatus,
+  type ChannelProvider,
+  ChannelProviderSchema,
+  type ChannelScope,
+  ChannelScopeSchema,
+  type PairedChannelRecord,
+  PROJECT_ID_RE,
+  type PublicPairedChannelRecord,
+  SENDER_ID_RE,
+} from "./channel-types";
+import { loadPairingRecordsFromDisk, persistPairingRecordsToDisk } from "./pairing-persistence";
 
-export const CHANNEL_PROVIDERS = [
-  "telegram",
-  "whatsapp",
-  "slack",
-  "discord",
-  "matrix",
-  "webhook",
-] as const;
-
-export type ChannelProvider = (typeof CHANNEL_PROVIDERS)[number];
-
-export const CHANNEL_ALLOWED_SCOPES = [
-  "board:read",
-  "request:start",
-  "action:approve",
-  "run:abort",
-] as const;
-
-export type ChannelScope = (typeof CHANNEL_ALLOWED_SCOPES)[number];
-
-export const CHANNEL_FORBIDDEN_SCOPES = [
-  "host:shell",
-  "vault:reveal",
-  "project:config",
-  "local_files:read",
-  "local_files:write",
-  "computer:use",
-  "af:ledger_write",
-  "admin:wildcard",
-] as const;
+export {
+  CHANNEL_ALLOWED_SCOPES,
+  CHANNEL_FORBIDDEN_SCOPES,
+  CHANNEL_PROVIDERS,
+  ChannelGatewayError,
+  type ChannelGatewayStatus,
+  type ChannelProvider,
+  ChannelProviderSchema,
+  type ChannelScope,
+  ChannelScopeSchema,
+  type PairedChannelRecord,
+  type PublicPairedChannelRecord,
+};
 
 const ALLOWED_SCOPE_SET: ReadonlySet<string> = new Set(CHANNEL_ALLOWED_SCOPES);
 const CHANNEL_TOKEN_PREFIX = "cdc_";
@@ -56,30 +39,15 @@ const MAX_PENDING_PAIRINGS = 64;
 const MAX_PENDING_PER_PROVIDER = 16;
 const MAX_PROVIDER_REQUESTS_PER_WINDOW = 20;
 const MAX_CONFIRM_ATTEMPTS = 5;
-const SENDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
-const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const DISPLAY_NAME_FORBIDDEN_CHAR_RE = /[\0\r\n\p{Cc}\p{Cf}]/u;
 const LOCAL_APPROVAL_CAPABILITY_BRAND = Symbol("LocalPairingApprovalCapability");
-
-export type ChannelGatewayStatus = 400 | 401 | 403 | 404 | 409 | 429;
-
-export class ChannelGatewayError extends Error {
-  constructor(
-    readonly status: ChannelGatewayStatus,
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ChannelGatewayError";
-  }
-}
-
-export const ChannelProviderSchema = z.enum(CHANNEL_PROVIDERS);
-export const ChannelScopeSchema = z.enum(CHANNEL_ALLOWED_SCOPES);
 
 export interface LocalPairingApprovalCapability {
   readonly [LOCAL_APPROVAL_CAPABILITY_BRAND]: true;
   readonly source: "local_ui";
+  readonly pairingId: string;
   readonly issuedAt: string;
+  readonly expiresAt: string;
 }
 
 export interface PairingCodeDelivery {
@@ -108,22 +76,6 @@ interface StoredPendingPairing {
   readonly confirmationCodeHash: string;
 }
 
-export interface PairedChannelRecord {
-  readonly id: string;
-  readonly provider: ChannelProvider;
-  readonly senderId: string;
-  readonly displayName: string;
-  readonly provenance: `channel:${ChannelProvider}`;
-  readonly scopes: readonly ChannelScope[];
-  readonly allowedProjects?: readonly string[];
-  readonly tokenHash: string;
-  readonly createdAt: string;
-  readonly expiresAt: string;
-  readonly revokedAt: string | null;
-}
-
-export type PublicPairedChannelRecord = Omit<PairedChannelRecord, "tokenHash">;
-
 export interface RequestPairingInput {
   readonly provider: ChannelProvider;
   readonly senderId: string;
@@ -145,48 +97,6 @@ export interface ChannelPairingStoreOptions {
   readonly filePath?: string;
   readonly now?: () => number;
 }
-
-interface StoredPairingFile {
-  readonly version: 1;
-  readonly records: readonly PairedChannelRecord[];
-}
-
-const FiniteIsoTimestampSchema = z
-  .string()
-  .min(1)
-  .refine((value) => Number.isFinite(Date.parse(value)), {
-    message: "Invalid ISO timestamp",
-  });
-
-const SafeProjectIdSchema = z
-  .string()
-  .regex(PROJECT_ID_RE)
-  .refine((value) => !value.includes(".."), {
-    message: "Project identifier must not contain path traversal segments",
-  });
-
-const StoredRecordSchema = z
-  .object({
-    id: z.string().min(1),
-    provider: ChannelProviderSchema,
-    senderId: z.string().regex(SENDER_ID_RE),
-    displayName: z.string().min(1).max(128),
-    provenance: z.string().startsWith("channel:"),
-    scopes: z.array(ChannelScopeSchema).min(1),
-    allowedProjects: z.array(SafeProjectIdSchema).min(1).optional(),
-    tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
-    createdAt: FiniteIsoTimestampSchema,
-    expiresAt: FiniteIsoTimestampSchema,
-    revokedAt: FiniteIsoTimestampSchema.nullable(),
-  })
-  .refine((item) => item.provenance === `channel:${item.provider}`, {
-    message: "Stored channel provenance does not match provider",
-  });
-
-const StoredFileSchema = z.object({
-  version: z.literal(1),
-  records: z.array(StoredRecordSchema),
-});
 
 export function isAllowedChannelScope(scope: string): scope is ChannelScope {
   return ALLOWED_SCOPE_SET.has(scope);
@@ -311,39 +221,18 @@ export function resolveBoundedTtlMs(
 
 function validateDisplayName(displayName: string): string {
   const trimmed = displayName.trim();
-  if (trimmed.length === 0 || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 128 ||
+    DISPLAY_NAME_FORBIDDEN_CHAR_RE.test(trimmed)
+  ) {
     throw new ChannelGatewayError(
       400,
       "invalid_display_name",
-      "Channel displayName must be a single non-empty line up to 128 characters",
+      "Channel displayName must be a single non-empty printable line up to 128 characters",
     );
   }
   return trimmed;
-}
-
-function tightenDirectoryModeIfOwned(dirPath: string): void {
-  if (typeof process.getuid !== "function") return;
-  try {
-    const info = statSync(dirPath);
-    if (info.uid === process.getuid()) {
-      chmodSync(dirPath, 0o700);
-    }
-  } catch {}
-}
-
-function fsyncDirectoryBestEffort(dirPath: string): void {
-  let dirFd: number | null = null;
-  try {
-    dirFd = openSync(dirPath, constants.O_RDONLY);
-    fsyncSync(dirFd);
-  } catch {
-  } finally {
-    if (dirFd !== null) {
-      try {
-        closeSync(dirFd);
-      } catch {}
-    }
-  }
 }
 
 export class ChannelPairingStore {
@@ -360,15 +249,29 @@ export class ChannelPairingStore {
     this.now = opts.now ?? Date.now;
     this.filePath = opts.filePath;
     if (this.filePath) {
-      this.loadFromDisk(this.filePath);
+      for (const record of loadPairingRecordsFromDisk(this.filePath)) {
+        this.recordsById.set(record.id, record);
+        this.recordsByHash.set(record.tokenHash, record);
+      }
     }
   }
 
-  issueLocalApprovalCapability(): LocalPairingApprovalCapability {
+  issueLocalApprovalCapability(pairingId: string): LocalPairingApprovalCapability {
+    const entry = this.pending.get(pairingId);
+    if (!entry) {
+      throw new ChannelGatewayError(
+        404,
+        "pairing_not_found",
+        "Pending channel pairing request not found",
+      );
+    }
+    const nowMs = this.now();
     const capability: LocalPairingApprovalCapability = Object.freeze({
       [LOCAL_APPROVAL_CAPABILITY_BRAND]: true as const,
       source: "local_ui" as const,
-      issuedAt: new Date(this.now()).toISOString(),
+      pairingId: entry.request.pairingId,
+      issuedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + DEFAULT_PAIRING_TTL_MS).toISOString(),
     });
     this.localCapabilities.add(capability);
     return capability;
@@ -431,18 +334,20 @@ export class ChannelPairingStore {
     readonly token: string;
     readonly record: PairedChannelRecord;
   } {
+    const nowMs = this.now();
     if (
       typeof input.approval !== "object" ||
       input.approval === null ||
-      !this.localCapabilities.has(input.approval)
+      !this.localCapabilities.has(input.approval) ||
+      input.approval.pairingId !== input.pairingId ||
+      isExpiredTimestamp(input.approval.expiresAt, nowMs)
     ) {
       throw new ChannelGatewayError(
         403,
         "local_confirmation_required",
-        "Channel pairing must be confirmed interactively via local Desk UI",
+        "Channel pairing must be confirmed interactively via a valid local Desk UI session",
       );
     }
-    const nowMs = this.now();
     const entry = this.pending.get(input.pairingId);
     if (!entry) {
       throw new ChannelGatewayError(
@@ -455,6 +360,7 @@ export class ChannelPairingStore {
     if (isExpiredTimestamp(request.expiresAt, nowMs)) {
       this.pending.delete(input.pairingId);
       this.pendingFailures.delete(input.pairingId);
+      this.localCapabilities.delete(input.approval);
       throw new ChannelGatewayError(
         409,
         "pairing_expired",
@@ -468,6 +374,7 @@ export class ChannelPairingStore {
       if (failures >= MAX_CONFIRM_ATTEMPTS) {
         this.pending.delete(request.pairingId);
         this.pendingFailures.delete(request.pairingId);
+        this.localCapabilities.delete(input.approval);
         throw new ChannelGatewayError(
           429,
           "pairing_locked",
@@ -524,9 +431,12 @@ export class ChannelPairingStore {
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
       revokedAt: null,
     });
-    this.persistRecordsToDisk([...this.recordsById.values(), record]);
+    if (this.filePath) {
+      persistPairingRecordsToDisk(this.filePath, [...this.recordsById.values(), record]);
+    }
     this.pending.delete(request.pairingId);
     this.pendingFailures.delete(request.pairingId);
+    this.localCapabilities.delete(input.approval);
     this.recordsById.set(record.id, record);
     this.recordsByHash.set(record.tokenHash, record);
     return { token, record };
@@ -536,8 +446,7 @@ export class ChannelPairingStore {
     if (!token?.startsWith(CHANNEL_TOKEN_PREFIX)) return null;
     const digest = hashChannelToken(token);
     const record = this.recordsByHash.get(digest);
-    if (!record) return null;
-    if (record.revokedAt !== null) return null;
+    if (!record || record.revokedAt !== null) return null;
     if (isExpiredTimestamp(record.expiresAt, nowMs)) return null;
     return record;
   }
@@ -582,7 +491,9 @@ export class ChannelPairingStore {
     const nextRecords = [...this.recordsById.values()].map((item) =>
       item.id === id ? updated : item,
     );
-    this.persistRecordsToDisk(nextRecords);
+    if (this.filePath) {
+      persistPairingRecordsToDisk(this.filePath, nextRecords);
+    }
     this.recordsById.set(id, updated);
     this.recordsByHash.set(updated.tokenHash, updated);
     return true;
@@ -613,7 +524,9 @@ export class ChannelPairingStore {
       }
     }
     if (updatedById.size === 0) return 0;
-    this.persistRecordsToDisk(nextRecords);
+    if (this.filePath) {
+      persistPairingRecordsToDisk(this.filePath, nextRecords);
+    }
     for (const updated of updatedById.values()) {
       this.recordsById.set(updated.id, updated);
       this.recordsByHash.set(updated.tokenHash, updated);
@@ -682,64 +595,6 @@ export class ChannelPairingStore {
         this.pending.delete(id);
         this.pendingFailures.delete(id);
       }
-    }
-  }
-
-  private loadFromDisk(path: string): void {
-    let raw: string;
-    try {
-      raw = readFileSync(path, "utf8");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
-    }
-    const parsed = StoredFileSchema.parse(JSON.parse(raw));
-    for (const item of parsed.records) {
-      const record: PairedChannelRecord = Object.freeze({
-        ...item,
-        provenance: `channel:${item.provider}`,
-        scopes: Object.freeze([...item.scopes]),
-        ...(item.allowedProjects
-          ? { allowedProjects: Object.freeze([...item.allowedProjects]) }
-          : {}),
-      });
-      this.recordsById.set(record.id, record);
-      this.recordsByHash.set(record.tokenHash, record);
-    }
-  }
-
-  private persistRecordsToDisk(records: readonly PairedChannelRecord[]): void {
-    if (!this.filePath) return;
-    const parentDir = dirname(this.filePath);
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    tightenDirectoryModeIfOwned(parentDir);
-    const payload: StoredPairingFile = {
-      version: 1,
-      records,
-    };
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(8).toString("hex")}`;
-    const openFlags =
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
-    let fd: number | null = null;
-    try {
-      fd = openSync(tmpPath, openFlags, 0o600);
-      fchmodSync(fd, 0o600);
-      writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = null;
-      renameSync(tmpPath, this.filePath);
-      fsyncDirectoryBestEffort(parentDir);
-    } catch (err) {
-      if (fd !== null) {
-        try {
-          closeSync(fd);
-        } catch {}
-      }
-      try {
-        unlinkSync(tmpPath);
-      } catch {}
-      throw err;
     }
   }
 }

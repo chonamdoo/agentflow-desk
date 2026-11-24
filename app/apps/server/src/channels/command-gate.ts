@@ -89,7 +89,7 @@ const SAFE_ENVELOPE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
 const OPAQUE_ACTION_ID_RE = /^act_[A-Za-z0-9_-]{8,96}$/;
 const SHELL_META_RE = /[;&|`$<>]/;
 const COMMAND_FORBIDDEN_CHAR_RE = /[\r\n\u2028\u2029\p{Cc}\p{Cf}]/u;
-const LEADING_DASH_TOKEN_RE = /^[-\p{Pd}]/u;
+const LEADING_DASH_TOKEN_RE = /^[-\u2212\p{Pd}]/u;
 
 function validateEnvelopeId(value: string, fieldName: string): string {
   const trimmed = value.trim();

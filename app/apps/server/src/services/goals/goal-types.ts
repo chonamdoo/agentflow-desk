@@ -75,15 +75,20 @@ export const CostCallV2SampleSchema = z.object({
 
 export type CostCallV2Sample = z.infer<typeof CostCallV2SampleSchema>;
 
-export const GoalProposedActionSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-  summary: z.string().trim().min(1).max(500),
-  riskCategory: z.enum(GOAL_RISK_CATEGORIES),
-  touchesPaths: z.array(z.string().trim().min(1)).default([]),
-  estimatedCostUsd: z.number().finite().positive(),
-  runId: z.string().trim().min(1).max(128).optional(),
-  afOp: z.enum(["start", "abort-run"]).optional(),
-});
+export const GoalProposedActionSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    summary: z.string().trim().min(1).max(500),
+    riskCategory: z.enum(GOAL_RISK_CATEGORIES),
+    touchesPaths: z.array(z.string().trim().min(1)).default([]),
+    estimatedCostUsd: z.number().finite().positive(),
+    runId: z.string().trim().min(1).max(128).optional(),
+    afOp: z.enum(["start", "abort-run"]).optional(),
+  })
+  .refine((action) => action.afOp !== "abort-run" || Boolean(action.runId), {
+    message: "abort-run action requires an explicit runId",
+    path: ["runId"],
+  });
 
 export type GoalProposedAction = z.infer<typeof GoalProposedActionSchema>;
 

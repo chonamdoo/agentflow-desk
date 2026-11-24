@@ -39,6 +39,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
 
     const dispatched: string[] = [];
     const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
       dispatch: vi.fn(async (action) => {
         dispatched.push(action.id);
         return { accepted: true, runId: `run-${action.id}` };
@@ -145,7 +146,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(microEngine.getSpentCostUsd()).toBe(0.000004);
   });
 
-  it("blocks afOp act, classifies all sensitive/unknown/dispatcher-resolved paths as high risk, keeps evaluateAction pure, and allows approved escalation once", async () => {
+  it("blocks afOp act, classifies all sensitive/infra/absolute/unknown/dispatcher-resolved paths as high risk, binds abort-run to dispatched runs and fingerprint, and allows approved escalation once", async () => {
     expect(() =>
       GoalProposedActionSchema.parse({
         id: "act-forged-approve",
@@ -156,6 +157,17 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
         afOp: "act",
       }),
     ).toThrow();
+
+    expect(() =>
+      GoalProposedActionSchema.parse({
+        id: "act-abort-missing-run",
+        summary: "Abort without runId",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+        afOp: "abort-run",
+      }),
+    ).toThrow(/abort-run action requires an explicit runId/);
 
     expect(() =>
       GoalProposedActionSchema.parse({
@@ -180,6 +192,12 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       { path: "certs/server.key", expectedCategory: "security_boundary" },
       { path: "apps/server/src/afdesk-flags.ts", expectedCategory: "security_boundary" },
       { path: ".agent-flow/ledger.jsonl", expectedCategory: "security_boundary" },
+      { path: ".git/hooks/pre-commit", expectedCategory: "security_boundary" },
+      { path: ".github/workflows/ci.yml", expectedCategory: "security_boundary" },
+      { path: "/Users/x/.zshrc", expectedCategory: "security_boundary" },
+      { path: "/etc/sudoers", expectedCategory: "security_boundary" },
+      { path: "~/.ssh/id_ed25519", expectedCategory: "security_boundary" },
+      { path: "package.json", expectedCategory: "security_boundary" },
       { path: "../outside/file.ts", expectedCategory: "security_boundary" },
       { path: "src/db/schema/users.ts", expectedCategory: "db_migration" },
       { path: "sql/001_init.sql", expectedCategory: "db_migration" },
@@ -190,7 +208,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       const classified = classifyActionRisk({
         id: "act-probe",
         summary: "Minor refactor",
-        riskCategory: "refactor_local",
+        riskCategory: "unit_test",
         touchesPaths: [sample.path],
         estimatedCostUsd: 0.1,
       });
@@ -241,6 +259,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(engine.buildStatusReport().pendingEscalations).toHaveLength(0);
 
     const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
       dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
     };
 
@@ -306,6 +325,85 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(secondUseEscalatesAgain.evaluation.decision).toBe("needs_you");
     expect(secondUseEscalatesAgain.dispatched).toBe(false);
 
+    const abortEngine = new GoalLoopEngine({
+      id: "goal-abort-checks",
+      projectId: "proj-ts",
+      title: "Restrict abort-run to owned runs",
+      kpi: {
+        name: "parity_pct",
+        unit: "%",
+        direction: "maximize",
+        baselineValue: 80,
+        targetValue: 98,
+        tolerance: 0,
+      },
+      budget: { maxCostUsd: 10, warnAtRatio: 0.8, maxIterations: 10 },
+      reportIntervalMinutes: 60,
+    });
+    const startedOwned = await abortEngine.stepAction(
+      {
+        id: "act-own-start",
+        summary: "Start owned benchmark",
+        riskCategory: "benchmark_probe",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.5,
+        afOp: "start",
+      },
+      dispatcher,
+    );
+    expect(startedOwned.dispatched).toBe(true);
+    expect(abortEngine.getReservedCostUsd()).toBe(0.5);
+
+    const foreignAbort = await abortEngine.stepAction(
+      {
+        id: "act-foreign-abort",
+        summary: "Abort unrelated run A",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+        afOp: "abort-run",
+        runId: "run-foreign-A",
+      },
+      dispatcher,
+    );
+    expect(foreignAbort.evaluation.decision).toBe("needs_you");
+    expect(foreignAbort.evaluation.reasonCode).toBe("foreign_run_abort");
+    expect(foreignAbort.dispatched).toBe(false);
+
+    expect(abortEngine.resolveEscalation("act-foreign-abort", "approved")).toBe(true);
+    const swappedRunIdAbort = await abortEngine.stepAction(
+      {
+        id: "act-foreign-abort",
+        summary: "Abort unrelated run A",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+        afOp: "abort-run",
+        runId: "run-foreign-B",
+      },
+      dispatcher,
+    );
+    expect(swappedRunIdAbort.evaluation.decision).toBe("needs_you");
+    expect(swappedRunIdAbort.evaluation.reasonCode).toBe("foreign_run_abort");
+    expect(swappedRunIdAbort.dispatched).toBe(false);
+
+    expect(abortEngine.resolveEscalation("act-foreign-abort", "approved")).toBe(true);
+    const ownedAbort = await abortEngine.stepAction(
+      {
+        id: "act-own-abort",
+        summary: "Abort own stuck benchmark",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+        afOp: "abort-run",
+        runId: "run-act-own-start",
+      },
+      dispatcher,
+    );
+    expect(ownedAbort.evaluation.decision).toBe("auto_execute");
+    expect(ownedAbort.dispatched).toBe(true);
+    expect(abortEngine.getReservedCostUsd()).toBe(0);
+
     const resolvedPathEngine = new GoalLoopEngine({
       id: "goal-diff-paths",
       projectId: "proj-ts",
@@ -341,7 +439,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(pathInspectingDispatcher.dispatch).not.toHaveBeenCalled();
   });
 
-  it("prevents concurrent budget overruns via reservations and caps total dispatches by maxIterations", async () => {
+  it("prevents concurrent budget overruns via reservations, supports releasing failed run reservations, and caps total dispatches by maxIterations", async () => {
     const concurrentEngine = new GoalLoopEngine({
       id: "goal-concurrent",
       projectId: "proj-core",
@@ -359,6 +457,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     });
 
     const slowDispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
       dispatch: vi.fn(async (action) => {
         await new Promise((resolve) => setTimeout(resolve, 15));
         return { accepted: true, runId: `run-${action.id}` };
@@ -401,6 +500,8 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(results.filter((r) => r.dispatched)).toHaveLength(1);
     expect(results.filter((r) => r.evaluation.decision === "halt_budget")).toHaveLength(2);
     expect(slowDispatcher.dispatch).toHaveBeenCalledTimes(1);
+    expect(concurrentEngine.releaseRunReservation("run-c1")).toBe(1);
+    expect(concurrentEngine.getReservedCostUsd()).toBe(0);
 
     const iterCapEngine = new GoalLoopEngine({
       id: "goal-iter-cap",
@@ -418,6 +519,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       reportIntervalMinutes: 60,
     });
     const fastDispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
       dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
     };
 
@@ -474,6 +576,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     });
 
     const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
       dispatch: vi.fn(async () => ({ accepted: true, runId: "run-500" })),
     };
 

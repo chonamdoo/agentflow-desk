@@ -1,4 +1,9 @@
-import { createHash } from "node:crypto";
+import {
+  classifyActionRisk,
+  computeActionFingerprint,
+  computeKpiProgressRatio,
+  isKpiTargetMet,
+} from "./goal-risk";
 import {
   type CostCallV2Sample,
   CostCallV2SampleSchema,
@@ -6,7 +11,6 @@ import {
   type GoalDefinition,
   GoalDefinitionSchema,
   type GoalEscalationRecord,
-  type GoalKpiSpec,
   type GoalLedgerCompletionEvidence,
   GoalLedgerCompletionEvidenceSchema,
   type GoalLoopStatus,
@@ -14,13 +18,12 @@ import {
   type GoalMeasurementOutcome,
   type GoalProposedAction,
   GoalProposedActionSchema,
-  type GoalRiskCategory,
   type GoalStatusReport,
-  HIGH_RISK_GOAL_CATEGORIES,
   type HighRiskGoalCategory,
 } from "./goal-types";
 
-const HIGH_RISK_SET: ReadonlySet<string> = new Set(HIGH_RISK_GOAL_CATEGORIES);
+export { classifyActionRisk, computeKpiProgressRatio, isKpiTargetMet };
+
 const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
   "DONE",
   "READY_TO_MERGE",
@@ -28,17 +31,6 @@ const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
   "MERGED",
 ]);
 const NANODOLLARS_PER_USD = 1_000_000_000;
-
-const DB_MIGRATION_PATH_RE =
-  /(?:^|\/)(?:migrations?|drizzle|prisma\/migrations|alembic|schema)(?:\/|$)|(?:^|\/)schema\.(?:ts|sql)$|\.sql$/i;
-
-const SECURITY_BOUNDARY_PATH_RE =
-  /(?:auth|secret|vault|crypt|key|token|session|permission|channel|security|cert)|(?:^|\/)afdesk-flags\.ts$|(?:^|\/)\.env(?:\.|$)/i;
-
-const AF_LEDGER_PATH_RE =
-  /(?:^|\/)\.?agent-flow(?:\/|$)|(?:^|\/)(?:ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)$/i;
-
-const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
 
 interface ActiveReservation {
   remainingNanos: number;
@@ -57,105 +49,8 @@ function fromNanodollars(nanos: number): number {
   return roundUsd(nanos / NANODOLLARS_PER_USD);
 }
 
-function computeActionFingerprint(action: GoalProposedAction): string {
-  const canonical = JSON.stringify({
-    id: action.id,
-    summary: action.summary,
-    riskCategory: action.riskCategory,
-    touchesPaths: [...action.touchesPaths].map((p) => p.replace(/\\/g, "/")).sort(),
-    afOp: action.afOp ?? null,
-  });
-  return createHash("sha256").update(canonical, "utf8").digest("hex");
-}
-
-export function isKpiTargetMet(kpi: GoalKpiSpec, currentValue: number): boolean {
-  if (!Number.isFinite(currentValue)) return false;
-  if (kpi.direction === "minimize") {
-    return currentValue <= kpi.targetValue + kpi.tolerance;
-  }
-  return currentValue >= kpi.targetValue - kpi.tolerance;
-}
-
-export function computeKpiProgressRatio(kpi: GoalKpiSpec, currentValue: number): number {
-  if (!Number.isFinite(currentValue)) return 0;
-  const span =
-    kpi.direction === "minimize"
-      ? kpi.baselineValue - kpi.targetValue
-      : kpi.targetValue - kpi.baselineValue;
-  if (span <= 0) {
-    return isKpiTargetMet(kpi, currentValue) ? 1 : 0;
-  }
-  const gained =
-    kpi.direction === "minimize"
-      ? kpi.baselineValue - currentValue
-      : currentValue - kpi.baselineValue;
-  return Math.max(0, Math.min(1, Math.round((gained / span) * 10_000) / 10_000));
-}
-
-export function classifyActionRisk(action: GoalProposedAction): {
-  readonly isHighRisk: boolean;
-  readonly effectiveCategory: GoalRiskCategory;
-  readonly triggeredPaths: readonly string[];
-  readonly unknownPaths: boolean;
-} {
-  if (action.touchesPaths.length === 0) {
-    return {
-      isHighRisk: true,
-      effectiveCategory: HIGH_RISK_SET.has(action.riskCategory)
-        ? action.riskCategory
-        : "security_boundary",
-      triggeredPaths: Object.freeze([]),
-      unknownPaths: true,
-    };
-  }
-  const dbPaths: string[] = [];
-  const secPaths: string[] = [];
-  for (const rawPath of action.touchesPaths) {
-    const normalized = rawPath.replace(/\\/g, "/");
-    if (
-      PATH_TRAVERSAL_RE.test(normalized) ||
-      AF_LEDGER_PATH_RE.test(normalized) ||
-      SECURITY_BOUNDARY_PATH_RE.test(normalized)
-    ) {
-      secPaths.push(rawPath);
-    } else if (DB_MIGRATION_PATH_RE.test(normalized)) {
-      dbPaths.push(rawPath);
-    }
-  }
-  if (secPaths.length > 0) {
-    return {
-      isHighRisk: true,
-      effectiveCategory: "security_boundary",
-      triggeredPaths: Object.freeze(secPaths),
-      unknownPaths: false,
-    };
-  }
-  if (dbPaths.length > 0) {
-    return {
-      isHighRisk: true,
-      effectiveCategory: "db_migration",
-      triggeredPaths: Object.freeze(dbPaths),
-      unknownPaths: false,
-    };
-  }
-  if (HIGH_RISK_SET.has(action.riskCategory)) {
-    return {
-      isHighRisk: true,
-      effectiveCategory: action.riskCategory,
-      triggeredPaths: Object.freeze([]),
-      unknownPaths: false,
-    };
-  }
-  return {
-    isHighRisk: false,
-    effectiveCategory: action.riskCategory,
-    triggeredPaths: Object.freeze([]),
-    unknownPaths: false,
-  };
-}
-
 export interface GoalAfDispatcher {
-  resolveActionPaths?(action: GoalProposedAction): Promise<readonly string[]> | readonly string[];
+  resolveActionPaths(action: GoalProposedAction): Promise<readonly string[]> | readonly string[];
   dispatch(
     action: GoalProposedAction,
   ): Promise<{ readonly accepted: boolean; readonly runId?: string }>;
@@ -210,6 +105,17 @@ export class GoalLoopEngine {
     return fromNanodollars(remainingNanos);
   }
 
+  releaseRunReservation(runId: string): number {
+    let released = 0;
+    for (const [key, reservation] of this.activeReservations.entries()) {
+      if (reservation.runId === runId) {
+        this.activeReservations.delete(key);
+        released += 1;
+      }
+    }
+    return released;
+  }
+
   recordCostCall(sample: CostCallV2Sample): {
     readonly accepted: boolean;
     readonly spentCostUsd: number;
@@ -262,7 +168,7 @@ export class GoalLoopEngine {
       this.dispatchedRunIds.has(evidence.runId);
 
     if (completionVerified && evidence) {
-      this.releaseReservationsForRun(evidence.runId);
+      this.releaseRunReservation(evidence.runId);
     }
 
     if (this.status === "achieved") {
@@ -436,33 +342,42 @@ export class GoalLoopEngine {
       };
     }
 
+    const isForeignAbort =
+      action.afOp === "abort-run" && (!action.runId || !this.dispatchedRunIds.has(action.runId));
     const risk = classifyActionRisk(action);
-    if (risk.isHighRisk) {
+    const requiresApproval = isForeignAbort || risk.isHighRisk;
+
+    if (requiresApproval) {
+      const effectiveCategory = isForeignAbort ? "security_boundary" : risk.effectiveCategory;
       const approvedFingerprint = this.approvedActionFingerprints.get(action.id);
       if (approvedFingerprint && approvedFingerprint === computeActionFingerprint(action)) {
         return {
           decision: "auto_execute",
           reasonCode: "human_approved_escalation",
-          reason: `Previously approved high-risk action (${risk.effectiveCategory}) authorized for single execution`,
+          reason: `Previously approved high-risk action (${effectiveCategory}) authorized for single execution`,
           escalationState: "NONE",
-          effectiveRiskCategory: risk.effectiveCategory,
+          effectiveRiskCategory: effectiveCategory,
           spentCostUsd: spentUsd,
           remainingBudgetUsd: remaining,
           kpiMet: false,
         };
       }
-      const reasonCode = risk.unknownPaths
-        ? "unknown_action_paths"
-        : `high_risk_${risk.effectiveCategory}`;
-      const reason = risk.unknownPaths
-        ? "Action with empty or unknown target paths requires human approval in NEEDS_YOU"
-        : `High-risk action (${risk.effectiveCategory}) requires human approval in NEEDS_YOU`;
+      const reasonCode = isForeignAbort
+        ? "foreign_run_abort"
+        : risk.unknownPaths
+          ? "unknown_action_paths"
+          : `high_risk_${risk.effectiveCategory}`;
+      const reason = isForeignAbort
+        ? `Aborting foreign run (${action.runId ?? "unknown"}) not dispatched by this goal requires human approval in NEEDS_YOU`
+        : risk.unknownPaths
+          ? "Action with empty or unknown target paths requires human approval in NEEDS_YOU"
+          : `High-risk action (${risk.effectiveCategory}) requires human approval in NEEDS_YOU`;
       return {
         decision: "needs_you",
         reasonCode,
         reason,
         escalationState: "NEEDS_YOU",
-        effectiveRiskCategory: risk.effectiveCategory,
+        effectiveRiskCategory: effectiveCategory,
         spentCostUsd: spentUsd,
         remainingBudgetUsd: remaining,
         kpiMet: false,
@@ -490,15 +405,12 @@ export class GoalLoopEngine {
     readonly runId?: string;
   }> {
     const parsedAction = GoalProposedActionSchema.parse(rawAction);
-    let effectiveAction = parsedAction;
-    if (dispatcher.resolveActionPaths) {
-      const resolvedPaths = await dispatcher.resolveActionPaths(parsedAction);
-      const mergedPaths = Array.from(new Set([...parsedAction.touchesPaths, ...resolvedPaths]));
-      effectiveAction = GoalProposedActionSchema.parse({
-        ...parsedAction,
-        touchesPaths: mergedPaths,
-      });
-    }
+    const resolvedPaths = await dispatcher.resolveActionPaths(parsedAction);
+    const mergedPaths = Array.from(new Set([...parsedAction.touchesPaths, ...resolvedPaths]));
+    const effectiveAction = GoalProposedActionSchema.parse({
+      ...parsedAction,
+      touchesPaths: mergedPaths,
+    });
 
     const evaluation = this.evaluateAction(effectiveAction);
     if (evaluation.decision === "halt_budget") {
@@ -514,7 +426,7 @@ export class GoalLoopEngine {
         const escalation: GoalEscalationRecord = Object.freeze({
           actionId: effectiveAction.id,
           summary: effectiveAction.summary,
-          riskCategory: risk.effectiveCategory as HighRiskGoalCategory,
+          riskCategory: evaluation.effectiveRiskCategory as HighRiskGoalCategory,
           triggeredByPaths: risk.triggeredPaths,
           cardState: "NEEDS_YOU",
           escalatedAt: new Date(this.now()).toISOString(),
@@ -568,7 +480,10 @@ export class GoalLoopEngine {
       return { evaluation, dispatched: false };
     }
 
-    if (result.runId) {
+    if (effectiveAction.afOp === "abort-run" && effectiveAction.runId) {
+      this.activeReservations.delete(reservationKey);
+      this.releaseRunReservation(effectiveAction.runId);
+    } else if (result.runId) {
       this.dispatchedRunIds.add(result.runId);
       reservation.runId = result.runId;
     }
@@ -696,14 +611,6 @@ export class GoalLoopEngine {
         this.activeReservations.delete(key);
       }
       if (remainingToSettle <= 0) return;
-    }
-  }
-
-  private releaseReservationsForRun(runId: string): void {
-    for (const [key, reservation] of this.activeReservations.entries()) {
-      if (reservation.runId === runId) {
-        this.activeReservations.delete(key);
-      }
     }
   }
 }
