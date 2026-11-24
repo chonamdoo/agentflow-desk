@@ -332,7 +332,13 @@ function sanitizeHtmlSubset(rawHtml: string): { html: string; inertLinks: InertL
         continue;
       }
       if (attr.name === "class" && SAFE_CLASS_RE.test(attr.value)) {
-        keptAttrs.push(`class="${escapeHtml(attr.value)}"`);
+        const safeClasses = attr.value
+          .split(/\s+/)
+          .filter((cls) => cls.length > 0 && cls.toLowerCase() !== "p45-inert-link")
+          .join(" ");
+        if (safeClasses.length > 0) {
+          keptAttrs.push(`class="${escapeHtml(safeClasses)}"`);
+        }
       } else if (attr.name === "title" || attr.name === "alt" || attr.name === "aria-label") {
         keptAttrs.push(`${attr.name}="${escapeHtml(attr.value.slice(0, 240))}"`);
       } else if (attr.name === "open" && tagName === "details") {
@@ -535,6 +541,10 @@ export function buildStrictPageCsp(styleSha256Base64: string): string {
   return `default-src 'none'; img-src data: blob:; style-src 'sha256-${styleSha256Base64}'; font-src 'none'; connect-src 'none'; frame-ancestors 'none'; form-action 'none'`;
 }
 
+export function buildStrictMetaCsp(styleSha256Base64: string): string {
+  return `default-src 'none'; img-src data: blob:; style-src 'sha256-${styleSha256Base64}'; font-src 'none'; connect-src 'none'; form-action 'none'`;
+}
+
 export function compileSandboxedPage(rawInput: PageCompileInput): CompiledPageBundle {
   const input = PageCompileInputSchema.parse(rawInput);
   const dataSnapshot: PageDataSnapshot = PageDataSnapshotSchema.parse(
@@ -630,12 +640,14 @@ export function compileSandboxedPage(rawInput: PageCompileInput): CompiledPageBu
   assertCssHasNoUnsafeDirectives(css);
   const styleSha256 = createHash("sha256").update(css, "utf8").digest("base64");
   const cspHeader = buildStrictPageCsp(styleSha256);
+  const metaCsp = buildStrictMetaCsp(styleSha256);
 
   const html = [
     "<!DOCTYPE html>",
     '<html lang="en">',
     "<head>",
     '<meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(metaCsp)}">`,
     `<title>${escapeHtml(input.title)}</title>`,
     `<style>${css}</style>`,
     "</head>",
@@ -701,6 +713,10 @@ export function verifyCompiledPageBundle(
   }
   if (bundle.cspHeader !== buildStrictPageCsp(bundle.styleSha256)) {
     return { ok: false, reason: "csp_header_mismatch" };
+  }
+  const expectedMetaTag = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(buildStrictMetaCsp(bundle.styleSha256))}">`;
+  if (!bundle.html.includes(expectedMetaTag)) {
+    return { ok: false, reason: "meta_csp_missing_or_mismatch" };
   }
   const normalizedAssets = [...bundle.assets].sort((a, b) =>
     a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0,

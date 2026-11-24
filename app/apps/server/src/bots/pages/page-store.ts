@@ -1,5 +1,16 @@
-import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type CompiledPageBundle,
@@ -45,6 +56,7 @@ CREATE TABLE IF NOT EXISTS bot_pages (
       AND length(trim(share_approval_id)) > 0
       AND share_approval_digest IS NOT NULL
       AND length(share_approval_digest) = 64
+      AND share_approval_digest NOT GLOB '*[^0-9a-f]*'
     )
   ),
   CHECK (
@@ -108,6 +120,86 @@ function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
+export function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
+  const resolvedRoot = resolve(rootPath);
+  const resolvedCandidate = resolve(candidatePath);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+export function assertNoSymlinkSegments(targetPath: string, rootPath: string): void {
+  const resolvedRoot = resolve(rootPath);
+  const resolvedTarget = resolve(targetPath);
+  if (!isPathInsideRoot(resolvedTarget, resolvedRoot)) {
+    throw new Error("path_outside_root");
+  }
+  const rel = relative(resolvedRoot, resolvedTarget);
+  const segments = rel.split(sep).filter((s) => s.length > 0);
+  let current = resolvedRoot;
+  for (const seg of segments) {
+    current = join(current, seg);
+    try {
+      const st = lstatSync(current);
+      if (st.isSymbolicLink()) {
+        throw new Error("symlink_segment_forbidden");
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
+export function readRegularFileNoFollow(filePath: string, rootPath: string): Buffer {
+  assertNoSymlinkSegments(filePath, rootPath);
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const fd = openSync(resolve(filePath), fsConstants.O_RDONLY | noFollowFlag);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error("not_a_regular_file");
+    }
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function verifyBundleMatchesRecord(
+  bundle: CompiledPageBundle,
+  record: Pick<
+    PageRecord,
+    | "compiledSha256"
+    | "sourceSha256"
+    | "dataSnapshotSha256"
+    | "assetsSha256"
+    | "styleSha256"
+    | "compilerVersion"
+  >,
+): { ok: true } | { ok: false; reason: string } {
+  if (bundle.compiledSha256 !== record.compiledSha256) {
+    return { ok: false, reason: "compiled_sha256_mismatch" };
+  }
+  if (bundle.sourceSha256 !== record.sourceSha256) {
+    return { ok: false, reason: "source_sha256_mismatch" };
+  }
+  if (bundle.dataSnapshotSha256 !== record.dataSnapshotSha256) {
+    return { ok: false, reason: "data_snapshot_sha256_mismatch" };
+  }
+  if (bundle.assetsSha256 !== record.assetsSha256) {
+    return { ok: false, reason: "assets_sha256_mismatch" };
+  }
+  if (bundle.styleSha256 !== record.styleSha256) {
+    return { ok: false, reason: "style_sha256_mismatch" };
+  }
+  if (bundle.compilerVersion !== record.compilerVersion) {
+    return { ok: false, reason: "compiler_version_mismatch" };
+  }
+  return { ok: true };
+}
+
 function rowToPageRecord(row: RawPageRow): PageRecord {
   return PageRecordSchema.parse({
     pageId: row.page_id,
@@ -148,14 +240,20 @@ export type SharePageResult =
     }
   | { ok: false; reason: string };
 
+export interface PageStoreOptions {
+  ensureSchema?: boolean;
+}
+
 export class PageStore {
   private readonly db: DatabaseSync;
   private readonly homeDir: string;
 
-  constructor(db: DatabaseSync, homeDir: string) {
+  constructor(db: DatabaseSync, homeDir: string, options?: PageStoreOptions) {
     this.db = db;
     this.homeDir = resolve(homeDir);
-    this.db.exec(BOT_PAGES_DDL);
+    if (options?.ensureSchema !== false) {
+      this.db.exec(BOT_PAGES_DDL);
+    }
   }
 
   private resolveBundlePath(botId: string, pageId: string, version: number): string {
@@ -166,15 +264,18 @@ export class PageStore {
     }
     const baseRoot = resolve(this.homeDir, "bots");
     const target = resolve(baseRoot, botId, "pages", pageId, `v${version}.json`);
-    if (!target.startsWith(`${baseRoot}/`) && target !== baseRoot) {
+    if (!isPathInsideRoot(target, baseRoot)) {
       throw new Error("bundle_path_escapes_home");
     }
     return target;
   }
 
   private writeBundleAtomic(bundlePath: string, bundle: CompiledPageBundle): void {
+    const baseRoot = resolve(this.homeDir, "bots");
     const parent = dirname(bundlePath);
+    assertNoSymlinkSegments(parent, this.homeDir);
     mkdirSync(parent, { recursive: true });
+    assertNoSymlinkSegments(bundlePath, baseRoot);
     const tmpPath = join(
       parent,
       `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`,
@@ -187,18 +288,23 @@ export class PageStore {
     bundlePath: string,
   ): { ok: true; bundle: CompiledPageBundle } | { ok: false; reason: string } {
     try {
-      const resolvedPath = resolve(bundlePath);
       const baseRoot = resolve(this.homeDir, "bots");
-      if (!resolvedPath.startsWith(`${baseRoot}/`)) {
-        return { ok: false, reason: "bundle_path_outside_home" };
-      }
-      const stat = lstatSync(resolvedPath);
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        return { ok: false, reason: "bundle_not_regular_file" };
-      }
-      const raw = JSON.parse(readFileSync(resolvedPath, "utf8")) as unknown;
+      const bytes = readRegularFileNoFollow(bundlePath, baseRoot);
+      const raw = JSON.parse(bytes.toString("utf8")) as unknown;
       return verifyCompiledPageBundle(raw);
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP") {
+        return { ok: false, reason: "symlink_segment_forbidden" };
+      }
+      const msg = err instanceof Error ? err.message : "bundle_read_failed";
+      if (
+        msg === "path_outside_root" ||
+        msg === "symlink_segment_forbidden" ||
+        msg === "not_a_regular_file"
+      ) {
+        return { ok: false, reason: msg };
+      }
       return { ok: false, reason: "bundle_read_failed" };
     }
   }
@@ -209,82 +315,86 @@ export class PageStore {
     nowMs: number;
   }): { record: PageRecord; bundle: CompiledPageBundle } {
     SafeEntityIdSchema.parse(params.ownerId);
-    const existing = this.getRecord(params.compileInput.pageId);
-    if (
-      existing &&
-      (existing.botId !== params.compileInput.botId || existing.ownerId !== params.ownerId)
-    ) {
-      throw new Error("page_ownership_mismatch");
-    }
-    const nextVersion = existing ? existing.currentVersion + 1 : 1;
-    const bundle = compileSandboxedPage({
-      ...params.compileInput,
-      version: nextVersion,
-    });
-    const bundlePath = this.resolveBundlePath(bundle.botId, bundle.pageId, nextVersion);
-    this.writeBundleAtomic(bundlePath, bundle);
 
-    const record = runInSavepointTx(this.db, () => {
-      if (!existing) {
-        this.db
-          .prepare(
-            `INSERT INTO bot_pages (
-              page_id, bot_id, owner_id, title, source_kind, current_version,
-              approved_version, visibility, allowed_readers_json, share_approval_id, share_approval_digest,
-              bundle_path, compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256,
-              style_sha256, compiler_version, expires_at, revoked_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'private', '[]', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-          )
-          .run(
-            bundle.pageId,
-            bundle.botId,
-            params.ownerId,
-            bundle.title,
-            bundle.sourceKind,
-            nextVersion,
-            bundlePath,
-            bundle.compiledSha256,
-            bundle.sourceSha256,
-            bundle.dataSnapshotSha256,
-            bundle.assetsSha256,
-            bundle.styleSha256,
-            bundle.compilerVersion,
-            params.nowMs,
-            params.nowMs,
-          );
-      } else {
-        this.db
-          .prepare(
-            `UPDATE bot_pages
-             SET title = ?, source_kind = ?, current_version = ?,
-                 approved_version = NULL, visibility = 'private', allowed_readers_json = '[]',
-                 share_approval_id = NULL, share_approval_digest = NULL,
-                 bundle_path = ?, compiled_sha256 = ?, source_sha256 = ?, data_snapshot_sha256 = ?,
-                 assets_sha256 = ?, style_sha256 = ?, compiler_version = ?,
-                 expires_at = NULL, revoked_at = NULL, updated_at = ?
-             WHERE page_id = ?`,
-          )
-          .run(
-            bundle.title,
-            bundle.sourceKind,
-            nextVersion,
-            bundlePath,
-            bundle.compiledSha256,
-            bundle.sourceSha256,
-            bundle.dataSnapshotSha256,
-            bundle.assetsSha256,
-            bundle.styleSha256,
-            bundle.compilerVersion,
-            params.nowMs,
-            bundle.pageId,
-          );
+    return runInSavepointTx(this.db, () => {
+      const existing = this.getRecord(params.compileInput.pageId);
+      if (
+        existing &&
+        (existing.botId !== params.compileInput.botId || existing.ownerId !== params.ownerId)
+      ) {
+        throw new Error("page_ownership_mismatch");
       }
-      const saved = this.getRecord(bundle.pageId);
-      if (!saved) throw new Error("page_save_failed");
-      return saved;
-    });
+      const nextVersion = existing ? existing.currentVersion + 1 : 1;
+      const bundle = compileSandboxedPage({
+        ...params.compileInput,
+        version: nextVersion,
+      });
+      const bundlePath = this.resolveBundlePath(bundle.botId, bundle.pageId, nextVersion);
+      this.writeBundleAtomic(bundlePath, bundle);
 
-    return { record, bundle };
+      try {
+        if (!existing) {
+          this.db
+            .prepare(
+              `INSERT INTO bot_pages (
+                page_id, bot_id, owner_id, title, source_kind, current_version,
+                approved_version, visibility, allowed_readers_json, share_approval_id, share_approval_digest,
+                bundle_path, compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256,
+                style_sha256, compiler_version, expires_at, revoked_at, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'private', '[]', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+            )
+            .run(
+              bundle.pageId,
+              bundle.botId,
+              params.ownerId,
+              bundle.title,
+              bundle.sourceKind,
+              nextVersion,
+              bundlePath,
+              bundle.compiledSha256,
+              bundle.sourceSha256,
+              bundle.dataSnapshotSha256,
+              bundle.assetsSha256,
+              bundle.styleSha256,
+              bundle.compilerVersion,
+              params.nowMs,
+              params.nowMs,
+            );
+        } else {
+          this.db
+            .prepare(
+              `UPDATE bot_pages
+               SET title = ?, source_kind = ?, current_version = ?,
+                   approved_version = NULL, visibility = 'private', allowed_readers_json = '[]',
+                   share_approval_id = NULL, share_approval_digest = NULL,
+                   bundle_path = ?, compiled_sha256 = ?, source_sha256 = ?, data_snapshot_sha256 = ?,
+                   assets_sha256 = ?, style_sha256 = ?, compiler_version = ?,
+                   expires_at = NULL, revoked_at = NULL, updated_at = ?
+               WHERE page_id = ?`,
+            )
+            .run(
+              bundle.title,
+              bundle.sourceKind,
+              nextVersion,
+              bundlePath,
+              bundle.compiledSha256,
+              bundle.sourceSha256,
+              bundle.dataSnapshotSha256,
+              bundle.assetsSha256,
+              bundle.styleSha256,
+              bundle.compilerVersion,
+              params.nowMs,
+              bundle.pageId,
+            );
+        }
+        const saved = this.getRecord(bundle.pageId);
+        if (!saved) throw new Error("page_save_failed");
+        return { record: saved, bundle };
+      } catch (err) {
+        rmSync(bundlePath, { force: true });
+        throw err;
+      }
+    });
   }
 
   getRecord(pageId: string): PageRecord | null {
@@ -319,6 +429,9 @@ export class PageStore {
     approvalPort: PageApprovalConsumePort;
   }): SharePageResult {
     return runInSavepointTx(this.db, () => {
+      if (params.expiresAt !== null && params.expiresAt <= params.nowMs) {
+        return { ok: false, reason: "expires_at_must_be_in_future" };
+      }
       const record = this.getRecord(params.pageId);
       if (!record) {
         return { ok: false, reason: "page_not_found" };
@@ -327,11 +440,12 @@ export class PageStore {
         return { ok: false, reason: "only_owner_can_share_page" };
       }
       const currentBundleRes = this.readBundleFile(record.bundlePath);
-      if (
-        !currentBundleRes.ok ||
-        currentBundleRes.bundle.compiledSha256 !== record.compiledSha256
-      ) {
-        return { ok: false, reason: "page_bundle_tampered" };
+      if (!currentBundleRes.ok) {
+        return { ok: false, reason: currentBundleRes.reason };
+      }
+      const recordMatch = verifyBundleMatchesRecord(currentBundleRes.bundle, record);
+      if (!recordMatch.ok) {
+        return { ok: false, reason: recordMatch.reason };
       }
 
       let previousCompiledHtml: string | null = "";
@@ -339,7 +453,10 @@ export class PageStore {
       if (baseVersion > 0) {
         const prevPath = this.resolveBundlePath(record.botId, record.pageId, baseVersion);
         const prevBundle = this.readBundleFile(prevPath);
-        previousCompiledHtml = prevBundle.ok ? prevBundle.bundle.html : "";
+        if (!prevBundle.ok) {
+          return { ok: false, reason: "previous_version_bundle_missing_or_tampered" };
+        }
+        previousCompiledHtml = prevBundle.bundle.html;
       }
 
       const auth = authorizePageShare(
@@ -454,8 +571,9 @@ export class PageStore {
     if (!loaded.ok) {
       return { status: 409, ok: false, reason: loaded.reason };
     }
-    if (loaded.bundle.compiledSha256 !== record.compiledSha256) {
-      return { status: 409, ok: false, reason: "compiled_sha256_mismatch" };
+    const recordMatch = verifyBundleMatchesRecord(loaded.bundle, record);
+    if (!recordMatch.ok) {
+      return { status: 409, ok: false, reason: recordMatch.reason };
     }
     return { status: 200, ok: true, record, bundle: loaded.bundle };
   }

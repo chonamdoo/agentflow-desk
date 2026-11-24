@@ -1,8 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
-import { BotPagesViewer } from "@/components/bots/p45-pages/BotPagesViewer";
+import { BotPagesViewer, decodeDataUriToBlob } from "@/components/bots/p45-pages/BotPagesViewer";
 import {
   type BotLibraryEntry,
   type CompiledPageBundle,
@@ -74,13 +75,15 @@ function makeSampleBundle(overrides?: Partial<CompiledPageBundle>): CompiledPage
 }
 
 describe("P4.5-3B Web UI Components (E2-clean)", () => {
-  it('renders sandbox="" iframe, verifies KPI totals, filters pinned snapshot rows, caps carousel window to 5, and revokes blobs on unmount', () => {
+  it('renders sandbox="" iframe under StrictMode, decodes asset bytes, updates active carousel preview, and revokes all blobs on unmount', () => {
     const created: string[] = [];
+    const createdBlobs: Blob[] = [];
     const revoked: string[] = [];
     const blobApi = {
-      createObjectURL: () => {
+      createObjectURL: (blob: Blob) => {
         const u = `blob:test/${created.length + 1}`;
         created.push(u);
+        createdBlobs.push(blob);
         return u;
       },
       revokeObjectURL: (u: string) => {
@@ -88,7 +91,15 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
       },
     };
 
-    const { unmount } = render(<BotPagesViewer bundle={makeSampleBundle()} blobApi={blobApi} />);
+    const decoded = decodeDataUriToBlob("data:image/png;base64,iVBORw0KGgo=", "image/png");
+    expect(decoded).not.toBeNull();
+    expect(decoded?.size).toBe(8);
+
+    const { unmount } = render(
+      <StrictMode>
+        <BotPagesViewer bundle={makeSampleBundle()} blobApi={blobApi} />
+      </StrictMode>,
+    );
 
     const iframe = screen.getByTestId("sandboxed-page-iframe");
     expect(iframe.getAttribute("sandbox")).toBe("");
@@ -99,15 +110,25 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
     fireEvent.change(screen.getByLabelText("Filter rows"), { target: { value: "Latte" } });
     expect(screen.getByTestId("projected-row-count").textContent).toBe("Showing 1 of 1");
 
-    const carouselItems = screen.getByTestId("carousel-window-items").querySelectorAll("span");
-    expect(carouselItems.length).toBe(5);
-    expect(created.length).toBeGreaterThanOrEqual(1);
+    const carouselEl = screen.getByTestId("carousel-window-items");
+    expect(carouselEl.querySelectorAll("span").length).toBe(5);
+    expect(carouselEl.getAttribute("data-active-asset")).toBe("slide-1");
+    const firstUrl = carouselEl.getAttribute("data-preview-url");
+    expect(firstUrl).toBeTruthy();
+    expect(createdBlobs[0]?.size).toBe(8);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next Slide" }));
+    expect(carouselEl.getAttribute("data-active-asset")).toBe("slide-2");
+    const secondUrl = carouselEl.getAttribute("data-preview-url");
+    expect(secondUrl).toBeTruthy();
+    expect(secondUrl).not.toBe(firstUrl);
 
     unmount();
-    expect(revoked).toEqual(created);
+    expect(revoked.length).toBe(created.length);
+    expect(new Set(revoked)).toEqual(new Set(created));
   });
 
-  it("caps BotLibraryPanel rendered rows to 50 and filters by Pages/Files/Apps and integrity", () => {
+  it("caps BotLibraryPanel rendered rows to 50 based on filtered results and filters by Pages/Files/Apps and integrity", () => {
     const entries: BotLibraryEntry[] = Array.from({ length: 65 }, (_, i) => ({
       id: `item-${i}`,
       botId: "bot-cafe",
@@ -128,11 +149,12 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
 
     fireEvent.change(screen.getByLabelText("Integrity filter"), { target: { value: "TAMPERED" } });
     expect(screen.getByTestId("bot-library-list").querySelectorAll("li").length).toBe(1);
+    expect(screen.queryByTestId("library-row-cap-notice")).toBeNull();
     fireEvent.click(screen.getByText("Artifact 0"));
     expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
-  it("blocks BotPackInstallerModal when blockers exist and requires owner confirmation for L0 install", () => {
+  it("blocks BotPackInstallerModal when blockers exist, resets confirmation on preview change, and renders duplicate warnings safely", () => {
     const preview: PackInstallPreview = {
       intentId: "intent-42",
       packName: "Content Studio Pack",
@@ -148,7 +170,10 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
       lossReport: {
         droppedFields: ["rooms"],
         droppedMultiAgentTopology: true,
-        warnings: ["Multi-agent rooms dropped for single-bot preview"],
+        warnings: [
+          "Multi-agent rooms dropped for single-bot preview",
+          "Multi-agent rooms dropped for single-bot preview",
+        ],
       },
     };
     const onConfirm = vi.fn();
@@ -162,11 +187,24 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
     }) as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
     expect(screen.getByTestId("loss-report-topology")).toBeTruthy();
+    expect(screen.getByTestId("loss-report-warnings").querySelectorAll("li").length).toBe(2);
 
     fireEvent.click(screen.getByRole("checkbox"));
     expect(confirmBtn.disabled).toBe(false);
     fireEvent.click(confirmBtn);
     expect(onConfirm).toHaveBeenCalledWith("intent-42");
+
+    rerender(
+      <BotPackInstallerModal
+        preview={{ ...preview, intentId: "intent-43", previewSha256: "c".repeat(64) }}
+        onConfirmInstall={onConfirm}
+        onCancel={onCancel}
+      />,
+    );
+    expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+    expect(
+      (screen.getByRole("button", { name: "Confirm L0 Install" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
 
     rerender(
       <BotPackInstallerModal

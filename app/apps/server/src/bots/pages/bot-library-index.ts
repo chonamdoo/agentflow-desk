@@ -1,4 +1,3 @@
-import { lstatSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -8,7 +7,9 @@ import {
   type LibraryIntegrityStatus,
   MAX_RENDERED_LIBRARY_ROWS,
   type PageVisibility,
+  SHA256_HEX_RE,
 } from "../../../../../packages/contracts/src/p45-pages";
+import { readRegularFileNoFollow, verifyBundleMatchesRecord } from "./page-store";
 import { sha256Hex, verifyCompiledPageBundle } from "./sandboxed-page-compiler";
 
 export interface BotLibraryQuery {
@@ -32,6 +33,11 @@ interface PageIndexRow {
   approved_version: number | null;
   bundle_path: string;
   compiled_sha256: string;
+  source_sha256: string;
+  data_snapshot_sha256: string;
+  assets_sha256: string;
+  style_sha256: string;
+  compiler_version: string;
   updated_at: number;
 }
 
@@ -64,6 +70,12 @@ interface PlaybookIndexRow {
   updated_at: number;
 }
 
+type CandidateItem =
+  | { kind: "page"; id: string; title: string; updatedAt: number; row: PageIndexRow }
+  | { kind: "deliverable"; id: string; title: string; updatedAt: number; row: DeliverableIndexRow }
+  | { kind: "workflow"; id: string; title: string; updatedAt: number; row: WorkflowIndexRow }
+  | { kind: "playbook"; id: string; title: string; updatedAt: number; row: PlaybookIndexRow };
+
 export class BotLibraryIndex {
   private readonly db: DatabaseSync;
   private readonly homeDir: string;
@@ -90,36 +102,38 @@ export class BotLibraryIndex {
     let tamperReason: string | undefined;
 
     try {
-      const resolved = resolve(row.bundle_path);
       const allowedRoot = resolve(this.homeDir, "bots");
-      if (!resolved.startsWith(`${allowedRoot}/`)) {
+      const rawBytes = readRegularFileNoFollow(row.bundle_path, allowedRoot);
+      byteLength = rawBytes.byteLength;
+      const parsed = JSON.parse(rawBytes.toString("utf8")) as unknown;
+      const verified = verifyCompiledPageBundle(parsed);
+      if (!verified.ok) {
         integrity = "TAMPERED";
-        tamperReason = "bundle_path_outside_home";
+        tamperReason = verified.reason;
       } else {
-        const st = lstatSync(resolved);
-        if (st.isSymbolicLink() || !st.isFile()) {
+        observedSha256 = verified.bundle.compiledSha256;
+        const match = verifyBundleMatchesRecord(verified.bundle, {
+          compiledSha256: row.compiled_sha256,
+          sourceSha256: row.source_sha256,
+          dataSnapshotSha256: row.data_snapshot_sha256,
+          assetsSha256: row.assets_sha256,
+          styleSha256: row.style_sha256,
+          compilerVersion: row.compiler_version,
+        });
+        if (!match.ok) {
           integrity = "TAMPERED";
-          tamperReason = "bundle_not_regular_file";
-        } else {
-          const rawBytes = readFileSync(resolved);
-          byteLength = rawBytes.byteLength;
-          const parsed = JSON.parse(rawBytes.toString("utf8")) as unknown;
-          const verified = verifyCompiledPageBundle(parsed);
-          if (!verified.ok) {
-            integrity = "TAMPERED";
-            tamperReason = verified.reason;
-          } else {
-            observedSha256 = verified.bundle.compiledSha256;
-            if (observedSha256 !== row.compiled_sha256) {
-              integrity = "TAMPERED";
-              tamperReason = "compiled_sha256_mismatch";
-            }
-          }
+          tamperReason = match.reason;
         }
       }
-    } catch {
+    } catch (err) {
       integrity = "TAMPERED";
-      tamperReason = "bundle_missing_or_unreadable";
+      const msg = err instanceof Error ? err.message : "bundle_missing_or_unreadable";
+      tamperReason =
+        msg === "path_outside_root" ||
+        msg === "symlink_segment_forbidden" ||
+        msg === "not_a_regular_file"
+          ? msg
+          : "bundle_missing_or_unreadable";
     }
 
     return BotLibraryEntrySchema.parse({
@@ -148,23 +162,22 @@ export class BotLibraryIndex {
 
     if (row.vault_path && row.artifact_sha256) {
       try {
-        const resolved = resolve(row.vault_path);
-        const st = lstatSync(resolved);
-        if (st.isSymbolicLink() || !st.isFile()) {
+        const bytes = readRegularFileNoFollow(row.vault_path, this.homeDir);
+        byteLength = bytes.byteLength;
+        observedSha256 = sha256Hex(bytes);
+        if (observedSha256 !== row.artifact_sha256) {
           integrity = "TAMPERED";
-          tamperReason = "deliverable_not_regular_file";
-        } else {
-          const bytes = readFileSync(resolved);
-          byteLength = bytes.byteLength;
-          observedSha256 = sha256Hex(bytes);
-          if (observedSha256 !== row.artifact_sha256) {
-            integrity = "TAMPERED";
-            tamperReason = "deliverable_sha256_mismatch";
-          }
+          tamperReason = "deliverable_sha256_mismatch";
         }
-      } catch {
+      } catch (err) {
         integrity = "TAMPERED";
-        tamperReason = "deliverable_missing_or_unreadable";
+        const msg = err instanceof Error ? err.message : "deliverable_missing_or_unreadable";
+        tamperReason =
+          msg === "path_outside_root" ||
+          msg === "symlink_segment_forbidden" ||
+          msg === "not_a_regular_file"
+            ? msg
+            : "deliverable_missing_or_unreadable";
       }
     } else if (isSealed) {
       integrity = "TAMPERED";
@@ -186,23 +199,59 @@ export class BotLibraryIndex {
     });
   }
 
+  private inspectAppEntry(
+    subtype: "workflow" | "playbook",
+    id: string,
+    botId: string,
+    title: string,
+    status: string,
+    definitionSha256: string | null,
+    updatedAt: number,
+  ): BotLibraryEntry {
+    const hasValidDigest = definitionSha256 !== null && SHA256_HEX_RE.test(definitionSha256);
+    const isApproved = status === "owner_approved";
+    const integrity: LibraryIntegrityStatus = isApproved
+      ? hasValidDigest
+        ? "SEALED"
+        : "TAMPERED"
+      : "DRAFT";
+    return BotLibraryEntrySchema.parse({
+      id,
+      botId,
+      category: "apps",
+      subtype,
+      title,
+      integrity,
+      expectedSha256: hasValidDigest ? definitionSha256 : null,
+      observedSha256: null,
+      updatedAt,
+      tamperReason: isApproved && !hasValidDigest ? "approved_app_missing_valid_digest" : undefined,
+    });
+  }
+
   query(params: BotLibraryQuery = {}): BotLibraryEntry[] {
-    const entries: BotLibraryEntry[] = [];
+    const candidates: CandidateItem[] = [];
 
     if ((!params.category || params.category === "pages") && this.hasTable("bot_pages")) {
       const rows = (params.botId
         ? this.db
             .prepare(
-              "SELECT page_id, bot_id, title, visibility, current_version, approved_version, bundle_path, compiled_sha256, updated_at FROM bot_pages WHERE bot_id = ?",
+              "SELECT page_id, bot_id, title, visibility, current_version, approved_version, bundle_path, compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, updated_at FROM bot_pages WHERE bot_id = ?",
             )
             .all(params.botId)
         : this.db
             .prepare(
-              "SELECT page_id, bot_id, title, visibility, current_version, approved_version, bundle_path, compiled_sha256, updated_at FROM bot_pages",
+              "SELECT page_id, bot_id, title, visibility, current_version, approved_version, bundle_path, compiled_sha256, source_sha256, data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, updated_at FROM bot_pages",
             )
             .all()) as unknown as PageIndexRow[];
       for (const row of rows) {
-        entries.push(this.inspectPageEntry(row));
+        candidates.push({
+          kind: "page",
+          id: row.page_id,
+          title: row.title,
+          updatedAt: row.updated_at,
+          row,
+        });
       }
     }
 
@@ -219,7 +268,13 @@ export class BotLibraryIndex {
             )
             .all()) as unknown as DeliverableIndexRow[];
       for (const row of rows) {
-        entries.push(this.inspectDeliverableEntry(row));
+        candidates.push({
+          kind: "deliverable",
+          id: row.deliverable_id,
+          title: row.title,
+          updatedAt: row.updated_at,
+          row,
+        });
       }
     }
 
@@ -237,19 +292,13 @@ export class BotLibraryIndex {
               )
               .all()) as unknown as WorkflowIndexRow[];
         for (const row of rows) {
-          entries.push(
-            BotLibraryEntrySchema.parse({
-              id: row.workflow_id,
-              botId: row.bot_id,
-              category: "apps",
-              subtype: "workflow",
-              title: row.title,
-              integrity: row.status === "owner_approved" ? "SEALED" : "DRAFT",
-              expectedSha256: row.definition_sha256,
-              observedSha256: row.definition_sha256,
-              updatedAt: row.updated_at,
-            }),
-          );
+          candidates.push({
+            kind: "workflow",
+            id: row.workflow_id,
+            title: row.title,
+            updatedAt: row.updated_at,
+            row,
+          });
         }
       }
       if (this.hasTable("bot_playbooks")) {
@@ -265,37 +314,30 @@ export class BotLibraryIndex {
               )
               .all()) as unknown as PlaybookIndexRow[];
         for (const row of rows) {
-          entries.push(
-            BotLibraryEntrySchema.parse({
-              id: row.playbook_id,
-              botId: row.bot_id,
-              category: "apps",
-              subtype: "playbook",
-              title: row.title,
-              integrity: row.status === "owner_approved" ? "SEALED" : "DRAFT",
-              expectedSha256: row.definition_sha256,
-              observedSha256: row.definition_sha256,
-              updatedAt: row.updated_at,
-            }),
-          );
+          candidates.push({
+            kind: "playbook",
+            id: row.playbook_id,
+            title: row.title,
+            updatedAt: row.updated_at,
+            row,
+          });
         }
       }
     }
 
     const needle = params.search?.trim().toLowerCase() ?? "";
-    const filtered = entries.filter((entry) => {
-      if (params.integrity && entry.integrity !== params.integrity) return false;
+    const filteredCandidates = candidates.filter((item) => {
       if (
         needle.length > 0 &&
-        !entry.title.toLowerCase().includes(needle) &&
-        !entry.id.toLowerCase().includes(needle)
+        !item.title.toLowerCase().includes(needle) &&
+        !item.id.toLowerCase().includes(needle)
       ) {
         return false;
       }
       return true;
     });
 
-    filtered.sort((a, b) =>
+    filteredCandidates.sort((a, b) =>
       b.updatedAt !== a.updatedAt
         ? b.updatedAt - a.updatedAt
         : a.id < b.id
@@ -309,6 +351,45 @@ export class BotLibraryIndex {
       1,
       Math.min(MAX_RENDERED_LIBRARY_ROWS, params.limit ?? MAX_RENDERED_LIBRARY_ROWS),
     );
-    return filtered.slice(0, boundedLimit);
+    const out: BotLibraryEntry[] = [];
+    for (const candidate of filteredCandidates) {
+      if (out.length >= boundedLimit) break;
+      let entry: BotLibraryEntry;
+      switch (candidate.kind) {
+        case "page":
+          entry = this.inspectPageEntry(candidate.row);
+          break;
+        case "deliverable":
+          entry = this.inspectDeliverableEntry(candidate.row);
+          break;
+        case "workflow":
+          entry = this.inspectAppEntry(
+            "workflow",
+            candidate.row.workflow_id,
+            candidate.row.bot_id,
+            candidate.row.title,
+            candidate.row.status,
+            candidate.row.definition_sha256,
+            candidate.row.updated_at,
+          );
+          break;
+        case "playbook":
+          entry = this.inspectAppEntry(
+            "playbook",
+            candidate.row.playbook_id,
+            candidate.row.bot_id,
+            candidate.row.title,
+            candidate.row.status,
+            candidate.row.definition_sha256,
+            candidate.row.updated_at,
+          );
+          break;
+      }
+      if (params.integrity && entry.integrity !== params.integrity) {
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
   }
 }

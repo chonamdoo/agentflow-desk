@@ -7,14 +7,30 @@ export interface BotPackInstallerModalProps {
   onCancel: () => void;
 }
 
+function buildKeyedMessages(
+  prefix: string,
+  items: readonly string[],
+): Array<{ key: string; text: string }> {
+  const counts = new Map<string, number>();
+  return items.map((text) => {
+    const occ = (counts.get(text) ?? 0) + 1;
+    counts.set(text, occ);
+    return { key: `${prefix}:${occ}:${text}`, text };
+  });
+}
+
 export function BotPackInstallerModal({
   preview,
   onConfirmInstall,
   onCancel,
 }: BotPackInstallerModalProps) {
-  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
+  const previewKey = `${preview.intentId}:${preview.previewSha256}`;
+  const [confirmedPreviewKey, setConfirmedPreviewKey] = useState<string | null>(null);
+  const ownerConfirmed = confirmedPreviewKey === previewKey;
   const hasBlockers = preview.blockers.length > 0;
   const canConfirm = ownerConfirmed && !hasBlockers;
+  const keyedWarnings = buildKeyedMessages("warn", preview.lossReport.warnings);
+  const keyedBlockers = buildKeyedMessages("blocker", preview.blockers);
 
   return (
     <div
@@ -49,18 +65,18 @@ export function BotPackInstallerModal({
         </div>
       ) : null}
 
-      {preview.lossReport.warnings.length > 0 ? (
+      {keyedWarnings.length > 0 ? (
         <ul data-testid="loss-report-warnings">
-          {preview.lossReport.warnings.map((w) => (
-            <li key={`warn:${w}`}>{w}</li>
+          {keyedWarnings.map((item) => (
+            <li key={item.key}>{item.text}</li>
           ))}
         </ul>
       ) : null}
 
       {hasBlockers ? (
         <ul role="alert" data-testid="install-blockers">
-          {preview.blockers.map((b) => (
-            <li key={`blocker:${b}`}>{b}</li>
+          {keyedBlockers.map((item) => (
+            <li key={item.key}>{item.text}</li>
           ))}
         </ul>
       ) : null}
@@ -70,7 +86,7 @@ export function BotPackInstallerModal({
           type="checkbox"
           checked={ownerConfirmed}
           disabled={hasBlockers}
-          onChange={(e) => setOwnerConfirmed(e.target.checked)}
+          onChange={(e) => setConfirmedPreviewKey(e.target.checked ? previewKey : null)}
         />
         Install at L0 with paused routines and inert scripts
       </label>

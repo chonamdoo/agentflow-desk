@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CAROUSEL_WINDOW_SIZE,
   type CompiledPageBundle,
@@ -224,6 +224,35 @@ export function computeCarouselWindow<T>(
   return items.slice(start, start + windowSize);
 }
 
+export function decodeDataUriToBlob(dataUri: string, mimeType: string): Blob | null {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx <= 0) {
+    return null;
+  }
+  const header = dataUri.slice(0, commaIdx);
+  const payload = dataUri.slice(commaIdx + 1);
+  if (!header.startsWith("data:")) {
+    return null;
+  }
+  if (header.endsWith(";base64")) {
+    try {
+      const binary = atob(payload);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mimeType });
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return new Blob([decodeURIComponent(payload)], { type: mimeType });
+  } catch {
+    return null;
+  }
+}
+
 export interface BotPagesViewerProps {
   bundle: CompiledPageBundle;
   blobApi?: BlobUrlApi;
@@ -245,18 +274,45 @@ export function BotPagesViewer({
   );
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [carouselIndex, setCarouselIndex] = useState(0);
+  const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
 
-  const blobLruRef = useRef<PreviewBlobLru | null>(null);
-  if (!blobLruRef.current) {
-    blobLruRef.current = new PreviewBlobLru({ api: blobApi });
-  }
+  const blobLru = useMemo(() => new PreviewBlobLru({ api: blobApi }), [blobApi]);
 
   useEffect(() => {
-    const lru = blobLruRef.current;
     return () => {
-      lru?.clear();
+      blobLru.clear();
     };
-  }, []);
+  }, [blobLru]);
+
+  const effectiveSortColumn = useMemo(() => {
+    if (sortColumn && bundle.dataSnapshot.columns.some((c) => c.key === sortColumn)) {
+      return sortColumn;
+    }
+    return bundle.dataSnapshot.columns[0]?.key ?? null;
+  }, [bundle.dataSnapshot.columns, sortColumn]);
+
+  const clampedCarouselIndex =
+    bundle.assets.length === 0 ? 0 : Math.min(carouselIndex, bundle.assets.length - 1);
+  const activeAsset = bundle.assets[clampedCarouselIndex] ?? null;
+
+  useEffect(() => {
+    if (!activeAsset?.dataUri) {
+      setActivePreviewUrl(null);
+      return;
+    }
+    const cacheKey = `${activeAsset.assetId}:${activeAsset.sha256}`;
+    const cached = blobLru.get(cacheKey);
+    if (cached) {
+      setActivePreviewUrl(cached);
+      return;
+    }
+    const blob = decodeDataUriToBlob(activeAsset.dataUri, activeAsset.mimeType);
+    if (!blob) {
+      setActivePreviewUrl(null);
+      return;
+    }
+    setActivePreviewUrl(blobLru.put(cacheKey, blob));
+  }, [blobLru, activeAsset]);
 
   const kpiChecks = useMemo(
     () => computeKpiVerification(bundle.dataSnapshot),
@@ -270,27 +326,17 @@ export function BotPagesViewer({
         searchText,
         dateFrom,
         dateTo,
-        sortColumn,
+        sortColumn: effectiveSortColumn,
         sortDir,
         limit: MAX_RENDERED_LIBRARY_ROWS,
       }),
-    [bundle.dataSnapshot, searchText, dateFrom, dateTo, sortColumn, sortDir],
+    [bundle.dataSnapshot, searchText, dateFrom, dateTo, effectiveSortColumn, sortDir],
   );
 
   const visibleAssets = useMemo(
-    () => computeCarouselWindow(bundle.assets, carouselIndex, CAROUSEL_WINDOW_SIZE),
-    [bundle.assets, carouselIndex],
+    () => computeCarouselWindow(bundle.assets, clampedCarouselIndex, CAROUSEL_WINDOW_SIZE),
+    [bundle.assets, clampedCarouselIndex],
   );
-
-  const activePreviewUrl = useMemo(() => {
-    const lru = blobLruRef.current;
-    const active = visibleAssets[0];
-    if (!lru || !active?.dataUri) return null;
-    const cached = lru.get(active.assetId);
-    if (cached) return cached;
-    const blob = new Blob([active.dataUri], { type: active.mimeType });
-    return lru.put(active.assetId, blob);
-  }, [visibleAssets]);
 
   return (
     <section className="p45-pages-viewer" data-testid="bot-pages-viewer">
@@ -351,7 +397,7 @@ export function BotPagesViewer({
           ) : null}
           <select
             aria-label="Sort column"
-            value={sortColumn ?? ""}
+            value={effectiveSortColumn ?? ""}
             onChange={(e) => setSortColumn(e.target.value || null)}
           >
             {bundle.dataSnapshot.columns.map((c) => (
@@ -395,19 +441,29 @@ export function BotPagesViewer({
         <div data-testid="asset-carousel">
           <button
             type="button"
-            disabled={carouselIndex <= 0}
-            onClick={() => setCarouselIndex((i) => Math.max(0, i - 1))}
+            disabled={clampedCarouselIndex <= 0}
+            onClick={() =>
+              setCarouselIndex((i) => Math.max(0, Math.min(i, bundle.assets.length - 1) - 1))
+            }
           >
             Prev Slide
           </button>
           <button
             type="button"
-            disabled={carouselIndex >= bundle.assets.length - 1}
-            onClick={() => setCarouselIndex((i) => Math.min(bundle.assets.length - 1, i + 1))}
+            disabled={clampedCarouselIndex >= bundle.assets.length - 1}
+            onClick={() =>
+              setCarouselIndex((i) =>
+                Math.min(bundle.assets.length - 1, Math.min(i, bundle.assets.length - 1) + 1),
+              )
+            }
           >
             Next Slide
           </button>
-          <div data-testid="carousel-window-items" data-preview-url={activePreviewUrl ?? ""}>
+          <div
+            data-testid="carousel-window-items"
+            data-active-asset={activeAsset?.assetId ?? ""}
+            data-preview-url={activePreviewUrl ?? ""}
+          >
             {visibleAssets.map((asset) => (
               <span key={asset.assetId} data-testid={`carousel-item-${asset.assetId}`}>
                 {asset.assetId}

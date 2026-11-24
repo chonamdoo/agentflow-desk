@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,7 +11,10 @@ import {
 } from "../../src/bots/pages/page-approval-gate";
 import { PageStore } from "../../src/bots/pages/page-store";
 import {
+  buildStrictMetaCsp,
+  canonicalJson,
   compileSandboxedPage,
+  escapeHtml,
   PageCompileError,
   sha256Hex,
   verifyCompiledPageBundle,
@@ -95,8 +98,20 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
     expect(bundle.html).toContain("data:image/png;base64,iVBORw0KGgo=");
     expect(bundle.html).toContain('data-inert-href="https://docs.example/guide"');
     expect(bundle.html).toContain('data-inert-href="blocked:unsafe-scheme"');
+    expect(bundle.html).toContain(
+      `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(buildStrictMetaCsp(bundle.styleSha256))}">`,
+    );
     expect(bundle.inertLinks).toHaveLength(2);
     expect(verifyCompiledPageBundle(bundle).ok).toBe(true);
+    const metaTamperedHtml = bundle.html.replace("default-src &#39;none&#39;", "default-src *");
+    expect(metaTamperedHtml).not.toBe(bundle.html);
+    expect(
+      verifyCompiledPageBundle({
+        ...bundle,
+        html: metaTamperedHtml,
+        compiledSha256: sha256Hex(metaTamperedHtml),
+      }),
+    ).toEqual({ ok: false, reason: "meta_csp_missing_or_mismatch" });
 
     expect(() =>
       compileSandboxedPage({
@@ -404,5 +419,150 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
         nowMs: 3500,
       }),
     ).toEqual({ status: 409, ok: false, reason: "compiled_html_hash_mismatch" });
+  });
+
+  it("enforces 6-field DB<->bundle hash pinning (including dataSnapshot), blocks symlinks & out-of-home deliverables, and fails closed on past expiresAt or missing v1 bundle", () => {
+    const home = makeTempHome();
+    const outsideDir = makeTempHome();
+    const db = new DatabaseSync(":memory:");
+    const store = new PageStore(db, home);
+
+    const v1 = store.saveCompiledPage({
+      ownerId: "owner-1",
+      compileInput: {
+        pageId: "page-pin-1",
+        botId: "bot-cafe",
+        title: "Pinned Snapshot",
+        sourceKind: "html_subset",
+        htmlSource: "<p>Sales v1</p>",
+        dataSnapshot: {
+          columns: [
+            {
+              key: "amount",
+              label: "Amount",
+              dataType: "number",
+              filterable: true,
+              sortable: true,
+            },
+          ],
+          rows: [{ amount: 100 }],
+          declaredKpis: [],
+        },
+        assets: [],
+      },
+      nowMs: 1000,
+    });
+
+    const pastShare = store.sharePage({
+      pageId: "page-pin-1",
+      ownerId: "owner-1",
+      visibility: "link",
+      allowedReaders: [],
+      approvalId: "apr-past",
+      expiresAt: 1000,
+      nowMs: 1000,
+      approvalPort: createRecordingApprovalPort(new Set()).port,
+    });
+    expect(pastShare).toEqual({ ok: false, reason: "expires_at_must_be_in_future" });
+
+    const forged = JSON.parse(readFileSync(v1.record.bundlePath, "utf8")) as {
+      dataSnapshot: {
+        columns: unknown[];
+        rows: Array<{ amount: number }>;
+        declaredKpis: unknown[];
+      };
+      dataSnapshotSha256: string;
+    };
+    forged.dataSnapshot.rows = [{ amount: 999999 }];
+    forged.dataSnapshotSha256 = sha256Hex(canonicalJson(forged.dataSnapshot));
+    writeFileSync(v1.record.bundlePath, JSON.stringify(forged), "utf8");
+
+    expect(
+      store.readPageForViewer({
+        pageId: "page-pin-1",
+        viewerId: "owner-1",
+        isOwner: true,
+        nowMs: 1500,
+      }),
+    ).toEqual({ status: 409, ok: false, reason: "data_snapshot_sha256_mismatch" });
+
+    const outsideSecret = join(outsideDir, "outside.txt");
+    writeFileSync(outsideSecret, "secret-outside", "utf8");
+    db.exec(`
+      CREATE TABLE bot_deliverables (
+        deliverable_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL,
+        artifact_sha256 TEXT,
+        vault_path TEXT,
+        byte_length INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    db.prepare(
+      "INSERT INTO bot_deliverables VALUES ('deliv-escape', 'bot-cafe', 'Escape', 'SEALED', ?, ?, ?, 1600)",
+    ).run(sha256Hex("secret-outside"), outsideSecret, 14);
+
+    const index = new BotLibraryIndex(db, home);
+    const indexed = index.query({ botId: "bot-cafe" });
+    expect(indexed.find((e) => e.id === "page-pin-1")?.integrity).toBe("TAMPERED");
+    expect(indexed.find((e) => e.id === "page-pin-1")?.tamperReason).toBe(
+      "data_snapshot_sha256_mismatch",
+    );
+    expect(indexed.find((e) => e.id === "deliv-escape")?.integrity).toBe("TAMPERED");
+    expect(indexed.find((e) => e.id === "deliv-escape")?.tamperReason).toBe("path_outside_root");
+
+    const v2 = store.saveCompiledPage({
+      ownerId: "owner-1",
+      compileInput: {
+        pageId: "page-pin-1",
+        botId: "bot-cafe",
+        title: "Pinned Snapshot v2",
+        sourceKind: "html_subset",
+        htmlSource: "<p>Sales v2</p>",
+        assets: [],
+      },
+      nowMs: 2000,
+    });
+    rmSync(v1.record.bundlePath, { force: true });
+    const v2Digest = computePageShareApprovalDigest({
+      pageId: v2.record.pageId,
+      version: 2,
+      baseVersion: 1,
+      sourceSha256: v2.record.sourceSha256,
+      dataSnapshotSha256: v2.record.dataSnapshotSha256,
+      compiledSha256: v2.record.compiledSha256,
+      assetsSha256: v2.record.assetsSha256,
+      styleSha256: v2.record.styleSha256,
+      compilerVersion: v2.record.compilerVersion,
+      visibility: "link",
+      allowedReaders: [],
+    });
+    const shareMissingPrev = store.sharePage({
+      pageId: "page-pin-1",
+      ownerId: "owner-1",
+      visibility: "link",
+      allowedReaders: [],
+      approvalId: "apr-v2-missing-prev",
+      expiresAt: 9000,
+      nowMs: 2100,
+      approvalPort: createRecordingApprovalPort(new Set([v2Digest])).port,
+    });
+    expect(shareMissingPrev).toEqual({
+      ok: false,
+      reason: "previous_version_bundle_missing_or_tampered",
+    });
+
+    rmSync(v2.record.bundlePath, { force: true });
+    symlinkSync(outsideSecret, v2.record.bundlePath);
+    expect(
+      store.readPageForViewer({
+        pageId: "page-pin-1",
+        viewerId: "owner-1",
+        isOwner: true,
+        nowMs: 2200,
+      }),
+    ).toEqual({ status: 409, ok: false, reason: "symlink_segment_forbidden" });
   });
 });

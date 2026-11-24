@@ -16,7 +16,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
   const [integrity, setIntegrity] = useState<"all" | LibraryIntegrityStatus>("all");
   const [search, setSearch] = useState("");
 
-  const visibleEntries = useMemo(() => {
+  const { visibleEntries, totalFiltered } = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const filtered = entries.filter((item) => {
       if (category !== "all" && item.category !== category) return false;
@@ -30,7 +30,10 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
       }
       return true;
     });
-    return filtered.slice(0, MAX_RENDERED_LIBRARY_ROWS);
+    return {
+      visibleEntries: filtered.slice(0, MAX_RENDERED_LIBRARY_ROWS),
+      totalFiltered: filtered.length,
+    };
   }, [entries, category, integrity, search]);
 
   return (
@@ -87,7 +90,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
           </li>
         ))}
       </ul>
-      {entries.length > MAX_RENDERED_LIBRARY_ROWS ? (
+      {totalFiltered > MAX_RENDERED_LIBRARY_ROWS ? (
         <p data-testid="library-row-cap-notice">Displaying top {MAX_RENDERED_LIBRARY_ROWS} rows</p>
       ) : null}
     </section>
