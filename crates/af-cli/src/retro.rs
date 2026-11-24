@@ -632,7 +632,8 @@ fn analyze_run_with_request(
         "aborted" => {
             metrics.aborted = metrics.aborted.saturating_add(1);
             let cause = per_run.abort_cause.unwrap_or("unknown");
-            *metrics.aborted_by_cause.entry(cause).or_insert(0) += 1;
+            let entry = metrics.aborted_by_cause.entry(cause).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         _ => metrics.active = metrics.active.saturating_add(1),
     }
@@ -965,7 +966,8 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
             "aborted" => {
                 acc.aborted = acc.aborted.saturating_add(1);
                 let cause = r.abort_cause.unwrap_or("unknown");
-                *acc.aborted_by_cause.entry(cause).or_insert(0) += 1;
+                let entry = acc.aborted_by_cause.entry(cause).or_insert(0);
+                *entry = entry.saturating_add(1);
             }
             _ => acc.active = acc.active.saturating_add(1),
         }
@@ -1392,7 +1394,8 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
         _ => Vec::new(),
     };
     af_core::sort::ord(&mut ids);
-    let ctl = crate::control::read(&common).ok().flatten();
+    let ctl = crate::control::read(&common)
+        .map_err(|e| (format!("cannot read control ledger: {e}"), 2))?;
     let mut metrics = RetroMetrics::default();
     for run_id in &ids {
         let records = snapshot(&common, run_id, "af retro")?;

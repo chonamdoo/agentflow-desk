@@ -543,3 +543,11 @@ def test_retro_issue_181_cohorts_denominator_missing_cost_and_pending_abort_read
     assert any(r["summary_reused"] is True for r in body["runs"])
     assert not (p_active.parent / "lock").exists()
     assert _snapshot_tree(tmp_path) == before_tree
+
+    ctl_path = repo / ".git" / "agent-flow" / "control.jsonl"
+    ctl_path.write_bytes(b"{corrupt-control\n")
+    ctl_before = ctl_path.read_bytes()
+    corrupt_res = gh.af(af_bin, repo, "retro", "--json")
+    assert corrupt_res.returncode == 2 and corrupt_res.stdout == ""
+    assert "control" in corrupt_res.stderr.lower()
+    assert ctl_path.read_bytes() == ctl_before
