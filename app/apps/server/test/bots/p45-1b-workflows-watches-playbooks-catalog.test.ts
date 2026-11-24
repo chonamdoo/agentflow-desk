@@ -592,6 +592,45 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         }),
       ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
 
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE id IN 'pragma_compile_options'",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_IN_LIST_REQUIRED");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE id IN main.'pragma_module_list'",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_IN_LIST_REQUIRED");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE id IN rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_IN_LIST_REQUIRED");
+
+      const inListRes = executeBoundedTabularQuery({
+        format: "csv",
+        source: bigCsv,
+        sql: "SELECT id FROM rows WHERE id IN (1, 2) ORDER BY id ASC",
+        maxRows: 50,
+        maxOutputBytes: 8_192,
+      });
+      expect(inListRes.rows).toEqual([{ id: 1 }, { id: 2 }]);
+
       const csvCollisionRes = executeBoundedTabularQuery({
         format: "csv",
         source: "a-b,a_b\n10,20\n",

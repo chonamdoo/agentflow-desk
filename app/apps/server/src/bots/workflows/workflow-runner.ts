@@ -508,6 +508,8 @@ function assertReadOnlyTabularSql(sql: string): string {
         }
         fromCount += 1;
         fromIndex = i;
+      } else if (tok.lower === "in" && tokens[i + 1]?.kind !== "lparen") {
+        throw new Error("E_TABULAR_SQL_IN_LIST_REQUIRED");
       }
     } else if (tok.kind === "quoted_ident") {
       const lowered = tok.text.toLowerCase();
@@ -681,7 +683,7 @@ export function executeBoundedTabularQuery(input: {
       P45_WORKFLOW_LIMITS.handedInputMaxBytes,
     );
 
-    memDb.exec("PRAGMA query_only = ON");
+    memDb.exec("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;");
     const stmt = memDb.prepare(safeSql);
     const boundedRows: Array<Record<string, unknown>> = [];
     let truncated = false;
