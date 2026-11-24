@@ -1,0 +1,249 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type ActionClass,
+  ActionClassSchema,
+  type ApprovalChannel,
+  ApprovalChannelSchema,
+  type BotApproval,
+  BotApprovalSchema,
+  Sha256HexSchema,
+} from "../../../../../packages/contracts/src/bots";
+import {
+  assertApprovalChannelAuthorized,
+  BotStoreError,
+  getMaxApprovalTtlSec,
+  runInImmediateTx,
+} from "./bot-validation";
+
+export interface CreateApprovalInput {
+  readonly approvalId?: string;
+  readonly botId: string;
+  readonly runId: string;
+  readonly actionId: string;
+  readonly actionClass: ActionClass;
+  readonly payloadSha256: string;
+  readonly ttlSec: number;
+}
+
+export type ConsumeApprovalResult =
+  | { readonly consumed: true; readonly approval: BotApproval }
+  | {
+      readonly consumed: false;
+      readonly reason:
+        | "estop_active"
+        | "bot_not_found"
+        | "bot_not_active"
+        | "epoch_mismatch"
+        | "not_consumable";
+    };
+
+export interface ApprovalStoreFaults {
+  readonly disableApprovalCasEpochCheck?: boolean;
+  readonly disableApprovalSingleUseCheck?: boolean;
+  readonly disableEstopCheck?: boolean;
+}
+
+type SqlRow = Record<string, unknown>;
+
+export function mapApprovalRow(row: SqlRow): BotApproval {
+  return BotApprovalSchema.parse({
+    approvalId: String(row.approval_id),
+    botId: String(row.bot_id),
+    runId: String(row.run_id),
+    actionId: String(row.action_id),
+    actionClass: String(row.action_class),
+    payloadSha256: String(row.payload_sha256),
+    policyEpoch: Number(row.policy_epoch),
+    status: String(row.status),
+    createdAt: Number(row.created_at),
+    expiresAt: Number(row.expires_at),
+    approvedAt: row.approved_at === null ? null : Number(row.approved_at),
+    consumedAt: row.consumed_at === null ? null : Number(row.consumed_at),
+    approvedBy: row.approved_by === null ? null : String(row.approved_by),
+    channel: row.channel === null ? null : String(row.channel),
+  });
+}
+
+function isEstopFlagActive(db: DatabaseSync): boolean {
+  const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+    | { value: string }
+    | undefined;
+  return row?.value === "1";
+}
+
+export function createApprovalRequestRecord(
+  db: DatabaseSync,
+  input: CreateApprovalInput,
+  nowMs: number,
+): BotApproval {
+  const actionClass = ActionClassSchema.parse(input.actionClass);
+  const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
+  const maxTtl = getMaxApprovalTtlSec(actionClass);
+  if (!Number.isInteger(input.ttlSec) || input.ttlSec <= 0) {
+    throw new BotStoreError("invalid_ttl", "Approval ttlSec must be a positive integer");
+  }
+  if (input.ttlSec > maxTtl) {
+    throw new BotStoreError(
+      "ttl_exceeds_class_limit",
+      `Approval ttlSec (${input.ttlSec}) exceeds max (${maxTtl}s) for '${actionClass}'`,
+    );
+  }
+  const approvalId = input.approvalId ?? `apr_${randomUUID().replaceAll("-", "")}`;
+  return runInImmediateTx(db, () => {
+    if (isEstopFlagActive(db)) {
+      throw new BotStoreError("estop_active", "Cannot create approval while estop is active");
+    }
+    const bot = db
+      .prepare("SELECT bot_id, policy_epoch, state FROM bots WHERE bot_id = ?")
+      .get(input.botId) as { bot_id: string; policy_epoch: number; state: string } | undefined;
+    if (!bot) throw new BotStoreError("bot_not_found", `Bot '${input.botId}' not found`);
+    if (bot.state !== "active") {
+      throw new BotStoreError("bot_not_active", `Bot '${input.botId}' is not active`);
+    }
+    const expiresAt = nowMs + input.ttlSec * 1000;
+    db.prepare(
+      `INSERT INTO bot_approvals (
+         approval_id, bot_id, run_id, action_id, action_class, payload_sha256,
+         policy_epoch, status, created_at, expires_at, approved_at, consumed_at, approved_by, channel
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
+    ).run(
+      approvalId,
+      bot.bot_id,
+      input.runId,
+      input.actionId,
+      actionClass,
+      payloadSha256,
+      bot.policy_epoch,
+      nowMs,
+      expiresAt,
+    );
+    const row = db
+      .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
+      .get(approvalId) as SqlRow;
+    return mapApprovalRow(row);
+  });
+}
+
+export function approveRequestRecord(
+  db: DatabaseSync,
+  approvalId: string,
+  opts: {
+    readonly approvedBy: string;
+    readonly channel: ApprovalChannel;
+    readonly biometricVerified?: boolean;
+    readonly tainted?: boolean;
+    readonly nowMs: number;
+  },
+): BotApproval | null {
+  const channel = ApprovalChannelSchema.parse(opts.channel);
+  return runInImmediateTx(db, () => {
+    if (isEstopFlagActive(db)) return null;
+    const existing = db
+      .prepare("SELECT bot_id, policy_epoch, action_class FROM bot_approvals WHERE approval_id = ?")
+      .get(approvalId) as
+      | { bot_id: string; policy_epoch: number; action_class: ActionClass }
+      | undefined;
+    if (!existing) return null;
+    assertApprovalChannelAuthorized(existing.action_class, channel, {
+      biometricVerified: opts.biometricVerified,
+      tainted: opts.tainted,
+    });
+    const bot = db
+      .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
+      .get(existing.bot_id) as { policy_epoch: number; state: string } | undefined;
+    if (bot?.state !== "active" || bot.policy_epoch !== existing.policy_epoch) return null;
+    const upd = db
+      .prepare(
+        `UPDATE bot_approvals
+            SET status = 'approved', approved_at = ?, approved_by = ?, channel = ?
+          WHERE approval_id = ? AND status = 'pending' AND policy_epoch = ? AND expires_at > ?`,
+      )
+      .run(opts.nowMs, opts.approvedBy, channel, approvalId, bot.policy_epoch, opts.nowMs);
+    if (Number(upd.changes) !== 1) return null;
+    const row = db
+      .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
+      .get(approvalId) as SqlRow;
+    return mapApprovalRow(row);
+  });
+}
+
+export function consumeApprovalRecord(
+  db: DatabaseSync,
+  input: {
+    readonly approvalId: string;
+    readonly botId: string;
+    readonly payloadSha256: string;
+    readonly policyEpoch: number;
+    readonly nowMs: number;
+  },
+  faults?: ApprovalStoreFaults,
+): ConsumeApprovalResult {
+  const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
+  return runInImmediateTx(db, () => {
+    if (!faults?.disableEstopCheck && isEstopFlagActive(db)) {
+      return { consumed: false, reason: "estop_active" };
+    }
+    const bot = db
+      .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
+      .get(input.botId) as { policy_epoch: number; state: string } | undefined;
+    if (!bot) return { consumed: false, reason: "bot_not_found" };
+    if (bot.state !== "active") return { consumed: false, reason: "bot_not_active" };
+    if (!faults?.disableApprovalCasEpochCheck && bot.policy_epoch !== input.policyEpoch) {
+      return { consumed: false, reason: "epoch_mismatch" };
+    }
+
+    if (faults?.disableApprovalSingleUseCheck) {
+      const row = db
+        .prepare(
+          `SELECT * FROM bot_approvals
+            WHERE approval_id = ? AND bot_id = ? AND payload_sha256 = ? AND expires_at > ?
+              AND status IN ('approved', 'consumed')`,
+        )
+        .get(input.approvalId, input.botId, payloadSha256, input.nowMs) as SqlRow | undefined;
+      if (!row) return { consumed: false, reason: "not_consumable" };
+      db.prepare(
+        "UPDATE bot_approvals SET status = 'consumed', consumed_at = ? WHERE approval_id = ?",
+      ).run(input.nowMs, input.approvalId);
+      const updated = db
+        .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
+        .get(input.approvalId) as SqlRow;
+      return { consumed: true, approval: mapApprovalRow(updated) };
+    }
+
+    const epochClause = faults?.disableApprovalCasEpochCheck ? "" : "AND policy_epoch = ?";
+    const sql = `UPDATE bot_approvals
+        SET status = 'consumed', consumed_at = ?
+      WHERE approval_id = ?
+        AND bot_id = ?
+        AND status = 'approved'
+        AND consumed_at IS NULL
+        AND payload_sha256 = ?
+        ${epochClause}
+        AND expires_at > ?`;
+    const params = faults?.disableApprovalCasEpochCheck
+      ? [input.nowMs, input.approvalId, input.botId, payloadSha256, input.nowMs]
+      : [input.nowMs, input.approvalId, input.botId, payloadSha256, input.policyEpoch, input.nowMs];
+    const upd = db.prepare(sql).run(...params);
+    if (Number(upd.changes) !== 1) {
+      return { consumed: false, reason: "not_consumable" };
+    }
+    const row = db
+      .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
+      .get(input.approvalId) as SqlRow;
+    return { consumed: true, approval: mapApprovalRow(row) };
+  });
+}
+
+export function expireStaleApprovalsInTx(db: DatabaseSync, nowMs: number): number {
+  return runInImmediateTx(db, () => {
+    const res = db
+      .prepare(
+        `UPDATE bot_approvals
+            SET status = 'expired'
+          WHERE status IN ('pending', 'approved') AND expires_at <= ?`,
+      )
+      .run(nowMs);
+    return Number(res.changes);
+  });
+}

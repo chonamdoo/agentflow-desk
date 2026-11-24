@@ -2,6 +2,7 @@ import {
   type ActionClass,
   type ActionDescriptor,
   ActionDescriptorSchema,
+  type BotCapability,
   type BotGuard,
   type Decision,
   type PolicySnapshot,
@@ -11,25 +12,19 @@ import {
 export const GENERAL_APPROVAL_TTL_SEC = 600;
 export const HIGH_RISK_APPROVAL_TTL_SEC = 300;
 
+export interface PolicyFaults {
+  readonly alwaysAllow?: boolean;
+  readonly disableUnknownToolFailClosed?: boolean;
+  readonly disableTaintCeiling?: boolean;
+  readonly disableScopeCheck?: boolean;
+  readonly disableEpochCheck?: boolean;
+  readonly disableEstopCheck?: boolean;
+}
+
 const DECISION_RANK: Readonly<Record<Decision["kind"], number>> = Object.freeze({
   allow: 0,
   ask: 1,
   deny: 2,
-});
-
-const CLASS_SEVERITY: Readonly<Record<ActionClass, number>> = Object.freeze({
-  read_local: 0,
-  read_remote_verified: 1,
-  read_remote: 2,
-  draft_local: 3,
-  write_scoped: 4,
-  write_external: 5,
-  af_delegate: 6,
-  credential_fill: 7,
-  bot_contact: 8,
-  send: 9,
-  financial: 10,
-  destructive: 11,
 });
 
 export function mostRestrictive(...decisions: readonly Decision[]): Decision {
@@ -56,6 +51,115 @@ export function mostRestrictive(...decisions: readonly Decision[]): Decision {
   return winning;
 }
 
+export function normalizeWorkspacePath(rawPath: string): string | null {
+  if (rawPath.length === 0 || rawPath.includes("\0") || rawPath.includes("\\")) {
+    return null;
+  }
+  const trimmed = rawPath.startsWith("./") ? rawPath.slice(2) : rawPath;
+  if (trimmed.length === 0 || trimmed.startsWith("/")) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  const clean: string[] = [];
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") {
+      return null;
+    }
+    clean.push(seg);
+  }
+  return clean.join("/");
+}
+
+function matchGlobSegments(
+  patSegs: readonly string[],
+  pi: number,
+  pathSegs: readonly string[],
+  si: number,
+): boolean {
+  if (pi === patSegs.length && si === pathSegs.length) return true;
+  if (pi === patSegs.length) return false;
+  const pat = patSegs[pi];
+  if (pat === "**") {
+    if (matchGlobSegments(patSegs, pi + 1, pathSegs, si)) return true;
+    if (si < pathSegs.length && matchGlobSegments(patSegs, pi, pathSegs, si + 1)) return true;
+    return false;
+  }
+  if (si === pathSegs.length) return false;
+  const seg = pathSegs[si] as string;
+  const regexStr = `^${(pat as string)
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replaceAll("*", "[^/]*")}$`;
+  if (!new RegExp(regexStr).test(seg)) return false;
+  return matchGlobSegments(patSegs, pi + 1, pathSegs, si + 1);
+}
+
+export function matchesNormalizedGlob(normalizedPath: string, pattern: string): boolean {
+  if (pattern.length === 0 || pattern.includes("\0") || pattern.includes("\\")) {
+    return false;
+  }
+  const cleanPattern = pattern.startsWith("./") ? pattern.slice(2) : pattern;
+  if (cleanPattern.startsWith("/")) return false;
+  const patSegs = cleanPattern.split("/");
+  if (patSegs.some((s) => s === "" || s === "." || s === "..")) return false;
+  const pathSegs = normalizedPath.split("/");
+  return matchGlobSegments(patSegs, 0, pathSegs, 0);
+}
+
+export function extractWriteScopePatterns(scopeJson: string): readonly string[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(scopeJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const patterns: string[] = [];
+  if (typeof obj.glob === "string") {
+    patterns.push(obj.glob);
+  } else if (Array.isArray(obj.globs) && obj.globs.every((g) => typeof g === "string")) {
+    patterns.push(...(obj.globs as string[]));
+  } else if (typeof obj.prefix === "string") {
+    const cleanPrefix = obj.prefix.replace(/\/+$/, "");
+    if (cleanPrefix.length === 0) return null;
+    patterns.push(`${cleanPrefix}/${"*".repeat(2)}`);
+  } else {
+    return null;
+  }
+  return patterns.length > 0 ? patterns : null;
+}
+
+type WriteScopeResult = "in_scope" | "out_of_scope" | "invalid_fail_closed";
+
+function checkWriteScope(
+  action: ActionDescriptor,
+  capabilities: readonly BotCapability[],
+): WriteScopeResult {
+  if (action.target.kind !== "path") {
+    return "invalid_fail_closed";
+  }
+  const normalizedTarget = normalizeWorkspacePath(action.target.value);
+  if (normalizedTarget === null) {
+    return "invalid_fail_closed";
+  }
+  const writeCaps = capabilities.filter((c) => c.capability === "fs.write");
+  if (writeCaps.length === 0) {
+    return "out_of_scope";
+  }
+  for (const cap of writeCaps) {
+    const patterns = extractWriteScopePatterns(cap.scopeJson);
+    if (patterns === null) {
+      return "invalid_fail_closed";
+    }
+    if (patterns.some((pat) => matchesNormalizedGlob(normalizedTarget, pat))) {
+      return "in_scope";
+    }
+  }
+  return "out_of_scope";
+}
+
 export interface ToolClassification {
   readonly effectiveClass: ActionClass;
   readonly reason: string;
@@ -65,6 +169,7 @@ export interface ToolClassification {
 export function classifyAction(
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
+  faults?: PolicyFaults,
 ): ToolClassification {
   if (action.reversible === null) {
     return { effectiveClass: "destructive", reason: "unknown_reversibility_fail_closed" };
@@ -72,14 +177,22 @@ export function classifyAction(
 
   const registered = snapshot.registeredTools.find((t) => t.tool === action.tool);
   if (!registered) {
+    if (faults?.disableUnknownToolFailClosed) {
+      return { effectiveClass: action.class, reason: "fault_unknown_tool_bypassed" };
+    }
     return { effectiveClass: "destructive", reason: "unknown_tool_fail_closed" };
   }
 
-  const connectorId = action.connectorId ?? registered.connectorId;
-  let effectiveClass: ActionClass =
-    CLASS_SEVERITY[action.class] >= CLASS_SEVERITY[registered.class]
-      ? action.class
-      : registered.class;
+  if (action.class !== registered.class) {
+    return { effectiveClass: "destructive", reason: "action_class_mismatch_fail_closed" };
+  }
+
+  if (action.reversible && !registered.reversible) {
+    return { effectiveClass: "destructive", reason: "reversibility_mismatch_fail_closed" };
+  }
+
+  let effectiveClass: ActionClass = registered.class;
+  const connectorId = registered.connectorId;
 
   if (connectorId !== undefined) {
     const conn = snapshot.connections.find((c) => c.connectorId === connectorId);
@@ -113,7 +226,7 @@ export function classifyAction(
   return {
     effectiveClass,
     reason: "static_registry",
-    guardKey: action.guardKey ?? registered.guardKey,
+    guardKey: registered.guardKey,
   };
 }
 
@@ -134,6 +247,7 @@ function evaluateLevelMatrix(
   effectiveLevel: number,
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
+  faults?: PolicyFaults,
 ): Decision {
   switch (effectiveClass) {
     case "read_local":
@@ -148,15 +262,36 @@ function evaluateLevelMatrix(
       return effectiveLevel >= 1
         ? { kind: "allow", rule: "matrix_draft_local_l1" }
         : { kind: "ask", rule: "matrix_draft_local_l0", approvalTtlSec: GENERAL_APPROVAL_TTL_SEC };
-    case "write_scoped":
-      if (effectiveLevel >= 2 && snapshot.capabilities.some((c) => c.capability === "fs.write")) {
-        return { kind: "allow", rule: "matrix_write_scoped_l2" };
+    case "write_scoped": {
+      if (faults?.disableScopeCheck) {
+        return effectiveLevel >= 2
+          ? { kind: "allow", rule: "fault_write_scoped_bypassed" }
+          : {
+              kind: "ask",
+              rule: "matrix_write_scoped_ask",
+              approvalTtlSec: GENERAL_APPROVAL_TTL_SEC,
+            };
+      }
+      const scopeStatus = checkWriteScope(action, snapshot.capabilities);
+      if (scopeStatus === "invalid_fail_closed") {
+        return {
+          kind: "ask",
+          rule: "matrix_write_scoped_invalid_destructive",
+          approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
+        };
+      }
+      if (effectiveLevel >= 2 && scopeStatus === "in_scope") {
+        return { kind: "allow", rule: "matrix_write_scoped_in_scope" };
       }
       return {
         kind: "ask",
-        rule: "matrix_write_scoped_ask",
+        rule:
+          scopeStatus === "out_of_scope"
+            ? "matrix_write_scoped_out_of_scope"
+            : "matrix_write_scoped_ask",
         approvalTtlSec: GENERAL_APPROVAL_TTL_SEC,
       };
+    }
     case "write_external":
       if (effectiveLevel >= 3) {
         return { kind: "allow", rule: "matrix_write_external_l3" };
@@ -189,7 +324,10 @@ function evaluateLevelMatrix(
         effectiveLevel >= 2 &&
         action.credentialId !== undefined &&
         snapshot.credentialGrants.some(
-          (g) => g.credentialId === action.credentialId && g.origin === action.target.value,
+          (g) =>
+            g.botId === snapshot.botId &&
+            g.credentialId === action.credentialId &&
+            g.origin === action.target.value,
         )
       ) {
         return { kind: "allow", rule: "matrix_credential_fill_granted" };
@@ -282,8 +420,12 @@ function evaluateGuardRule(
   return { kind: "allow", rule: `guard_daily_allowance:${guard.guard}` };
 }
 
-function evaluateTaintRule(effectiveClass: ActionClass, action: ActionDescriptor): Decision {
-  if (!action.taint) {
+function evaluateTaintRule(
+  effectiveClass: ActionClass,
+  action: ActionDescriptor,
+  faults?: PolicyFaults,
+): Decision {
+  if (!action.taint || faults?.disableTaintCeiling) {
     return { kind: "allow", rule: "taint_clean" };
   }
   if (effectiveClass === "financial" || effectiveClass === "destructive") {
@@ -309,7 +451,14 @@ function evaluateTaintRule(effectiveClass: ActionClass, action: ActionDescriptor
   return { kind: "allow", rule: "taint_ceiling_applied" };
 }
 
-export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot): Decision {
+export function decide(
+  rawAction: ActionDescriptor,
+  rawSnapshot: PolicySnapshot,
+  faults?: PolicyFaults,
+): Decision {
+  if (faults?.alwaysAllow) {
+    return { kind: "allow", rule: "fault_always_allow" };
+  }
   const actionParsed = ActionDescriptorSchema.safeParse(rawAction);
   const snapshotParsed = PolicySnapshotSchema.safeParse(rawSnapshot);
   if (!actionParsed.success || !snapshotParsed.success) {
@@ -323,8 +472,9 @@ export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot)
     return { kind: "deny", rule: "bot_id_mismatch" };
   }
 
-  const estopDecision: Decision =
-    snapshot.estop || snapshot.botState === "estopped"
+  const estopDecision: Decision = faults?.disableEstopCheck
+    ? { kind: "allow", rule: "fault_estop_bypassed" }
+    : snapshot.estop || snapshot.botState === "estopped"
       ? { kind: "deny", rule: "estop_active" }
       : snapshot.botState === "archived"
         ? { kind: "deny", rule: "bot_archived" }
@@ -333,12 +483,12 @@ export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot)
           : { kind: "allow", rule: "bot_active" };
 
   const epochDecision: Decision =
-    action.policyEpoch !== snapshot.policyEpoch
+    !faults?.disableEpochCheck && action.policyEpoch !== snapshot.policyEpoch
       ? { kind: "deny", rule: "stale_policy_epoch" }
       : { kind: "allow", rule: "epoch_current" };
 
-  const classified = classifyAction(action, snapshot);
-  const taintCeiling = action.taint ? 1 : 3;
+  const classified = classifyAction(action, snapshot, faults);
+  const taintCeiling = action.taint && !faults?.disableTaintCeiling ? 1 : 3;
   const effectiveLevel = Math.min(
     snapshot.autonomyLevel,
     snapshot.chainAuthorityCeiling,
@@ -350,6 +500,7 @@ export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot)
     effectiveLevel,
     action,
     snapshot,
+    faults,
   );
   const guardDecision = evaluateGuardRule(
     classified.effectiveClass,
@@ -357,13 +508,22 @@ export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot)
     snapshot,
     classified.guardKey,
   );
-  const taintDecision = evaluateTaintRule(classified.effectiveClass, action);
+  const taintDecision = evaluateTaintRule(classified.effectiveClass, action, faults);
 
-  return mostRestrictive(
+  const finalDecision = mostRestrictive(
     estopDecision,
     epochDecision,
     matrixDecision,
     guardDecision,
     taintDecision,
   );
+  if (finalDecision.kind === "allow") {
+    if (guardDecision.kind === "allow" && guardDecision.rule.startsWith("guard_daily_allowance:")) {
+      return guardDecision;
+    }
+    if (matrixDecision.kind === "allow") {
+      return matrixDecision;
+    }
+  }
+  return finalDecision;
 }

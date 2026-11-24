@@ -3,10 +3,71 @@ import { z } from "zod";
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const GIT_COMMIT_HEX_RE = /^[0-9a-f]{40}$/;
 export const BOT_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
+export const VAULT_REF_RE = /^vault:[a-zA-Z0-9._:-]{1,200}$/;
+export const GUARD_KEY_RE = /^[a-z0-9][a-z0-9:_-]{0,127}$/;
+
+const ENDPOINT_ALLOWED_HARNESSES = new Set<string>(["ollama", "lmstudio", "acp"]);
+const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function isValidIanaTimeZone(tz: string): boolean {
+  if (tz.length === 0 || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isHighRiskGuardKey(guard: string): boolean {
+  const normalized = guard.toLowerCase();
+  return (
+    normalized === "financial" ||
+    normalized === "destructive" ||
+    normalized.startsWith("financial:") ||
+    normalized.startsWith("destructive:")
+  );
+}
+
+export function validateProviderEndpoint(
+  harness: string,
+  endpoint: string | null,
+  allowedHosts?: readonly string[],
+): string | null {
+  if (endpoint === null) return null;
+  if (!ENDPOINT_ALLOWED_HARNESSES.has(harness)) {
+    return `endpoint is only allowed for ollama, lmstudio, or acp harnesses (got ${harness})`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return "endpoint must be a valid URL";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "endpoint scheme must be http or https";
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "endpoint must not contain userinfo credentials";
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    return "endpoint must not contain query parameters or fragments";
+  }
+  if (allowedHosts !== undefined) {
+    const host = parsed.hostname.toLowerCase();
+    const allowSet = new Set(allowedHosts.map((h) => h.toLowerCase()));
+    if (!LOOPBACK_HOSTS.has(host) && !allowSet.has(host)) {
+      return `endpoint host '${host}' must be loopback or owner-allowlisted`;
+    }
+  }
+  return null;
+}
 
 export const Sha256HexSchema = z.string().regex(SHA256_HEX_RE);
 export const GitCommitHexSchema = z.string().regex(GIT_COMMIT_HEX_RE);
 export const BotSlugSchema = z.string().regex(BOT_SLUG_RE);
+export const VaultRefSchema = z.string().regex(VAULT_REF_RE);
+export const GuardKeySchema = z.string().regex(GUARD_KEY_RE);
 
 export const HarnessIdSchema = z.enum([
   "claude-code",
@@ -28,8 +89,8 @@ export const ProviderBindingSchema = z
     harness: HarnessIdSchema,
     model: z.string().min(1).max(128),
     authMode: ProviderAuthModeSchema,
-    vaultRef: z.string().min(1).max(256).nullable().default(null),
-    endpoint: z.string().url().max(512).nullable().default(null),
+    vaultRef: VaultRefSchema.nullable().default(null),
+    endpoint: z.string().max(512).nullable().default(null),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -42,6 +103,14 @@ export const ProviderBindingSchema = z
         message: "vaultRef must be non-null if and only if authMode is vault_ref",
       });
     }
+    const endpointError = validateProviderEndpoint(val.harness, val.endpoint);
+    if (endpointError !== null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["endpoint"],
+        message: endpointError,
+      });
+    }
   });
 export type ProviderBinding = z.infer<typeof ProviderBindingSchema>;
 
@@ -51,8 +120,13 @@ export type BotKind = z.infer<typeof BotKindSchema>;
 export const BotStateSchema = z.enum(["active", "paused", "estopped", "archived"]);
 export type BotState = z.infer<typeof BotStateSchema>;
 
-export const AutonomyLevelSchema = z.number().int().min(0).max(3);
-export type AutonomyLevel = 0 | 1 | 2 | 3;
+export const AutonomyLevelSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+]);
+export type AutonomyLevel = z.infer<typeof AutonomyLevelSchema>;
 
 export const ExecTierSchema = z.union([z.literal(1), z.literal(2)]);
 export type ExecTier = z.infer<typeof ExecTierSchema>;
@@ -105,7 +179,7 @@ export const BotConnectionSchema = z
     connectorId: z.string().min(1).max(128),
     toolManifestSha256: Sha256HexSchema,
     verifiedReadOnly: z.boolean(),
-    vaultRef: z.string().min(1).max(256).nullable(),
+    vaultRef: VaultRefSchema.nullable(),
   })
   .strict();
 export type BotConnection = z.infer<typeof BotConnectionSchema>;
@@ -128,7 +202,7 @@ export type GuardMode = z.infer<typeof GuardModeSchema>;
 export const BotGuardSchema = z
   .object({
     botId: z.string().min(1).max(128),
-    guard: z.string().min(1).max(128),
+    guard: GuardKeySchema,
     mode: GuardModeSchema,
     dailyCap: z.number().int().positive().nullable(),
     perActionCapMinor: z.number().int().nonnegative().nullable(),
@@ -136,10 +210,7 @@ export const BotGuardSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
-    if (
-      (val.guard === "financial" || val.guard === "destructive") &&
-      val.mode === "daily_allowance"
-    ) {
+    if (isHighRiskGuardKey(val.guard) && val.mode === "daily_allowance") {
       ctx.addIssue({
         code: "custom",
         path: ["mode"],
@@ -153,6 +224,13 @@ export const BotGuardSchema = z
         code: "custom",
         path: ["dailyCap"],
         message: "dailyCap must be set if and only if mode is daily_allowance",
+      });
+    }
+    if (!isValidIanaTimeZone(val.tz)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["tz"],
+        message: `invalid IANA timezone '${val.tz}'`,
       });
     }
   });
@@ -187,6 +265,9 @@ export type ActionClass = z.infer<typeof ActionClassSchema>;
 export const ApprovalChannelSchema = z.enum(["desktop", "mobile", "telegram", "slack", "discord"]);
 export type ApprovalChannel = z.infer<typeof ApprovalChannelSchema>;
 
+export const EstopClearChannelSchema = z.enum(["desktop", "mobile_biometric"]);
+export type EstopClearChannel = z.infer<typeof EstopClearChannelSchema>;
+
 export const BotApprovalSchema = z
   .object({
     approvalId: z.string().min(1).max(128),
@@ -204,7 +285,23 @@ export const BotApprovalSchema = z
     approvedBy: z.string().min(1).max(128).nullable(),
     channel: ApprovalChannelSchema.nullable(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.expiresAt <= val.createdAt) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expiresAt"],
+        message: "expiresAt must be greater than createdAt",
+      });
+    }
+    if ((val.status === "consumed") !== (val.consumedAt !== null)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["consumedAt"],
+        message: "consumedAt must be set if and only if status is consumed",
+      });
+    }
+  });
 export type BotApproval = z.infer<typeof BotApprovalSchema>;
 
 export const ActionTargetSchema = z
@@ -239,9 +336,7 @@ export const ActionDescriptorSchema = z
     payloadSha256: Sha256HexSchema,
     taint: z.boolean(),
     policyEpoch: z.number().int().min(1),
-    connectorId: z.string().min(1).max(128).optional(),
     toolManifestSha256: Sha256HexSchema.optional(),
-    guardKey: z.string().min(1).max(128).optional(),
     credentialId: z.string().min(1).max(128).optional(),
     inRoomHandoff: z.boolean().optional(),
   })
@@ -267,13 +362,14 @@ export const RegisteredToolSchema = z
     class: ActionClassSchema,
     reversible: z.boolean(),
     connectorId: z.string().min(1).max(128).optional(),
-    guardKey: z.string().min(1).max(128).optional(),
+    guardKey: GuardKeySchema.optional(),
   })
   .strict();
 export type RegisteredTool = z.infer<typeof RegisteredToolSchema>;
 
 export const CredentialGrantSchema = z
   .object({
+    botId: z.string().min(1).max(128),
     credentialId: z.string().min(1).max(128),
     origin: z.string().min(1).max(512),
   })
@@ -287,7 +383,7 @@ export const PolicySnapshotSchema = z
     autonomyLevel: AutonomyLevelSchema,
     policyEpoch: z.number().int().min(1),
     estop: z.boolean(),
-    chainAuthorityCeiling: AutonomyLevelSchema.default(3),
+    chainAuthorityCeiling: AutonomyLevelSchema.default(0),
     capabilities: z.array(BotCapabilitySchema),
     connections: z.array(BotConnectionSchema),
     guards: z.array(BotGuardSchema),

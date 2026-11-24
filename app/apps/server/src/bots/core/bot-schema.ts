@@ -1,5 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 
+const HTTP_SCHEME_SQL = `'http:' || char(47) || char(47) || '%'`;
+const HTTPS_SCHEME_SQL = `'https:' || char(47) || char(47) || '%'`;
+
 export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS provider_bindings (
     binding_id TEXT PRIMARY KEY,
@@ -8,7 +11,17 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     auth_mode TEXT NOT NULL CHECK (auth_mode IN ('host_cli_login','vault_ref','none')),
     vault_ref TEXT,
     endpoint TEXT,
-    CHECK ((auth_mode = 'vault_ref') = (vault_ref IS NOT NULL))
+    CHECK ((auth_mode = 'vault_ref') = (vault_ref IS NOT NULL)),
+    CHECK (vault_ref IS NULL OR vault_ref GLOB 'vault:*'),
+    CHECK (endpoint IS NULL OR harness IN ('ollama','lmstudio','acp')),
+    CHECK (
+      endpoint IS NULL OR (
+        (endpoint LIKE ${HTTP_SCHEME_SQL} OR endpoint LIKE ${HTTPS_SCHEME_SQL})
+        AND instr(endpoint, '@') = 0
+        AND instr(endpoint, '?') = 0
+        AND instr(endpoint, '#') = 0
+      )
+    )
   );`,
   `CREATE TABLE IF NOT EXISTS bots (
     bot_id TEXT PRIMARY KEY,
@@ -42,7 +55,8 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     tool_manifest_sha256 TEXT NOT NULL CHECK (length(tool_manifest_sha256) = 64 AND tool_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
     verified_read_only INTEGER NOT NULL DEFAULT 0 CHECK (verified_read_only IN (0, 1)),
     vault_ref TEXT,
-    PRIMARY KEY (bot_id, connector_id)
+    PRIMARY KEY (bot_id, connector_id),
+    CHECK (vault_ref IS NULL OR vault_ref GLOB 'vault:*')
   );`,
   `CREATE TABLE IF NOT EXISTS bot_skills (
     bot_id TEXT NOT NULL REFERENCES bots(bot_id),
@@ -55,13 +69,18 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE TABLE IF NOT EXISTS bot_guards (
     bot_id TEXT NOT NULL REFERENCES bots(bot_id),
-    guard TEXT NOT NULL,
+    guard TEXT NOT NULL CHECK (guard NOT GLOB '*[A-Z]*'),
     mode TEXT NOT NULL CHECK (mode IN ('ask_every_time','daily_allowance','deny')),
     daily_cap INTEGER,
     per_action_cap_minor INTEGER,
     tz TEXT NOT NULL,
     PRIMARY KEY (bot_id, guard),
-    CHECK (guard NOT IN ('financial','destructive') OR mode IN ('ask_every_time','deny')),
+    CHECK (
+      (lower(guard) NOT IN ('financial','destructive')
+        AND lower(guard) NOT LIKE 'financial:%'
+        AND lower(guard) NOT LIKE 'destructive:%')
+      OR mode IN ('ask_every_time','deny')
+    ),
     CHECK ((mode = 'daily_allowance') = (daily_cap IS NOT NULL AND daily_cap > 0))
   );`,
   `CREATE TABLE IF NOT EXISTS bot_guard_ledger (
@@ -76,7 +95,10 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     bot_id TEXT NOT NULL REFERENCES bots(bot_id),
     run_id TEXT NOT NULL,
     action_id TEXT NOT NULL,
-    action_class TEXT NOT NULL,
+    action_class TEXT NOT NULL CHECK (action_class IN (
+      'read_local','read_remote_verified','read_remote','draft_local','write_scoped',
+      'write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate'
+    )),
     payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
     policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
     status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),
@@ -86,6 +108,7 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     consumed_at INTEGER,
     approved_by TEXT,
     channel TEXT,
+    CHECK (expires_at > created_at),
     CHECK ((status = 'consumed') = (consumed_at IS NOT NULL))
   );`,
   `CREATE INDEX IF NOT EXISTS bot_approvals_bot_status_idx
@@ -99,6 +122,7 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
 
 export function initBotCoreSchema(db: DatabaseSync, nowMs = Date.now()): void {
   db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   for (const stmt of BOT_CORE_SCHEMA_STATEMENTS) {
     db.exec(stmt);
   }

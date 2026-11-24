@@ -1,14 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import type { ActionDescriptor } from "../../../../../packages/contracts/src/bots";
 import {
-  type ActionClass,
-  ActionClassSchema,
   type ApprovalChannel,
-  ApprovalChannelSchema,
   type AutonomyLevel,
   AutonomyLevelSchema,
   type BotApproval,
-  BotApprovalSchema,
+  type BotCapability,
   BotCapabilitySchema,
   type BotConnection,
   BotConnectionSchema,
@@ -23,6 +21,8 @@ import {
   BotSlugSchema,
   type BotState,
   type CredentialGrant,
+  type EstopClearChannel,
+  EstopClearChannelSchema,
   type ExecTier,
   ExecTierSchema,
   type PolicySnapshot,
@@ -31,7 +31,47 @@ import {
   type RegisteredTool,
   Sha256HexSchema,
 } from "../../../../../packages/contracts/src/bots";
+import type { PolicyFaults } from "../policy/policy-engine";
+import {
+  type ApprovalStoreFaults,
+  approveRequestRecord,
+  type ConsumeApprovalResult,
+  type CreateApprovalInput,
+  consumeApprovalRecord,
+  createApprovalRequestRecord,
+  expireStaleApprovalsInTx,
+  mapApprovalRow,
+} from "./bot-approvals-store";
+import {
+  type AuthorizeActionResult,
+  authorizeActionAtomic,
+  consumeGuardAllowanceRecord,
+  type GuardAllowanceConsumeResult,
+  type GuardLedgerFaults,
+} from "./bot-guard-ledger";
 import { initBotCoreSchema } from "./bot-schema";
+import {
+  assertValidProviderEndpoint,
+  BotStoreError,
+  type CapabilityInput,
+  findEphemeralHierarchyViolation,
+  formatDayKeyInTimeZone,
+  type GuardInput,
+  runInImmediateTx,
+  runInReadTx,
+} from "./bot-validation";
+
+export {
+  type ApprovalStoreFaults,
+  type AuthorizeActionResult,
+  BotStoreError,
+  type CapabilityInput,
+  type ConsumeApprovalResult,
+  type CreateApprovalInput,
+  type GuardAllowanceConsumeResult,
+  type GuardInput,
+  type GuardLedgerFaults,
+};
 
 export const DEFAULT_SPECIALIST_SOFT_CAP = 7;
 export const DEFAULT_SPECIALIST_HARD_CAP = 12;
@@ -39,20 +79,15 @@ export const DEFAULT_EPHEMERAL_MAX_CONCURRENT = 4;
 export const DEFAULT_EPHEMERAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const CAPABILITY_OVERLAP_THRESHOLD = 0.8;
 
-export class BotStoreError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "BotStoreError";
-    this.code = code;
-  }
-}
+export type BotStoreTestFaults = PolicyFaults & ApprovalStoreFaults & GuardLedgerFaults;
 
 export interface BotStoreOptions {
   readonly specialistSoftCap?: number;
   readonly specialistHardCap?: number;
   readonly ephemeralMaxConcurrent?: number;
+  readonly allowedEndpointHosts?: readonly string[];
   readonly now?: () => number;
+  readonly testFaults?: BotStoreTestFaults;
 }
 
 export interface CreateBotInput {
@@ -67,8 +102,8 @@ export interface CreateBotInput {
   readonly bindingId: string;
   readonly parentBotId?: string | null;
   readonly expiresAt?: number | null;
-  readonly capabilities?: readonly { readonly capability: string; readonly scopeJson: string }[];
-  readonly guards?: readonly Omit<BotGuard, "botId">[];
+  readonly capabilities?: readonly CapabilityInput[];
+  readonly guards?: readonly GuardInput[];
 }
 
 export interface CreateBotWarning {
@@ -84,37 +119,19 @@ export interface CreateBotResult {
 
 export interface UpdatePermissionsInput {
   readonly autonomyLevel?: AutonomyLevel;
-  readonly capabilities?: readonly { readonly capability: string; readonly scopeJson: string }[];
-  readonly guards?: readonly Omit<BotGuard, "botId">[];
+  readonly capabilities?: readonly CapabilityInput[];
+  readonly guards?: readonly GuardInput[];
   readonly connections?: readonly Omit<BotConnection, "botId">[];
 }
 
-export interface CreateApprovalInput {
-  readonly approvalId?: string;
-  readonly botId: string;
-  readonly runId: string;
-  readonly actionId: string;
-  readonly actionClass: ActionClass;
-  readonly payloadSha256: string;
-  readonly ttlSec: number;
-}
-
-export type ConsumeApprovalResult =
-  | { readonly consumed: true; readonly approval: BotApproval }
-  | {
-      readonly consumed: false;
-      readonly reason:
-        | "estop_active"
-        | "bot_not_found"
-        | "bot_not_active"
-        | "epoch_mismatch"
-        | "not_consumable";
-    };
-
-export interface GuardAllowanceConsumeResult {
-  readonly consumed: boolean;
-  readonly used: number;
-  readonly remaining: number;
+export interface PolicySnapshotExtra {
+  readonly nowMs?: number;
+  readonly chainAuthorityCeiling?: AutonomyLevel;
+  readonly knownRecipients?: readonly string[];
+  readonly scopedWriteExternalTargets?: readonly string[];
+  readonly allowedRepos?: readonly string[];
+  readonly credentialGrants?: readonly CredentialGrant[];
+  readonly registeredTools?: readonly RegisteredTool[];
 }
 
 type SqlRow = Record<string, unknown>;
@@ -139,33 +156,19 @@ function mapBotRow(row: SqlRow): BotRecord {
   });
 }
 
-function mapApprovalRow(row: SqlRow): BotApproval {
-  return BotApprovalSchema.parse({
-    approvalId: String(row.approval_id),
-    botId: String(row.bot_id),
-    runId: String(row.run_id),
-    actionId: String(row.action_id),
-    actionClass: String(row.action_class),
-    payloadSha256: String(row.payload_sha256),
-    policyEpoch: Number(row.policy_epoch),
-    status: String(row.status),
-    createdAt: Number(row.created_at),
-    expiresAt: Number(row.expires_at),
-    approvedAt: row.approved_at === null ? null : Number(row.approved_at),
-    consumedAt: row.consumed_at === null ? null : Number(row.consumed_at),
-    approvedBy: row.approved_by === null ? null : String(row.approved_by),
-    channel: row.channel === null ? null : String(row.channel),
-  });
-}
-
-function computeCapabilityOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
+function computeCapabilityOverlap(
+  requested: ReadonlySet<string>,
+  existing: ReadonlySet<string>,
+): number {
+  if (requested.size === 0 || existing.size === 0) return 0;
   let shared = 0;
-  for (const cap of a) {
-    if (b.has(cap)) shared += 1;
+  for (const cap of requested) {
+    if (existing.has(cap)) shared += 1;
   }
-  const unionSize = a.size + b.size - shared;
-  return unionSize === 0 ? 0 : shared / unionSize;
+  const unionSize = requested.size + existing.size - shared;
+  const jaccard = unionSize === 0 ? 0 : shared / unionSize;
+  const containment = shared / requested.size;
+  return Math.max(jaccard, containment);
 }
 
 export class BotStore {
@@ -174,7 +177,9 @@ export class BotStore {
   private readonly specialistSoftCap: number;
   private readonly specialistHardCap: number;
   private readonly ephemeralMaxConcurrent: number;
+  private readonly allowedEndpointHosts: readonly string[];
   private readonly now: () => number;
+  private readonly testFaults?: BotStoreTestFaults;
 
   constructor(dbOrPath: DatabaseSync | string = ":memory:", options: BotStoreOptions = {}) {
     if (typeof dbOrPath === "string") {
@@ -184,7 +189,6 @@ export class BotStore {
         this.db.exec("PRAGMA journal_mode = WAL;");
         this.db.exec("PRAGMA synchronous = NORMAL;");
       }
-      this.db.exec("PRAGMA busy_timeout = 5000;");
     } else {
       this.db = dbOrPath;
       this.ownsDb = false;
@@ -193,7 +197,9 @@ export class BotStore {
     this.specialistHardCap = options.specialistHardCap ?? DEFAULT_SPECIALIST_HARD_CAP;
     this.ephemeralMaxConcurrent =
       options.ephemeralMaxConcurrent ?? DEFAULT_EPHEMERAL_MAX_CONCURRENT;
+    this.allowedEndpointHosts = options.allowedEndpointHosts ?? [];
     this.now = options.now ?? (() => Date.now());
+    this.testFaults = options.testFaults;
     initBotCoreSchema(this.db, this.now());
   }
 
@@ -203,24 +209,9 @@ export class BotStore {
     }
   }
 
-  private runInImmediateTx<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      this.db.exec("COMMIT;");
-      return result;
-    } catch (error) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {
-        void 0;
-      }
-      throw error;
-    }
-  }
-
   upsertProviderBinding(input: ProviderBinding): ProviderBinding {
     const parsed = ProviderBindingSchema.parse(input);
+    assertValidProviderEndpoint(parsed.harness, parsed.endpoint, this.allowedEndpointHosts);
     this.db
       .prepare(
         `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint)
@@ -258,6 +249,111 @@ export class BotStore {
     });
   }
 
+  private loadCapabilities(botId: string): BotCapability[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM bot_capabilities WHERE bot_id = ? ORDER BY capability ASC")
+        .all(botId) as SqlRow[]
+    ).map((r) =>
+      BotCapabilitySchema.parse({
+        botId: String(r.bot_id),
+        capability: String(r.capability),
+        scopeJson: String(r.scope_json),
+      }),
+    );
+  }
+
+  private loadGuards(botId: string): BotGuard[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM bot_guards WHERE bot_id = ? ORDER BY guard ASC")
+        .all(botId) as SqlRow[]
+    ).map((r) =>
+      BotGuardSchema.parse({
+        botId: String(r.bot_id),
+        guard: String(r.guard),
+        mode: String(r.mode),
+        dailyCap: r.daily_cap === null ? null : Number(r.daily_cap),
+        perActionCapMinor: r.per_action_cap_minor === null ? null : Number(r.per_action_cap_minor),
+        tz: String(r.tz),
+      }),
+    );
+  }
+
+  private validateEphemeralCreation(
+    parentBotId: string,
+    expiresAt: number,
+    nowMs: number,
+    autonomyLevel: AutonomyLevel,
+    capabilities: readonly CapabilityInput[],
+    guards: readonly GuardInput[],
+  ): void {
+    if (expiresAt <= nowMs || expiresAt > nowMs + DEFAULT_EPHEMERAL_TTL_MS) {
+      throw new BotStoreError(
+        "invalid_ephemeral_ttl",
+        "Ephemeral expiresAt must be in (now, now + 24h]",
+      );
+    }
+    this.archiveExpiredEphemeralInternal(nowMs);
+    const parent = this.getBot(parentBotId);
+    if (!parent || parent.state === "archived" || parent.kind === "ephemeral") {
+      throw new BotStoreError(
+        "invalid_parent_bot",
+        `Invalid parentBotId '${parentBotId}' for ephemeral bot`,
+      );
+    }
+    const ephCount = this.db
+      .prepare("SELECT COUNT(*) AS c FROM bots WHERE kind = 'ephemeral' AND state != 'archived'")
+      .get() as { c: number };
+    if (ephCount.c >= this.ephemeralMaxConcurrent) {
+      throw new BotStoreError(
+        "ephemeral_cap_exceeded",
+        `Concurrent ephemeral cap (${this.ephemeralMaxConcurrent}) exceeded`,
+      );
+    }
+    const violation = findEphemeralHierarchyViolation({
+      parentLevel: parent.autonomyLevel,
+      childLevel: autonomyLevel,
+      parentCaps: this.loadCapabilities(parentBotId),
+      childCaps: capabilities,
+      parentGuards: this.loadGuards(parentBotId),
+      childGuards: guards,
+    });
+    if (violation !== null) {
+      throw new BotStoreError(violation.code, violation.message);
+    }
+  }
+
+  private findOverlappingBots(requestedCaps: readonly CapabilityInput[]): string[] {
+    const requestedSet = new Set(requestedCaps.map((c) => c.capability));
+    if (requestedSet.size === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT bc.bot_id, bc.capability
+           FROM bot_capabilities bc
+           JOIN bots b ON b.bot_id = bc.bot_id
+          WHERE b.state != 'archived'
+          ORDER BY bc.bot_id ASC`,
+      )
+      .all() as Array<{ bot_id: string; capability: string }>;
+    const capsByBot = new Map<string, Set<string>>();
+    for (const row of rows) {
+      let set = capsByBot.get(row.bot_id);
+      if (!set) {
+        set = new Set<string>();
+        capsByBot.set(row.bot_id, set);
+      }
+      set.add(row.capability);
+    }
+    const overlapping: string[] = [];
+    for (const [existingId, existingSet] of capsByBot) {
+      if (computeCapabilityOverlap(requestedSet, existingSet) >= CAPABILITY_OVERLAP_THRESHOLD) {
+        overlapping.push(existingId);
+      }
+    }
+    return overlapping;
+  }
+
   createBot(input: CreateBotInput): CreateBotResult {
     const kind = BotKindSchema.parse(input.kind);
     const slug = BotSlugSchema.parse(input.slug);
@@ -270,11 +366,16 @@ export class BotStore {
     const expiresAt =
       kind === "ephemeral" ? (input.expiresAt ?? nowMs + DEFAULT_EPHEMERAL_TTL_MS) : null;
 
-    if (kind === "ephemeral" && !parentBotId) {
+    if (kind === "ephemeral" && (!parentBotId || expiresAt === null)) {
       throw new BotStoreError("ephemeral_requires_parent", "Ephemeral bots require parentBotId");
     }
 
-    return this.runInImmediateTx(() => {
+    const parsedCaps = (input.capabilities ?? []).map((cap) =>
+      BotCapabilitySchema.parse({ botId, ...cap }),
+    );
+    const parsedGuards = (input.guards ?? []).map((g) => BotGuardSchema.parse({ botId, ...g }));
+
+    return runInImmediateTx(this.db, () => {
       const warnings: CreateBotWarning[] = [];
       const binding = this.db
         .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
@@ -304,67 +405,7 @@ export class BotStore {
             message: `Active specialists (${countRow.c + 1}) reached soft cap (${this.specialistSoftCap})`,
           });
         }
-      }
-
-      if (kind === "ephemeral") {
-        this.archiveExpiredEphemeralInternal(nowMs);
-        const parent = this.db
-          .prepare("SELECT bot_id, kind, state FROM bots WHERE bot_id = ?")
-          .get(parentBotId) as { bot_id: string; kind: string; state: string } | undefined;
-        if (!parent || parent.state === "archived" || parent.kind === "ephemeral") {
-          throw new BotStoreError(
-            "invalid_parent_bot",
-            `Invalid parentBotId '${String(parentBotId)}' for ephemeral bot`,
-          );
-        }
-        const ephCount = this.db
-          .prepare(
-            "SELECT COUNT(*) AS c FROM bots WHERE kind = 'ephemeral' AND state != 'archived'",
-          )
-          .get() as { c: number };
-        if (ephCount.c >= this.ephemeralMaxConcurrent) {
-          throw new BotStoreError(
-            "ephemeral_cap_exceeded",
-            `Concurrent ephemeral cap (${this.ephemeralMaxConcurrent}) exceeded`,
-          );
-        }
-        const parentCaps = new Set(
-          (
-            this.db
-              .prepare("SELECT capability FROM bot_capabilities WHERE bot_id = ?")
-              .all(parentBotId) as Array<{ capability: string }>
-          ).map((r) => r.capability),
-        );
-        for (const cap of input.capabilities ?? []) {
-          if (!parentCaps.has(cap.capability)) {
-            throw new BotStoreError(
-              "ephemeral_capability_exceeds_parent",
-              `Ephemeral capability '${cap.capability}' is not granted to parent '${parentBotId}'`,
-            );
-          }
-        }
-      }
-
-      const requestedCapSet = new Set((input.capabilities ?? []).map((c) => c.capability));
-      if (kind === "specialist" && requestedCapSet.size > 0) {
-        const overlapping: string[] = [];
-        const existingBots = this.db
-          .prepare("SELECT bot_id FROM bots WHERE state != 'archived' ORDER BY bot_id ASC")
-          .all() as Array<{ bot_id: string }>;
-        for (const existing of existingBots) {
-          const existingCaps = new Set(
-            (
-              this.db
-                .prepare("SELECT capability FROM bot_capabilities WHERE bot_id = ?")
-                .all(existing.bot_id) as Array<{ capability: string }>
-            ).map((r) => r.capability),
-          );
-          if (
-            computeCapabilityOverlap(requestedCapSet, existingCaps) >= CAPABILITY_OVERLAP_THRESHOLD
-          ) {
-            overlapping.push(existing.bot_id);
-          }
-        }
+        const overlapping = this.findOverlappingBots(parsedCaps);
         if (overlapping.length > 0) {
           warnings.push({
             code: "capability_overlap_suggest_skill_or_ephemeral",
@@ -375,52 +416,71 @@ export class BotStore {
         }
       }
 
-      const initialState: BotState = this.isEstopActive() ? "estopped" : "active";
-      this.db
-        .prepare(
-          `INSERT INTO bots (
-             bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level,
-             exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          botId,
-          slug,
-          input.displayName,
-          kind,
-          input.role,
-          soulSha256,
-          autonomyLevel,
-          execTier,
-          input.bindingId,
-          initialState,
+      if (kind === "ephemeral" && parentBotId && expiresAt !== null) {
+        this.validateEphemeralCreation(
           parentBotId,
           expiresAt,
           nowMs,
-          nowMs,
+          autonomyLevel,
+          parsedCaps,
+          parsedGuards,
         );
-
-      for (const cap of input.capabilities ?? []) {
-        const parsedCap = BotCapabilitySchema.parse({ botId, ...cap });
-        this.db
-          .prepare("INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)")
-          .run(parsedCap.botId, parsedCap.capability, parsedCap.scopeJson);
       }
 
-      for (const guard of input.guards ?? []) {
-        const parsedGuard = BotGuardSchema.parse({ botId, ...guard });
+      const initialState: BotState = this.isEstopActive() ? "estopped" : "active";
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO bots (
+               bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level,
+               exec_tier, binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            botId,
+            slug,
+            input.displayName,
+            kind,
+            input.role,
+            soulSha256,
+            autonomyLevel,
+            execTier,
+            input.bindingId,
+            initialState,
+            parentBotId,
+            expiresAt,
+            nowMs,
+            nowMs,
+          );
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (msg.includes("UNIQUE constraint failed: bots.kind")) {
+          throw new BotStoreError(
+            "primary_bot_already_exists",
+            "Only one non-archived primary bot may exist",
+          );
+        }
+        throw error;
+      }
+
+      for (const cap of parsedCaps) {
+        this.db
+          .prepare("INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)")
+          .run(cap.botId, cap.capability, cap.scopeJson);
+      }
+      for (const guard of parsedGuards) {
         this.db
           .prepare(
             `INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz)
              VALUES (?, ?, ?, ?, ?, ?)`,
           )
           .run(
-            parsedGuard.botId,
-            parsedGuard.guard,
-            parsedGuard.mode,
-            parsedGuard.dailyCap,
-            parsedGuard.perActionCapMinor,
-            parsedGuard.tz,
+            guard.botId,
+            guard.guard,
+            guard.mode,
+            guard.dailyCap,
+            guard.perActionCapMinor,
+            guard.tz,
           );
       }
 
@@ -452,33 +512,50 @@ export class BotStore {
   private archiveExpiredEphemeralInternal(nowMs: number): number {
     const res = this.db
       .prepare(
-        `UPDATE bots SET state = 'archived', updated_at = ?
+        `UPDATE bots SET state = 'archived', policy_epoch = policy_epoch + 1, updated_at = ?
          WHERE kind = 'ephemeral' AND state != 'archived' AND expires_at <= ?`,
       )
       .run(nowMs, nowMs);
+    this.db
+      .prepare(
+        `UPDATE bot_approvals SET status = 'void'
+          WHERE status IN ('pending', 'approved')
+            AND bot_id IN (SELECT bot_id FROM bots WHERE state = 'archived')`,
+      )
+      .run();
     return Number(res.changes);
   }
 
   archiveExpiredEphemeralBots(nowMs = this.now()): number {
-    return this.runInImmediateTx(() => this.archiveExpiredEphemeralInternal(nowMs));
+    return runInImmediateTx(this.db, () => this.archiveExpiredEphemeralInternal(nowMs));
+  }
+
+  private archiveBotInternal(botId: string, nowMs: number): void {
+    this.db
+      .prepare(
+        `UPDATE bots
+            SET state = 'archived', policy_epoch = policy_epoch + 1, updated_at = ?
+          WHERE bot_id = ?`,
+      )
+      .run(nowMs, botId);
+    this.db
+      .prepare(
+        "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND status IN ('pending', 'approved')",
+      )
+      .run(botId);
   }
 
   archiveBot(botId: string, nowMs = this.now()): BotRecord {
-    return this.runInImmediateTx(() => {
+    return runInImmediateTx(this.db, () => {
       const existing = this.getBot(botId);
       if (!existing) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
-      this.db
-        .prepare(
-          `UPDATE bots
-              SET state = 'archived', policy_epoch = policy_epoch + 1, updated_at = ?
-            WHERE bot_id = ?`,
-        )
-        .run(nowMs, botId);
-      this.db
-        .prepare(
-          "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND status IN ('pending', 'approved')",
-        )
-        .run(botId);
+      this.archiveBotInternal(botId, nowMs);
+      const children = this.db
+        .prepare("SELECT bot_id FROM bots WHERE parent_bot_id = ? AND state != 'archived'")
+        .all(botId) as Array<{ bot_id: string }>;
+      for (const child of children) {
+        this.archiveBotInternal(child.bot_id, nowMs);
+      }
       const updated = this.getBot(botId);
       if (!updated) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
       return updated;
@@ -500,34 +577,94 @@ export class BotStore {
     return row.policy_epoch;
   }
 
+  private propagateParentRestrictions(parent: BotRecord, nowMs: number): void {
+    const children = (
+      this.db
+        .prepare("SELECT * FROM bots WHERE parent_bot_id = ? AND state != 'archived'")
+        .all(parent.botId) as SqlRow[]
+    ).map(mapBotRow);
+    if (children.length === 0) return;
+    const parentCaps = this.loadCapabilities(parent.botId);
+    const parentGuards = this.loadGuards(parent.botId);
+    for (const child of children) {
+      const violation = findEphemeralHierarchyViolation({
+        parentLevel: parent.autonomyLevel,
+        childLevel: child.autonomyLevel,
+        parentCaps,
+        childCaps: this.loadCapabilities(child.botId),
+        parentGuards,
+        childGuards: this.loadGuards(child.botId),
+      });
+      if (violation !== null) {
+        this.archiveBotInternal(child.botId, nowMs);
+      } else {
+        this.bumpEpochAndVoidApprovals(child.botId, nowMs);
+      }
+    }
+  }
+
   updatePermissions(botId: string, patch: UpdatePermissionsInput): BotRecord {
     const nowMs = this.now();
-    return this.runInImmediateTx(() => {
+    return runInImmediateTx(this.db, () => {
       const existing = this.getBot(botId);
       if (!existing) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
 
+      const nextLevel: AutonomyLevel =
+        patch.autonomyLevel !== undefined
+          ? (AutonomyLevelSchema.parse(patch.autonomyLevel) as AutonomyLevel)
+          : existing.autonomyLevel;
+      const nextCaps: readonly CapabilityInput[] =
+        patch.capabilities !== undefined
+          ? patch.capabilities.map((c) => BotCapabilitySchema.parse({ botId, ...c }))
+          : this.loadCapabilities(botId);
+      const currentGuards = this.loadGuards(botId);
+      const mergedGuardMap = new Map<string, GuardInput>(currentGuards.map((g) => [g.guard, g]));
+      if (patch.guards !== undefined) {
+        for (const g of patch.guards) {
+          const parsed = BotGuardSchema.parse({ botId, ...g });
+          mergedGuardMap.set(parsed.guard, parsed);
+        }
+      }
+      const nextGuards = [...mergedGuardMap.values()];
+
+      if (existing.kind === "ephemeral" && existing.parentBotId) {
+        const parent = this.getBot(existing.parentBotId);
+        if (!parent || parent.state === "archived") {
+          throw new BotStoreError("invalid_parent_bot", "Ephemeral bot parent is archived");
+        }
+        const violation = findEphemeralHierarchyViolation({
+          parentLevel: parent.autonomyLevel,
+          childLevel: nextLevel,
+          parentCaps: this.loadCapabilities(parent.botId),
+          childCaps: nextCaps,
+          parentGuards: this.loadGuards(parent.botId),
+          childGuards: nextGuards,
+        });
+        if (violation !== null) {
+          throw new BotStoreError(violation.code, violation.message);
+        }
+      }
+
       if (patch.autonomyLevel !== undefined) {
-        const level = AutonomyLevelSchema.parse(patch.autonomyLevel);
         this.db
           .prepare("UPDATE bots SET autonomy_level = ?, updated_at = ? WHERE bot_id = ?")
-          .run(level, nowMs, botId);
+          .run(nextLevel, nowMs, botId);
       }
 
       if (patch.capabilities !== undefined) {
         this.db.prepare("DELETE FROM bot_capabilities WHERE bot_id = ?").run(botId);
-        for (const cap of patch.capabilities) {
-          const parsed = BotCapabilitySchema.parse({ botId, ...cap });
+        for (const cap of nextCaps) {
           this.db
             .prepare(
               "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, ?, ?)",
             )
-            .run(parsed.botId, parsed.capability, parsed.scopeJson);
+            .run(botId, cap.capability, cap.scopeJson);
         }
       }
 
       if (patch.guards !== undefined) {
-        for (const guard of patch.guards) {
-          const parsed = BotGuardSchema.parse({ botId, ...guard });
+        for (const g of patch.guards) {
+          const parsed = BotGuardSchema.parse({ botId, ...g });
           this.db
             .prepare(
               `INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz)
@@ -582,6 +719,9 @@ export class BotStore {
       this.bumpEpochAndVoidApprovals(botId, nowMs);
       const updated = this.getBot(botId);
       if (!updated) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
+      if (updated.kind !== "ephemeral") {
+        this.propagateParentRestrictions(updated, nowMs);
+      }
       return updated;
     });
   }
@@ -625,81 +765,31 @@ export class BotStore {
     );
   }
 
-  consumeGuardAllowance(botId: string, guard: string, dayKey: string): GuardAllowanceConsumeResult {
-    return this.runInImmediateTx(() => {
-      const guardRow = this.db
-        .prepare("SELECT mode, daily_cap FROM bot_guards WHERE bot_id = ? AND guard = ?")
-        .get(botId, guard) as { mode: string; daily_cap: number | null } | undefined;
-      if (
-        guardRow?.mode !== "daily_allowance" ||
-        guardRow.daily_cap === null ||
-        guard === "financial" ||
-        guard === "destructive"
-      ) {
-        return { consumed: false, used: 0, remaining: 0 };
-      }
-      const cap = guardRow.daily_cap;
-      this.db
-        .prepare(
-          "INSERT OR IGNORE INTO bot_guard_ledger (bot_id, guard, day_key, used) VALUES (?, ?, ?, 0)",
-        )
-        .run(botId, guard, dayKey);
-      const upd = this.db
-        .prepare(
-          `UPDATE bot_guard_ledger
-              SET used = used + 1
-            WHERE bot_id = ? AND guard = ? AND day_key = ? AND used < ?`,
-        )
-        .run(botId, guard, dayKey, cap);
-      const current = this.db
-        .prepare("SELECT used FROM bot_guard_ledger WHERE bot_id = ? AND guard = ? AND day_key = ?")
-        .get(botId, guard, dayKey) as { used: number };
-      return {
-        consumed: Number(upd.changes) === 1,
-        used: current.used,
-        remaining: Math.max(0, cap - current.used),
-      };
-    });
+  consumeGuardAllowance(
+    botId: string,
+    guard: string,
+    nowMs = this.now(),
+  ): GuardAllowanceConsumeResult {
+    return consumeGuardAllowanceRecord(this.db, botId, guard, nowMs, this.testFaults);
+  }
+
+  authorizeAction(
+    action: ActionDescriptor,
+    extra: PolicySnapshotExtra = {},
+  ): AuthorizeActionResult {
+    const nowMs = extra.nowMs ?? this.now();
+    return authorizeActionAtomic(
+      this.db,
+      (targetBotId, txNowMs) =>
+        this.buildPolicySnapshotInternal(targetBotId, { ...extra, nowMs: txNowMs }),
+      action,
+      nowMs,
+      this.testFaults,
+    );
   }
 
   createApprovalRequest(input: CreateApprovalInput): BotApproval {
-    const actionClass = ActionClassSchema.parse(input.actionClass);
-    const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
-    if (!Number.isInteger(input.ttlSec) || input.ttlSec <= 0) {
-      throw new BotStoreError("invalid_ttl", "Approval ttlSec must be a positive integer");
-    }
-    const nowMs = this.now();
-    const approvalId = input.approvalId ?? `apr_${randomUUID().replaceAll("-", "")}`;
-    return this.runInImmediateTx(() => {
-      if (this.isEstopActive()) {
-        throw new BotStoreError("estop_active", "Cannot create approval while estop is active");
-      }
-      const bot = this.getBot(input.botId);
-      if (!bot) throw new BotStoreError("bot_not_found", `Bot '${input.botId}' not found`);
-      const expiresAt = nowMs + input.ttlSec * 1000;
-      this.db
-        .prepare(
-          `INSERT INTO bot_approvals (
-             approval_id, bot_id, run_id, action_id, action_class, payload_sha256,
-             policy_epoch, status, created_at, expires_at, approved_at, consumed_at, approved_by, channel
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
-        )
-        .run(
-          approvalId,
-          bot.botId,
-          input.runId,
-          input.actionId,
-          actionClass,
-          payloadSha256,
-          bot.policyEpoch,
-          nowMs,
-          expiresAt,
-        );
-      const row = this.db
-        .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
-        .get(approvalId) as SqlRow;
-      return mapApprovalRow(row);
-    });
+    return createApprovalRequestRecord(this.db, input, this.now());
   }
 
   approveRequest(
@@ -707,31 +797,14 @@ export class BotStore {
     opts: {
       readonly approvedBy: string;
       readonly channel: ApprovalChannel;
+      readonly biometricVerified?: boolean;
+      readonly tainted?: boolean;
       readonly nowMs?: number;
     },
   ): BotApproval | null {
-    const channel = ApprovalChannelSchema.parse(opts.channel);
-    const nowMs = opts.nowMs ?? this.now();
-    return this.runInImmediateTx(() => {
-      if (this.isEstopActive()) return null;
-      const existing = this.db
-        .prepare("SELECT bot_id, policy_epoch FROM bot_approvals WHERE approval_id = ?")
-        .get(approvalId) as { bot_id: string; policy_epoch: number } | undefined;
-      if (!existing) return null;
-      const bot = this.getBot(existing.bot_id);
-      if (!bot || bot.policyEpoch !== existing.policy_epoch) return null;
-      const upd = this.db
-        .prepare(
-          `UPDATE bot_approvals
-              SET status = 'approved', approved_at = ?, approved_by = ?, channel = ?
-            WHERE approval_id = ? AND status = 'pending' AND policy_epoch = ? AND expires_at > ?`,
-        )
-        .run(nowMs, opts.approvedBy, channel, approvalId, bot.policyEpoch, nowMs);
-      if (Number(upd.changes) !== 1) return null;
-      const row = this.db
-        .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
-        .get(approvalId) as SqlRow;
-      return mapApprovalRow(row);
+    return approveRequestRecord(this.db, approvalId, {
+      ...opts,
+      nowMs: opts.nowMs ?? this.now(),
     });
   }
 
@@ -742,37 +815,15 @@ export class BotStore {
     readonly policyEpoch: number;
     readonly nowMs?: number;
   }): ConsumeApprovalResult {
-    const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
-    const nowMs = input.nowMs ?? this.now();
-    return this.runInImmediateTx(() => {
-      if (this.isEstopActive()) return { consumed: false, reason: "estop_active" };
-      const bot = this.getBot(input.botId);
-      if (!bot) return { consumed: false, reason: "bot_not_found" };
-      if (bot.state !== "active") return { consumed: false, reason: "bot_not_active" };
-      if (bot.policyEpoch !== input.policyEpoch) {
-        return { consumed: false, reason: "epoch_mismatch" };
-      }
-      const upd = this.db
-        .prepare(
-          `UPDATE bot_approvals
-              SET status = 'consumed', consumed_at = ?
-            WHERE approval_id = ?
-              AND bot_id = ?
-              AND status = 'approved'
-              AND consumed_at IS NULL
-              AND payload_sha256 = ?
-              AND policy_epoch = ?
-              AND expires_at > ?`,
-        )
-        .run(nowMs, input.approvalId, input.botId, payloadSha256, input.policyEpoch, nowMs);
-      if (Number(upd.changes) !== 1) {
-        return { consumed: false, reason: "not_consumable" };
-      }
-      const row = this.db
-        .prepare("SELECT * FROM bot_approvals WHERE approval_id = ?")
-        .get(input.approvalId) as SqlRow;
-      return { consumed: true, approval: mapApprovalRow(row) };
-    });
+    return consumeApprovalRecord(
+      this.db,
+      { ...input, nowMs: input.nowMs ?? this.now() },
+      this.testFaults,
+    );
+  }
+
+  expireStaleApprovals(nowMs = this.now()): number {
+    return expireStaleApprovalsInTx(this.db, nowMs);
   }
 
   getApproval(approvalId: string): BotApproval | null {
@@ -793,7 +844,7 @@ export class BotStore {
     readonly voidedApprovals: number;
     readonly estoppedBots: number;
   } {
-    return this.runInImmediateTx(() => {
+    return runInImmediateTx(this.db, () => {
       this.db
         .prepare(
           `INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?)
@@ -819,8 +870,17 @@ export class BotStore {
     });
   }
 
-  clearEstop(nowMs = this.now()): void {
-    this.runInImmediateTx(() => {
+  clearEstop(opts: {
+    readonly clearedBy: string;
+    readonly channel: EstopClearChannel;
+    readonly nowMs?: number;
+  }): void {
+    const channel = EstopClearChannelSchema.parse(opts.channel);
+    if (opts.clearedBy.trim().length === 0) {
+      throw new BotStoreError("invalid_estop_clear_actor", "clearedBy is required to clear estop");
+    }
+    const nowMs = opts.nowMs ?? this.now();
+    runInImmediateTx(this.db, () => {
       this.db
         .prepare(
           `INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop', '0', ?)
@@ -828,36 +888,22 @@ export class BotStore {
         )
         .run(nowMs);
       this.db
+        .prepare(
+          `INSERT INTO desk_flags (key, value, updated_at) VALUES ('estop_last_cleared', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        )
+        .run(`${channel}:${opts.clearedBy}`, nowMs);
+      this.db
         .prepare("UPDATE bots SET state = 'paused', updated_at = ? WHERE state = 'estopped'")
         .run(nowMs);
     });
   }
 
-  buildPolicySnapshot(
-    botId: string,
-    extra: {
-      readonly dayKey: string;
-      readonly chainAuthorityCeiling?: AutonomyLevel;
-      readonly knownRecipients?: readonly string[];
-      readonly scopedWriteExternalTargets?: readonly string[];
-      readonly allowedRepos?: readonly string[];
-      readonly credentialGrants?: readonly CredentialGrant[];
-      readonly registeredTools?: readonly RegisteredTool[];
-    },
-  ): PolicySnapshot {
+  private buildPolicySnapshotInternal(botId: string, extra: PolicySnapshotExtra): PolicySnapshot {
     const bot = this.getBot(botId);
     if (!bot) throw new BotStoreError("bot_not_found", `Bot '${botId}' not found`);
-    const capabilities = (
-      this.db
-        .prepare("SELECT * FROM bot_capabilities WHERE bot_id = ? ORDER BY capability ASC")
-        .all(botId) as SqlRow[]
-    ).map((r) =>
-      BotCapabilitySchema.parse({
-        botId: String(r.bot_id),
-        capability: String(r.capability),
-        scopeJson: String(r.scope_json),
-      }),
-    );
+    const nowMs = extra.nowMs ?? this.now();
+    const capabilities = this.loadCapabilities(botId);
     const connections = (
       this.db
         .prepare("SELECT * FROM bot_connections WHERE bot_id = ? ORDER BY connector_id ASC")
@@ -871,29 +917,16 @@ export class BotStore {
         vaultRef: r.vault_ref === null ? null : String(r.vault_ref),
       }),
     );
-    const guards = (
-      this.db
-        .prepare("SELECT * FROM bot_guards WHERE bot_id = ? ORDER BY guard ASC")
-        .all(botId) as SqlRow[]
-    ).map((r) =>
-      BotGuardSchema.parse({
-        botId: String(r.bot_id),
-        guard: String(r.guard),
-        mode: String(r.mode),
-        dailyCap: r.daily_cap === null ? null : Number(r.daily_cap),
-        perActionCapMinor: r.per_action_cap_minor === null ? null : Number(r.per_action_cap_minor),
-        tz: String(r.tz),
-      }),
-    );
-    const ledgerRows = this.db
-      .prepare("SELECT guard, used FROM bot_guard_ledger WHERE bot_id = ? AND day_key = ?")
-      .all(botId, extra.dayKey) as Array<{ guard: string; used: number }>;
-    const usedByGuard = new Map(ledgerRows.map((r) => [r.guard, r.used]));
+    const guards = this.loadGuards(botId);
     const guardRemainingByKey: Record<string, number> = {};
+    const ledgerStmt = this.db.prepare(
+      "SELECT used FROM bot_guard_ledger WHERE bot_id = ? AND guard = ? AND day_key = ?",
+    );
     for (const g of guards) {
       if (g.mode === "daily_allowance" && g.dailyCap !== null) {
-        const used = usedByGuard.get(g.guard) ?? 0;
-        guardRemainingByKey[g.guard] = Math.max(0, g.dailyCap - used);
+        const dayKey = formatDayKeyInTimeZone(nowMs, g.tz);
+        const row = ledgerStmt.get(botId, g.guard, dayKey) as { used: number } | undefined;
+        guardRemainingByKey[g.guard] = Math.max(0, g.dailyCap - (row?.used ?? 0));
       }
     }
     return {
@@ -902,7 +935,7 @@ export class BotStore {
       autonomyLevel: bot.autonomyLevel,
       policyEpoch: bot.policyEpoch,
       estop: this.isEstopActive(),
-      chainAuthorityCeiling: extra.chainAuthorityCeiling ?? 3,
+      chainAuthorityCeiling: extra.chainAuthorityCeiling ?? 0,
       capabilities,
       connections,
       guards,
@@ -913,5 +946,9 @@ export class BotStore {
       credentialGrants: [...(extra.credentialGrants ?? [])],
       registeredTools: [...(extra.registeredTools ?? [])],
     };
+  }
+
+  buildPolicySnapshot(botId: string, extra: PolicySnapshotExtra = {}): PolicySnapshot {
+    return runInReadTx(this.db, () => this.buildPolicySnapshotInternal(botId, extra));
   }
 }
