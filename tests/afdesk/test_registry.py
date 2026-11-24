@@ -1500,7 +1500,7 @@ def test_project_flag_same_bytes_from_other_dir(tmp_path: Path):
     }
     req_id = "0192f3a4-5b6c-7000-8000-000000000001"
 
-    def run_scenario(use_project_flag: bool) -> tuple[bytes, bytes]:
+    def run_scenario(use_project_flag: bool) -> tuple[bytes, bytes, bytes]:
         base_dir.mkdir()
         clock_file.write_text("1000\n", encoding="utf-8")
         seed_file.write_text("constant_seed_for_k12_test\n", encoding="utf-8")
@@ -1528,13 +1528,71 @@ def test_project_flag_same_bytes_from_other_dir(tmp_path: Path):
         runtime = repo.common / "agent-flow"
         runs = [p for p in (runtime / "runs").iterdir() if p.is_dir()]
         assert len(runs) == 1
-        return (runtime / "control.jsonl").read_bytes(), (runs[0] / "ledger.jsonl").read_bytes()
+        return (
+            (state / "control.jsonl").read_bytes(),
+            (runtime / "control.jsonl").read_bytes(),
+            (runs[0] / "ledger.jsonl").read_bytes(),
+        )
 
-    control_bytes_1, ledger_bytes_1 = run_scenario(use_project_flag=False)
+    state_control_1, control_bytes_1, ledger_bytes_1 = run_scenario(use_project_flag=False)
     shutil.rmtree(base_dir)
-    control_bytes_2, ledger_bytes_2 = run_scenario(use_project_flag=True)
+    state_control_2, control_bytes_2, ledger_bytes_2 = run_scenario(use_project_flag=True)
+    assert state_control_1 == state_control_2
     assert control_bytes_1 == control_bytes_2
     assert ledger_bytes_1 == ledger_bytes_2
+    state_records = [json.loads(line) for line in state_control_1.decode("utf-8").splitlines()]
+    assert [rec["type"] for rec in state_records] == ["control.created", "project.added"]
+    assert all(rec["ts"].startswith("1970-01-01T00:16:") for rec in state_records), state_records
+
+
+def test_state_control_ledger_honors_test_clock(tmp_path: Path):
+    af = harness.seam_af_bin()
+    base_dir = tmp_path / "clock-check"
+    state = base_dir / "state"
+    home = base_dir / "home"
+    repo_dir = base_dir / "repo"
+    clock_file = base_dir / "clock"
+    det_env = {
+        "AF_TEST_IDENTITY": "path",
+        "AF_TEST_CLOCK": str(clock_file),
+        "AF_TEST_DISABLE": "guard,sup_watch,timer,sweep",
+    }
+
+    def run_once() -> bytes:
+        base_dir.mkdir()
+        clock_file.write_text("1000\n", encoding="utf-8")
+        repo = harness.new_repo(
+            repo_dir, binary=af, state_root=state, home=home, env=det_env, install=False,
+        )
+        added = harness.run_af_env(
+            ["project", "add"], cwd=repo.path, state_root=state, home=home, binary=af, env=det_env,
+        )
+        assert added.returncode == 0, added.stderr
+        configured = harness.run_af_env(
+            ["project", "set", "--max-live-runs", "1"],
+            cwd=repo.path, state_root=state, home=home, binary=af,
+            env={**det_env, "AF_HUMAN_SURFACE": "1"},
+        )
+        assert configured.returncode == 0, configured.stderr
+        removed = harness.run_af_env(
+            ["project", "remove", _repo_id(repo.common)],
+            cwd=home, state_root=state, home=home, binary=af, env=det_env,
+        )
+        assert removed.returncode == 0, removed.stderr
+        return (state / "control.jsonl").read_bytes()
+
+    bytes_1 = run_once()
+    shutil.rmtree(base_dir)
+    bytes_2 = run_once()
+    assert bytes_1 == bytes_2
+    records = [json.loads(line) for line in bytes_1.decode("utf-8").splitlines()]
+    assert [rec["type"] for rec in records] == [
+        "control.created",
+        "project.added",
+        "project.config",
+        "project.removed",
+    ]
+    assert all(rec["ts"].startswith("1970-01-01T00:16:") for rec in records), records
 
 
 def test_project_path_selects_linked_checkout(tmp_path: Path):

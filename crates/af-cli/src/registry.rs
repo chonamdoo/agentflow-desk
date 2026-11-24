@@ -1145,7 +1145,7 @@ fn encode_global_append(
     let (mut out, next_seq, prev_hash) = match validated {
         Some(v) => (v.bytes, v.last_seq + 1, v.last_hash),
         None => {
-            let ts = crate::now_rfc3339();
+            let ts = crate::seams::record_ts();
             let mut obj = serde_json::Map::new();
             obj.insert("seq".into(), json!(1));
             obj.insert("ts".into(), json!(ts));
@@ -1170,7 +1170,7 @@ fn encode_global_append(
         }
     };
 
-    let ts = crate::now_rfc3339();
+    let ts = crate::seams::record_ts();
     let mut obj = serde_json::Map::new();
     obj.insert("seq".into(), json!(next_seq));
     obj.insert("ts".into(), json!(ts));
