@@ -28,6 +28,7 @@ export interface HumanControlAuditEvent {
 
 export interface ArbiterSnapshotField {
   id?: string;
+  selector?: string;
   name?: string;
   type?: string;
   autocomplete?: string;
@@ -89,6 +90,10 @@ export function assertBotToolsExcludeControlTransfer(toolNames: readonly string[
   }
 }
 
+function boxesOverlap(a: BoundingBox, b: BoundingBox): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
 function sanitizeSiteLabel(site: string | undefined): string {
   const raw = site?.trim();
   if (!raw) {
@@ -144,6 +149,13 @@ export class InputArbiter {
     }
   }
 
+  acquireSystemLock(operation: BotOperation = "input"): void {
+    if (this.owner !== "bot") {
+      throw new ControlNotHeldError(this.owner, operation);
+    }
+    this.setOwner("system");
+  }
+
   assertBotControl(operation: BotOperation): void {
     if (this.owner !== "bot") {
       throw new ControlNotHeldError(this.owner, operation);
@@ -173,7 +185,10 @@ export class InputArbiter {
     if (!rule.fieldId && !rule.name && !rule.selector && !rule.autocomplete && !rule.boundingBox) {
       return;
     }
-    this.maskedFields.push({ ...rule });
+    this.maskedFields.push({
+      ...rule,
+      boundingBox: rule.boundingBox ? { ...rule.boundingBox } : undefined,
+    });
   }
 
   hasRegisteredSensitiveMasking(): boolean {
@@ -196,9 +211,19 @@ export class InputArbiter {
       if (rule.name && field.name === rule.name) {
         return true;
       }
+      if (rule.selector && field.selector === rule.selector) {
+        return true;
+      }
       if (
         rule.autocomplete &&
         field.autocomplete?.toLowerCase() === rule.autocomplete.toLowerCase()
+      ) {
+        return true;
+      }
+      if (
+        rule.boundingBox &&
+        field.boundingBox &&
+        boxesOverlap(rule.boundingBox, field.boundingBox)
       ) {
         return true;
       }
@@ -210,7 +235,8 @@ export class InputArbiter {
     return fields.map((field) => {
       const keyHit =
         (field.id !== undefined && this.humanEditedFieldKeys.has(field.id)) ||
-        (field.name !== undefined && this.humanEditedFieldKeys.has(field.name));
+        (field.name !== undefined && this.humanEditedFieldKeys.has(field.name)) ||
+        (field.selector !== undefined && this.humanEditedFieldKeys.has(field.selector));
       const shouldMask =
         field.humanEdited === true ||
         keyHit ||

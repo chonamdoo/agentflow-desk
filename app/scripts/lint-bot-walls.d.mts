@@ -12,6 +12,11 @@ export declare function scanPackageJsonForWallViolations(
   relPosix: string,
 ): BotWallViolation[];
 
+export declare function scanLockfileForWallViolations(
+  lockText: string,
+  relPosix: string,
+): BotWallViolation[];
+
 export declare function scanSourceForWallViolations(
   source: string,
   relPosix: string,

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { InputArbiter } from "./input-arbiter";
+import { ControlNotHeldError, type InputArbiter } from "./input-arbiter";
 import {
   detectWall,
   normalizeOrigin,
@@ -18,7 +18,12 @@ export type ControlState =
 
 export type TakeoverCardStatus = "open" | "taken" | "handed_back" | "skipped" | "expired";
 
-export type StepOutcome = "running" | "blocked_wall" | "failed_denied";
+export type StepOutcome =
+  | "running"
+  | "blocked_wall"
+  | "failed_denied"
+  | "fill_uncertain"
+  | "submit_uncertain";
 
 export type RunAttentionState = "active" | "NEEDS_YOU" | "estopped";
 
@@ -172,6 +177,15 @@ export class TakeoverController {
     return this.pushLog;
   }
 
+  private assertNotSystemLocked(event: string): void {
+    if (this.arbiter.getOwner() === "system") {
+      throw new TakeoverTransitionError(
+        "E_SYSTEM_LOCK_ACTIVE",
+        `Event "${event}" blocked while system lock is active`,
+      );
+    }
+  }
+
   private assertState(allowed: readonly ControlState[], event: string): void {
     if (!allowed.includes(this.state)) {
       throw new TakeoverTransitionError(
@@ -190,7 +204,33 @@ export class TakeoverController {
     }
   }
 
+  acquireSystemLock(): void {
+    if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
+      throw new ControlNotHeldError(this.arbiter.getOwner(), "input");
+    }
+    this.arbiter.acquireSystemLock("input");
+  }
+
+  markNeedsYou(reason: "blocked_wall" | "fill_uncertain" | "submit_uncertain"): void {
+    this.stepOutcome = reason;
+    this.runAttention = "NEEDS_YOU";
+    this.arbiter.setOwner("none");
+  }
+
+  freezeOnOriginEscape(): void {
+    const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
+    if (activeCard && (activeCard.status === "open" || activeCard.status === "taken")) {
+      activeCard.status = "expired";
+    }
+    this.activeCardKey = null;
+    this.state = "ESTOPPED";
+    this.runAttention = "NEEDS_YOU";
+    this.autoHandbackNegativeProbeAt = null;
+    this.arbiter.setOwner("none");
+  }
+
   acknowledgeNeedsYou(): void {
+    this.assertNotSystemLocked("human.ack_needs_you");
     this.assertState(["AUTONOMOUS"], "human.ack_needs_you");
     if (this.runAttention !== "NEEDS_YOU") {
       return;
@@ -213,11 +253,22 @@ export class TakeoverController {
     const now = this.clock();
     const existing = this.cards.get(key);
     if (existing) {
+      const wasExpired = existing.status === "expired";
       existing.kind = params.kind;
       existing.status = "open";
       existing.autoHandback = params.autoHandback;
       existing.expiresAt = now + (params.cardTtlMs ?? this.defaultCardTtlMs);
       this.activeCardKey = key;
+      if (wasExpired) {
+        existing.pushCount += 1;
+        const notif: PushNotification = {
+          cardId: existing.cardId,
+          message: existing.pushMessage,
+        };
+        this.pushLog.push(notif);
+        this.onPush?.(notif);
+        return { card: { ...existing }, pushSent: true };
+      }
       return { card: { ...existing }, pushSent: false };
     }
     const pushMessage = formatTakeoverPushMessage(params.botName, params.siteEtld1);
@@ -243,16 +294,15 @@ export class TakeoverController {
   }
 
   requestPolicyApproval(): void {
+    this.assertNotSystemLocked("policy.ask");
     this.assertState(["AUTONOMOUS"], "policy.ask");
     this.assertRunActive("policy.ask");
-    if (this.arbiter.getOwner() === "system") {
-      throw new TakeoverTransitionError("E_SYSTEM_LOCK_ACTIVE", "System lock active");
-    }
     this.state = "WAITING_APPROVAL";
     this.arbiter.setOwner("none");
   }
 
   consumeApproval(casSucceeded: boolean): void {
+    this.assertNotSystemLocked("approval.consumed");
     this.assertState(["WAITING_APPROVAL"], "approval.consumed");
     this.assertRunActive("approval.consumed");
     if (!casSucceeded) {
@@ -266,6 +316,7 @@ export class TakeoverController {
   }
 
   denyOrExpireApproval(): void {
+    this.assertNotSystemLocked("approval.denied_or_expired");
     this.assertState(["WAITING_APPROVAL"], "approval.denied_or_expired");
     this.assertRunActive("approval.denied_or_expired");
     this.state = "AUTONOMOUS";
@@ -282,6 +333,7 @@ export class TakeoverController {
     autoHandback?: boolean;
     cardTtlMs?: number;
   }): { card: TakeoverCard; pushSent: boolean } {
+    this.assertNotSystemLocked("wall.detected");
     this.assertState(["AUTONOMOUS"], "wall.detected");
     this.assertRunActive("wall.detected");
     this.state = "WAITING_HUMAN_WALL";
@@ -298,13 +350,8 @@ export class TakeoverController {
   }
 
   humanTake(params: { source: "desktop_local" | "mobile" | "remote"; site?: string }): void {
+    this.assertNotSystemLocked("human.take");
     this.assertState(["AUTONOMOUS", "WAITING_HUMAN_WALL"], "human.take");
-    if (this.arbiter.getOwner() === "system") {
-      throw new TakeoverTransitionError(
-        "E_SYSTEM_LOCK_ACTIVE",
-        "Cannot transfer control to human while system lock is held",
-      );
-    }
     if (params.source !== "desktop_local") {
       throw new TakeoverTransitionError(
         "E_LOCAL_TAKEOVER_REQUIRED",
@@ -326,6 +373,7 @@ export class TakeoverController {
   }
 
   expireOrSkipCard(reason: "expired" | "skipped"): void {
+    this.assertNotSystemLocked(`card.${reason}`);
     this.assertState(["WAITING_HUMAN_WALL"], `card.${reason}`);
     const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
     if (activeCard) {
@@ -339,6 +387,7 @@ export class TakeoverController {
   }
 
   humanHandback(): void {
+    this.assertNotSystemLocked("human.handback");
     this.assertState(["HUMAN_CONTROL"], "human.handback");
     this.state = "HANDBACK_VERIFIED";
     this.autoHandbackNegativeProbeAt = null;
@@ -346,6 +395,7 @@ export class TakeoverController {
   }
 
   tryAutoHandback(probeObservation: WallObservation): boolean {
+    this.assertNotSystemLocked("page.cleared");
     this.assertState(["HUMAN_CONTROL"], "page.cleared");
     const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
     if (!activeCard?.autoHandback) {
@@ -379,6 +429,7 @@ export class TakeoverController {
   }
 
   completeHandbackVerification(check: HandbackVerificationInput): boolean {
+    this.assertNotSystemLocked("verify");
     this.assertState(["HANDBACK_VERIFIED"], "verify");
     const currentOrigin = normalizeOrigin(check.observation.url);
     const allowedSet = new Set(
@@ -422,11 +473,9 @@ export class TakeoverController {
   }
 
   async handleWallLadder(params: WallLadderParams): Promise<WallLadderOutcome> {
+    this.assertNotSystemLocked("wall.ladder");
     this.assertState(["AUTONOMOUS"], "wall.ladder");
     this.assertRunActive("wall.ladder");
-    if (this.arbiter.getOwner() === "system") {
-      throw new TakeoverTransitionError("E_SYSTEM_LOCK_ACTIVE", "System lock active");
-    }
     const first = detectWall(params.observation);
     if (!first.detected) {
       return { stage: "NO_WALL", reloadsUsed: 0, waitedMs: 0, pushSent: false };

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   runLintBotWalls,
+  scanLockfileForWallViolations,
   scanPackageJsonForWallViolations,
   scanSourceForWallViolations,
 } from "../../../scripts/lint-bot-walls.mjs";
@@ -68,11 +69,14 @@ function makeFillHarness(
     target?: DomTargetDescriptor | null;
     submitContext?: SubmitDomContext | null;
     mutateBeforeLock?: () => void;
+    onBeforePolicy?: () => void;
     onBeforeClaim?: () => void;
     failOnDecrypt?: boolean;
     failOnInsert?: boolean;
     failOnMarkFilled?: boolean;
     failOnDispatch?: boolean;
+    failOnClickSubmit?: boolean;
+    failOnSettle?: boolean;
     postSubmitState?: BrowserCommittedState;
     policyDecision?: "allow" | "ask" | "deny";
     policyEpoch?: number;
@@ -104,13 +108,17 @@ function makeFillHarness(
   const issuedPlaintexts: Buffer[] = [];
   let claimCount = 0;
   let scriptDisabled = false;
+  let scriptDisabledDuringSubmitClick: boolean | null = null;
   let issuedTicket: CommitTicket | null = null;
 
   const policy: PolicyPort = {
     getPolicyEpoch: vi.fn(async () => currentEpoch),
-    decideCredentialFill: vi.fn(async () => ({
-      decision: options.policyDecision ?? "allow",
-    })),
+    decideCredentialFill: vi.fn(async () => {
+      options.onBeforePolicy?.();
+      return {
+        decision: options.policyDecision ?? "allow",
+      };
+    }),
   };
 
   const browser: BrowserMainPort = {
@@ -137,12 +145,21 @@ function makeFillHarness(
       }
     }),
     clickSubmit: vi.fn(async () => {
+      scriptDisabledDuringSubmitClick = scriptDisabled;
       events.push("submit:clicked");
+      if (options.failOnClickSubmit) {
+        throw new Error("Simulated click submit crash");
+      }
       if (options.postSubmitState) {
         state = { ...options.postSubmitState };
       }
     }),
-    waitForPostSubmitSettle: vi.fn(async () => ({ ...state })),
+    waitForPostSubmitSettle: vi.fn(async () => {
+      if (options.failOnSettle) {
+        throw new Error("Simulated settle timeout");
+      }
+      return { ...state };
+    }),
   };
 
   const commitGate: CommitGatePort = {
@@ -234,6 +251,7 @@ function makeFillHarness(
     filledUses,
     getClaimCount: () => claimCount,
     isScriptDisabled: () => scriptDisabled,
+    wasScriptDisabledDuringSubmitClick: () => scriptDisabledDuringSubmitClick,
     setPolicyEpoch: (epoch: number) => {
       currentEpoch = epoch;
     },
@@ -253,7 +271,7 @@ function makeFillHarness(
 }
 
 describe("P4-4 Control FSM & InputArbiter", () => {
-  it("enforces full transition table, clears activeCardKey, blocks HUMAN_CONTROL bot ops, and verifies handback directly", () => {
+  it("enforces full transition table, system-lock guards, HUMAN_CONTROL blocking, and handback verification", () => {
     let now = 10_000;
     const arbiter = new InputArbiter({ clock: () => now });
     const controller = new TakeoverController({ arbiter, clock: () => now });
@@ -377,9 +395,31 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     expect(masked[2]?.value).toBe("[REDACTED]");
     expect(masked[3]?.value).toBe("public query");
 
-    arbiter.setOwner("system");
-    expect(() => controller.humanTake({ source: "desktop_local" })).toThrow(
-      TakeoverTransitionError,
+    controller.acquireSystemLock();
+    expect(arbiter.getOwner()).toBe("system");
+    expect(() => controller.humanTake({ source: "desktop_local" })).toThrowError(
+      expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }),
+    );
+    expect(() => controller.requestPolicyApproval()).toThrowError(
+      expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }),
+    );
+    expect(() =>
+      controller.enterWallWait({
+        runId: "run_locked",
+        botId: "bot_1",
+        botName: "OpsBot",
+        siteEtld1: "example.com",
+        kind: "captcha",
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }));
+    expect(() => controller.consumeApproval(true)).toThrowError(
+      expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }),
+    );
+    expect(() => controller.acknowledgeNeedsYou()).toThrowError(
+      expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }),
+    );
+    expect(() => controller.expireOrSkipCard("expired")).toThrowError(
+      expect.objectContaining({ code: "E_SYSTEM_LOCK_ACTIVE" }),
     );
     arbiter.setOwner("bot");
 
@@ -442,19 +482,29 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     expect(() => assertBotToolsExcludeControlTransfer(["computer.control.take"])).toThrow();
   });
 
-  it("guard-off falsifier: without InputArbiter ownership check, HUMAN_CONTROL leaks bot ops", () => {
-    const arbiter = new InputArbiter();
-    arbiter.setOwner("human", { site: "example.com" });
-    const guarded = () => arbiter.assertBotControl("screenshot");
-    expect(guarded).toThrow(ControlNotHeldError);
-    expect(arbiter.canDeliverObservationToBot("key_event")).toBe(false);
+  it("guard-off falsifier: disabling real InputArbiter.assertBotControl allows HUMAN_CONTROL bot fill attempt to proceed", async () => {
+    const h = makeFillHarness();
+    h.takeover.humanTake({ source: "desktop_local", site: "app.example.com" });
 
-    const unguardedBaseline = {
-      assertBotControl: (_op: BotOperation) => undefined,
-      canDeliverObservationToBot: () => true,
+    const req = {
+      botId: "bot_1",
+      runId: "run_1",
+      credentialId: "cred_1",
+      useId: "use_guard_check",
+      fieldHint: "#login-password",
+      allowedOrigins: ["https://app.example.com"],
     };
-    expect(() => unguardedBaseline.assertBotControl("screenshot")).not.toThrow();
-    expect(unguardedBaseline.canDeliverObservationToBot()).toBe(true);
+
+    await expect(h.coordinator.fill(req)).rejects.toThrow(ControlNotHeldError);
+    expect(h.browser.getCommittedState).not.toHaveBeenCalled();
+
+    const spy = vi.spyOn(InputArbiter.prototype, "assertBotControl").mockImplementation(() => {});
+    try {
+      await expect(h.coordinator.fill(req)).rejects.toThrow(ControlNotHeldError);
+      expect(h.browser.getCommittedState).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -511,7 +561,7 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
     expect(() => assertNoWallBypassTools(["captcha.solve"])).toThrow();
   });
 
-  it("executes W0-W5 ladder with fake clock, connector reroute, 5x re-detect card/push dedup, and W5 NEEDS_YOU", async () => {
+  it("executes W0-W5 ladder with fake clock, connector reroute, 5x dedup, W5 NEEDS_YOU, and fresh push after expiry", async () => {
     let now = 100_000;
     const waitMs = async (ms: number) => {
       now += ms;
@@ -614,9 +664,24 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
     controller.expireOrSkipCard("expired");
     expect(controller.getStepOutcome()).toBe("blocked_wall");
     expect(controller.getRunAttention()).toBe("NEEDS_YOU");
+
+    controller.acknowledgeNeedsYou();
+    const reopened = await controller.handleWallLadder({
+      runId: "run_dedup",
+      botId: "bot_1",
+      botName: "FinanceBot",
+      observation: captchaObs,
+      waitMs,
+      reloadPage: async () => {},
+      recheckWall: async () => captchaObs,
+    });
+    expect(reopened.stage).toBe("W4_TAKEOVER_CARD");
+    expect(reopened.pushSent).toBe(true);
+    expect(pushes).toHaveLength(2);
+    expect(controller.getCard("run_dedup", "example.com")?.pushCount).toBe(2);
   });
 
-  it("lint-bot-walls passes on repo and catches npm aliases, overrides, injected scripts, delete/Reflect/alias webdriver overrides, Electron switches, and parse errors", () => {
+  it("lint-bot-walls passes on repo and catches aliases, lockfile transitives, computed keys, injected scripts, switches, and parse errors", () => {
     const appRoot = resolve(import.meta.dirname, "../../..");
     const repoResult = runLintBotWalls(appRoot);
     expect(repoResult.scannedFiles).toBeGreaterThan(10);
@@ -638,12 +703,26 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
       "BANNED_WALL_PACKAGE",
     ]);
 
+    const lockViolations = scanLockfileForWallViolations(
+      [
+        "packages:",
+        "  puppeteer-extra-plugin-stealth@2.11.2:",
+        "    resolution: {integrity: sha512-abc}",
+        "  '@capsolver/sdk@1.0.0':",
+        "    resolution: {integrity: sha512-def}",
+      ].join("\n"),
+      "pnpm-lock.yaml",
+    );
+    expect(lockViolations.length).toBeGreaterThanOrEqual(1);
+    expect(lockViolations.every((v) => v.rule === "BANNED_WALL_LOCKFILE_PACKAGE")).toBe(true);
+
     const cases: Array<[string, string]> = [
       [
         'Object.defineProperty(navigator, "webdriver", { get: () => false });',
         "WEBDRIVER_OVERRIDE",
       ],
       ["const nav = navigator; nav.webdriver = false;", "WEBDRIVER_OVERRIDE"],
+      ['navigator["web" + "driver"] = false;', "WEBDRIVER_OVERRIDE"],
       ["delete Object.getPrototypeOf(navigator).webdriver;", "WEBDRIVER_OVERRIDE"],
       [
         "Object.defineProperties(navigator, { webdriver: { get: () => undefined } });",
@@ -674,16 +753,21 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
 });
 
 describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redaction", () => {
-  it("completes 15-step opaque fill, binds AAD, zeroizes plaintext, avoids over-masking text inputs, and handles dispatch failure safely", async () => {
+  it("completes 15-step opaque fill, masks id-less inputs via selector/bbox, blocks pre-lock humanTake race, and fails closed on dispatch error", async () => {
     const h = makeFillHarness({
-      target: makeTarget({ type: "email", id: "login-email", name: "email" }),
+      target: makeTarget({
+        type: "email",
+        id: "",
+        name: "",
+        boundingBox: { x: 10, y: 20, width: 100, height: 30 },
+      }),
     });
     const res = await h.coordinator.fill({
       botId: "bot_1",
       runId: "run_1",
       credentialId: "cred_login",
       useId: "use_001",
-      fieldHint: "#login-email",
+      fieldHint: "form#login input[data-role=user]",
       allowedOrigins: ["https://app.example.com"],
     });
 
@@ -692,22 +776,60 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(h.arbiter.getOwner()).toBe("bot");
 
     const snap = h.arbiter.maskSnapshotFields([
-      { id: "login-email", name: "email", type: "email", value: "secret@example.com" },
-      { id: "newsletter", name: "newsletter", type: "email", value: "public@example.com" },
+      {
+        selector: "form#login input[data-role=user]",
+        type: "email",
+        value: "secret-by-selector@example.com",
+      },
+      {
+        type: "email",
+        boundingBox: { x: 15, y: 25, width: 40, height: 10 },
+        value: "secret-by-bbox@example.com",
+      },
+      {
+        id: "newsletter",
+        name: "newsletter",
+        type: "email",
+        boundingBox: { x: 300, y: 300, width: 40, height: 10 },
+        value: "public@example.com",
+      },
     ]);
     expect(snap[0]?.value).toBe("[REDACTED]");
-    expect(snap[1]?.value).toBe("public@example.com");
+    expect(snap[1]?.value).toBe("[REDACTED]");
+    expect(snap[2]?.value).toBe("public@example.com");
+
+    const hRace = makeFillHarness({
+      onBeforePolicy: () => {
+        hRace.takeover.humanTake({ source: "desktop_local", site: "app.example.com" });
+      },
+    });
+    await expect(
+      hRace.coordinator.fill({
+        botId: "bot_1",
+        runId: "run_1",
+        credentialId: "cred_login",
+        useId: "use_race_1",
+        fieldHint: "#login-password",
+        allowedOrigins: ["https://app.example.com"],
+      }),
+    ).rejects.toThrow(ControlNotHeldError);
+    expect(hRace.arbiter.getOwner()).toBe("human");
+    expect(hRace.takeover.getState()).toBe("HUMAN_CONTROL");
+    expect(hRace.getClaimCount()).toBe(0);
 
     const hDispatchFail = makeFillHarness({ failOnDispatch: true });
-    await hDispatchFail.coordinator.fill({
-      botId: "bot_1",
-      runId: "run_1",
-      credentialId: "cred_login",
-      useId: "use_002",
-      fieldHint: "#login-password",
-      allowedOrigins: ["https://app.example.com"],
-    });
+    await expect(
+      hDispatchFail.coordinator.fill({
+        botId: "bot_1",
+        runId: "run_1",
+        credentialId: "cred_login",
+        useId: "use_002",
+        fieldHint: "#login-password",
+        allowedOrigins: ["https://app.example.com"],
+      }),
+    ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_002" });
     expect(hDispatchFail.arbiter.getOwner()).toBe("none");
+    expect(hDispatchFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
   });
 
   it("rejects plaintext HTTP, lookalike origin, cross-origin iframe, external formAction, and estop mid-fill", async () => {
@@ -787,7 +909,7 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(estopMidFill.getClaimCount()).toBe(0);
   });
 
-  it("aborts with E_TOCTOU (0 claims) on DOM swap and registers redaction before insert even if insert or markFilled fails", async () => {
+  it("aborts with E_TOCTOU (0 claims) on DOM swap and marks NEEDS_YOU + uncertain on post-claim failure", async () => {
     const hToctou = makeFillHarness({
       mutateBeforeLock: () => {
         hToctou.setTarget(makeTarget({ domPath: "html>body>form#spoofed>input#login-password" }));
@@ -819,13 +941,14 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
 
     expect(hCrash.uncertainUses.has("use_crash_mf")).toBe(true);
     expect(hCrash.arbiter.getOwner()).toBe("none");
+    expect(hCrash.takeover.getRunAttention()).toBe("NEEDS_YOU");
     expect(hCrash.redactor.shouldRecordRequestBody("https://app.example.com/login")).toBe(false);
     expect(hCrash.redactor.redactText(`leaked ${hCrash.secretText}`)).not.toContain(
       hCrash.secretText,
     );
   });
 
-  it("redacts raw, form-urlencoded, Basic-auth shifted base64, JSON-escaped, HTML-entity, and short secrets + bbox blackout", async () => {
+  it("redacts encoded secrets with zero plaintext retention, supports liveBoxes/DPR blackout, and verifies real guard-off falsifier", async () => {
     const secret = "S3cr3t!Pass/+\"'&99";
     const h = makeFillHarness({ secret });
     await h.coordinator.fill({
@@ -836,6 +959,12 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       fieldHint: "#login-password",
       allowedOrigins: ["https://app.example.com"],
     });
+
+    const serializedState = JSON.stringify(h.redactor, (_key, value) =>
+      value instanceof Map || value instanceof Set ? Array.from(value) : value,
+    );
+    expect(serializedState).not.toContain(secret);
+    expect(serializedState).not.toContain(Buffer.from(secret, "utf8").toString("base64"));
 
     const formEnc = new URLSearchParams([["pw", secret]]).toString();
     const basicAuth = Buffer.from(`alice:${secret}`, "utf8").toString("base64");
@@ -853,24 +982,41 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     const shortRedactor = new OpaqueLeakRedactor();
     shortRedactor.registerSecretFingerprint(Buffer.from("7x", "utf8"));
     expect(shortRedactor.redactText("pin=7x")).toBe("pin=[REDACTED_SECRET]");
+    shortRedactor.dispose();
+    expect(shortRedactor.getFingerprints().size).toBe(0);
 
     const unsaltedSha = createHash("sha256").update(secret).digest("hex");
     expect(h.redactor.getFingerprints().has(unsaltedSha)).toBe(false);
     expect(h.redactor.getFingerprints().size).toBe(1);
 
-    const width = 8;
-    const height = 6;
+    const width = 16;
+    const height = 12;
     const rgba = new Uint8Array(width * height * 4).fill(255);
-    const shot = h.redactor.redactScreenshot({ width, height, rgba, metadata: `pw=${secret}` });
-    const insideIdx = (2 * width + 3) * 4;
-    expect(Array.from(shot.rgba.slice(insideIdx, insideIdx + 4))).toEqual([0, 0, 0, 255]);
+    const shot = h.redactor.redactScreenshot(
+      { width, height, rgba, metadata: `pw=${secret}` },
+      { liveBoxes: [{ x: 3, y: 2, width: 2, height: 2 }], dpr: 2 },
+    );
+    const scaledInsideIdx = (5 * width + 7) * 4;
+    expect(Array.from(shot.rgba.slice(scaledInsideIdx, scaledInsideIdx + 4))).toEqual([
+      0, 0, 0, 255,
+    ]);
     expect(shot.metadata).not.toContain(secret);
 
-    const guardOffNoop = (text: string) => text;
-    expect(guardOffNoop(combined)).toContain(secret);
+    const spy = vi.spyOn(OpaqueLeakRedactor.prototype, "redactText").mockImplementation((s) => s);
+    try {
+      const unguardedShot = h.redactor.redactScreenshot({
+        width,
+        height,
+        rgba,
+        metadata: `pw=${secret}`,
+      });
+      expect(unguardedShot.metadata).toContain(secret);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
-  it("enforces step 14 DOM-extracted CommitGate binding, authoritative policyEpoch, and step 15 origin escape/in-flight freeze", async () => {
+  it("enforces step 14 script-paused submit click, clickSubmit/settle uncertain lock, and step 15 origin escape freeze", async () => {
     const submitTarget = makeTarget({
       backendNodeId: 77,
       tag: "button",
@@ -955,13 +1101,39 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       allowedOrigins: ["https://app.example.com"],
       fieldHint: "#pay-btn",
     });
+    expect(h.wasScriptDisabledDuringSubmitClick()).toBe(true);
+    expect(h.isScriptDisabled()).toBe(false);
     expect(escaped).toEqual({
       status: "origin_escaped",
       committedOrigin: "https://phish.attacker.test",
       runAttention: "NEEDS_YOU",
     });
     expect(h.takeover.getState()).toBe("ESTOPPED");
+    expect(h.takeover.getRunAttention()).toBe("NEEDS_YOU");
     expect(h.arbiter.getOwner()).toBe("none");
+
+    const hClickFail = makeFillHarness({
+      policyEpoch: 5,
+      target: submitTarget,
+      submitContext: {
+        target: submitTarget,
+        extractedAmount: "10.00",
+        extractedRecipient: "VendorA",
+      },
+      failOnClickSubmit: true,
+    });
+    await expect(
+      hClickFail.coordinator.submit({
+        ticket,
+        action: "payment.submit",
+        backendNodeId: 77,
+        allowedOrigins: ["https://app.example.com"],
+        fieldHint: "#pay-btn",
+      }),
+    ).rejects.toMatchObject({ code: "E_SUBMIT_UNCERTAIN" });
+    expect(hClickFail.arbiter.getOwner()).toBe("none");
+    expect(hClickFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
+    expect(hClickFail.isScriptDisabled()).toBe(false);
 
     const hInFlight = makeFillHarness({
       policyEpoch: 5,
@@ -988,5 +1160,6 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     });
     expect(inFlightRes.status).toBe("origin_escaped");
     expect(hInFlight.takeover.getState()).toBe("ESTOPPED");
+    expect(hInFlight.takeover.getRunAttention()).toBe("NEEDS_YOU");
   });
 });

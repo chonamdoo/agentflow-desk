@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -94,6 +94,12 @@ function bannedPackageInVersionValue(value) {
 function stringValue(node) {
   if (!node || typeof node !== "object") return null;
   if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = stringValue(node.left);
+    const right = stringValue(node.right);
+    if (left !== null && right !== null) return left + right;
+    return null;
+  }
   if (
     node.type === "TemplateLiteral" &&
     Array.isArray(node.expressions) &&
@@ -287,6 +293,26 @@ export function scanPackageJsonForWallViolations(jsonText, relPosix) {
   }
   if (parsed?.pnpm?.overrides !== undefined) {
     scanDepObject(parsed.pnpm.overrides, "pnpm.overrides", relPosix, violations);
+  }
+  return violations;
+}
+
+export function scanLockfileForWallViolations(lockText, relPosix) {
+  const violations = [];
+  const lines = lockText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i] ?? "";
+    const match = /^\s+['"]?([@a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?)@/i.exec(raw);
+    if (!match?.[1]) continue;
+    const pkg = match[1].toLowerCase();
+    if (isBannedPackageSpecifier(pkg)) {
+      violations.push({
+        file: relPosix,
+        line: i + 1,
+        rule: "BANNED_WALL_LOCKFILE_PACKAGE",
+        detail: `Forbidden transitive stealth/CAPTCHA-solver package "${pkg}" in lockfile`,
+      });
+    }
   }
   return violations;
 }
@@ -496,6 +522,14 @@ export function runLintBotWalls(rootDir) {
   const root = resolve(rootDir);
   const violations = [];
   let scannedFiles = 0;
+
+  const lockfilePath = join(root, "pnpm-lock.yaml");
+  if (existsSync(lockfilePath) && lstatSync(lockfilePath).isFile()) {
+    scannedFiles += 1;
+    violations.push(
+      ...scanLockfileForWallViolations(readFileSync(lockfilePath, "utf8"), "pnpm-lock.yaml"),
+    );
+  }
 
   function walk(dir) {
     for (const entry of readdirSync(dir)) {

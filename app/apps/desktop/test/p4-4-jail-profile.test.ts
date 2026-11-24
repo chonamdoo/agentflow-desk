@@ -10,6 +10,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -55,22 +57,45 @@ function makeVirtualPin(
   };
 }
 
+function listenLoopback(): Promise<{ server: Server; port: number }> {
+  return new Promise((resolveListen, rejectListen) => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200);
+      res.end("ok");
+    });
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as AddressInfo;
+      resolveListen({ server, port: addr.port });
+    });
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolveClose) => {
+    server.close(() => resolveClose());
+  });
+}
+
 describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
-  it("builds valid macOS Seatbelt profile with last-match-wins .agent-flow/.git/hooks deny, secret-read deny, pinned process-exec, and localhost proxy egress", () => {
+  it("builds strict allowlist macOS Seatbelt profile with scoped mach-lookup, allowlisted file-read*, full .git/.agent-flow deny, and localhost proxy egress", () => {
     const { pin, fsOps } = makeVirtualPin("/usr/local/bin/desk-helper");
     const spec = buildSeatbeltProfile({
       platform: "darwin",
       botId: "ops_bot-1",
+      workspacesRoot: "/private/tmp/bot-workspaces",
       workspaceDir: "/private/tmp/bot-workspaces/ops_bot-1",
       proxyPort: 18443,
       executable: pin,
       args: ["--mode", "read"],
-      allowedEnv: { BOT_WORK_ID: "w1" },
+      allowedEnv: { BOT_WORK_ID: "w1", TZ: "UTC" },
       fsOps,
     });
 
     expect(spec.launcher).toBe("/usr/bin/sandbox-exec");
     expect(spec.profileText).toContain("(deny default)");
+    expect(spec.profileText).not.toContain("(allow mach-lookup)");
+    expect(spec.profileText).not.toContain("(allow file-read*)");
     expect(spec.profileText).toContain(
       '(allow process-exec (literal "/usr/local/bin/desk-helper"))',
     );
@@ -81,27 +106,33 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       '(allow file-write* (subpath "/private/tmp/bot-workspaces/ops_bot-1"))',
     );
     const denyAfIdx = spec.profileText.indexOf('(deny file-write* (regex #"/\\.agent-flow(/|$)"))');
-    const denyHooksIdx = spec.profileText.indexOf(
-      '(deny file-write* (regex #"/\\.git/hooks(/|$)"))',
-    );
+    const denyGitIdx = spec.profileText.indexOf('(deny file-write* (regex #"/\\.git(/|$)"))');
     expect(allowWriteIdx).toBeGreaterThan(-1);
     expect(denyAfIdx).toBeGreaterThan(allowWriteIdx);
-    expect(denyHooksIdx).toBeGreaterThan(allowWriteIdx);
+    expect(denyGitIdx).toBeGreaterThan(allowWriteIdx);
     expect(() => validateJailProfileInvariants(spec)).not.toThrow();
   });
 
-  it("executes real macOS sandbox-exec profile verifying workspace allow and .agent-flow/.git/hooks/outside/secret denial", () => {
-    if (process.platform !== "darwin") {
-      return;
-    }
+  it("executes real OS sandbox-exec on darwin verifying positive+negative fs reads/writes, .git/.agent-flow denial, and live network port allow+deny", async () => {
+    expect(process.platform).toBe("darwin");
     const base = realpathSync(mkdtempSync(join(tmpdir(), "p4-4-sbx-")));
     tempDirs.push(base);
-    const workspace = join(base, "ws");
+    const workspacesRoot = join(base, "workspaces");
+    const workspace = join(workspacesRoot, "ws");
     const outside = join(base, "outside");
     const fakeSsh = join(base, ".ssh");
+    const wsGitDir = join(workspace, ".git");
     mkdirSync(workspace, { recursive: true });
+    mkdirSync(wsGitDir, { recursive: true });
     mkdirSync(outside, { recursive: true });
     mkdirSync(fakeSsh, { recursive: true });
+
+    const allowedFile = join(workspace, "ok.txt");
+    writeFileSync(allowedFile, "HELLO-WS\n");
+    const wsGitConfig = join(wsGitDir, "config");
+    writeFileSync(wsGitConfig, "[core]\n\tfsmonitor = false\n");
+    const outsideSecret = join(outside, "secret.txt");
+    writeFileSync(outsideSecret, "OUTSIDE-SECRET\n");
     const fakeKey = join(fakeSsh, "id_rsa");
     writeFileSync(fakeKey, "PRIVATE-KEY-FIXTURE\n");
 
@@ -115,6 +146,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     const allowedSpec = buildSeatbeltProfile({
       platform: "darwin",
       botId: "sbx_test",
+      workspacesRoot,
       workspaceDir: workspace,
       proxyPort: 18443,
       executable: mkdirPin,
@@ -123,36 +155,28 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     execFileSync(allowedSpec.launcher, [...allowedSpec.args], { env: allowedSpec.env });
     expect(existsSync(allowedDir)).toBe(true);
 
-    const blockedAfSpec = buildSeatbeltProfile({
-      platform: "darwin",
-      botId: "sbx_test",
-      workspaceDir: workspace,
-      proxyPort: 18443,
-      executable: mkdirPin,
-      args: [join(workspace, ".agent-flow")],
-    });
-    expect(() =>
-      execFileSync(blockedAfSpec.launcher, [...blockedAfSpec.args], {
-        env: blockedAfSpec.env,
-        stdio: "pipe",
-      }),
-    ).toThrow();
-    expect(existsSync(join(workspace, ".agent-flow"))).toBe(false);
-
-    const blockedOutsideSpec = buildSeatbeltProfile({
-      platform: "darwin",
-      botId: "sbx_test",
-      workspaceDir: workspace,
-      proxyPort: 18443,
-      executable: mkdirPin,
-      args: [join(outside, "escape")],
-    });
-    expect(() =>
-      execFileSync(blockedOutsideSpec.launcher, [...blockedOutsideSpec.args], {
-        env: blockedOutsideSpec.env,
-        stdio: "pipe",
-      }),
-    ).toThrow();
+    for (const blockedTarget of [
+      join(workspace, ".agent-flow"),
+      join(wsGitDir, "hooks"),
+      join(outside, "escape"),
+    ]) {
+      const blockedSpec = buildSeatbeltProfile({
+        platform: "darwin",
+        botId: "sbx_test",
+        workspacesRoot,
+        workspaceDir: workspace,
+        proxyPort: 18443,
+        executable: mkdirPin,
+        args: [blockedTarget],
+      });
+      expect(() =>
+        execFileSync(blockedSpec.launcher, [...blockedSpec.args], {
+          env: blockedSpec.env,
+          stdio: "pipe",
+        }),
+      ).toThrow();
+      expect(existsSync(blockedTarget)).toBe(false);
+    }
 
     const catPath = realpathSync("/bin/cat");
     const catPin = {
@@ -160,27 +184,91 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       realpath: catPath,
       sha256: createHash("sha256").update(readFileSync(catPath)).digest("hex"),
     };
-    const blockedSecretRead = buildSeatbeltProfile({
+    const allowedReadSpec = buildSeatbeltProfile({
       platform: "darwin",
       botId: "sbx_test",
+      workspacesRoot,
       workspaceDir: workspace,
       proxyPort: 18443,
       executable: catPin,
-      args: [fakeKey],
+      args: [allowedFile],
     });
-    expect(() =>
-      execFileSync(blockedSecretRead.launcher, [...blockedSecretRead.args], {
-        env: blockedSecretRead.env,
-        stdio: "pipe",
-      }),
-    ).toThrow();
+    const allowedOutput = execFileSync(allowedReadSpec.launcher, [...allowedReadSpec.args], {
+      env: allowedReadSpec.env,
+      encoding: "utf8",
+    });
+    expect(allowedOutput).toBe("HELLO-WS\n");
+
+    for (const blockedReadTarget of [outsideSecret, fakeKey, wsGitConfig]) {
+      const blockedReadSpec = buildSeatbeltProfile({
+        platform: "darwin",
+        botId: "sbx_test",
+        workspacesRoot,
+        workspaceDir: workspace,
+        proxyPort: 18443,
+        executable: catPin,
+        args: [blockedReadTarget],
+      });
+      expect(() =>
+        execFileSync(blockedReadSpec.launcher, [...blockedReadSpec.args], {
+          env: blockedReadSpec.env,
+          stdio: "pipe",
+        }),
+      ).toThrow();
+    }
+
+    const ncPath = realpathSync("/usr/bin/nc");
+    const ncPin = {
+      path: ncPath,
+      realpath: ncPath,
+      sha256: createHash("sha256").update(readFileSync(ncPath)).digest("hex"),
+    };
+    const allowedServer = await listenLoopback();
+    const blockedServer = await listenLoopback();
+    try {
+      const allowedNetSpec = buildSeatbeltProfile({
+        platform: "darwin",
+        botId: "sbx_net",
+        workspacesRoot,
+        workspaceDir: workspace,
+        proxyPort: allowedServer.port,
+        executable: ncPin,
+        args: ["-z", "-w", "2", "127.0.0.1", String(allowedServer.port)],
+      });
+      expect(() =>
+        execFileSync(allowedNetSpec.launcher, [...allowedNetSpec.args], {
+          env: allowedNetSpec.env,
+          stdio: "pipe",
+        }),
+      ).not.toThrow();
+
+      const blockedNetSpec = buildSeatbeltProfile({
+        platform: "darwin",
+        botId: "sbx_net",
+        workspacesRoot,
+        workspaceDir: workspace,
+        proxyPort: allowedServer.port,
+        executable: ncPin,
+        args: ["-z", "-w", "2", "127.0.0.1", String(blockedServer.port)],
+      });
+      expect(() =>
+        execFileSync(blockedNetSpec.launcher, [...blockedNetSpec.args], {
+          env: blockedNetSpec.env,
+          stdio: "pipe",
+        }),
+      ).toThrow();
+    } finally {
+      await closeServer(allowedServer.server);
+      await closeServer(blockedServer.server);
+    }
   });
 
-  it("builds Linux bwrap command without root mount, forwarding clean env via --setenv and isolating .agent-flow + .git/hooks", () => {
+  it("builds Linux bwrap command without root mount, forwarding allowlisted env via --setenv and isolating full .git + .agent-flow", () => {
     const { pin, fsOps } = makeVirtualPin("/usr/bin/python3");
     const spec = buildBwrapCommand({
       platform: "linux",
       botId: "bot-linux",
+      workspacesRoot: "/var/lib/bots",
       workspaceDir: "/var/lib/bots/bot-linux/workspace",
       proxyPort: 18443,
       proxyUnixSocketPath: "/run/user/1000/egress.sock",
@@ -198,16 +286,17 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(spec.args).toContain("--setenv");
     expect(spec.args).toContain("BOT_WORK_ID");
     expect(spec.args).toContain("/var/lib/bots/bot-linux/workspace/.agent-flow");
-    expect(spec.args).toContain("/var/lib/bots/bot-linux/workspace/.git/hooks");
+    expect(spec.args).toContain("/var/lib/bots/bot-linux/workspace/.git");
     expect(spec.args).not.toContain("/");
     expect(() => validateJailProfileInvariants(spec)).not.toThrow();
   });
 
-  it("builds Windows AppContainer + JobObject spec disabling internetClient and isolating .agent-flow + .git/hooks", () => {
+  it("builds Windows AppContainer + JobObject spec disabling internetClient and isolating full .git + .agent-flow", () => {
     const { pin, fsOps } = makeVirtualPin("C:\\Program Files\\AgentFlow\\desk-helper.exe");
     const spec = buildWindowsAppContainerSpec({
       platform: "win32",
       botId: "bot-win",
+      workspacesRoot: "C:\\Users\\alice\\bots",
       workspaceDir: "C:\\Users\\alice\\bots\\bot-win\\workspace",
       proxyPort: 18443,
       proxyNamedPipePath: "\\\\.\\pipe\\af-egress-bot-win",
@@ -219,19 +308,31 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(spec.appContainer.internetClientEnabled).toBe(false);
     expect(spec.appContainer.capabilities).toEqual([]);
     expect(spec.appContainer.denySubpaths).toContain(".agent-flow");
-    expect(spec.appContainer.denySubpaths).toContain(".git/hooks");
+    expect(spec.appContainer.denySubpaths).toContain(".git");
     expect(spec.jobObject.killOnJobClose).toBe(true);
     expect(() => validateJailProfileInvariants(spec)).not.toThrow();
   });
 
-  it("rejects unsafe workspaces (root, homedir, .agent-flow), non-loopback proxies, and LD_/DYLD_/PROXY env overrides", () => {
+  it("rejects unsafe workspaces, workspaces outside root, executables inside workspace, non-loopback proxies, and non-allowlisted env keys", () => {
     const { pin, fsOps } = makeVirtualPin("/usr/bin/env");
-    for (const badWorkspace of ["/", homedir(), "/tmp/repo/.agent-flow/runs"]) {
+    const badWorkspaceCases: Array<[string, string]> = [
+      ["/", "/tmp/ws"],
+      ["/Users", "/Users/alice"],
+      [homedir(), join(homedir(), "bot1")],
+      ["/tmp/bot-root", "/tmp/bot-root"],
+      ["/tmp/bot-root", "/tmp/other-root/bot1"],
+      ["/tmp/bot-root", "/tmp/bot-root/Library/LaunchAgents"],
+      ["/tmp/bot-root", "/tmp/bot-root/.ssh"],
+      ["/tmp/bot-root", "/tmp/bot-root/.git"],
+      ["/tmp/bot-root", "/tmp/bot-root/repo/.agent-flow/runs"],
+    ];
+    for (const [workspacesRoot, workspaceDir] of badWorkspaceCases) {
       expect(() =>
         buildTier1JailSpec({
           platform: "darwin",
           botId: "b1",
-          workspaceDir: badWorkspace,
+          workspacesRoot,
+          workspaceDir,
           proxyPort: 18443,
           executable: pin,
           args: [],
@@ -240,11 +341,26 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       ).toThrow(JailProfileError);
     }
 
+    const inWsPin = makeVirtualPin("/tmp/bot-root/ws1/bin/tool");
     expect(() =>
       buildTier1JailSpec({
         platform: "darwin",
         botId: "b1",
-        workspaceDir: "/tmp/ws",
+        workspacesRoot: "/tmp/bot-root",
+        workspaceDir: "/tmp/bot-root/ws1",
+        proxyPort: 18443,
+        executable: inWsPin.pin,
+        args: [],
+        fsOps: inWsPin.fsOps,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INVALID_PIN" }));
+
+    expect(() =>
+      buildTier1JailSpec({
+        platform: "darwin",
+        botId: "b1",
+        workspacesRoot: "/tmp/bot-root",
+        workspaceDir: "/tmp/bot-root/ws1",
         proxyHost: "169.254.169.254",
         proxyPort: 80,
         executable: pin,
@@ -257,6 +373,10 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       { DYLD_FALLBACK_LIBRARY_PATH: "/tmp/evil" },
       { LD_AUDIT: "/tmp/evil.so" },
       { PYTHONPATH: "/tmp/evil" },
+      { GIT_CONFIG_PARAMETERS: "'core.fsmonitor=evil'" },
+      { SSL_CERT_FILE: "/tmp/rogue-ca.pem" },
+      { NODE_EXTRA_CA_CERTS: "/tmp/rogue-ca.pem" },
+      { JAVA_TOOL_OPTIONS: "-javaagent:/tmp/evil.jar" },
       { HTTP_PROXY: "http://evil:8080" },
       { NO_PROXY: "*" },
       { PATH: "/tmp/attacker-bin" },
@@ -266,7 +386,8 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
         buildTier1JailSpec({
           platform: "darwin",
           botId: "b1",
-          workspaceDir: "/tmp/ws",
+          workspacesRoot: "/tmp/bot-root",
+          workspaceDir: "/tmp/bot-root/ws1",
           proxyPort: 18443,
           executable: pin,
           args: [],
@@ -278,9 +399,15 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
   });
 
   it("verifies pinned executable realpath + SHA-256 directly inside jail builders and blocks tampered/symlinked binaries", () => {
-    const dir = mkdtempSync(join(tmpdir(), "p4-4-pin-test-"));
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "p4-4-pin-test-")));
     tempDirs.push(dir);
-    const binPath = join(dir, "tool");
+    const binDir = join(dir, "bin");
+    const workspacesRoot = join(dir, "workspaces");
+    const wsDir = join(workspacesRoot, "ws");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const binPath = join(binDir, "tool");
     const contents = Buffer.from("#!/bin/sh\necho ok\n", "utf8");
     writeFileSync(binPath, contents);
     const resolvedBin = realpathSync(binPath);
@@ -290,15 +417,16 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       verifyPinnedExecutable({ path: binPath, realpath: resolvedBin, sha256: digest }),
     ).not.toThrow();
 
-    const decoy = join(dir, "decoy");
+    const decoy = join(binDir, "decoy");
     writeFileSync(decoy, contents);
-    const link = join(dir, "symlink-tool");
+    const link = join(binDir, "symlink-tool");
     symlinkSync(decoy, link);
     expect(() =>
       buildSeatbeltProfile({
         platform: "darwin",
         botId: "b1",
-        workspaceDir: join(dir, "ws"),
+        workspacesRoot,
+        workspaceDir: wsDir,
         proxyPort: 18443,
         executable: { path: link, realpath: resolvedBin, sha256: digest },
         args: [],
@@ -310,7 +438,8 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       buildSeatbeltProfile({
         platform: "darwin",
         botId: "b1",
-        workspaceDir: join(dir, "ws"),
+        workspacesRoot,
+        workspaceDir: wsDir,
         proxyPort: 18443,
         executable: { path: binPath, realpath: resolvedBin, sha256: digest },
         args: [],
@@ -337,7 +466,43 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(v6.proxyRules).toBe("[::1]:19002");
   });
 
-  it("guard-off falsifier: inverted Seatbelt deny/allow ordering, 127.0.0.1 syntax, root bwrap mount, or empty profile fails invariants", () => {
+  it("guard-off falsifier: unrestricted mach-lookup, unrestricted file-read*, inverted Seatbelt ordering, 127.0.0.1 syntax, root bwrap mount, or missing .git deny fails invariants", () => {
+    const badMachSeatbelt: SeatbeltJailSpec = {
+      platform: "darwin",
+      launcher: "/usr/bin/sandbox-exec",
+      args: [],
+      env: {},
+      profileText: [
+        "(version 1)",
+        "(deny default)",
+        "(allow mach-lookup)",
+        '(allow file-write* (subpath "/tmp/ws"))',
+        '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
+        '(deny file-write* (regex #"/\\.git(/|$)"))',
+        "(deny network*)",
+        '(allow network-outbound (remote ip "localhost:18443"))',
+      ].join("\n"),
+    };
+    expect(() => validateJailProfileInvariants(badMachSeatbelt)).toThrow(JailProfileError);
+
+    const broadReadSeatbelt: SeatbeltJailSpec = {
+      platform: "darwin",
+      launcher: "/usr/bin/sandbox-exec",
+      args: [],
+      env: {},
+      profileText: [
+        "(version 1)",
+        "(deny default)",
+        "(allow file-read*)",
+        '(allow file-write* (subpath "/tmp/ws"))',
+        '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
+        '(deny file-write* (regex #"/\\.git(/|$)"))',
+        "(deny network*)",
+        '(allow network-outbound (remote ip "localhost:18443"))',
+      ].join("\n"),
+    };
+    expect(() => validateJailProfileInvariants(broadReadSeatbelt)).toThrow(JailProfileError);
+
     const invertedSeatbelt: SeatbeltJailSpec = {
       platform: "darwin",
       launcher: "/usr/bin/sandbox-exec",
@@ -347,7 +512,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
         "(version 1)",
         "(deny default)",
         '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
-        '(deny file-write* (regex #"/\\.git/hooks(/|$)"))',
+        '(deny file-write* (regex #"/\\.git(/|$)"))',
         '(allow file-write* (subpath "/tmp/ws"))',
         "(deny network*)",
         '(allow network-outbound (remote ip "localhost:18443"))',
@@ -363,11 +528,9 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       profileText: [
         "(version 1)",
         "(deny default)",
-        "(allow file-read*)",
-        '(deny file-read* (regex #"/.ssh"))',
         '(allow file-write* (subpath "/tmp/ws"))',
         '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
-        '(deny file-write* (regex #"/\\.git/hooks(/|$)"))',
+        '(deny file-write* (regex #"/\\.git(/|$)"))',
         "(deny network*)",
         '(allow network-outbound (remote ip "127.0.0.1:18443"))',
       ].join("\n"),
@@ -402,7 +565,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
           capabilities: [],
           internetClientEnabled: false,
           workspaceWritablePath: "C:\\ws",
-          denySubpaths: [],
+          denySubpaths: [".agent-flow"],
           namedPipeProxy: "\\\\.\\pipe\\p",
         },
         jobObject: {
