@@ -1,0 +1,22 @@
+# doc-stage1@1 — opt-in non-coding document graph (Harness² doc-agent mode).
+# The result is a verified document and a person's decision, never a code change:
+# no test_first or code build gates are forced. The controller checks plain UTF-8
+# hygiene, zero unresolved placeholders (TODO/TBD/FIXME/XXX), spec-ledger
+# consistency, and doc-only scope before human approval.
+id: doc-stage1
+version: 1
+kind: graph
+description: non-coding document run — spec, document authoring, controller doc verification (UTF-8, zero placeholders, spec consistency), human approval, done as a report
+entry: spec
+nodes:
+  spec:     {kind: spec, phase: spec_pending}
+  work:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md,
+             collector: true, rounds_max: policy.review_rounds_max}
+  findings: {kind: findings, phase: verifying}
+  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}
+  done:     {kind: done, disposition: report}
+routes:
+  spec:     {baselined: work}
+  work:     {exited: findings}
+  findings: {bound: decide, unbound: work}
+  decide:   {approve: done, reject: work, skipped: '@blocked'}

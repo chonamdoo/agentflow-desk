@@ -924,6 +924,19 @@ fn decision_hints(
             "handoff_pending: write .agent-flow-scratch/handoff.json bound to the new commit with open_decisions \
              stated (an empty array if none), then af continue --worktree {ws}"
         )),
+        Decision::Wait {
+            on: af_core::WaitOn::SkillReadPending,
+        } => {
+            let missing = af_core::next::fold(records).missing_required_skill_reads_current();
+            let list = missing
+                .iter()
+                .map(|(s, f)| format!("{s}/{f}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!(
+                "skill_read_pending: read required index-mode skill file(s) in full ({list}), then af continue --worktree {ws}"
+            ));
+        }
         Decision::Done => {
             let left = af_core::decisions::open_non_blocking(records);
             if !left.is_empty() {

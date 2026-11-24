@@ -48,6 +48,9 @@ pub enum WaitOn {
     /// §35 4: the work node's clean tree has no handoff bound to it that
     /// states its open decisions (an empty array is an explicit "none").
     HandoffPending,
+    /// An index-mode skill marked `required_read` (or `lock: true`) has not
+    /// been read in full (`skill.read{coverage: "full"}`) for this invocation.
+    SkillReadPending,
     /// The run ended with `run.aborted`; nothing further is decided.
     RunAborted,
     /// No handler of this stage computes a step for the current state

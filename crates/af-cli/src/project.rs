@@ -64,6 +64,9 @@ pub(crate) fn reason_word(decision: &Decision) -> Option<String> {
         Decision::Wait {
             on: af_core::WaitOn::HandoffPending,
         } => Some("handoff_pending".to_owned()),
+        Decision::Wait {
+            on: af_core::WaitOn::SkillReadPending,
+        } => Some("skill_read_pending".to_owned()),
         Decision::Blocked(blocked) => serde_json::to_value(blocked)
             .ok()
             .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned)),
@@ -355,6 +358,19 @@ fn own_detail(run: &str, ws: &str, records: &[Record], decision: &Decision) -> O
         Decision::Wait {
             on: af_core::WaitOn::UserDecisionPending,
         } => return decision_detail(ws, records).or_else(|| report_detail(records)),
+        Decision::Wait {
+            on: af_core::WaitOn::SkillReadPending,
+        } => {
+            let missing = af_core::next::fold(records).missing_required_skill_reads_current();
+            let list = missing
+                .iter()
+                .map(|(s, f)| format!("{s}/{f}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "read required index-mode skill file(s) in full ({list}), then run `af continue --worktree {ws}`"
+            ));
+        }
         Decision::Wait {
             on: af_core::WaitOn::HandoffPending,
         } => {

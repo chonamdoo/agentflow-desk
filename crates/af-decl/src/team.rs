@@ -19,6 +19,7 @@ const TOP: &[&str] = &[
     "stacks",
     "composition",
     "policy_envelope",
+    "architecture",
     "skill_sources",
     "skills",
     "attach",
@@ -30,6 +31,7 @@ pub struct Team {
     /// no stacks.
     pub stacks: Option<Vec<Stack>>,
     pub envelope: Envelope,
+    pub architecture: Option<String>,
     /// `{skill_sources, skills, attach}`.
     pub skills: J,
     pub json: J,
@@ -104,10 +106,15 @@ pub fn validate(cx: &Cx, node: &Node) -> R<Team> {
             json: J::Null,
         },
     };
+    let architecture = match o.get("architecture") {
+        Some(n) => Some(one_of(cx, n, "architecture", skills::ARCHITECTURES)?.to_owned()),
+        None => None,
+    };
     let skills = skills::team(cx, &o)?;
     Ok(Team {
         stacks,
         envelope,
+        architecture,
         skills,
         json: node.to_json(),
     })

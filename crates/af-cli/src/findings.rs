@@ -124,6 +124,79 @@ fn report(
     Ok(blob)
 }
 
+/// Whether `text` contains an unresolved placeholder marker (`TODO`, `TBD`,
+/// `FIXME`, `XXX`, `<fill-in>`, `[TBD]`) for `doc-stage1@1` verification.
+pub fn has_unresolved_placeholder(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<fill-in>") || lower.contains("[tbd]") {
+        return true;
+    }
+    for token in ["TODO", "TBD", "FIXME", "XXX"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(token) {
+            let before_ok = pos == 0
+                || !rest[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after_idx = pos + token.len();
+            let after_ok = after_idx == rest.len()
+                || !rest[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if before_ok && after_ok {
+                return true;
+            }
+            rest = &rest[after_idx..];
+        }
+    }
+    false
+}
+
+fn baselined_spec_ids(records: &[Record]) -> Vec<String> {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::SpecBaselined(s) => Some(s.items.iter().map(|i| i.spec_id.clone()).collect()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Deterministic document checks for `doc-stage1@1`: plain UTF-8 (no BOM/NUL),
+/// zero unresolved placeholder tokens, and every baselined `spec_id` addressed.
+pub fn check_doc_gates(body: &[u8], spec_ids: &[String], unbound: &mut Vec<FindingsUnbound>) {
+    if body.starts_with(b"\xef\xbb\xbf") || body.contains(&0) {
+        if !unbound.contains(&FindingsUnbound::NotUtf8) {
+            unbound.push(FindingsUnbound::NotUtf8);
+        }
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        if !unbound.contains(&FindingsUnbound::NotUtf8) {
+            unbound.push(FindingsUnbound::NotUtf8);
+        }
+        return;
+    };
+    if has_unresolved_placeholder(text) {
+        unbound.push(FindingsUnbound::UnresolvedPlaceholder);
+    }
+    if spec_ids.iter().any(|id| !text.contains(id.as_str())) {
+        unbound.push(FindingsUnbound::SpecMissing);
+    }
+}
+
+fn is_doc_stage1_run(records: &[Record]) -> bool {
+    records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            Payload::BundlePinned(b) if b.graph.id == "doc-stage1"
+        )
+    })
+}
+
 /// The latest `evidence.tree` (any: a dirty one is `not_clean`).
 fn latest_tree(records: &[Record]) -> Option<&EvidenceTree> {
     records.iter().rev().find_map(|r| match &r.payload {
@@ -188,6 +261,12 @@ pub fn probe(l: &mut impl Ledger, ctl: &Ctl, ws: &Path, invocation: &str) -> Res
             unbound.push(FindingsUnbound::CodeChanged);
         }
         blob = report(ctl, ws, &tree.sha, &mut unbound)?;
+        if is_doc_stage1_run(records)
+            && let Some(body) = blob.body.as_deref()
+        {
+            let spec_ids = baselined_spec_ids(records);
+            check_doc_gates(body, &spec_ids, &mut unbound);
+        }
     }
     let codes: Vec<&str> = unbound.iter().map(|u| u.name()).collect();
     let payload = json!({
@@ -209,4 +288,49 @@ pub fn probe(l: &mut impl Ledger, ctl: &Ctl, ws: &Path, invocation: &str) -> Res
     } else {
         format!("unbound:{}", codes.join(","))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_stage1_gates_reject_bom_nul_placeholders_and_missing_spec_ids() {
+        let spec_ids = vec!["S1".to_owned(), "S2".to_owned()];
+
+        let mut u = Vec::new();
+        check_doc_gates(
+            b"# Report\nAddresses S1 and S2 cleanly.\n",
+            &spec_ids,
+            &mut u,
+        );
+        assert!(u.is_empty(), "{u:?}");
+
+        let mut u_bom = Vec::new();
+        check_doc_gates(b"\xef\xbb\xbfS1 S2\n", &spec_ids, &mut u_bom);
+        assert_eq!(u_bom, vec![FindingsUnbound::NotUtf8]);
+
+        let mut u_nul = Vec::new();
+        check_doc_gates(b"S1 S2\0\n", &spec_ids, &mut u_nul);
+        assert_eq!(u_nul, vec![FindingsUnbound::NotUtf8]);
+
+        for bad in [
+            "S1 S2 TODO: finish later",
+            "S1 S2 TBD",
+            "S1 S2 FIXME",
+            "S1 S2 <fill-in>",
+            "S1 S2 [TBD]",
+        ] {
+            let mut u_ph = Vec::new();
+            check_doc_gates(bad.as_bytes(), &spec_ids, &mut u_ph);
+            assert!(
+                u_ph.contains(&FindingsUnbound::UnresolvedPlaceholder),
+                "{bad} -> {u_ph:?}"
+            );
+        }
+
+        let mut u_missing = Vec::new();
+        check_doc_gates(b"Only addresses S1.\n", &spec_ids, &mut u_missing);
+        assert_eq!(u_missing, vec![FindingsUnbound::SpecMissing]);
+    }
 }

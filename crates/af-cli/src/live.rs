@@ -78,6 +78,9 @@ fn allowed(decision: &Decision, kind: Option<Kind>, ws: &str) -> String {
         Decision::Wait {
             on: WaitOn::HandoffPending,
         } => format!("write the handoff (detail); {resume}"),
+        Decision::Wait {
+            on: WaitOn::SkillReadPending,
+        } => format!("read required index-mode skill files in full (detail); {resume}"),
         _ => format!("{status} (reason and recovery); `af abort`"),
     }
 }

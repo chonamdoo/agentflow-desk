@@ -143,6 +143,70 @@ fn plain_text(name: &str, what: &str, bytes: &[u8]) -> Result<(), Finding> {
     }
 }
 
+/// Applicability skip rules parsed from a skill's `manifest.yaml` `skip_when`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkipWhen {
+    pub mode: Vec<String>,
+    pub architecture: Vec<String>,
+    pub stacks_any: Vec<String>,
+    pub stacks_none: Vec<String>,
+}
+
+/// Project context evaluated against each skill's `skip_when` at `start`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkipContext {
+    pub mode: String,
+    pub architecture: Option<String>,
+    pub stacks: Vec<String>,
+}
+
+impl SkipWhen {
+    pub fn from_value(v: &Value) -> Self {
+        let strings = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        Self {
+            mode: strings("mode"),
+            architecture: strings("architecture"),
+            stacks_any: strings("stacks_any"),
+            stacks_none: strings("stacks_none"),
+        }
+    }
+
+    pub fn matches(&self, ctx: &SkipContext) -> Option<String> {
+        if !ctx.mode.is_empty() && self.mode.iter().any(|m| m == &ctx.mode) {
+            return Some(format!("mode:{}", ctx.mode));
+        }
+        if let Some(arch) = ctx.architecture.as_deref()
+            && self.architecture.iter().any(|a| a == arch)
+        {
+            return Some(format!("architecture:{arch}"));
+        }
+        if let Some(stack) = self
+            .stacks_any
+            .iter()
+            .find(|s| ctx.stacks.iter().any(|active| active == *s))
+        {
+            return Some(format!("stacks_any:{stack}"));
+        }
+        if !self.stacks_none.is_empty()
+            && !self
+                .stacks_none
+                .iter()
+                .any(|s| ctx.stacks.iter().any(|active| active == s))
+        {
+            return Some(format!("stacks_none:{}", self.stacks_none.join(",")));
+        }
+        None
+    }
+}
+
 /// One resolved skill.
 #[derive(Clone, Debug)]
 pub struct Skill {
@@ -159,6 +223,8 @@ pub struct Skill {
     /// The manifest `inject` files beyond SKILL.md, in declaration order
     /// (§33.9: pinned one by one, copied as `skill-<name>.inject-<k>.md`).
     pub inject: Vec<(String, Vec<u8>)>,
+    pub skip_when: SkipWhen,
+    pub required_read: bool,
     pub locked: bool,
     pub shadowable: bool,
     pub shadows: Vec<String>,
@@ -202,6 +268,8 @@ impl Skill {
 pub struct Set {
     /// node path → `[(name, cause)]` in injection order (closure included).
     pub nodes: BTreeMap<String, Vec<(String, String)>>,
+    /// node path → `[(name, reason)]` skipped by `skip_when` guards.
+    pub skipped: BTreeMap<String, Vec<(String, String)>>,
     pub skills: BTreeMap<String, Skill>,
     pub errors: Vec<Finding>,
     pub warnings: Vec<Finding>,
@@ -359,8 +427,16 @@ pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// A skill directory's render inputs: `(SKILL.md, requires_skills, inject
-/// files beyond SKILL.md)`.
-pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, Vec<u8>)>);
+/// files beyond SKILL.md, skip_when, required_read)`.
+pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, Vec<u8>)>, SkipWhen, bool);
+
+#[derive(Clone, Debug, Default)]
+struct ParsedManifest {
+    requires: Vec<String>,
+    inject: Vec<String>,
+    skip_when: SkipWhen,
+    required_read: bool,
+}
 
 /// The render inputs of the skill directory `rel`, every file read through
 /// [`read_under`] (PR 16 review): SKILL.md — its digest is the skill's
@@ -368,7 +444,7 @@ pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, Vec<u8>)>);
 /// `inject` file beyond it, kept apart and pinned one by one (§33.9). All
 /// of them are plain UTF-8 text (§33.3).
 pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Finding> {
-    let (requires, files) = manifest_of(leader, name, rel)?;
+    let manifest = manifest_of(leader, name, rel)?;
     let body = match read_under(leader, &format!("{rel}/SKILL.md")) {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -386,7 +462,7 @@ pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Findin
     };
     plain_text(name, &format!("{rel}/SKILL.md"), &body)?;
     let mut inject = Vec::new();
-    for file in files {
+    for file in manifest.inject {
         // Every component a real directory or regular file inside the skill
         // directory, never through a symlink (§33.9, Codex P2).
         let part = match read_under(leader, &format!("{rel}/{file}")) {
@@ -413,7 +489,13 @@ pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Findin
         plain_text(name, &format!("{rel}/{file} (inject)"), &part)?;
         inject.push((file, part));
     }
-    Ok((body, requires, inject))
+    Ok((
+        body,
+        manifest.requires,
+        inject,
+        manifest.skip_when,
+        manifest.required_read,
+    ))
 }
 fn team_skills(decls: &Decls) -> Vec<Value> {
     decls
@@ -492,26 +574,18 @@ fn base<'a>(leader: &'a Path, decls: &'a Decls, tier: &str) -> &'a Path {
 /// manifest this stage cannot apply exactly (strict keys, `inject` not a
 /// list of plain relative paths, a `requires_skills` name off
 /// `[a-z0-9-]{1,64}`) refuses `start` as `unsupported_manifest` (§33.9).
-fn manifest_of(
-    leader: &Path,
-    name: &str,
-    rel: &str,
-) -> Result<(Vec<String>, Vec<String>), Finding> {
+fn manifest_of(leader: &Path, name: &str, rel: &str) -> Result<ParsedManifest, Finding> {
     let label = format!("{rel}/manifest.yaml");
     let bytes = match read_under(leader, &label) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok((Vec::new(), Vec::new())),
+        Ok(None) => return Ok(ParsedManifest::default()),
         Err(e) => return Err(finding("V28", format!("{e}: manifest.yaml cannot be read"))),
     };
     manifest_bytes(name, &label, &bytes)
 }
 
 /// [`manifest_of`] over the manifest bytes `label` names.
-fn manifest_bytes(
-    name: &str,
-    label: &str,
-    bytes: &[u8],
-) -> Result<(Vec<String>, Vec<String>), Finding> {
+fn manifest_bytes(name: &str, label: &str, bytes: &[u8]) -> Result<ParsedManifest, Finding> {
     let label = label.to_owned();
     let mut cx = af_decl::schema::Cx::new();
     let src = cx.add(label.clone());
@@ -527,9 +601,7 @@ fn manifest_bytes(
     Ok(manifest_lists(&parsed))
 }
 
-/// `(requires_skills, inject beyond SKILL.md)` of a parsed manifest: SKILL.md
-/// is the body (once, §33.9) and a repeated path is one file.
-fn manifest_lists(parsed: &Value) -> (Vec<String>, Vec<String>) {
+fn manifest_lists(parsed: &Value) -> ParsedManifest {
     let strings = |key: &str| -> Vec<String> {
         parsed[key]
             .as_array()
@@ -551,7 +623,21 @@ fn manifest_lists(parsed: &Value) -> (Vec<String>, Vec<String>) {
             inject.push(path);
         }
     }
-    (requires, inject)
+    let skip_when = parsed
+        .get("skip_when")
+        .filter(|v| v.is_object())
+        .map(SkipWhen::from_value)
+        .unwrap_or_default();
+    let required_read = parsed
+        .get("required_read")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    ParsedManifest {
+        requires,
+        inject,
+        skip_when,
+        required_read,
+    }
 }
 
 fn from_dir(
@@ -562,7 +648,7 @@ fn from_dir(
     source: Value,
     expected: Option<&str>,
 ) -> Result<Skill, Finding> {
-    let (bytes, requires, inject) = injected(leader, name, rel)?;
+    let (bytes, requires, inject, skip_when, required_read) = injected(leader, name, rel)?;
     let sha256 = af_core::ledger::sha256_hex(&bytes);
     if let Some(expected) = expected
         && expected != sha256
@@ -585,6 +671,8 @@ fn from_dir(
         source,
         requires,
         inject,
+        skip_when,
+        required_read,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
@@ -595,22 +683,21 @@ fn kit_has(name: &str) -> bool {
     af_install::asset_bytes(&format!("skills/{name}/SKILL.md")).is_some()
 }
 
-/// The kit skill `name` (`Ok(None)` when the kit has none). Its manifest is
-/// the embedded asset (§33.9); a kit manifest carries kit-only keys
-/// (`tier`, `role`, `status`), so only `inject`·`requires_skills` are read.
 fn kit(name: &str) -> Result<Option<Skill>, Finding> {
     let Some(bytes) = af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) else {
         return Ok(None);
     };
     let bytes = bytes.to_vec();
     plain_text(name, "kit SKILL.md", &bytes)?;
-    let (requires, files) = match af_install::asset_bytes(&format!("skills/{name}/manifest.yaml")) {
-        None => (Vec::new(), Vec::new()),
+    let manifest = match af_install::asset_bytes(&format!("skills/{name}/manifest.yaml")) {
+        None => ParsedManifest::default(),
         Some(m) => {
             let label = format!("kit skill {name} manifest.yaml");
-            let doc = af_decl::yaml::load(m, &label, 0)
-                .map_err(|e| refusing("V28", "unsupported_manifest", format!("{label}: {e}")))?
-                .to_json();
+            let mut cx = af_decl::schema::Cx::new();
+            let src = cx.add(label.clone());
+            let node = af_decl::yaml::load(m, &label, src)
+                .map_err(|e| refusing("V28", "unsupported_manifest", format!("{label}: {e}")))?;
+            let doc = node.to_json();
             for key in ["inject", "requires_skills"] {
                 let ok = match &doc[key] {
                     Value::Null => true,
@@ -625,11 +712,32 @@ fn kit(name: &str) -> Result<Option<Skill>, Finding> {
                     ));
                 }
             }
-            manifest_lists(&doc)
+            let mut parsed = manifest_lists(&doc);
+            if let af_decl::yaml::Value::Map(entries) = &node.value {
+                if let Some(entry) = entries.iter().find(|e| e.key == "skip_when") {
+                    let sw = af_decl::skills::parse_skip_when(&cx, &entry.value).map_err(|e| {
+                        refusing("V28", "unsupported_manifest", format!("{label}: {e}"))
+                    })?;
+                    parsed.skip_when = SkipWhen::from_value(&sw);
+                }
+                if let Some(entry) = entries.iter().find(|e| e.key == "required_read") {
+                    match &entry.value.value {
+                        af_decl::yaml::Value::Bool(b) => parsed.required_read = *b,
+                        _ => {
+                            return Err(refusing(
+                                "V28",
+                                "unsupported_manifest",
+                                format!("{label}: required_read must be a boolean"),
+                            ));
+                        }
+                    }
+                }
+            }
+            parsed
         }
     };
     let mut inject = Vec::new();
-    for file in files {
+    for file in manifest.inject {
         let part = af_install::asset_bytes(&format!("skills/{name}/{file}")).ok_or_else(|| {
             refusing(
                 "V22",
@@ -647,8 +755,10 @@ fn kit(name: &str) -> Result<Option<Skill>, Finding> {
         sha256: af_core::ledger::sha256_hex(&bytes),
         bytes,
         source: json!({"kind": "kit"}),
-        requires,
+        requires: manifest.requires,
         inject,
+        skip_when: manifest.skip_when,
+        required_read: manifest.required_read,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
@@ -697,12 +807,12 @@ fn team_source(
     }
     let body = tree.get("SKILL.md").cloned().unwrap_or_default();
     plain_text(name, &format!("{dir}/SKILL.md"), &body)?;
-    let (requires, files) = match tree.get("manifest.yaml") {
+    let manifest = match tree.get("manifest.yaml") {
         Some(m) => manifest_bytes(name, &format!("{dir}/manifest.yaml"), m)?,
-        None => (Vec::new(), Vec::new()),
+        None => ParsedManifest::default(),
     };
     let mut inject = Vec::new();
-    for file in files {
+    for file in manifest.inject {
         let part = tree.get(&file).cloned().ok_or_else(|| {
             refusing(
                 "V22",
@@ -720,8 +830,10 @@ fn team_source(
         sha256: af_core::ledger::sha256_hex(&body),
         bytes: body,
         source: json!({"kind": "team", "source": source, "path": decl["path"], "commit": decl["commit"], "digest": pinned}),
-        requires,
+        requires: manifest.requires,
         inject,
+        skip_when: manifest.skip_when,
+        required_read: manifest.required_read,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
@@ -965,6 +1077,18 @@ fn layer(attach: Option<&Value>) -> Vec<(String, Vec<String>)> {
 
 /// The overlay of composition `key` (`<id>@<version>`) over `staging`.
 pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Set {
+    overlay_with_context(leader, decls, staging, key, None)
+}
+
+/// The overlay of composition `key` (`<id>@<version>`) over `staging`,
+/// applying `skip_when` applicability guards when `ctx` is supplied.
+pub fn overlay_with_context(
+    leader: &Path,
+    decls: &Decls,
+    staging: &[Value],
+    key: &str,
+    ctx: Option<&SkipContext>,
+) -> Set {
     let envelope = decls
         .team
         .as_ref()
@@ -1135,37 +1259,91 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
         }
     };
     for (node, list) in &direct {
-        let mut out: Vec<(String, String)> = list.clone();
-        for (root, _) in list {
-            // Depth-first, first requirer order; a cycle attaches each name
-            // once (§33.9) — `path` stops the walk going round it.
-            fn walk(
-                set: &mut Set,
-                get: &mut dyn FnMut(&mut Set, &str) -> Option<Vec<String>>,
-                name: &str,
-                root: &str,
-                path: &mut Vec<String>,
-                out: &mut Vec<(String, String)>,
-            ) {
-                let Some(requires) = get(set, name) else {
-                    return;
-                };
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut node_skipped: Vec<(String, String)> = Vec::new();
+        for (root, cause) in list {
+            let Some(root_requires) = get(&mut set, root) else {
+                out.push((root.clone(), cause.clone()));
+                continue;
+            };
+            if let Some(skip_ctx) = ctx
+                && let Some(reason) = set
+                    .skills
+                    .get(root)
+                    .and_then(|s| s.skip_when.matches(skip_ctx))
+            {
+                if !node_skipped.iter().any(|(n, _)| n == root) {
+                    node_skipped.push((root.clone(), reason));
+                }
+                continue;
+            }
+            if !out.iter().any(|(n, _)| n == root) {
+                out.push((root.clone(), cause.clone()));
+            }
+            struct WalkCx<'a> {
+                set: &'a mut Set,
+                get: &'a mut dyn FnMut(&mut Set, &str) -> Option<Vec<String>>,
+                ctx: Option<&'a SkipContext>,
+                root: &'a str,
+                path: Vec<String>,
+                out: &'a mut Vec<(String, String)>,
+                skipped: &'a mut Vec<(String, String)>,
+            }
+            fn walk(w: &mut WalkCx<'_>, requires: Vec<String>) {
                 for dep in requires {
-                    if path.contains(&dep) {
+                    if w.path.contains(&dep) {
                         continue;
                     }
-                    if !out.iter().any(|(n, _)| *n == dep) {
-                        out.push((dep.clone(), format!("dependency_of:{root}")));
+                    let dep_requires = (w.get)(w.set, &dep);
+                    if let Some(skip_ctx) = w.ctx
+                        && let Some(reason) = w
+                            .set
+                            .skills
+                            .get(&dep)
+                            .and_then(|s| s.skip_when.matches(skip_ctx))
+                    {
+                        if !w.skipped.iter().any(|(n, _)| n == &dep) {
+                            w.skipped.push((dep.clone(), reason));
+                        }
+                        continue;
                     }
-                    path.push(dep.clone());
-                    walk(set, get, &dep, root, path, out);
-                    path.pop();
+                    if !w.out.iter().any(|(n, _)| *n == dep) {
+                        w.out
+                            .push((dep.clone(), format!("dependency_of:{}", w.root)));
+                    }
+                    if let Some(next_req) = dep_requires {
+                        w.path.push(dep.clone());
+                        walk(w, next_req);
+                        w.path.pop();
+                    }
                 }
             }
-            let mut path = vec![root.clone()];
-            walk(&mut set, &mut get, root, root, &mut path, &mut out);
+            let mut walk_cx = WalkCx {
+                set: &mut set,
+                get: &mut get,
+                ctx,
+                root,
+                path: vec![root.clone()],
+                out: &mut out,
+                skipped: &mut node_skipped,
+            };
+            walk(&mut walk_cx, root_requires);
         }
-        set.nodes.insert(node.clone(), out);
+        if !out.is_empty() {
+            set.nodes.insert(node.clone(), out);
+        }
+        if !node_skipped.is_empty() {
+            set.skipped.insert(node.clone(), node_skipped);
+        }
+    }
+    if ctx.is_some() {
+        let active: std::collections::BTreeSet<String> = set
+            .nodes
+            .values()
+            .flatten()
+            .map(|(n, _)| n.clone())
+            .collect();
+        set.skills.retain(|n, _| active.contains(n));
     }
     set.errors.dedup();
 
@@ -1444,4 +1622,245 @@ pub fn companions_with_root(leader: &Path, user_root: Option<&Path>, skill: &Ski
         collect_companion(path, bytes, &mut total, &mut kept, &mut skipped);
     }
     (kept, skipped)
+}
+
+#[cfg(test)]
+mod s3_skip_when_tests {
+    use super::*;
+
+    fn write_skill(root: &Path, name: &str, body: &str, manifest: Option<&str>) {
+        let dir = root.join(PROJECT_DIR).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        if let Some(m) = manifest {
+            std::fs::write(dir.join("manifest.yaml"), m).unwrap();
+        }
+    }
+
+    fn decls_with_team(root: &Path, team_yaml: &str) -> Decls {
+        let dir = root.join(".agent-flow");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("team.yaml"), team_yaml).unwrap();
+        let common = root.join(".git");
+        std::fs::create_dir_all(&common).unwrap();
+        crate::start::declarations_at(root, &common).unwrap()
+    }
+
+    #[test]
+    fn skip_when_filters_architecture_and_doc_and_general_modes_deterministically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-s3-skip-when-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_skill(
+            &tmp,
+            "clean-architecture-core",
+            "# Clean Arch\n",
+            Some(
+                "name: clean-architecture-core\nskip_when:\n  mode: [doc, general]\n  architecture: [none, custom, compiler]\n",
+            ),
+        );
+        write_skill(
+            &tmp,
+            "ddd-architecture",
+            "# DDD\n",
+            Some(
+                "name: ddd-architecture\nskip_when:\n  mode: [doc, general]\n  architecture: [none, custom, compiler]\n",
+            ),
+        );
+        write_skill(
+            &tmp,
+            "app-shell-error-contract",
+            "# AppShell\n",
+            Some(
+                "name: app-shell-error-contract\nskip_when:\n  mode: [doc, general]\n  architecture: [none, compiler, cli, library]\n",
+            ),
+        );
+        write_skill(
+            &tmp,
+            "ideation-partner",
+            "# Ideation Partner\n",
+            Some("name: ideation-partner\n"),
+        );
+        write_skill(&tmp, "grilling", "# Grilling\n", Some("name: grilling\n"));
+
+        let team_yaml = "\
+schema: 1
+architecture: compiler
+skills:
+  - {name: clean-architecture-core, source: repo, path: .agent-flow/project-skills/clean-architecture-core}
+  - {name: ddd-architecture, source: repo, path: .agent-flow/project-skills/ddd-architecture}
+  - {name: app-shell-error-contract, source: repo, path: .agent-flow/project-skills/app-shell-error-contract}
+  - {name: ideation-partner, source: repo, path: .agent-flow/project-skills/ideation-partner}
+  - {name: grilling, source: repo, path: .agent-flow/project-skills/grilling}
+attach:
+  core-stage1@1:
+    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, ideation-partner, grilling]
+";
+        let decls = decls_with_team(&tmp, team_yaml);
+
+        // 1. Compiler architecture skips all 3 app/clean/ddd skills in code mode.
+        let compiler_ctx = SkipContext {
+            mode: "code".to_owned(),
+            architecture: Some("compiler".to_owned()),
+            stacks: vec!["rust".to_owned()],
+        };
+        let set_compiler =
+            overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&compiler_ctx));
+        assert!(set_compiler.errors.is_empty(), "{:?}", set_compiler.errors);
+        let active_names: Vec<&str> = set_compiler.nodes["work"]
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(active_names, vec!["ideation-partner", "grilling"]);
+        assert_eq!(
+            set_compiler.skipped["work"],
+            vec![
+                (
+                    "clean-architecture-core".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+                (
+                    "ddd-architecture".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+                (
+                    "app-shell-error-contract".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+            ]
+        );
+
+        // 2. Doc & general modes deterministically skip coding/arch skills while keeping ideation-partner & grilling.
+        for mode in ["doc", "general"] {
+            let ctx = SkipContext {
+                mode: mode.to_owned(),
+                architecture: Some("clean".to_owned()),
+                stacks: Vec::new(),
+            };
+            let set_m = overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&ctx));
+            assert!(set_m.errors.is_empty(), "{:?}", set_m.errors);
+            let names: Vec<&str> = set_m.nodes["work"]
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            assert_eq!(names, vec!["ideation-partner", "grilling"], "mode={mode}");
+            assert_eq!(
+                set_m.skipped["work"],
+                vec![
+                    ("clean-architecture-core".to_owned(), format!("mode:{mode}")),
+                    ("ddd-architecture".to_owned(), format!("mode:{mode}")),
+                    (
+                        "app-shell-error-contract".to_owned(),
+                        format!("mode:{mode}")
+                    ),
+                ],
+                "mode={mode}"
+            );
+        }
+
+        // 3. Clean architecture + code mode keeps all 5 skills with zero skipped.
+        let clean_ctx = SkipContext {
+            mode: "code".to_owned(),
+            architecture: Some("clean".to_owned()),
+            stacks: vec!["android".to_owned()],
+        };
+        let set_clean = overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&clean_ctx));
+        assert!(set_clean.errors.is_empty(), "{:?}", set_clean.errors);
+        assert_eq!(set_clean.nodes["work"].len(), 5);
+        assert!(set_clean.skipped.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_embedded_core_kit_skills_skip_on_doc_general_and_compiler_architecture() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-s3-real-kit-skip-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let team_yaml = "\
+schema: 1
+architecture: compiler
+skills:
+  - {name: clean-architecture-core, source: kit}
+  - {name: ddd-architecture, source: kit}
+  - {name: app-shell-error-contract, source: kit}
+  - {name: code-generation-discipline, source: kit}
+  - {name: ideation-partner, source: kit}
+  - {name: grilling, source: kit}
+attach:
+  core-stage1@1:
+    work: [clean-architecture-core, ddd-architecture, app-shell-error-contract, code-generation-discipline, ideation-partner, grilling]
+";
+        let decls = decls_with_team(&tmp, team_yaml);
+
+        for mode in ["doc", "general"] {
+            let ctx = SkipContext {
+                mode: mode.to_owned(),
+                architecture: Some("clean".to_owned()),
+                stacks: Vec::new(),
+            };
+            let set = overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&ctx));
+            assert!(set.errors.is_empty(), "mode={mode}: {:?}", set.errors);
+            let kept: Vec<&str> = set.nodes["work"].iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(kept, vec!["ideation-partner", "grilling"], "mode={mode}");
+            assert_eq!(
+                set.skipped["work"],
+                vec![
+                    ("clean-architecture-core".to_owned(), format!("mode:{mode}")),
+                    ("ddd-architecture".to_owned(), format!("mode:{mode}")),
+                    (
+                        "app-shell-error-contract".to_owned(),
+                        format!("mode:{mode}")
+                    ),
+                    (
+                        "code-generation-discipline".to_owned(),
+                        format!("mode:{mode}")
+                    ),
+                ],
+                "mode={mode}"
+            );
+        }
+
+        let compiler_ctx = SkipContext {
+            mode: "code".to_owned(),
+            architecture: Some("compiler".to_owned()),
+            stacks: Vec::new(),
+        };
+        let set_c = overlay_with_context(&tmp, &decls, &[], "core-stage1@1", Some(&compiler_ctx));
+        assert!(set_c.errors.is_empty(), "{:?}", set_c.errors);
+        let kept_c: Vec<&str> = set_c.nodes["work"]
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(
+            kept_c,
+            vec!["code-generation-discipline", "ideation-partner", "grilling"]
+        );
+        assert_eq!(
+            set_c.skipped["work"],
+            vec![
+                (
+                    "clean-architecture-core".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+                (
+                    "ddd-architecture".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+                (
+                    "app-shell-error-contract".to_owned(),
+                    "architecture:compiler".to_owned()
+                ),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

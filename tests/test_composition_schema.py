@@ -33,6 +33,7 @@ SHIPPED = [
     "figure-out/1.yaml",
     "opt-in/parallel/1.yaml",
     "opt-in/orchestrate/1.yaml",
+    "opt-in/doc-stage1/1.yaml",
     "opt-in/task-verify/1.yaml",
 ]
 
@@ -218,7 +219,7 @@ def test_the_shipped_graphs_are_seven_and_the_schema_is_not_one_of_them():
     found = sorted(p.relative_to(COMPOSITIONS).as_posix() for p in COMPOSITIONS.rglob("*.yaml")
                    if p.name != "routing.yaml")
     assert found == sorted(SHIPPED), found
-    assert len(found) == 7
+    assert len(found) == 8
     assert SCHEMA_PATH.is_file() and SCHEMA_PATH.suffix == ".json"
     registry = json.loads((COMPOSITIONS / "registry.json").read_text(encoding="utf-8"))
     assert "_schema" not in json.dumps(registry)

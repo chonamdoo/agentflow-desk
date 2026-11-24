@@ -1352,7 +1352,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     // `findings` and `approval` run only in the kit graph `figure-out@1`,
     // exactly as built in (proposal figure-out-graph §5): any other graph,
     // a copy that differs in one byte included, is refused them.
-    let kit_figure_out = is_figure_out(exp);
+    let kit_figure_out = is_figure_out(exp) || is_doc_stage1(exp);
     // `fan_out`, `integrate`, `scope: task`, `workspace: task`, `exit` and the
     // subgraph expansion run only in the kit graph `parallel@1` and its kit
     // subgraph `task-verify@1`, exactly as built in (proposal parallel-fanout
@@ -2305,10 +2305,70 @@ pub fn instance_path(path: &str) -> Option<(&str, &str, &str)> {
     (!fan.is_empty() && !task.is_empty() && !sub.is_empty()).then_some((fan, task, sub))
 }
 
+/// `doc-stage1@1` (opt-in non-coding document graph): `spec → work →
+/// findings → decide(approval) → done(report)`. Enforces deterministic doc
+/// checks without forcing code build/test gates.
+pub fn doc_stage1() -> Graph {
+    Graph {
+        id: "doc-stage1".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    with(
+                        node("work", Kind::AgentStep, Some("executing")),
+                        "workspace",
+                        json!("integration"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/work.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            node("findings", Kind::Findings, Some("verifying")),
+            with(
+                with(
+                    with(
+                        node("decide", Kind::Approval, Some("deciding")),
+                        "display",
+                        json!("findings"),
+                    ),
+                    "authorized_by_allowed",
+                    json!(["human"]),
+                ),
+                "ci",
+                json!("block"),
+            ),
+            with(
+                node("done", Kind::Done, None),
+                "disposition",
+                json!("report"),
+            ),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "work"),
+            edge("work", "exited", "findings"),
+            edge("findings", "bound", "decide"),
+            edge("findings", "unbound", "work"),
+            edge("decide", "approve", "done"),
+            edge("decide", "reject", "work"),
+            edge("decide", "skipped", BLOCKED),
+        ],
+    }
+}
+
 /// Whether `exp` is exactly the expansion of the built-in `figure-out@1`
 /// (the only graph a stage-1 kit runs `findings` and `approval` in, V12).
 pub fn is_figure_out(exp: &Expanded) -> bool {
     exp.graph.id == "figure-out" && exp.graph.version == 1 && *exp == expand(&figure_out_stage1())
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `doc-stage1@1`.
+pub fn is_doc_stage1(exp: &Expanded) -> bool {
+    exp.graph.id == "doc-stage1" && exp.graph.version == 1 && *exp == expand(&doc_stage1())
 }
 
 /// The built-in graph `id@version`, if this kit ships it (V19: the only
@@ -2319,6 +2379,7 @@ pub fn builtin(id: &str, version: u64) -> Option<Graph> {
         ("bugfix", 1) => Some(bugfix_stage1()),
         ("refactor", 1) => Some(refactor_stage1()),
         ("figure-out", 1) => Some(figure_out_stage1()),
+        ("doc-stage1", 1) => Some(doc_stage1()),
         ("parallel", 1) => Some(parallel_stage1()),
         ("orchestrate", 1) => Some(orchestrate_stage1()),
         _ => None,

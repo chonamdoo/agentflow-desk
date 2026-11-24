@@ -1006,8 +1006,9 @@ fn kit_compositions_from<'a>(
 /// explicit `--composition <id>@<v>`, never listed in the kit composition
 /// list or the routing table, never a team pin or a default.
 /// `orchestrate@1` (proposal orchestrate-mode §9 결정 1) is opt-in the same way.
-pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1), ("orchestrate", 1)];
+pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1), ("orchestrate", 1), ("doc-stage1", 1)];
 
+#[cfg(test)]
 pub(crate) fn opt_in(id: &str, version: u64) -> bool {
     OPT_IN.contains(&(id, version))
 }
@@ -2537,9 +2538,20 @@ fn index_overlay(overlay: &mut Overlay, loaded: &crate::compose::Loaded) {
 
 /// The attach overlay of `comp` (the resolver `af skill` shares,
 /// `crate::skillset`): V22–V28 errors refuse the start, warnings are banners.
-fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
+fn overlay(
+    ctx: &Ctx,
+    decls: &Decls,
+    comp: &Composition,
+    skip_ctx: Option<&crate::skillset::SkipContext>,
+) -> R<Overlay> {
     let key = format!("{}@{}", comp.id, comp.version);
-    let set = crate::skillset::overlay(&ctx.leader, decls, &decls.skills_staging, &key);
+    let set = crate::skillset::overlay_with_context(
+        &ctx.leader,
+        decls,
+        &decls.skills_staging,
+        &key,
+        skip_ctx,
+    );
     if let Some(first) = set.errors.first() {
         // V22 keeps the refusal code `unknown_skill`, the other checks are
         // declaration errors (§32.x PR 16), except where §33.3·§33.9 name
@@ -2567,16 +2579,17 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         for (name, cause) in list {
             let s = &set.skills[name];
             if !skills.contains_key(name) {
-                skills.insert(
-                    name.clone(),
-                    json!({
-                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": s.inject_pin(),
-                        "available": [], "source": s.source,
-                        "eval_status": if s.tier == "kit" { "candidate" } else { "custom" },
-                        "shadows": s.shadows, "host_delivery": "offered", "attached_to": [],
-                        "locked": s.locked, "shadowable": s.shadowable,
-                    }),
-                );
+                let mut pin = json!({
+                    "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": s.inject_pin(),
+                    "available": [], "source": s.source,
+                    "eval_status": if s.tier == "kit" { "candidate" } else { "custom" },
+                    "shadows": s.shadows, "host_delivery": "offered", "attached_to": [],
+                    "locked": s.locked, "shadowable": s.shadowable,
+                });
+                if s.required_read || s.locked {
+                    pin["required_read"] = json!(true);
+                }
+                skills.insert(name.clone(), pin);
                 copies.push((format!("skill-{name}.md"), s.bytes.clone()));
                 for (k, (_, bytes)) in s.inject.iter().enumerate() {
                     copies.push((crate::interp::inject_copy(name, k), bytes.clone()));
@@ -3736,7 +3749,7 @@ fn validate_composition_selection(
     }
     // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
     // no host session ever owns a branch.
-    if opt_in(id, version) && !opts.managed {
+    if matches!((id, version), ("parallel", 1) | ("orchestrate", 1)) && !opts.managed {
         return Err(refuse(
             "managed_required",
             format!(
@@ -4175,7 +4188,22 @@ fn plan(
         }
     };
     let providers = providers(opts)?;
-    let mut overlay = overlay(ctx, &decls, &comp)?;
+    let skip_ctx = crate::skillset::SkipContext {
+        mode: if matches!(comp.id.as_str(), "doc-stage1" | "figure-out") {
+            "doc".to_owned()
+        } else {
+            "code".to_owned()
+        },
+        architecture: decls.team.as_ref().and_then(|t| t.architecture.clone()),
+        stacks: pinned.iter().map(|p| p.stack.profile.clone()).collect(),
+    };
+    let mut overlay = overlay(ctx, &decls, &comp, Some(&skip_ctx))?;
+    for exp_file in crate::playbook::discover_experience(&ctx.leader) {
+        overlay.copies.push((
+            format!("experience/{}/{}", exp_file.domain, exp_file.rel_in_domain),
+            exp_file.bytes,
+        ));
+    }
     if let Some((path, _, _)) = &reused
         && let Some(b) = reuse_spec_banner(&views, path, spec.as_ref().map(|s| s.0.as_slice()))
     {
@@ -4379,6 +4407,25 @@ fn plan(
     });
     if !overlay.forms.is_empty() {
         bundle["skills_form"] = Value::Object(overlay.forms.clone());
+    }
+    if !overlay.set.skipped.is_empty() {
+        let skipped_map: Map<String, Value> = overlay
+            .set
+            .skipped
+            .iter()
+            .map(|(node, items)| {
+                (
+                    node.clone(),
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|(name, reason)| json!({"name": name, "reason": reason}))
+                            .collect(),
+                    ),
+                )
+            })
+            .collect();
+        bundle["skills_skipped"] = Value::Object(skipped_map);
     }
     // §32.x feat/1b-network-gates: the run's verify network mode, pinned once.
     let net_probe = af_sandbox::network::probe();

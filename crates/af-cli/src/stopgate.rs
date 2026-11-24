@@ -224,6 +224,12 @@ pub(crate) fn judge_with_reason(
             "agent-flow: run {run} waits for the work node's handoff (handoff_pending) — {}",
             detail.unwrap_or_else(|| format!("`{status}`"))
         ),
+        Decision::Wait {
+            on: WaitOn::SkillReadPending,
+        } => format!(
+            "agent-flow: run {run} waits for required index-mode skill reads (skill_read_pending) — {}",
+            detail.unwrap_or_else(|| format!("`{status}`"))
+        ),
         Decision::Blocked(_) => format!(
             "agent-flow: run {run} is blocked ({}) — {}",
             reason.as_deref().unwrap_or("-"),

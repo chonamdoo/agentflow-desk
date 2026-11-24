@@ -66,6 +66,7 @@ mod merge;
 mod observe;
 mod picker;
 mod plan;
+mod playbook;
 mod principal;
 mod project;
 mod publish;
@@ -523,6 +524,7 @@ fn relayable(args: &[String]) -> bool {
         }
         // §32.x feat/1b-export: an export archive is checked without a repository.
         Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
+        Some("skill") if args.get(1).is_some_and(|a| a == "preset") => false,
         Some(_) => !is_dir_shorthand(args),
     }
 }
