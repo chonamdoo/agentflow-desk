@@ -6,6 +6,8 @@ import {
   isSnapshotPath,
   isTestFilePath,
   isTestOrGatePath,
+  type OwnerOverrideProof,
+  TEST_TAMPER_GATE_RULE_VERSION,
 } from "../src/security/test-tamper-gate";
 
 const DOUBLE_SLASH = "/".repeat(2);
@@ -371,14 +373,69 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       ).toBe(true);
     }
 
+    const workflowDiff = makeDiff(".github/workflows/ci.yml", [
+      "      exclude: [macos-13]",
+      "      retry: 2",
+    ]);
+    const validProof: OwnerOverrideProof = {
+      approvalId: "appr_owner_42",
+      ownerId: "owner:namdoo",
+      decidedAt: 1_732_000_000_000,
+      reason: "Approved CI matrix adjustment for macOS runner deprecation",
+    };
     const workflowMatrixOverride = evaluateTestTamperGate({
-      unifiedDiff: makeDiff(".github/workflows/ci.yml", [
-        "      exclude: [macos-13]",
-        "      retry: 2",
-      ]),
-      humanOverride: true,
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      baseCommit: "4f66fae",
+      headCommit: "abcdef1234567890abcdef1234567890abcdef12",
     });
     expect(workflowMatrixOverride.passed).toBe(true);
+    expect(workflowMatrixOverride.baseCommit).toBe("4f66fae");
+    expect(workflowMatrixOverride.headCommit).toBe("abcdef1234567890abcdef1234567890abcdef12");
+    expect(workflowMatrixOverride.ruleVersion).toBe(TEST_TAMPER_GATE_RULE_VERSION);
+    expect(workflowMatrixOverride.resultSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(workflowMatrixOverride.ownerOverride).toEqual(validProof);
+
+    const legacyBooleanAttempt = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ...({ humanOverride: true } as Record<string, unknown>),
+    });
+    expect(legacyBooleanAttempt.passed).toBe(false);
+    expect(
+      legacyBooleanAttempt.violations.some((v) => v.ruleId === "gate_or_config_weakening"),
+    ).toBe(true);
+
+    const invalidOverrideProof = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: {
+        approvalId: "",
+        ownerId: "owner:namdoo",
+        decidedAt: 0,
+        reason: "no",
+      },
+    });
+    expect(invalidOverrideProof.passed).toBe(false);
+    expect(invalidOverrideProof.violations.some((v) => v.ruleId === "invalid_owner_override")).toBe(
+      true,
+    );
+    expect(
+      invalidOverrideProof.violations.some((v) => v.ruleId === "gate_or_config_weakening"),
+    ).toBe(true);
+
+    const differentHead = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      baseCommit: "4f66fae",
+      headCommit: "1111111111111111111111111111111111111111",
+    });
+    expect(differentHead.resultSha256).not.toBe(workflowMatrixOverride.resultSha256);
+
+    expect(() =>
+      evaluateTestTamperGate({
+        unifiedDiff: "",
+        baseCommit: "not-a-sha!",
+      }),
+    ).toThrow(TypeError);
   });
 
   it("enforces lockfile allowlist (npm link/relative resolved, pnpm version link:, npm-shrinkwrap, yarn berry builtin compat, uv editable, poetry file, requirements.txt, npm aliases)", () => {

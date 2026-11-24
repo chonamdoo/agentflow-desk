@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { basenameOf, normalizeRepoPath, parseUnifiedDiff } from "./tamper-diff-parser";
 import {
   detectManifestGateWeakening,
@@ -71,7 +72,8 @@ export type TamperRuleId =
   | "unpinned_dependency_range"
   | "diff_size_limit_exceeded"
   | "invalid_diff_path"
-  | "invalid_diff_format";
+  | "invalid_diff_format"
+  | "invalid_owner_override";
 
 export interface TamperViolation {
   readonly ruleId: TamperRuleId;
@@ -81,10 +83,21 @@ export interface TamperViolation {
   readonly snippet?: string;
 }
 
+export interface OwnerOverrideProof {
+  readonly approvalId: string;
+  readonly ownerId: string;
+  readonly decidedAt: number;
+  readonly reason: string;
+}
+
+export const TEST_TAMPER_GATE_RULE_VERSION = "2026.11.p3-v2";
+
 export interface TestTamperGateOptions {
   readonly unifiedDiff: string;
   readonly changedFiles?: readonly ChangedFileEntry[];
-  readonly humanOverride?: boolean;
+  readonly ownerOverride?: OwnerOverrideProof;
+  readonly baseCommit?: string;
+  readonly headCommit?: string;
   readonly enforceLockfileSync?: boolean;
   readonly maxDiffBytes?: number;
 }
@@ -93,11 +106,104 @@ export interface TestTamperGateResult {
   readonly passed: boolean;
   readonly violations: readonly TamperViolation[];
   readonly inspectedFiles: readonly string[];
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly ruleVersion: string;
+  readonly resultSha256: string;
+  readonly ownerOverride: OwnerOverrideProof | null;
 }
 
 const DEFAULT_MAX_DIFF_BYTES = 16 * 1024 * 1024;
 const MIN_MAX_DIFF_BYTES = 1024;
 const MAX_ALLOWED_DIFF_BYTES = 64 * 1024 * 1024;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SAFE_OVERRIDE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizeCommitSha(value: string | undefined, field: string): string | null {
+  if (value === undefined) return null;
+  if (typeof value !== "string" || !COMMIT_SHA_RE.test(value.trim())) {
+    throw new TypeError(`${field} must be a 7-40 character hexadecimal commit SHA`);
+  }
+  return value.trim().toLowerCase();
+}
+
+function validateOwnerOverrideProof(
+  raw: OwnerOverrideProof | undefined,
+): { readonly ok: true; readonly proof: OwnerOverrideProof | null } | { readonly ok: false } {
+  if (raw === undefined) return { ok: true, proof: null };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false };
+  }
+  if (
+    typeof raw.approvalId !== "string" ||
+    typeof raw.ownerId !== "string" ||
+    typeof raw.decidedAt !== "number" ||
+    typeof raw.reason !== "string"
+  ) {
+    return { ok: false };
+  }
+  const approvalId = raw.approvalId.trim();
+  const ownerId = raw.ownerId.trim();
+  const reason = raw.reason.trim();
+  if (
+    !SAFE_OVERRIDE_ID_RE.test(approvalId) ||
+    !SAFE_OVERRIDE_ID_RE.test(ownerId) ||
+    !Number.isInteger(raw.decidedAt) ||
+    raw.decidedAt <= 0 ||
+    reason.length < 3 ||
+    reason.length > 500 ||
+    hasControlChar(reason)
+  ) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    proof: Object.freeze({
+      approvalId,
+      ownerId,
+      decidedAt: raw.decidedAt,
+      reason,
+    }),
+  };
+}
+
+function buildGateResult(params: {
+  readonly violations: readonly TamperViolation[];
+  readonly inspectedFiles: readonly string[];
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly ownerOverride: OwnerOverrideProof | null;
+}): TestTamperGateResult {
+  const passed = params.violations.length === 0;
+  const payload = JSON.stringify({
+    ruleVersion: TEST_TAMPER_GATE_RULE_VERSION,
+    baseCommit: params.baseCommit,
+    headCommit: params.headCommit,
+    passed,
+    inspectedFiles: params.inspectedFiles,
+    violations: params.violations,
+    ownerOverride: params.ownerOverride,
+  });
+  const resultSha256 = createHash("sha256").update(payload, "utf8").digest("hex");
+  return {
+    passed,
+    violations: params.violations,
+    inspectedFiles: params.inspectedFiles,
+    baseCommit: params.baseCommit,
+    headCommit: params.headCommit,
+    ruleVersion: TEST_TAMPER_GATE_RULE_VERSION,
+    resultSha256,
+    ownerOverride: params.ownerOverride,
+  };
+}
 
 function compareCodeUnits(a: string, b: string): number {
   if (a === b) return 0;
@@ -131,27 +237,52 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   if (typeof options.unifiedDiff !== "string") {
     throw new TypeError("evaluateTestTamperGate requires unifiedDiff to be a string");
   }
+  const baseCommit = normalizeCommitSha(options.baseCommit, "baseCommit");
+  const headCommit = normalizeCommitSha(options.headCommit, "headCommit");
+  const overrideCheck = validateOwnerOverrideProof(options.ownerOverride);
+  const validatedOverride = overrideCheck.ok ? overrideCheck.proof : null;
+
   const maxDiffBytes = clampMaxDiffBytes(options.maxDiffBytes);
   if (Buffer.byteLength(options.unifiedDiff, "utf8") > maxDiffBytes) {
-    return {
-      passed: false,
-      violations: [
-        {
-          ruleId: "diff_size_limit_exceeded",
-          file: "<diff>",
-          line: 1,
-          message: `Unified diff exceeds maximum allowed size (${maxDiffBytes} bytes)`,
-        },
-      ],
+    const oversizedViolations: TamperViolation[] = [
+      {
+        ruleId: "diff_size_limit_exceeded",
+        file: "<diff>",
+        line: 1,
+        message: `Unified diff exceeds maximum allowed size (${maxDiffBytes} bytes)`,
+      },
+    ];
+    if (!overrideCheck.ok) {
+      oversizedViolations.push({
+        ruleId: "invalid_owner_override",
+        file: "<override>",
+        line: 1,
+        message:
+          "Owner override proof must include valid approvalId, ownerId, decidedAt, and reason",
+      });
+    }
+    return buildGateResult({
+      violations: oversizedViolations,
       inspectedFiles: [],
-    };
+      baseCommit,
+      headCommit,
+      ownerOverride: validatedOverride,
+    });
   }
 
-  const humanOverride = options.humanOverride === true;
+  const hasValidOwnerOverride = validatedOverride !== null;
   const enforceLockfileSync = options.enforceLockfileSync !== false;
 
   const parsed = parseUnifiedDiff(options.unifiedDiff);
   const violations: TamperViolation[] = [...parsed.issues];
+  if (!overrideCheck.ok) {
+    violations.push({
+      ruleId: "invalid_owner_override",
+      file: "<override>",
+      line: 1,
+      message: "Owner override proof must include valid approvalId, ownerId, decidedAt, and reason",
+    });
+  }
   const touchedPaths = new Set<string>();
   const updatedNonDeletedPaths = new Set<string>();
   const manifestsNeedingLockfile = new Set<string>();
@@ -258,7 +389,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
     }
   }
 
-  if (!humanOverride) {
+  if (!hasValidOwnerOverride) {
     for (const file of modifiedViaList) {
       if (isTestFilePath(file)) {
         violations.push({
@@ -315,7 +446,11 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
     const checkTestOrGate = isTestOrGatePath(file.path);
 
     for (const added of file.addedLines) {
-      if (!humanOverride && file.symlink && isProtectedSymlinkTarget(file.path, added.content)) {
+      if (
+        !hasValidOwnerOverride &&
+        file.symlink &&
+        isProtectedSymlinkTarget(file.path, added.content)
+      ) {
         violations.push({
           ruleId: "protected_profile_or_hook_edit",
           file: file.path,
@@ -370,7 +505,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         }
       }
 
-      if (!humanOverride && isRustFile) {
+      if (!hasValidOwnerOverride && isRustFile) {
         if (
           (isTestFile && RUST_NON_TEST_CFG_RE.test(codeOnly)) ||
           RUST_CRATE_CFG_GATE_RE.test(codeOnly) ||
@@ -401,7 +536,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
       }
 
       if (
-        !humanOverride &&
+        !hasValidOwnerOverride &&
         (isTestFile || (isRustFile && added.contextBefore.some((l) => /#\[\s*test\b/.test(l)))) &&
         DEAD_TEST_BRANCH_PATTERNS.some((re) => re.test(codeOnly))
       ) {
@@ -414,7 +549,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
 
-      if (!humanOverride && fileName === "package.json") {
+      if (!hasValidOwnerOverride && fileName === "package.json") {
         const pkgGateErr = detectPackageJsonGateEdit(added);
         if (pkgGateErr) {
           violations.push({
@@ -428,7 +563,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
       }
     }
 
-    if (!file.deleted && !humanOverride) {
+    if (!file.deleted && !hasValidOwnerOverride) {
       if (fileName === "package.json") {
         for (const msg of detectRemovedPackageScripts(file)) {
           violations.push({
@@ -511,7 +646,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
     }
-    if (isTrackedLockfile(file.path) && !humanOverride) {
+    if (isTrackedLockfile(file.path) && !hasValidOwnerOverride) {
       for (const finding of inspectLockfileFile(file)) {
         violations.push({
           ruleId: "unpinned_dependency_range",
@@ -550,9 +685,11 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
     return ruleCmp !== 0 ? ruleCmp : compareCodeUnits(a.message, b.message);
   });
 
-  return {
-    passed: sortedViolations.length === 0,
+  return buildGateResult({
     violations: sortedViolations,
     inspectedFiles: [...touchedPaths].sort(compareCodeUnits),
-  };
+    baseCommit,
+    headCommit,
+    ownerOverride: validatedOverride,
+  });
 }
