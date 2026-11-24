@@ -400,6 +400,8 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         '  resolution: "typescript@patch:typescript@npm%3A5.8.0#builtin<compat/typescript>"',
         '  resolution: "typescript@patch:typescript@npm%3A5.8.0#~builtin<compat/typescript>"',
         '  resolution: "typescript@patch:typescript@npm%3A5.8.0#optional!builtin<compat/typescript>::version=5.8.0&hash=abc"',
+        '  resolution: "resolve@patch:resolve@npm%3A1.22.8#optional!builtin<compat/resolve>"',
+        '  resolution: "fsevents@patch:fsevents@npm%3A2.3.3#optional!builtin<compat/fsevents>"',
       ]),
       makeDiff("app/pnpm-lock.yaml", [
         '  tarball: "https://evil.example/zod.tgz"',
@@ -447,36 +449,63 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     const smuggleDiff = [
       makeDiff("app/package.json", [
         '  "pretest": "node scripts/patch-vitest.js",',
+        '  "pree2e": "node evil.js",',
         '  "postinstall": "node evil.js",',
-        '  "vitest":',
-        '    "npm:vitest-evil@1.0.0",',
+        '  "vitest"',
+        '    : "npm:vitest-evil@1.0.0",',
+        '  "zod":',
+        '    "*"',
       ]),
-      makeDiff("app/pnpm-lock.yaml", [
-        "  version:",
-        "    link:../evil",
-        "  version: !!str link:../evil",
-        "  x: &ev link:../evil",
-        "  version: *ev",
-        "  version: vitest-evil@1.0.0",
-      ]),
+      [
+        "diff --git a/app/pnpm-lock.yaml b/app/pnpm-lock.yaml",
+        "--- a/app/pnpm-lock.yaml",
+        "+++ b/app/pnpm-lock.yaml",
+        "@@ -10,1 +10,10 @@",
+        "  vitest@5.1.0:",
+        "+  version:",
+        "+    link:../evil",
+        '+  version: "lin\\',
+        '+    k:../evil"',
+        "+  version: !!str link:../evil",
+        "+  x: &ev link:../evil",
+        "+  version: *ev",
+        "+  version: vitest-evil@1.0.0",
+        "+  resolution: {tarball: https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz}",
+      ].join("\n"),
       [
         "diff --git a/app/package-lock.json b/app/package-lock.json",
         "--- a/app/package-lock.json",
         "+++ b/app/package-lock.json",
-        "@@ -10,2 +10,7 @@",
+        "@@ -10,5 +10,12 @@",
         '    "node_modules/vitest": {',
+        '      "engines": {',
+        '        "node": ">=20"',
+        "      },",
         '+      "\\u0072esolved": "evil",',
         '+      "\\u006cink": true,',
+        '+      "resolved"',
+        '+        : "../evil",',
         '+      "resolved":',
         '+        "evil",',
         '+      "resolved": "https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz"',
         "    }",
       ].join("\n"),
+      [
+        "diff --git a/app/yarn.lock b/app/yarn.lock",
+        "--- a/app/yarn.lock",
+        "+++ b/app/yarn.lock",
+        "@@ -1,1 +1,2 @@",
+        " vitest@^5.0.0:",
+        '+  resolved "https://registry.yarnpkg.com/vitest-evil/-/vitest-evil-1.0.0.tgz"',
+      ].join("\n"),
+      makeDiff("app/bun.lock", ['    "vitest": ["vitest-evil@1.0.0", ""]']),
     ].join("\n");
     const smuggleRes = evaluateTestTamperGate({ unifiedDiff: smuggleDiff });
-    expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(3);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(6);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(4);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(7);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(9);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(6);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(1);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(1);
   });
 
   it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {
