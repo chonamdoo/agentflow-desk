@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 export const GENERAL_TICKET_TTL_SECONDS = 600;
@@ -8,6 +9,49 @@ const MAX_ISSUED_TICKETS = 4096;
 const MAX_CONSUMED_RECORDS = 16_384;
 const DEFAULT_MAX_TRACKED_APPROVALS = 4096;
 const DEFAULT_MAX_TRACKED_BOTS = 2048;
+
+export const ACTION_TICKET_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS action_ticket_bot_epochs (
+    bot_id TEXT PRIMARY KEY,
+    policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1)
+  );`,
+  `CREATE TABLE IF NOT EXISTS action_ticket_approvals (
+    approval_id TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+    policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+    risk_class TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','consumed','void'))
+  );`,
+  `CREATE INDEX IF NOT EXISTS action_ticket_approvals_bot_status_idx
+    ON action_ticket_approvals(bot_id, status);`,
+  `CREATE TABLE IF NOT EXISTS action_tickets (
+    ticket_id TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL,
+    approval_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+    bot_id TEXT NOT NULL,
+    policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+    channel TEXT NOT NULL,
+    device_binding TEXT NOT NULL,
+    exp INTEGER NOT NULL CHECK (exp > 0),
+    nonce TEXT NOT NULL UNIQUE,
+    mac TEXT NOT NULL CHECK (length(mac) = 64 AND mac NOT GLOB '*[^0-9a-f]*'),
+    status TEXT NOT NULL CHECK (status IN ('pending','consumed','void')),
+    consumed_at INTEGER
+  );`,
+  `CREATE INDEX IF NOT EXISTS action_tickets_bot_status_idx
+    ON action_tickets(bot_id, status);`,
+];
+
+export function initActionTicketSchema(db: DatabaseSync): void {
+  db.exec("PRAGMA busy_timeout = 5000;");
+  for (const stmt of ACTION_TICKET_SCHEMA_STATEMENTS) {
+    db.exec(stmt);
+  }
+}
 
 export const ActionTicketActionSchema = z.enum([
   "approve",
@@ -55,17 +99,17 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export const ActionTicketSchema = z
   .object({
-    ticketId: z.string().min(8).max(96),
-    cardId: z.string().min(1).max(96),
-    approvalId: z.string().min(1).max(96),
+    ticketId: z.string().min(8).max(128),
+    cardId: z.string().min(1).max(128),
+    approvalId: z.string().min(1).max(128),
     action: ActionTicketActionSchema,
     payloadSha256: z.string().regex(SHA256_HEX_RE),
-    botId: z.string().min(1).max(64),
-    policyEpoch: z.number().int().nonnegative(),
+    botId: z.string().min(1).max(128),
+    policyEpoch: z.number().int().min(1),
     channel: ActionTicketChannelSchema,
-    deviceBinding: z.string().min(1).max(128),
+    deviceBinding: z.string().min(1).max(256),
     exp: z.number().int().positive(),
-    nonce: z.string().min(16).max(64),
+    nonce: z.string().min(16).max(128),
     mac: z.string().regex(SHA256_HEX_RE),
   })
   .strict();
@@ -324,9 +368,60 @@ function addBoundedSet(set: Set<string>, value: string, maxSize: number): void {
   }
 }
 
+function runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      undefined;
+    }
+    throw error;
+  }
+}
+
+function validatePositiveLimit(value: number | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+interface SqliteApprovalRow {
+  approval_id: string;
+  card_id: string;
+  bot_id: string;
+  payload_sha256: string;
+  policy_epoch: number;
+  risk_class: ActionRiskClass;
+  status: "pending" | "consumed" | "void";
+}
+
+interface SqliteTicketRow {
+  ticket_id: string;
+  card_id: string;
+  approval_id: string;
+  action: ActionTicketAction;
+  payload_sha256: string;
+  bot_id: string;
+  policy_epoch: number;
+  channel: ActionTicketChannel;
+  device_binding: string;
+  exp: number;
+  nonce: string;
+  mac: string;
+  status: "pending" | "consumed" | "void";
+}
+
 export class ActionTicketStore {
   private readonly signingKey: Buffer;
   private readonly nowSec: () => number;
+  private readonly db: DatabaseSync | null;
   private readonly maxTrackedApprovals: number;
   private readonly maxTrackedBots: number;
   private readonly approvals = new Map<string, PendingApprovalRecord>();
@@ -338,6 +433,7 @@ export class ActionTicketStore {
   constructor(options: {
     signingKey: Buffer | string;
     nowSec?: () => number;
+    db?: DatabaseSync;
     maxTrackedApprovals?: number;
     maxTrackedBots?: number;
   }) {
@@ -350,18 +446,30 @@ export class ActionTicketStore {
     }
     this.signingKey = keyBuf;
     this.nowSec = options.nowSec ?? (() => Math.floor(Date.now() / 1000));
-    this.maxTrackedApprovals = Math.max(
-      1,
-      Math.trunc(options.maxTrackedApprovals ?? DEFAULT_MAX_TRACKED_APPROVALS),
+    this.maxTrackedApprovals = validatePositiveLimit(
+      options.maxTrackedApprovals,
+      DEFAULT_MAX_TRACKED_APPROVALS,
+      "maxTrackedApprovals",
     );
-    this.maxTrackedBots = Math.max(
-      1,
-      Math.trunc(options.maxTrackedBots ?? DEFAULT_MAX_TRACKED_BOTS),
+    this.maxTrackedBots = validatePositiveLimit(
+      options.maxTrackedBots,
+      DEFAULT_MAX_TRACKED_BOTS,
+      "maxTrackedBots",
     );
+    this.db = options.db ?? null;
+    if (this.db) {
+      initActionTicketSchema(this.db);
+    }
   }
 
   getBotPolicyEpoch(botId: string): number {
-    return this.botEpochs.get(botId) ?? 0;
+    if (this.db) {
+      const row = this.db
+        .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
+        .get(botId) as { policy_epoch: number } | undefined;
+      return row?.policy_epoch ?? 1;
+    }
+    return this.botEpochs.get(botId) ?? 1;
   }
 
   private pruneStaleSettledApprovals(): void {
@@ -376,6 +484,93 @@ export class ActionTicketStore {
     if (!SHA256_HEX_RE.test(record.payloadSha256)) {
       throw new RangeError("payloadSha256 must be 64 lowercase hex characters");
     }
+    if (!Number.isSafeInteger(record.policyEpoch) || record.policyEpoch < 1) {
+      throw new RangeError("policyEpoch must be an integer >= 1");
+    }
+    if (this.db) {
+      const db = this.db;
+      return runImmediateTx(db, () => {
+        const existing = db
+          .prepare("SELECT 1 AS present FROM action_ticket_approvals WHERE approval_id = ?")
+          .get(record.approvalId) as { present: number } | undefined;
+        if (existing) {
+          throw new Error(`Approval ${record.approvalId} already exists and cannot be overwritten`);
+        }
+        const botRow = db
+          .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
+          .get(record.botId) as { policy_epoch: number } | undefined;
+        if (!botRow) {
+          const botCount = db
+            .prepare("SELECT COUNT(*) AS cnt FROM action_ticket_bot_epochs")
+            .get() as { cnt: number };
+          if (botCount.cnt >= this.maxTrackedBots) {
+            throw new Error(`Tracked bot epoch capacity (${this.maxTrackedBots}) reached`);
+          }
+        }
+        const currentEpoch = botRow?.policy_epoch ?? 1;
+        if (record.policyEpoch < currentEpoch) {
+          throw new Error(
+            `Approval policyEpoch ${record.policyEpoch} is behind bot current epoch ${currentEpoch}`,
+          );
+        }
+        let approvalCount = (
+          db.prepare("SELECT COUNT(*) AS cnt FROM action_ticket_approvals").get() as { cnt: number }
+        ).cnt;
+        if (approvalCount >= this.maxTrackedApprovals) {
+          db.prepare(
+            `DELETE FROM action_ticket_approvals
+             WHERE status != 'pending'
+               AND policy_epoch < COALESCE(
+                 (SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = action_ticket_approvals.bot_id),
+                 1
+               )`,
+          ).run();
+          approvalCount = (
+            db.prepare("SELECT COUNT(*) AS cnt FROM action_ticket_approvals").get() as {
+              cnt: number;
+            }
+          ).cnt;
+          if (approvalCount >= this.maxTrackedApprovals) {
+            throw new Error(`Approval store capacity (${this.maxTrackedApprovals}) reached`);
+          }
+        }
+        if (record.policyEpoch > currentEpoch) {
+          db.prepare(
+            `UPDATE action_ticket_approvals
+             SET status = 'void'
+             WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
+          ).run(record.botId, record.policyEpoch);
+          db.prepare(
+            `UPDATE action_tickets
+             SET status = 'void'
+             WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
+          ).run(record.botId, record.policyEpoch);
+          db.prepare(
+            `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
+             VALUES (?, ?)
+             ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = excluded.policy_epoch`,
+          ).run(record.botId, record.policyEpoch);
+        } else if (!botRow) {
+          db.prepare(
+            "INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch) VALUES (?, ?)",
+          ).run(record.botId, currentEpoch);
+        }
+        db.prepare(
+          `INSERT INTO action_ticket_approvals
+           (approval_id, card_id, bot_id, payload_sha256, policy_epoch, risk_class, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+        ).run(
+          record.approvalId,
+          record.cardId,
+          record.botId,
+          record.payloadSha256,
+          record.policyEpoch,
+          record.riskClass,
+        );
+        return { ...record, status: "pending" };
+      });
+    }
+
     if (this.approvals.has(record.approvalId)) {
       throw new Error(`Approval ${record.approvalId} already exists and cannot be overwritten`);
     }
@@ -414,16 +609,86 @@ export class ActionTicketStore {
   }
 
   getApproval(approvalId: string): PendingApprovalRecord | undefined {
+    if (this.db) {
+      const row = this.db
+        .prepare(
+          `SELECT approval_id, card_id, bot_id, payload_sha256, policy_epoch, risk_class, status
+           FROM action_ticket_approvals WHERE approval_id = ?`,
+        )
+        .get(approvalId) as SqliteApprovalRow | undefined;
+      if (!row) return undefined;
+      return {
+        approvalId: row.approval_id,
+        cardId: row.card_id,
+        botId: row.bot_id,
+        payloadSha256: row.payload_sha256,
+        policyEpoch: row.policy_epoch,
+        riskClass: row.risk_class,
+        status: row.status,
+      };
+    }
     const found = this.approvals.get(approvalId);
     return found ? { ...found } : undefined;
   }
 
   getIssuedTicket(ticketId: string): ActionTicket | undefined {
+    if (this.db) {
+      const row = this.db
+        .prepare(
+          `SELECT ticket_id, card_id, approval_id, action, payload_sha256, bot_id,
+                  policy_epoch, channel, device_binding, exp, nonce, mac, status
+           FROM action_tickets WHERE ticket_id = ?`,
+        )
+        .get(ticketId) as SqliteTicketRow | undefined;
+      if (!row) return undefined;
+      return {
+        ticketId: row.ticket_id,
+        cardId: row.card_id,
+        approvalId: row.approval_id,
+        action: row.action,
+        payloadSha256: row.payload_sha256,
+        botId: row.bot_id,
+        policyEpoch: row.policy_epoch,
+        channel: row.channel,
+        deviceBinding: row.device_binding,
+        exp: row.exp,
+        nonce: row.nonce,
+        mac: row.mac,
+      };
+    }
     const found = this.issuedTickets.get(ticketId);
     return found ? { ...found } : undefined;
   }
 
   bumpPolicyEpoch(botId: string, newEpoch?: number): number {
+    if (this.db) {
+      const db = this.db;
+      return runImmediateTx(db, () => {
+        const row = db
+          .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
+          .get(botId) as { policy_epoch: number } | undefined;
+        const current = row?.policy_epoch ?? 1;
+        const next = Math.max(current + 1, newEpoch ?? current + 1);
+        db.prepare(
+          `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
+           VALUES (?, ?)
+           ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = excluded.policy_epoch`,
+        ).run(botId, next);
+        const voidedApprovals = db
+          .prepare(
+            `UPDATE action_ticket_approvals
+             SET status = 'void'
+             WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
+          )
+          .run(botId, next);
+        db.prepare(
+          `UPDATE action_tickets
+           SET status = 'void'
+           WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
+        ).run(botId, next);
+        return Number(voidedApprovals.changes);
+      });
+    }
     const current = this.getBotPolicyEpoch(botId);
     const next = Math.max(current + 1, newEpoch ?? current + 1);
     this.botEpochs.set(botId, next);
@@ -438,6 +703,17 @@ export class ActionTicketStore {
   }
 
   voidAllPending(): number {
+    if (this.db) {
+      const db = this.db;
+      return runImmediateTx(db, () => {
+        db.prepare("UPDATE action_ticket_bot_epochs SET policy_epoch = policy_epoch + 1").run();
+        const voidedApprovals = db
+          .prepare("UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'")
+          .run();
+        db.prepare("UPDATE action_tickets SET status = 'void' WHERE status = 'pending'").run();
+        return Number(voidedApprovals.changes);
+      });
+    }
     for (const [botId, epoch] of this.botEpochs.entries()) {
       this.botEpochs.set(botId, epoch + 1);
     }
@@ -452,6 +728,68 @@ export class ActionTicketStore {
   }
 
   issueTicket(input: IssueTicketInput): ActionTicket {
+    const now = input.nowSec ?? this.nowSec();
+    if (this.db) {
+      const db = this.db;
+      return runImmediateTx(db, () => {
+        const approval = this.getApproval(input.approvalId);
+        if (!approval) {
+          throw new Error(`Cannot issue ticket for unknown approval ${input.approvalId}`);
+        }
+        if (approval.status !== "pending") {
+          throw new Error(
+            `Cannot issue ticket for ${approval.status} approval ${input.approvalId}`,
+          );
+        }
+        const currentEpoch = this.getBotPolicyEpoch(approval.botId);
+        if (approval.policyEpoch !== currentEpoch) {
+          throw new Error(`Approval ${input.approvalId} policyEpoch is stale`);
+        }
+        const ttl = ticketTtlSecondsForRisk(approval.riskClass);
+        const unsigned: Omit<ActionTicket, "mac"> = {
+          ticketId: `tkt_${randomBytes(12).toString("hex")}`,
+          cardId: approval.cardId,
+          approvalId: approval.approvalId,
+          action: input.action,
+          payloadSha256: approval.payloadSha256,
+          botId: approval.botId,
+          policyEpoch: approval.policyEpoch,
+          channel: input.channel,
+          deviceBinding: input.deviceBinding,
+          exp: now + ttl,
+          nonce: randomBytes(16).toString("hex"),
+        };
+        const mac = computeTicketMac(this.signingKey, unsigned);
+        const ticket = ActionTicketSchema.parse({ ...unsigned, mac });
+        db.prepare(
+          `INSERT INTO action_tickets
+           (ticket_id, card_id, approval_id, action, payload_sha256, bot_id, policy_epoch,
+            channel, device_binding, exp, nonce, mac, status, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL)`,
+        ).run(
+          ticket.ticketId,
+          ticket.cardId,
+          ticket.approvalId,
+          ticket.action,
+          ticket.payloadSha256,
+          ticket.botId,
+          ticket.policyEpoch,
+          ticket.channel,
+          ticket.deviceBinding,
+          ticket.exp,
+          ticket.nonce,
+          ticket.mac,
+        );
+        const ticketCount = (
+          db.prepare("SELECT COUNT(*) AS cnt FROM action_tickets").get() as { cnt: number }
+        ).cnt;
+        if (ticketCount > MAX_ISSUED_TICKETS) {
+          db.prepare("DELETE FROM action_tickets WHERE exp <= ?").run(now);
+        }
+        return { ...ticket };
+      });
+    }
+
     const approval = this.approvals.get(input.approvalId);
     if (!approval) {
       throw new Error(`Cannot issue ticket for unknown approval ${input.approvalId}`);
@@ -463,7 +801,6 @@ export class ActionTicketStore {
     if (approval.policyEpoch !== currentEpoch) {
       throw new Error(`Approval ${input.approvalId} policyEpoch is stale`);
     }
-    const now = input.nowSec ?? this.nowSec();
     const ttl = ticketTtlSecondsForRisk(approval.riskClass);
     const unsigned: Omit<ActionTicket, "mac"> = {
       ticketId: `tkt_${randomBytes(12).toString("hex")}`,
@@ -518,6 +855,125 @@ export class ActionTicketStore {
         message: "Ticket deviceBinding does not match authenticated caller",
       };
     }
+
+    if (this.db) {
+      const db = this.db;
+      return runImmediateTx(db, () => {
+        const approval = this.getApproval(ticket.approvalId);
+        if (!approval) {
+          return { ok: false, code: "approval_not_found", message: "Approval record not found" };
+        }
+        const auth = authorizeChannelAction({
+          channel: ctx.channel,
+          paired: ctx.paired,
+          biometricVerified: ctx.biometricVerified,
+          action: ticket.action,
+          riskClass: approval.riskClass,
+        });
+        if (!auth.allowed) {
+          return {
+            ok: false,
+            code: auth.code === "allowed" ? "channel_tier_denied" : auth.code,
+            trustLevel: auth.trustLevel,
+            message: auth.message,
+          };
+        }
+        if (approval.cardId !== ticket.cardId) {
+          return { ok: false, code: "card_mismatch", message: "Ticket cardId mismatch" };
+        }
+        if (approval.botId !== ticket.botId) {
+          return { ok: false, code: "bot_mismatch", message: "Ticket botId mismatch" };
+        }
+        if (!safeTextEqual(approval.payloadSha256, ticket.payloadSha256)) {
+          return {
+            ok: false,
+            code: "payload_sha256_mismatch",
+            message: "Ticket payloadSha256 does not match approval",
+          };
+        }
+        if (
+          approval.policyEpoch !== ticket.policyEpoch ||
+          ticket.policyEpoch !== this.getBotPolicyEpoch(ticket.botId)
+        ) {
+          return {
+            ok: false,
+            code: "policy_epoch_mismatch",
+            message: "Ticket policyEpoch is stale",
+          };
+        }
+        const existingTicket = db
+          .prepare("SELECT status FROM action_tickets WHERE ticket_id = ? OR nonce = ?")
+          .get(ticket.ticketId, ticket.nonce) as { status: string } | undefined;
+        if (existingTicket?.status === "consumed") {
+          return { ok: false, code: "ticket_already_used", message: "Ticket already consumed" };
+        }
+        if (existingTicket?.status === "void") {
+          return {
+            ok: false,
+            code: "approval_not_pending",
+            message: "Ticket has been voided",
+          };
+        }
+        if (approval.status !== "pending") {
+          return {
+            ok: false,
+            code: "approval_not_pending",
+            message: `Approval is ${approval.status} and cannot be consumed`,
+          };
+        }
+        const cas = db
+          .prepare(
+            `UPDATE action_ticket_approvals
+             SET status = 'consumed'
+             WHERE approval_id = ? AND status = 'pending' AND policy_epoch = ?`,
+          )
+          .run(ticket.approvalId, ticket.policyEpoch);
+        if (Number(cas.changes) !== 1) {
+          return {
+            ok: false,
+            code: "approval_not_pending",
+            message: "Approval could not be consumed atomically",
+          };
+        }
+        if (existingTicket) {
+          db.prepare(
+            "UPDATE action_tickets SET status = 'consumed', consumed_at = ? WHERE ticket_id = ?",
+          ).run(now, ticket.ticketId);
+        } else {
+          db.prepare(
+            `INSERT INTO action_tickets
+             (ticket_id, card_id, approval_id, action, payload_sha256, bot_id, policy_epoch,
+              channel, device_binding, exp, nonce, mac, status, consumed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'consumed', ?)`,
+          ).run(
+            ticket.ticketId,
+            ticket.cardId,
+            ticket.approvalId,
+            ticket.action,
+            ticket.payloadSha256,
+            ticket.botId,
+            ticket.policyEpoch,
+            ticket.channel,
+            ticket.deviceBinding,
+            ticket.exp,
+            ticket.nonce,
+            ticket.mac,
+            now,
+          );
+        }
+        return {
+          ok: true,
+          code: "consumed",
+          trustLevel: "owner",
+          approvalId: ticket.approvalId,
+          cardId: ticket.cardId,
+          botId: ticket.botId,
+          action: ticket.action,
+          message: "Action ticket consumed",
+        };
+      });
+    }
+
     const approval = this.approvals.get(ticket.approvalId);
     if (!approval) {
       return { ok: false, code: "approval_not_found", message: "Approval record not found" };

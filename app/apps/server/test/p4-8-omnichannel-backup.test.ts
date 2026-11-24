@@ -10,13 +10,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyPostRestoreSafetyState,
   BOT_RUNTIME_STATE_FILENAME,
   createEncryptedBackup,
+  DESK_SQLITE_FILENAME,
   ENCRYPTED_BACKUP_SCHEMA_ID,
+  isAllowedBackupPath,
   isSafeEncryptedBackupRelPath,
+  MIN_BACKUP_PASSPHRASE_LENGTH,
   restoreEncryptedBackup,
 } from "../src/bots/backup/encrypted-backup";
 import {
@@ -27,6 +31,7 @@ import {
   MAX_BOT_RECIPE_V2_BYTES,
 } from "../src/bots/backup/recipe-v2";
 import {
+  ActionTicketSchema,
   ActionTicketStore,
   authorizeChannelAction,
   buildMessengerCallbackData,
@@ -377,6 +382,99 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
         riskClass: "read",
       }),
     ).toThrow(/Tracked bot epoch capacity/);
+
+    expect(() =>
+      boundedStore.registerApproval({
+        approvalId: "cap-zero-epoch",
+        cardId: "c0",
+        botId: "b1",
+        payloadSha256: finHash,
+        policyEpoch: 0,
+        riskClass: "read",
+      }),
+    ).toThrow(/policyEpoch must be an integer >= 1/);
+
+    expect(
+      ActionTicketSchema.safeParse({
+        ...cap1Ticket,
+        policyEpoch: 0,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      () =>
+        new ActionTicketStore({
+          signingKey: randomBytes(32),
+          maxTrackedApprovals: Number.NaN,
+        }),
+    ).toThrow(/positive safe integer/);
+
+    const dbDir = makeTempDir("afdesk-ticket-sqlite-");
+    const ticketDbPath = join(dbDir, "tickets.db");
+    const sqliteSigningKey = randomBytes(32);
+    const db1 = new DatabaseSync(ticketDbPath);
+    try {
+      const sqlStore1 = new ActionTicketStore({
+        signingKey: sqliteSigningKey,
+        nowSec: () => nowSec,
+        db: db1,
+      });
+      sqlStore1.registerApproval({
+        approvalId: "sql-appr-1",
+        cardId: "sql-card-1",
+        botId: "bot-sql",
+        payloadSha256: finHash,
+        policyEpoch: 2,
+        riskClass: "reversible_l2",
+      });
+      const sqlTicket = sqlStore1.issueTicket({
+        approvalId: "sql-appr-1",
+        action: "approve",
+        channel: "telegram",
+        deviceBinding: "tg-chat-99",
+      });
+      expect(sqlStore1.getIssuedTicket(sqlTicket.ticketId)?.ticketId).toBe(sqlTicket.ticketId);
+
+      const db2 = new DatabaseSync(ticketDbPath);
+      try {
+        const sqlStore2 = new ActionTicketStore({
+          signingKey: sqliteSigningKey,
+          nowSec: () => nowSec,
+          db: db2,
+        });
+        expect(sqlStore2.getBotPolicyEpoch("bot-sql")).toBe(2);
+        expect(sqlStore2.getApproval("sql-appr-1")?.status).toBe("pending");
+        const firstConsume = sqlStore2.consumeTicket(sqlTicket, {
+          channel: "telegram",
+          deviceBinding: "tg-chat-99",
+          paired: true,
+        });
+        expect(firstConsume).toMatchObject({
+          ok: true,
+          code: "consumed",
+          approvalId: "sql-appr-1",
+          action: "approve",
+        });
+
+        const sqlStore3 = new ActionTicketStore({
+          signingKey: sqliteSigningKey,
+          nowSec: () => nowSec,
+          db: db2,
+        });
+        expect(
+          sqlStore3.consumeTicket(sqlTicket, {
+            channel: "telegram",
+            deviceBinding: "tg-chat-99",
+            paired: true,
+          }).code,
+        ).toBe("ticket_already_used");
+        expect(sqlStore3.getApproval("sql-appr-1")?.status).toBe("consumed");
+      } finally {
+        db2.close();
+      }
+    } finally {
+      db1.close();
+    }
   });
 
   it("enforces channel tier authorization matrix and unpaired guest classification", () => {
@@ -699,7 +797,7 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     expect(imported.codeExecutedOnImport).toBe(false);
   });
 
-  it("streams multi-chunk AES-256-GCM backup/restore, authenticates headers, enforces 0-write on chunk AND post-chunk manifest/collision errors, and rewrites bot-runtime-state.json safely on disk", async () => {
+  it("streams multi-chunk AES-256-GCM backup/restore with SQLite VACUUM INTO snapshot, allowlist filtering, real desk.db post-restore sanitization, and 0-write fail-closed guarantees", async () => {
     const srcDir = makeTempDir("afdesk-enc-src-");
     const outDir = makeTempDir("afdesk-enc-out-");
     const afLedgerDir = join(srcDir, ".agent-flow");
@@ -708,303 +806,542 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     mkdirSync(join(srcDir, "vault"), { recursive: true });
     writeFileSync(join(srcDir, "vault", "secret.bin"), "EXCLUDED_BY_DEFAULT", "utf8");
     mkdirSync(join(srcDir, "bots", "chief", "workspace"), { recursive: true });
-    writeFileSync(join(srcDir, "desk.db"), `SQLITE_SNAPSHOT_HEADER_${"D".repeat(3500)}`, "utf8");
+    mkdirSync(join(srcDir, "bots", "chief", "browser-profile"), { recursive: true });
     writeFileSync(
-      join(srcDir, "bots", "chief", "workspace", "v1..2.md"),
-      `# Report\n${"R".repeat(3000)}`,
+      join(srcDir, "bots", "chief", "browser-profile", "Cookies"),
+      "CHROME_SESSION_COOKIE_SECRET",
       "utf8",
     );
-    writeFileSync(
-      join(srcDir, BOT_RUNTIME_STATE_FILENAME),
-      JSON.stringify({
-        bots: [{ botId: "chief", policyEpoch: 7 }],
-        approvals: [{ approvalId: "ap-1", status: "pending" }],
-        tickets: [{ ticketId: "tk-1", status: "pending" }],
+    mkdirSync(join(srcDir, "Local Storage", "leveldb"), { recursive: true });
+    writeFileSync(join(srcDir, "Local Storage", "leveldb", "000001.ldb"), "SESSION_DATA", "utf8");
+
+    const srcDeskDbPath = join(srcDir, DESK_SQLITE_FILENAME);
+    const ticketSigningKey = randomBytes(32);
+    const livePayloadSha = createHash("sha256").update("wire-100-usd").digest("hex");
+    let preBackupTicket: ReturnType<ActionTicketStore["issueTicket"]>;
+    const srcDb = new DatabaseSync(srcDeskDbPath);
+    try {
+      srcDb.exec("PRAGMA journal_mode = WAL;");
+      srcDb.exec(`
+        CREATE TABLE bots (
+          bot_id TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+          state TEXT NOT NULL
+        );
+        CREATE TABLE bot_approvals (
+          approval_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          policy_epoch INTEGER NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE vault_uses (
+          use_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE bot_routines (
+          routine_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          enabled INTEGER NOT NULL
+        );
+        CREATE TABLE desk_flags (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      srcDb
+        .prepare("INSERT INTO bots (bot_id, display_name, policy_epoch, state) VALUES (?, ?, ?, ?)")
+        .run("chief", "Chief of Staff", 7, "active");
+      srcDb
+        .prepare(
+          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+        )
+        .run("ba-pending", "chief", 7, "pending");
+      srcDb
+        .prepare(
+          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+        )
+        .run("ba-approved", "chief", 7, "approved");
+      srcDb
+        .prepare(
+          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+        )
+        .run("ba-consumed", "chief", 6, "consumed");
+      srcDb
+        .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
+        .run("vu-1", "chief", "pending");
+      srcDb
+        .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
+        .run("vu-2", "chief", "claimed");
+      srcDb
+        .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
+        .run("vu-3", "chief", "committed");
+      srcDb
+        .prepare(
+          "INSERT INTO bot_routines (routine_id, bot_id, status, enabled) VALUES (?, ?, ?, ?)",
+        )
+        .run("rt-1", "chief", "active", 1);
+
+      const srcTicketStore = new ActionTicketStore({
+        signingKey: ticketSigningKey,
+        nowSec: () => 1_760_000_000,
+        db: srcDb,
+      });
+      srcTicketStore.registerApproval({
+        approvalId: "ta-pending",
+        cardId: "card-live",
+        botId: "chief",
+        payloadSha256: livePayloadSha,
+        policyEpoch: 7,
+        riskClass: "financial",
+      });
+      preBackupTicket = srcTicketStore.issueTicket({
+        approvalId: "ta-pending",
+        action: "approve",
+        channel: "desktop",
+        deviceBinding: "local-host",
+      });
+
+      writeFileSync(
+        join(srcDir, "bots", "chief", "workspace", "v1..2.md"),
+        `# Report\n${"R".repeat(3000)}`,
+        "utf8",
+      );
+      writeFileSync(
+        join(srcDir, BOT_RUNTIME_STATE_FILENAME),
+        JSON.stringify({
+          bots: [{ botId: "chief", policyEpoch: 7 }],
+          approvals: [{ approvalId: "ap-1", status: "pending" }],
+          tickets: [{ ticketId: "tk-1", status: "pending" }],
+          vaultUses: [
+            { useId: "vu-1", status: "pending" },
+            { useId: "vu-2", status: "claimed" },
+            { useId: "vu-3", status: "committed" },
+          ],
+          routines: [{ routineId: "rt-1", status: "active" }],
+        }),
+        "utf8",
+      );
+
+      await expect(
+        createEncryptedBackup({
+          sourceDir: srcDir,
+          outputFilePath: join(outDir, "short-pass.afbk"),
+          passphrase: "short-11-ch",
+        }),
+      ).rejects.toThrow(new RegExp(`at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters`));
+
+      const bundlePath = join(outDir, "backup.afbk");
+      const keychainKey = randomBytes(32);
+      const created = await createEncryptedBackup({
+        sourceDir: srcDir,
+        outputFilePath: bundlePath,
+        passphrase: "correct-horse-battery-staple",
+        keychainKey,
+        chunkSizeBytes: 2048,
+      });
+
+      expect(isPublicHttpsSkillUrl(["https:", "", "0.1.2.3/s.git"].join("/"))).toBe(false);
+      expect(isPublicHttpsSkillUrl(["https:", "", "198.18.0.1/s.git"].join("/"))).toBe(false);
+      expect(isPublicHttpsSkillUrl(["https:", "", "[::7f00:1]/s.git"].join("/"))).toBe(false);
+      expect(isSafeEncryptedBackupRelPath(".Agent-Flow/runs.jsonl")).toBe(false);
+      expect(isSafeEncryptedBackupRelPath(".GIT/config")).toBe(false);
+      expect(isAllowedBackupPath("desk.db-wal", false)).toBe(false);
+      expect(isAllowedBackupPath("desk.db-shm", false)).toBe(false);
+      expect(isAllowedBackupPath("bots/chief/browser-profile/Cookies", false)).toBe(false);
+      expect(isAllowedBackupPath("vault/secret.bin", false)).toBe(false);
+      expect(isAllowedBackupPath("vault/secret.bin", true)).toBe(true);
+
+      expect(created.header.kdf.N).toBe(32_768);
+      expect(created.header.chunkCount).toBeGreaterThanOrEqual(3);
+      expect(created.header.vaultIncluded).toBe(false);
+      expect(created.manifest.files.map((f) => f.relativePath)).toEqual([
+        BOT_RUNTIME_STATE_FILENAME,
+        "bots/chief/workspace/v1..2.md",
+        DESK_SQLITE_FILENAME,
+      ]);
+
+      const restoreOkDir = makeTempDir("afdesk-enc-restore-ok-");
+      const restored = await restoreEncryptedBackup({
+        bundleFilePath: bundlePath,
+        targetDir: restoreOkDir,
+        passphrase: "correct-horse-battery-staple",
+        livePolicyEpochs: { chief: 12 },
+      });
+      expect(restored.restoredFileCount).toBe(3);
+      expect(restored.sqliteSanitization).toMatchObject({
+        sanitizedDeskDb: true,
+        bumpedBotEpochs: { chief: 13 },
+        voidedApprovals: 3,
+        voidedTickets: 1,
+        uncertainVaultUses: 2,
+      });
+      expect(existsSync(join(restoreOkDir, "vault", "secret.bin"))).toBe(false);
+      expect(existsSync(join(restoreOkDir, ".agent-flow"))).toBe(false);
+      expect(existsSync(join(restoreOkDir, "bots", "chief", "browser-profile", "Cookies"))).toBe(
+        false,
+      );
+      expect(existsSync(join(restoreOkDir, "desk.db-wal"))).toBe(false);
+
+      const restoredDb = new DatabaseSync(join(restoreOkDir, DESK_SQLITE_FILENAME));
+      try {
+        const botRow = restoredDb
+          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+          .get("chief") as { policy_epoch: number };
+        expect(botRow.policy_epoch).toBe(13);
+
+        const approvalStatuses = restoredDb
+          .prepare("SELECT approval_id, status FROM bot_approvals ORDER BY approval_id")
+          .all() as Array<{ approval_id: string; status: string }>;
+        expect(approvalStatuses).toEqual([
+          { approval_id: "ba-approved", status: "void" },
+          { approval_id: "ba-consumed", status: "consumed" },
+          { approval_id: "ba-pending", status: "void" },
+        ]);
+
+        const vaultUseStatuses = restoredDb
+          .prepare("SELECT use_id, status FROM vault_uses ORDER BY use_id")
+          .all() as Array<{ use_id: string; status: string }>;
+        expect(vaultUseStatuses).toEqual([
+          { use_id: "vu-1", status: "uncertain" },
+          { use_id: "vu-2", status: "uncertain" },
+          { use_id: "vu-3", status: "committed" },
+        ]);
+
+        const routineRow = restoredDb
+          .prepare("SELECT status, enabled FROM bot_routines WHERE routine_id = ?")
+          .get("rt-1") as { status: string; enabled: number };
+        expect(routineRow).toEqual({ status: "paused", enabled: 0 });
+
+        const flagRow = restoredDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
+          .get() as { value: string };
+        expect(flagRow.value).toBe("1");
+
+        const restoredTicketStore = new ActionTicketStore({
+          signingKey: ticketSigningKey,
+          nowSec: () => 1_760_000_010,
+          db: restoredDb,
+        });
+        expect(restoredTicketStore.getBotPolicyEpoch("chief")).toBe(13);
+        expect(restoredTicketStore.getApproval("ta-pending")?.status).toBe("void");
+        expect(
+          restoredTicketStore.consumeTicket(preBackupTicket, {
+            channel: "desktop",
+            deviceBinding: "local-host",
+            paired: true,
+          }).code,
+        ).toBe("policy_epoch_mismatch");
+      } finally {
+        restoredDb.close();
+      }
+
+      const restoredStateOnDisk = JSON.parse(
+        readFileSync(join(restoreOkDir, BOT_RUNTIME_STATE_FILENAME), "utf8"),
+      );
+      expect(restoredStateOnDisk).toEqual({
+        bots: [{ botId: "chief", policyEpoch: 13 }],
+        approvals: [{ approvalId: "ap-1", status: "void" }],
+        tickets: [{ ticketId: "tk-1", status: "void" }],
         vaultUses: [
-          { useId: "vu-1", status: "pending" },
-          { useId: "vu-2", status: "claimed" },
+          { useId: "vu-1", status: "uncertain" },
+          { useId: "vu-2", status: "uncertain" },
           { useId: "vu-3", status: "committed" },
         ],
-        routines: [{ routineId: "rt-1", status: "active" }],
-      }),
-      "utf8",
-    );
+        routines: [{ routineId: "rt-1", status: "paused" }],
+      });
 
-    const bundlePath = join(outDir, "backup.afbk");
-    const keychainKey = randomBytes(32);
-    const created = await createEncryptedBackup({
-      sourceDir: srcDir,
-      outputFilePath: bundlePath,
-      passphrase: "correct-horse-battery-staple",
-      keychainKey,
-      chunkSizeBytes: 2048,
-    });
-    expect(isPublicHttpsSkillUrl(["https:", "", "0.1.2.3/s.git"].join("/"))).toBe(false);
-    expect(isPublicHttpsSkillUrl(["https:", "", "198.18.0.1/s.git"].join("/"))).toBe(false);
-    expect(isPublicHttpsSkillUrl(["https:", "", "[::7f00:1]/s.git"].join("/"))).toBe(false);
-    expect(isSafeEncryptedBackupRelPath(".Agent-Flow/runs.jsonl")).toBe(false);
-    expect(isSafeEncryptedBackupRelPath(".GIT/config")).toBe(false);
-
-    expect(created.header.kdf.N).toBe(32_768);
-    expect(created.header.chunkCount).toBeGreaterThanOrEqual(3);
-    expect(created.header.vaultIncluded).toBe(false);
-    expect(created.manifest.files.map((f) => f.relativePath)).toEqual([
-      BOT_RUNTIME_STATE_FILENAME,
-      "bots/chief/workspace/v1..2.md",
-      "desk.db",
-    ]);
-
-    const restoreOkDir = makeTempDir("afdesk-enc-restore-ok-");
-    const restored = await restoreEncryptedBackup({
-      bundleFilePath: bundlePath,
-      targetDir: restoreOkDir,
-      passphrase: "correct-horse-battery-staple",
-      livePolicyEpochs: { chief: 12 },
-    });
-    expect(restored.restoredFileCount).toBe(3);
-    expect(readFileSync(join(restoreOkDir, "desk.db"), "utf8")).toBe(
-      readFileSync(join(srcDir, "desk.db"), "utf8"),
-    );
-    expect(existsSync(join(restoreOkDir, "vault", "secret.bin"))).toBe(false);
-    expect(existsSync(join(restoreOkDir, ".agent-flow"))).toBe(false);
-
-    const restoredStateOnDisk = JSON.parse(
-      readFileSync(join(restoreOkDir, BOT_RUNTIME_STATE_FILENAME), "utf8"),
-    );
-    expect(restoredStateOnDisk).toEqual({
-      bots: [{ botId: "chief", policyEpoch: 13 }],
-      approvals: [{ approvalId: "ap-1", status: "void" }],
-      tickets: [{ ticketId: "tk-1", status: "void" }],
-      vaultUses: [
-        { useId: "vu-1", status: "uncertain" },
-        { useId: "vu-2", status: "uncertain" },
-        { useId: "vu-3", status: "committed" },
-      ],
-      routines: [{ routineId: "rt-1", status: "paused" }],
-    });
-
-    const fallbackKeychainDir = makeTempDir("afdesk-enc-fallback-");
-    const restoredViaFallback = await restoreEncryptedBackup({
-      bundleFilePath: bundlePath,
-      targetDir: fallbackKeychainDir,
-      passphrase: "wrong-passphrase-value",
-      keychainKey,
-    });
-    expect(restoredViaFallback.restoredFileCount).toBe(3);
-
-    const foreignFileDir = makeTempDir("afdesk-enc-foreign-");
-    writeFileSync(join(foreignFileDir, "precious.txt"), "DO_NOT_DELETE", "utf8");
-    await expect(
-      restoreEncryptedBackup({
+      const fallbackKeychainDir = makeTempDir("afdesk-enc-fallback-");
+      const restoredViaFallback = await restoreEncryptedBackup({
         bundleFilePath: bundlePath,
-        targetDir: foreignFileDir,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/non-empty/);
-    expect(readFileSync(join(foreignFileDir, "precious.txt"), "utf8")).toBe("DO_NOT_DELETE");
+        targetDir: fallbackKeychainDir,
+        passphrase: "wrong-passphrase-value",
+        keychainKey,
+      });
+      expect(restoredViaFallback.restoredFileCount).toBe(3);
 
-    const raw = readFileSync(bundlePath);
-    const headerLen = raw.readUInt32BE(7);
-    const chunksOffset = 7 + 4 + headerLen;
+      const foreignFileDir = makeTempDir("afdesk-enc-foreign-");
+      writeFileSync(join(foreignFileDir, "precious.txt"), "DO_NOT_DELETE", "utf8");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bundlePath,
+          targetDir: foreignFileDir,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/non-empty/);
+      expect(readFileSync(join(foreignFileDir, "precious.txt"), "utf8")).toBe("DO_NOT_DELETE");
 
-    const bitFlippedPath = join(outDir, "flipped.afbk");
-    const flipped = Buffer.from(raw);
-    flipped[flipped.length - 1] = (flipped[flipped.length - 1] ?? 0) ^ 0x01;
-    writeFileSync(bitFlippedPath, flipped);
-    const targetBitFlip = makeTempDir("afdesk-enc-fail-bit-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: bitFlippedPath,
-        targetDir: targetBitFlip,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/authentication failed/);
-    expect(readdirSync(targetBitFlip)).toEqual([]);
+      const raw = readFileSync(bundlePath);
+      const headerLen = raw.readUInt32BE(7);
+      const chunksOffset = 7 + 4 + headerLen;
 
-    const headerMutatedObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
-    headerMutatedObj.vaultIncluded = true;
-    const mutatedHdrBuf = Buffer.from(JSON.stringify(headerMutatedObj), "utf8");
-    const mutatedHdrLen = Buffer.alloc(4);
-    mutatedHdrLen.writeUInt32BE(mutatedHdrBuf.length, 0);
-    const headerMutatedPath = join(outDir, "hdr-vault-tamper.afbk");
-    writeFileSync(
-      headerMutatedPath,
-      Buffer.concat([raw.subarray(0, 7), mutatedHdrLen, mutatedHdrBuf, raw.subarray(chunksOffset)]),
-    );
-    const targetHdrAuth = makeTempDir("afdesk-enc-fail-hdrauth-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: headerMutatedPath,
-        targetDir: targetHdrAuth,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/authentication failed/);
-    expect(readdirSync(targetHdrAuth)).toEqual([]);
+      const bitFlippedPath = join(outDir, "flipped.afbk");
+      const flipped = Buffer.from(raw);
+      flipped[flipped.length - 1] = (flipped[flipped.length - 1] ?? 0) ^ 0x01;
+      writeFileSync(bitFlippedPath, flipped);
+      const targetBitFlip = makeTempDir("afdesk-enc-fail-bit-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bitFlippedPath,
+          targetDir: targetBitFlip,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/authentication failed/);
+      expect(readdirSync(targetBitFlip)).toEqual([]);
 
-    const dosHdrObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
-    dosHdrObj.kdf.p = 999;
-    const dosHdrBuf = Buffer.from(JSON.stringify(dosHdrObj), "utf8");
-    const dosHdrLen = Buffer.alloc(4);
-    dosHdrLen.writeUInt32BE(dosHdrBuf.length, 0);
-    const dosPath = join(outDir, "kdf-dos.afbk");
-    writeFileSync(
-      dosPath,
-      Buffer.concat([raw.subarray(0, 7), dosHdrLen, dosHdrBuf, raw.subarray(chunksOffset)]),
-    );
-    const targetDos = makeTempDir("afdesk-enc-fail-dos-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: dosPath,
-        targetDir: targetDos,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/Invalid encrypted backup header/);
-    expect(readdirSync(targetDos)).toEqual([]);
+      const headerMutatedObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
+      headerMutatedObj.vaultIncluded = true;
+      const mutatedHdrBuf = Buffer.from(JSON.stringify(headerMutatedObj), "utf8");
+      const mutatedHdrLen = Buffer.alloc(4);
+      mutatedHdrLen.writeUInt32BE(mutatedHdrBuf.length, 0);
+      const headerMutatedPath = join(outDir, "hdr-vault-tamper.afbk");
+      writeFileSync(
+        headerMutatedPath,
+        Buffer.concat([
+          raw.subarray(0, 7),
+          mutatedHdrLen,
+          mutatedHdrBuf,
+          raw.subarray(chunksOffset),
+        ]),
+      );
+      const targetHdrAuth = makeTempDir("afdesk-enc-fail-hdrauth-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: headerMutatedPath,
+          targetDir: targetHdrAuth,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/authentication failed/);
+      expect(readdirSync(targetHdrAuth)).toEqual([]);
 
-    const chunk0CtLen = raw.readUInt32BE(chunksOffset + 5);
-    const chunk0Total = 9 + 16 + chunk0CtLen;
-    const chunk1Start = chunksOffset + chunk0Total;
-    const chunk1CtLen = raw.readUInt32BE(chunk1Start + 5);
-    const chunk1Total = 9 + 16 + chunk1CtLen;
-    const swappedPath = join(outDir, "swapped.afbk");
-    writeFileSync(
-      swappedPath,
-      Buffer.concat([
-        raw.subarray(0, chunksOffset),
-        raw.subarray(chunk1Start, chunk1Start + chunk1Total),
-        raw.subarray(chunksOffset, chunk1Start),
-        raw.subarray(chunk1Start + chunk1Total),
-      ]),
-    );
-    const targetSwap = makeTempDir("afdesk-enc-fail-swap-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: swappedPath,
-        targetDir: targetSwap,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/reorder/);
-    expect(readdirSync(targetSwap)).toEqual([]);
+      const dosHdrObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
+      dosHdrObj.kdf.p = 999;
+      const dosHdrBuf = Buffer.from(JSON.stringify(dosHdrObj), "utf8");
+      const dosHdrLen = Buffer.alloc(4);
+      dosHdrLen.writeUInt32BE(dosHdrBuf.length, 0);
+      const dosPath = join(outDir, "kdf-dos.afbk");
+      writeFileSync(
+        dosPath,
+        Buffer.concat([raw.subarray(0, 7), dosHdrLen, dosHdrBuf, raw.subarray(chunksOffset)]),
+      );
+      const targetDos = makeTempDir("afdesk-enc-fail-dos-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: dosPath,
+          targetDir: targetDos,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/Invalid encrypted backup header/);
+      expect(readdirSync(targetDos)).toEqual([]);
 
-    const truncatedPath = join(outDir, "truncated.afbk");
-    writeFileSync(truncatedPath, raw.subarray(0, raw.length - 32));
-    const targetTrunc = makeTempDir("afdesk-enc-fail-trunc-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: truncatedPath,
-        targetDir: targetTrunc,
-        passphrase: "correct-horse-battery-staple",
-      }),
-    ).rejects.toThrow(/Truncated/);
-    expect(readdirSync(targetTrunc)).toEqual([]);
+      const chunk0CtLen = raw.readUInt32BE(chunksOffset + 5);
+      const chunk0Total = 9 + 16 + chunk0CtLen;
+      const chunk1Start = chunksOffset + chunk0Total;
+      const chunk1CtLen = raw.readUInt32BE(chunk1Start + 5);
+      const chunk1Total = 9 + 16 + chunk1CtLen;
+      const swappedPath = join(outDir, "swapped.afbk");
+      writeFileSync(
+        swappedPath,
+        Buffer.concat([
+          raw.subarray(0, chunksOffset),
+          raw.subarray(chunk1Start, chunk1Start + chunk1Total),
+          raw.subarray(chunksOffset, chunk1Start),
+          raw.subarray(chunk1Start + chunk1Total),
+        ]),
+      );
+      const targetSwap = makeTempDir("afdesk-enc-fail-swap-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: swappedPath,
+          targetDir: targetSwap,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/reorder/);
+      expect(readdirSync(targetSwap)).toEqual([]);
 
-    const fileA = Buffer.from("good-first-file", "utf8");
-    const fileB = Buffer.from("bad-second-file", "utf8");
-    const badSecondFilePath = join(outDir, "bad-second-sha.afbk");
-    await buildCraftedEncryptedBundle(
-      badSecondFilePath,
-      "passphrase-1234",
-      {
-        schema: 1,
-        files: [
-          {
-            relativePath: "a.txt",
-            sizeBytes: fileA.length,
-            sha256: createHash("sha256").update(fileA).digest("hex"),
-          },
-          {
-            relativePath: "b.txt",
-            sizeBytes: fileB.length,
-            sha256: "0".repeat(64),
-          },
-        ],
-      },
-      [fileA, fileB],
-    );
-    const targetBadSecond = makeTempDir("afdesk-enc-fail-second-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: badSecondFilePath,
-        targetDir: targetBadSecond,
-        passphrase: "passphrase-1234",
-      }),
-    ).rejects.toThrow(/File SHA-256 mismatch/);
-    expect(readdirSync(targetBadSecond)).toEqual([]);
+      const truncatedPath = join(outDir, "truncated.afbk");
+      writeFileSync(truncatedPath, raw.subarray(0, raw.length - 32));
+      const targetTrunc = makeTempDir("afdesk-enc-fail-trunc-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: truncatedPath,
+          targetDir: targetTrunc,
+          passphrase: "correct-horse-battery-staple",
+        }),
+      ).rejects.toThrow(/Truncated/);
+      expect(readdirSync(targetTrunc)).toEqual([]);
 
-    const conflictPath = join(outDir, "dir-conflict.afbk");
-    await buildCraftedEncryptedBundle(
-      conflictPath,
-      "passphrase-1234",
-      {
-        schema: 1,
-        files: [
-          {
-            relativePath: "a",
-            sizeBytes: fileA.length,
-            sha256: createHash("sha256").update(fileA).digest("hex"),
-          },
-          {
-            relativePath: "a/b.txt",
-            sizeBytes: fileB.length,
-            sha256: createHash("sha256").update(fileB).digest("hex"),
-          },
-        ],
-      },
-      [fileA, fileB],
-    );
-    const targetConflict = makeTempDir("afdesk-enc-fail-conflict-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: conflictPath,
-        targetDir: targetConflict,
-        passphrase: "passphrase-1234",
-      }),
-    ).rejects.toThrow(/path conflict/);
-    expect(readdirSync(targetConflict)).toEqual([]);
+      const fileA = Buffer.from("good-first-file", "utf8");
+      const fileB = Buffer.from("bad-second-file", "utf8");
+      const badSecondFilePath = join(outDir, "bad-second-sha.afbk");
+      await buildCraftedEncryptedBundle(
+        badSecondFilePath,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: "bots/a.txt",
+              sizeBytes: fileA.length,
+              sha256: createHash("sha256").update(fileA).digest("hex"),
+            },
+            {
+              relativePath: "bots/b.txt",
+              sizeBytes: fileB.length,
+              sha256: "0".repeat(64),
+            },
+          ],
+        },
+        [fileA, fileB],
+      );
+      const targetBadSecond = makeTempDir("afdesk-enc-fail-second-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: badSecondFilePath,
+          targetDir: targetBadSecond,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/File SHA-256 mismatch/);
+      expect(readdirSync(targetBadSecond)).toEqual([]);
 
-    const caseCollisionPath = join(outDir, "case-collision.afbk");
-    await buildCraftedEncryptedBundle(
-      caseCollisionPath,
-      "passphrase-1234",
-      {
-        schema: 1,
-        files: [
-          {
-            relativePath: "A.txt",
-            sizeBytes: fileA.length,
-            sha256: createHash("sha256").update(fileA).digest("hex"),
-          },
-          {
-            relativePath: "a.txt",
-            sizeBytes: fileB.length,
-            sha256: createHash("sha256").update(fileB).digest("hex"),
-          },
-        ],
-      },
-      [fileA, fileB],
-    );
-    const targetCollision = makeTempDir("afdesk-enc-fail-case-");
-    await expect(
-      restoreEncryptedBackup({
-        bundleFilePath: caseCollisionPath,
-        targetDir: targetCollision,
-        passphrase: "passphrase-1234",
-      }),
-    ).rejects.toThrow(/collision/);
-    expect(readdirSync(targetCollision)).toEqual([]);
+      const conflictPath = join(outDir, "dir-conflict.afbk");
+      await buildCraftedEncryptedBundle(
+        conflictPath,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: "bots/a",
+              sizeBytes: fileA.length,
+              sha256: createHash("sha256").update(fileA).digest("hex"),
+            },
+            {
+              relativePath: "bots/a/b.txt",
+              sizeBytes: fileB.length,
+              sha256: createHash("sha256").update(fileB).digest("hex"),
+            },
+          ],
+        },
+        [fileA, fileB],
+      );
+      const targetConflict = makeTempDir("afdesk-enc-fail-conflict-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: conflictPath,
+          targetDir: targetConflict,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/path conflict/);
+      expect(readdirSync(targetConflict)).toEqual([]);
 
-    const standaloneSafety = applyPostRestoreSafetyState(
-      {
-        bots: [{ botId: "b1", policyEpoch: 2 }],
-        approvals: [],
-        tickets: [],
-        vaultUses: [],
-        routines: [{ routineId: "r1", status: "active" }],
-      },
-      { b1: 10 },
-    );
-    expect(standaloneSafety.bots[0]?.policyEpoch).toBe(11);
-    expect(standaloneSafety.routines[0]?.status).toBe("paused");
-    expect(readFileSync(join(afLedgerDir, "ledger.txt"), "utf8")).toBe("AF_ONLY_LEDGER");
+      const caseCollisionPath = join(outDir, "case-collision.afbk");
+      await buildCraftedEncryptedBundle(
+        caseCollisionPath,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: "bots/A.txt",
+              sizeBytes: fileA.length,
+              sha256: createHash("sha256").update(fileA).digest("hex"),
+            },
+            {
+              relativePath: "bots/a.txt",
+              sizeBytes: fileB.length,
+              sha256: createHash("sha256").update(fileB).digest("hex"),
+            },
+          ],
+        },
+        [fileA, fileB],
+      );
+      const targetCollision = makeTempDir("afdesk-enc-fail-case-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: caseCollisionPath,
+          targetDir: targetCollision,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/collision/);
+      expect(readdirSync(targetCollision)).toEqual([]);
+
+      const corruptDeskDbPayload = Buffer.from("NOT_A_VALID_SQLITE_FILE_PAYLOAD", "utf8");
+      const corruptDbPath = join(outDir, "corrupt-desk-db.afbk");
+      await buildCraftedEncryptedBundle(
+        corruptDbPath,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: "bots/a.txt",
+              sizeBytes: fileA.length,
+              sha256: createHash("sha256").update(fileA).digest("hex"),
+            },
+            {
+              relativePath: DESK_SQLITE_FILENAME,
+              sizeBytes: corruptDeskDbPayload.length,
+              sha256: createHash("sha256").update(corruptDeskDbPayload).digest("hex"),
+            },
+          ],
+        },
+        [fileA, corruptDeskDbPayload],
+      );
+      const targetCorruptDb = makeTempDir("afdesk-enc-fail-corruptdb-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: corruptDbPath,
+          targetDir: targetCorruptDb,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/not a valid SQLite database/);
+      expect(readdirSync(targetCorruptDb)).toEqual([]);
+
+      const cookieBundlePath = join(outDir, "disallowed-cookie.afbk");
+      await buildCraftedEncryptedBundle(
+        cookieBundlePath,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: "bots/chief/browser-profile/Cookies",
+              sizeBytes: fileA.length,
+              sha256: createHash("sha256").update(fileA).digest("hex"),
+            },
+          ],
+        },
+        [fileA],
+      );
+      const targetDisallowed = makeTempDir("afdesk-enc-fail-cookie-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: cookieBundlePath,
+          targetDir: targetDisallowed,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/Disallowed path/);
+      expect(readdirSync(targetDisallowed)).toEqual([]);
+
+      const standaloneSafety = applyPostRestoreSafetyState(
+        {
+          bots: [{ botId: "b1", policyEpoch: 2 }],
+          approvals: [],
+          tickets: [],
+          vaultUses: [],
+          routines: [{ routineId: "r1", status: "active" }],
+        },
+        { b1: 10 },
+      );
+      expect(standaloneSafety.bots[0]?.policyEpoch).toBe(11);
+      expect(standaloneSafety.routines[0]?.status).toBe("paused");
+      expect(readFileSync(join(afLedgerDir, "ledger.txt"), "utf8")).toBe("AF_ONLY_LEDGER");
+    } finally {
+      srcDb.close();
+    }
   });
 });

@@ -12,18 +12,22 @@ import {
   type FileHandle,
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readdir,
   realpath,
   rename,
-  rmdir,
+  rm,
   unlink,
 } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 export const ENCRYPTED_BACKUP_SCHEMA_ID = "agentflow.encrypted-backup/1" as const;
 export const BOT_RUNTIME_STATE_FILENAME = "bot-runtime-state.json" as const;
+export const DESK_SQLITE_FILENAME = "desk.db" as const;
+export const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
 export const DEFAULT_ENCRYPTED_CHUNK_BYTES = 1024 * 1024;
 export const MIN_ENCRYPTED_CHUNK_BYTES = 1024;
 export const MAX_ENCRYPTED_CHUNK_BYTES = 16 * 1024 * 1024;
@@ -31,6 +35,7 @@ export const MAX_ENCRYPTED_BACKUP_FILES = 4096;
 export const MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES = 128 * 1024 * 1024;
 
 const MAGIC_HEADER = Buffer.from("AFBK01\n", "utf8");
+const SQLITE_HEADER_MAGIC = Buffer.from("SQLite format 3\0", "utf8");
 const STREAM_READ_BYTES = 64 * 1024;
 const SCRYPT_N = 32_768;
 const SCRYPT_R = 8;
@@ -38,6 +43,45 @@ const SCRYPT_P = 1;
 const KEY_BYTES = 32;
 const BUNDLE_ID_BYTES = 8;
 const GCM_TAG_BYTES = 16;
+
+const ALLOWED_BACKUP_ROOT_FILES = new Set([
+  DESK_SQLITE_FILENAME,
+  BOT_RUNTIME_STATE_FILENAME,
+  "settings.json",
+  "config.json",
+]);
+
+const ALLOWED_BACKUP_ROOT_DIRS = new Set([
+  "bots",
+  "studios",
+  "recipes",
+  "deliverables",
+  "templates",
+  "workspaces",
+]);
+
+const FORBIDDEN_BACKUP_SEGMENTS = new Set([
+  ".agent-flow",
+  ".git",
+  "cookies",
+  "cookies-journal",
+  "login data",
+  "login data for account",
+  "web data",
+  "local storage",
+  "session storage",
+  "session_storage",
+  "indexeddb",
+  "service worker",
+  "cache",
+  "code cache",
+  "gpucache",
+  "partitions",
+  "chromium",
+  "browser-profile",
+  "browser-profiles",
+  "network",
+]);
 
 const WrappedKeySlotSchema = z
   .object({
@@ -265,7 +309,50 @@ export function isSafeEncryptedBackupRelPath(relativePath: string): boolean {
   return true;
 }
 
-function validateManifestPathsStrict(paths: readonly string[]): void {
+export function isAllowedBackupPath(relativePath: string, includeVault: boolean): boolean {
+  if (!isSafeEncryptedBackupRelPath(relativePath)) return false;
+  const segments = relativePath.split("/");
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (
+      FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
+      lower.endsWith("-wal") ||
+      lower.endsWith("-shm") ||
+      lower.endsWith("-journal")
+    ) {
+      return false;
+    }
+  }
+  const first = (segments[0] ?? "").toLowerCase();
+  if (segments.length === 1) {
+    return ALLOWED_BACKUP_ROOT_FILES.has(first);
+  }
+  if (ALLOWED_BACKUP_ROOT_DIRS.has(first)) return true;
+  if (includeVault && first === "vault") return true;
+  return false;
+}
+
+function isAllowedBackupDirectoryPrefix(relativeDir: string, includeVault: boolean): boolean {
+  if (!isSafeEncryptedBackupRelPath(relativeDir)) return false;
+  const segments = relativeDir.split("/");
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (
+      FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
+      lower.endsWith("-wal") ||
+      lower.endsWith("-shm") ||
+      lower.endsWith("-journal")
+    ) {
+      return false;
+    }
+  }
+  const first = (segments[0] ?? "").toLowerCase();
+  if (ALLOWED_BACKUP_ROOT_DIRS.has(first)) return true;
+  if (includeVault && first === "vault") return true;
+  return false;
+}
+
+function validateManifestPathsStrict(paths: readonly string[], includeVault: boolean): void {
   const exactSeen = new Set<string>();
   const foldedSeen = new Set<string>();
   const filePathSet = new Set<string>();
@@ -273,6 +360,9 @@ function validateManifestPathsStrict(paths: readonly string[]): void {
   for (const rel of paths) {
     if (!isSafeEncryptedBackupRelPath(rel)) {
       throw new Error(`Unsafe path in backup manifest: ${rel}`);
+    }
+    if (!isAllowedBackupPath(rel, includeVault)) {
+      throw new Error(`Disallowed path in backup manifest: ${rel}`);
     }
     if (exactSeen.has(rel)) {
       throw new Error(`Duplicate path in backup manifest: ${rel}`);
@@ -305,7 +395,8 @@ async function streamRegularFileNoFollow(
   absPath: string,
   onChunk: (slice: Buffer) => Promise<void> | void,
 ): Promise<void> {
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const flags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   const fh = await open(absPath, flags);
   try {
     const st = await fh.stat();
@@ -320,6 +411,32 @@ async function streamRegularFileNoFollow(
     }
   } finally {
     await fh.close();
+  }
+}
+
+async function isSqliteDatabaseFile(absPath: string): Promise<boolean> {
+  const flags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fh = await open(absPath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size < SQLITE_HEADER_MAGIC.length) return false;
+    const header = Buffer.alloc(SQLITE_HEADER_MAGIC.length);
+    const { bytesRead } = await fh.read(header, 0, SQLITE_HEADER_MAGIC.length, 0);
+    return bytesRead === SQLITE_HEADER_MAGIC.length && header.equals(SQLITE_HEADER_MAGIC);
+  } finally {
+    await fh.close();
+  }
+}
+
+function createSqliteOnlineSnapshot(sourceDbPath: string, snapshotPath: string): void {
+  const db = new DatabaseSync(sourceDbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const escapedTarget = snapshotPath.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escapedTarget}';`);
+  } finally {
+    db.close();
   }
 }
 
@@ -343,17 +460,26 @@ interface IndexedSourceFile {
 async function indexSourceFilesStreaming(
   rootDir: string,
   includeVault: boolean,
+  snapshotDir: string,
 ): Promise<IndexedSourceFile[]> {
   const realRoot = await realpath(rootDir);
   const collected: IndexedSourceFile[] = [];
   let totalPlaintext = 0;
+  let snapCounter = 0;
 
   const walk = async (relPrefix: string, absDir: string): Promise<void> => {
     const entries = await readdir(absDir);
     entries.sort(compareAscii);
     for (const name of entries) {
       const lower = name.toLowerCase();
-      if (lower === ".agent-flow" || lower === ".git") continue;
+      if (
+        FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
+        lower.endsWith("-wal") ||
+        lower.endsWith("-shm") ||
+        lower.endsWith("-journal")
+      ) {
+        continue;
+      }
       if (!includeVault && relPrefix === "" && lower === "vault") continue;
       const rel = relPrefix ? `${relPrefix}/${name}` : name;
       if (!isSafeEncryptedBackupRelPath(rel)) {
@@ -362,11 +488,19 @@ async function indexSourceFilesStreaming(
       const abs = join(absDir, name);
       const st = await lstat(abs);
       if (st.isSymbolicLink()) {
-        throw new Error(`Refusing to follow symbolic link during backup: ${rel}`);
+        if (
+          isAllowedBackupPath(rel, includeVault) ||
+          isAllowedBackupDirectoryPrefix(rel, includeVault)
+        ) {
+          throw new Error(`Refusing to follow symbolic link during backup: ${rel}`);
+        }
+        continue;
       }
       if (st.isDirectory()) {
+        if (!isAllowedBackupDirectoryPrefix(rel, includeVault)) continue;
         await walk(rel, abs);
       } else if (st.isFile()) {
+        if (!isAllowedBackupPath(rel, includeVault)) continue;
         if (collected.length >= MAX_ENCRYPTED_BACKUP_FILES) {
           throw new Error(`Backup source exceeds ${MAX_ENCRYPTED_BACKUP_FILES} files`);
         }
@@ -374,19 +508,34 @@ async function indexSourceFilesStreaming(
         if (!resolved.startsWith(`${realRoot}${sep}`)) {
           throw new Error(`File escaped backup source root: ${rel}`);
         }
-        const { sizeBytes, sha256 } = await hashFileStreaming(abs);
+        let readPath = abs;
+        const isDeskDb = rel.toLowerCase() === DESK_SQLITE_FILENAME;
+        const hasSqliteMagic = await isSqliteDatabaseFile(abs);
+        if (isDeskDb && !hasSqliteMagic) {
+          throw new Error(`Backup source ${DESK_SQLITE_FILENAME} is not a valid SQLite database`);
+        }
+        if (hasSqliteMagic) {
+          snapCounter += 1;
+          const snapPath = join(snapshotDir, `snap-${snapCounter}.sqlite`);
+          createSqliteOnlineSnapshot(abs, snapPath);
+          readPath = snapPath;
+        }
+        const { sizeBytes, sha256 } = await hashFileStreaming(readPath);
         totalPlaintext += sizeBytes;
         if (totalPlaintext > MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES) {
           throw new Error(`Backup plaintext exceeds ${MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES} bytes`);
         }
-        collected.push({ relativePath: rel, absPath: abs, sizeBytes, sha256 });
+        collected.push({ relativePath: rel, absPath: readPath, sizeBytes, sha256 });
       }
     }
   };
 
   await walk("", realRoot);
   collected.sort((a, b) => compareAscii(a.relativePath, b.relativePath));
-  validateManifestPathsStrict(collected.map((c) => c.relativePath));
+  validateManifestPathsStrict(
+    collected.map((c) => c.relativePath),
+    includeVault,
+  );
   return collected;
 }
 
@@ -607,6 +756,9 @@ class StreamingChunkDecryptReader {
   }
 
   async verifyEof(): Promise<void> {
+    if (this.currentOffset < this.currentChunk.length) {
+      throw new Error("Backup payload has unreferenced trailing plaintext bytes");
+    }
     while (this.nextChunkIndex < this.header.chunkCount) {
       await this.loadNextChunk();
       if (this.currentOffset < this.currentChunk.length) {
@@ -644,8 +796,10 @@ export interface CreateEncryptedBackupResult {
 export async function createEncryptedBackup(
   options: CreateEncryptedBackupOptions,
 ): Promise<CreateEncryptedBackupResult> {
-  if (options.passphrase.length < 8) {
-    throw new RangeError("Backup passphrase must be at least 8 characters");
+  if (options.passphrase.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+    throw new RangeError(
+      `Backup passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters`,
+    );
   }
   if (options.keychainKey && options.keychainKey.length !== KEY_BYTES) {
     throw new RangeError("keychainKey must be exactly 32 bytes");
@@ -667,114 +821,124 @@ export async function createEncryptedBackup(
     throw new Error("Backup output file already exists");
   }
 
-  const includeVault = options.includeVault === true;
-  const files = await indexSourceFilesStreaming(options.sourceDir, includeVault);
-  const manifest: InnerBackupManifest = InnerBackupManifestSchema.parse({
-    schema: 1,
-    files: files.map((f) => ({
-      relativePath: f.relativePath,
-      sizeBytes: f.sizeBytes,
-      sha256: f.sha256,
-    })),
-  });
-  const manifestBuf = Buffer.from(JSON.stringify(manifest), "utf8");
-  const manifestSha256 = sha256Hex(manifestBuf);
-  const plaintextBytes =
-    4 + manifestBuf.length + files.reduce((sum, item) => sum + item.sizeBytes, 0);
-  if (plaintextBytes > MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES) {
-    throw new Error(`Backup plaintext exceeds ${MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES} bytes`);
-  }
-
-  const bundleIdBuf = randomBytes(BUNDLE_ID_BYTES);
-  const bundleIdHex = bundleIdBuf.toString("hex");
-  const dek = randomBytes(KEY_BYTES);
-  const salt = randomBytes(16);
-  const passphraseKek = await deriveScryptKey(options.passphrase, salt);
-
-  const wrappedKeys: Array<z.infer<typeof WrappedKeySlotSchema>> = [
-    wrapDataKey(passphraseKek, dek, "passphrase", bundleIdHex),
-  ];
-  if (options.keychainKey) {
-    wrappedKeys.push(wrapDataKey(options.keychainKey, dek, "keychain", bundleIdHex));
-  }
-
-  const chunkCount = Math.max(1, Math.ceil(plaintextBytes / chunkSize));
-  const header: EncryptedBackupHeader = EncryptedBackupHeaderSchema.parse({
-    schema: ENCRYPTED_BACKUP_SCHEMA_ID,
-    bundleId: bundleIdHex,
-    chunkSizeBytes: chunkSize,
-    chunkCount,
-    plaintextBytes,
-    manifestSha256,
-    createdAt: (options.now ?? (() => new Date()))().toISOString(),
-    vaultIncluded: includeVault,
-    kdf: {
-      algorithm: "scrypt",
-      saltHex: salt.toString("hex"),
-      N: SCRYPT_N,
-      r: SCRYPT_R,
-      p: SCRYPT_P,
-    },
-    wrappedKeys,
-  });
-
-  const headerBuf = Buffer.from(JSON.stringify(header), "utf8");
-  const headerSha256Buf = sha256Buf(headerBuf);
-  const headerLenBuf = Buffer.alloc(4);
-  headerLenBuf.writeUInt32BE(headerBuf.length, 0);
-
   const outDir = dirname(resolvedOut);
   await mkdir(outDir, { recursive: true, mode: 0o700 });
-  const tmpPath = join(outDir, `.af-backup-${randomBytes(8).toString("hex")}.tmp`);
-  const flags =
-    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
-  const fh = await open(tmpPath, flags, 0o600);
-  let totalWritten = 0;
-  try {
-    await fh.writeFile(MAGIC_HEADER);
-    await fh.writeFile(headerLenBuf);
-    await fh.writeFile(headerBuf);
-    totalWritten += MAGIC_HEADER.length + headerLenBuf.length + headerBuf.length;
+  const snapshotDir = await mkdtemp(join(outDir, ".af-backup-snap-"));
+  await chmod(snapshotDir, 0o700).catch(() => undefined);
 
-    const encryptor = new StreamingChunkEncryptor({
-      fh,
-      dek,
-      bundleIdBuf,
-      headerSha256Buf,
-      chunkSize,
-      totalChunks: chunkCount,
+  try {
+    const includeVault = options.includeVault === true;
+    const files = await indexSourceFilesStreaming(options.sourceDir, includeVault, snapshotDir);
+    const manifest: InnerBackupManifest = InnerBackupManifestSchema.parse({
+      schema: 1,
+      files: files.map((f) => ({
+        relativePath: f.relativePath,
+        sizeBytes: f.sizeBytes,
+        sha256: f.sha256,
+      })),
     });
-    const manifestLenBuf = Buffer.alloc(4);
-    manifestLenBuf.writeUInt32BE(manifestBuf.length, 0);
-    await encryptor.feed(manifestLenBuf);
-    await encryptor.feed(manifestBuf);
-    for (const file of files) {
-      let streamedBytes = 0;
-      const rehash = createHash("sha256");
-      await streamRegularFileNoFollow(file.absPath, async (slice) => {
-        streamedBytes += slice.length;
-        if (streamedBytes > file.sizeBytes) {
-          throw new Error(`Source file grew during streaming backup: ${file.relativePath}`);
-        }
-        rehash.update(slice);
-        await encryptor.feed(slice);
-      });
-      if (streamedBytes !== file.sizeBytes || !safeTextEqual(rehash.digest("hex"), file.sha256)) {
-        throw new Error(`Source file modified during streaming backup: ${file.relativePath}`);
-      }
+    const manifestBuf = Buffer.from(JSON.stringify(manifest), "utf8");
+    const manifestSha256 = sha256Hex(manifestBuf);
+    const plaintextBytes =
+      4 + manifestBuf.length + files.reduce((sum, item) => sum + item.sizeBytes, 0);
+    if (plaintextBytes > MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES) {
+      throw new Error(`Backup plaintext exceeds ${MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES} bytes`);
     }
-    await encryptor.finish();
-    totalWritten += encryptor.bytesWritten;
-    await fh.sync();
-  } catch (error) {
-    await fh.close().catch(() => undefined);
-    await unlink(tmpPath).catch(() => undefined);
-    throw error;
+
+    const bundleIdBuf = randomBytes(BUNDLE_ID_BYTES);
+    const bundleIdHex = bundleIdBuf.toString("hex");
+    const dek = randomBytes(KEY_BYTES);
+    const salt = randomBytes(16);
+    const passphraseKek = await deriveScryptKey(options.passphrase, salt);
+
+    const wrappedKeys: Array<z.infer<typeof WrappedKeySlotSchema>> = [
+      wrapDataKey(passphraseKek, dek, "passphrase", bundleIdHex),
+    ];
+    if (options.keychainKey) {
+      wrappedKeys.push(wrapDataKey(options.keychainKey, dek, "keychain", bundleIdHex));
+    }
+
+    const chunkCount = Math.max(1, Math.ceil(plaintextBytes / chunkSize));
+    const header: EncryptedBackupHeader = EncryptedBackupHeaderSchema.parse({
+      schema: ENCRYPTED_BACKUP_SCHEMA_ID,
+      bundleId: bundleIdHex,
+      chunkSizeBytes: chunkSize,
+      chunkCount,
+      plaintextBytes,
+      manifestSha256,
+      createdAt: (options.now ?? (() => new Date()))().toISOString(),
+      vaultIncluded: includeVault,
+      kdf: {
+        algorithm: "scrypt",
+        saltHex: salt.toString("hex"),
+        N: SCRYPT_N,
+        r: SCRYPT_R,
+        p: SCRYPT_P,
+      },
+      wrappedKeys,
+    });
+
+    const headerBuf = Buffer.from(JSON.stringify(header), "utf8");
+    const headerSha256Buf = sha256Buf(headerBuf);
+    const headerLenBuf = Buffer.alloc(4);
+    headerLenBuf.writeUInt32BE(headerBuf.length, 0);
+
+    const tmpPath = join(outDir, `.af-backup-${randomBytes(8).toString("hex")}.tmp`);
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    const fh = await open(tmpPath, flags, 0o600);
+    let totalWritten = 0;
+    try {
+      await fh.writeFile(MAGIC_HEADER);
+      await fh.writeFile(headerLenBuf);
+      await fh.writeFile(headerBuf);
+      totalWritten += MAGIC_HEADER.length + headerLenBuf.length + headerBuf.length;
+
+      const encryptor = new StreamingChunkEncryptor({
+        fh,
+        dek,
+        bundleIdBuf,
+        headerSha256Buf,
+        chunkSize,
+        totalChunks: chunkCount,
+      });
+      const manifestLenBuf = Buffer.alloc(4);
+      manifestLenBuf.writeUInt32BE(manifestBuf.length, 0);
+      await encryptor.feed(manifestLenBuf);
+      await encryptor.feed(manifestBuf);
+      for (const file of files) {
+        let streamedBytes = 0;
+        const rehash = createHash("sha256");
+        await streamRegularFileNoFollow(file.absPath, async (slice) => {
+          streamedBytes += slice.length;
+          if (streamedBytes > file.sizeBytes) {
+            throw new Error(`Source file grew during streaming backup: ${file.relativePath}`);
+          }
+          rehash.update(slice);
+          await encryptor.feed(slice);
+        });
+        if (streamedBytes !== file.sizeBytes || !safeTextEqual(rehash.digest("hex"), file.sha256)) {
+          throw new Error(`Source file modified during streaming backup: ${file.relativePath}`);
+        }
+      }
+      await encryptor.finish();
+      totalWritten += encryptor.bytesWritten;
+      await fh.sync();
+    } catch (error) {
+      await fh.close().catch(() => undefined);
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
+    await fh.close();
+    await chmod(tmpPath, 0o600).catch(() => undefined);
+    await rename(tmpPath, resolvedOut);
+    return { header, manifest, bundleBytes: totalWritten };
+  } finally {
+    await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
   }
-  await fh.close();
-  await chmod(tmpPath, 0o600).catch(() => undefined);
-  await rename(tmpPath, resolvedOut);
-  return { header, manifest, bundleBytes: totalWritten };
 }
 
 export function applyPostRestoreSafetyState(
@@ -829,6 +993,301 @@ async function ensureNoSymlinkAncestors(
   }
 }
 
+export interface SqliteRestoreSanitizationReport {
+  sanitizedDeskDb: boolean;
+  bumpedBotEpochs: Record<string, number>;
+  voidedApprovals: number;
+  voidedTickets: number;
+  uncertainVaultUses: number;
+  pausedRoutines: number;
+}
+
+function listSqliteTables(db: DatabaseSync): Set<string> {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+    name: string;
+  }>;
+  return new Set(rows.map((row) => row.name));
+}
+
+function listSqliteColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
+
+function assertQuickCheckOk(db: DatabaseSync): void {
+  const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
+  if (rows.length !== 1 || Object.values(rows[0] ?? {})[0] !== "ok") {
+    throw new Error("Restored desk.db failed SQLite PRAGMA quick_check");
+  }
+}
+
+async function sanitizeAndVerifyRestoredDeskDb(
+  stagedDeskDbPath: string,
+  livePolicyEpochs: Readonly<Record<string, number>>,
+): Promise<SqliteRestoreSanitizationReport> {
+  const isSqlite = await isSqliteDatabaseFile(stagedDeskDbPath);
+  if (!isSqlite) {
+    throw new Error("Restored desk.db is not a valid SQLite database");
+  }
+
+  const expectedMinBotEpochs = new Map<string, number>();
+  const expectedMinTicketBotEpochs = new Map<string, number>();
+  const bumpedBotEpochs: Record<string, number> = {};
+  let voidedApprovals = 0;
+  let voidedTickets = 0;
+  let uncertainVaultUses = 0;
+  let pausedRoutines = 0;
+
+  const db = new DatabaseSync(stagedDeskDbPath);
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA journal_mode = DELETE;");
+    assertQuickCheckOk(db);
+
+    const tables = listSqliteTables(db);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (tables.has("bots")) {
+        const botCols = listSqliteColumns(db, "bots");
+        if (botCols.has("bot_id") && botCols.has("policy_epoch")) {
+          const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
+            bot_id: string;
+            policy_epoch: number;
+          }>;
+          const updateBot = db.prepare("UPDATE bots SET policy_epoch = ? WHERE bot_id = ?");
+          for (const row of rows) {
+            const liveEpoch = livePolicyEpochs[row.bot_id] ?? 0;
+            const nextEpoch = Math.max(Number(row.policy_epoch), liveEpoch) + 1;
+            updateBot.run(nextEpoch, row.bot_id);
+            expectedMinBotEpochs.set(row.bot_id, nextEpoch);
+            bumpedBotEpochs[row.bot_id] = Math.max(bumpedBotEpochs[row.bot_id] ?? 0, nextEpoch);
+          }
+        }
+      }
+
+      if (tables.has("action_ticket_bot_epochs")) {
+        const rows = db
+          .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
+          .all() as Array<{ bot_id: string; policy_epoch: number }>;
+        const updateEpoch = db.prepare(
+          "UPDATE action_ticket_bot_epochs SET policy_epoch = ? WHERE bot_id = ?",
+        );
+        for (const row of rows) {
+          const liveEpoch = livePolicyEpochs[row.bot_id] ?? 0;
+          const nextEpoch = Math.max(Number(row.policy_epoch), liveEpoch) + 1;
+          updateEpoch.run(nextEpoch, row.bot_id);
+          expectedMinTicketBotEpochs.set(row.bot_id, nextEpoch);
+          bumpedBotEpochs[row.bot_id] = Math.max(bumpedBotEpochs[row.bot_id] ?? 0, nextEpoch);
+        }
+      }
+
+      if (tables.has("bot_approvals")) {
+        const res = db
+          .prepare(
+            "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+          )
+          .run();
+        voidedApprovals += Number(res.changes);
+      }
+
+      if (tables.has("action_ticket_approvals")) {
+        const res = db
+          .prepare("UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'")
+          .run();
+        voidedApprovals += Number(res.changes);
+      }
+
+      if (tables.has("action_tickets")) {
+        const res = db
+          .prepare("UPDATE action_tickets SET status = 'void' WHERE status = 'pending'")
+          .run();
+        voidedTickets += Number(res.changes);
+      }
+
+      for (const useTable of ["vault_uses", "credential_uses"] as const) {
+        if (tables.has(useTable)) {
+          const res = db
+            .prepare(
+              `UPDATE "${useTable}" SET status = 'uncertain' WHERE status IN ('pending', 'claimed')`,
+            )
+            .run();
+          uncertainVaultUses += Number(res.changes);
+        }
+      }
+
+      for (const routineTable of ["bot_routines", "routines", "automations"] as const) {
+        if (!tables.has(routineTable)) continue;
+        const cols = listSqliteColumns(db, routineTable);
+        if (cols.has("status")) {
+          const res = db
+            .prepare(`UPDATE "${routineTable}" SET status = 'paused' WHERE status != 'paused'`)
+            .run();
+          pausedRoutines += Number(res.changes);
+        }
+        if (cols.has("enabled")) {
+          const res = db
+            .prepare(`UPDATE "${routineTable}" SET enabled = 0 WHERE enabled != 0`)
+            .run();
+          pausedRoutines += Number(res.changes);
+        }
+      }
+
+      if (tables.has("desk_flags")) {
+        const flagCols = listSqliteColumns(db, "desk_flags");
+        if (flagCols.has("key") && flagCols.has("value") && flagCols.has("updated_at")) {
+          db.prepare(
+            `INSERT INTO desk_flags (key, value, updated_at)
+             VALUES ('post_restore_sanitized', '1', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          ).run(Date.now());
+        }
+      }
+
+      db.exec("COMMIT");
+    } catch (txErr) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        undefined;
+      }
+      throw txErr;
+    }
+  } finally {
+    db.close();
+  }
+
+  await unlink(`${stagedDeskDbPath}-wal`).catch(() => undefined);
+  await unlink(`${stagedDeskDbPath}-shm`).catch(() => undefined);
+  await unlink(`${stagedDeskDbPath}-journal`).catch(() => undefined);
+
+  const verifyDb = new DatabaseSync(stagedDeskDbPath, { readOnly: true });
+  try {
+    verifyDb.exec("PRAGMA busy_timeout = 5000;");
+    assertQuickCheckOk(verifyDb);
+    const tables = listSqliteTables(verifyDb);
+
+    if (tables.has("bots") && expectedMinBotEpochs.size > 0) {
+      const rows = verifyDb.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
+        bot_id: string;
+        policy_epoch: number;
+      }>;
+      for (const row of rows) {
+        const minExpected = expectedMinBotEpochs.get(row.bot_id);
+        if (minExpected !== undefined && Number(row.policy_epoch) < minExpected) {
+          throw new Error(
+            `Post-restore verification failed: bots.policy_epoch not bumped for ${row.bot_id}`,
+          );
+        }
+      }
+    }
+
+    if (tables.has("action_ticket_bot_epochs") && expectedMinTicketBotEpochs.size > 0) {
+      const rows = verifyDb
+        .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
+        .all() as Array<{ bot_id: string; policy_epoch: number }>;
+      for (const row of rows) {
+        const minExpected = expectedMinTicketBotEpochs.get(row.bot_id);
+        if (minExpected !== undefined && Number(row.policy_epoch) < minExpected) {
+          throw new Error(
+            `Post-restore verification failed: action_ticket_bot_epochs not bumped for ${row.bot_id}`,
+          );
+        }
+      }
+    }
+
+    if (tables.has("bot_approvals")) {
+      const openCount = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_approvals WHERE status IN ('pending', 'approved')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error("Post-restore verification failed: open bot_approvals remain");
+      }
+    }
+
+    if (tables.has("action_ticket_approvals")) {
+      const openCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM action_ticket_approvals WHERE status = 'pending'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error("Post-restore verification failed: open action_ticket_approvals remain");
+      }
+    }
+
+    if (tables.has("action_tickets")) {
+      const openCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM action_tickets WHERE status = 'pending'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error("Post-restore verification failed: open action_tickets remain");
+      }
+    }
+
+    for (const useTable of ["vault_uses", "credential_uses"] as const) {
+      if (tables.has(useTable)) {
+        const openCount = (
+          verifyDb
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM "${useTable}" WHERE status IN ('pending', 'claimed')`,
+            )
+            .get() as { cnt: number }
+        ).cnt;
+        if (openCount !== 0) {
+          throw new Error(`Post-restore verification failed: in-flight ${useTable} remain`);
+        }
+      }
+    }
+
+    for (const routineTable of ["bot_routines", "routines", "automations"] as const) {
+      if (!tables.has(routineTable)) continue;
+      const cols = listSqliteColumns(verifyDb, routineTable);
+      if (cols.has("status")) {
+        const activeCount = (
+          verifyDb
+            .prepare(`SELECT COUNT(*) AS cnt FROM "${routineTable}" WHERE status != 'paused'`)
+            .get() as { cnt: number }
+        ).cnt;
+        if (activeCount !== 0) {
+          throw new Error(
+            `Post-restore verification failed: unpaused rows remain in ${routineTable}`,
+          );
+        }
+      }
+      if (cols.has("enabled")) {
+        const enabledCount = (
+          verifyDb
+            .prepare(`SELECT COUNT(*) AS cnt FROM "${routineTable}" WHERE enabled != 0`)
+            .get() as { cnt: number }
+        ).cnt;
+        if (enabledCount !== 0) {
+          throw new Error(
+            `Post-restore verification failed: enabled rows remain in ${routineTable}`,
+          );
+        }
+      }
+    }
+  } finally {
+    verifyDb.close();
+  }
+
+  return {
+    sanitizedDeskDb: true,
+    bumpedBotEpochs,
+    voidedApprovals,
+    voidedTickets,
+    uncertainVaultUses,
+    pausedRoutines,
+  };
+}
+
 export interface RestoreEncryptedBackupOptions {
   bundleFilePath: string;
   targetDir: string;
@@ -843,6 +1302,7 @@ export interface RestoreEncryptedBackupResult {
   manifest: InnerBackupManifest;
   restoredFileCount: number;
   postRestoreState?: RestoreSafetySnapshot;
+  sqliteSanitization?: SqliteRestoreSanitizationReport;
 }
 
 export async function restoreEncryptedBackup(
@@ -952,7 +1412,10 @@ export async function restoreEncryptedBackup(
       throw new Error(`Invalid inner backup manifest: ${z.prettifyError(parsedManifest.error)}`);
     }
     const manifest = parsedManifest.data;
-    validateManifestPathsStrict(manifest.files.map((f) => f.relativePath));
+    validateManifestPathsStrict(
+      manifest.files.map((f) => f.relativePath),
+      header.vaultIncluded,
+    );
 
     let verifiedRuntimeState: RestoreSafetySnapshot | undefined;
     for (const entry of manifest.files) {
@@ -994,20 +1457,20 @@ export async function restoreEncryptedBackup(
     });
     await writeReader.readExactBytes(4 + manifestLen);
 
-    const recheckTarget = await readdir(realTarget);
-    if (recheckTarget.length > 0) {
-      throw new Error("Refusing to restore into non-empty target directory");
-    }
+    const stageDir = await mkdtemp(join(dirname(realTarget), ".af-restore-stage-"));
+    await chmod(stageDir, 0o700).catch(() => undefined);
+    const realStageDir = await realpath(stageDir);
 
-    const writtenEntries: string[] = [];
-    const createdDirs: string[] = [];
+    let sqliteSanitization: SqliteRestoreSanitizationReport | undefined;
     try {
+      const stageCreatedDirs: string[] = [];
+      let stagedDeskDbPath: string | null = null;
       for (const entry of manifest.files) {
         const relDir = dirname(entry.relativePath);
-        await ensureNoSymlinkAncestors(realTarget, relDir, createdDirs);
-        const destPath = resolve(realTarget, entry.relativePath);
-        if (!destPath.startsWith(`${realTarget}${sep}`)) {
-          throw new Error(`Restore path escaped target root: ${entry.relativePath}`);
+        await ensureNoSymlinkAncestors(realStageDir, relDir, stageCreatedDirs);
+        const destPath = resolve(realStageDir, entry.relativePath);
+        if (!destPath.startsWith(`${realStageDir}${sep}`)) {
+          throw new Error(`Restore path escaped staging root: ${entry.relativePath}`);
         }
         const writeFlags =
           fsConstants.O_WRONLY |
@@ -1015,7 +1478,6 @@ export async function restoreEncryptedBackup(
           fsConstants.O_EXCL |
           (fsConstants.O_NOFOLLOW ?? 0);
         const outFh = await open(destPath, writeFlags, 0o600);
-        writtenEntries.push(destPath);
         try {
           if (entry.relativePath === BOT_RUNTIME_STATE_FILENAME && verifiedRuntimeState) {
             await writeReader.pipeExactBytes(entry.sizeBytes, () => undefined);
@@ -1031,16 +1493,41 @@ export async function restoreEncryptedBackup(
         } finally {
           await outFh.close();
         }
+        if (entry.relativePath.toLowerCase() === DESK_SQLITE_FILENAME) {
+          stagedDeskDbPath = destPath;
+        }
       }
       await writeReader.verifyEof();
-    } catch (writeError) {
-      for (const written of writtenEntries.reverse()) {
-        await unlink(written).catch(() => undefined);
+
+      if (stagedDeskDbPath) {
+        sqliteSanitization = await sanitizeAndVerifyRestoredDeskDb(
+          stagedDeskDbPath,
+          options.livePolicyEpochs ?? {},
+        );
       }
-      for (const dirPath of createdDirs.reverse()) {
-        await rmdir(dirPath).catch(() => undefined);
+
+      const recheckTarget = await readdir(realTarget);
+      if (recheckTarget.length > 0) {
+        throw new Error("Refusing to restore into non-empty target directory");
       }
-      throw writeError;
+
+      const topEntries = await readdir(realStageDir);
+      const movedTargets: string[] = [];
+      try {
+        for (const name of topEntries) {
+          const fromPath = join(realStageDir, name);
+          const toPath = join(realTarget, name);
+          await rename(fromPath, toPath);
+          movedTargets.push(toPath);
+        }
+      } catch (moveError) {
+        for (const moved of movedTargets.reverse()) {
+          await rm(moved, { recursive: true, force: true }).catch(() => undefined);
+        }
+        throw moveError;
+      }
+    } finally {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     }
 
     const finalSafetyState =
@@ -1054,6 +1541,7 @@ export async function restoreEncryptedBackup(
       manifest,
       restoredFileCount: manifest.files.length,
       ...(finalSafetyState ? { postRestoreState: finalSafetyState } : {}),
+      ...(sqliteSanitization ? { sqliteSanitization } : {}),
     };
   } finally {
     await bundleFh.close();
