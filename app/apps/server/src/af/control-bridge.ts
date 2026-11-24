@@ -42,7 +42,10 @@ import {
 
 const ACTION_TOKEN_BYTES = 24;
 const DEFAULT_TOKEN_TTL_MS = 5 * 60 * 1000;
+const MIN_TOKEN_TTL_MS = 1;
+const MAX_TOKEN_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_TOKENS = 1024;
+const MAX_ALLOWED_TOKENS = 10_000;
 const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 export const BridgeActionTokenSchema = z.string().regex(OPAQUE_TOKEN_RE);
@@ -249,7 +252,7 @@ export function isBoardRunComplete(
   row: Pick<AfBoardRunRow, "desired" | "card_state"> | null | undefined,
 ): boolean {
   if (!row) return false;
-  return row.desired === "done" || row.card_state === "DONE";
+  return row.desired === "done";
 }
 
 export function evaluateBoardRunCompletion(
@@ -351,6 +354,24 @@ function resolveLiveActionMatch(
   return null;
 }
 
+function clampTokenTtlMs(ttlMs: number | undefined): number {
+  if (ttlMs === undefined || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+    return DEFAULT_TOKEN_TTL_MS;
+  }
+  return Math.min(MAX_TOKEN_TTL_MS, Math.max(MIN_TOKEN_TTL_MS, Math.trunc(ttlMs)));
+}
+
+function clampMaxTokens(maxTokens: number | undefined): number {
+  if (maxTokens === undefined || !Number.isFinite(maxTokens) || maxTokens < 1) {
+    return DEFAULT_MAX_TOKENS;
+  }
+  return Math.min(MAX_ALLOWED_TOKENS, Math.max(1, Math.trunc(maxTokens)));
+}
+
+function isTokenExpired(record: Pick<ActionTokenRecord, "expiresAt">, nowMs: number): boolean {
+  return !Number.isFinite(nowMs) || !Number.isFinite(record.expiresAt) || nowMs >= record.expiresAt;
+}
+
 export class AfControlBridge {
   private readonly invoker: AfInvokerLike;
   private readonly resolveProjectCwd: (projectId: string) => string | Promise<string>;
@@ -368,8 +389,8 @@ export class AfControlBridge {
     this.getHostId = options.getHostId;
     this.homeDir = options.homeDir;
     this.flags = options.flags ?? DEFAULT_AFDESK_FLAGS;
-    this.tokenTtlMs = options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS;
-    this.maxTokens = options.maxTokens ?? DEFAULT_MAX_TOKENS;
+    this.tokenTtlMs = clampTokenTtlMs(options.tokenTtlMs);
+    this.maxTokens = clampMaxTokens(options.maxTokens);
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -385,7 +406,7 @@ export class AfControlBridge {
 
   private pruneTokens(nowMs: number): void {
     for (const [hash, record] of this.tokens) {
-      if (record.expiresAt <= nowMs) {
+      if (isTokenExpired(record, nowMs)) {
         this.tokens.delete(hash);
       }
     }
@@ -622,7 +643,7 @@ export class AfControlBridge {
         "action_token_scope_mismatch",
       );
     }
-    if (this.now() > record.expiresAt) {
+    if (isTokenExpired(record, this.now())) {
       this.tokens.delete(tokenHash);
       throw conflict("Action token has expired", "action_token_expired");
     }

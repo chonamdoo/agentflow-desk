@@ -191,4 +191,33 @@ describe("P3-1 diff comment formatter & 3-way conflict-free merge (B12c)", () =>
     expect(tie.conflicts).toHaveLength(1);
     expect(tie.merged[0]?.body).toBe("v1-server");
   });
+
+  it("reports exact differing fields on add_add conflicts and orders ISO-8601 timestamps across timezone offsets", () => {
+    const currentAdd = makeComment({
+      id: "c-dup",
+      body: "Same text",
+      anchor: { kind: "line", startLine: 10 },
+      author: "desktop",
+      resolved: false,
+      updatedAt: "2026-11-24T19:00:00+09:00",
+    });
+    const requestedAdd = makeComment({
+      id: "c-dup",
+      body: "Same text",
+      anchor: { kind: "line", startLine: 25 },
+      author: "mobile",
+      resolved: true,
+      updatedAt: "2026-11-24T10:05:00.000Z",
+    });
+
+    const addConflict = mergeDiffCommentMutation([], [currentAdd], [requestedAdd]);
+    expect(addConflict.conflicts).toHaveLength(1);
+    expect(addConflict.conflicts[0]).toMatchObject({
+      id: "c-dup",
+      kind: "add_add",
+      fields: ["anchor", "resolved", "author"],
+    });
+    expect(addConflict.merged[0]?.updatedAt).toBe("2026-11-24T10:05:00.000Z");
+    expect(addConflict.merged[0]?.author).toBe("mobile");
+  });
 });

@@ -369,11 +369,13 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
     expect(writeCalls).toHaveLength(0);
   });
 
-  it("treats af status --board run.done/DONE as the sole completion authority and ignores bot/LLM self-reports (B2)", async () => {
+  it("treats af status --board desired === 'done' as the sole completion authority and ignores bot/LLM self-reports (B2)", async () => {
     const liveBoard = makeBoard([
       makeRunRow({ run: "run-live", desired: "live", card_state: "IN_PROGRESS" }),
-      makeRunRow({ run: "run-done-desired", desired: "done", card_state: "REVIEW" }),
-      makeRunRow({ run: "run-done-card", desired: "unknown", card_state: "DONE" }),
+      makeRunRow({ run: "run-ready", desired: "done", card_state: "READY_TO_MERGE" }),
+      makeRunRow({ run: "run-pr-open", desired: "done", card_state: "PR_OPEN" }),
+      makeRunRow({ run: "run-merged", desired: "done", card_state: "MERGED" }),
+      makeRunRow({ run: "run-unknown-done-card", desired: "unknown", card_state: "DONE" }),
       makeRunRow({ run: "run-aborted", desired: "aborted", card_state: "ABORTED" }),
     ]);
 
@@ -388,6 +390,17 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
       authority: "af_status_board",
       desired: "live",
       cardState: "IN_PROGRESS",
+      ignoredExternalClaim: true,
+    });
+
+    const spoofedCardState = evaluateBoardRunCompletion(liveBoard, "run-unknown-done-card", {
+      claimedComplete: true,
+    });
+    expect(spoofedCardState).toEqual({
+      complete: false,
+      authority: "af_status_board",
+      desired: "unknown",
+      cardState: "DONE",
       ignoredExternalClaim: true,
     });
 
@@ -406,13 +419,13 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
 
     expect(isBoardRunComplete(liveBoard.runs[1])).toBe(true);
     expect(isBoardRunComplete(liveBoard.runs[2])).toBe(true);
-    expect(
-      evaluateBoardRunCompletion(liveBoard, "run-done-desired", { claimedComplete: true }),
-    ).toEqual({
+    expect(isBoardRunComplete(liveBoard.runs[3])).toBe(true);
+    expect(isBoardRunComplete(liveBoard.runs[4])).toBe(false);
+    expect(evaluateBoardRunCompletion(liveBoard, "run-ready", { claimedComplete: true })).toEqual({
       complete: true,
       authority: "af_status_board",
       desired: "done",
-      cardState: "REVIEW",
+      cardState: "READY_TO_MERGE",
       ignoredExternalClaim: false,
     });
 
@@ -422,10 +435,60 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
     const completeMap = Object.fromEntries(status.runs.map((r) => [r.run, r.complete]));
     expect(completeMap).toEqual({
       "run-live": false,
-      "run-done-desired": true,
-      "run-done-card": true,
+      "run-ready": true,
+      "run-pr-open": true,
+      "run-merged": true,
+      "run-unknown-done-card": false,
       "run-aborted": false,
     });
+  });
+
+  it("clamps non-finite tokenTtlMs/maxTokens and fails closed on expiry boundary or NaN clock", async () => {
+    let nowMs = 5_000;
+    const board = makeBoard([
+      makeRunRow({
+        run: "run-ttl",
+        actions: [{ op: "approve", label: "Approve", argv: ["approve", "--run", "run-ttl"] }],
+      }),
+    ]);
+    const writeCalls: AfCall[] = [];
+    const bridge = new AfControlBridge({
+      invoker: async (call) => {
+        if (call.kind === "read") return okResult(JSON.stringify(board));
+        writeCalls.push(call);
+        return okResult("ok");
+      },
+      resolveProjectCwd: () => "/tmp/projects/demo",
+      getHostId: async () => "host-alpha",
+      flags: resolveAfdeskFlags({ remoteAccess: true }),
+      tokenTtlMs: Number.NaN,
+      maxTokens: Number.POSITIVE_INFINITY,
+      now: () => nowMs,
+    });
+
+    const status = await bridge.execute({ op: "status", project: "demo" });
+    if (status.op !== "status") throw new Error("expected status");
+    const offered = status.runs[0]?.actions[0];
+    if (!offered) throw new Error("expected offered action");
+    expect(Number.isFinite(offered.expiresAt)).toBe(true);
+    expect(offered.expiresAt).toBe(5_000 + 5 * 60 * 1000);
+
+    nowMs = offered.expiresAt;
+    await expect(
+      bridge.execute({ op: "act", project: "demo", action_id: offered.action_id }),
+    ).rejects.toMatchObject({ status: 409, code: "action_token_expired" });
+
+    nowMs = 10_000;
+    const status2 = await bridge.execute({ op: "status", project: "demo" });
+    if (status2.op !== "status") throw new Error("expected status");
+    const token2 = status2.runs[0]?.actions[0]?.action_id;
+    if (!token2) throw new Error("expected token2");
+
+    nowMs = Number.NaN;
+    await expect(
+      bridge.execute({ op: "act", project: "demo", action_id: token2 }),
+    ).rejects.toMatchObject({ status: 409, code: "action_token_expired" });
+    expect(writeCalls).toHaveLength(0);
   });
 
   it("fails closed when af status --board returns malformed JSON or non-zero exit", async () => {

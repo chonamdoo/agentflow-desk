@@ -68,6 +68,12 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
       expect(checked.ok, `expected rejection for ${JSON.stringify(args)}`).toBe(false);
       expect(() => assertValidExtraAgentArgs(args)).toThrow(ServiceError);
     }
+
+    const malformedValue = validateExtraAgentArgs(["--model", 42 as unknown as string]);
+    expect(malformedValue.ok).toBe(false);
+    expect(() => assertValidExtraAgentArgs(["--model", null as unknown as string])).toThrow(
+      ServiceError,
+    );
   });
 
   it("gates LLM launch on precheck exit-0 and skips launch on non-zero exit or timeout", async () => {
@@ -150,6 +156,16 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(truncated.shouldRun).toBe(true);
     expect(truncated.truncated).toBe(true);
     expect(truncated.stdout.length).toBeLessThanOrEqual(256);
+
+    const nanOutputBound = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('ok')"],
+      cwd: process.cwd(),
+      maxOutputBytes: Number.NaN,
+    });
+    expect(nanOutputBound.shouldRun).toBe(true);
+    expect(nanOutputBound.truncated).toBe(false);
+    expect(nanOutputBound.stdout).toBe("ok");
   });
 });
 

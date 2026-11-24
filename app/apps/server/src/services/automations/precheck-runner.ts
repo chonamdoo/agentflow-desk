@@ -9,6 +9,8 @@ const DEFAULT_PRECHECK_TIMEOUT_MS = 15_000;
 const MIN_PRECHECK_TIMEOUT_MS = 100;
 const MAX_PRECHECK_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
+const MIN_MAX_OUTPUT_BYTES = 256;
+const MAX_ALLOWED_OUTPUT_BYTES = 4 * 1024 * 1024;
 const KILL_GRACE_MS = 1_500;
 
 export type ExtraAgentArgsValidation =
@@ -103,11 +105,11 @@ export function validateExtraAgentArgs(args: readonly string[]): ExtraAgentArgsV
       value = token.slice(eqIndex + 1);
     } else {
       const next = args[i + 1];
-      if (next === undefined) {
+      if (typeof next !== "string") {
         return {
           ok: false,
           rejectedArg: token,
-          reason: `${flag} requires a value`,
+          reason: `${flag} requires a string value`,
         };
       }
       value = next;
@@ -143,6 +145,16 @@ function clampTimeoutMs(timeoutMs: number | undefined): number {
   return Math.min(
     MAX_PRECHECK_TIMEOUT_MS,
     Math.max(MIN_PRECHECK_TIMEOUT_MS, Math.trunc(timeoutMs)),
+  );
+}
+
+function clampMaxOutputBytes(maxOutputBytes: number | undefined): number {
+  if (maxOutputBytes === undefined || !Number.isFinite(maxOutputBytes)) {
+    return DEFAULT_MAX_OUTPUT_BYTES;
+  }
+  return Math.min(
+    MAX_ALLOWED_OUTPUT_BYTES,
+    Math.max(MIN_MAX_OUTPUT_BYTES, Math.trunc(maxOutputBytes)),
   );
 }
 
@@ -213,7 +225,7 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
   }
 
   const timeoutMs = clampTimeoutMs(spec.timeoutMs);
-  const maxOutputBytes = Math.max(256, Math.trunc(spec.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES));
+  const maxOutputBytes = clampMaxOutputBytes(spec.maxOutputBytes);
 
   return new Promise<PrecheckResult>((resolve) => {
     const child = spawn(spec.command, [...args], {

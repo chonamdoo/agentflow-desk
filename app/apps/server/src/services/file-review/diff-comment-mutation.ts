@@ -56,12 +56,32 @@ function commentsContentEqual(a: DiffComment, b: DiffComment): boolean {
   );
 }
 
+function compareTimestamps(a: string, b: string): number {
+  const parsedA = Date.parse(a);
+  const parsedB = Date.parse(b);
+  if (Number.isFinite(parsedA) && Number.isFinite(parsedB) && parsedA !== parsedB) {
+    return parsedA < parsedB ? -1 : 1;
+  }
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
 function preferRequested(current: DiffComment, requested: DiffComment): boolean {
-  return requested.updatedAt > current.updatedAt;
+  return compareTimestamps(requested.updatedAt, current.updatedAt) > 0;
 }
 
 function latestTimestamp(a: string, b: string): string {
-  return b > a ? b : a;
+  return compareTimestamps(b, a) > 0 ? b : a;
+}
+
+function diffCommentFields(a: DiffComment, b: DiffComment): string[] {
+  const fields: string[] = [];
+  if (a.filePath !== b.filePath) fields.push("filePath");
+  if (!anchorsEqual(a.anchor, b.anchor)) fields.push("anchor");
+  if (a.body !== b.body) fields.push("body");
+  if ((a.resolved ?? false) !== (b.resolved ?? false)) fields.push("resolved");
+  if (a.author !== b.author) fields.push("author");
+  return fields;
 }
 
 function mergeThreeWayComment(
@@ -165,11 +185,12 @@ export function mergeDiffCommentMutation(
         merged.push({ ...c, updatedAt: latestTimestamp(c.updatedAt, r.updatedAt) });
       } else {
         const winner = preferRequested(c, r) ? r : c;
+        const fields = diffCommentFields(c, r);
         merged.push(winner);
         conflicts.push({
           id,
           kind: "add_add",
-          fields: ["body"],
+          fields,
           current: c,
           requested: r,
           resolvedTo: winner,
