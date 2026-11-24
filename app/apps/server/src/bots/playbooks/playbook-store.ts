@@ -104,6 +104,9 @@ export class PlaybookStore {
   }): PlaybookRecord {
     return runInImmediateSavepoint(this.db, "pb_save", () => {
       const existing = this.getPlaybook(input.playbookId);
+      if (existing && existing.botId !== input.botId) {
+        throw new Error("E_PLAYBOOK_BOT_MISMATCH");
+      }
       const revision = existing ? existing.revision + 1 : 1;
       const playbookSha256 = computePlaybookSha256(
         input.name,
@@ -220,6 +223,7 @@ export class PlaybookStore {
 
   approveRevision(input: {
     readonly playbookId: string;
+    readonly botId: string;
     readonly revision: number;
     readonly approvalId: string;
     readonly nowMs: number;
@@ -231,6 +235,9 @@ export class PlaybookStore {
       const existing = this.getPlaybook(input.playbookId);
       if (!existing) {
         throw new Error("E_PLAYBOOK_NOT_FOUND");
+      }
+      if (existing.botId !== input.botId) {
+        throw new Error("E_PLAYBOOK_BOT_MISMATCH");
       }
       if (existing.revision !== input.revision) {
         throw new Error("E_PLAYBOOK_REVISION_MISMATCH");
@@ -246,11 +253,12 @@ export class PlaybookStore {
                approval_id = ?,
                updated_at = ?
            WHERE playbook_id = ?
+             AND bot_id = ?
              AND revision = ?
              AND last_dry_run_status = 'passed'
              AND dry_run_revision = revision`,
         )
-        .run(input.approvalId, input.nowMs, input.playbookId, input.revision);
+        .run(input.approvalId, input.nowMs, input.playbookId, input.botId, input.revision);
 
       if (res.changes !== 1) {
         throw new Error("E_PLAYBOOK_APPROVAL_FAILED");

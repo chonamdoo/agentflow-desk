@@ -15,6 +15,8 @@ export function ensureWorkflowSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS workflow_runs (
       workflow_run_id TEXT PRIMARY KEY CHECK (length(trim(workflow_run_id)) > 0),
       workflow_id TEXT NOT NULL CHECK (length(trim(workflow_id)) > 0),
+      definition_version INTEGER NOT NULL DEFAULT 1 CHECK (definition_version >= 1),
+      definition_sha256 TEXT NOT NULL CHECK (length(definition_sha256) = 64 AND definition_sha256 NOT GLOB '*[^0-9a-f]*'),
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       status TEXT NOT NULL CHECK (status IN ('PENDING','RUNNING','WAITING_HANDOFF','SUCCEEDED','FAILED','CANCELLED','NEEDS_YOU')),
       step_count INTEGER NOT NULL CHECK (step_count >= 1),
@@ -67,6 +69,8 @@ export function ensureWorkflowSchema(db: DatabaseSync): void {
 interface RawWorkflowRunRow {
   workflow_run_id: string;
   workflow_id: string;
+  definition_version: number;
+  definition_sha256: string;
   bot_id: string;
   status: WorkflowRunStatus;
   step_count: number;
@@ -102,6 +106,8 @@ function mapRunRow(row: RawWorkflowRunRow): WorkflowRunRecord {
   return {
     workflowRunId: row.workflow_run_id,
     workflowId: row.workflow_id,
+    definitionVersion: row.definition_version,
+    definitionSha256: row.definition_sha256,
     botId: row.bot_id,
     status: row.status,
     stepCount: row.step_count,
@@ -156,6 +162,8 @@ export class WorkflowStore {
   createRun(input: {
     readonly workflowRunId: string;
     readonly workflowId: string;
+    readonly definitionVersion: number;
+    readonly definitionSha256: string;
     readonly botId: string;
     readonly stepCount: number;
     readonly initialState: Record<string, unknown>;
@@ -171,14 +179,16 @@ export class WorkflowStore {
       this.db
         .prepare(
           `INSERT INTO workflow_runs (
-            workflow_run_id, workflow_id, bot_id, status, step_count, completed_steps,
+            workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, status, step_count, completed_steps,
             current_step_index, state_seq, state_json, state_sha256, taint,
             authority_ceiling, policy_epoch, created_at, updated_at
-          ) VALUES (?, ?, ?, 'PENDING', ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.workflowRunId,
           input.workflowId,
+          input.definitionVersion,
+          input.definitionSha256,
           input.botId,
           input.stepCount,
           json,
@@ -200,7 +210,7 @@ export class WorkflowStore {
   getRun(workflowRunId: string): WorkflowRunRecord | null {
     const row = this.db
       .prepare(
-        `SELECT workflow_run_id, workflow_id, bot_id, status, step_count, completed_steps,
+        `SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, status, step_count, completed_steps,
                 current_step_index, state_seq, state_json, state_sha256, taint,
                 authority_ceiling, policy_epoch, created_at, updated_at
          FROM workflow_runs WHERE workflow_run_id = ?`,

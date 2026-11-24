@@ -86,6 +86,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
             botId: "bot_1",
             routineId: "rt_1",
             baselineRecorded: true,
+            changeSeq: 1,
             lastDigestSha256: idA,
             watermark: { k1: idA },
             consecutiveErrors: 0,
@@ -115,6 +116,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
           botId: "bot_1",
           routineId: "rt_1",
           baselineRecorded: true,
+          changeSeq: 1,
           lastDigestSha256: idA,
           watermark: { k1: idA },
           consecutiveErrors: 0,
@@ -298,6 +300,18 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
       }
       expect(outbox.countOccurrences("bot_research")).toBe(1);
 
+      currentFeedText = JSON.stringify({ items: baseItems });
+      const revertA = await evaluator.evaluateTick(spec, 50_000_100);
+      expect(revertA.outcome).toBe("changed");
+
+      currentFeedText = JSON.stringify({ items: updatedItems });
+      const secondB = await evaluator.evaluateTick(spec, 50_000_200);
+      expect(secondB.outcome).toBe("changed");
+      if (secondB.outcome === "changed") {
+        expect(secondB.deduplicated).toBe(false);
+      }
+      expect(outbox.countOccurrences("bot_research")).toBe(3);
+
       let deepObj: unknown = { leaf: "ok" };
       for (let d = 0; d < 75; d += 1) {
         deepObj = { nested: deepObj };
@@ -373,6 +387,8 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       store.createRun({
         workflowRunId: "wf_check_guard",
         workflowId: "wf_1",
+        definitionVersion: 1,
+        definitionSha256: "b".repeat(64),
         botId: "bot_1",
         stepCount: 2,
         initialState: {},
@@ -416,14 +432,44 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         }),
       ).toThrow("E_TABULAR_SQL_READ_ONLY_REQUIRED");
 
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT a.id FROM rows a, rows b, rows c ORDER BY a.id",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT zeroblob(5000000) AS blob FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT printf('%.*c', 5000000, 'x') AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
       const hyphenRes = executeBoundedTabularQuery({
         format: "json",
-        source: [{ "order-id": "A1", "total-usd": 42 }],
-        sql: "SELECT order_id, total_usd FROM rows",
+        source: [{ "order-id": "A1", order_id: "B2", "total-usd": 42 }],
+        sql: "SELECT order_id, order_id_2, total_usd FROM rows",
         maxRows: 10,
         maxOutputBytes: 1_024,
       });
-      expect(hyphenRes.rows).toEqual([{ order_id: "A1", total_usd: 42 }]);
+      expect(hyphenRes.rows).toEqual([{ order_id: "A1", order_id_2: "B2", total_usd: 42 }]);
 
       const unicodeCapped = capValueForHandoff({ text: "한글데이터🚀".repeat(5_000) }, 1_024);
       expect(unicodeCapped.truncated).toBe(true);
@@ -671,7 +717,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
 
       const wrongDefRes = await runner.resumeAfterHandoff({
         workflowRunId: "wfr_hoff_1",
-        definition: { ...handoffDef, botId: "bot_attacker" },
+        definition: { ...handoffDef, version: 2 },
         handoffId: gen2.record.handoffId,
         generation: 2,
         rawToken: gen2.rawToken,
@@ -880,11 +926,50 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
 
       const approved = store.approveRevision({
         playbookId: "pb_invoice",
+        botId: "bot_fin",
         revision: 1,
         approvalId: "appr_owner_1",
         nowMs: 4_000,
       });
       expect(approved.status).toBe("owner_approved");
+
+      expect(() =>
+        store.saveDraft({
+          playbookId: "pb_invoice",
+          botId: "bot_other",
+          name: "Hijack",
+          parameters: approved.parameters,
+          steps: approved.steps,
+          nowMs: 4_500,
+        }),
+      ).toThrow("E_PLAYBOOK_BOT_MISMATCH");
+
+      const opaqueSynth = synth.synthesizeAndSaveDraft({
+        playbookId: "pb_opaque",
+        botId: "bot_fin",
+        name: "Opaque URL Redact",
+        nowMs: 4_600,
+        rawEvents: [
+          {
+            timestampMs: 10,
+            surface: "file",
+            action: "click",
+            role: "button",
+            url: "file:///Users/jkim/Documents/tax-2025.pdf",
+          },
+          {
+            timestampMs: 20,
+            surface: "browser",
+            action: "click",
+            role: "button",
+            url: "data:text/plain,acct=12345678 John Kim",
+          },
+        ],
+      });
+      expect(opaqueSynth.record.steps[0]?.target.urlPattern).toBe("invalid-url://redacted");
+      expect(opaqueSynth.record.steps[1]?.target.urlPattern).toBe("invalid-url://redacted");
+      expect(JSON.stringify(opaqueSynth.record)).not.toContain("jkim");
+      expect(JSON.stringify(opaqueSynth.record)).not.toContain("John Kim");
 
       const supervised = store.markSupervisedFirstRunCompleted("pb_invoice", 5_000);
       expect(supervised.supervisedFirstRunCompleted).toBe(true);
@@ -910,6 +995,7 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
   it("keeps {systemPrompt, tools} SHA-256 invariant across 20 turns, enforces group fairness, server security context, and live grant/Zod/Policy gates", async () => {
     const grantedTools = new Set<string>();
     let serverTaint: 0 | 1 = 0;
+    const serverCeiling = 3;
     let serverEpoch = 1;
 
     const catalog = new LazyToolCatalog({
@@ -917,15 +1003,14 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
         isToolGranted: (_botId, toolName) => grantedTools.has(toolName),
       },
       securityContext: {
-        getRunSecurityContext: () => ({ taint: serverTaint, policyEpoch: serverEpoch }),
+        getRunSecurityContext: () => ({
+          taint: serverTaint,
+          authorityCeiling: serverCeiling,
+          policyEpoch: serverEpoch,
+        }),
       },
       policy: {
-        decide: (input) => {
-          if (input.taint === 1 && input.actionClass === "write_external") {
-            return { kind: "ask", rule: "tainted_write_requires_approval" };
-          }
-          return { kind: "allow", rule: "ok" };
-        },
+        decide: () => ({ kind: "allow", rule: "ok" }),
       },
     });
 

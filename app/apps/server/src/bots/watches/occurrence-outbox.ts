@@ -98,6 +98,7 @@ export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       routine_id TEXT NOT NULL CHECK (length(trim(routine_id)) > 0),
       baseline_recorded INTEGER NOT NULL CHECK (baseline_recorded IN (0, 1)),
+      change_seq INTEGER NOT NULL DEFAULT 0 CHECK (change_seq >= 0),
       last_digest_sha256 TEXT CHECK (last_digest_sha256 IS NULL OR (length(last_digest_sha256) = 64 AND last_digest_sha256 NOT GLOB '*[^0-9a-f]*')),
       watermark_json TEXT NOT NULL CHECK (json_valid(watermark_json)),
       consecutive_errors INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
@@ -132,6 +133,7 @@ export interface WatchCursorUpdate {
   readonly botId: string;
   readonly routineId: string;
   readonly baselineRecorded: boolean;
+  readonly changeSeq: number;
   readonly lastDigestSha256: string | null;
   readonly watermark: Readonly<Record<string, string>>;
   readonly consecutiveErrors: number;
@@ -198,6 +200,7 @@ interface RawCursorRow {
   bot_id: string;
   routine_id: string;
   baseline_recorded: number;
+  change_seq: number;
   last_digest_sha256: string | null;
   watermark_json: string;
   consecutive_errors: number;
@@ -264,11 +267,12 @@ export class OccurrenceOutbox {
     this.db
       .prepare(
         `INSERT INTO bot_watch_cursors (
-          watch_id, bot_id, routine_id, baseline_recorded, last_digest_sha256,
+          watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256,
           watermark_json, consecutive_errors, needs_you_card_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(watch_id) DO UPDATE SET
           baseline_recorded = excluded.baseline_recorded,
+          change_seq = excluded.change_seq,
           last_digest_sha256 = excluded.last_digest_sha256,
           watermark_json = excluded.watermark_json,
           consecutive_errors = excluded.consecutive_errors,
@@ -280,6 +284,7 @@ export class OccurrenceOutbox {
         cursor.botId,
         cursor.routineId,
         cursor.baselineRecorded ? 1 : 0,
+        cursor.changeSeq,
         cursor.lastDigestSha256,
         JSON.stringify(cursor.watermark),
         cursor.consecutiveErrors,
@@ -291,7 +296,7 @@ export class OccurrenceOutbox {
   getWatchCursor(watchId: string): WatchCursorRecord | null {
     const row = this.db
       .prepare(
-        `SELECT watch_id, bot_id, routine_id, baseline_recorded, last_digest_sha256,
+        `SELECT watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256,
                 watermark_json, consecutive_errors, needs_you_card_id, updated_at
          FROM bot_watch_cursors WHERE watch_id = ?`,
       )
@@ -304,6 +309,7 @@ export class OccurrenceOutbox {
       botId: row.bot_id,
       routineId: row.routine_id,
       baselineRecorded: row.baseline_recorded === 1,
+      changeSeq: row.change_seq,
       lastDigestSha256: row.last_digest_sha256,
       watermark: parseSafeWatermarkObject(row.watermark_json),
       consecutiveErrors: row.consecutive_errors,
@@ -357,6 +363,7 @@ export class OccurrenceOutbox {
           botId: input.botId,
           routineId: input.routineId,
           baselineRecorded: prior?.baselineRecorded ?? false,
+          changeSeq: prior?.changeSeq ?? 0,
           lastDigestSha256: prior?.lastDigestSha256 ?? null,
           watermark: prior?.watermark ?? Object.create(null),
           consecutiveErrors: nextErrors,

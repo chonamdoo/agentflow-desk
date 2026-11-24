@@ -404,6 +404,7 @@ export class WatchEvaluator {
             botId: spec.botId,
             routineId: spec.routineId,
             baselineRecorded: true,
+            changeSeq: 0,
             lastDigestSha256: digestSha256,
             watermark: cappedWatermark,
             consecutiveErrors: 0,
@@ -459,6 +460,7 @@ export class WatchEvaluator {
             botId: spec.botId,
             routineId: spec.routineId,
             baselineRecorded: true,
+            changeSeq: priorCursor.changeSeq,
             lastDigestSha256: digestSha256,
             watermark: cappedWatermark,
             consecutiveErrors: 0,
@@ -481,7 +483,16 @@ export class WatchEvaluator {
       updatedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
 
       const bounded = buildBoundedDeltaPayloadLinear(addedItems, updatedItems, spec.maxDeltaBytes);
-      const deltaKey = sha256Hex(`${spec.watchId}:${digestSha256}:${bounded.serialized}`);
+      const nextChangeSeq = priorCursor.changeSeq + 1;
+      const deltaKey = sha256Hex(
+        JSON.stringify([
+          spec.watchId,
+          priorCursor.changeSeq,
+          priorCursor.lastDigestSha256 ?? "",
+          digestSha256,
+          bounded.serialized,
+        ]),
+      );
       const clampedCeiling = Math.min(spec.authorityCeiling, 1);
 
       const enqueued = this.outbox.enqueueOccurrenceAtomic({
@@ -497,6 +508,8 @@ export class WatchEvaluator {
           source: "watch",
           taint: 1,
           authorityCeiling: clampedCeiling,
+          changeSeq: nextChangeSeq,
+          priorDigestSha256: priorCursor.lastDigestSha256,
           digestSha256,
           delta: bounded.payload,
         },
@@ -506,6 +519,7 @@ export class WatchEvaluator {
           botId: spec.botId,
           routineId: spec.routineId,
           baselineRecorded: true,
+          changeSeq: nextChangeSeq,
           lastDigestSha256: digestSha256,
           watermark: cappedWatermark,
           consecutiveErrors: 0,

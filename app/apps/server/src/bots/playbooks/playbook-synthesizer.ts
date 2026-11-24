@@ -1,9 +1,11 @@
 import {
   P45_WORKFLOW_LIMITS,
   type PlaybookParameter,
+  PlaybookParameterSchema,
   type PlaybookRecord,
   PlaybookRecordSchema,
   type PlaybookStep,
+  PlaybookStepSchema,
   type PlaybookStructuralTarget,
   type RawTeachEvent,
   RawTeachEventSchema,
@@ -64,6 +66,13 @@ function toSafeUrlPattern(rawUrl: string): {
   const categories = new Set<string>();
   try {
     const parsed = new URL(rawUrl);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin === "null") {
+      categories.add("non_http_url_redacted");
+      return {
+        urlPattern: "invalid-url://redacted",
+        detectedCategories: Array.from(categories),
+      };
+    }
     if (parsed.username || parsed.password) {
       categories.add("url_credentials");
     }
@@ -215,11 +224,20 @@ export class PlaybookSynthesizer {
         safeAriaName = scrubbedAria.scrubbed.slice(0, 160);
       }
 
+      let safeTestId: string | undefined;
+      if (ev.testId) {
+        const scrubbedTestId = scrubSecretsAndPii(ev.testId);
+        for (const cat of scrubbedTestId.detectedCategories) {
+          scrubbedCategories.add(cat);
+        }
+        safeTestId = scrubbedTestId.scrubbed.slice(0, 128);
+      }
+
       const target: PlaybookStructuralTarget = {
         surface: ev.surface,
         role: ev.role,
         ...(safeAriaName ? { ariaName: safeAriaName } : {}),
-        ...(ev.testId ? { testId: ev.testId } : {}),
+        ...(safeTestId ? { testId: safeTestId } : {}),
         urlPattern: safeUrl.urlPattern,
       };
 
@@ -329,13 +347,15 @@ export class PlaybookSynthesizer {
       });
     }
 
+    const validatedParameters = parameters.map((p) => PlaybookParameterSchema.parse(p));
+    const validatedSteps = steps.map((s) => PlaybookStepSchema.parse(s));
     const safeName = scrubSecretsAndPii(input.name).scrubbed.slice(0, 120);
     const saved = this.store.saveDraft({
       playbookId: input.playbookId,
       botId: input.botId,
       name: safeName,
-      parameters,
-      steps,
+      parameters: validatedParameters,
+      steps: validatedSteps,
       nowMs: input.nowMs,
     });
     const validatedRecord = PlaybookRecordSchema.parse(saved);

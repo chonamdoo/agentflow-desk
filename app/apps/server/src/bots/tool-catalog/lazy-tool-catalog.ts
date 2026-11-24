@@ -14,6 +14,34 @@ import {
   type StaticMetaTool,
 } from "../../../../../packages/contracts/src/p45-workflows.js";
 
+const ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING = new Set<P45ActionClass>([
+  "write_scoped",
+  "write_external",
+  "send",
+  "financial",
+  "destructive",
+  "bot_contact",
+  "credential_fill",
+  "af_delegate",
+]);
+
+function deepFreezeClone<T>(value: T): T {
+  const cloned = structuredClone(value);
+  const stack: unknown[] = [cloned];
+  while (stack.length > 0) {
+    const curr = stack.pop();
+    if (curr !== null && typeof curr === "object" && !Object.isFrozen(curr)) {
+      Object.freeze(curr);
+      for (const prop of Object.values(curr as Record<string, unknown>)) {
+        if (prop !== null && typeof prop === "object") {
+          stack.push(prop);
+        }
+      }
+    }
+  }
+  return cloned;
+}
+
 export interface CatalogToolGrantPort {
   isToolGranted: (botId: string, toolName: string) => boolean;
 }
@@ -27,6 +55,7 @@ export interface CatalogPolicyPort {
     readonly reversible: boolean;
     readonly payloadSha256: string;
     readonly taint: 0 | 1;
+    readonly authorityCeiling: number;
     readonly policyEpoch: number;
   }) => { readonly kind: "allow" | "ask" | "deny"; readonly rule: string };
 }
@@ -35,7 +64,11 @@ export interface CatalogSecurityContextPort {
   getRunSecurityContext: (
     botId: string,
     runId: string,
-  ) => { readonly taint: 0 | 1; readonly policyEpoch: number } | null;
+  ) => {
+    readonly taint: 0 | 1;
+    readonly authorityCeiling: number;
+    readonly policyEpoch: number;
+  } | null;
 }
 
 export interface RegisteredCatalogTool<
@@ -71,7 +104,7 @@ export interface CatalogLoadedSchemaEntry {
   readonly group: string;
   readonly description: string;
   readonly actionClass: P45ActionClass;
-  readonly inputJsonSchema: Record<string, unknown> | null;
+  readonly inputJsonSchema: Readonly<Record<string, unknown>> | null;
   readonly schemaBytes: number;
   readonly alreadyLoaded: boolean;
 }
@@ -121,6 +154,7 @@ function tokenizeQuery(text: string): string[] {
 
 export class LazyToolCatalog {
   private readonly tools = new Map<string, RegisteredCatalogTool>();
+  private readonly frozenSchemasByTool = new Map<string, Readonly<Record<string, unknown>>>();
   private readonly schemaBytesByTool = new Map<string, number>();
   private readonly loadedByRun = new Map<
     string,
@@ -128,14 +162,14 @@ export class LazyToolCatalog {
   >();
   private readonly grants: CatalogToolGrantPort;
   private readonly policy: CatalogPolicyPort;
-  private readonly securityContext?: CatalogSecurityContextPort;
+  private readonly securityContext: CatalogSecurityContextPort;
   private readonly maxActiveBytes: number;
   private readonly maxTrackedRuns: number;
 
   constructor(options: {
     readonly grants: CatalogToolGrantPort;
     readonly policy: CatalogPolicyPort;
-    readonly securityContext?: CatalogSecurityContextPort;
+    readonly securityContext: CatalogSecurityContextPort;
     readonly maxActiveBytes?: number;
     readonly maxTrackedRuns?: number;
   }) {
@@ -160,15 +194,17 @@ export class LazyToolCatalog {
     if (this.tools.has(tool.toolName)) {
       throw new Error(`E_TOOL_ALREADY_REGISTERED:${tool.toolName}`);
     }
+    const frozenInputSchema = deepFreezeClone(tool.inputJsonSchema);
     const descriptorPayload = JSON.stringify({
       toolName: tool.toolName,
       group: tool.group,
       description: tool.description,
       actionClass: tool.actionClass,
-      inputJsonSchema: tool.inputJsonSchema,
+      inputJsonSchema: frozenInputSchema,
     });
     const bytes = Buffer.byteLength(descriptorPayload, "utf8");
     this.tools.set(tool.toolName, tool as unknown as RegisteredCatalogTool);
+    this.frozenSchemasByTool.set(tool.toolName, frozenInputSchema);
     this.schemaBytesByTool.set(tool.toolName, bytes);
   }
 
@@ -275,7 +311,8 @@ export class LazyToolCatalog {
     for (const toolName of req.toolNames) {
       const tool = this.tools.get(toolName);
       const schemaBytes = this.schemaBytesByTool.get(toolName);
-      if (!tool || schemaBytes === undefined) {
+      const frozenSchema = this.frozenSchemasByTool.get(toolName);
+      if (!tool || schemaBytes === undefined || !frozenSchema) {
         rejected.push({ toolName, reason: "not_found" });
         continue;
       }
@@ -303,7 +340,7 @@ export class LazyToolCatalog {
         group: tool.group,
         description: tool.description,
         actionClass: tool.actionClass,
-        inputJsonSchema: tool.inputJsonSchema,
+        inputJsonSchema: frozenSchema,
         schemaBytes,
         alreadyLoaded: false,
       });
@@ -356,26 +393,37 @@ export class LazyToolCatalog {
       };
     }
 
-    let effectiveTaint: 0 | 1 = req.taint;
-    let effectiveEpoch = req.policyEpoch;
-    if (this.securityContext) {
-      const serverCtx = this.securityContext.getRunSecurityContext(req.botId, req.runId);
-      if (!serverCtx) {
-        return {
-          status: "refused",
-          code: "E_SECURITY_CONTEXT_MISMATCH",
-          detail: "Server security context missing for run",
-        };
-      }
-      effectiveTaint = serverCtx.taint === 1 || req.taint === 1 ? 1 : 0;
-      if (req.policyEpoch !== serverCtx.policyEpoch) {
-        return {
-          status: "refused",
-          code: "E_SECURITY_CONTEXT_MISMATCH",
-          detail: "Stale policyEpoch does not match server security context",
-        };
-      }
-      effectiveEpoch = serverCtx.policyEpoch;
+    const serverCtx = this.securityContext.getRunSecurityContext(req.botId, req.runId);
+    if (!serverCtx) {
+      return {
+        status: "refused",
+        code: "E_SECURITY_CONTEXT_MISMATCH",
+        detail: "Server security context missing for run",
+      };
+    }
+    const effectiveTaint: 0 | 1 = serverCtx.taint === 1 || req.taint === 1 ? 1 : 0;
+    const effectiveCeiling =
+      effectiveTaint === 1 ? Math.min(serverCtx.authorityCeiling, 1) : serverCtx.authorityCeiling;
+    if (req.policyEpoch !== serverCtx.policyEpoch) {
+      return {
+        status: "refused",
+        code: "E_SECURITY_CONTEXT_MISMATCH",
+        detail: "Stale policyEpoch does not match server security context",
+      };
+    }
+
+    if (
+      (effectiveTaint === 1 || effectiveCeiling <= 1) &&
+      ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING.has(tool.actionClass)
+    ) {
+      return {
+        status: "refused",
+        code: "E_APPROVAL_REQUIRED",
+        detail:
+          effectiveTaint === 1
+            ? "tainted_chain_ceiling_ask"
+            : "authority_ceiling_requires_approval",
+      };
     }
 
     const payloadSha256 = createHash("sha256")
@@ -389,7 +437,8 @@ export class LazyToolCatalog {
       reversible: tool.reversible,
       payloadSha256,
       taint: effectiveTaint,
-      policyEpoch: effectiveEpoch,
+      authorityCeiling: effectiveCeiling,
+      policyEpoch: serverCtx.policyEpoch,
     });
     if (decision.kind === "deny") {
       return {

@@ -163,6 +163,8 @@ export class HandoffDispatch {
     readonly rawToken: string;
     readonly result: unknown;
     readonly nowMs: number;
+    readonly expectedWorkflowRunId?: string;
+    readonly expectedStepIndex?: number;
     readonly onEscalationCard?: (event: HandoffEscalationEvent) => void;
   }): ConsumeHandoffResult {
     const providedSha256 = sha256Hex(input.rawToken);
@@ -174,6 +176,13 @@ export class HandoffDispatch {
       const existing = this.getHandoff(input.handoffId);
       const tokenMatches = timingSafeHexEqual(providedSha256, existing?.tokenSha256 ?? ZERO_SHA256);
       if (!existing || existing.generation !== input.generation || !tokenMatches) {
+        return { ok: false, reason: "invalid_credentials" };
+      }
+      if (
+        (input.expectedWorkflowRunId !== undefined &&
+          existing.workflowRunId !== input.expectedWorkflowRunId) ||
+        (input.expectedStepIndex !== undefined && existing.stepIndex !== input.expectedStepIndex)
+      ) {
         return { ok: false, reason: "invalid_credentials" };
       }
       if (existing.state !== "dispatched") {

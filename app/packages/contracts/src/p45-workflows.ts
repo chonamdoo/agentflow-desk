@@ -21,7 +21,7 @@ export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
 
 export const P45_WORKFLOW_LIMITS = {
   maxWatchRawBytes: 4_194_304,
-  maxWatchFeedItems: 10_000,
+  maxWatchFeedItems: 4_096,
   maxWatchJsonDepth: 64,
   maxWatchWatermarkItems: 4_096,
   maxWatchDeltaBytes: 16_384,
@@ -29,6 +29,8 @@ export const P45_WORKFLOW_LIMITS = {
   maxOutboxAttempts: 5,
   maxOutboxLeaseMs: 300_000,
   maxWorkflowSteps: 64,
+  maxTabularInputRows: 10_000,
+  maxTabularInputBytes: 4_194_304,
   maxTabularRows: 50,
   handedInputMaxBytes: 8_192,
   maxCatalogAutoLoadTools: 20,
@@ -109,6 +111,7 @@ export const WatchCursorRecordSchema = z.strictObject({
   botId: NonEmptyIdSchema,
   routineId: NonEmptyIdSchema,
   baselineRecorded: z.boolean(),
+  changeSeq: z.number().int().min(0),
   lastDigestSha256: Sha256HexSchema.nullable(),
   watermark: z.record(z.string(), Sha256HexSchema),
   consecutiveErrors: z.number().int().min(0),
@@ -422,6 +425,8 @@ export type WorkflowHandoffRecord = z.infer<typeof WorkflowHandoffRecordSchema>;
 export const WorkflowRunRecordSchema = z.strictObject({
   workflowRunId: NonEmptyIdSchema,
   workflowId: NonEmptyIdSchema,
+  definitionVersion: z.number().int().min(1),
+  definitionSha256: Sha256HexSchema,
   botId: NonEmptyIdSchema,
   status: WorkflowRunStatusSchema,
   stepCount: z.number().int().min(1),
