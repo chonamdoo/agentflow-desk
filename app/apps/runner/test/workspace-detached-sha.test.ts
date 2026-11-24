@@ -503,48 +503,60 @@ describe("detached-SHA read-only reviewer worktrees (CodeDen #650)", () => {
     const order: string[] = [];
     let active = 0;
     let maxActive = 0;
-    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const targets = [
+      { id: "r1", path: repo },
+      { id: "l1", path: linked.cwd },
+      { id: "r2", path: repo },
+      { id: "l2", path: linked.cwd },
+      { id: "r3", path: repo },
+      { id: "l3", path: linked.cwd },
+    ];
 
-    await Promise.all([
-      withCommonDirLock(repo, "worktree", async () => {
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        order.push("repo:start");
-        await sleep(30);
-        order.push("repo:end");
-        active -= 1;
-      }),
-      withCommonDirLock(linked.cwd, "worktree", async () => {
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        order.push("linked:start");
-        await sleep(10);
-        order.push("linked:end");
-        active -= 1;
-      }),
-    ]);
+    await Promise.all(
+      targets.map(({ id, path }) =>
+        withCommonDirLock(path, "worktree", async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          order.push(`${id}:start`);
+          await commonGitDir(path);
+          order.push(`${id}:end`);
+          active -= 1;
+        }),
+      ),
+    );
 
     expect(maxActive).toBe(1);
-    expect(order).toHaveLength(4);
-    expect(order[0]?.endsWith(":start")).toBe(true);
-    expect(order[1]).toBe(`${order[0]?.split(":")[0]}:end`);
-    expect(order[2]?.endsWith(":start")).toBe(true);
-    expect(order[3]).toBe(`${order[2]?.split(":")[0]}:end`);
-    expect(order[0]?.split(":")[0]).not.toBe(order[2]?.split(":")[0]);
+    expect(order).toHaveLength(targets.length * 2);
+    for (let i = 0; i < order.length; i += 2) {
+      const started = order[i];
+      const ended = order[i + 1];
+      expect(started?.endsWith(":start")).toBe(true);
+      expect(ended).toBe(`${started?.split(":")[0]}:end`);
+    }
 
     let crossActive = 0;
     let crossMax = 0;
+    let markFetchEntered!: () => void;
+    let markWorktreeEntered!: () => void;
+    const fetchEntered = new Promise<void>((r) => {
+      markFetchEntered = r;
+    });
+    const worktreeEntered = new Promise<void>((r) => {
+      markWorktreeEntered = r;
+    });
     await Promise.all([
       withCommonDirLock(repo, "fetch", async () => {
         crossActive += 1;
         crossMax = Math.max(crossMax, crossActive);
-        await sleep(30);
+        markFetchEntered();
+        await worktreeEntered;
         crossActive -= 1;
       }),
       withCommonDirLock(linked.cwd, "worktree", async () => {
         crossActive += 1;
         crossMax = Math.max(crossMax, crossActive);
-        await sleep(30);
+        markWorktreeEntered();
+        await fetchEntered;
         crossActive -= 1;
       }),
     ]);

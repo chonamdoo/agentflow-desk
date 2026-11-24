@@ -139,7 +139,7 @@ async function clearTarget(
 const DETACHED_SHA_INPUT_RE = /^[0-9a-fA-F]{7,64}$/;
 const RESOLVED_COMMIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MISSING_REMOTE_COMMIT_RE =
-  /couldn't find remote ref|not our ref|no such ref|not valid|unadvertised object/i;
+  /couldn't find remote ref|not our ref|no such ref|want [0-9a-f]{40,64} not valid|unadvertised object/i;
 
 async function headCommitSha(cwd: string): Promise<string | null> {
   const sha = await gitText(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).catch(
