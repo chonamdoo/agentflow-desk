@@ -11,7 +11,7 @@ export function usageText() {
   return [
     "Usage: node scripts/run-layer4-scorecard.mjs [options]",
     "  --json               Output machine-readable JSON scorecard",
-    "  --min-score <float>  Minimum passing overall score in (0, 1] (default: 0.9)",
+    "  --min-score <float>  Minimum passing overall score in [0.9, 1] (default: 0.9)",
     "  --skills <int>       Skill catalog size in [100, 256] (default: 150)",
     "  --help               Show this help message",
   ].join("\n");
@@ -33,8 +33,15 @@ export function parseScorecardArgs(argv) {
     } else if (arg === "--min-score") {
       const raw = argv[++i];
       const num = Number(raw);
-      if (raw === undefined || !Number.isFinite(num) || num <= 0 || num > 1) {
-        throw new Error(`--min-score must be a finite number in (0, 1], received: ${String(raw)}`);
+      if (
+        raw === undefined ||
+        !Number.isFinite(num) ||
+        num < DEFAULT_MIN_SCORECARD_SCORE ||
+        num > 1
+      ) {
+        throw new Error(
+          `--min-score must be a finite number in [${DEFAULT_MIN_SCORECARD_SCORE}, 1], received: ${String(raw)}`,
+        );
       }
       out.minScore = num;
     } else if (arg === "--skills") {

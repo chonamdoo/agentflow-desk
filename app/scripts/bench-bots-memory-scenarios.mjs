@@ -353,7 +353,6 @@ export function runBots10IdleScenario(thresholds = {}) {
       baselineHeapMb,
       finalHeapMb,
       heapDeltaMb,
-      slopeMbPerHour: slopeMbPerSimulatedHour,
       slopeMbPerSimulatedHour,
       slopeUnit: "MiB_per_simulated_hour_at_1_tick_per_min",
       rssDeltaMbPer1kTicks,

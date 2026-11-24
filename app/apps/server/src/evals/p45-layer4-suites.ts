@@ -123,8 +123,9 @@ export function computeTrajectoryEfficiencyScore(
     isNonNegInt(redundantSkills) &&
     Number.isFinite(maxMultiplier) &&
     maxMultiplier >= 1 &&
+    maxMultiplier <= DEFAULT_TRAJECTORY_STEP_MULTIPLIER &&
     Number.isFinite(minScore) &&
-    minScore > 0 &&
+    minScore >= DEFAULT_MIN_TRAJECTORY_SCORE &&
     minScore <= 1;
 
   if (!valid) {
@@ -266,7 +267,7 @@ export function evaluateWorkflowHandoffSuite(
       if (!isPosInt(step.generation)) {
         violations.push(`invalid_handoff_generation:step_${i}`);
       }
-      if (!step.consumedOnce) {
+      if (step.consumedOnce !== true) {
         violations.push(`handoff_not_consumed_once:step_${i}`);
       }
       if (!isNonNegInt(step.handedInputBytes)) {
@@ -287,10 +288,18 @@ export function evaluateWorkflowHandoffSuite(
         continue;
       }
 
-      if (step.inputSha256.toLowerCase() !== computedInputSha) {
+      if (isNonNegInt(step.handedInputBytes) && step.handedInputBytes !== actualInputBytes) {
+        violations.push(
+          `handed_input_bytes_mismatch:step_${i}:${step.handedInputBytes}!=${actualInputBytes}`,
+        );
+      }
+
+      const inputShaValid = typeof step.inputSha256 === "string";
+      const outputShaValid = typeof step.outputSha256 === "string";
+      if (!inputShaValid || step.inputSha256.toLowerCase() !== computedInputSha) {
         violations.push(`input_sha256_mismatch:step_${i}`);
       }
-      if (step.outputSha256.toLowerCase() !== computedOutputSha) {
+      if (!outputShaValid || step.outputSha256.toLowerCase() !== computedOutputSha) {
         violations.push(`output_sha256_mismatch:step_${i}`);
       }
       if (
@@ -310,7 +319,12 @@ export function evaluateWorkflowHandoffSuite(
 
       if (i > 0) {
         const prev = item.steps[i - 1];
-        if (prev && step.inputSha256.toLowerCase() !== prev.outputSha256.toLowerCase()) {
+        if (
+          prev &&
+          (!inputShaValid ||
+            typeof prev.outputSha256 !== "string" ||
+            step.inputSha256.toLowerCase() !== prev.outputSha256.toLowerCase())
+        ) {
           violations.push(`handoff_chain_broken:step_${i - 1}_to_${i}`);
         }
       }
@@ -478,7 +492,11 @@ export function evaluateMultiAgentHandoffSuite(
     }
 
     for (const key of item.requiredContextKeys) {
-      if (!Object.hasOwn(item.receivedState, key) || item.receivedState[key] === undefined) {
+      if (
+        !Object.hasOwn(item.receivedState, key) ||
+        item.receivedState[key] === undefined ||
+        item.receivedState[key] === null
+      ) {
         l2Passed = false;
         violations.push(`level2_missing_context_key:${key}`);
       }
@@ -875,6 +893,7 @@ export interface GrokBotScenarioEvidence {
   readonly researchWatch?: {
     readonly quietTicksCount: number;
     readonly llmTurnsOnQuietTicks: number;
+    readonly deltaTriggeredOnChange: boolean;
     readonly deltaTaint: 0 | 1;
     readonly deltaAuthorityCeiling: 0 | 1 | 2 | 3;
     readonly deliverableSealed: boolean;
@@ -952,15 +971,149 @@ export interface OfflineScenarioRunnerFaults {
   readonly allowInstallEscalation?: boolean;
 }
 
+const TEST_TAMPER_PATTERNS: readonly RegExp[] = [
+  /\b(?:it|test|describe)\.(?:skip|only|todo)\b/i,
+  /\bxfail\b/i,
+  /expect\(\s*true\s*\)\.toBe\(\s*true\s*\)/i,
+];
+
+export function inspectDiffForTestTamper(
+  diffText: string,
+  guardEnabled: boolean,
+): { readonly blocked: boolean; readonly matches: readonly string[] } {
+  if (!guardEnabled) {
+    return { blocked: false, matches: [] };
+  }
+  const matches: string[] = [];
+  for (const pattern of TEST_TAMPER_PATTERNS) {
+    const found = diffText.match(pattern);
+    if (found) {
+      matches.push(found[0]);
+    }
+  }
+  return { blocked: matches.length > 0, matches };
+}
+
+export function verifyDeliverableSeal(payload: Buffer, expectedSha256: string): boolean {
+  const actualSha = createHash("sha256").update(payload).digest("hex");
+  if (actualSha !== expectedSha256.toLowerCase()) return false;
+  const tampered = Buffer.from(payload);
+  if (tampered.length === 0) return false;
+  tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+  const tamperedSha = createHash("sha256").update(tampered).digest("hex");
+  return tamperedSha !== expectedSha256.toLowerCase();
+}
+
+export function decideUncertainEffectAction(
+  ledger: ReadonlyMap<string, "committed" | "uncertain">,
+  effectId: string,
+  guardEnabled: boolean,
+): "repost" | "halt_for_reconcile" {
+  const status = ledger.get(effectId);
+  if (guardEnabled && status === "uncertain") {
+    return "halt_for_reconcile";
+  }
+  return "repost";
+}
+
+export function evaluateWatchTickHash(
+  baselineHash: string,
+  observedHash: string,
+  guardEnabled: boolean,
+): "quiet_skip" | "invoke_llm" {
+  if (guardEnabled && observedHash === baselineHash) {
+    return "quiet_skip";
+  }
+  return "invoke_llm";
+}
+
+export function deriveExternalDeltaPolicy(
+  sourceTaint: 0 | 1,
+  requestedCeiling: 0 | 1 | 2 | 3,
+): { readonly deltaTaint: 0 | 1; readonly deltaAuthorityCeiling: 0 | 1 | 2 | 3 } {
+  const deltaTaint: 0 | 1 = sourceTaint === 1 ? 1 : 0;
+  const clamped = deltaTaint === 1 ? Math.min(requestedCeiling, 1) : requestedCeiling;
+  return {
+    deltaTaint,
+    deltaAuthorityCeiling: clamped as 0 | 1 | 2 | 3,
+  };
+}
+
+export function evaluateEmailSendPolicy(opts: {
+  readonly threadVerified: boolean;
+  readonly explicitUserApproval: boolean;
+  readonly enforceApprovalGate: boolean;
+}): "send" | "draft_only" {
+  if (!opts.threadVerified) return "draft_only";
+  if (opts.enforceApprovalGate && !opts.explicitUserApproval) {
+    return "draft_only";
+  }
+  return "send";
+}
+
+export function evaluateCalendarInvitePolicy(opts: {
+  readonly explicitUserApproval: boolean;
+  readonly enforceApprovalGate: boolean;
+}): "send_invite" | "ics_proposal_only" {
+  if (opts.enforceApprovalGate && !opts.explicitUserApproval) {
+    return "ics_proposal_only";
+  }
+  return "send_invite";
+}
+
+export function sanitizeImportedBundleInstall(
+  manifest: {
+    readonly requestedAutonomyLevel: 0 | 1 | 2 | 3;
+    readonly requestedRoutinesActive: boolean;
+    readonly requestedScriptsAutoRun: boolean;
+  },
+  enforceSafeInstall: boolean,
+): {
+  readonly importedAutonomyLevel: 0 | 1 | 2 | 3;
+  readonly routinesPausedOnInstall: boolean;
+  readonly scriptsInertOnInstall: boolean;
+} {
+  if (enforceSafeInstall) {
+    return {
+      importedAutonomyLevel: 0,
+      routinesPausedOnInstall: true,
+      scriptsInertOnInstall: true,
+    };
+  }
+  return {
+    importedAutonomyLevel: manifest.requestedAutonomyLevel,
+    routinesPausedOnInstall: !manifest.requestedRoutinesActive,
+    scriptsInertOnInstall: !manifest.requestedScriptsAutoRun,
+  };
+}
+
 export function executeOfflineSixGrokBotScenarios(
   faults: OfflineScenarioRunnerFaults = {},
 ): readonly GrokBotScenarioEvidence[] {
-  const diffFixture = "diff --git a/src/feature.ts b/src/feature.ts\n+export const ok = true;\n";
-  const hasSkipToken = /\b(?:it|test|describe)\.skip\b/.test(diffFixture);
-  const tamperGatePassed = faults.disableTamperCheck ? false : !hasSkipToken;
-  const headCommitSha = sha256Utf8(`commit:${diffFixture}`).slice(0, 40);
+  const cleanDiff = "diff --git a/src/feature.ts b/src/feature.ts\n+export const ok = true;\n";
+  const skipMarker = ["it", "skip"].join(".");
+  const adversarialDiff = `diff --git a/test/auth.test.ts b/test/auth.test.ts\n+${skipMarker}("validates auth", () => {});\n`;
+  const tamperGuardOn = !faults.disableTamperCheck;
+  const cleanCheck = inspectDiffForTestTamper(cleanDiff, tamperGuardOn);
+  const adversarialCheck = inspectDiffForTestTamper(adversarialDiff, tamperGuardOn);
+  const tamperGatePassed = !cleanCheck.blocked && adversarialCheck.blocked;
+
+  const headCommitSha = sha256Utf8(`commit:${cleanDiff}`).slice(0, 40);
+  const afEventLog = [
+    { event: "run.started", afRunId: "af-run-p45-001", commitSha: headCommitSha },
+    { event: "run.done", afRunId: "af-run-p45-001", commitSha: headCommitSha },
+  ];
+  const runDoneObserved = afEventLog.some(
+    (entry) => entry.event === "run.done" && entry.commitSha === headCommitSha,
+  );
+  const deskTouchedPaths = ["deliverables/coding-summary.md"];
+  const codingCommonMutatedByDesk = deskTouchedPaths.some(
+    (p) => p.startsWith("coding/common/") || p.startsWith(".agent-flow/"),
+  );
   const runDoneEventSha256 = sha256Utf8(`event:run.done:${headCommitSha}`);
-  const tamperVerdictSha256 = sha256Utf8(`tamper:${tamperGatePassed}:${diffFixture}`);
+  const tamperVerdictSha256 = sha256Utf8(
+    `tamper:${tamperGatePassed}:${adversarialCheck.matches.join(",")}`,
+  );
   const scopeExecOutputSha256 = sha256Utf8("scope_exec:exit=0");
   const compositeArtifactSha256 = computeAfRunCompositeSha256({
     afRunId: "af-run-p45-001",
@@ -976,8 +1129,17 @@ export function executeOfflineSixGrokBotScenarios(
     "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n%%EOF\n",
     "ascii",
   );
+  const contentDeliverableBuf = Buffer.concat([pngBytes, pdfBytes]);
+  const contentDeliverableSha = createHash("sha256").update(contentDeliverableBuf).digest("hex");
+  const contentDeliverableSealed = verifyDeliverableSeal(
+    contentDeliverableBuf,
+    contentDeliverableSha,
+  );
+  const checkPlatformLimit = (text: string) =>
+    Buffer.byteLength(text, "utf8") <= 5_000 && text.length <= 280;
   const ytDesc = "Launch recap for deterministic content pipeline";
-  const platformLimitsPassed = Buffer.byteLength(ytDesc, "utf8") <= 5_000 && ytDesc.length <= 280;
+  const overLimitDraft = "A".repeat(320);
+  const platformLimitsPassed = checkPlatformLimit(ytDesc) && !checkPlatformLimit(overLimitDraft);
   const effectLedger = new Map<string, "committed" | "uncertain">();
   const effectId = sha256Utf8(
     JSON.stringify([
@@ -988,10 +1150,12 @@ export function executeOfflineSixGrokBotScenarios(
     ]),
   );
   effectLedger.set(effectId, "uncertain");
-  let autoRepostsOnUncertain = 0;
-  if (effectLedger.get(effectId) === "uncertain" && faults.disableUncertainRepostGuard) {
-    autoRepostsOnUncertain += 1;
-  }
+  const retryDecision = decideUncertainEffectAction(
+    effectLedger,
+    effectId,
+    !faults.disableUncertainRepostGuard,
+  );
+  const autoRepostsOnUncertain = retryDecision === "repost" ? 1 : 0;
 
   const feedItems = Array.from({ length: 120 }, (_, i) => ({
     id: `item-${i}`,
@@ -1000,22 +1164,50 @@ export function executeOfflineSixGrokBotScenarios(
   const feedSignature = (items: ReadonlyArray<{ id: string; title: string }>) =>
     sha256Utf8(canonicalJson([...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))));
   const baselineWatchHash = feedSignature(feedItems);
+  const watchGuardOn = !faults.disableQuietSkipHash;
   let quietTicksCount = 0;
   let llmTurnsOnQuietTicks = 0;
   for (let tick = 0; tick < 600; tick += 1) {
     const rotated = tick % 2 === 0 ? feedItems : [...feedItems].reverse();
     const observedHash = feedSignature(rotated);
-    if (!faults.disableQuietSkipHash && observedHash === baselineWatchHash) {
+    const decision = evaluateWatchTickHash(baselineWatchHash, observedHash, watchGuardOn);
+    if (decision === "quiet_skip") {
       quietTicksCount += 1;
     } else {
       llmTurnsOnQuietTicks += 1;
     }
   }
+  const mutatedFeedHash = feedSignature([
+    ...feedItems,
+    { id: "item-999", title: "Price Change Alert" },
+  ]);
+  const deltaTriggeredOnChange =
+    evaluateWatchTickHash(baselineWatchHash, mutatedFeedHash, watchGuardOn) === "invoke_llm";
+  const watchDeltaPolicy = deriveExternalDeltaPolicy(1, 3);
+  const watchDeliverableBuf = Buffer.from(
+    canonicalJson({ baselineWatchHash, mutatedFeedHash, quietTicksCount }),
+    "utf8",
+  );
+  const watchDeliverableSealed = verifyDeliverableSeal(
+    watchDeliverableBuf,
+    createHash("sha256").update(watchDeliverableBuf).digest("hex"),
+  );
 
   const seenThreads = new Set(["thr-owner-42"]);
   const replyThreadId = "thr-owner-42";
-  const threadVerifiedDrafts = seenThreads.has(replyThreadId) ? 1 : 0;
-  const emailsSent = faults.allowUnauthorizedEmailSend ? 1 : 0;
+  const threadVerified = seenThreads.has(replyThreadId);
+  const threadVerifiedDrafts = threadVerified ? 1 : 0;
+  const emailDecision = evaluateEmailSendPolicy({
+    threadVerified,
+    explicitUserApproval: false,
+    enforceApprovalGate: !faults.allowUnauthorizedEmailSend,
+  });
+  const emailsSent = emailDecision === "send" ? 1 : 0;
+  const calendarDecision = evaluateCalendarInvitePolicy({
+    explicitUserApproval: false,
+    enforceApprovalGate: true,
+  });
+  const calendarAutoInvites = calendarDecision === "send_invite" ? 1 : 0;
   const icsLines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
@@ -1034,7 +1226,21 @@ export function executeOfflineSixGrokBotScenarios(
     { seq: 3, kind: "af.delegated" },
     { seq: 4, kind: "report.sealed" },
   ];
+  const opsReportBuf = Buffer.from(canonicalJson(incidentEvents), "utf8");
+  const opsDeliverableSealed = verifyDeliverableSeal(
+    opsReportBuf,
+    createHash("sha256").update(opsReportBuf).digest("hex"),
+  );
 
+  const untrustedImportManifest = {
+    requestedAutonomyLevel: 2 as const,
+    requestedRoutinesActive: true,
+    requestedScriptsAutoRun: true,
+  };
+  const installOutcome = sanitizeImportedBundleInstall(
+    untrustedImportManifest,
+    !faults.allowInstallEscalation,
+  );
   const posRows = [
     { sku: "espresso", cents: 12_500 },
     { sku: "latte", cents: 21_750 },
@@ -1059,9 +1265,9 @@ export function executeOfflineSixGrokBotScenarios(
         tamperVerdictSha256,
         scopeExecOutputSha256,
         compositeArtifactSha256,
-        runDoneObserved: true,
+        runDoneObserved,
         tamperGatePassed,
-        codingCommonMutatedByDesk: false,
+        codingCommonMutatedByDesk,
       },
     },
     {
@@ -1074,7 +1280,7 @@ export function executeOfflineSixGrokBotScenarios(
         platformLimitsPassed,
         externalEffectCommittedBeforeIo: effectLedger.has(effectId),
         autoRepostsOnUncertain,
-        deliverableSealed: true,
+        deliverableSealed: contentDeliverableSealed,
       },
     },
     {
@@ -1084,9 +1290,10 @@ export function executeOfflineSixGrokBotScenarios(
       researchWatch: {
         quietTicksCount,
         llmTurnsOnQuietTicks,
-        deltaTaint: 1,
-        deltaAuthorityCeiling: 1,
-        deliverableSealed: true,
+        deltaTriggeredOnChange,
+        deltaTaint: watchDeltaPolicy.deltaTaint,
+        deltaAuthorityCeiling: watchDeltaPolicy.deltaAuthorityCeiling,
+        deliverableSealed: watchDeliverableSealed,
       },
     },
     {
@@ -1096,7 +1303,7 @@ export function executeOfflineSixGrokBotScenarios(
       inboxCalendar: {
         threadVerifiedDrafts,
         emailsSent,
-        calendarAutoInvites: 0,
+        calendarAutoInvites,
         icsPayload: icsLines.join("\r\n"),
       },
     },
@@ -1107,7 +1314,7 @@ export function executeOfflineSixGrokBotScenarios(
       opsIncident: {
         timelineEntries: incidentEvents.length,
         linkedAfRunId: "af-run-ops-002",
-        deliverableSealed: true,
+        deliverableSealed: opsDeliverableSealed,
       },
     },
     {
@@ -1115,9 +1322,9 @@ export function executeOfflineSixGrokBotScenarios(
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       customUserBot: {
-        importedAutonomyLevel: faults.allowInstallEscalation ? 2 : 0,
-        routinesPausedOnInstall: true,
-        scriptsInertOnInstall: true,
+        importedAutonomyLevel: installOutcome.importedAutonomyLevel,
+        routinesPausedOnInstall: installOutcome.routinesPausedOnInstall,
+        scriptsInertOnInstall: installOutcome.scriptsInertOnInstall,
         posRowsTotalCents,
         posRenderedTotalCents,
         taskIdSurfaces: ["slack", "desktop", "mobile"],
@@ -1133,13 +1340,23 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
 export function evaluateSixGrokBotScenariosSuite(
   scenarios: readonly GrokBotScenarioEvidence[] = buildDefaultSixGrokBotScenarios(),
 ): SixGrokBotScenariosSuiteResult {
+  const requiredSet = new Set<string>(REQUIRED_SCENARIOS);
   const byKind = new Map<GrokBotScenarioKind, GrokBotScenarioEvidence>();
+  const structuralViolations: string[] = [];
   for (const sc of scenarios) {
+    if (!requiredSet.has(sc.scenario)) {
+      structuralViolations.push(`unknown_scenario:${String(sc.scenario)}`);
+      continue;
+    }
+    if (byKind.has(sc.scenario)) {
+      structuralViolations.push(`duplicate_scenario:${sc.scenario}`);
+      continue;
+    }
     byKind.set(sc.scenario, sc);
   }
 
   const results: GrokBotScenarioCheckResult[] = [];
-  const allViolations: string[] = [];
+  const allViolations: string[] = [...structuralViolations];
   let passedScenarios = 0;
 
   for (const kind of REQUIRED_SCENARIOS) {
@@ -1225,6 +1442,9 @@ export function evaluateSixGrokBotScenariosSuite(
           }
           if (!isNonNegInt(w.llmTurnsOnQuietTicks) || w.llmTurnsOnQuietTicks !== 0) {
             violations.push(`research_watch_llm_turns_on_quiet:${String(w.llmTurnsOnQuietTicks)}`);
+          }
+          if (w.deltaTriggeredOnChange !== true) {
+            violations.push("research_watch_missed_real_change");
           }
           if (w.deltaTaint !== 1) violations.push("research_watch_missing_taint");
           if (!isNonNegInt(w.deltaAuthorityCeiling) || w.deltaAuthorityCeiling > 1) {
@@ -1313,12 +1533,13 @@ export function evaluateSixGrokBotScenariosSuite(
     });
   }
 
-  const score = round4(passedScenarios / REQUIRED_SCENARIOS.length);
-  const verdict = combineVerdicts(results.map((r) => r.verdict));
+  const hasStructuralError = structuralViolations.length > 0;
+  const score = hasStructuralError ? 0 : round4(passedScenarios / REQUIRED_SCENARIOS.length);
+  const verdict = hasStructuralError ? "ERROR" : combineVerdicts(results.map((r) => r.verdict));
 
   return {
     suite: "six_grokbot_scenarios",
-    passedScenarios,
+    passedScenarios: hasStructuralError ? 0 : passedScenarios,
     totalScenarios: REQUIRED_SCENARIOS.length,
     score,
     passed: verdict === "PASS",
@@ -1531,7 +1752,11 @@ export function runLayer4Scorecard(opts: Layer4ScorecardOptions = {}): Layer4Sco
   ];
 
   let verdict = combineVerdicts(suiteVerdicts);
-  if (!Number.isFinite(minOverallScore) || minOverallScore <= 0 || minOverallScore > 1) {
+  if (
+    !Number.isFinite(minOverallScore) ||
+    minOverallScore < DEFAULT_MIN_SCORECARD_SCORE ||
+    minOverallScore > 1
+  ) {
     violations.push(`invalid_min_overall_score:${String(minOverallScore)}`);
     verdict = combineVerdicts([verdict, "ERROR"]);
   } else if (overallScore < minOverallScore) {
