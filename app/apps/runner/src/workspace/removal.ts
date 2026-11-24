@@ -4,7 +4,12 @@ import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { git, gitText } from "../git/exec";
 import { isInside } from "../util/paths";
-import { clearPendingPrune, recordPendingPrune, retryPendingPrunes } from "./pending-prunes";
+import {
+  clearPendingPrune,
+  pendingPruneGeneration,
+  recordPendingPrune,
+  retryPendingPrunes,
+} from "./pending-prunes";
 import { discardFolder, isManagedWorktreePath } from "./trash";
 
 /**
@@ -127,13 +132,20 @@ export async function pruneWorktrees(
   opts: PruneWorktreesOptions = {},
 ): Promise<boolean> {
   const runPrune = opts.runPrune ?? ((dir: string) => git(dir, ["worktree", "prune"]));
+  const genBefore = opts.home ? pendingPruneGeneration(opts.home, repo) : undefined;
   try {
     await runPrune(repo);
   } catch (error) {
     opts.log?.(
       `worktree prune deferred for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
     );
-    if (opts.home) await recordPendingPrune(opts.home, repo);
+    if (opts.home) {
+      await recordPendingPrune(opts.home, repo).catch((recordErr) => {
+        opts.log?.(
+          `worktree prune record failed for ${repo}: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
+        );
+      });
+    }
     return false;
   }
   if (opts.targetPath) {
@@ -146,11 +158,23 @@ export async function pruneWorktrees(
       }
     }
     if (remaining) {
-      if (opts.home) await recordPendingPrune(opts.home, repo);
+      if (opts.home) {
+        await recordPendingPrune(opts.home, repo).catch((recordErr) => {
+          opts.log?.(
+            `worktree prune record failed for ${repo}: ${recordErr instanceof Error ? recordErr.message : String(recordErr)}`,
+          );
+        });
+      }
       return false;
     }
   }
-  if (opts.home) await clearPendingPrune(opts.home, repo);
+  if (opts.home) {
+    await clearPendingPrune(opts.home, repo, genBefore).catch((clearErr) => {
+      opts.log?.(
+        `worktree prune clear failed for ${repo}: ${clearErr instanceof Error ? clearErr.message : String(clearErr)}`,
+      );
+    });
+  }
   return true;
 }
 
@@ -178,7 +202,11 @@ export async function removeWorkspace(
     // Also after a failure: if an in-place delete got past `.git`, the record is stale and the
     // leftover folder is an orphan the next attempt deletes.
     await pruneWorktrees(cmd.repoPath, { home, targetPath: path, log });
-    await retryPendingPrunes(home, { log, skip: [cmd.repoPath] });
+    await retryPendingPrunes(home, { log, skip: [cmd.repoPath] }).catch((retryErr) => {
+      log?.(
+        `worktree pending prune retry failed: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+      );
+    });
   }
   if (cmd.deleteBranch) {
     await git(cmd.repoPath, ["branch", "-D", cmd.deleteBranch]).catch(() => undefined);

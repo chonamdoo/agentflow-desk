@@ -463,4 +463,107 @@ describe("dependency-aware SQLite commit batching", () => {
       batcher.dispose();
     }
   });
+
+  it("auto-retries failed prefix with backoff below cap and invokes onRunnerHalted once at cap for reconnect replay", async () => {
+    const seqMsg = (s: number, event: AgentEvent): RunnerEventMessage => ({
+      type: "event",
+      seq: s,
+      ts: "2026-11-24T01:00:00.000Z",
+      event: { kind: "agent", sessionId: "s1", event },
+    });
+
+    const autoAcks: number[] = [];
+    const origTx = database.db.transaction.bind(database.db);
+    let failNext = true;
+    const txSpy = vi.spyOn(database.db, "transaction").mockImplementation(((...args: unknown[]) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("SQLITE_BUSY");
+      }
+      return origTx(...(args as Parameters<typeof origTx>));
+    }) as typeof database.db.transaction);
+
+    const retryBatcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 0,
+      maxBatchSize: 4,
+      maxPendingPerRunner: 8,
+      retryBaseMs: 15,
+      retryMaxMs: 60,
+      onCommitted: (batch) => {
+        for (const entry of batch.entries) autoAcks.push(entry.ackSeq);
+      },
+      onError: () => {},
+    });
+
+    try {
+      retryBatcher.enqueue("r-auto", seqMsg(1, { type: "thread.started", thread: { id: "ta" } }));
+      expect(autoAcks).toEqual([]);
+      expect(retryBatcher.hasFailedPrefix("r-auto")).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(retryBatcher.hasFailedPrefix("r-auto")).toBe(false);
+      expect(retryBatcher.pendingCount).toBe(0);
+      expect(autoAcks).toEqual([1]);
+      expect(lastAckedSeq(database.db, "r-auto")).toBe(1);
+    } finally {
+      txSpy.mockRestore();
+      retryBatcher.dispose();
+    }
+
+    const haltedCalls: Array<{ runnerId: string; count: number }> = [];
+    const haltAcks: number[] = [];
+    let outage = true;
+    const outageSpy = vi.spyOn(database.db, "transaction").mockImplementation(((
+      ...args: unknown[]
+    ) => {
+      if (outage) throw new Error("SQLITE_FULL");
+      return origTx(...(args as Parameters<typeof origTx>));
+    }) as typeof database.db.transaction);
+
+    const haltBatcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 0,
+      maxBatchSize: 2,
+      maxPendingPerRunner: 2,
+      retryBaseMs: 20,
+      retryMaxMs: 80,
+      onCommitted: (batch) => {
+        for (const entry of batch.entries) haltAcks.push(entry.ackSeq);
+      },
+      onError: () => {},
+      onRunnerHalted: (runnerId, count) => {
+        haltedCalls.push({ runnerId, count });
+      },
+    });
+
+    try {
+      haltBatcher.enqueue("r-halt", seqMsg(10, { type: "thread.started", thread: { id: "th1" } }));
+      haltBatcher.enqueue("r-halt", seqMsg(11, { type: "thread.started", thread: { id: "th2" } }));
+      haltBatcher.enqueue("r-halt", seqMsg(12, { type: "thread.started", thread: { id: "th3" } }));
+
+      expect(haltBatcher.isHalted("r-halt")).toBe(true);
+      expect(haltedCalls).toEqual([{ runnerId: "r-halt", count: 2 }]);
+      expect(haltAcks).toEqual([]);
+      expect(lastAckedSeq(database.db, "r-halt")).toBe(0);
+
+      outage = false;
+      haltBatcher.resetRunner("r-halt");
+      expect(haltBatcher.isHalted("r-halt")).toBe(false);
+
+      for (const s of [10, 11, 12]) {
+        haltBatcher.enqueue(
+          "r-halt",
+          seqMsg(s, { type: "thread.started", thread: { id: `th-replayed-${s}` } }),
+        );
+      }
+      expect(haltAcks).toEqual([10, 11, 12]);
+      expect(lastAckedSeq(database.db, "r-halt")).toBe(12);
+    } finally {
+      outageSpy.mockRestore();
+      haltBatcher.dispose();
+    }
+  });
 });
