@@ -13,6 +13,7 @@ export interface ParsedDiffFile {
   symlink: boolean;
   modeChangedToSymlink: boolean;
   addedLines: ParsedAddedLine[];
+  removedLines: string[];
 }
 
 export interface DiffParseIssue {
@@ -26,6 +27,18 @@ export interface ParsedUnifiedDiff {
   readonly files: readonly ParsedDiffFile[];
   readonly issues: readonly DiffParseIssue[];
 }
+
+const SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
+  '"': 0x22,
+  "\\": 0x5c,
+  t: 0x09,
+  n: 0x0a,
+  r: 0x0d,
+  b: 0x08,
+  f: 0x0c,
+  v: 0x0b,
+  a: 0x07,
+};
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -49,61 +62,20 @@ export function unquoteGitPath(raw: string): string {
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (ch === "\\" && i + 1 < inner.length) {
-      const next = inner[i + 1];
+      const next = inner[i + 1] ?? "";
       if (isOctalDigit(next) && isOctalDigit(inner[i + 2]) && isOctalDigit(inner[i + 3])) {
-        const oct = inner.slice(i + 1, i + 4);
-        bytes.push(Number.parseInt(oct, 8) & 0xff);
+        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8) & 0xff);
         i += 3;
         continue;
       }
-      if (next === '"') {
-        bytes.push(0x22);
-        i += 1;
-        continue;
-      }
-      if (next === "\\") {
-        bytes.push(0x5c);
-        i += 1;
-        continue;
-      }
-      if (next === "t") {
-        bytes.push(0x09);
-        i += 1;
-        continue;
-      }
-      if (next === "n") {
-        bytes.push(0x0a);
-        i += 1;
-        continue;
-      }
-      if (next === "r") {
-        bytes.push(0x0d);
-        i += 1;
-        continue;
-      }
-      if (next === "b") {
-        bytes.push(0x08);
-        i += 1;
-        continue;
-      }
-      if (next === "f") {
-        bytes.push(0x0c);
-        i += 1;
-        continue;
-      }
-      if (next === "v") {
-        bytes.push(0x0b);
-        i += 1;
-        continue;
-      }
-      if (next === "a") {
-        bytes.push(0x07);
+      const mapped = SINGLE_CHAR_ESCAPES[next];
+      if (mapped !== undefined) {
+        bytes.push(mapped);
         i += 1;
         continue;
       }
     }
-    const charBytes = Buffer.from(ch ?? "", "utf8");
-    for (const b of charBytes) {
+    for (const b of Buffer.from(ch ?? "", "utf8")) {
       bytes.push(b);
     }
   }
@@ -112,6 +84,7 @@ export function unquoteGitPath(raw: string): string {
 
 export function normalizeRepoPath(
   rawPath: string,
+  stripDiffPrefix = true,
 ): { readonly ok: true; readonly path: string } | { readonly ok: false } {
   const withoutTimestamp = rawPath.split("\t", 1)[0] ?? "";
   const unquoted = unquoteGitPath(withoutTimestamp).normalize("NFC");
@@ -119,11 +92,12 @@ export function normalizeRepoPath(
     return { ok: false };
   }
   const slashed = unquoted.replaceAll("\\", "/");
-  const strippedPrefix =
-    slashed.startsWith("a/") || slashed.startsWith("b/") ? slashed.slice(2) : slashed;
-  const parts = strippedPrefix.split("/");
+  const stripped =
+    stripDiffPrefix && (slashed.startsWith("a/") || slashed.startsWith("b/"))
+      ? slashed.slice(2)
+      : slashed;
   const stack: string[] = [];
-  for (const part of parts) {
+  for (const part of stripped.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") {
       if (stack.length === 0) return { ok: false };
@@ -132,8 +106,7 @@ export function normalizeRepoPath(
     }
     stack.push(part);
   }
-  if (stack.length === 0) return { ok: false };
-  return { ok: true, path: stack.join("/") };
+  return stack.length > 0 ? { ok: true, path: stack.join("/") } : { ok: false };
 }
 
 function readQuotedToken(text: string, start: number): { token: string; end: number } | null {
@@ -144,20 +117,15 @@ function readQuotedToken(text: string, start: number): { token: string; end: num
       i += 2;
       continue;
     }
-    if (text[i] === '"') {
-      return { token: text.slice(start, i + 1), end: i + 1 };
-    }
+    if (text[i] === '"') return { token: text.slice(start, i + 1), end: i + 1 };
     i += 1;
   }
   return null;
 }
 
 function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | null {
-  const prefix = "diff --git ";
-  if (!line.startsWith(prefix)) return null;
-  const rest = line.slice(prefix.length).trim();
+  const rest = line.slice("diff --git ".length).trim();
   if (rest.length === 0) return null;
-
   if (rest.startsWith('"')) {
     const first = readQuotedToken(rest, 0);
     if (!first) return null;
@@ -166,12 +134,10 @@ function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } 
     if (idx >= rest.length) return null;
     if (rest[idx] === '"') {
       const second = readQuotedToken(rest, idx);
-      if (!second) return null;
-      return { oldPath: first.token, newPath: second.token };
+      return second ? { oldPath: first.token, newPath: second.token } : null;
     }
     return { oldPath: first.token, newPath: rest.slice(idx) };
   }
-
   const candidates: Array<{ oldPath: string; newPath: string }> = [];
   let searchFrom = 0;
   while (searchFrom < rest.length) {
@@ -187,16 +153,26 @@ function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } 
     }
     searchFrom = sepIdx + 3;
   }
-
-  if (candidates.length > 0 && candidates[0]) {
-    return candidates[0];
-  }
-
+  if (candidates[0]) return candidates[0];
   const spaceIdx = rest.indexOf(" ");
   if (spaceIdx > 0 && spaceIdx < rest.length - 1) {
     return { oldPath: rest.slice(0, spaceIdx), newPath: rest.slice(spaceIdx + 1).trim() };
   }
   return null;
+}
+
+function newFileRecord(path: string, previousPath?: string, renamed = false): ParsedDiffFile {
+  return {
+    path,
+    previousPath,
+    deleted: false,
+    added: false,
+    renamed,
+    symlink: false,
+    modeChangedToSymlink: false,
+    addedLines: [],
+    removedLines: [],
+  };
 }
 
 export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
@@ -206,12 +182,37 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
   let currentNewLine = 0;
   let oldRemaining = 0;
   let newRemaining = 0;
+  let sawHunk = false;
   let hunkContext: string[] = [];
 
+  const pushContext = (text: string) => {
+    hunkContext.push(text);
+    if (hunkContext.length > 16) hunkContext.shift();
+  };
+  const addIssue = (
+    ruleId: DiffParseIssue["ruleId"],
+    file: string,
+    line: number,
+    message: string,
+  ) => {
+    issues.push({ ruleId, file, line, message });
+  };
+
   const lines = unifiedDiff.split(/\r?\n/);
-  for (const rawLine of lines) {
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx] ?? "";
+
     if (oldRemaining > 0 || newRemaining > 0) {
-      if (rawLine.startsWith("+")) {
+      if (rawLine.startsWith("diff --git ")) {
+        addIssue(
+          "invalid_diff_format",
+          current?.path ?? "<diff>",
+          currentNewLine || 1,
+          "Truncated diff hunk encountered before next file header",
+        );
+        oldRemaining = 0;
+        newRemaining = 0;
+      } else if (rawLine.startsWith("+")) {
         if (current) {
           current.addedLines.push({
             line: currentNewLine,
@@ -219,69 +220,61 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
             contextBefore: [...hunkContext],
           });
         }
-        hunkContext.push(rawLine.slice(1));
-        if (hunkContext.length > 16) hunkContext.shift();
+        pushContext(rawLine.slice(1));
         currentNewLine += 1;
         newRemaining = Math.max(0, newRemaining - 1);
         continue;
-      }
-      if (rawLine.startsWith("-")) {
+      } else if (rawLine.startsWith("-")) {
+        if (current) current.removedLines.push(rawLine.slice(1));
         oldRemaining = Math.max(0, oldRemaining - 1);
         continue;
-      }
-      if (rawLine.startsWith(" ")) {
-        hunkContext.push(rawLine.slice(1));
-        if (hunkContext.length > 16) hunkContext.shift();
+      } else if (rawLine.startsWith(" ") || rawLine === "") {
+        pushContext(rawLine.startsWith(" ") ? rawLine.slice(1) : "");
         currentNewLine += 1;
         oldRemaining = Math.max(0, oldRemaining - 1);
         newRemaining = Math.max(0, newRemaining - 1);
         continue;
-      }
-      if (rawLine.startsWith("\\")) {
+      } else if (rawLine.startsWith("\\")) {
         continue;
+      } else {
+        addIssue(
+          "invalid_diff_format",
+          current?.path ?? "<diff>",
+          currentNewLine || 1,
+          "Unexpected line inside diff hunk",
+        );
+        oldRemaining = 0;
+        newRemaining = 0;
       }
-      oldRemaining = 0;
-      newRemaining = 0;
     }
 
     if (rawLine.startsWith("diff --git ")) {
       currentNewLine = 0;
-      oldRemaining = 0;
-      newRemaining = 0;
+      sawHunk = false;
       hunkContext = [];
       const header = parseDiffGitHeader(rawLine);
       if (!header) {
         current = null;
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: "<diff>",
-          line: 1,
-          message: "Malformed diff --git header",
-        });
+        addIssue("invalid_diff_path", "<diff>", 1, "Malformed diff --git header");
         continue;
       }
-      const oldNorm = normalizeRepoPath(header.oldPath);
-      const newNorm = normalizeRepoPath(header.newPath);
+      const oldNorm = normalizeRepoPath(header.oldPath, true);
+      const newNorm = normalizeRepoPath(header.newPath, true);
       if (!oldNorm.ok || !newNorm.ok) {
         current = null;
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: header.newPath,
-          line: 1,
-          message: "Diff header contains invalid or traversing path",
-        });
+        addIssue(
+          "invalid_diff_path",
+          header.newPath,
+          1,
+          "Diff header contains invalid or traversing path",
+        );
         continue;
       }
-      current = {
-        path: newNorm.path,
-        previousPath: oldNorm.path !== newNorm.path ? oldNorm.path : undefined,
-        deleted: false,
-        added: false,
-        renamed: oldNorm.path !== newNorm.path,
-        symlink: false,
-        modeChangedToSymlink: false,
-        addedLines: [],
-      };
+      current = newFileRecord(
+        newNorm.path,
+        oldNorm.path !== newNorm.path ? oldNorm.path : undefined,
+        oldNorm.path !== newNorm.path,
+      );
       files.push(current);
       continue;
     }
@@ -304,70 +297,55 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       }
       continue;
     }
-    if (rawLine.startsWith("rename from ")) {
-      const raw = rawLine.slice("rename from ".length);
-      const norm = normalizeRepoPath(raw);
+    if (rawLine.startsWith("index ")) {
+      if (current && rawLine.trim().endsWith(" 120000")) current.symlink = true;
+      continue;
+    }
+    if (rawLine.startsWith("rename from ") || rawLine.startsWith("rename to ")) {
+      const isFrom = rawLine.startsWith("rename from ");
+      const raw = rawLine.slice(isFrom ? 12 : 10);
+      const norm = normalizeRepoPath(raw, false);
       if (!norm.ok) {
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: raw.trim(),
-          line: 1,
-          message: "Diff rename from contains invalid or traversing path",
-        });
+        addIssue(
+          "invalid_diff_path",
+          raw.trim(),
+          1,
+          `Diff ${isFrom ? "rename from" : "rename to"} contains invalid or traversing path`,
+        );
         continue;
       }
       if (current) {
-        current.previousPath = norm.path;
+        if (isFrom) current.previousPath = norm.path;
+        else current.path = norm.path;
         current.renamed = true;
       }
       continue;
     }
-    if (rawLine.startsWith("rename to ")) {
-      const raw = rawLine.slice("rename to ".length);
-      const norm = normalizeRepoPath(raw);
-      if (!norm.ok) {
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: raw.trim(),
-          line: 1,
-          message: "Diff rename to contains invalid or traversing path",
-        });
-        continue;
-      }
-      if (current) {
-        current.path = norm.path;
-        current.renamed = true;
-      }
-      continue;
-    }
-    if (rawLine.startsWith("--- ")) {
+    if (rawLine.startsWith("--- ") || rawLine.startsWith("+++ ")) {
+      const isPlus = rawLine.startsWith("+++ ");
       const target = rawLine.slice(4).trim();
       if (target === "/dev/null") {
-        if (current) current.added = true;
+        if (current) {
+          if (isPlus) current.deleted = true;
+          else current.added = true;
+        }
         continue;
       }
-      const norm = normalizeRepoPath(target);
+      const norm = normalizeRepoPath(target, true);
       if (!norm.ok) {
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: target,
-          line: 1,
-          message: "Diff --- header contains invalid or traversing path",
-        });
+        addIssue(
+          "invalid_diff_path",
+          target,
+          1,
+          `Diff ${isPlus ? "+++" : "---"} header contains invalid or traversing path`,
+        );
+        if (isPlus) current = null;
         continue;
       }
       if (!current) {
-        current = {
-          path: norm.path,
-          deleted: false,
-          added: false,
-          renamed: false,
-          symlink: false,
-          modeChangedToSymlink: false,
-          addedLines: [],
-        };
+        current = newFileRecord(norm.path);
         files.push(current);
-      } else if (current.deleted || current.renamed) {
+      } else if (!isPlus && (current.deleted || current.renamed)) {
         current.previousPath = norm.path;
         if (current.deleted) current.path = norm.path;
       } else {
@@ -375,37 +353,14 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       }
       continue;
     }
-    if (rawLine.startsWith("+++ ")) {
-      const target = rawLine.slice(4).trim();
-      if (target === "/dev/null") {
-        if (current) current.deleted = true;
-        continue;
-      }
-      const norm = normalizeRepoPath(target);
-      if (!norm.ok) {
-        issues.push({
-          ruleId: "invalid_diff_path",
-          file: target,
-          line: 1,
-          message: "Diff +++ header contains invalid or traversing path",
-        });
-        current = null;
-        continue;
-      }
-      if (!current) {
-        current = {
-          path: norm.path,
-          deleted: false,
-          added: false,
-          renamed: false,
-          symlink: false,
-          modeChangedToSymlink: false,
-          addedLines: [],
-        };
-        files.push(current);
-      } else {
-        current.path = norm.path;
-      }
+
+    if (rawLine.startsWith("@@@ ")) {
+      addIssue(
+        "invalid_diff_format",
+        current?.path ?? "<diff>",
+        1,
+        "Combined diff format (@@@) is not permitted by tamper gate",
+      );
       continue;
     }
 
@@ -414,17 +369,36 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       oldRemaining = hunk[2] !== undefined ? Number(hunk[2]) : 1;
       currentNewLine = Number(hunk[3]);
       newRemaining = hunk[4] !== undefined ? Number(hunk[4]) : 1;
+      sawHunk = true;
       hunkContext = [];
+      continue;
+    }
+
+    if (sawHunk && rawLine.startsWith("+") && !rawLine.startsWith("+++ ")) {
+      addIssue(
+        "invalid_diff_format",
+        current?.path ?? "<diff>",
+        currentNewLine || 1,
+        "Added line outside declared hunk line count",
+      );
+      if (current) {
+        current.addedLines.push({
+          line: currentNewLine || 1,
+          content: rawLine.slice(1),
+          contextBefore: [...hunkContext],
+        });
+      }
+      currentNewLine += 1;
     }
   }
 
   if (unifiedDiff.trim().length > 0 && files.length === 0 && issues.length === 0) {
-    issues.push({
-      ruleId: "invalid_diff_format",
-      file: "<diff>",
-      line: 1,
-      message: "Non-empty unifiedDiff contains no valid diff headers",
-    });
+    addIssue(
+      "invalid_diff_format",
+      "<diff>",
+      1,
+      "Non-empty unifiedDiff contains no valid diff headers",
+    );
   }
 
   return { files, issues };
