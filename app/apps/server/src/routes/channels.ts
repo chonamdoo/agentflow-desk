@@ -23,6 +23,7 @@ import {
   WebhookProviderSchema,
 } from "../channels/webhook-ingress";
 import { isRemoteRequest } from "../security";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import { badRequest, notFound, ServiceError } from "../services/errors";
 import { jsonBody } from "./validate";
 
@@ -62,6 +63,7 @@ const ConfirmPairingBody = z
   .object({
     pairingId: z.string().min(1).max(160),
     confirmationCode: z.string().min(1).max(64),
+    confirmedHuman: z.literal(true),
     grantedScopes: z.array(ChannelScopeSchema).min(1).max(8).optional(),
     grantedProjects: z.array(z.string().min(1).max(128)).min(1).max(32).optional(),
     ttlMs: z
@@ -120,6 +122,10 @@ function createAfChannelBridge(deps: {
       return { cards };
     },
     async startRequest(req) {
+      const trimmedTask = req.task.trim();
+      if (trimmedTask.length === 0 || trimmedTask.startsWith("-")) {
+        throw badRequest("Channel task must not start with '-'", "invalid_channel_task");
+      }
       const projectPath = await deps.resolveProjectPath(req.projectId);
       if (!projectPath) {
         throw notFound(`Project not found: ${req.projectId}`, "project_not_found");
@@ -127,7 +133,7 @@ function createAfChannelBridge(deps: {
       const requestId = randomUUID();
       const origin = `channel:${req.provenance.provider}:${req.provenance.senderId}`;
       const res = await deps.af({
-        argv: ["run", "--request-id", requestId, "--origin", origin, req.task],
+        argv: ["run", "--request-id", requestId, "--origin", origin, "--", trimmedTask],
         cwd: projectPath,
         kind: "write",
         human: false,
@@ -224,11 +230,14 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       return c.json({ pending }, 201);
     })
     .post("/pairings/confirm", jsonBody(ConfirmPairingBody), (c) => {
-      if (isRemoteRequest(c)) {
+      if (
+        isRemoteRequest(c) ||
+        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
+      ) {
         throw new ServiceError(
           403,
           "local_confirmation_required",
-          "Channel pairing must be confirmed locally",
+          "Channel pairing must be confirmed by a local human",
         );
       }
       const body = c.req.valid("json");
@@ -250,6 +259,16 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       );
     })
     .delete("/pairings/:id", (c) => {
+      if (
+        isRemoteRequest(c) ||
+        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
+      ) {
+        throw new ServiceError(
+          403,
+          "local_confirmation_required",
+          "Channel pairing revocation requires a local human session",
+        );
+      }
       const revoked = deps.pairingStore.revokeById(c.req.param("id"));
       if (!revoked) {
         throw notFound("Paired channel not found", "channel_pairing_not_found");
@@ -257,7 +276,19 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       return c.json({ ok: true as const });
     })
     .post("/tickets", jsonBody(IssueTicketBody), (c) => {
-      const ticket = gateway.actionTickets.issue(c.req.valid("json"));
+      if (
+        isRemoteRequest(c) ||
+        c.req.header("x-studio-actor-kind")?.trim().toLowerCase() === "bot"
+      ) {
+        throw new ServiceError(
+          403,
+          "local_confirmation_required",
+          "Channel action tickets can only be issued locally by a human",
+        );
+      }
+      const body = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: `${body.actionKey}\n${body.choiceKey ?? ""}` });
+      const ticket = gateway.actionTickets.issue(body);
       return c.json({ ticket }, 201);
     })
     .post("/inbound", jsonBody(InboundPayloadSchema), async (c) => {

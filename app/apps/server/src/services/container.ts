@@ -43,6 +43,7 @@ import {
   type PowerStateProvider,
 } from "./automations/power-gate";
 import { BrowserService } from "./browser/browser-service";
+import { badRequest } from "./errors";
 import { type Exec, runTool } from "./exec";
 import { type FactoryOptions, FactoryService } from "./factory/factory-service";
 import { type FactoryGithub, GithubFactoryPort } from "./factory/github-port";
@@ -724,6 +725,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     workspaceFs: (session) =>
       workspaceFsFor({ runner: opts.runner, runners, home: opts.paths.home }, session),
   };
+  const activeTabBySession = new Map<string, string>();
   const computerCommitTool = createComputerCommitTool({
     gate: services.computerCommitGate,
     readLiveTarget: async ({
@@ -740,6 +742,7 @@ export function createServices(opts: ServicesOptions): AppServices {
       } catch {
         return undefined;
       }
+      activeTabBySession.set(sessionId, activeTab.tabId);
       const liveBinding = computeBrowserTargetBinding({
         ...step,
         url: parsed.toString(),
@@ -750,8 +753,17 @@ export function createServices(opts: ServicesOptions): AppServices {
         targetHash: liveBinding.targetHash,
       };
     },
-    dispatchStep: async ({ sessionId, step, destination }) =>
-      dispatchComputerBrowserStep(services.browser, sessionId, step, destination.url.toString()),
+    dispatchStep: async ({ sessionId, step, destination }) => {
+      const pinnedTabId = activeTabBySession.get(sessionId);
+      activeTabBySession.delete(sessionId);
+      return dispatchComputerBrowserStep(
+        services.browser,
+        sessionId,
+        step,
+        destination.url.toString(),
+        pinnedTabId,
+      );
+    },
   });
   services.tools = new ToolRegistry([...allTools, computerCommitTool], services, opts.log);
   return services;
@@ -762,9 +774,10 @@ async function dispatchComputerBrowserStep(
   sessionId: string,
   step: ComputerBrowserStep,
   validatedUrl: string,
+  tabId?: string,
 ): Promise<string> {
   if (step.action === "navigate") {
-    const res = await browser.agentNavigate(sessionId, validatedUrl);
+    const res = await browser.agentNavigate(sessionId, validatedUrl, tabId);
     return JSON.stringify({
       action: step.action,
       url: res.url ?? validatedUrl,
@@ -772,18 +785,18 @@ async function dispatchComputerBrowserStep(
     });
   }
   if (step.action === "snapshot") {
-    const snap = await browser.agentCommand({ name: "browser.snapshot", sessionId });
+    const snap = await browser.agentCommand({ name: "browser.snapshot", sessionId, tabId });
     return `${snap.title} - ${snap.url}\n${snap.snapshot}`;
   }
   if (step.action === "screenshot") {
-    const shot = await browser.agentCommand({ name: "browser.screenshot", sessionId });
+    const shot = await browser.agentCommand({ name: "browser.screenshot", sessionId, tabId });
     return JSON.stringify({ action: step.action, bytes: shot.data?.length ?? 0 });
   }
   if (step.action === "click") {
     if (!step.ref) {
-      throw new Error("computer_browser_step click requires ref");
+      throw badRequest("computer_browser_step click requires ref", "missing_browser_ref");
     }
-    await browser.agentCommand({ name: "browser.click", sessionId, ref: step.ref });
+    await browser.agentCommand({ name: "browser.click", sessionId, ref: step.ref, tabId });
     return `Clicked ${step.ref}`;
   }
   if (step.action === "type") {
@@ -793,17 +806,26 @@ async function dispatchComputerBrowserStep(
       ref: step.ref,
       text: step.text ?? "",
       submit: step.submitsForm,
+      tabId,
     });
     return "Typed text";
   }
   if (step.action === "press") {
-    await browser.agentCommand({ name: "browser.press", sessionId, key: step.key ?? "Enter" });
+    await browser.agentCommand({
+      name: "browser.press",
+      sessionId,
+      key: step.key ?? "Enter",
+      tabId,
+    });
     return `Pressed ${step.key ?? "Enter"}`;
   }
   if (step.action === "accept_dialog") {
     const dialogId = typeof step.args?.dialogId === "string" ? step.args.dialogId : "";
     if (!dialogId) {
-      throw new Error("computer_browser_step accept_dialog requires args.dialogId");
+      throw badRequest(
+        "computer_browser_step accept_dialog requires args.dialogId",
+        "missing_dialog_id",
+      );
     }
     await browser.agentCommand({ name: "browser.dialog", sessionId, dialogId, accept: true });
     return "Accepted dialog";
@@ -811,10 +833,18 @@ async function dispatchComputerBrowserStep(
   if (step.action === "evaluate") {
     const expression =
       typeof step.args?.expression === "string" ? step.args.expression : (step.text ?? "null");
-    const evalRes = await browser.agentCommand({ name: "browser.evaluate", sessionId, expression });
+    const evalRes = await browser.agentCommand({
+      name: "browser.evaluate",
+      sessionId,
+      expression,
+      tabId,
+    });
     return JSON.stringify(evalRes);
   }
-  return JSON.stringify({ action: step.action, url: validatedUrl, status: "dispatched" });
+  throw badRequest(
+    `Unsupported computer_browser_step action: ${step.action}`,
+    "unsupported_browser_action",
+  );
 }
 
 /** The built-in image engines, reading Gemini and OpenAI keys from the OS keychain. */

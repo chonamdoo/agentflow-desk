@@ -7,7 +7,9 @@ import {
   SnapshotValidationError,
 } from "./projection-db";
 
-const WATCH_CURSOR_RE = /--cursor\s+(v1:\d+:\d+(?:;[^\s]+)?)/;
+const WATCH_CURSOR_LINE_RE =
+  /^(?:[^\n]*—\s+resume\s+with\s+)?--cursor\s+(v1:\d+:\d+(?:;[^\s]{1,4000})?)\s*$/gm;
+const MAX_WATCH_CURSOR_LEN = 4096;
 
 function parseJsonWatchLine(line: string): Record<string, unknown> | null {
   const trimmed = line.trim();
@@ -29,10 +31,17 @@ function extractWatchSeq(record: Record<string, unknown>): number | null {
 }
 
 function parseResumeCursor(stderr: string): string | null {
-  const match = WATCH_CURSOR_RE.exec(stderr);
-  const token = match?.[1];
-  if (!token || /[\s\0\p{Cc}]/u.test(token)) return null;
-  return token;
+  let matched: string | null = null;
+  WATCH_CURSOR_LINE_RE.lastIndex = 0;
+  let m = WATCH_CURSOR_LINE_RE.exec(stderr);
+  while (m !== null) {
+    const candidate = m[1];
+    if (candidate && candidate.length <= MAX_WATCH_CURSOR_LEN && !/[\s\0\p{Cc}]/u.test(candidate)) {
+      matched = candidate;
+    }
+    m = WATCH_CURSOR_LINE_RE.exec(stderr);
+  }
+  return matched;
 }
 
 function isUnsupportedFlagError(stderr: string, flag: string): boolean {
@@ -49,6 +58,21 @@ function isUnsupportedFlagError(stderr: string, flag: string): boolean {
 function isInvalidCursorError(stderr: string): boolean {
   const lower = stderr.toLowerCase();
   return lower.includes("cursor") && (lower.includes("invalid") || lower.includes("malformed"));
+}
+
+function isInvalidSinceSeqError(stderr: string): boolean {
+  const lower = stderr.toLowerCase();
+  return (
+    (lower.includes("since-seq") || lower.includes("since_seq")) &&
+    (lower.includes("invalid") || lower.includes("out of range") || lower.includes("malformed"))
+  );
+}
+
+function clampPositiveMs(value: number | undefined, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return fallback;
 }
 
 export interface ProjectorCall {
@@ -143,7 +167,7 @@ const DEFAULT_RECONCILE_INTERVAL_MS = 10_000;
 const DEFAULT_RECONCILE_TIMEOUT_S = 5;
 const DEFAULT_WATCH_TIMEOUT_MS = 3_700_000;
 const DEFAULT_WATCH_BACKOFF_BASE_MS = 2_000;
-const DEFAULT_WATCH_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_WATCH_BACKOFF_MAX_MS = 30_000;
 const DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS = 2_000;
 const DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS = 60_000;
 const DEFAULT_WATCH_MAX_FAST_PAGES = 32;
@@ -221,15 +245,28 @@ export class Projector {
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
     this.reconcileTimeoutS = options.reconcileTimeoutS ?? DEFAULT_RECONCILE_TIMEOUT_S;
     this.watchTimeoutMs = options.watchTimeoutMs ?? DEFAULT_WATCH_TIMEOUT_MS;
-    this.watchBackoffBaseMs = options.watchBackoffBaseMs ?? DEFAULT_WATCH_BACKOFF_BASE_MS;
-    this.watchBackoffMaxMs = options.watchBackoffMaxMs ?? DEFAULT_WATCH_BACKOFF_MAX_MS;
-    this.watchNoProgressBackoffBaseMs =
-      options.watchNoProgressBackoffBaseMs ?? DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS;
-    this.watchNoProgressBackoffMaxMs =
-      options.watchNoProgressBackoffMaxMs ?? DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS;
-    this.watchMaxFastPages = Math.max(
-      1,
-      Math.floor(options.watchMaxFastPages ?? DEFAULT_WATCH_MAX_FAST_PAGES),
+    this.watchBackoffBaseMs = clampPositiveMs(
+      options.watchBackoffBaseMs,
+      DEFAULT_WATCH_BACKOFF_BASE_MS,
+    );
+    this.watchBackoffMaxMs = Math.max(
+      this.watchBackoffBaseMs,
+      clampPositiveMs(options.watchBackoffMaxMs, DEFAULT_WATCH_BACKOFF_MAX_MS),
+    );
+    this.watchNoProgressBackoffBaseMs = clampPositiveMs(
+      options.watchNoProgressBackoffBaseMs,
+      DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS,
+    );
+    this.watchNoProgressBackoffMaxMs = Math.max(
+      this.watchNoProgressBackoffBaseMs,
+      clampPositiveMs(
+        options.watchNoProgressBackoffMaxMs,
+        DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS,
+      ),
+    );
+    this.watchMaxFastPages = clampPositiveMs(
+      options.watchMaxFastPages,
+      DEFAULT_WATCH_MAX_FAST_PAGES,
     );
     this.watchHealthyAfterMs = options.watchHealthyAfterMs ?? DEFAULT_WATCH_HEALTHY_AFTER_MS;
     this.onSnapshot = options.onSnapshot;
@@ -725,6 +762,8 @@ export class Projector {
         maxSeqThisRun !== null && (prevSinceSeq === null || maxSeqThisRun > prevSinceSeq);
       if (cursorAdvanced) {
         this.watchCursor = resumedCursor;
+      } else if (seqAdvanced && resumedCursor === null) {
+        this.watchCursor = null;
       }
       if (seqAdvanced && maxSeqThisRun !== null) {
         this.watchSinceSeq = maxSeqThisRun;
@@ -742,6 +781,9 @@ export class Projector {
           useNoProgressBackoff = true;
         } else if (isInvalidCursorError(stderrText)) {
           this.watchCursor = null;
+          useNoProgressBackoff = true;
+        } else if (isInvalidSinceSeqError(stderrText)) {
+          this.watchSinceSeq = null;
           useNoProgressBackoff = true;
         }
       }

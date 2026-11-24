@@ -26,9 +26,10 @@ import {
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import { zipAutomations } from "../services/automations/import";
 import { exportAutomation } from "../services/automations/markdown";
-import { runPrecheck, validateExtraAgentArgs } from "../services/automations/precheck-runner";
+import { validateExtraAgentArgs } from "../services/automations/precheck-runner";
 import type { AppServices } from "../services/container";
 import { featureGateMiddleware } from "./feature-guard";
 import { jsonBody, queryOf } from "./validate";
@@ -37,26 +38,6 @@ const ValidateExtraArgsRequest = z
   .object({
     args: z.array(z.string()).max(64),
     projectId: z.string().min(1).max(160).optional(),
-  })
-  .strict();
-
-const EvaluatePrecheckRequest = z
-  .object({
-    projectId: z.string().min(1).max(160),
-    command: z.string().min(1).max(256),
-    args: z.array(z.string().max(1_024)).max(64).optional(),
-    timeoutMs: z.number().int().min(100).max(120_000).optional(),
-    maxOutputBytes: z
-      .number()
-      .int()
-      .min(256)
-      .max(4 * 1024 * 1024)
-      .optional(),
-    previousOutputSha256: z
-      .string()
-      .regex(/^[0-9a-f]{64}$/i)
-      .optional(),
-    unchangedSkip: z.boolean().optional(),
   })
   .strict();
 
@@ -86,7 +67,9 @@ export function automationRoutes(s: AppServices) {
     .use("*", featureGateMiddleware(s.flags, "automations"))
     .get("/", queryOf(ListAutomationsQuery), (c) => c.json(a.list(c.req.valid("query").projectId)))
     .post("/", jsonBody(CreateAutomationRequest), (c) => {
-      const created = a.definitions.create(c.req.valid("json"));
+      const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
+      const created = a.definitions.create(req);
       a.refresh();
       return c.json(itemOf(s, created), 201);
     })
@@ -158,23 +141,11 @@ export function automationRoutes(s: AppServices) {
       const result = validateExtraAgentArgs(req.args, { allowedAddDirRoots });
       return c.json(result, result.ok ? 200 : 400);
     })
-    .post("/precheck/evaluate", jsonBody(EvaluatePrecheckRequest), async (c) => {
-      const req = c.req.valid("json");
-      const project = s.projects.get(req.projectId);
-      const result = await runPrecheck({
-        command: req.command,
-        args: req.args,
-        cwd: project.path,
-        timeoutMs: req.timeoutMs,
-        maxOutputBytes: req.maxOutputBytes,
-        previousOutputSha256: req.previousOutputSha256,
-        unchangedSkip: req.unchangedSkip,
-      });
-      return c.json(result);
-    })
     .get("/:id", (c) => c.json(itemOf(s, a.definitions.get(c.req.param("id")))))
     .patch("/:id", jsonBody(UpdateAutomationRequest), (c) => {
-      const updated = a.definitions.update(c.req.param("id"), c.req.valid("json"));
+      const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
+      const updated = a.definitions.update(c.req.param("id"), req);
       a.refresh();
       return c.json(itemOf(s, updated));
     })

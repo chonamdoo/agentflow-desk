@@ -60,6 +60,8 @@ export interface NativeTab {
  * them through. Views are hidden, never removed, while they live: a removed view stops
  * answering captures.
  */
+const guardedPartitions = new WeakSet<Session>();
+
 export class SessionBrowser implements RelayHost {
   readonly relay: CdpRelay;
   readonly secret = randomBytes(32).toString("hex");
@@ -72,6 +74,17 @@ export class SessionBrowser implements RelayHost {
     readonly sessionId: string,
     private readonly host: SessionBrowserHost,
   ) {
+    if (!guardedPartitions.has(host.partition) && host.partition.webRequest) {
+      guardedPartitions.add(host.partition);
+      host.partition.webRequest.onBeforeRequest((details, callback) => {
+        if (isAllowedBrowserEgressUrl(details.url)) {
+          callback({});
+          return;
+        }
+        host.log(`browser: blocked subresource egress to ${details.url.slice(0, 200)}`);
+        callback({ cancel: true });
+      });
+    }
     this.relay = new CdpRelay(this, {
       product: host.product,
       userAgent: host.userAgent,

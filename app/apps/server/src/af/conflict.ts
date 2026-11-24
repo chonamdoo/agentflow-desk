@@ -16,6 +16,7 @@ export interface AfWorktreeOverlap {
 
 export const DEFAULT_MAX_CONFLICT_RUNS_PER_PROJECT = 25;
 export const DEFAULT_MAX_CONFLICT_PAIRS_PER_PROJECT = 300;
+export const DEFAULT_MAX_CONFLICT_TOTAL_RUNS = 100;
 
 export interface AfConflictTrackerDeps {
   readonly db: ProjectionDb;
@@ -23,6 +24,7 @@ export interface AfConflictTrackerDeps {
   readonly intervalMs?: number;
   readonly maxRunsPerProject?: number;
   readonly maxPairsPerProject?: number;
+  readonly maxTotalRuns?: number;
   readonly onUpdated?: () => void;
   readonly log?: (message: string) => void;
 }
@@ -74,6 +76,8 @@ export class AfConflictTracker {
   private inFlight: Promise<AfWorktreeOverlap[]> | undefined;
   private rerunPending = false;
   private timer: ReturnType<typeof setInterval> | undefined;
+  private readonly loggedCapState = new Map<string, string>();
+  private rotationStep = 0;
 
   constructor(private readonly deps: AfConflictTrackerDeps) {}
 
@@ -168,18 +172,40 @@ export class AfConflictTracker {
       this.deps.maxPairsPerProject >= 1
         ? Math.floor(this.deps.maxPairsPerProject)
         : DEFAULT_MAX_CONFLICT_PAIRS_PER_PROJECT;
+    const maxTotalRuns =
+      typeof this.deps.maxTotalRuns === "number" &&
+      Number.isFinite(this.deps.maxTotalRuns) &&
+      this.deps.maxTotalRuns >= 2
+        ? Math.floor(this.deps.maxTotalRuns)
+        : DEFAULT_MAX_CONFLICT_TOTAL_RUNS;
+    let remainingTotalRuns = maxTotalRuns;
+    const step = this.rotationStep;
+    this.rotationStep += 1;
 
     const result: AfWorktreeOverlap[] = [];
     for (const [projectId, projectRuns] of liveByProject) {
-      if (projectRuns.length < 2 || this.shutdown.signal.aborted) continue;
+      if (projectRuns.length < 2 || remainingTotalRuns < 2 || this.shutdown.signal.aborted) {
+        continue;
+      }
       const project = projectById.get(projectId);
       if (!project) continue;
       const allSortedRuns = [...projectRuns].sort((a, b) => a.run.localeCompare(b.run));
-      const sortedRuns = allSortedRuns.slice(0, maxRunsPerProject);
+      const projectBudget = Math.min(maxRunsPerProject, remainingTotalRuns);
+      const offset = allSortedRuns.length > projectBudget ? step % allSortedRuns.length : 0;
+      const rotated =
+        offset === 0
+          ? allSortedRuns
+          : [...allSortedRuns.slice(offset), ...allSortedRuns.slice(0, offset)];
+      const sortedRuns = rotated.slice(0, projectBudget);
+      remainingTotalRuns -= sortedRuns.length;
       if (allSortedRuns.length > sortedRuns.length) {
-        this.deps.log?.(
-          `conflict tracker: capped live runs for ${projectId} (${sortedRuns.length}/${allSortedRuns.length})`,
-        );
+        const capSignature = `${sortedRuns.length}/${allSortedRuns.length}`;
+        if (this.loggedCapState.get(projectId) !== capSignature) {
+          this.loggedCapState.set(projectId, capSignature);
+          this.deps.log?.(`conflict tracker: capped live runs for ${projectId} (${capSignature})`);
+        }
+      } else {
+        this.loggedCapState.delete(projectId);
       }
       const changedByRun = new Map<string, string[]>();
 

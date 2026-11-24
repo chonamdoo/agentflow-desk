@@ -66,6 +66,7 @@ export class DesktopApp {
   private readonly dist = import.meta.dirname;
   private window!: MainWindow;
   private rendererLifecycle: RendererLifecycleController | undefined;
+  private recyclingWindow: MainWindow | null = null;
   private tray!: AppTray;
   private badge!: AppBadge;
   private readonly keepAwake = new KeepAwake();
@@ -160,14 +161,17 @@ export class DesktopApp {
         return this.toLifecycleWindowHandle(created);
       },
       flushState: async () => {
+        this.recyclingWindow = this.window;
         await this.window.flushState();
       },
       canRecycle: () =>
         this.loaded &&
         !this.connecting &&
         this.uiLoad === undefined &&
+        Boolean(this.browser) &&
         this.browser.browsers.views().length === 0,
       onRecycled: () => {
+        this.recyclingWindow = null;
         this.loaded = false;
       },
       log: this.log,
@@ -175,12 +179,14 @@ export class DesktopApp {
     this.window = this.createMainWindow(!this.args.hidden && !openedAtLogin());
     this.rendererLifecycle.attachWindow(this.toLifecycleWindowHandle(this.window));
     this.bindWindowLifecycleEvents(this.window);
-    this.badge = new AppBadge(() => this.window.window, this.asset("badge.png"));
-    this.browser = new NativeBrowserFeature({ window: () => this.window.window, log: this.log });
+    const liveBrowserWindow = () =>
+      this.window && !this.window.isDestroyed() ? this.window.window : null;
+    this.badge = new AppBadge(liveBrowserWindow, this.asset("badge.png"));
+    this.browser = new NativeBrowserFeature({ window: liveBrowserWindow, log: this.log });
     registerBridge({
       info: () => this.info(),
-      origin: () => this.window.serverOrigin,
-      window: () => this.window.window,
+      origin: () => this.window?.serverOrigin ?? null,
+      window: () => liveBrowserWindow() ?? this.window.window,
       showWindow: () => this.show(),
       setBadge: (count) => this.badge.set(count),
       icon: this.asset("icon.png"),
@@ -416,6 +422,10 @@ export class DesktopApp {
       if (this.window === mainWindow) lifecycle.onWindowFocused();
     });
     bw.on("closed", () => {
+      if (this.recyclingWindow === mainWindow) {
+        this.recyclingWindow = null;
+        return;
+      }
       if (this.window === mainWindow) lifecycle.onWindowClosedExternally();
     });
   }
@@ -513,13 +523,14 @@ export class DesktopApp {
         }
         clearTimeout(watchdog);
         hardStop.cancel();
-        this.rendererLifecycle?.dispose();
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.
         clearTimeout(watchdog);
         hardStop.cancel();
         this.log(`app: while quitting: ${String(error)}`);
+      } finally {
+        this.rendererLifecycle?.dispose();
       }
       this.quitReady = true;
       app.quit();

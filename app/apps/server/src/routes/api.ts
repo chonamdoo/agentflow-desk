@@ -31,8 +31,9 @@ import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
 import { getRequestMobileSession } from "../network/ingress";
 import type { InboxSnapshot } from "../realtime/hub";
+import { isRemoteRequest } from "../security";
 import type { AppServices } from "../services/container";
-import { badRequest } from "../services/errors";
+import { badRequest, ServiceError } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
@@ -94,6 +95,7 @@ export interface ApiContext {
   channelGateway?: ChannelGateway;
   deliverChannelPairingCode?: PairingCodeDeliverySink;
   webhookIngress?: SignedWebhookIngress;
+  serverPort?: () => number;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
@@ -139,15 +141,31 @@ export function createApi(ctx: ApiContext) {
   const channelPairingStore =
     ctx.channelPairingStore ??
     new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
-  const resolveProjectPath = async (idOrPath: string): Promise<string | undefined> => {
-    const view = projectView();
-    const projectedPath = view.active ? view.projected(idOrPath)?.path : undefined;
-    if (projectedPath) return projectedPath;
-    try {
-      return s.projects.get(idOrPath).path;
-    } catch {
+  const resolveProjectPath = async (id: string): Promise<string | undefined> => {
+    const trimmed = id.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.includes("/") ||
+      trimmed.includes("\\") ||
+      trimmed.includes("..")
+    ) {
       return undefined;
     }
+    const view = projectView();
+    const projectedPath = view.active ? view.projected(trimmed)?.path : undefined;
+    if (projectedPath) return projectedPath;
+    try {
+      return s.projects.get(trimmed).path;
+    } catch (error) {
+      if (error instanceof ServiceError && error.status === 404) return undefined;
+      throw error;
+    }
+  };
+  const currentReservedPorts = (): readonly number[] => {
+    const port = ctx.serverPort?.();
+    return typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535
+      ? [port]
+      : [];
   };
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
@@ -289,7 +307,7 @@ export function createApi(ctx: ApiContext) {
         sessionRoutes(s, ctx.network.token, afGuard, ctx.prepareProjectGit, afInvokeFn),
       )
       .route("/sessions", workbenchRoutes(s, afGuard))
-      .route("/sessions", sessionBrowserRoutes(s))
+      .route("/sessions", sessionBrowserRoutes(s, { reservedPorts: currentReservedPorts }))
       .route("/browser", browserRoutes(s))
       .route("/images", imageRoutes(s))
       .route("/agent-config", agentConfigRoutes(s))
@@ -321,6 +339,7 @@ export function createApi(ctx: ApiContext) {
                 ? undefined
                 : { kind: "human", id: mobile.id ?? "mobile-human" };
             }
+            if (isRemoteRequest(c)) return undefined;
             return { kind: "human", id: "local-human" };
           },
           log: ctx.log,

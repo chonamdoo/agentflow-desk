@@ -340,9 +340,16 @@ describe("Wave 5.1–5.3 production wiring", () => {
       const pairingId = (reqPair.body as { pending: { pairingId: string } }).pending.pairingId;
       expect(deliveredCodes).toHaveLength(1);
 
+      const confirmedWithoutHuman = await api("POST", "/channels/pairings/confirm", {
+        pairingId,
+        confirmationCode: deliveredCodes[0],
+      });
+      expect(confirmedWithoutHuman.status).toBe(400);
+
       const confirmed = await api("POST", "/channels/pairings/confirm", {
         pairingId,
         confirmationCode: deliveredCodes[0],
+        confirmedHuman: true,
       });
       expect(confirmed.status).toBe(201);
       const channelToken = (confirmed.body as { token: string }).token;
@@ -547,6 +554,13 @@ describe("Wave 5.1–5.3 production wiring", () => {
       });
       expect(badArgs.status).toBe(400);
       expect(badArgs.body).toMatchObject({ ok: false });
+
+      const removedPrecheckExec = await api("POST", "/automations/precheck/evaluate", {
+        projectId: "proj-wave5",
+        command: "/bin/sh",
+        args: ["-c", "echo hi"],
+      });
+      expect(removedPrecheckExec.status).toBe(404);
 
       const commitCall = await server.services.tools.call(
         "computer_browser_step",

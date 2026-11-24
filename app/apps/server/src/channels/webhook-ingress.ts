@@ -263,7 +263,12 @@ export class SignedWebhookIngress {
 
     const rawBodyText = decodeStrictUtf8(rawBodyBuf);
     const payload = parseJsonObjectSafe(rawBodyText);
-    assertNoPlaintextSecrets({ text: rawBodyText });
+    try {
+      assertNoPlaintextSecrets({ text: rawBodyText });
+    } catch (error) {
+      this.deduplicator.commit(dedupKey, nowMs);
+      throw error;
+    }
     const event: ExternalWebhookEvent = Object.freeze({
       provider,
       deliveryId: verified.deliveryId,

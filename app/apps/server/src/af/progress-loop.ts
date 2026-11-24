@@ -122,6 +122,7 @@ export class AfProgressLoop {
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private cachedHostId: string | undefined;
+  private roundRobinOffset = 0;
 
   constructor(
     readonly deps: AfProgressLoopDeps,
@@ -249,7 +250,15 @@ export class AfProgressLoop {
         if (card.run) cardByRun.set(card.run, card);
       }
 
-      for (const runRecord of this.deps.db.getRuns(project.id)) {
+      const runs = this.deps.db.getRuns(project.id);
+      const startIndex = runs.length > 0 ? this.roundRobinOffset % runs.length : 0;
+      const orderedRuns =
+        startIndex === 0 ? runs : [...runs.slice(startIndex), ...runs.slice(0, startIndex)];
+      if (runs.length > 1) {
+        this.roundRobinOffset = (this.roundRobinOffset + 1) % runs.length;
+      }
+
+      for (const runRecord of orderedRuns) {
         if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
         const compositeKey = `${project.id}:${runRecord.run}`;
         const row = runRecord.row;

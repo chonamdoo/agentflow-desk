@@ -251,6 +251,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     channelGateway: opts.channelGateway,
     deliverChannelPairingCode: opts.deliverChannelPairingCode,
     webhookIngress: opts.webhookIngress,
+    serverPort: () => port,
     log,
     shutdown: ({ stopRunner }) => {
       opts.onShutdownStart?.();

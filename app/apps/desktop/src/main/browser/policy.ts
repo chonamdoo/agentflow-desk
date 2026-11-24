@@ -74,50 +74,161 @@ function isBlockedNonLoopbackIpv4(ip: number): boolean {
   return a >= 224;
 }
 
-function isBlockedNonLoopbackIpv6(rawHost: string): boolean {
-  const lower = rawHost.toLowerCase();
-  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return false;
-  if (lower.includes("%")) return true;
-  if (lower === "::" || lower === "0:0:0:0:0:0:0:0") return true;
-  const mappedV4 = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-fx.]+)$/i.exec(lower);
-  if (mappedV4?.[1]) {
-    const v4 = parseIpv4Int(mappedV4[1]);
-    return v4 === null || isBlockedNonLoopbackIpv4(v4);
+function parseIpv6Bytes(rawHost: string): Uint8Array | null {
+  const stripped =
+    rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  if (!stripped.includes(":") || stripped.includes("%")) return null;
+  const doubleColonParts = stripped.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegments = (segment: string, allowTrailingIpv4: boolean): number[] | null => {
+    if (segment === "") return [];
+    const tokens = segment.split(":");
+    const words: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === undefined) return null;
+      if (allowTrailingIpv4 && i === tokens.length - 1 && token.includes(".")) {
+        const ipv4 = parseIpv4Int(token);
+        if (ipv4 === null) return null;
+        words.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+        continue;
+      }
+      if (!/^[0-9a-fA-F]{1,4}$/.test(token)) return null;
+      words.push(Number.parseInt(token, 16));
+    }
+    return words;
+  };
+
+  let words: number[];
+  if (doubleColonParts.length === 1) {
+    const parsed = parseSegments(doubleColonParts[0] ?? "", true);
+    if (parsed?.length !== 8) return null;
+    words = parsed;
+  } else {
+    const left = parseSegments(doubleColonParts[0] ?? "", false);
+    const right = parseSegments(doubleColonParts[1] ?? "", true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    words = [...left, ...new Array<number>(missing).fill(0), ...right];
   }
-  const mappedHex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
-  if (mappedHex?.[1] && mappedHex[2]) {
-    const hi = Number.parseInt(mappedHex[1], 16);
-    const lo = Number.parseInt(mappedHex[2], 16);
-    return isBlockedNonLoopbackIpv4(((hi << 16) | lo) >>> 0);
+
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    const w = words[i] ?? 0;
+    out[i * 2] = (w >>> 8) & 0xff;
+    out[i * 2 + 1] = w & 0xff;
   }
-  if (/^64:ff9b::/.test(lower)) return true;
-  const firstWord = lower.split(":")[0] ?? "";
-  if (/^[0-9a-f]{1,4}$/.test(firstWord)) {
-    const val = Number.parseInt(firstWord, 16);
-    if ((val & 0xfe00) === 0xfc00) return true;
-    if ((val & 0xffc0) === 0xfe80) return true;
-    if ((val & 0xff00) === 0xff00) return true;
-  }
-  return false;
+  return out;
 }
 
-export function isAllowedBrowserEgressUrl(rawUrl: string): boolean {
-  if (!isAllowedBrowserUrl(rawUrl)) return false;
+function bytesPrefixZero(bytes: Uint8Array, count: number): boolean {
+  for (let i = 0; i < count; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+function readU32(bytes: Uint8Array, offset: number): number {
+  return (
+    (((bytes[offset] ?? 0) << 24) |
+      ((bytes[offset + 1] ?? 0) << 16) |
+      ((bytes[offset + 2] ?? 0) << 8) |
+      (bytes[offset + 3] ?? 0)) >>>
+    0
+  );
+}
+
+function isBlockedNonLoopbackIpv6(rawHost: string): boolean {
+  const bytes = parseIpv6Bytes(rawHost);
+  if (!bytes) return true;
+  if (bytesPrefixZero(bytes, 15) && bytes[15] === 1) return false;
+  if (bytesPrefixZero(bytes, 16)) return true;
+  if (bytesPrefixZero(bytes, 12)) return true;
+  if (bytesPrefixZero(bytes, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isBlockedNonLoopbackIpv4(readU32(bytes, 12));
+  }
+  if (
+    bytesPrefixZero(bytes, 8) &&
+    bytes[8] === 0xff &&
+    bytes[9] === 0xff &&
+    bytes[10] === 0 &&
+    bytes[11] === 0
+  ) {
+    return isBlockedNonLoopbackIpv4(readU32(bytes, 12));
+  }
+  const b0 = bytes[0] ?? 0;
+  const b1 = bytes[1] ?? 0;
+  const b2 = bytes[2] ?? 0;
+  const b3 = bytes[3] ?? 0;
+  if (b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b) return true;
+  if (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((v) => v === 0)) return true;
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) return true;
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true;
+  if (
+    b0 === 0x20 &&
+    b1 === 0x01 &&
+    b2 === 0x00 &&
+    b3 === 0x02 &&
+    bytes[4] === 0 &&
+    bytes[5] === 0
+  ) {
+    return true;
+  }
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && ((b3 & 0xf0) === 0x10 || (b3 & 0xf0) === 0x20)) {
+    return true;
+  }
+  if (b0 === 0x20 && b1 === 0x02) return true;
+  if (b0 === 0x3f && b1 === 0xff && (b2 & 0xf0) === 0x00) return true;
+  if (b0 === 0x5f && b1 === 0x00) return true;
+  if ((b0 & 0xfe) === 0xfc) return true;
+  if (b0 === 0xfe && ((b1 & 0xc0) === 0x80 || (b1 & 0xc0) === 0xc0)) return true;
+  return b0 === 0xff;
+}
+
+export function isAllowedBrowserEgressUrl(
+  rawUrl: string,
+  extraReservedPorts?: ReadonlySet<number> | readonly number[],
+): boolean {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     return false;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  if (parsed.protocol === "about:") {
+    return parsed.pathname === "blank" || parsed.pathname === "srcdoc";
+  }
+  if (parsed.protocol === "data:" || parsed.protocol === "blob:") {
     return true;
+  }
+  if (
+    parsed.protocol !== "http:" &&
+    parsed.protocol !== "https:" &&
+    parsed.protocol !== "ws:" &&
+    parsed.protocol !== "wss:"
+  ) {
+    return false;
+  }
+  if (
+    (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+    !isAllowedBrowserUrl(rawUrl)
+  ) {
+    return false;
   }
   if (parsed.username !== "" || parsed.password !== "") {
     return false;
   }
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  const defaultPort = parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
   if (!Number.isInteger(port) || port < 1 || port > 65535 || RESERVED_DESK_PORTS.has(port)) {
     return false;
+  }
+  if (extraReservedPorts) {
+    for (const p of extraReservedPorts) {
+      if (p === port) return false;
+    }
   }
   const host = parsed.hostname
     .replace(/^\[|\]$/g, "")
