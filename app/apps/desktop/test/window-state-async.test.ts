@@ -139,7 +139,7 @@ describe("MainWindow async atomic state persistence", () => {
     const stateFile = join(dir, "desktop", "window-state.json");
     const logs: string[] = [];
 
-    new MainWindow({
+    const win = new MainWindow({
       preload: "/tmp/unused-preload.cjs",
       icon: "/tmp/unused-icon.png",
       stateFile,
@@ -149,6 +149,7 @@ describe("MainWindow async atomic state persistence", () => {
       quit: () => undefined,
       onRendererGone: () => undefined,
     });
+    const flushSpy = vi.spyOn(win, "flushState");
 
     mockWindow.bounds = { x: 110, y: 130, width: 1100, height: 700 };
     mockWindow.emit("resize");
@@ -158,10 +159,12 @@ describe("MainWindow async atomic state persistence", () => {
     mockWindow.emit("resize");
 
     await vi.advanceTimersByTimeAsync(399);
+    expect(flushSpy).toHaveBeenCalledTimes(0);
     expect(existsSync(stateFile)).toBe(false);
     expect(fsSpy.openCount).toBe(0);
 
     await vi.advanceTimersByTimeAsync(1);
+    expect(flushSpy).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
     await vi.waitFor(() => {
       expect(existsSync(stateFile)).toBe(true);
@@ -219,12 +222,14 @@ describe("MainWindow async atomic state persistence", () => {
     expect(fsSpy.openCount).toBe(1);
 
     vi.useFakeTimers();
+    const closedFlushSpy = vi.spyOn(win, "flushState");
     mockWindow.bounds = { x: 999, y: 999, width: 999, height: 999 };
     mockWindow.emit("resize");
     mockWindow.emit("closed");
     await vi.advanceTimersByTimeAsync(500);
     vi.useRealTimers();
 
+    expect(closedFlushSpy).not.toHaveBeenCalled();
     expect(fsSpy.openCount).toBe(1);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({
       x: 300,
