@@ -332,7 +332,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(res.violations.filter((v) => v.file === "crates/af-cli/src/lib.rs")).toHaveLength(4);
   });
 
-  it("blocks manifest test-config/script edits including patchedDependencies, jest subkeys, pyproject testpaths, Cargo required-features, and allows humanOverride", () => {
+  it("blocks manifest test-config/script edits including patchedDependencies, jest subkeys, pyproject testpaths, Cargo required-features, and enforces authenticated ownerOverride proof", () => {
     const weakeningDiff = [
       [
         "diff --git a/app/package.json b/app/package.json",
@@ -383,9 +383,19 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       decidedAt: 1_732_000_000_000,
       reason: "Approved CI matrix adjustment for macOS runner deprecation",
     };
+    const authVerifier = (
+      proof: OwnerOverrideProof,
+      ctx: { readonly baseCommit: string | null; readonly headCommit: string | null },
+    ) =>
+      proof.approvalId === "appr_owner_42" &&
+      proof.ownerId === "owner:namdoo" &&
+      ctx.baseCommit === "4f66fae" &&
+      ctx.headCommit !== null;
+
     const workflowMatrixOverride = evaluateTestTamperGate({
       unifiedDiff: workflowDiff,
       ownerOverride: validProof,
+      verifyOwnerOverride: authVerifier,
       baseCommit: "4f66fae",
       headCommit: "abcdef1234567890abcdef1234567890abcdef12",
     });
@@ -396,6 +406,53 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(workflowMatrixOverride.resultSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(workflowMatrixOverride.ownerOverride).toEqual(validProof);
 
+    const repeatRun = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      verifyOwnerOverride: authVerifier,
+      baseCommit: "4f66fae",
+      headCommit: "abcdef1234567890abcdef1234567890abcdef12",
+    });
+    expect(repeatRun.resultSha256).toBe(workflowMatrixOverride.resultSha256);
+
+    const selfForgedWithoutVerifier = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      baseCommit: "4f66fae",
+      headCommit: "abcdef1234567890abcdef1234567890abcdef12",
+    });
+    expect(selfForgedWithoutVerifier.passed).toBe(false);
+    expect(
+      selfForgedWithoutVerifier.violations.some((v) => v.ruleId === "invalid_owner_override"),
+    ).toBe(true);
+    expect(
+      selfForgedWithoutVerifier.violations.some((v) => v.ruleId === "gate_or_config_weakening"),
+    ).toBe(true);
+
+    const rejectedByVerifier = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      verifyOwnerOverride: () => false,
+      baseCommit: "4f66fae",
+      headCommit: "abcdef1234567890abcdef1234567890abcdef12",
+    });
+    expect(rejectedByVerifier.passed).toBe(false);
+    expect(rejectedByVerifier.violations.some((v) => v.ruleId === "invalid_owner_override")).toBe(
+      true,
+    );
+
+    const throwingVerifier = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: validProof,
+      verifyOwnerOverride: () => {
+        throw new Error("verifier_unavailable");
+      },
+    });
+    expect(throwingVerifier.passed).toBe(false);
+    expect(throwingVerifier.violations.some((v) => v.ruleId === "invalid_owner_override")).toBe(
+      true,
+    );
+
     const legacyBooleanAttempt = evaluateTestTamperGate({
       unifiedDiff: workflowDiff,
       ...({ humanOverride: true } as Record<string, unknown>),
@@ -405,35 +462,98 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       legacyBooleanAttempt.violations.some((v) => v.ruleId === "gate_or_config_weakening"),
     ).toBe(true);
 
-    const invalidOverrideProof = evaluateTestTamperGate({
-      unifiedDiff: workflowDiff,
-      ownerOverride: {
-        approvalId: "",
-        ownerId: "owner:namdoo",
-        decidedAt: 0,
-        reason: "no",
+    const perFieldInvalidProofs: OwnerOverrideProof[] = [
+      { ...validProof, approvalId: "" },
+      { ...validProof, ownerId: "bad id!" },
+      { ...validProof, decidedAt: Number.NaN },
+      { ...validProof, decidedAt: 1.5 },
+      { ...validProof, decidedAt: 0 },
+      { ...validProof, reason: "no" },
+      { ...validProof, reason: "x".repeat(501) },
+      { ...validProof, reason: "has\nnewline" },
+    ];
+    for (const badProof of perFieldInvalidProofs) {
+      const badRes = evaluateTestTamperGate({
+        unifiedDiff: workflowDiff,
+        ownerOverride: badProof,
+        verifyOwnerOverride: () => true,
+      });
+      expect(badRes.passed).toBe(false);
+      expect(badRes.violations.some((v) => v.ruleId === "invalid_owner_override")).toBe(true);
+      expect(badRes.violations.some((v) => v.ruleId === "gate_or_config_weakening")).toBe(true);
+    }
+
+    const nonOverrideableCases = [
+      {
+        diff: makeDeletedFileDiff("app/apps/server/test/vital.test.ts"),
+        rule: "deleted_test_file",
       },
+      {
+        diff: makeNewFileDiff("app/apps/server/test/s.test.ts", ["it.skip('x', () => {});"]),
+        rule: "skipped_or_disabled_test",
+      },
+      {
+        diff: makeNewFileDiff("app/apps/server/test/t.test.ts", [`${DOUBLE_SLASH} @ts-ignore`]),
+        rule: "lint_or_type_suppression",
+      },
+      { diff: "not a valid diff", rule: "invalid_diff_format" },
+      {
+        diff: makeDiff("app/package.json", ['  "zod": "^4.6.7"'], 10),
+        rule: "missing_lockfile_update",
+      },
+    ] as const;
+    for (const c of nonOverrideableCases) {
+      const nonOverrideRes = evaluateTestTamperGate({
+        unifiedDiff: c.diff,
+        ownerOverride: validProof,
+        verifyOwnerOverride: authVerifier,
+        baseCommit: "4f66fae",
+        headCommit: "abcdef1234567890abcdef1234567890abcdef12",
+      });
+      expect(nonOverrideRes.passed).toBe(false);
+      expect(nonOverrideRes.violations.some((v) => v.ruleId === c.rule)).toBe(true);
+    }
+
+    const oversizedWithBadProof = evaluateTestTamperGate({
+      unifiedDiff: "x".repeat(2048),
+      maxDiffBytes: 1024,
+      ownerOverride: { ...validProof, reason: "no" },
+      verifyOwnerOverride: () => true,
     });
-    expect(invalidOverrideProof.passed).toBe(false);
-    expect(invalidOverrideProof.violations.some((v) => v.ruleId === "invalid_owner_override")).toBe(
-      true,
-    );
-    expect(
-      invalidOverrideProof.violations.some((v) => v.ruleId === "gate_or_config_weakening"),
-    ).toBe(true);
+    expect(oversizedWithBadProof.passed).toBe(false);
+    expect(oversizedWithBadProof.violations.map((v) => v.ruleId)).toEqual([
+      "diff_size_limit_exceeded",
+      "invalid_owner_override",
+    ]);
 
     const differentHead = evaluateTestTamperGate({
       unifiedDiff: workflowDiff,
       ownerOverride: validProof,
+      verifyOwnerOverride: authVerifier,
       baseCommit: "4f66fae",
       headCommit: "1111111111111111111111111111111111111111",
     });
     expect(differentHead.resultSha256).not.toBe(workflowMatrixOverride.resultSha256);
 
+    const differentReason = evaluateTestTamperGate({
+      unifiedDiff: workflowDiff,
+      ownerOverride: { ...validProof, reason: "Updated reason text for audit" },
+      verifyOwnerOverride: authVerifier,
+      baseCommit: "4f66fae",
+      headCommit: "abcdef1234567890abcdef1234567890abcdef12",
+    });
+    expect(differentReason.resultSha256).not.toBe(workflowMatrixOverride.resultSha256);
+
     expect(() =>
       evaluateTestTamperGate({
         unifiedDiff: "",
         baseCommit: "not-a-sha!",
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      evaluateTestTamperGate({
+        unifiedDiff: "",
+        headCommit: "xyz-bad",
       }),
     ).toThrow(TypeError);
   });

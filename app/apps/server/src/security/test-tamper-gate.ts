@@ -90,12 +90,24 @@ export interface OwnerOverrideProof {
   readonly reason: string;
 }
 
+export interface OwnerOverrideContext {
+  readonly baseCommit: string | null;
+  readonly headCommit: string | null;
+  readonly diffSha256: string;
+}
+
+export type OwnerOverrideVerifier = (
+  proof: OwnerOverrideProof,
+  context: OwnerOverrideContext,
+) => boolean;
+
 export const TEST_TAMPER_GATE_RULE_VERSION = "2026.11.p3-v2";
 
 export interface TestTamperGateOptions {
   readonly unifiedDiff: string;
   readonly changedFiles?: readonly ChangedFileEntry[];
   readonly ownerOverride?: OwnerOverrideProof;
+  readonly verifyOwnerOverride?: OwnerOverrideVerifier;
   readonly baseCommit?: string;
   readonly headCommit?: string;
   readonly enforceLockfileSync?: boolean;
@@ -116,7 +128,7 @@ export interface TestTamperGateResult {
 const DEFAULT_MAX_DIFF_BYTES = 16 * 1024 * 1024;
 const MIN_MAX_DIFF_BYTES = 1024;
 const MAX_ALLOWED_DIFF_BYTES = 64 * 1024 * 1024;
-const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const SAFE_OVERRIDE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 
 function hasControlChar(value: string): boolean {
@@ -130,49 +142,65 @@ function hasControlChar(value: string): boolean {
 function normalizeCommitSha(value: string | undefined, field: string): string | null {
   if (value === undefined) return null;
   if (typeof value !== "string" || !COMMIT_SHA_RE.test(value.trim())) {
-    throw new TypeError(`${field} must be a 7-40 character hexadecimal commit SHA`);
+    throw new TypeError(`${field} must be a 7-64 character hexadecimal commit SHA`);
   }
   return value.trim().toLowerCase();
 }
 
 function validateOwnerOverrideProof(
   raw: OwnerOverrideProof | undefined,
+  verifier: OwnerOverrideVerifier | undefined,
+  context: OwnerOverrideContext,
 ): { readonly ok: true; readonly proof: OwnerOverrideProof | null } | { readonly ok: false } {
   if (raw === undefined) return { ok: true, proof: null };
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { ok: false };
   }
+  const rawApprovalId = raw.approvalId;
+  const rawOwnerId = raw.ownerId;
+  const decidedAt = raw.decidedAt;
+  const rawReason = raw.reason;
   if (
-    typeof raw.approvalId !== "string" ||
-    typeof raw.ownerId !== "string" ||
-    typeof raw.decidedAt !== "number" ||
-    typeof raw.reason !== "string"
+    typeof rawApprovalId !== "string" ||
+    typeof rawOwnerId !== "string" ||
+    typeof decidedAt !== "number" ||
+    typeof rawReason !== "string"
   ) {
     return { ok: false };
   }
-  const approvalId = raw.approvalId.trim();
-  const ownerId = raw.ownerId.trim();
-  const reason = raw.reason.trim();
+  const approvalId = rawApprovalId.trim();
+  const ownerId = rawOwnerId.trim();
+  const reason = rawReason.trim();
   if (
     !SAFE_OVERRIDE_ID_RE.test(approvalId) ||
     !SAFE_OVERRIDE_ID_RE.test(ownerId) ||
-    !Number.isInteger(raw.decidedAt) ||
-    raw.decidedAt <= 0 ||
+    !Number.isInteger(decidedAt) ||
+    decidedAt <= 0 ||
     reason.length < 3 ||
     reason.length > 500 ||
     hasControlChar(reason)
   ) {
     return { ok: false };
   }
-  return {
-    ok: true,
-    proof: Object.freeze({
-      approvalId,
-      ownerId,
-      decidedAt: raw.decidedAt,
-      reason,
-    }),
-  };
+  if (typeof verifier !== "function") {
+    return { ok: false };
+  }
+  const proof: OwnerOverrideProof = Object.freeze({
+    approvalId,
+    ownerId,
+    decidedAt,
+    reason,
+  });
+  let verified = false;
+  try {
+    verified = verifier(proof, context) === true;
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    return { ok: false };
+  }
+  return { ok: true, proof };
 }
 
 function buildGateResult(params: {
@@ -239,7 +267,12 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   }
   const baseCommit = normalizeCommitSha(options.baseCommit, "baseCommit");
   const headCommit = normalizeCommitSha(options.headCommit, "headCommit");
-  const overrideCheck = validateOwnerOverrideProof(options.ownerOverride);
+  const diffSha256 = createHash("sha256").update(options.unifiedDiff, "utf8").digest("hex");
+  const overrideCheck = validateOwnerOverrideProof(
+    options.ownerOverride,
+    options.verifyOwnerOverride,
+    { baseCommit, headCommit, diffSha256 },
+  );
   const validatedOverride = overrideCheck.ok ? overrideCheck.proof : null;
 
   const maxDiffBytes = clampMaxDiffBytes(options.maxDiffBytes);
