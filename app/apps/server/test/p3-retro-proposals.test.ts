@@ -150,9 +150,16 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
         {
           code: "very_long_recommendation_code_exceeding_forty_characters_total",
           severity: "low",
-          category: "very_long_category_name_exceeding_forty_chars",
+          category: "skills",
           evidence: "Long identifier test evidence",
           action: "Check generated lessonId satisfies SAFE_LESSON_ID_RE",
+        },
+        {
+          code: "unclassified_misc_signal",
+          severity: "low",
+          category: "very_long_category_name_exceeding_forty_chars",
+          evidence: "Unknown category routes to defect/design-change",
+          action: "Confirm surface ownership",
         },
       ],
     });
@@ -171,10 +178,9 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     expect(first.readOnly).toBe(true);
     expect(first.format).toBe("af-retro-proposals/1");
     expect(first.proposals.map((p) => p.kind)).toEqual([
+      "defect_or_design_change",
       "gate_first_note",
       "gate_first_note",
-      "lx_experience_draft",
-      "lx_experience_draft",
       "lx_experience_draft",
       "lx_experience_draft",
     ]);
@@ -188,6 +194,8 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     expect(gateNotes[0]?.category).toBe("verify");
     for (const note of gateNotes) {
       expect(note.deviceClass).toBe("J");
+      expect(note.textOnly).toBe(true);
+      expect(note.applyCandidate).toBe(false);
       expect(note.requiresHumanApproval).toBe(true);
       expect(note.autoApplied).toBe(false);
       expect(note.mutatesLedger).toBe(false);
@@ -195,7 +203,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     }
 
     const drafts = first.proposals.filter((p) => p.kind === "lx_experience_draft");
-    expect(drafts).toHaveLength(4);
+    expect(drafts).toHaveLength(2);
     for (const draft of drafts) {
       expect(draft.deviceClass).toBe("B");
       expect(SAFE_LESSON_ID_RE.test(draft.lessonId)).toBe(true);
@@ -605,6 +613,16 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
       classifyProposalSurface({ targetSurface: "permission", category: "ops", code: "c1" }),
     ).toBe("A");
     expect(
+      classifyProposalSurface({
+        targetSurface: "skills",
+        category: "security",
+        code: "approval_gate_bypass_risk",
+      }),
+    ).toBe("A");
+    expect(classifyProposalSurface({ category: "skills", code: "ledger-corrupt" })).toBe("A");
+    expect(classifyProposalSurface({ category: "skills", code: "x_state_y" })).toBe("A");
+    expect(classifyProposalSurface({ category: "mystery", code: "c1" })).toBe("unknown");
+    expect(
       classifyProposalSurface({ targetSurface: "test_paths", category: "ops", code: "c1" }),
     ).toBe("J");
     expect(
@@ -670,7 +688,6 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
       projectId: "proj-core",
       modelObserved: "claude-sonnet-4-6",
       harnessVersion: "af-cli@0.9.0",
-      strictSurfaceRouting: true,
       existingProposals: [
         {
           proposalId: "prop_existing_skill_01",
@@ -681,6 +698,26 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
         },
       ],
     });
+
+    const idempotentReplay = projectRetroProposals(surfaceReport, {
+      projectId: "proj-core",
+      modelObserved: "claude-sonnet-4-6",
+      harnessVersion: "af-cli@0.9.0",
+      existingProposals: [
+        {
+          proposalId: "prop_existing_skill_01",
+          category: "skills",
+          recommendationCode: "skill_budget_or_truncation",
+          priorEvidence: [
+            "First recurrence of oversized inline skill",
+            "Second recurrence of oversized inline skill",
+          ],
+          recurrenceCount: 2,
+        },
+      ],
+    });
+    const replayedDraft = idempotentReplay.proposals.find((p) => p.kind === "lx_experience_draft");
+    expect(replayedDraft?.recurrenceCount).toBe(2);
 
     expect(projected.judgmentHeld).toBe(false);
     expect(projected.metricsSummary.comparableRuns).toBe(2);
@@ -730,20 +767,31 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
 
     expect(
       evaluateRetroProposalReview({
-        proposalId: "prop_existing_skill_01",
-        deviceClass: "B",
+        proposal: { proposalId: "prop_existing_skill_01", deviceClass: "B" },
         confirmedDeviceClass: "B",
         authorId: "alice",
-        reviewerId: "ALICE",
+        reviewerId: "ＡＬＩＣＥ",
         decision: "approve_draft",
       }).code,
     ).toBe("self_approval_forbidden");
 
+    expect(
+      evaluateRetroProposalReview({
+        proposal: {
+          proposalId: "prop_bad_enum",
+          deviceClass: "a" as unknown as "A",
+        },
+        confirmedDeviceClass: "a" as unknown as "A",
+        authorId: "alice",
+        reviewerId: "bob",
+        decision: "approve_draft",
+      }).code,
+    ).toBe("invalid_review_input");
+
     for (const lockedStage of ["staged", "experiment", "auto_attached", "promoted"] as const) {
       expect(
         evaluateRetroProposalReview({
-          proposalId: "prop_existing_skill_01",
-          deviceClass: "B",
+          proposal: { proposalId: "prop_existing_skill_01", deviceClass: "B" },
           confirmedDeviceClass: "B",
           authorId: "alice",
           reviewerId: "bob",
@@ -755,8 +803,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
 
     expect(
       evaluateRetroProposalReview({
-        proposalId: "prop_a",
-        deviceClass: "A",
+        proposal: { proposalId: "prop_a_001", deviceClass: "A" },
         confirmedDeviceClass: "A",
         authorId: "alice",
         reviewerId: "bob",
@@ -766,8 +813,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
 
     expect(
       evaluateRetroProposalReview({
-        proposalId: "prop_j",
-        deviceClass: "J",
+        proposal: { proposalId: "prop_j_001", deviceClass: "J" },
         confirmedDeviceClass: "J",
         authorId: "alice",
         reviewerId: "bob",
@@ -777,8 +823,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     ).toBe("class_j_text_proposal_only");
 
     const okReview = evaluateRetroProposalReview({
-      proposalId: "prop_existing_skill_01",
-      deviceClass: "B",
+      proposal: { proposalId: "prop_existing_skill_01", deviceClass: "B" },
       confirmedDeviceClass: "B",
       authorId: "alice",
       reviewerId: "bob",
@@ -801,14 +846,26 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     expect(() =>
       linkIncidentCohortToStartedRuns({
         projectId: "proj-core",
+        cohortScope: "all_started_runs",
         totalStartedRuns: 4,
         startedRuns: startedRuns.filter((r) => r.status === "done"),
         incidents: [],
       }),
     ).toThrowError(expect.objectContaining({ code: "incomplete_started_run_cohort" }));
 
+    expect(() =>
+      linkIncidentCohortToStartedRuns({
+        projectId: "proj-core",
+        cohortScope: "done_only" as unknown as "all_started_runs",
+        totalStartedRuns: 2,
+        startedRuns: startedRuns.filter((r) => r.status === "done"),
+        incidents: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "invalid_incident_cohort" }));
+
     const noDeployReport = linkIncidentCohortToStartedRuns({
       projectId: "proj-core",
+      cohortScope: "all_started_runs",
       totalStartedRuns: 4,
       startedRuns,
       incidents: [
@@ -847,6 +904,13 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
           ownerConfirmed: false,
           classification: "confirmed_recurrence",
         },
+        {
+          incidentId: "inc-6-unmatched",
+          runId: "run-missing-999",
+          ownerConfirmed: true,
+          classification: "confirmed_recurrence",
+          linkedIssueId: "issue-ghost",
+        },
       ],
       deployedSampleRunIds: [],
     });
@@ -864,10 +928,10 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
       misclassifiedOrDuplicateCount: 2,
       unobservedCount: 1,
       unconfirmedCount: 1,
-      unmatchedRunIncidentCount: 0,
+      unmatchedRunIncidentCount: 1,
     });
     expect(noDeployReport.linkedArtifacts).toEqual({
-      confirmedIssueCount: 2,
+      confirmedIssueCount: 1,
       regressionTestCount: 1,
       prCount: 1,
       countsAreNotEffectProof: true,
@@ -880,6 +944,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
 
     const withDeployReport = linkIncidentCohortToStartedRuns({
       projectId: "proj-core",
+      cohortScope: "all_started_runs",
       totalStartedRuns: 4,
       startedRuns,
       incidents: [],

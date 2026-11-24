@@ -20,6 +20,7 @@ import {
   RetroProposalError,
   type RetroProposalProjection,
   type RetroProposalReviewInput,
+  RetroProposalReviewInputSchema,
   type RetroProposalReviewResult,
   type RetroProposalScope,
   type RetroRecommendationSeverity,
@@ -58,6 +59,7 @@ export {
   type RetroProposalKind,
   type RetroProposalProjection,
   type RetroProposalReviewInput,
+  RetroProposalReviewInputSchema,
   type RetroProposalReviewResult,
   type RetroProposalScope,
   type RetroProposalStage,
@@ -273,6 +275,19 @@ function validateAttachedLessons(
   return validated;
 }
 
+function splitTokens(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 0);
+}
+
+function hasClassASignal(raw: string): boolean {
+  if (!raw) return false;
+  if (CLASS_A_SURFACES.has(raw)) return true;
+  return splitTokens(raw).some((token) => CLASS_A_SURFACES.has(token));
+}
+
 export function classifyProposalSurface(input: {
   targetSurface?: string | null;
   category: string;
@@ -282,23 +297,20 @@ export function classifyProposalSurface(input: {
   const category = sanitizeLine(input.category).toLowerCase();
   const code = sanitizeLine(input.code).toLowerCase();
 
+  if (hasClassASignal(surface) || hasClassASignal(category) || hasClassASignal(code)) {
+    return "A";
+  }
+
   if (surface) {
     if (surface === "unknown") return "unknown";
-    if (CLASS_A_SURFACES.has(surface)) return "A";
     if (EXPLICIT_CLASS_J_SURFACES.has(surface) || GATE_FIRST_CATEGORIES.has(surface)) return "J";
     if (EXPLICIT_CLASS_B_SURFACES.has(surface)) return "B";
     return "unknown";
   }
 
-  if (category === "unknown") return "unknown";
-  if (CLASS_A_SURFACES.has(category)) return "A";
-  for (const token of CLASS_A_SURFACES) {
-    if (code.startsWith(`${token}_`) || code.endsWith(`_${token}`)) {
-      return "A";
-    }
-  }
   if (EXPLICIT_CLASS_J_SURFACES.has(category) || GATE_FIRST_CATEGORIES.has(category)) return "J";
-  return "B";
+  if (EXPLICIT_CLASS_B_SURFACES.has(category)) return "B";
+  return "unknown";
 }
 
 function validateExistingProposals(
@@ -321,7 +333,14 @@ function validateExistingProposals(
     const cleanCode = sanitizeLine(parsed.data.recommendationCode);
     const cleanId = sanitizeLine(parsed.data.proposalId);
     const cleanPrior = parsed.data.priorEvidence.map((e) => sanitizeLine(e)).filter(Boolean);
-    byKey.set(`${cleanCategory}:${cleanCode}`, {
+    const key = `${cleanCategory}:${cleanCode}`;
+    if (byKey.has(key)) {
+      throw new RetroProposalError(
+        "duplicate_existing_proposal",
+        `Duplicate existing proposal key: ${key}`,
+      );
+    }
+    byKey.set(key, {
       proposalId: cleanId,
       category: cleanCategory,
       recommendationCode: cleanCode,
@@ -402,14 +421,15 @@ function mergeReinforcement(
     };
   }
   const history = [...existing.priorEvidence];
-  if (!history.includes(cleanEvidence)) {
+  const isNewEvidence = !history.includes(cleanEvidence);
+  if (isNewEvidence) {
     history.push(cleanEvidence);
   }
   const priorCount = existing.recurrenceCount ?? Math.max(1, existing.priorEvidence.length);
   return {
     proposalId: existing.proposalId,
     evidenceHistory: history,
-    recurrenceCount: priorCount + 1,
+    recurrenceCount: isNewEvidence ? priorCount + 1 : priorCount,
     reinforcedFromProposalId: existing.proposalId,
   };
 }
@@ -811,7 +831,6 @@ export function projectRetroProposals(
 
   const proposals: RetroInboxProposal[] = [];
   const seenRecommendationKeys = new Set<string>();
-  const strictSurfaceRouting = ctx.strictSurfaceRouting === true;
 
   for (const rec of report.recommendations) {
     const cleanCategory = sanitizeLine(rec.category).toLowerCase();
@@ -860,25 +879,6 @@ export function projectRetroProposals(
           existingRef,
         ),
       );
-      const explicitJSurface =
-        cleanSurface !== null &&
-        (EXPLICIT_CLASS_J_SURFACES.has(cleanSurface) || GATE_FIRST_CATEGORIES.has(cleanSurface));
-      if (!strictSurfaceRouting && !explicitJSurface && GATE_FIRST_CATEGORIES.has(cleanCategory)) {
-        proposals.push(
-          buildExperienceDraftProposal(
-            projectId,
-            cleanCategory,
-            cleanCode,
-            cleanSurface,
-            rec,
-            modelObserved,
-            counterEvidence,
-            scope,
-            minSustainedDoneRuns,
-            existingRef,
-          ),
-        );
-      }
       continue;
     }
 
@@ -942,11 +942,27 @@ export function projectRetroProposals(
 }
 
 export function evaluateRetroProposalReview(
-  input: RetroProposalReviewInput & { readonly intent?: "text_note" | "apply_candidate" },
+  rawInput: RetroProposalReviewInput,
 ): RetroProposalReviewResult {
-  const proposalId = sanitizeLine(input.proposalId);
-  const authorId = sanitizeLine(input.authorId);
-  const reviewerId = sanitizeLine(input.reviewerId);
+  const parsed = RetroProposalReviewInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return Object.freeze({
+      proposalId: "",
+      allowed: false,
+      code: "invalid_review_input",
+      resultingStatus: "held_for_evidence",
+      maxAllowedStage: "proposed" as const,
+      mutatesRunInput: false as const,
+      mutatesLedger: false as const,
+      mutatesTreatmentDigest: false as const,
+      mutatesEvalCriteria: false as const,
+      message: `Invalid proposal review input: ${parsed.error.issues[0]?.message ?? "validation failed"}`,
+    });
+  }
+  const input = parsed.data;
+  const proposalId = sanitizeLine(input.proposal.proposalId);
+  const authorId = sanitizeLine(input.authorId).normalize("NFKC");
+  const reviewerId = sanitizeLine(input.reviewerId).normalize("NFKC");
   const baseFlags = {
     proposalId,
     maxAllowedStage: "proposed" as const,
@@ -987,7 +1003,7 @@ export function evaluateRetroProposalReview(
     });
   }
 
-  if (input.confirmedDeviceClass !== input.deviceClass) {
+  if (input.confirmedDeviceClass !== input.proposal.deviceClass) {
     return Object.freeze({
       ...baseFlags,
       allowed: false,
@@ -998,7 +1014,7 @@ export function evaluateRetroProposalReview(
   }
 
   if (
-    (input.deviceClass === "A" || input.deviceClass === "unknown") &&
+    (input.proposal.deviceClass === "A" || input.proposal.deviceClass === "unknown") &&
     input.decision === "approve_draft"
   ) {
     return Object.freeze({
@@ -1011,7 +1027,7 @@ export function evaluateRetroProposalReview(
   }
 
   if (
-    input.deviceClass === "J" &&
+    input.proposal.deviceClass === "J" &&
     input.decision === "approve_draft" &&
     input.intent === "apply_candidate"
   ) {
@@ -1040,6 +1056,17 @@ export function evaluateRetroProposalReview(
     resultingStatus,
     message: "Non-author human review recorded without mutating run inputs or ledger",
   });
+}
+
+function sanitizeSafeIdentifier(raw: string, fieldName: string): string {
+  const cleaned = sanitizeLine(raw);
+  if (!cleaned || cleaned !== raw.trim()) {
+    throw new RetroProposalError(
+      "invalid_incident_cohort",
+      `Field ${fieldName} contains disallowed control or bidi characters`,
+    );
+  }
+  return cleaned;
 }
 
 export function linkIncidentCohortToStartedRuns(
@@ -1072,13 +1099,14 @@ export function linkIncidentCohortToStartedRuns(
   let aborted = 0;
   let active = 0;
   for (const run of input.startedRuns) {
-    if (runById.has(run.runId)) {
+    const cleanRunId = sanitizeSafeIdentifier(run.runId, "runId");
+    if (runById.has(cleanRunId)) {
       throw new RetroProposalError(
         "duplicate_started_run",
-        `Duplicate runId in started-run cohort: ${run.runId}`,
+        `Duplicate runId in started-run cohort: ${cleanRunId}`,
       );
     }
-    runById.set(run.runId, run);
+    runById.set(cleanRunId, run);
     if (run.status === "done") done += 1;
     else if (run.status === "aborted") aborted += 1;
     else active += 1;
@@ -1097,18 +1125,19 @@ export function linkIncidentCohortToStartedRuns(
   let unmatchedRunIncidentCount = 0;
 
   for (const incident of input.incidents) {
-    if (seenIncidents.has(incident.incidentId)) {
+    const cleanIncidentId = sanitizeSafeIdentifier(incident.incidentId, "incidentId");
+    const cleanRunId = sanitizeSafeIdentifier(incident.runId, "incident.runId");
+    if (seenIncidents.has(cleanIncidentId)) {
       throw new RetroProposalError(
         "duplicate_incident",
-        `Duplicate incidentId in cohort linkage: ${incident.incidentId}`,
+        `Duplicate incidentId in cohort linkage: ${cleanIncidentId}`,
       );
     }
-    seenIncidents.add(incident.incidentId);
+    seenIncidents.add(cleanIncidentId);
 
-    if (!runById.has(incident.runId)) {
+    if (!runById.has(cleanRunId)) {
       unmatchedRunIncidentCount += 1;
-    } else {
-      linkedRunIds.add(incident.runId);
+      continue;
     }
 
     if (!incident.ownerConfirmed) {
@@ -1116,12 +1145,21 @@ export function linkIncidentCohortToStartedRuns(
       continue;
     }
 
-    if (incident.linkedIssueId) confirmedIssues.add(incident.linkedIssueId);
-    if (incident.linkedRegressionTestId) regressionTests.add(incident.linkedRegressionTestId);
-    if (incident.linkedPrId) linkedPrs.add(incident.linkedPrId);
+    linkedRunIds.add(cleanRunId);
 
     if (incident.classification === "confirmed_recurrence") {
       confirmedRecurrenceCount += 1;
+      if (incident.linkedIssueId) {
+        confirmedIssues.add(sanitizeSafeIdentifier(incident.linkedIssueId, "linkedIssueId"));
+      }
+      if (incident.linkedRegressionTestId) {
+        regressionTests.add(
+          sanitizeSafeIdentifier(incident.linkedRegressionTestId, "linkedRegressionTestId"),
+        );
+      }
+      if (incident.linkedPrId) {
+        linkedPrs.add(sanitizeSafeIdentifier(incident.linkedPrId, "linkedPrId"));
+      }
     } else if (
       incident.classification === "misclassified" ||
       incident.classification === "duplicate"
@@ -1133,7 +1171,11 @@ export function linkIncidentCohortToStartedRuns(
   }
 
   const verifiedDeployedRunIds = [
-    ...new Set((input.deployedSampleRunIds ?? []).filter((runId) => runById.has(runId))),
+    ...new Set(
+      (input.deployedSampleRunIds ?? [])
+        .map((runId) => sanitizeSafeIdentifier(runId, "deployedSampleRunIds"))
+        .filter((runId) => runById.has(runId)),
+    ),
   ].sort(compareAscii);
 
   const effectStatus =

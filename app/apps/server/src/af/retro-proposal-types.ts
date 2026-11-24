@@ -175,8 +175,10 @@ export const AttachedLxLessonSchema = z.object({
 
 export type AttachedLxLesson = z.infer<typeof AttachedLxLessonSchema>;
 
+const SAFE_PROPOSAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/;
+
 export const ExistingRetroProposalRefSchema = z.object({
-  proposalId: z.string().trim().min(1).max(128),
+  proposalId: z.string().trim().regex(SAFE_PROPOSAL_ID_RE),
   category: z.string().trim().min(1).max(64),
   recommendationCode: z.string().trim().regex(SAFE_CODE_RE),
   priorEvidence: z.array(z.string().trim().min(1).max(2_000)).max(64),
@@ -194,7 +196,6 @@ export interface RetroProposalContext {
   readonly existingProposals?: readonly ExistingRetroProposalRef[];
   readonly minComparableRuns?: number;
   readonly minSustainedDoneRunsForSubtraction?: number;
-  readonly strictSurfaceRouting?: boolean;
 }
 
 export interface RetroProposalScope {
@@ -376,20 +377,30 @@ export interface RetroProposalProjection {
   readonly proposals: readonly RetroInboxProposal[];
 }
 
-export interface RetroProposalReviewInput {
-  readonly proposalId: string;
-  readonly deviceClass: RetroDeviceClass;
-  readonly confirmedDeviceClass: RetroDeviceClass;
-  readonly authorId: string;
-  readonly reviewerId: string;
-  readonly decision: "approve_draft" | "reject" | "route_to_defect" | "request_more_evidence";
-  readonly targetStage?: RetroProposalStage;
-}
+export const RetroProposalReviewInputSchema = z
+  .object({
+    proposal: z
+      .object({
+        proposalId: z.string().trim().regex(SAFE_PROPOSAL_ID_RE),
+        deviceClass: z.enum(RETRO_DEVICE_CLASSES),
+      })
+      .strict(),
+    confirmedDeviceClass: z.enum(RETRO_DEVICE_CLASSES),
+    authorId: z.string().trim().min(1).max(128),
+    reviewerId: z.string().trim().min(1).max(128),
+    decision: z.enum(["approve_draft", "reject", "route_to_defect", "request_more_evidence"]),
+    intent: z.enum(["text_note", "apply_candidate"]).optional(),
+    targetStage: z.enum(RETRO_PROPOSAL_STAGES).optional(),
+  })
+  .strict();
+
+export type RetroProposalReviewInput = z.infer<typeof RetroProposalReviewInputSchema>;
 
 export interface RetroProposalReviewResult {
   readonly allowed: boolean;
   readonly code:
     | "review_recorded"
+    | "invalid_review_input"
     | "self_approval_forbidden"
     | "stage_locked_before_m7_g7"
     | "class_a_or_unknown_must_route_to_defect"
@@ -431,10 +442,11 @@ export type DeskIncidentLink = z.infer<typeof DeskIncidentLinkSchema>;
 
 export const IncidentCohortLinkageInputSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
+  cohortScope: z.literal("all_started_runs"),
   totalStartedRuns: NonNegIntSchema,
-  startedRuns: z.array(StartedRunCohortEntrySchema),
-  incidents: z.array(DeskIncidentLinkSchema),
-  deployedSampleRunIds: z.array(z.string().trim().min(1).max(128)).optional(),
+  startedRuns: z.array(StartedRunCohortEntrySchema).max(10_000),
+  incidents: z.array(DeskIncidentLinkSchema).max(10_000),
+  deployedSampleRunIds: z.array(z.string().trim().min(1).max(128)).max(10_000).optional(),
 });
 
 export type IncidentCohortLinkageInput = z.infer<typeof IncidentCohortLinkageInputSchema>;
