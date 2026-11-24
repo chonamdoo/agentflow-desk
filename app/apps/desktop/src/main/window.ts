@@ -1,4 +1,7 @@
-import { writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { BrowserWindow, nativeTheme, type Rectangle, screen, shell } from "electron";
 import { applyContentSecurityPolicy } from "./content-security";
 import { allowPermission, externalUrl, isServerUrl, redactToken } from "./security";
@@ -30,6 +33,11 @@ export class MainWindow {
   private origin: string | null = null;
   private quitting = false;
   private lastRendererExit = -Infinity;
+  private saveTimer: NodeJS.Timeout | undefined;
+  private pendingState: WindowState | null = null;
+  private writeLoop: Promise<void> | null = null;
+  private lastWrittenPayload: string | null = null;
+  private loggedSymlinkRefusal = false;
 
   constructor(private readonly opts: MainWindowOptions) {
     const saved = readWindowState(opts.stateFile);
@@ -61,7 +69,7 @@ export class MainWindow {
     });
     if (bounds.maximized) this.window.maximize();
     this.zoomControl = new WindowZoom(this.window.webContents, saved?.zoomFactor, () =>
-      this.saveState(),
+      this.scheduleSaveState(),
     );
     this.window.once("ready-to-show", () => {
       if (opts.show) this.show();
@@ -130,6 +138,19 @@ export class MainWindow {
   /** Let the next close really close (Quit). */
   allowClose(): void {
     this.quitting = true;
+    void this.flushState();
+  }
+
+  flushState(): Promise<void> {
+    this.clearSaveTimer();
+    const snapshot = this.captureState();
+    if (snapshot !== null) {
+      this.pendingState = snapshot;
+    }
+    if (this.writeLoop === null && this.pendingState !== null) {
+      this.writeLoop = this.drainStateWrites();
+    }
+    return this.writeLoop ?? Promise.resolve();
   }
 
   /** Lock navigation to the server and hand everything else to the OS. */
@@ -171,38 +192,116 @@ export class MainWindow {
   }
 
   private trackBounds(): void {
-    let timer: NodeJS.Timeout | undefined;
-    const save = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => this.saveState(), 400);
-    };
+    const schedule = () => this.scheduleSaveState();
     for (const event of ["resize", "move", "maximize", "unmaximize"] as const) {
-      this.window.on(event as "resize", save);
+      this.window.on(event as "resize", schedule);
     }
     this.window.on("close", (event) => {
-      this.saveState();
+      void this.flushState();
       if (this.quitting) return;
       event.preventDefault();
       // Keep running in the tray, or (with that setting off) closing the window quits.
       if (this.opts.hideOnClose()) this.window.hide();
       else this.opts.quit();
     });
+    this.window.on("closed", () => {
+      this.clearSaveTimer();
+    });
   }
 
-  private saveState(): void {
-    if (this.window.isDestroyed() || this.window.isMinimized()) return;
+  private clearSaveTimer(): void {
+    if (this.saveTimer !== undefined) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+  }
+
+  private scheduleSaveState(): void {
+    this.clearSaveTimer();
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      void this.flushState();
+    }, 400);
+  }
+
+  private captureState(): WindowState | null {
+    if (this.window.isDestroyed() || this.window.isMinimized()) return null;
     const b: Rectangle = this.window.isMaximized()
       ? this.window.getNormalBounds()
       : this.window.getBounds();
-    const state: WindowState = {
+    return {
       ...b,
       maximized: this.window.isMaximized(),
       zoomFactor: this.zoomControl.factor,
     };
+  }
+
+  private async drainStateWrites(): Promise<void> {
     try {
-      writeFileSync(this.opts.stateFile, JSON.stringify(state));
+      while (this.pendingState !== null) {
+        const next = this.pendingState;
+        this.pendingState = null;
+        await this.writeStateAtomically(next);
+      }
+    } finally {
+      this.writeLoop = null;
+    }
+  }
+
+  private async writeStateAtomically(state: WindowState): Promise<void> {
+    const serialized = JSON.stringify(state);
+    if (serialized === this.lastWrittenPayload) return;
+    const tmpFile = `${this.opts.stateFile}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    let wroteTmp = false;
+    try {
+      const existing = await lstat(this.opts.stateFile).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (existing?.isSymbolicLink()) {
+        if (!this.loggedSymlinkRefusal) {
+          this.loggedSymlinkRefusal = true;
+          this.opts.log(
+            `window: could not save its state: refusing to overwrite symbolic link at ${this.opts.stateFile}`,
+          );
+        }
+        return;
+      }
+      await mkdir(dirname(this.opts.stateFile), { recursive: true });
+      const openFlags =
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+      const handle = await open(tmpFile, openFlags, 0o600);
+      wroteTmp = true;
+      try {
+        await handle.writeFile(serialized, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await this.renameWithRetry(tmpFile, this.opts.stateFile);
+      wroteTmp = false;
+      this.lastWrittenPayload = serialized;
+      this.loggedSymlinkRefusal = false;
     } catch (error) {
+      if (wroteTmp) {
+        await unlink(tmpFile).catch(() => undefined);
+      }
       this.opts.log(`window: could not save its state: ${String(error)}`);
+    }
+  }
+
+  private async renameWithRetry(from: string, to: string): Promise<void> {
+    const maxAttempts = process.platform === "win32" ? 4 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await rename(from, to);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+        if (!retryable || attempt >= maxAttempts) throw error;
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, attempt * 10));
+      }
     }
   }
 }
