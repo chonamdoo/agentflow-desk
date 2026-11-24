@@ -135,8 +135,17 @@ describe("BoundedStreamRingBuffer", () => {
 
     const gapWindow = ring.getPageWindow(6, 2);
     expect(gapWindow.entries).toEqual([]);
+    expect(gapWindow.offsets).toEqual([]);
     expect(gapWindow.needsRemoteFetch).toBe(true);
     expect(gapWindow.missingBeforeOffset).toBe(6);
+
+    const acrossInternalGap = ring.getPageWindow(7, 4);
+    expect(acrossInternalGap.entries).toEqual(["row6"]);
+    expect(acrossInternalGap.offsets).toEqual([6]);
+    expect(acrossInternalGap.startOffset).toBe(6);
+    expect(acrossInternalGap.endOffset).toBe(7);
+    expect(acrossInternalGap.needsRemoteFetch).toBe(true);
+    expect(acrossInternalGap.missingBeforeOffset).toBe(6);
 
     const oversizeRing = new BoundedStreamRingBuffer<string>({
       maxEntries: 4,
@@ -159,6 +168,41 @@ describe("BoundedStreamRingBuffer", () => {
     expect(oversizeRing.getByOffset(1)).toBeUndefined();
     expect(oversizeRing.getByOffset(2)).toBe("c");
 
+    const oversizeWindow = oversizeRing.getPageWindow(3, 3);
+    expect(oversizeWindow.entries).toEqual(["a", "c"]);
+    expect(oversizeWindow.offsets).toEqual([0, 2]);
+    expect(oversizeWindow.needsRemoteFetch).toBe(false);
+    expect(oversizeWindow.missingBeforeOffset).toBeNull();
+    expect(oversizeWindow.hasMoreBefore).toBe(false);
+
+    const prependOversizeRing = new BoundedStreamRingBuffer<string>({
+      maxEntries: 4,
+      maxBytes: 20,
+      oversizePolicy: "drop",
+    });
+    for (let i = 0; i < 7; i++) {
+      prependOversizeRing.push(`r${i}`);
+    }
+    expect(prependOversizeRing.startOffset).toBe(3);
+    const prependWithOversize = prependOversizeRing.prependOlderPage(3, [
+      "r0",
+      "x".repeat(25),
+      "r2",
+    ]);
+    expect(prependWithOversize.accepted).toBe(true);
+    expect(prependWithOversize.prependedCount).toBe(2);
+    expect(prependWithOversize.skippedOversizeCount).toBe(1);
+    expect(prependWithOversize.startOffset).toBe(0);
+    expect(prependOversizeRing.getByOffset(0)).toBe("r0");
+    expect(prependOversizeRing.getByOffset(1)).toBeUndefined();
+    expect(prependOversizeRing.getByOffset(2)).toBe("r2");
+
+    const afterPrependWindow = prependOversizeRing.getPageWindow(5, 5);
+    expect(afterPrependWindow.entries).toEqual(["r0", "r2", "r3", "r4"]);
+    expect(afterPrependWindow.offsets).toEqual([0, 2, 3, 4]);
+    expect(afterPrependWindow.needsRemoteFetch).toBe(false);
+    expect(afterPrependWindow.missingBeforeOffset).toBeNull();
+
     const strictRing = new BoundedStreamRingBuffer<string>({
       maxEntries: 4,
       maxBytes: 8,
@@ -167,6 +211,15 @@ describe("BoundedStreamRingBuffer", () => {
     expect(() => strictRing.push("123456789")).toThrow(RangeError);
     expect(strictRing.length).toBe(0);
     expect(strictRing.endOffset).toBe(0);
+
+    const resumedRing = new BoundedStreamRingBuffer<string>({
+      maxEntries: 4,
+      maxBytes: 32,
+      initialOffset: 500,
+    });
+    expect(resumedRing.push("tail").offset).toBe(500);
+    expect(resumedRing.startOffset).toBe(500);
+    expect(resumedRing.endOffset).toBe(501);
 
     ring.clear();
     expect(ring.length).toBe(0);
@@ -382,6 +435,42 @@ describe("SessionMemoryManager", () => {
     expect(fake.revokeCounts.get(u3)).toBe(1);
     expect(manager.dispose()).toEqual([]);
     expect(() => manager.mount({ sessionId: "after", state: "x" })).toThrow();
+  });
+
+  it("synchronizes activeSessionId pin state into TrackedObjectUrlRegistry on activate, unmount, and dispose", () => {
+    const fake = createFakeObjectUrlAdapter();
+    const urls = new TrackedObjectUrlRegistry({
+      maxPerSession: 2,
+      maxGlobal: 2,
+      adapter: fake.adapter,
+    });
+    const manager = new SessionMemoryManager<string>({
+      maxMountedSessions: 3,
+      objectUrls: urls,
+    });
+
+    manager.mount({ sessionId: "sA", state: "A", byteSize: 10 });
+    manager.mount({ sessionId: "sB", state: "B", byteSize: 10 });
+    manager.setActiveSession("sA");
+    expect(urls.pinnedSessionId).toBe("sA");
+
+    const uA = urls.create("sA", new Blob(["a"]));
+    const uB = urls.create("sB", new Blob(["b"]));
+    const uC = urls.create("sC", new Blob(["c"]));
+
+    expect(urls.has(uA)).toBe(true);
+    expect(urls.has(uB)).toBe(false);
+    expect(urls.has(uC)).toBe(true);
+
+    expect(manager.unmount("sA")).toBe(true);
+    expect(urls.pinnedSessionId).toBeNull();
+    expect(urls.has(uA)).toBe(false);
+
+    manager.setActiveSession("sB");
+    expect(urls.pinnedSessionId).toBe("sB");
+    manager.dispose();
+    expect(urls.pinnedSessionId).toBeNull();
+    expect(urls.disposed).toBe(true);
   });
 });
 

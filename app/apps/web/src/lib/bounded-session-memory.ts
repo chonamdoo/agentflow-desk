@@ -67,6 +67,7 @@ export function estimateEntryBytes(entry: unknown): number {
 export interface BoundedRingBufferOptions<T> {
   maxEntries: number;
   maxBytes: number;
+  initialOffset?: number;
   measureBytes?: (entry: T) => number;
   oversizePolicy?: "drop" | "reject";
 }
@@ -81,6 +82,7 @@ export interface RingPushResult {
 
 export interface RingPageWindow<T> {
   entries: T[];
+  offsets: number[];
   startOffset: number;
   endOffset: number;
   hasMoreBefore: boolean;
@@ -92,6 +94,7 @@ export interface RingPrependResult {
   accepted: boolean;
   stale: boolean;
   prependedCount: number;
+  skippedOversizeCount: number;
   evictedTailCount: number;
   byteSize: number;
   droppedHeadCount: number;
@@ -116,11 +119,13 @@ export interface RingBufferSnapshot {
 export class BoundedStreamRingBuffer<T> {
   readonly maxEntries: number;
   readonly maxBytes: number;
+  private readonly initialOffset: number;
   private readonly measureBytes: (entry: T) => number;
   private readonly oversizePolicy: "drop" | "reject";
   private slots: Array<T | undefined>;
   private slotBytes: number[];
   private slotOffsets: number[];
+  private slotGapIsRemote: boolean[];
   private capacity: number;
   private head = 0;
   private count = 0;
@@ -129,17 +134,23 @@ export class BoundedStreamRingBuffer<T> {
   private droppedTail = 0;
   private droppedOversize = 0;
   private appended = 0;
-  private streamEnd = 0;
+  private windowFloor: number;
+  private streamEnd: number;
+  private pendingRemoteGap = false;
 
   constructor(options: BoundedRingBufferOptions<T>) {
     this.maxEntries = assertPositiveSafeInt(options.maxEntries, "maxEntries");
     this.maxBytes = assertPositiveSafeInt(options.maxBytes, "maxBytes");
+    this.initialOffset = assertNonNegativeSafeInt(options.initialOffset ?? 0, "initialOffset");
     this.measureBytes = options.measureBytes ?? estimateEntryBytes;
     this.oversizePolicy = options.oversizePolicy ?? "drop";
     this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
     this.slots = new Array<T | undefined>(this.capacity);
     this.slotBytes = new Array<number>(this.capacity).fill(0);
     this.slotOffsets = new Array<number>(this.capacity).fill(0);
+    this.slotGapIsRemote = new Array<boolean>(this.capacity).fill(false);
+    this.windowFloor = this.initialOffset;
+    this.streamEnd = this.initialOffset;
   }
 
   get length(): number {
@@ -167,8 +178,7 @@ export class BoundedStreamRingBuffer<T> {
   }
 
   get startOffset(): number {
-    if (this.count === 0) return this.streamEnd;
-    return this.slotOffsets[this.head] ?? this.streamEnd;
+    return this.windowFloor;
   }
 
   get endOffset(): number {
@@ -185,15 +195,18 @@ export class BoundedStreamRingBuffer<T> {
     const nextSlots = new Array<T | undefined>(nextCapacity);
     const nextBytes = new Array<number>(nextCapacity).fill(0);
     const nextOffsets = new Array<number>(nextCapacity).fill(0);
+    const nextGaps = new Array<boolean>(nextCapacity).fill(false);
     for (let i = 0; i < this.count; i++) {
       const idx = (this.head + i) % this.capacity;
       nextSlots[i] = this.slots[idx];
       nextBytes[i] = this.slotBytes[idx] ?? 0;
       nextOffsets[i] = this.slotOffsets[idx] ?? 0;
+      nextGaps[i] = this.slotGapIsRemote[idx] ?? false;
     }
     this.slots = nextSlots;
     this.slotBytes = nextBytes;
     this.slotOffsets = nextOffsets;
+    this.slotGapIsRemote = nextGaps;
     this.capacity = nextCapacity;
     this.head = 0;
   }
@@ -203,10 +216,17 @@ export class BoundedStreamRingBuffer<T> {
     this.slots[this.head] = undefined;
     this.slotBytes[this.head] = 0;
     this.slotOffsets[this.head] = 0;
+    this.slotGapIsRemote[this.head] = false;
     this.head = (this.head + 1) % this.capacity;
     this.count -= 1;
     this.totalBytes -= evicted;
     this.droppedHead += 1;
+    if (this.count > 0) {
+      this.slotGapIsRemote[this.head] = false;
+      this.windowFloor = this.slotOffsets[this.head] ?? this.streamEnd;
+    } else {
+      this.windowFloor = this.streamEnd;
+    }
     return evicted;
   }
 
@@ -216,9 +236,11 @@ export class BoundedStreamRingBuffer<T> {
     this.slots[tailIdx] = undefined;
     this.slotBytes[tailIdx] = 0;
     this.slotOffsets[tailIdx] = 0;
+    this.slotGapIsRemote[tailIdx] = false;
     this.count -= 1;
     this.totalBytes -= evicted;
     this.droppedTail += 1;
+    this.pendingRemoteGap = true;
     return evicted;
   }
 
@@ -231,6 +253,9 @@ export class BoundedStreamRingBuffer<T> {
       const offset = this.streamEnd;
       this.streamEnd += 1;
       this.droppedOversize += 1;
+      if (this.count === 0 && !this.pendingRemoteGap) {
+        this.windowFloor = this.streamEnd;
+      }
       return { accepted: false, offset, evictedCount: 0, evictedBytes: 0, oversized: true };
     }
     let evictedCount = 0;
@@ -248,6 +273,11 @@ export class BoundedStreamRingBuffer<T> {
     this.slots[tailIdx] = entry;
     this.slotBytes[tailIdx] = bytes;
     this.slotOffsets[tailIdx] = offset;
+    this.slotGapIsRemote[tailIdx] = this.count > 0 && this.pendingRemoteGap;
+    if (this.count === 0) {
+      this.windowFloor = Math.min(this.windowFloor, offset);
+    }
+    this.pendingRemoteGap = false;
     this.count += 1;
     this.totalBytes += bytes;
     this.appended += 1;
@@ -282,16 +312,17 @@ export class BoundedStreamRingBuffer<T> {
         `olderEntries length ${olderEntries.length} exceeds beforeOffset ${safeBefore}`,
       );
     }
-    if (safeBefore !== this.startOffset) {
+    if (safeBefore !== this.windowFloor) {
       return {
         accepted: false,
         stale: true,
         prependedCount: 0,
+        skippedOversizeCount: 0,
         evictedTailCount: 0,
         byteSize: this.totalBytes,
         droppedHeadCount: this.droppedHead,
         droppedTailCount: this.droppedTail,
-        startOffset: this.startOffset,
+        startOffset: this.windowFloor,
         endOffset: this.streamEnd,
       };
     }
@@ -300,15 +331,29 @@ export class BoundedStreamRingBuffer<T> {
     for (let i = 0; i < olderEntries.length; i++) {
       const entry = olderEntries[i] as T;
       const bytes = assertNonNegativeSafeInt(this.measureBytes(entry), "entryBytes");
+      if (bytes > this.maxBytes && this.oversizePolicy === "reject") {
+        throw new RangeError(`Entry byte size ${bytes} exceeds maxBytes ${this.maxBytes}`);
+      }
       measured.push({ entry, bytes, offset: baseOffset + i });
     }
     let prependedCount = 0;
+    let skippedOversizeCount = 0;
     let evictedTailCount = 0;
+    let newlyPrependedBytes = 0;
     for (let i = measured.length - 1; i >= 0; i--) {
       const item = measured[i];
-      if (!item || item.bytes > this.maxBytes) break;
+      if (!item) break;
+      if (item.bytes > this.maxBytes) {
+        this.droppedOversize += 1;
+        skippedOversizeCount += 1;
+        this.windowFloor = item.offset;
+        continue;
+      }
+      if (prependedCount >= this.maxEntries || newlyPrependedBytes + item.bytes > this.maxBytes) {
+        break;
+      }
       while (
-        this.count > 0 &&
+        this.count > prependedCount &&
         (this.count >= this.maxEntries || this.totalBytes + item.bytes > this.maxBytes)
       ) {
         this.evictTailOne();
@@ -318,24 +363,32 @@ export class BoundedStreamRingBuffer<T> {
         break;
       }
       this.growIfNeeded();
+      if (this.count > 0) {
+        this.slotGapIsRemote[this.head] = false;
+      }
       this.head = (this.head - 1 + this.capacity) % this.capacity;
       this.slots[this.head] = item.entry;
       this.slotBytes[this.head] = item.bytes;
       this.slotOffsets[this.head] = item.offset;
+      this.slotGapIsRemote[this.head] = false;
       this.count += 1;
       this.totalBytes += item.bytes;
+      this.windowFloor = item.offset;
       prependedCount += 1;
+      newlyPrependedBytes += item.bytes;
     }
-    this.droppedHead = Math.max(0, this.droppedHead - prependedCount);
+    const coveredCount = prependedCount + skippedOversizeCount;
+    this.droppedHead = Math.max(0, this.droppedHead - coveredCount);
     return {
       accepted: true,
       stale: false,
       prependedCount,
+      skippedOversizeCount,
       evictedTailCount,
       byteSize: this.totalBytes,
       droppedHeadCount: this.droppedHead,
       droppedTailCount: this.droppedTail,
-      startOffset: this.startOffset,
+      startOffset: this.windowFloor,
       endOffset: this.streamEnd,
     };
   }
@@ -381,38 +434,93 @@ export class BoundedStreamRingBuffer<T> {
     const safeBefore = assertNonNegativeSafeInt(beforeOffset, "beforeOffset");
     const clampedEnd = Math.min(safeBefore, this.streamEnd);
     const requestedStart = Math.max(0, clampedEnd - safeLimit);
-    const expectedCount = clampedEnd - requestedStart;
-    const entries: T[] = [];
-    const matchedOffsets: number[] = [];
-    for (let i = 0; i < this.count; i++) {
+
+    const lastIdx = this.count > 0 ? (this.head + this.count - 1) % this.capacity : -1;
+    const lastRetainedOffset = lastIdx >= 0 ? (this.slotOffsets[lastIdx] ?? -1) : -1;
+    if (this.pendingRemoteGap && clampedEnd > lastRetainedOffset + 1) {
+      return {
+        entries: [],
+        offsets: [],
+        startOffset: clampedEnd,
+        endOffset: clampedEnd,
+        hasMoreBefore: clampedEnd > 0,
+        needsRemoteFetch: true,
+        missingBeforeOffset: clampedEnd,
+      };
+    }
+
+    const revEntries: T[] = [];
+    const revOffsets: number[] = [];
+    let internalGapBefore: number | null = null;
+    let firstAtOrAboveIdx = -1;
+    let firstAtOrAbovePos = -1;
+    for (let i = this.count - 1; i >= 0; i--) {
       const idx = (this.head + i) % this.capacity;
       const offset = this.slotOffsets[idx] ?? -1;
-      if (offset >= requestedStart && offset < clampedEnd) {
-        entries.push(this.slots[idx] as T);
-        matchedOffsets.push(offset);
-      } else if (offset >= clampedEnd) {
+      if (offset >= clampedEnd) {
+        firstAtOrAboveIdx = idx;
+        firstAtOrAbovePos = i;
+        continue;
+      }
+      if (offset < requestedStart) break;
+      revEntries.push(this.slots[idx] as T);
+      revOffsets.push(offset);
+      if (i > 0 && this.slotGapIsRemote[idx] && offset > requestedStart) {
+        internalGapBefore = offset;
         break;
       }
     }
-    const firstOffset = matchedOffsets[0];
-    const lastOffset = matchedOffsets[matchedOffsets.length - 1];
-    const windowStart = firstOffset !== undefined ? firstOffset : clampedEnd;
-    const windowEnd = lastOffset !== undefined ? lastOffset + 1 : clampedEnd;
-    const needsRemoteFetch = entries.length < expectedCount;
-    let missingBeforeOffset: number | null = null;
-    if (needsRemoteFetch) {
-      if (firstOffset === undefined || windowEnd < clampedEnd) {
-        missingBeforeOffset = clampedEnd;
-      } else {
-        missingBeforeOffset = firstOffset;
+
+    if (
+      firstAtOrAboveIdx >= 0 &&
+      firstAtOrAbovePos > 0 &&
+      this.slotGapIsRemote[firstAtOrAboveIdx]
+    ) {
+      const prevIdx = (this.head + firstAtOrAbovePos - 1) % this.capacity;
+      const prevOffset = this.slotOffsets[prevIdx] ?? -1;
+      if (clampedEnd > prevOffset + 1) {
+        return {
+          entries: [],
+          offsets: [],
+          startOffset: clampedEnd,
+          endOffset: clampedEnd,
+          hasMoreBefore: clampedEnd > 0,
+          needsRemoteFetch: true,
+          missingBeforeOffset: clampedEnd,
+        };
       }
     }
+
+    revEntries.reverse();
+    revOffsets.reverse();
+    const firstOffset = revOffsets[0];
+    const lastOffset = revOffsets[revOffsets.length - 1];
+
+    if (internalGapBefore !== null) {
+      return {
+        entries: revEntries,
+        offsets: revOffsets,
+        startOffset: internalGapBefore,
+        endOffset: lastOffset !== undefined ? lastOffset + 1 : clampedEnd,
+        hasMoreBefore: internalGapBefore > 0,
+        needsRemoteFetch: true,
+        missingBeforeOffset: internalGapBefore,
+      };
+    }
+
+    const needsHeadFetch = requestedStart < this.windowFloor;
+    const missingBeforeOffset = needsHeadFetch ? Math.min(clampedEnd, this.windowFloor) : null;
+    const windowStart =
+      firstOffset !== undefined ? Math.max(requestedStart, this.windowFloor) : clampedEnd;
+    const windowEnd = lastOffset !== undefined ? clampedEnd : clampedEnd;
     return {
-      entries,
-      startOffset: windowStart,
+      entries: revEntries,
+      offsets: revOffsets,
+      startOffset: firstOffset !== undefined ? Math.min(firstOffset, windowStart) : clampedEnd,
       endOffset: windowEnd,
-      hasMoreBefore: windowStart > 0,
-      needsRemoteFetch,
+      hasMoreBefore:
+        (firstOffset !== undefined ? Math.min(firstOffset, windowStart) : clampedEnd) > 0,
+      needsRemoteFetch: needsHeadFetch,
       missingBeforeOffset,
     };
   }
@@ -427,16 +535,21 @@ export class BoundedStreamRingBuffer<T> {
       droppedTailCount: this.droppedTail,
       droppedOversizeCount: this.droppedOversize,
       totalAppendedCount: this.appended,
-      startOffset: this.startOffset,
+      startOffset: this.windowFloor,
       endOffset: this.streamEnd,
     };
   }
 
-  clear(): void {
+  clear(nextStartOffset?: number): void {
+    const floor = assertNonNegativeSafeInt(
+      nextStartOffset ?? this.initialOffset,
+      "nextStartOffset",
+    );
     this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
     this.slots = new Array<T | undefined>(this.capacity);
     this.slotBytes = new Array<number>(this.capacity).fill(0);
     this.slotOffsets = new Array<number>(this.capacity).fill(0);
+    this.slotGapIsRemote = new Array<boolean>(this.capacity).fill(false);
     this.head = 0;
     this.count = 0;
     this.totalBytes = 0;
@@ -444,7 +557,9 @@ export class BoundedStreamRingBuffer<T> {
     this.droppedTail = 0;
     this.droppedOversize = 0;
     this.appended = 0;
-    this.streamEnd = 0;
+    this.windowFloor = floor;
+    this.streamEnd = floor;
+    this.pendingRemoteGap = false;
   }
 }
 
