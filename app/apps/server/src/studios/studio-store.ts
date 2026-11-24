@@ -76,7 +76,23 @@ const MAX_BACKUP_FILE_BYTES = Math.max(MAX_ARTIFACT_BYTES, MAX_VISUAL_EVIDENCE_B
 const MAX_BACKUP_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_BACKUP_RECIPES_BYTES = 4 * 1024 * 1024;
 const BACKUP_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_STORAGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+
+const BackupRecipesCatalogEnvelopeSchema = z
+  .object({
+    schema: z.literal(1),
+    recipes: z.array(
+      z
+        .object({
+          id: StudioIdSchema,
+          name: z.string().min(1).max(120),
+          category: z.string().min(1).max(64),
+          artifactTemplates: z.array(z.record(z.string(), z.unknown())).min(1).max(16),
+        })
+        .passthrough(),
+    ),
+  })
+  .strict();
 
 export const BackupFileEntrySchema = z
   .object({
@@ -119,6 +135,7 @@ export interface BackupVerificationError {
     | "manifest_sha256_mismatch"
     | "missing_catalog"
     | "invalid_catalog"
+    | "invalid_recipes"
     | "missing_referenced_file"
     | "referenced_file_sha256_mismatch"
     | "unreferenced_file";
@@ -246,6 +263,14 @@ export function verifyBackupManifest(rawBundle: unknown): BackupVerificationResu
 
   for (const entry of bundle.files) {
     computedTotalBytes += entry.sizeBytes;
+    if (computedTotalBytes > MAX_BACKUP_TOTAL_BYTES) {
+      errors.push({
+        code: "total_bytes_mismatch",
+        relativePath: entry.relativePath,
+        message: `Backup files exceed maximum total size (${MAX_BACKUP_TOTAL_BYTES} bytes)`,
+      });
+      break;
+    }
     if (!isSafeBackupRelativePath(entry.relativePath)) {
       errors.push({
         code: "path_escape",
@@ -372,11 +397,42 @@ export function verifyBackupManifest(rawBundle: unknown): BackupVerificationResu
             });
           }
         }
+        const studioIds = new Set(cat.studios.map((s) => s.id));
+        const sessionsByStudio = new Map<string, Set<string>>();
+        for (const s of cat.sessions) {
+          if (!studioIds.has(s.studioId)) {
+            errors.push({
+              code: "invalid_catalog",
+              relativePath: CATALOG_FILENAME,
+              message: `Session ${s.id} references unknown studio ${s.studioId}`,
+            });
+            continue;
+          }
+          let bucket = sessionsByStudio.get(s.studioId);
+          if (!bucket) {
+            bucket = new Set();
+            sessionsByStudio.set(s.studioId, bucket);
+          }
+          bucket.add(s.id);
+        }
         const referencedPaths = new Set<string>([CATALOG_FILENAME]);
         if (bundle.scopeStudioId === null) {
           referencedPaths.add(BACKUP_RECIPES_FILENAME);
         }
         for (const d of cat.deliverables) {
+          if (!studioIds.has(d.studioId)) {
+            errors.push({
+              code: "invalid_catalog",
+              relativePath: CATALOG_FILENAME,
+              message: `Deliverable ${d.id} references unknown studio ${d.studioId}`,
+            });
+          } else if (d.sessionId && !sessionsByStudio.get(d.studioId)?.has(d.sessionId)) {
+            errors.push({
+              code: "invalid_catalog",
+              relativePath: CATALOG_FILENAME,
+              message: `Deliverable ${d.id} references unknown session ${d.sessionId}`,
+            });
+          }
           const rel = `${d.studioId}/${ARTIFACTS_BUCKET}/${d.storageKey}`;
           referencedPaths.add(rel);
           const found = verifiedBytesByPath.get(rel);
@@ -395,6 +451,13 @@ export function verifyBackupManifest(rawBundle: unknown): BackupVerificationResu
           }
         }
         for (const e of cat.evidence) {
+          if (!studioIds.has(e.studioId) || !sessionsByStudio.get(e.studioId)?.has(e.sessionId)) {
+            errors.push({
+              code: "invalid_catalog",
+              relativePath: CATALOG_FILENAME,
+              message: `Visual evidence ${e.id} references unknown studio or session`,
+            });
+          }
           const rel = `${e.studioId}/${EVIDENCE_BUCKET}/${e.storageKey}`;
           referencedPaths.add(rel);
           const found = verifiedBytesByPath.get(rel);
@@ -409,6 +472,29 @@ export function verifyBackupManifest(rawBundle: unknown): BackupVerificationResu
               code: "referenced_file_sha256_mismatch",
               relativePath: rel,
               message: `Visual evidence ${rel} SHA-256 does not match catalog record`,
+            });
+          }
+        }
+        const recipesFile = verifiedBytesByPath.get(BACKUP_RECIPES_FILENAME);
+        if (recipesFile) {
+          let recipesJson: unknown = null;
+          try {
+            recipesJson = JSON.parse(recipesFile.bytes.toString("utf8"));
+          } catch {
+            errors.push({
+              code: "invalid_recipes",
+              relativePath: BACKUP_RECIPES_FILENAME,
+              message: "Backup bot-recipes.json is not valid JSON",
+            });
+          }
+          if (
+            recipesJson !== null &&
+            !BackupRecipesCatalogEnvelopeSchema.safeParse(recipesJson).success
+          ) {
+            errors.push({
+              code: "invalid_recipes",
+              relativePath: BACKUP_RECIPES_FILENAME,
+              message: "Backup bot-recipes.json failed schema validation",
             });
           }
         }
@@ -464,6 +550,7 @@ export interface StudioStoreOptions {
   home: string;
   now?: () => Date;
   maxCatalogBytes?: number;
+  maxBackupTotalBytes?: number;
   fsHooks?: StudioStoreFsHooks;
 }
 
@@ -790,6 +877,7 @@ export class StudioStore {
   private readonly home: string;
   private readonly now: () => Date;
   private readonly maxCatalogBytes: number;
+  private readonly maxBackupTotalBytes: number;
   private readonly fchmodFn: (fd: number, mode: number) => void;
   private readonly writeAllFn: (fd: number, payload: Buffer) => void;
   private readonly fsyncFn: (fd: number) => void;
@@ -800,6 +888,7 @@ export class StudioStore {
     this.home = options.home;
     this.now = options.now ?? (() => new Date());
     this.maxCatalogBytes = options.maxCatalogBytes ?? MAX_CATALOG_BYTES;
+    this.maxBackupTotalBytes = options.maxBackupTotalBytes ?? MAX_BACKUP_TOTAL_BYTES;
     this.fchmodFn = options.fsHooks?.fchmodSync ?? fchmodSync;
     this.writeAllFn = options.fsHooks?.writeAllSync ?? defaultWriteAllSync;
     this.fsyncFn = options.fsHooks?.fsyncSync ?? fsyncSync;
@@ -1864,6 +1953,7 @@ export class StudioStore {
   exportBackupManifest(studioId?: string): StudioBackupBundle {
     let scopeStudioId: string | null = null;
     let targetCatalog: StudioCatalog;
+    let catalogBytes: Buffer;
     if (studioId !== undefined) {
       const validStudioId = StudioIdSchema.safeParse(studioId);
       if (!validStudioId.success) {
@@ -1887,8 +1977,20 @@ export class StudioStore {
           this.catalog.evidence.filter((e) => e.studioId === validStudioId.data),
         ),
       });
+      catalogBytes = Buffer.from(`${JSON.stringify(targetCatalog, null, 2)}\n`, "utf8");
     } else {
-      targetCatalog = cloneCatalog(this.catalog);
+      catalogBytes = this.readContainedFile([], CATALOG_FILENAME, this.maxCatalogBytes);
+      let diskCatalogJson: unknown;
+      try {
+        diskCatalogJson = JSON.parse(catalogBytes.toString("utf8"));
+      } catch {
+        throw conflict("Studio catalog on disk is not valid JSON", "corrupt_catalog");
+      }
+      const parsedDiskCatalog = StudioCatalogSchema.safeParse(diskCatalogJson);
+      if (!parsedDiskCatalog.success) {
+        throw conflict("Studio catalog on disk failed schema validation", "corrupt_catalog");
+      }
+      targetCatalog = parsedDiskCatalog.data;
     }
 
     const files: BackupFileEntry[] = [];
@@ -1900,16 +2002,16 @@ export class StudioStore {
       }
       if (files.length >= MAX_BACKUP_FILES) {
         throw conflict(
-          `Backup exceeds maximum file limit (${MAX_BACKUP_FILES})`,
+          `Backup exceeds maximum file limit (${MAX_BACKUP_FILES}); export per studio with studioId`,
           "backup_limit_exceeded",
         );
       }
       if (bytes.length > MAX_BACKUP_FILE_BYTES) {
         throw conflict(`Backup file ${relativePath} exceeds maximum size`, "backup_file_too_large");
       }
-      if (totalBytes + bytes.length > MAX_BACKUP_TOTAL_BYTES) {
+      if (totalBytes + bytes.length > this.maxBackupTotalBytes) {
         throw conflict(
-          `Backup exceeds maximum total size (${MAX_BACKUP_TOTAL_BYTES} bytes)`,
+          `Backup exceeds maximum total size (${this.maxBackupTotalBytes} bytes); export per studio with studioId`,
           "backup_too_large",
         );
       }
@@ -1922,23 +2024,6 @@ export class StudioStore {
       });
     };
 
-    let catalogBytes: Buffer;
-    if (scopeStudioId === null) {
-      catalogBytes = this.readContainedFile([], CATALOG_FILENAME, this.maxCatalogBytes);
-      let diskCatalogJson: unknown;
-      try {
-        diskCatalogJson = JSON.parse(catalogBytes.toString("utf8"));
-      } catch {
-        throw badRequest("Studio catalog on disk is not valid JSON", "corrupt_catalog");
-      }
-      const parsedDiskCatalog = StudioCatalogSchema.safeParse(diskCatalogJson);
-      if (!parsedDiskCatalog.success) {
-        throw badRequest("Studio catalog on disk failed schema validation", "corrupt_catalog");
-      }
-      targetCatalog = parsedDiskCatalog.data;
-    } else {
-      catalogBytes = Buffer.from(`${JSON.stringify(targetCatalog, null, 2)}\n`, "utf8");
-    }
     addFile(CATALOG_FILENAME, catalogBytes);
 
     if (scopeStudioId === null) {

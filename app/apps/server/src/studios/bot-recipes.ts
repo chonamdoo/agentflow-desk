@@ -206,26 +206,53 @@ export type ImportPortableRecipeRequest = z.infer<typeof ImportPortableRecipeReq
 const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
   { kind: "github_token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
   { kind: "github_pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { kind: "gitlab_pat", pattern: /\bglpat-[A-Za-z0-9_-]{16,}\b/ },
   { kind: "api_sk_token", pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "stripe_key", pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
   { kind: "xai_token", pattern: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
   { kind: "aws_access_key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { kind: "google_api_key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { kind: "hf_token", pattern: /\bhf_[A-Za-z0-9]{20,}\b/ },
+  { kind: "npm_token", pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
   { kind: "pem_private_key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  { kind: "bearer_token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/i },
-  { kind: "basic_auth", pattern: /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/i },
+  {
+    kind: "jwt_token",
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  },
+  {
+    kind: "bearer_token",
+    pattern:
+      /(?:(?:Authorization|Proxy-Authorization)\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{8,}|\bBearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{12,})\b/i,
+  },
+  {
+    kind: "basic_auth",
+    pattern:
+      /(?:(?:Authorization|Proxy-Authorization)\s*:\s*Basic\s+[A-Za-z0-9+/]{8,}={0,2}|\bBasic\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{16,}={0,2})\b/,
+  },
   { kind: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-  { kind: "url_credentials", pattern: /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@/i },
+  { kind: "url_credentials", pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^/\s@]+@/i },
 ];
 
-const PRIVATE_URL_RE =
-  /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|\[::ffff:127\.[^\]]+\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|[a-zA-Z0-9.-]+\.(?:local|internal|lan|home\.arpa|localhost))(?::\d+)?(?:\/[^\s"'`<>|)\]}]*)?/gi;
+const PRIVATE_HOST_EXPR =
+  "(?:localhost|127(?:\\.\\d{1,3}){3}|0\\.0\\.0\\.0|\\[::1\\]|\\[::\\]|\\[::ffff:[^\\]]+\\]|\\[f[cd][0-9a-f]{2}:[^\\]]+\\]|\\[fe[89ab][0-9a-f]:[^\\]]+\\]|10(?:\\.\\d{1,3}){3}|192\\.168(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.\\d{1,3}){2}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])(?:\\.\\d{1,3}){2}|169\\.254(?:\\.\\d{1,3}){2}|0x[0-9a-f]{6,8}|\\d{8,10}|[a-zA-Z0-9.-]+\\.(?:local|internal|lan|home\\.arpa|localhost))";
+
+const PRIVATE_URL_RE = new RegExp(
+  `\\b(?:https?|wss?|ftp|postgres(?:ql)?|redis|rediss|mongodb(?:\\+srv)?|amqps?):\\/\\/(?:[^/\\s@]+@)?${PRIVATE_HOST_EXPR}(?::\\d+)?(?:\\/[^\\s"'\`<>|)\\]}]*)?`,
+  "gi",
+);
+
+const PRIVATE_BARE_HOST_PORT_RE = new RegExp(
+  `(?<![A-Za-z0-9._@/-])${PRIVATE_HOST_EXPR}:\\d{2,5}(?:\\/[^\\s"'\`<>|)\\]}]*)?`,
+  "gi",
+);
 
 const FILE_URL_RE = /\bfile:\/\/[^\s"'`<>|)\]}]+/gi;
 const POSIX_LOCAL_PATH_RE =
-  /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|private|var|tmp|etc|opt|Volumes)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+)/g;
+  /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|root|private|var|tmp|etc|opt|Volumes|mnt|srv|data|workspace|media)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+|\$(?:HOME|\{HOME\})\/[^\s"'`<>|)\]}]+)/g;
 const WINDOWS_LOCAL_PATH_RE =
-  /(?<![A-Za-z0-9._-])(?:[A-Za-z]:\\[^\s"'`<>|)\]}]+|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|)\]}]+)/g;
+  /(?<![A-Za-z0-9._-])(?:[A-Za-z]:[\\/][^\s"'`<>|)\]}]+|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|)\]}]+|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%[\\/][^\s"'`<>|)\]}]+)/gi;
 const SCOPED_STUDIO_ID_RE =
-  /(?<![A-Za-z0-9_-])(?:tpl|studio|sess|art|ev)-[a-z0-9][a-z0-9_-]{2,60}(?![A-Za-z0-9_-])/gi;
+  /(?<![A-Za-z0-9_-])(?:tpl-[a-z0-9][a-z0-9_-]{2,60}|(?:studio|sess|art|ev)-(?:[0-9a-f]{8,64}|[a-z0-9_-]*\d[a-z0-9_-]{1,60}))(?![A-Za-z0-9_-])/gi;
 
 function escapeRegexLiteral(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -235,6 +262,20 @@ function detectSecretToken(text: string): string | null {
   for (const { kind, pattern } of SECRET_TOKEN_PATTERNS) {
     if (pattern.test(text)) return kind;
   }
+  return null;
+}
+
+function detectUnsanitizedLocalOrPrivate(text: string): string | null {
+  PRIVATE_URL_RE.lastIndex = 0;
+  if (PRIVATE_URL_RE.test(text)) return "private_url";
+  PRIVATE_BARE_HOST_PORT_RE.lastIndex = 0;
+  if (PRIVATE_BARE_HOST_PORT_RE.test(text)) return "private_url";
+  FILE_URL_RE.lastIndex = 0;
+  if (FILE_URL_RE.test(text)) return "local_path";
+  POSIX_LOCAL_PATH_RE.lastIndex = 0;
+  if (POSIX_LOCAL_PATH_RE.test(text)) return "local_path";
+  WINDOWS_LOCAL_PATH_RE.lastIndex = 0;
+  if (WINDOWS_LOCAL_PATH_RE.test(text)) return "local_path";
   return null;
 }
 
@@ -251,6 +292,28 @@ function assertNoSecretsInRecipeFields(
       );
     }
   }
+}
+
+function assertNoUnsanitizedRefsInImport(fields: readonly string[]): void {
+  for (const field of fields) {
+    const found = detectUnsanitizedLocalOrPrivate(field);
+    if (found) {
+      throw badRequest(
+        `Portable recipe contains unsanitized ${found} and cannot be imported`,
+        "recipe_unsanitized_content",
+      );
+    }
+  }
+}
+
+function buildKnownStudioIdPattern(knownStudioIds: readonly string[]): RegExp | null {
+  const candidates = knownStudioIds.filter((id) => id.length >= 6 || /[-_\d]/.test(id));
+  if (candidates.length === 0) return null;
+  const sorted = [...new Set(candidates)].sort((a, b) => b.length - a.length);
+  return new RegExp(
+    `(?<![A-Za-z0-9_-])(?:${sorted.map(escapeRegexLiteral).join("|")})(?![A-Za-z0-9_-])`,
+    "g",
+  );
 }
 
 function collectRecipeTextFields(recipe: PortableBotRecipePayload): string[] {
@@ -285,11 +348,15 @@ interface RedactionCounters {
 
 function sanitizeRecipeText(
   input: string,
-  knownStudioIds: readonly string[],
+  knownStudioIdPattern: RegExp | null,
   counters: RedactionCounters,
 ): string {
   let out = input;
   out = out.replace(PRIVATE_URL_RE, () => {
+    counters.privateUrls += 1;
+    return "<PRIVATE_URL>";
+  });
+  out = out.replace(PRIVATE_BARE_HOST_PORT_RE, () => {
     counters.privateUrls += 1;
     return "<PRIVATE_URL>";
   });
@@ -305,13 +372,8 @@ function sanitizeRecipeText(
     counters.localPaths += 1;
     return "<LOCAL_PATH>";
   });
-  if (knownStudioIds.length > 0) {
-    const sorted = [...knownStudioIds].sort((a, b) => b.length - a.length);
-    const knownPattern = new RegExp(
-      `(?<![A-Za-z0-9_-])(?:${sorted.map(escapeRegexLiteral).join("|")})(?![A-Za-z0-9_-])`,
-      "g",
-    );
-    out = out.replace(knownPattern, () => {
+  if (knownStudioIdPattern) {
+    out = out.replace(knownStudioIdPattern, () => {
       counters.studioIds += 1;
       return "<STUDIO_ID>";
     });
@@ -319,6 +381,28 @@ function sanitizeRecipeText(
   out = out.replace(SCOPED_STUDIO_ID_RE, () => {
     counters.studioIds += 1;
     return "<STUDIO_ID>";
+  });
+  return out;
+}
+
+function sanitizeTemplateFilename(
+  filename: string,
+  knownStudioIds: readonly string[],
+  counters: RedactionCounters,
+): string {
+  let out = filename;
+  const candidates = knownStudioIds.filter((id) => id.length >= 6 || /[-_\d]/.test(id));
+  if (candidates.length > 0) {
+    const sorted = [...new Set(candidates)].sort((a, b) => b.length - a.length);
+    const pattern = new RegExp(sorted.map(escapeRegexLiteral).join("|"), "g");
+    out = out.replace(pattern, () => {
+      counters.studioIds += 1;
+      return "studio";
+    });
+  }
+  out = out.replace(SCOPED_STUDIO_ID_RE, () => {
+    counters.studioIds += 1;
+    return "studio";
   });
   return out;
 }
@@ -810,28 +894,37 @@ export class BotRecipeCatalog {
     };
     assertNoSecretsInRecipeFields(collectRecipeTextFields(rawPayload), "export");
     const knownStudioIds = this.store.listStudios().studios.map((studio) => studio.id);
+    const knownPattern = buildKnownStudioIdPattern(knownStudioIds);
     const counters: RedactionCounters = { localPaths: 0, privateUrls: 0, studioIds: 0 };
-    const sanitized: PortableBotRecipePayload = PortableBotRecipePayloadSchema.parse({
-      name: sanitizeRecipeText(rawPayload.name, knownStudioIds, counters),
+    const sanitizedCandidate = {
+      name: sanitizeRecipeText(rawPayload.name, knownPattern, counters),
       category: rawPayload.category,
-      description: sanitizeRecipeText(rawPayload.description, knownStudioIds, counters),
+      description: sanitizeRecipeText(rawPayload.description, knownPattern, counters),
       targetPlatforms: rawPayload.targetPlatforms,
       locales: rawPayload.locales,
       pipelineStages: rawPayload.pipelineStages.map((stage) =>
-        sanitizeRecipeText(stage, knownStudioIds, counters),
+        sanitizeRecipeText(stage, knownPattern, counters),
       ),
-      criteriaMarkdown: sanitizeRecipeText(rawPayload.criteriaMarkdown, knownStudioIds, counters),
+      criteriaMarkdown: sanitizeRecipeText(rawPayload.criteriaMarkdown, knownPattern, counters),
       artifactTemplates: rawPayload.artifactTemplates.map((tpl) => ({
-        filename: tpl.filename,
+        filename: sanitizeTemplateFilename(tpl.filename, knownStudioIds, counters),
         kind: tpl.kind,
         mimeType: tpl.mimeType,
-        initialContent: sanitizeRecipeText(tpl.initialContent, knownStudioIds, counters),
-        unverifiedReason: sanitizeRecipeText(tpl.unverifiedReason, knownStudioIds, counters),
+        initialContent: sanitizeRecipeText(tpl.initialContent, knownPattern, counters),
+        unverifiedReason: sanitizeRecipeText(tpl.unverifiedReason, knownPattern, counters),
       })),
       qaChecks: rawPayload.qaChecks.map((check) =>
-        sanitizeRecipeText(check, knownStudioIds, counters),
+        sanitizeRecipeText(check, knownPattern, counters),
       ),
-    });
+    };
+    const parsedSanitized = PortableBotRecipePayloadSchema.safeParse(sanitizedCandidate);
+    if (!parsedSanitized.success) {
+      throw badRequest(
+        `Sanitized recipe exceeded portable schema constraints: ${z.prettifyError(parsedSanitized.error)}`,
+        "recipe_sanitization_overflow",
+      );
+    }
+    const sanitized = parsedSanitized.data;
     assertNoSecretsInRecipeFields(collectRecipeTextFields(sanitized), "export");
     const sha256 = canonicalPortableRecipeSha256(sanitized);
     return PortableBotRecipeBundleSchema.parse({
@@ -861,9 +954,11 @@ export class BotRecipeCatalog {
     }
     const candidateFields = [
       ...collectRecipeTextFields(bundle.recipe),
+      ...(overrideId ? [overrideId] : []),
       ...(overrideName ? [overrideName] : []),
     ];
     assertNoSecretsInRecipeFields(candidateFields, "import");
+    assertNoUnsanitizedRefsInImport(candidateFields);
     return this.createCustomRecipe({
       ...(overrideId ? { id: overrideId } : {}),
       name: overrideName ?? bundle.recipe.name,
