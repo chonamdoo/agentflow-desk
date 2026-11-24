@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
+import path from "node:path";
 
 /**
  * An app started from the macOS Dock or Finder (or a Linux desktop launcher) gets the system's
@@ -46,7 +47,7 @@ export function readLoginShellPath(
   const env = opts.env ?? process.env;
   if (env.CODEDEN_LOGIN_SHELL === "0") return Promise.resolve(null);
   if (opts.signal?.aborted) return Promise.resolve(null);
-  const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/sh";
+  const shell = resolvePosixShell(env.SHELL, "/bin/sh");
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
   const script = `echo ${mark}; /usr/bin/printenv PATH; echo ${mark}`;
@@ -125,22 +126,89 @@ function stopGroup(pid: number | undefined): void {
   }
 }
 
-/** The PATH printed between two `mark` lines; `null` when the markers are missing or empty. */
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function stripAnsiEscapes(value: string): string {
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    if (value.charCodeAt(i) === 0x1b) {
+      const next = value[i + 1];
+      if (next === "[") {
+        i += 2;
+        while (i < value.length) {
+          const c = value.charCodeAt(i++);
+          if (c >= 0x40 && c <= 0x7e) break;
+        }
+        continue;
+      }
+      if (next === "]") {
+        i += 2;
+        while (i < value.length) {
+          const c = value.charCodeAt(i++);
+          if (c === 0x07) break;
+          if (c === 0x1b && value[i] === "\\") {
+            i++;
+            break;
+          }
+        }
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+    out += value[i++];
+  }
+  return out;
+}
+
+export function resolvePosixShell(rawShell: string | undefined, fallback = "/bin/sh"): string {
+  if (!rawShell) return fallback;
+  const trimmed = rawShell.trim();
+  if (!trimmed.startsWith("/") || hasControlChars(trimmed)) return fallback;
+  return trimmed;
+}
+
+export function sanitizePosixPath(value: string): string {
+  const dirs = splitPosixPath(value);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of dirs) {
+    const key = normalizeDir(dir);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.join(":");
+}
+
 export function parseMarkedPath(output: string, mark: string): string | null {
   const start = output.indexOf(mark);
   if (start < 0) return null;
   const end = output.indexOf(mark, start + mark.length);
   if (end < 0) return null;
-  const value = output.slice(start + mark.length, end).trim();
-  return value.includes("/") ? value : null;
+  const rawSlice = output.slice(start + mark.length, end);
+  if (rawSlice.includes("\0")) return null;
+  const cleaned = stripAnsiEscapes(rawSlice);
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const candidate = lines[i] ?? "";
+    if (hasControlChars(candidate)) continue;
+    const dirs = splitPosixPath(candidate);
+    if (dirs.length > 0) return dirs.join(":");
+  }
+  return null;
 }
 
-/**
- * Merge the login shell's PATH into `current`. Folders only `current` has (added on purpose
- * by whatever started this process, such as a package manager's `node_modules/.bin`) stay in
- * front; then the shell's folders follow in the shell's order, so the user's tools win over
- * the system's exactly as in a terminal. Duplicates are dropped.
- */
 export function mergeShellPath(current: string, fromShell: string): string {
   const shellDirs = splitPosixPath(fromShell);
   const inShell = new Set(shellDirs.map(normalizeDir));
@@ -151,20 +219,24 @@ export function mergeShellPath(current: string, fromShell: string): string {
     const key = normalizeDir(dir);
     if (seen.has(key)) continue;
     seen.add(key);
-    merged.push(dir);
+    merged.push(dir.includes("..") || dir.includes("//") ? key : dir);
   }
   return merged.join(":");
 }
 
 function splitPosixPath(value: string): string[] {
-  return value
-    .split(":")
-    .map((d) => d.trim())
-    .filter(Boolean);
+  const out: string[] = [];
+  for (const segment of value.split(":")) {
+    const trimmed = segment.trim();
+    if (!trimmed.startsWith("/") || hasControlChars(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function normalizeDir(dir: string): string {
-  return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
+  const normalized = path.posix.normalize(dir);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
 }
 
 let enabled = false;

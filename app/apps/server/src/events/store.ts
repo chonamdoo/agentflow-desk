@@ -8,19 +8,37 @@ import type { ProjectionReader } from "./reducer/types";
 
 type Listener = (events: RawEventEnvelope[]) => void;
 
-/**
- * Append-only event log (§6). `append` writes events, their projections and any derived
- * domain events in one transaction, then notifies subscribers (the UI WebSocket hub) after
- * commit. Listeners must not append synchronously (defer with `queueMicrotask`), so every
- * listener sees batches in seq order.
- */
+export interface EventAppendStep {
+  ts?: string;
+  build: (reader: ProjectionReader) => NewEvent[];
+}
+
 export class EventStore {
   private readonly listeners = new Set<Listener>();
+  private readonly flushBarriersSet = new Set<() => void>();
+  private flushingBarriers = false;
 
   constructor(private readonly db: Db) {}
 
-  /** Highest seq in the log (0 when empty). */
+  registerFlushBarrier(flush: () => void): () => void {
+    this.flushBarriersSet.add(flush);
+    return () => {
+      this.flushBarriersSet.delete(flush);
+    };
+  }
+
+  flushPending(): void {
+    if (this.flushingBarriers || this.flushBarriersSet.size === 0) return;
+    this.flushingBarriers = true;
+    try {
+      for (const flush of [...this.flushBarriersSet]) flush();
+    } finally {
+      this.flushingBarriers = false;
+    }
+  }
+
   headSeq(): number {
+    this.flushPending();
     const row = this.db
       .select({ seq: max(events.seq) })
       .from(events)
@@ -28,28 +46,40 @@ export class EventStore {
     return row?.seq ?? 0;
   }
 
-  /**
-   * Append events atomically. `extra` runs inside the same transaction (e.g. to advance a
-   * runner's acked seq), so either everything is stored or nothing is.
-   */
   append(newEvents: NewEvent[], extra?: (tx: Tx) => void): RawEventEnvelope[] {
+    this.flushPending();
     if (newEvents.length === 0 && !extra) return [];
     return this.transact(() => newEvents, extra);
   }
 
-  /**
-   * Like `append`, but the events are computed inside the transaction from the current
-   * projections (for changes that depend on state, e.g. provider process lifecycle).
-   */
   appendFrom(
     build: (reader: ProjectionReader) => NewEvent[],
     extra?: (tx: Tx) => void,
   ): RawEventEnvelope[] {
+    this.flushPending();
     return this.transact((tx) => build(new DbProjectionReader(tx)), extra);
   }
 
-  /** Events with `seq > afterSeq`, oldest first. Session filter keeps global events too. */
+  appendSteps(steps: readonly EventAppendStep[], extra?: (tx: Tx) => void): RawEventEnvelope[] {
+    this.flushPending();
+    if (steps.length === 0 && !extra) return [];
+    const fallbackTs = new Date().toISOString();
+    const stored = this.db.transaction((tx) => {
+      const out: RawEventEnvelope[] = [];
+      for (const step of steps) {
+        const stepTs = step.ts ?? fallbackTs;
+        const reader = new DbProjectionReader(tx);
+        for (const event of step.build(reader)) insertAndProject(tx, event, stepTs, out);
+      }
+      extra?.(tx);
+      return out;
+    });
+    if (stored.length > 0) for (const listener of this.listeners) listener(stored);
+    return stored;
+  }
+
   listAfter(afterSeq: number, limit = 1000, sessionIds?: string[]): RawEventEnvelope[] {
+    this.flushPending();
     const sessionFilter =
       sessionIds && sessionIds.length > 0
         ? or(isNull(events.sessionId), inArray(events.sessionId, sessionIds))

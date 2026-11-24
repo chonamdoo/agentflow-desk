@@ -421,7 +421,16 @@ export class AutomationService implements AutomationPort {
           if (e.type !== "project.created") continue;
           this.definitions.starterSet((e.payload as { project: Project }).project.id, false);
         }
-        if (events.some((e) => e.type.startsWith("project."))) this.sources.reload();
+        if (events.some((e) => e.type.startsWith("project."))) {
+          void this.sources
+            .reloadAsync()
+            .then((changed) => {
+              if (changed) this.scheduler.refresh();
+            })
+            .catch((error) => {
+              this.deps.log?.(`automations: reload failed: ${errorMessage(error)}`);
+            });
+        }
         this.scheduler.refresh();
       }
       this.syncSessions(events);

@@ -103,8 +103,8 @@ export function automationRoutes(s: AppServices) {
       await a.cancelQueuedRun(run.id, run.projectId ?? "");
       return c.json(a.runs.get(run.id));
     })
-    .post("/reload", (c) => {
-      a.sources.reload();
+    .post("/reload", async (c) => {
+      await a.sources.reloadAsync();
       a.refresh();
       return c.json(a.list());
     })

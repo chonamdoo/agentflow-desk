@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
+import { mergeShellPath, parseMarkedPath, resolvePosixShell } from "@codeden/providers";
+
+export { mergeShellPath, parseMarkedPath };
 
 /**
  * An app started from the macOS Dock or Finder gets launchd's minimal PATH
@@ -52,7 +55,7 @@ export function readLoginShellPath(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<string | null> {
   const env = opts.env ?? process.env;
-  const shell = env.SHELL?.startsWith("/") ? env.SHELL : "/bin/zsh";
+  const shell = resolvePosixShell(env.SHELL, "/bin/zsh");
   const mark = `_CODEDEN_PATH_${randomBytes(8).toString("hex")}_`;
   // `echo`, `;` and an absolute `printenv` work the same in sh, bash, zsh and fish.
   const script = `echo ${mark}; /usr/bin/printenv PATH; echo ${mark}`;
@@ -107,49 +110,5 @@ function stopGroup(pid: number | undefined): void {
   if (!pid) return;
   try {
     process.kill(-pid, "SIGKILL");
-  } catch {
-    // Already gone.
-  }
-}
-
-/** The PATH printed between two `mark` lines; `null` when a marker is missing or it is empty. */
-export function parseMarkedPath(output: string, mark: string): string | null {
-  const start = output.indexOf(mark);
-  if (start < 0) return null;
-  const end = output.indexOf(mark, start + mark.length);
-  if (end < 0) return null;
-  const value = output.slice(start + mark.length, end).trim();
-  return value.includes("/") ? value : null;
-}
-
-/**
- * Merge the login shell's PATH into `current`. Folders only `current` has (put there on
- * purpose by whatever started the app) stay in front; then the shell's folders follow in the
- * shell's order, so the user's tools win over the system's as in a terminal. Empty entries and
- * duplicates are dropped.
- */
-export function mergeShellPath(current: string, fromShell: string): string {
-  const shellDirs = splitPath(fromShell);
-  const inShell = new Set(shellDirs.map(normalizeDir));
-  const ownDirs = splitPath(current).filter((dir) => !inShell.has(normalizeDir(dir)));
-  const seen = new Set<string>();
-  const merged: string[] = [];
-  for (const dir of [...ownDirs, ...shellDirs]) {
-    const key = normalizeDir(dir);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(dir);
-  }
-  return merged.join(":");
-}
-
-function splitPath(value: string): string[] {
-  return value
-    .split(":")
-    .map((d) => d.trim())
-    .filter(Boolean);
-}
-
-function normalizeDir(dir: string): string {
-  return dir.length > 1 ? dir.replace(/\/+$/, "") : dir;
+  } catch {}
 }

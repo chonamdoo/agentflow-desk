@@ -1,8 +1,16 @@
 import type { WebContents } from "electron";
+import { FRAME_DEPENDENT_CDP_METHODS, nudgeUntilSettled } from "./frame-nudge";
 import type { RelayTarget } from "./relay";
 
 type Json = Record<string, unknown>;
 type EventListener = (method: string, params: Json, childSessionId?: string) => void;
+
+export interface ViewTargetOptions {
+  shouldNudgeFrame?: () => boolean;
+  nudgeDelayMs?: number;
+  nudgeIntervalMs?: number;
+  nudgeMaxDurationMs?: number;
+}
 
 /**
  * A native view's page as a relay target: CDP through the view's own `webContents.debugger`
@@ -20,6 +28,7 @@ export class ViewTarget implements RelayTarget {
     readonly contents: WebContents,
     readonly openerId: string | undefined,
     private readonly log: (message: string) => void,
+    private readonly opts?: ViewTargetOptions,
   ) {
     const dbg = contents.debugger;
     dbg.on("message", (_event, method, params, sessionId) => {
@@ -59,13 +68,24 @@ export class ViewTarget implements RelayTarget {
 
   send(method: string, params: Json | undefined, childSessionId?: string): Promise<unknown> {
     if (this.gone) return Promise.reject(new Error("Target closed"));
-    return new Promise((resolve, reject) => {
-      const abort = (error: Error) => reject(error);
-      this.pending.add(abort);
-      this.contents.debugger
-        .sendCommand(method, params, childSessionId)
-        .then(resolve, reject)
-        .finally(() => this.pending.delete(abort));
+    const run = () =>
+      new Promise<unknown>((resolve, reject) => {
+        const abort = (error: Error) => reject(error);
+        this.pending.add(abort);
+        this.contents.debugger
+          .sendCommand(method, params, childSessionId)
+          .then(resolve, reject)
+          .finally(() => this.pending.delete(abort));
+      });
+    const shouldNudge = this.opts?.shouldNudgeFrame;
+    if (!shouldNudge || !FRAME_DEPENDENT_CDP_METHODS.has(method)) return run();
+    return nudgeUntilSettled(run, {
+      shouldNudge,
+      nudge: () => this.contents.capturePage(),
+      isGone: () => this.gone,
+      delayMs: this.opts?.nudgeDelayMs,
+      intervalMs: this.opts?.nudgeIntervalMs,
+      maxDurationMs: this.opts?.nudgeMaxDurationMs,
     });
   }
 

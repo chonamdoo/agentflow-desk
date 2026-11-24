@@ -310,7 +310,7 @@ function isDirOnPath(dirPath: string, rawPath: string | undefined): boolean {
   return rawPath
     .split(delimiter)
     .map((entry) => entry.trim())
-    .filter(Boolean)
+    .filter((entry) => Boolean(entry) && (delimiter === ";" || entry.startsWith("/")))
     .some((entry) => resolve(entry) === expected);
 }
 

@@ -76,12 +76,30 @@ export function pathCandidates(
   return dirs.flatMap((dir) => candidatesFor(dir ? p.join(dir, name) : name));
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function splitPath(opts: ResolveOptions, win: boolean): string[] {
-  const raw = opts.pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
-  return raw
-    .split(win ? ";" : ":")
-    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
-    .filter(Boolean);
+  if (win) {
+    const raw = opts.pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
+    return raw
+      .split(";")
+      .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+      .filter(Boolean);
+  }
+  const raw = opts.pathEnv ?? process.env.PATH ?? "";
+  const dirs: string[] = [];
+  for (const segment of raw.split(":")) {
+    const trimmed = segment.trim();
+    if (!trimmed.startsWith("/") || hasControlChars(trimmed)) continue;
+    dirs.push(trimmed);
+  }
+  return dirs;
 }
 
 /** Decide how to launch a file that exists. */

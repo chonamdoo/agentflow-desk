@@ -19,7 +19,7 @@ import type { AppServices } from "../services/container";
 import { notFound } from "../services/errors";
 import { listFolderFiles } from "../services/files/session-files";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
-import { readProjectConfig } from "../services/projects/project-config";
+import { readProjectConfigAsync } from "../services/projects/project-config";
 import { archivedSessionsPage } from "../services/sessions/archived";
 import { featureDisabledResponse } from "./feature-guard";
 import { jsonBody, queryOf } from "./validate";
@@ -130,9 +130,9 @@ export function projectRoutes(
         listFolderFiles(s.projects.get(c.req.param("id")).path, s.paths.home),
       ),
     )
-    .get("/:id/checks", (c) =>
+    .get("/:id/checks", async (c) =>
       c.json<ProjectChecksResponse>({
-        checks: checksOf(readProjectConfig(s.projects.get(c.req.param("id")).path)),
+        checks: checksOf(await readProjectConfigAsync(s.projects.get(c.req.param("id")).path)),
       }),
     )
     .post("/:id/refresh", async (c) => c.json(await s.redetector.refresh(c.req.param("id"))))
