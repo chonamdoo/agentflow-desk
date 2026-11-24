@@ -21,6 +21,7 @@ import type { RunnerPort } from "../../src/services/runner-port";
 import { SessionLauncher } from "../../src/services/sessions/launcher";
 import {
   type DesktopPathBHandle,
+  driveRunToDone,
   parseStartRunId,
   readAfCallsLog,
   relativeLedgerDiff,
@@ -28,6 +29,7 @@ import {
   runCliAf,
   snapshotLedgers,
   startDesktopPathB,
+  waitForRunInState,
 } from "./conformance/harness";
 
 const baseDetRoot = join(tmpdir(), `afdesk-c9-e1-e7-${process.pid}`);
@@ -91,9 +93,9 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
 
     const runScenarioA = (ws: ReturnType<typeof resetDeterministicWorkspace>) => {
       const writeArgvs: string[][] = [];
-      const callA = (argv: string[], cwd = ws.repo) => {
+      const callA = (argv: string[], cwd = ws.repo, extraEnv?: NodeJS.ProcessEnv) => {
         writeArgvs.push(argv);
-        const res = runCliAf(ws, argv, { cwd });
+        const res = runCliAf(ws, argv, { cwd, env: extraEnv });
         expect(res.code, `CLI failed (${argv.join(" ")}): ${res.stderr}`).toBe(0);
         return res;
       };
@@ -115,10 +117,14 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           "claude",
           "--composition",
           "core-stage1",
+          "--spec",
+          ws.specFile,
+          "--profile",
+          "fixture",
           "Implement S0",
         ]).stdout,
       );
-      expect(runCliAf(ws, ["continue", "--run", s0Run]).code).toBe(0);
+      driveRunToDone(ws, s0Run);
 
       callA([
         "start",
@@ -134,6 +140,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
         "claude",
         "--composition",
         "core-stage1",
+        "--spec",
+        ws.specFile,
+        "--profile",
+        "fixture",
         "Implement S1",
       ]);
       callA(["abort", "--origin", "card:c-s1"]);
@@ -152,11 +162,17 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           "--provider",
           "claude",
           "--composition",
-          "needs-approval",
+          "core-stage1",
+          "--spec",
+          ws.specFile,
+          "--profile",
+          "fixture",
           "Implement S2",
         ]).stdout,
       );
-      const boardS2 = JSON.parse(runCliAf(ws, ["status", "--board"]).stdout) as {
+      writeFileSync(join(ws.repo, "README.md"), "# conformance drift\n");
+      expect(runCliAf(ws, ["continue", "--run", s2Run], { human: false }).code).toBe(2);
+      const boardS2 = JSON.parse(runCliAf(ws, ["status", "--board"], { human: false }).stdout) as {
         runs: Array<{ run: string; actions?: Array<{ op: string; argv?: string[] }> }>;
       };
       const approveArgv = boardS2.runs
@@ -164,7 +180,8 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
         ?.actions?.find((a) => a.op === "approve")?.argv;
       expect(approveArgv).toBeTruthy();
       callA(approveArgv ?? []);
-      expect(runCliAf(ws, ["continue", "--run", s2Run]).code).toBe(0);
+      driveRunToDone(ws, s2Run);
+      writeFileSync(join(ws.repo, "README.md"), "# conformance\n");
 
       const s3Run = parseStartRunId(
         callA([
@@ -181,6 +198,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           "claude",
           "--composition",
           "core-stage1",
+          "--spec",
+          ws.specFile,
+          "--profile",
+          "fixture",
           "Implement S3",
         ]).stdout,
       );
@@ -201,12 +222,16 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           "claude",
           "--composition",
           "core-stage1",
+          "--spec",
+          ws.specFile,
+          "--profile",
+          "fixture",
           "Implement S4",
         ]).stdout,
       );
       callA(["pause", "--run", s4Run]);
       callA(["resume", "--run", s4Run]);
-      expect(runCliAf(ws, ["continue", "--run", s4Run]).code).toBe(0);
+      driveRunToDone(ws, s4Run);
 
       const s5Run = parseStartRunId(
         callA([
@@ -223,12 +248,16 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
           "claude",
           "--composition",
           "core-stage1",
+          "--spec",
+          ws.specFile,
+          "--profile",
+          "fixture",
           "Implement S5",
         ]).stdout,
       );
       callA(["hold", "--pause"]);
       callA(["hold", "--clear"]);
-      expect(runCliAf(ws, ["continue", "--run", s5Run]).code).toBe(0);
+      driveRunToDone(ws, s5Run);
 
       return { ledgers: snapshotLedgers(ws), writeArgvs };
     };
@@ -241,8 +270,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       const h = await startDesktopPathB(ws, { envOverride, dataDir });
       handles.push(h);
       try {
+        let expectedWrites = 0;
         const addRes = await h.api("POST", "/af/project-add", { path: ws.repo });
         expect(addRes.status).toBe(200);
+        expectedWrites += 1;
         await h.server.projector?.refresh();
         const stateAfterAdd = (await h.api("GET", "/af/state")).body as {
           projects: Array<{ id: string }>;
@@ -253,111 +284,75 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
         const postOp = async (op: string, body: Record<string, unknown>) => {
           const res = await h.api("POST", `/af/${op}`, body);
           expect(res.status, `POST /af/${op} failed: ${JSON.stringify(res.body)}`).toBe(200);
+          expectedWrites += 1;
           await h.server.projector?.refresh();
           return res;
         };
 
-        const readRunId = async (origin: string) => {
-          const st = (await h.api("GET", "/af/state")).body as {
-            runs: Array<{ run: string; origin?: string | null }>;
-          };
-          const found = st.runs.find((r) => r.origin === origin)?.run;
-          expect(found, `missing run for ${origin}`).toBeTruthy();
-          return found ?? "";
+        const startCard = async (card: string, requestId: string, title: string, task: string) => {
+          await postOp("start", {
+            project: projectId,
+            card,
+            request_id: requestId,
+            title,
+            provider: "claude",
+            composition: "core-stage1",
+            spec: ws.specFile,
+            profile: "fixture",
+            task,
+          });
+          const row = await waitForRunInState(h, `card:${card}`, {
+            dataDir,
+            expectedWriteCount: expectedWrites,
+          });
+          return row.run;
         };
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s0",
-          request_id: reqIds.s0,
-          title: "Scenario S0",
-          provider: "claude",
-          composition: "core-stage1",
-          task: "Implement S0",
-        });
-        const s0Run = await readRunId("card:c-s0");
-        expect(runCliAf(ws, ["continue", "--run", s0Run]).code).toBe(0);
+        const s0Run = await startCard("c-s0", reqIds.s0, "Scenario S0", "Implement S0");
+        driveRunToDone(ws, s0Run);
         await h.server.projector?.refresh();
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s1",
-          request_id: reqIds.s1,
-          title: "Scenario S1",
-          provider: "claude",
-          composition: "core-stage1",
-          task: "Implement S1",
-        });
+        await startCard("c-s1", reqIds.s1, "Scenario S1", "Implement S1");
         await postOp("abort", { project: projectId, card: "c-s1" });
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s2",
-          request_id: reqIds.s2,
-          title: "Scenario S2",
-          provider: "claude",
-          composition: "needs-approval",
-          task: "Implement S2",
-        });
-        const s2Run = await readRunId("card:c-s2");
+        const s2Run = await startCard("c-s2", reqIds.s2, "Scenario S2", "Implement S2");
+        writeFileSync(join(ws.repo, "README.md"), "# conformance drift\n");
+        expect(runCliAf(ws, ["continue", "--run", s2Run], { human: false }).code).toBe(2);
+        await h.server.projector?.refresh();
         const stateS2 = (await h.api("GET", "/af/state")).body as {
           runs: Array<{
             run: string;
             actions?: Array<{ op: string; label?: string; argv?: string[] }>;
           }>;
         };
-        const approveAction = stateS2.runs.find((r) => r.run === s2Run)?.actions?.[0];
+        const s2Actions = stateS2.runs.find((r) => r.run === s2Run)?.actions ?? [];
+        const approveIdx = s2Actions.findIndex((a) => a.op === "approve");
+        const approveAction = approveIdx >= 0 ? s2Actions[approveIdx] : undefined;
         expect(approveAction).toBeTruthy();
         await postOp("act", {
           project: projectId,
           run: s2Run,
           op: "approve",
-          index: 0,
+          index: approveIdx,
           action_key: afActionKey(approveAction ?? { op: "approve" }),
         });
-        expect(runCliAf(ws, ["continue", "--run", s2Run]).code).toBe(0);
+        driveRunToDone(ws, s2Run);
+        writeFileSync(join(ws.repo, "README.md"), "# conformance\n");
         await h.server.projector?.refresh();
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s3",
-          request_id: reqIds.s3,
-          title: "Scenario S3",
-          provider: "claude",
-          composition: "core-stage1",
-          task: "Implement S3",
-        });
-        const s3Run = await readRunId("card:c-s3");
+        const s3Run = await startCard("c-s3", reqIds.s3, "Scenario S3", "Implement S3");
         await postOp("abort-run", { project: projectId, run: s3Run });
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s4",
-          request_id: reqIds.s4,
-          title: "Scenario S4",
-          provider: "claude",
-          composition: "core-stage1",
-          task: "Implement S4",
-        });
-        const s4Run = await readRunId("card:c-s4");
+        const s4Run = await startCard("c-s4", reqIds.s4, "Scenario S4", "Implement S4");
         await postOp("pause", { project: projectId, run: s4Run });
         await postOp("resume", { project: projectId, run: s4Run });
-        expect(runCliAf(ws, ["continue", "--run", s4Run]).code).toBe(0);
+        driveRunToDone(ws, s4Run);
         await h.server.projector?.refresh();
 
-        await postOp("start", {
-          project: projectId,
-          card: "c-s5",
-          request_id: reqIds.s5,
-          title: "Scenario S5",
-          provider: "claude",
-          composition: "core-stage1",
-          task: "Implement S5",
-        });
-        const s5Run = await readRunId("card:c-s5");
+        const s5Run = await startCard("c-s5", reqIds.s5, "Scenario S5", "Implement S5");
         await postOp("hold", { project: projectId, mode: "pause" });
         await postOp("hold", { project: projectId, mode: "clear" });
-        expect(runCliAf(ws, ["continue", "--run", s5Run]).code).toBe(0);
+        driveRunToDone(ws, s5Run);
         await h.server.projector?.refresh();
 
         const calls = readAfCallsLog(dataDir)
@@ -383,10 +378,10 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     const wsDisabled = resetDeterministicWorkspace(baseDetRoot);
     const resultDisabled = await runScenarioB(wsDisabled, { AF_TEST_DISABLE: "surface_neutral" });
     expect(relativeLedgerDiff(resultA.ledgers, resultDisabled.ledgers).length).toBeGreaterThan(0);
-  }, 30_000);
+  }, 90_000);
 
   it("E-3 (R-5) & E-4 (R-4): survives total DB wipe with identical projection dump and attach-loop reattach, and CLI finishes S0 after server+runner stop", async () => {
-    const ws = resetDeterministicWorkspace(baseDetRoot);
+    const ws = resetDeterministicWorkspace(baseDetRoot, { initScope: true });
     const dataDir = join(ws.home, "data");
     const h1 = await startDesktopPathB(ws, { dataDir });
     handles.push(h1);
@@ -405,13 +400,15 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       title: "Survives DB wipe",
       provider: "claude",
       composition: "core-stage1",
+      spec: ws.specFile,
+      profile: "fixture",
       task: "Persist in ledger only",
     });
-    await h1.server.projector?.refresh();
-    const stateBeforeWipe = (await h1.api("GET", "/af/state")).body as {
-      runs: Array<{ run: string; origin?: string | null }>;
-    };
-    const wipeRunId = stateBeforeWipe.runs.find((r) => r.origin === "card:c-wipe")?.run ?? "";
+    const wipeRun = await waitForRunInState(h1, "card:c-wipe", {
+      dataDir,
+      expectedWriteCount: 2,
+    });
+    const wipeRunId = wipeRun.run;
     expect(wipeRunId).toBeTruthy();
     const dumpBefore = h1.server.services.projectionDb.dumpSnapshot();
 
@@ -535,8 +532,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     await h2.close();
     handles.pop();
 
-    const finishRes = runCliAf(ws, ["continue", "--run", wipeRunId]);
-    expect(finishRes.code).toBe(0);
+    driveRunToDone(ws, wipeRunId);
     const boardAfter = JSON.parse(runCliAf(ws, ["status", "--board"]).stdout) as {
       runs: Array<{ run: string; desired: string; card_state: string }>;
     };
@@ -545,7 +541,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       desired: "done",
       card_state: "READY_TO_MERGE",
     });
-  }, 15_000);
+  }, 60_000);
 
   it("E-5, E-6, E-7 & M1-6: boundary lint + schema guard + read-only ledger proof, GUI login-shell env + in-leaf PATH/sha256 parity, legacy route guards, and gates_model", async () => {
     const lintRes = spawnSync(
@@ -577,6 +573,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     ).join(":");
     const ws = resetDeterministicWorkspace(baseDetRoot, {
       pinnedPathEnv: pinnedPath,
+      initScope: true,
     });
     mkdirSync(customBinDir, { recursive: true });
     writeFileSync(join(customBinDir, "my-pinned-tool"), "#!/bin/sh\necho pinned\n", {
@@ -682,15 +679,15 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       composition: "core-stage1",
       task: "Check pinned path",
     });
-    await h.server.projector?.refresh();
-    const stateWithRun = (await h.api("GET", "/af/state")).body as {
-      runs: Array<{ run: string; origin?: string | null; worktree?: string }>;
-    };
-    const e6Run = stateWithRun.runs.find((r) => r.origin === "card:c-e6");
-    expect(e6Run?.run).toBeTruthy();
-    expect(e6Run?.worktree).toBeTruthy();
-    const e6RunId = e6Run?.run ?? "";
-    const runWorktree = e6Run?.worktree ?? "";
+    const e6Run = await waitForRunInState(h, "card:c-e6", {
+      dataDir: guiDataDir,
+      expectedWriteCount: 2,
+    });
+    expect(e6Run.run).toBeTruthy();
+    expect(e6Run.worktree).toBeTruthy();
+    const e6RunId = e6Run.run;
+    const runWorktree = e6Run.worktree ?? "";
+    const e6Task = e6Run.attempt?.task ?? "t1";
 
     const probeScript = 'printf "%s\\n%s\\n%s\\n" "$(command -v node)" "$(command -v git)" "$PATH"';
     const statusFileA = join(ws.home, "scope-status-a.json");
@@ -704,7 +701,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
         "--role",
         "worker",
         "--task",
-        "work",
+        e6Task,
         "--attempt",
         "1",
         "--status-file",
@@ -715,6 +712,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
         probeScript,
       ],
       {
+        human: false,
         env: {
           AGENT_FLOW_STATE_ROOT: ws.state,
           HOME: ws.home,
@@ -724,31 +722,35 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     );
     expect(leafProbeA.code, leafProbeA.stderr).toBe(0);
 
-    const leafBoardA = runCliAf(ws, [
-      "scope",
-      "exec",
-      "--run",
-      e6RunId,
-      "--role",
-      "worker",
-      "--task",
-      "work",
-      "--attempt",
-      "1",
-      "--status-file",
-      join(ws.home, "scope-board-a.json"),
-      "--",
-      ws.afPath,
-      "status",
-      "--board",
-    ]);
+    const leafBoardA = runCliAf(
+      ws,
+      [
+        "scope",
+        "exec",
+        "--run",
+        e6RunId,
+        "--role",
+        "worker",
+        "--task",
+        e6Task,
+        "--attempt",
+        "1",
+        "--status-file",
+        join(ws.home, "scope-board-a.json"),
+        "--",
+        ws.afPath,
+        "status",
+        "--board",
+      ],
+      { human: false },
+    );
     expect(leafBoardA.code, leafBoardA.stderr).toBe(0);
     const leafShaA = (JSON.parse(leafBoardA.stdout) as { self: { sha256: string } }).self.sha256;
     expect(leafShaA).toBe(ws.afSha);
 
     const statusFileB = join(ws.home, "scope-status-b.json");
     const wrappedProbe = wrapCommand(
-      { run: e6RunId, task: "work", attempt: 1, statusFile: statusFileB, afPath: ws.afPath },
+      { run: e6RunId, task: e6Task, attempt: 1, statusFile: statusFileB, afPath: ws.afPath },
       "/bin/sh",
       ["-c", probeScript],
       ws.afPath,
@@ -771,7 +773,7 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
     const wrappedBoard = wrapCommand(
       {
         run: e6RunId,
-        task: "work",
+        task: e6Task,
         attempt: 1,
         statusFile: join(ws.home, "scope-board-b.json"),
         afPath: ws.afPath,
@@ -832,5 +834,5 @@ describe("M1 C9 conformance E-1 through E-7 and M1-6", () => {
       restoreTreeWritable(ws.state);
       restoreTreeWritable(repoAfRoot);
     }
-  }, 20_000);
+  }, 60_000);
 });

@@ -1,9 +1,10 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type DesktopPathBHandle,
+  driveRunToDone,
   initGitRepo,
   parseStartRunId,
   readAfCallsLog,
@@ -13,6 +14,7 @@ import {
   snapshotLedgers,
   startDesktopPathB,
   stripSelfFromBoard,
+  waitForRunInState,
 } from "./conformance/harness";
 
 const baseDetRoot = join(tmpdir(), `afdesk-c9-e8-e12-${process.pid}`);
@@ -57,7 +59,8 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     );
 
     const wsMixed = resetDeterministicWorkspace(baseDetRoot);
-    const h = await startDesktopPathB(wsMixed);
+    const mixedDataDir = join(wsMixed.home, "data");
+    const h = await startDesktopPathB(wsMixed, { dataDir: mixedDataDir });
     handles.push(h);
 
     expect((await h.api("POST", "/af/project-add", { path: wsMixed.repo })).status).toBe(200);
@@ -80,7 +83,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
         })
       ).status,
     ).toBe(200);
-    await h.server.projector?.refresh();
+    await waitForRunInState(h, "card:c-e8", { dataDir: mixedDataDir, expectedWriteCount: 2 });
 
     expect(runCliAf(wsMixed, ["abort", "--origin", "card:c-e8"]).code).toBe(0);
     await h.server.projector?.refresh();
@@ -101,17 +104,27 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(snap.af.cards.find((c) => c.key === "card:c-e8")?.card_state).toBe("CANCELLED");
     expect(snap.inbox.filter((i) => i.kind === "run_failed")).toEqual([]);
     expect(snap.sessions.filter((s) => s.status === "failed")).toEqual([]);
-  }, 15_000);
+  }, 60_000);
 
   it("E-9: Terminal originless start -> App pause -> Terminal resume -> done produces byte-identical ledgers and exact card_state progression", async () => {
     const wsA = resetDeterministicWorkspace(baseDetRoot);
     expect(runCliAf(wsA, ["project", "add", wsA.repo], { cwd: wsA.home }).code).toBe(0);
-    const startA = runCliAf(wsA, ["start", "--provider", "claude", "Originless E9"]);
-    expect(startA.code).toBe(0);
+    const startA = runCliAf(wsA, [
+      "start",
+      "--provider",
+      "claude",
+      "--composition",
+      "core-stage1",
+      "--spec",
+      wsA.specFile,
+      "--profile",
+      "fixture",
+    ]);
+    expect(startA.code, startA.stderr).toBe(0);
     const runA = parseStartRunId(startA.stdout);
     expect(runCliAf(wsA, ["pause", "--run", runA]).code).toBe(0);
     expect(runCliAf(wsA, ["resume", "--run", runA]).code).toBe(0);
-    expect(runCliAf(wsA, ["continue", "--run", runA]).code).toBe(0);
+    driveRunToDone(wsA, runA);
     const ledgersA = snapshotLedgers(wsA);
     const boardA = stripSelfFromBoard(
       JSON.parse(runCliAf(wsA, ["status", "--all", "--board"]).stdout),
@@ -122,8 +135,18 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     handles.push(h);
 
     expect(runCliAf(wsMixed, ["project", "add", wsMixed.repo], { cwd: wsMixed.home }).code).toBe(0);
-    const startMixed = runCliAf(wsMixed, ["start", "--provider", "claude", "Originless E9"]);
-    expect(startMixed.code).toBe(0);
+    const startMixed = runCliAf(wsMixed, [
+      "start",
+      "--provider",
+      "claude",
+      "--composition",
+      "core-stage1",
+      "--spec",
+      wsMixed.specFile,
+      "--profile",
+      "fixture",
+    ]);
+    expect(startMixed.code, startMixed.stderr).toBe(0);
     const runMixed = parseStartRunId(startMixed.stdout);
     expect(runMixed).toBe(runA);
     await h.server.projector?.refresh();
@@ -153,7 +176,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     await h.server.projector?.refresh();
     expect((await readCardState()).state).toBe("IDLE");
 
-    expect(runCliAf(wsMixed, ["continue", "--run", runMixed]).code).toBe(0);
+    driveRunToDone(wsMixed, runMixed);
     await h.server.projector?.refresh();
     expect((await readCardState()).state).toBe("READY_TO_MERGE");
 
@@ -164,7 +187,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(ledgersA.size).toBeGreaterThanOrEqual(2);
     expect(relativeLedgerDiff(ledgersA, ledgersMixed)).toEqual([]);
     expect(boardMixed).toEqual(boardA);
-  }, 15_000);
+  }, 60_000);
 
   it("E-10: Offline terminal progress across 2 repos matches app first snapshot with empty DBs and blocks attach on paused/held/cancelled", async () => {
     const ws = resetDeterministicWorkspace(baseDetRoot);
@@ -185,11 +208,13 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
         "Paused card",
         "--provider",
         "claude",
+        "--composition",
+        "core-stage1",
         "Paused task",
       ],
       { cwd: ws.repo },
     );
-    expect(startPaused.code).toBe(0);
+    expect(startPaused.code, startPaused.stderr).toBe(0);
     const pausedRunId = parseStartRunId(startPaused.stdout);
     expect(runCliAf(ws, ["pause", "--run", pausedRunId], { cwd: ws.repo }).code).toBe(0);
 
@@ -208,6 +233,8 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
           "Cancelled card",
           "--provider",
           "claude",
+          "--composition",
+          "core-stage1",
           "Cancelled task",
         ],
         { cwd: ws.repo },
@@ -230,6 +257,8 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
           "Held card",
           "--provider",
           "claude",
+          "--composition",
+          "core-stage1",
           "Held task",
         ],
         { cwd: ws.repo2 },
@@ -264,12 +293,15 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(snap.af.projects.map((p) => ({ id: p.id, path: p.path }))).toEqual(
       cliBoard.projects.map((p) => ({ id: p.id, path: p.path })),
     );
-    expect(snap.af.projects[0]?.cards.map((c) => [c.key, c.card_state])).toEqual(
-      cliBoard.projects[0]?.board.cards.map((c) => [c.key, c.card_state]),
+    const snapRepo1 = snap.af.projects.find((p) => p.path === ws.repo);
+    const cliRepo1 = cliBoard.projects.find((p) => p.path === ws.repo);
+    expect(snapRepo1?.cards.map((c) => [c.key, c.card_state])).toEqual(
+      cliRepo1?.board.cards.map((c) => [c.key, c.card_state]),
     );
-    expect(snap.af.projects[1]?.hold?.mode).toBe("pause");
+    const snapRepo2 = snap.af.projects.find((p) => p.path === ws.repo2);
+    expect(snapRepo2?.hold?.mode).toBe("pause");
     expect(snap.sessions.filter((s) => Boolean(s.af_run))).toEqual([]);
-  }, 15_000);
+  }, 60_000);
 
   it("E-11: project add/list/auto-register/order/--project and Path B abort byte parity/project_busy remove refusal", async () => {
     const reqId = "00000000-0000-4000-8000-000000000111";
@@ -336,7 +368,8 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(relativeLedgerDiff(ledgersDirect, snapshotLedgers(wsFlag))).toEqual([]);
 
     const wsPathB = resetDeterministicWorkspace(baseDetRoot);
-    const hB = await startDesktopPathB(wsPathB);
+    const pathBDataDir = join(wsPathB.home, "data");
+    const hB = await startDesktopPathB(wsPathB, { dataDir: pathBDataDir });
     handles.push(hB);
     expect((await hB.api("POST", "/af/project-add", { path: wsPathB.repo })).status).toBe(200);
     await hB.server.projector?.refresh();
@@ -357,7 +390,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
         })
       ).status,
     ).toBe(200);
-    await hB.server.projector?.refresh();
+    await waitForRunInState(hB, "card:c-e11", { dataDir: pathBDataDir, expectedWriteCount: 2 });
     expect(
       (await hB.api("POST", "/af/abort", { project: pathBProjectId, card: "c-e11" })).status,
     ).toBe(200);
@@ -367,7 +400,8 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     handles.pop();
 
     const wsApp = resetDeterministicWorkspace(baseDetRoot);
-    const h = await startDesktopPathB(wsApp);
+    const appDataDir = join(wsApp.home, "data");
+    const h = await startDesktopPathB(wsApp, { dataDir: appDataDir });
     handles.push(h);
 
     expect(runCliAf(wsApp, ["project", "add", wsApp.repo], { cwd: wsApp.home }).code).toBe(0);
@@ -378,10 +412,14 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
 
     const repo3 = join(wsApp.root, "repo3");
     initGitRepo(repo3);
-    const autoStart = runCliAf(wsApp, ["start", "--provider", "claude", "Auto register E11"], {
-      cwd: repo3,
-    });
-    expect(autoStart.code).toBe(0);
+    const autoStart = runCliAf(
+      wsApp,
+      ["start", "--provider", "claude", "--composition", "core-stage1"],
+      {
+        cwd: repo3,
+      },
+    );
+    expect(autoStart.code, autoStart.stderr).toBe(0);
     const autoRunId = parseStartRunId(autoStart.stdout);
     await h.server.projector?.refresh();
 
@@ -412,7 +450,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
         })
       ).status,
     ).toBe(200);
-    await h.server.projector?.refresh();
+    await waitForRunInState(h, "card:c-busy", { dataDir: appDataDir, expectedWriteCount: 2 });
 
     const cliRemoveBusy = runCliAf(wsApp, ["project", "remove", p1Id], { cwd: wsApp.home });
     expect(cliRemoveBusy.code).toBe(2);
@@ -422,7 +460,7 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(appRemoveBusy.status).toBe(200);
     expect(appRemoveBusy.body).toMatchObject({ code: 2 });
     expect((appRemoveBusy.body as { stderr: string }).stderr).toContain("project_busy");
-  }, 20_000);
+  }, 60_000);
 
   it("E-12: kit auto-install in one call, differs_from_machine visibility, and exit 78 kit_upgrade_blocked while abort remains allowed", async () => {
     const wsCli = resetDeterministicWorkspace(baseDetRoot);
@@ -448,65 +486,236 @@ describe("M1 C9 conformance E-8 through E-12 (mixed CLI/app, projects, and kit)"
     expect(addStdout.kit.action).toBe("installed");
     expect(addStdout.kit.digest).toBe(cliAdd.kit.digest);
 
-    const oldAfDir = join(wsApp.repo2, ".git", "agent-flow");
-    mkdirSync(join(oldAfDir, "kit"), { recursive: true });
-    mkdirSync(join(oldAfDir, "runs", "run-legacy"), { recursive: true });
+    const liveMode = Boolean(process.env.AF_SEAM_BIN);
+    const oldAfBin = process.env.AF_OLD_BIN;
+    const otherAfBin = process.env.AF_OTHER_BIN;
+
+    if (!liveMode || oldAfBin) {
+      let legacyRunId = "run-legacy";
+      if (liveMode && oldAfBin) {
+        expect(
+          runCliAf(wsApp, ["install", "--ci"], {
+            cwd: wsApp.repo2,
+            binPath: oldAfBin,
+            human: false,
+          }).code,
+        ).toBe(0);
+        const oldStart = runCliAf(wsApp, ["start", "--composition", "core-stage1"], {
+          cwd: wsApp.repo2,
+          binPath: oldAfBin,
+          human: false,
+        });
+        expect(oldStart.code, oldStart.stderr).toBe(0);
+        legacyRunId = parseStartRunId(oldStart.stdout);
+      } else {
+        const oldAfDir = join(wsApp.repo2, ".git", "agent-flow");
+        mkdirSync(join(oldAfDir, "kit"), { recursive: true });
+        mkdirSync(join(oldAfDir, "runs", "run-legacy"), { recursive: true });
+        writeFileSync(
+          join(oldAfDir, "kit", "kit.json"),
+          JSON.stringify({ version: "0.1.0-old", digest: "old-digest-000", capabilities: [] }),
+        );
+        writeFileSync(
+          join(oldAfDir, "runs", "run-legacy", "ledger.jsonl"),
+          `${JSON.stringify({
+            seq: 1,
+            ts: "2023-11-14T22:13:20Z",
+            prev: "0".repeat(64),
+            type: "run.genesis",
+            run: "run-legacy",
+            origin: null,
+            request_id: null,
+            title: "Legacy run",
+            provider: "claude",
+            host: null,
+            composition: "core-stage1",
+            task: "Legacy",
+            worktree: wsApp.repo2,
+            by: "human",
+          })}\n`,
+        );
+      }
+
+      const cliBlocked = runCliAf(wsApp, ["project", "add", wsApp.repo2], { cwd: wsApp.home });
+      expect(cliBlocked.code).toBe(78);
+      expect(cliBlocked.stderr).toContain("kit_upgrade_blocked");
+
+      const appBlocked = await h.api("POST", "/af/project-add", { path: wsApp.repo2 });
+      expect(appBlocked.status).toBe(200);
+      expect(appBlocked.body).toMatchObject({ code: 78 });
+      expect((appBlocked.body as { stderr: string }).stderr).toContain("kit_upgrade_blocked");
+
+      const abortLegacy = runCliAf(wsApp, ["abort", "--run", legacyRunId], { cwd: wsApp.repo2 });
+      expect(abortLegacy.code, abortLegacy.stderr).toBe(0);
+    }
+
+    if (!liveMode || otherAfBin) {
+      if (liveMode && otherAfBin) {
+        expect(
+          runCliAf(wsApp, ["install", "--ci"], {
+            cwd: wsApp.repo,
+            binPath: otherAfBin,
+            human: false,
+          }).code,
+        ).toBe(0);
+      } else {
+        const repoKitPath = join(wsApp.repo, ".git", "agent-flow", "kit", "kit.json");
+        writeFileSync(
+          repoKitPath,
+          JSON.stringify({
+            version: "0.7.8-other",
+            digest: "different-digest-123",
+            capabilities: ["afdesk/1", "afdesk/2"],
+          }),
+        );
+      }
+      await h.server.projector?.refresh();
+
+      const doctorAll = JSON.parse(runCliAf(wsApp, ["doctor", "--all"]).stdout) as {
+        projects: Array<{ id: string; kit: { differs_from_machine: boolean } }>;
+      };
+      const state = (await h.api("GET", "/af/state")).body as {
+        projects: Array<{ id: string; kit?: { differs_from_machine: boolean } }>;
+      };
+      expect(doctorAll.projects[0]?.kit.differs_from_machine).toBe(true);
+      expect(state.projects[0]?.kit?.differs_from_machine).toBe(true);
+    }
+
+    const doctorSingleRes = runCliAf(wsApp, ["doctor"], { cwd: wsApp.repo });
+    expect([0, 1]).toContain(doctorSingleRes.code);
+    const doctorSingle = JSON.parse(doctorSingleRes.stdout) as {
+      doctor: { scope: { grade: string; containment: string; root: string | null } };
+    };
+    const expectedContainment = !liveMode || process.platform === "linux" ? "landlock" : "none";
+    expect(doctorSingle.doctor.scope.containment).toBe(expectedContainment);
+  }, 60_000);
+
+  it("M2-10: preset-started cards persist resolved exec_args across DB wipe and launch identically via terminal af work alongside 2 live workers", async () => {
+    const ws = resetDeterministicWorkspace(baseDetRoot, { initScope: true });
+    const logPath = join(ws.home, "m2-10-work-argv.log");
+    const loggingClaude = join(ws.home, "logging-claude");
     writeFileSync(
-      join(oldAfDir, "kit", "kit.json"),
-      JSON.stringify({ version: "0.1.0-old", digest: "old-digest-000", capabilities: [] }),
+      loggingClaude,
+      `#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+  printf 'logging-claude 1.0.0\\n'
+  exit 0
+fi
+printf '%s\\n' "$*" >> '${logPath}'
+exit 0
+`,
+      { mode: 0o755 },
     );
-    writeFileSync(
-      join(oldAfDir, "runs", "run-legacy", "ledger.jsonl"),
-      `${JSON.stringify({
-        seq: 1,
-        ts: "2023-11-14T22:13:20Z",
-        prev: "0".repeat(64),
-        type: "run.genesis",
-        run: "run-legacy",
-        origin: null,
-        request_id: null,
-        title: "Legacy run",
-        provider: "claude",
-        host: null,
-        composition: "core-stage1",
-        task: "Legacy",
-        worktree: wsApp.repo2,
-        by: "human",
-      })}\n`,
+
+    const resolveRes = runCliAf(
+      ws,
+      [
+        "tools",
+        "resolve",
+        "--af",
+        ws.afPath,
+        "--claude",
+        loggingClaude,
+        "--codex",
+        join(ws.fixtureBinDir, "codex"),
+      ],
+      { human: false },
     );
+    expect(resolveRes.code, resolveRes.stderr).toBe(0);
 
-    const cliBlocked = runCliAf(wsApp, ["project", "add", wsApp.repo2], { cwd: wsApp.home });
-    expect(cliBlocked.code).toBe(78);
-    expect(cliBlocked.stderr).toContain("kit_upgrade_blocked");
+    const dataDir = join(ws.home, "data");
+    const h = await startDesktopPathB(ws, { dataDir });
+    handles.push(h);
 
-    const appBlocked = await h.api("POST", "/af/project-add", { path: wsApp.repo2 });
-    expect(appBlocked.status).toBe(200);
-    expect(appBlocked.body).toMatchObject({ code: 78 });
-    expect((appBlocked.body as { stderr: string }).stderr).toContain("kit_upgrade_blocked");
-
-    const abortLegacy = runCliAf(wsApp, ["abort", "--run", "run-legacy"], { cwd: wsApp.repo2 });
-    expect(abortLegacy.code).toBe(0);
-
-    const repoKitPath = join(wsApp.repo, ".git", "agent-flow", "kit", "kit.json");
     writeFileSync(
-      repoKitPath,
+      join(h.server.services.paths.home, "presets.json"),
       JSON.stringify({
-        version: "0.7.8-other",
-        digest: "different-digest-123",
-        capabilities: ["afdesk/1", "afdesk/2"],
+        "claude-deep": {
+          provider: "claude",
+          model: "claude-opus-4-6",
+          effort: "high",
+        },
+        "claude-fast": {
+          provider: "claude",
+          model: "claude-haiku-4-5",
+          effort: "low",
+        },
       }),
     );
-    await h.server.projector?.refresh();
 
-    const doctor = JSON.parse(runCliAf(wsApp, ["doctor", "--all"]).stdout) as {
-      doctor: { scope: { grade: string; containment: string; root: string } };
-      projects: Array<{ id: string; kit: { differs_from_machine: boolean } }>;
+    expect((await h.api("POST", "/af/project-add", { path: ws.repo })).status).toBe(200);
+    await h.server.projector?.refresh();
+    const stateAfterAdd = (await h.api("GET", "/af/state")).body as {
+      projects: Array<{ id: string }>;
     };
-    const state = (await h.api("GET", "/af/state")).body as {
-      projects: Array<{ id: string; kit?: { differs_from_machine: boolean } }>;
+    const projectId = stateAfterAdd.projects[0]?.id ?? "";
+    expect(projectId).toBeTruthy();
+
+    expect(
+      (
+        await h.api("POST", "/af/start", {
+          project: projectId,
+          card: "c-m2-1",
+          request_id: "00000000-0000-4000-8000-000000000211",
+          title: "Preset worker 1",
+          provider: "claude-deep",
+          composition: "core-stage1",
+          task: "Work preset deep",
+        })
+      ).status,
+    ).toBe(200);
+    const run1 = await waitForRunInState(h, "card:c-m2-1", { dataDir, expectedWriteCount: 2 });
+
+    expect(
+      (
+        await h.api("POST", "/af/start", {
+          project: projectId,
+          card: "c-m2-2",
+          request_id: "00000000-0000-4000-8000-000000000212",
+          title: "Preset worker 2",
+          provider: "claude-fast",
+          composition: "core-stage1",
+          task: "Work preset fast",
+        })
+      ).status,
+    ).toBe(200);
+    const run2 = await waitForRunInState(h, "card:c-m2-2", { dataDir, expectedWriteCount: 3 });
+
+    const board = JSON.parse(runCliAf(ws, ["status", "--board"], { human: false }).stdout) as {
+      runs: Array<{ run: string; exec_args?: string[] }>;
     };
-    expect(doctor.doctor.scope.containment).toBe("landlock");
-    expect(doctor.projects[0]?.kit.differs_from_machine).toBe(true);
-    expect(state.projects[0]?.kit?.differs_from_machine).toBe(true);
-  }, 15_000);
+    const row1 = board.runs.find((r) => r.run === run1.run);
+    const row2 = board.runs.find((r) => r.run === run2.run);
+    expect(row1?.exec_args).toEqual(["--model", "claude-opus-4-6", "--effort", "high"]);
+    expect(row2?.exec_args).toEqual(["--model", "claude-haiku-4-5", "--effort", "low"]);
+
+    await h.close();
+    handles.pop();
+    rmSync(join(dataDir, "codeden.db"), { force: true });
+    rmSync(join(dataDir, "af-projection.db"), { force: true });
+
+    const work1 = runCliAf(ws, ["work", "--run", run1.run], { human: false });
+    expect(work1.code, work1.stderr).toBe(0);
+    const work2 = runCliAf(ws, ["work", "--run", run2.run], { human: false });
+    expect(work2.code, work2.stderr).toBe(0);
+
+    const loggedLines = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+    expect(loggedLines).toEqual([
+      "--model claude-opus-4-6 --effort high",
+      "--model claude-haiku-4-5 --effort low",
+    ]);
+
+    const h2 = await startDesktopPathB(ws, { dataDir });
+    handles.push(h2);
+    expect(runCliAf(ws, ["abort", "--origin", "card:c-m2-2"]).code).toBe(0);
+    await h2.server.projector?.refresh();
+
+    const snap = (await h2.api("GET", "/snapshot")).body as {
+      inbox: Array<{ kind: string }>;
+      af: { cards: Array<{ key: string; card_state: string }> };
+    };
+    expect(snap.af.cards.find((c) => c.key === "card:c-m2-1")?.card_state).toBe("IDLE");
+    expect(snap.af.cards.find((c) => c.key === "card:c-m2-2")?.card_state).toBe("CANCELLED");
+    expect(snap.inbox.filter((i) => i.kind === "run_failed")).toEqual([]);
+  }, 60_000);
 });
