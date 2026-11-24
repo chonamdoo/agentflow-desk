@@ -16,8 +16,33 @@ import type { WorkflowStore } from "./workflow-store.js";
 
 const FORBIDDEN_PATH_SEGMENTS_LOWER = new Set([".git", ".agent-flow", "agent-flow", ".."]);
 
-const FORBIDDEN_SQL_TOKENS_RE =
-  /\b(insert|update|delete|drop|create|alter|attach|detach|pragma|vacuum|reindex|replace|trigger|load_extension|recursive|join|union|intersect|except|over|window|sqlite_master|sqlite_schema|sqlite_temp_master|sqlite_temp_schema)\b/i;
+const FORBIDDEN_SQL_WORDS = new Set([
+  "insert",
+  "update",
+  "delete",
+  "drop",
+  "create",
+  "alter",
+  "attach",
+  "detach",
+  "pragma",
+  "vacuum",
+  "reindex",
+  "replace",
+  "trigger",
+  "load_extension",
+  "recursive",
+  "join",
+  "union",
+  "intersect",
+  "except",
+  "over",
+  "window",
+  "sqlite_master",
+  "sqlite_schema",
+  "sqlite_temp_master",
+  "sqlite_temp_schema",
+]);
 
 const ALLOWED_TABULAR_SQL_FUNCTIONS = new Set([
   "count",
@@ -64,8 +89,7 @@ const NON_FUNCTION_SQL_KEYWORDS = new Set([
   "all",
 ]);
 
-const SINGLE_TABLE_FROM_RE =
-  /\bfrom\s+(?:"rows"|rows)(?:\s+(?:as\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?(?=\s*(?:$|where\b|group\b|having\b|order\b|limit\b))/i;
+const POST_FROM_CLAUSES = new Set(["where", "group", "having", "order", "limit"]);
 
 const ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING = new Set<P45ActionClass>([
   "write_scoped",
@@ -306,52 +330,208 @@ export function parseCsvRfc4180(csvText: string): Array<Record<string, string | 
   return parsed;
 }
 
-function stripSqlSingleQuotedLiterals(sql: string): string {
-  return sql.replace(/'(?:''|[^'])*'/g, "''");
+type TabularSqlToken =
+  | { readonly kind: "word"; readonly lower: string }
+  | { readonly kind: "quoted_ident"; readonly text: string }
+  | { readonly kind: "string" }
+  | { readonly kind: "number" }
+  | { readonly kind: "lparen" }
+  | { readonly kind: "rparen" }
+  | { readonly kind: "op"; readonly text: string };
+
+function tokenizeTabularSql(sql: string): TabularSqlToken[] {
+  const tokens: TabularSqlToken[] = [];
+  let i = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i] ?? "";
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\0") {
+      throw new Error("E_TABULAR_SQL_INVALID_CHAR");
+    }
+    if (ch === ";") {
+      throw new Error("E_TABULAR_SQL_MULTI_STATEMENT");
+    }
+    if (ch === "`" || ch === "[" || ch === "]") {
+      throw new Error("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
+    }
+    if (ch === "-" && sql[i + 1] === "-") {
+      throw new Error("E_TABULAR_SQL_COMMENT_FORBIDDEN");
+    }
+    if (ch === "/" && sql[i + 1] === "*") {
+      throw new Error("E_TABULAR_SQL_COMMENT_FORBIDDEN");
+    }
+    if (ch === "|" && sql[i + 1] === "|") {
+      throw new Error("E_TABULAR_SQL_CONCAT_FORBIDDEN");
+    }
+    if (ch === "'") {
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error("E_TABULAR_SQL_UNTERMINATED_STRING");
+      }
+      tokens.push({ kind: "string" });
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      let closed = false;
+      let ident = "";
+      while (i < len) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            ident += '"';
+            i += 2;
+            continue;
+          }
+          i += 1;
+          closed = true;
+          break;
+        }
+        ident += sql[i] ?? "";
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error("E_TABULAR_SQL_UNTERMINATED_IDENT");
+      }
+      tokens.push({ kind: "quoted_ident", text: ident });
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "lparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "rparen" });
+      i += 1;
+      continue;
+    }
+    if (/[a-zA-Z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < len && /[a-zA-Z0-9_]/.test(sql[end] ?? "")) {
+        end += 1;
+      }
+      tokens.push({ kind: "word", lower: sql.slice(i, end).toLowerCase() });
+      i = end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let end = i + 1;
+      while (end < len && /[0-9.]/.test(sql[end] ?? "")) {
+        end += 1;
+      }
+      tokens.push({ kind: "number" });
+      i = end;
+      continue;
+    }
+    if (/[,.*+\-/%!=<>]/.test(ch)) {
+      tokens.push({ kind: "op", text: ch });
+      i += 1;
+      continue;
+    }
+    throw new Error("E_TABULAR_SQL_INVALID_CHAR");
+  }
+  return tokens;
 }
 
 function assertReadOnlyTabularSql(sql: string): string {
   const trimmed = sql.trim();
-  if (trimmed.includes(";")) {
-    throw new Error("E_TABULAR_SQL_MULTI_STATEMENT");
-  }
-  if (trimmed.includes("--") || trimmed.includes("/*")) {
-    throw new Error("E_TABULAR_SQL_COMMENT_FORBIDDEN");
-  }
-  if (!/^select\b/i.test(trimmed)) {
+  const tokens = tokenizeTabularSql(trimmed);
+  const first = tokens[0];
+  if (first?.kind !== "word" || first.lower !== "select") {
     throw new Error("E_TABULAR_SQL_READ_ONLY_REQUIRED");
   }
-  const stripped = stripSqlSingleQuotedLiterals(trimmed);
-  if (stripped.includes("||")) {
-    throw new Error("E_TABULAR_SQL_CONCAT_FORBIDDEN");
-  }
-  if (/[`[\]]/.test(stripped)) {
-    throw new Error("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
-  }
-  if (/["`\]']\s*\(/.test(stripped)) {
-    throw new Error("E_TABULAR_SQL_QUOTED_FUNCTION_FORBIDDEN");
-  }
-  if (FORBIDDEN_SQL_TOKENS_RE.test(stripped)) {
-    throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
-  }
-  const fnCallRe = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g;
-  for (const match of stripped.matchAll(fnCallRe)) {
-    const fnName = (match[1] ?? "").toLowerCase();
-    if (!NON_FUNCTION_SQL_KEYWORDS.has(fnName) && !ALLOWED_TABULAR_SQL_FUNCTIONS.has(fnName)) {
-      throw new Error(`E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:${fnName}`);
+
+  let selectCount = 0;
+  let fromIndex = -1;
+  let fromCount = 0;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) {
+      continue;
+    }
+    if (tok.kind === "word") {
+      if (FORBIDDEN_SQL_WORDS.has(tok.lower)) {
+        throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+      }
+      if (tok.lower === "select") {
+        selectCount += 1;
+      } else if (tok.lower === "from") {
+        fromCount += 1;
+        fromIndex = i;
+      }
+    } else if (tok.kind === "lparen") {
+      const prev = tokens[i - 1];
+      if (prev) {
+        if (prev.kind === "quoted_ident" || prev.kind === "string" || prev.kind === "number") {
+          throw new Error("E_TABULAR_SQL_QUOTED_FUNCTION_FORBIDDEN");
+        }
+        if (
+          prev.kind === "word" &&
+          !NON_FUNCTION_SQL_KEYWORDS.has(prev.lower) &&
+          !ALLOWED_TABULAR_SQL_FUNCTIONS.has(prev.lower)
+        ) {
+          throw new Error(`E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:${prev.lower}`);
+        }
+      }
     }
   }
-  const selectMatches = stripped.match(/\bselect\b/gi);
-  if (selectMatches?.length !== 1) {
+
+  if (selectCount !== 1) {
     throw new Error("E_TABULAR_SQL_SUBQUERY_FORBIDDEN");
   }
-  const fromMatches = stripped.match(/\bfrom\b/gi);
-  if (fromMatches?.length !== 1) {
+  if (fromCount !== 1 || fromIndex < 0) {
     throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
   }
-  if (!SINGLE_TABLE_FROM_RE.test(stripped)) {
+
+  const tableTok = tokens[fromIndex + 1];
+  const isRowsTable =
+    (tableTok?.kind === "word" && tableTok.lower === "rows") ||
+    (tableTok?.kind === "quoted_ident" && tableTok.text === "rows");
+  if (!isRowsTable) {
     throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
   }
+
+  let afterFromIdx = fromIndex + 2;
+  const maybeAliasOrClause = tokens[afterFromIdx];
+  if (maybeAliasOrClause?.kind === "word" && maybeAliasOrClause.lower === "as") {
+    const aliasTok = tokens[afterFromIdx + 1];
+    if (!aliasTok || (aliasTok.kind !== "word" && aliasTok.kind !== "quoted_ident")) {
+      throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
+    }
+    afterFromIdx += 2;
+  } else if (
+    maybeAliasOrClause?.kind === "word" &&
+    !POST_FROM_CLAUSES.has(maybeAliasOrClause.lower)
+  ) {
+    afterFromIdx += 1;
+  }
+
+  const nextTok = tokens[afterFromIdx];
+  if (nextTok !== undefined) {
+    if (nextTok.kind !== "word" || !POST_FROM_CLAUSES.has(nextTok.lower)) {
+      throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
+    }
+  }
+
   return trimmed;
 }
 

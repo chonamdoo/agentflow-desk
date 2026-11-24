@@ -466,11 +466,21 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         executeBoundedTabularQuery({
           format: "csv",
           source: bigCsv,
-          sql: "SELECT string_agg(concat(id, id), '') OVER (ORDER BY id) AS s FROM rows",
+          sql: "SELECT count(id) OVER (ORDER BY id) AS c FROM rows",
           maxRows: 50,
           maxOutputBytes: 8_192,
         }),
       ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT string_agg(concat(id, id), '') OVER (ORDER BY id) AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:string_agg");
 
       expect(() =>
         executeBoundedTabularQuery({
@@ -521,6 +531,26 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
           maxOutputBytes: 8_192,
         }),
       ).toThrow("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: `SELECT id AS "a'", length(printf('%.*c', 5000000, 'x')) AS "'" FROM rows`,
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:printf");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: `SELECT id AS "a'", (SELECT count(*) FROM rows r2) AS "'" FROM rows`,
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_SUBQUERY_FORBIDDEN");
 
       const csvCollisionRes = executeBoundedTabularQuery({
         format: "csv",
