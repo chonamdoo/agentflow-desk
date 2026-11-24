@@ -383,7 +383,7 @@ pub fn run(drop_seq: Option<u64>, dry_run: bool) -> Outcome {
         }
     };
     let mut staged = staged.entries;
-    staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    af_core::sort::by_key(&mut staged, |e| e["seq"].as_u64().unwrap_or(0));
     let team_bytes = read_decl(&r.root, TEAM)?;
     let local_bytes = read_decl(&r.root, LOCAL)?;
     let skills = SkillInputs {

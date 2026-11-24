@@ -25,7 +25,7 @@ pub fn raw_paths(nul_separated: &[u8]) -> Vec<Vec<u8>> {
         .filter(|p| !p.is_empty())
         .map(<[u8]>::to_vec)
         .collect();
-    paths.sort();
+    af_core::sort::ord(&mut paths);
     paths.dedup();
     paths
 }
@@ -56,14 +56,14 @@ fn compress(paths: &[Vec<u8>], max: usize) -> Vec<Vec<u8>> {
         .unwrap_or(0);
     for depth in (1..=deepest.max(1)).rev() {
         let mut level: Vec<Vec<u8>> = paths.iter().map(|p| prefix(p, depth)).collect();
-        level.sort();
+        af_core::sort::ord(&mut level);
         level.dedup();
         if level.len() <= max {
             return level;
         }
     }
     let mut top: Vec<Vec<u8>> = paths.iter().map(|p| prefix(p, 1)).collect();
-    top.sort();
+    af_core::sort::ord(&mut top);
     top.dedup();
     top.truncate(max);
     top

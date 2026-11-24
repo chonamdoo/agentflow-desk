@@ -79,6 +79,14 @@ pub(crate) fn arm_cleanup_sync(
     name: &str,
     check_budget: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    arm_cleanup_sync_inner(dir, name, &check_budget)
+}
+
+fn arm_cleanup_sync_inner(
+    dir: &OwnedFd,
+    name: &str,
+    check_budget: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     check_budget()?;
     let fd = match openat(
         dir,
@@ -125,6 +133,19 @@ pub(crate) fn finish_cleanup_sync(
     name: &str,
     check_budget: impl Fn() -> io::Result<()>,
     sync: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut sync = Some(sync);
+    finish_cleanup_sync_inner(dir, name, &check_budget, &mut || match sync.take() {
+        Some(f) => f(),
+        None => Ok(()),
+    })
+}
+
+fn finish_cleanup_sync_inner(
+    dir: &OwnedFd,
+    name: &str,
+    check_budget: &dyn Fn() -> io::Result<()>,
+    sync: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(held) = cleanup_sync_stat(dir, name)? else {
         return Ok(());
@@ -1461,7 +1482,7 @@ impl RunDir {
         }
         let fd = openat(&self.dir, subdir, DIR_FLAGS, Mode::empty())?;
         walk(&fd, subdir, 1, max_depth, max_bytes, &mut out)?;
-        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        af_core::sort::by(&mut out, &mut |a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         Ok(out)
     }
 

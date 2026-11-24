@@ -933,10 +933,10 @@ pub fn expand(graph: &Graph) -> Expanded {
     // The declaration's mapping order carries no meaning (YAML mappings are
     // unordered): nodes by name, edges by `(from, key, to)`.
     let mut graph = graph.clone();
-    graph.nodes.sort_by(|a, b| a.name.cmp(&b.name));
-    graph
-        .edges
-        .sort_by(|a, b| (&a.from, &a.key, &a.to).cmp(&(&b.from, &b.key, &b.to)));
+    crate::sort::by(&mut graph.nodes, &mut |a, b| a.name.cmp(&b.name));
+    crate::sort::by(&mut graph.edges, &mut |a, b| {
+        (&a.from, &a.key, &a.to).cmp(&(&b.from, &b.key, &b.to))
+    });
     let graph = &graph;
     let mut edges: Vec<ExpandedEdge> = graph
         .edges
@@ -1084,7 +1084,9 @@ impl Expanded {
             })
             .cloned()
             .collect();
-        candidates.sort_by_key(|n| dom.get(&n.name).map_or(usize::MAX, |d| d.len()));
+        crate::sort::by_key(&mut candidates, |n| {
+            dom.get(&n.name).map_or(usize::MAX, |d| d.len())
+        });
         candidates
     }
 
@@ -1169,11 +1171,7 @@ impl Expanded {
 type Adj = BTreeMap<String, Vec<String>>;
 
 fn adjacency<'a>(g: &Graph, edges: impl Iterator<Item = &'a ExpandedEdge>) -> Adj {
-    let mut adj: Adj = g
-        .nodes
-        .iter()
-        .map(|n| (n.name.clone(), Vec::new()))
-        .collect();
+    let mut adj: Adj = crate::sort::btree_map(g.nodes.iter().map(|n| (n.name.clone(), Vec::new())));
     for e in edges {
         if e.to != BLOCKED
             && g.node(&e.to).is_some()
@@ -1212,17 +1210,14 @@ fn dominators(adj: &Adj, entry: &str) -> BTreeMap<String, BTreeSet<String>> {
             preds.entry(to.as_str()).or_default().push(from.as_str());
         }
     }
-    let mut dom: BTreeMap<String, BTreeSet<String>> = all
-        .iter()
-        .map(|n| {
-            let set = if n == entry {
-                BTreeSet::from([n.clone()])
-            } else {
-                all.clone()
-            };
-            (n.clone(), set)
-        })
-        .collect();
+    let mut dom: BTreeMap<String, BTreeSet<String>> = crate::sort::btree_map(all.iter().map(|n| {
+        let set = if n == entry {
+            crate::sort::btree_set([n.clone()])
+        } else {
+            all.clone()
+        };
+        (n.clone(), set)
+    }));
     loop {
         let mut changed = false;
         for n in &all {
@@ -1234,7 +1229,7 @@ fn dominators(adj: &Adj, entry: &str) -> BTreeMap<String, BTreeSet<String>> {
                 let pd = &dom[*p];
                 acc = Some(match acc {
                     None => pd.clone(),
-                    Some(a) => a.intersection(pd).cloned().collect(),
+                    Some(a) => crate::sort::btree_set(a.intersection(pd).cloned()),
                 });
             }
             let mut next = acc.unwrap_or_default();
@@ -1322,7 +1317,7 @@ fn cycles(adj: &Adj) -> Vec<Vec<String>> {
 pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     let g = &exp.graph;
     let mut out = Vec::new();
-    let names: BTreeSet<&str> = g.nodes.iter().map(|n| n.name.as_str()).collect();
+    let names: BTreeSet<&str> = crate::sort::btree_set(g.nodes.iter().map(|n| n.name.as_str()));
 
     // V06: entry, exactly one done, no exit from done.
     if g.node(&g.entry).is_none() {
@@ -1583,7 +1578,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     // V07: the residual graph (forward edges) is a DAG.
     let residual = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
     for cycle in cycles(&residual) {
-        let members: BTreeSet<&str> = cycle.iter().map(String::as_str).collect();
+        let members: BTreeSet<&str> = crate::sort::btree_set(cycle.iter().map(String::as_str));
         let offenders: Vec<String> = exp
             .edges
             .iter()
@@ -2336,7 +2331,7 @@ pub fn order(exp: &Expanded) -> Vec<String> {
     let g = &exp.graph;
     let forward = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
     let mut indegree: BTreeMap<&str, usize> =
-        g.nodes.iter().map(|n| (n.name.as_str(), 0)).collect();
+        crate::sort::btree_map(g.nodes.iter().map(|n| (n.name.as_str(), 0)));
     for tos in forward.values() {
         for t in tos {
             if let Some(d) = indegree.get_mut(t.as_str()) {

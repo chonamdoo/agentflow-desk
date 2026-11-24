@@ -314,7 +314,7 @@ impl RunIndex {
                 }
             }
         }
-        ids.sort();
+        af_core::sort::ord(&mut ids);
         Ok(ids)
     }
 
@@ -360,7 +360,7 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
             .map_err(|e| (format!("cannot enumerate runs: {e}"), 2))?,
         _ => unreachable!("parsed cost selector"),
     };
-    ids.sort();
+    af_core::sort::ord(&mut ids);
     pause("after_index_read");
     let mut all = Vec::new();
     let mut runs = Vec::new();

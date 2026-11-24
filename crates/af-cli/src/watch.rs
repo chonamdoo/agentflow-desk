@@ -306,11 +306,12 @@ impl GlobalWatchState {
         let prev_seq = self.global_tail.as_ref().map_or(0, |tail| tail.last_seq);
         let registrations = crate::registry::resolve_registrations(sr, &ledger.projects);
         let changes = ledger.changes.iter().filter(|change| change.seq > prev_seq);
-        let last_removals: BTreeMap<_, _> = changes
-            .clone()
-            .filter(|change| change.event == "project.removed")
-            .map(|change| (&change.id, change.seq))
-            .collect();
+        let last_removals: BTreeMap<_, _> = af_core::sort::btree_map(
+            changes
+                .clone()
+                .filter(|change| change.event == "project.removed")
+                .map(|change| (&change.id, change.seq)),
+        );
         for change in changes {
             let id = &change.id;
             if let ("project.added", Some(path)) = (change.event, change.path.as_ref()) {
@@ -347,7 +348,8 @@ impl GlobalWatchState {
             let run_ids = runsel::directory_ids(&common).map_err(|e| {
                 project.path_error((format!("status --watch project {project_id}: {e}"), 2))
             })?;
-            let present: BTreeSet<&str> = run_ids.iter().map(String::as_str).collect();
+            let present: BTreeSet<&str> =
+                af_core::sort::btree_set(run_ids.iter().map(String::as_str));
             if let Some((_, missing_run)) = self
                 .seen_records
                 .keys()

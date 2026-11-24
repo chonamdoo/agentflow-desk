@@ -136,7 +136,7 @@ pub(crate) fn closure_blobs(
             blobs.push((path.to_owned(), oid.unwrap_or("").to_owned()));
         }
     }
-    blobs.sort();
+    af_core::sort::ord(&mut blobs);
     Ok(blobs)
 }
 
@@ -307,7 +307,8 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
 
     // 4. One `evidence.test_first` for this invocation.
     let red_value = red.as_ref().map(|(sha, blobs)| {
-        let map: Map<String, Value> = blobs.iter().map(|(p, b)| (p.clone(), json!(b))).collect();
+        let map: Map<String, Value> =
+            af_core::sort::json_map(blobs.iter().map(|(p, b)| (p.clone(), json!(b))));
         json!({"sha": sha, "closure_blobs": map})
     });
     let payload = json!({

@@ -187,7 +187,7 @@ pub(crate) fn merge_all(
     run: &str,
 ) -> Result<(String, Option<Conflicted>), String> {
     let mut ordered: Vec<&(String, String, String)> = items.iter().collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut ordered, &mut |a, b| a.0.cmp(&b.0));
     let mut head = head.to_owned();
     for (task, candidate, base) in ordered {
         match view.step(

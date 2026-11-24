@@ -580,7 +580,7 @@ pub fn card(records: &[Record]) -> Option<String> {
         .iter()
         .flat_map(|s| s.ignored_overrides.iter().map(String::as_str))
         .collect();
-    ignored.sort_unstable();
+    af_core::sort::ord(&mut ignored);
     ignored.dedup();
     if !ignored.is_empty() {
         parts.push(format!("ignored {}", ignored.join(",")));

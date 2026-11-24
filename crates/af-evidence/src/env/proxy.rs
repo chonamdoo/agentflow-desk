@@ -358,7 +358,9 @@ impl Proxies {
             }
         }
         let mut patterns: Vec<_> = patterns.into_iter().collect();
-        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        af_core::sort::by(&mut patterns, &mut |a, b| {
+            b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0))
+        });
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
         while at < text.len() {

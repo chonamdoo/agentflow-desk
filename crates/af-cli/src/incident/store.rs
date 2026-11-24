@@ -589,7 +589,7 @@ impl IncidentStore {
                         ev.is_file().then(|| (format!("runs/{name}"), ev))
                     })
                     .collect();
-                run_files.sort_by(|a, b| a.0.cmp(&b.0));
+                af_core::sort::by(&mut run_files, &mut |a, b| a.0.cmp(&b.0));
                 files.extend(run_files);
             }
             for (stream_name, path) in files {

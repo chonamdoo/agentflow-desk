@@ -294,7 +294,7 @@ pub fn envelope(cx: &Cx, node: &Node, path: &str) -> R<Envelope> {
                         }
                         allow_override.push(kind.to_owned());
                     }
-                    allow_override.sort_unstable();
+                    af_core::sort::ord(&mut allow_override);
                 }
             }
             "override_max" => {

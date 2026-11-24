@@ -387,7 +387,7 @@ pub fn dirty_declaration_paths(ctl: &Ctl, leader: &Path) -> Result<Vec<String>, 
             ],
         )
         .map_err(|e| e.to_string())?;
-    let mut paths: BTreeSet<String> = parse_status_z(&tracked).into_iter().collect();
+    let mut paths: BTreeSet<String> = af_core::sort::btree_set(parse_status_z(&tracked));
     paths.extend(parse_status_z(&local_overrides));
     Ok(paths.into_iter().collect())
 }

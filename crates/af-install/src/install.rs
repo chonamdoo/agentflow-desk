@@ -128,7 +128,7 @@ impl Recovery {
         let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
         let map = value.as_object().ok_or("not a JSON object")?;
         let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-        keys.sort_unstable();
+        af_core::sort::ord(&mut keys);
         if keys != ["archive", "generation", "started", "unknown_origin"] {
             return Err("unexpected keys".to_owned());
         }
@@ -1199,7 +1199,18 @@ pub fn install_with_pin_check(
     origin: &Origin<'_>,
     check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
 ) -> Outcome {
-    install_inner(opts, cwd, env, origin, check_state_root, false)
+    let mut check = Some(check_state_root);
+    install_inner(
+        opts,
+        cwd,
+        env,
+        origin,
+        &mut |common| match check.take() {
+            Some(f) => f(common),
+            None => Ok(()),
+        },
+        false,
+    )
 }
 
 pub fn install_under_create_lock(
@@ -1209,15 +1220,28 @@ pub fn install_under_create_lock(
     origin: &Origin<'_>,
     check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
 ) -> Outcome {
-    install_inner(opts, cwd, env, origin, check_state_root, true)
+    let mut check = Some(check_state_root);
+    install_inner(
+        opts,
+        cwd,
+        env,
+        origin,
+        &mut |common| match check.take() {
+            Some(f) => f(common),
+            None => Ok(()),
+        },
+        true,
+    )
 }
+
+type StateRootCheck<'a> = &'a mut dyn FnMut(&Path) -> Result<(), (String, u8)>;
 
 fn install_inner(
     opts: &Options,
     cwd: &Path,
     env: &state_root::Env,
     origin: &Origin<'_>,
-    check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
+    check_state_root: StateRootCheck<'_>,
     create_lock_held: bool,
 ) -> Outcome {
     let mut out = Outcome::default();
@@ -1619,7 +1643,7 @@ fn install_inner(
     };
 
     // Profiles: generic always, the requested ones, and those installed before.
-    let mut profiles: BTreeSet<String> = ["generic".to_owned()].into();
+    let mut profiles: BTreeSet<String> = af_core::sort::btree_set(["generic".to_owned()]);
     profiles.extend(opts.profiles.iter().cloned());
     for rel in receipt.files.keys() {
         if let Some(id) = rel
@@ -1712,7 +1736,7 @@ fn install_inner(
             };
         }
     }
-    let shipped: BTreeSet<&str> = assets.iter().map(|a| a.rel.as_str()).collect();
+    let shipped: BTreeSet<&str> = af_core::sort::btree_set(assets.iter().map(|a| a.rel.as_str()));
     let mut retired: Vec<(String, Retire)> = Vec::new();
     for (rel, recorded) in &receipt.files {
         if shipped.contains(rel.as_str()) {

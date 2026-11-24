@@ -764,11 +764,8 @@ impl PublishStore {
         }
 
         let mut ledger = self.read_ledger()?;
-        let occ_ids: BTreeSet<String> = draft
-            .occurrences
-            .iter()
-            .map(|o| o.occurrence_id.clone())
-            .collect();
+        let occ_ids: BTreeSet<String> =
+            af_core::sort::btree_set(draft.occurrences.iter().map(|o| o.occurrence_id.clone()));
 
         if let Some(confirmed) = ledger.records.iter().find(|r| {
             r.target_repo == target_repo
@@ -1052,7 +1049,7 @@ pub fn compute_request_marker(
         .iter()
         .map(|o| o.occurrence_id.as_str())
         .collect();
-    occs.sort();
+    af_core::sort::ord(&mut occs);
     let seed = format!(
         "{target_repo}|{fingerprint}|{}|{}",
         action.as_str(),

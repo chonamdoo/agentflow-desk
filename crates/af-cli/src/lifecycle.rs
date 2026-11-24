@@ -833,7 +833,7 @@ fn rework_hint(records: &[Record], appended: &[u64], ws: Option<&str>) -> Option
         .iter()
         .map(|(_, v)| v.stack_id.as_deref())
         .collect();
-    gates.sort_unstable();
+    af_core::sort::ord(&mut gates);
     gates.dedup();
     let ws = ws.unwrap_or("int-<run>");
     // A figure-out report (proposal figure-out-graph §3.1·§3.4): what sent it back.
@@ -3373,12 +3373,13 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
                 .map(|s| json!({"id": s.id, "profile": s.profile, "root": s.root, "selected_by": s.selected_by}))
                 .collect::<Vec<_>>()
         );
-        let digests: Map<String, Value> = bundle
-            .profile
-            .stacks
-            .iter()
-            .map(|s| (s.id.clone(), json!(s.digest)))
-            .collect();
+        let digests: Map<String, Value> = af_core::sort::json_map(
+            bundle
+                .profile
+                .stacks
+                .iter()
+                .map(|s| (s.id.clone(), json!(s.digest))),
+        );
         row["profile_digests"] = Value::Object(digests);
         // The card line (R15 §2.6, PR 17): pin and ledger facts only.
         row["stacks_card"] = json!(crate::stack_staging::card(records));

@@ -523,11 +523,9 @@ fn flow_item(item: &[(&str, J)]) -> Res<String> {
 }
 
 fn item_json(item: &[(&str, J)]) -> J {
-    J::Object(
-        item.iter()
-            .map(|(k, v)| ((*k).to_owned(), v.clone()))
-            .collect(),
-    )
+    J::Object(af_core::sort::json_map(
+        item.iter().map(|(k, v)| ((*k).to_owned(), v.clone())),
+    ))
 }
 
 /// The lines `[start, stop)` of item `index` of the block sequence whose key
@@ -668,10 +666,8 @@ pub fn seq_push(text: &str, key: &str, fields: &[(&str, &str)]) -> Res<String> {
     } else {
         doc(text)?
     };
-    let item: Map<String, J> = fields
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), J::from(*v)))
-        .collect();
+    let item: Map<String, J> =
+        af_core::sort::json_map(fields.iter().map(|(k, v)| ((*k).to_owned(), J::from(*v))));
     expected
         .as_object_mut()
         .ok_or("not a mapping")?

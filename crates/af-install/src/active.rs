@@ -173,7 +173,7 @@ fn runs_with_reader(
     if replaced_runtime(runtime).is_none() {
         ids.extend(entries(&ledgers_dir)?);
     }
-    ids.sort();
+    af_core::sort::ord(&mut ids);
     ids.dedup();
     let mut out = Vec::new();
     for run in ids {

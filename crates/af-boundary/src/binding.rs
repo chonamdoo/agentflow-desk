@@ -126,7 +126,7 @@ pub fn read_run(common: &Path, run: &str) -> Vec<Binding> {
 /// Every binding record of `runs`, in `(run, seq)` order.
 pub fn read_all(common: &Path, runs: &[String]) -> Vec<Binding> {
     let mut out: Vec<Binding> = runs.iter().flat_map(|run| read_run(common, run)).collect();
-    out.sort_by(|a, b| (&a.run, a.seq).cmp(&(&b.run, b.seq)));
+    af_core::sort::by(&mut out, &mut |a, b| (&a.run, a.seq).cmp(&(&b.run, b.seq)));
     out
 }
 

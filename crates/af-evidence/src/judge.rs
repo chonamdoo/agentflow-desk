@@ -149,7 +149,7 @@ fn sort_raw_unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
             (raw, p)
         })
         .collect();
-    keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+    af_core::sort::by(&mut keyed, &mut |(a, _), (b, _)| a.cmp(b));
     keyed.dedup_by(|(a, _), (b, _)| a == b);
     keyed.into_iter().map(|(_, p)| p).collect()
 }

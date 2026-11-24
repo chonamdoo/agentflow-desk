@@ -233,7 +233,7 @@ fn gradle_result_files(build: &Path) -> Result<Vec<PathBuf>, ()> {
             }
         }
     }
-    out.sort_by(|a, b| {
+    af_core::sort::by(&mut out, &mut |a, b| {
         a.as_os_str()
             .as_encoded_bytes()
             .cmp(b.as_os_str().as_encoded_bytes())
@@ -2628,7 +2628,7 @@ fn mirror_dists(home: &Path, source: &Path) -> io::Result<Vec<String>> {
                     .collect()
             })
             .unwrap_or_default();
-        out.sort();
+        af_core::sort::ord(&mut out);
         out
     };
     let mut mirrored = Vec::new();
@@ -2647,7 +2647,7 @@ fn mirror_dists(home: &Path, source: &Path) -> io::Result<Vec<String>> {
             if markers.is_empty() {
                 continue;
             }
-            markers.sort();
+            af_core::sort::ord(&mut markers);
             let at = dists.join(&dist).join(&hash);
             fs::create_dir_all(&at)?;
             for marker in markers {
@@ -3445,7 +3445,7 @@ fn run_stack(
         Some(Err(errno)) => json!({"available": false,
             "errno": errno.map_or_else(|| "child_failed".to_owned(), af_sandbox::errno_name)}),
     };
-    all_gates.sort_by_key(|(i, _)| *i);
+    af_core::sort::by_key(&mut all_gates, |(i, _)| *i);
     let observed = all_gates
         .iter()
         .filter_map(|(i, g)| {
@@ -5082,7 +5082,7 @@ pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Vec<String> {
             .collect();
     }
     tests.extend(config);
-    tests.sort();
+    af_core::sort::ord(&mut tests);
     tests.dedup();
     tests
 }
@@ -5189,9 +5189,9 @@ fn changed_and_deleted_from_raw(
         }
         raw_changed.push(&item.raw_path);
     }
-    raw_changed.sort_unstable();
+    af_core::sort::ord(&mut raw_changed);
     raw_changed.dedup();
-    raw_deleted.sort_unstable();
+    af_core::sort::ord(&mut raw_deleted);
     raw_deleted.dedup();
     (
         raw_changed

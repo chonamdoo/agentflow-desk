@@ -115,7 +115,7 @@ pub fn obj<'a>(cx: &Cx, node: &'a Node, path: &str, allowed: &[&str]) -> R<Obj<'
         .collect();
     if let Some(first) = unknown.first() {
         let mut keys: Vec<&str> = unknown.iter().map(|e| e.key.as_str()).collect();
-        keys.sort_unstable();
+        af_core::sort::ord(&mut keys);
         return Err(cx.err_at(
             node.src,
             first.line,

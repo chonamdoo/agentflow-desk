@@ -343,7 +343,7 @@ pub fn etc_java_targets(home: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out.sort();
+    af_core::sort::ord(&mut out);
     out
 }
 

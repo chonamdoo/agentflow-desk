@@ -779,8 +779,8 @@ pub fn selftest() -> Result<(String, u8), (String, u8)> {
     use std::collections::BTreeSet;
 
     fault("seams.selftest")?;
-    let unique_points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
-    let unique_devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
+    let unique_points: BTreeSet<&str> = af_core::sort::btree_set(FAULT_POINTS.iter().copied());
+    let unique_devices: BTreeSet<&str> = af_core::sort::btree_set(DISABLE_DEVICES.iter().copied());
     if unique_points.len() != FAULT_POINTS.len() || unique_devices.len() != DISABLE_DEVICES.len() {
         return Err(("duplicate seam registration".into(), 1));
     }

@@ -438,7 +438,7 @@ fn parallel_rejection(
                     tasks[j]["task_id"].as_str().unwrap_or(""),
                 );
                 let mut pair = [ti, tj];
-                pair.sort_unstable();
+                af_core::sort::ord(&mut pair);
                 return Some(reject_pair(
                     vec![
                         json!({"path": format!("$.tasks[{i}].write_scope"), "expected": format!("disjoint from $.tasks[{j}].write_scope"), "got": "overlap"}),
@@ -662,7 +662,7 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
         ));
     }
     // Every criterion of the bound spec rev assigned, no other id.
-    let wanted: BTreeSet<&str> = items.iter().map(|i| i.spec_id.as_str()).collect();
+    let wanted: BTreeSet<&str> = af_core::sort::btree_set(items.iter().map(|i| i.spec_id.as_str()));
     let mut assigned: BTreeSet<&str> = BTreeSet::new();
     let mut errors = Vec::new();
     for (i, t) in tasks.iter().enumerate() {
@@ -683,7 +683,7 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
     }
     let ids: Vec<&str> = tasks.iter().filter_map(|t| t["task_id"].as_str()).collect();
     let mut errors = Vec::new();
-    if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+    if af_core::sort::btree_set(ids.iter().copied()).len() != ids.len() {
         errors
             .push(json!({"path": "$.tasks", "expected": "unique task ids", "got": "duplicate id"}));
     }
@@ -735,15 +735,12 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
     {
         return Judged::Reject(rejected);
     }
-    let item_values: BTreeMap<String, Value> = items
-        .iter()
-        .map(|i| {
-            (
-                i.spec_id.clone(),
-                json!({"requirement": i.requirement, "verifier": i.verifier}),
-            )
-        })
-        .collect();
+    let item_values: BTreeMap<String, Value> = af_core::sort::btree_map(items.iter().map(|i| {
+        (
+            i.spec_id.clone(),
+            json!({"requirement": i.requirement, "verifier": i.verifier}),
+        )
+    }));
     let digested: Vec<Value> = tasks
         .iter()
         .map(|t| json!({"task_id": t["task_id"], "def_digest": def_digest(t, &item_values, &frozen)}))

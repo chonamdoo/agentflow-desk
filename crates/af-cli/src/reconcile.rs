@@ -7944,7 +7944,7 @@ fn reconcile_in_repo(
         }
     };
     if scan_complete {
-        run_ids.sort_unstable();
+        af_core::sort::ord(&mut run_ids);
     }
 
     let run_count = run_ids.len();
@@ -8104,7 +8104,7 @@ fn reconcile_repo_internal(
         }
     };
     let mut repo_unconverged_runs: Vec<String> = Vec::new();
-    run_ids.sort();
+    af_core::sort::ord(&mut run_ids);
 
     for rid in &run_ids {
         if Instant::now() >= dl {

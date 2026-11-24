@@ -464,6 +464,37 @@ pub fn uninstall<G>(
     check_state_root: impl FnOnce(&Path) -> Result<(), (String, u8)>,
     lock: impl Fn(&Path, &str) -> io::Result<G>,
 ) -> Outcome {
+    let mut check = Some(check_state_root);
+    let mut check_fn = |common: &Path| match check.take() {
+        Some(f) => f(common),
+        None => Ok(()),
+    };
+    let with_lock = |common: &Path,
+                     run: &str,
+                     body: &mut dyn FnMut() -> io::Result<bool>|
+     -> Result<io::Result<bool>, io::Error> {
+        let guard = lock(common, run)?;
+        let res = body();
+        drop(guard);
+        Ok(res)
+    };
+    uninstall_inner(opts, cwd, env, &mut check_fn, &with_lock)
+}
+
+type StateRootCheck<'a> = &'a mut dyn FnMut(&Path) -> Result<(), (String, u8)>;
+type PurgeLockFn<'a> = &'a dyn Fn(
+    &Path,
+    &str,
+    &mut dyn FnMut() -> io::Result<bool>,
+) -> Result<io::Result<bool>, io::Error>;
+
+fn uninstall_inner(
+    opts: &Options,
+    cwd: &Path,
+    env: &state_root::Env,
+    check_state_root: StateRootCheck<'_>,
+    with_lock: PurgeLockFn<'_>,
+) -> Outcome {
     let mut out = Outcome::default();
     let home = state_root::home(env);
     let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
@@ -655,7 +686,7 @@ pub fn uninstall<G>(
                 copy_dirs.insert(dir);
             }
             let mut copy_dirs: Vec<String> = copy_dirs.into_iter().collect();
-            copy_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+            af_core::sort::by_depth_desc(&mut copy_dirs);
             plan.extend(copy_dirs.into_iter().map(Action::Rmdir));
             for (_, root_dir) in skill_export::ROOTS {
                 plan.push(Action::Rmdir(root_dir.to_owned()));
@@ -868,7 +899,7 @@ pub fn uninstall<G>(
         }
     }
     let mut dirs: Vec<String> = dirs.into_iter().collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    af_core::sort::by_depth_desc(&mut dirs);
     plan.extend(dirs.into_iter().map(Action::Rmdir));
     for tree in TREES {
         plan.push(Action::Rmdir(tree.trim_end_matches('/').to_owned()));
@@ -985,7 +1016,7 @@ pub fn uninstall<G>(
                 )
             })
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         for (name, is_dir) in names {
             let rel = format!("{dir}/{name}");
             if known.contains(&name.as_str()) || fsutil::is_staging_name(&name) {
@@ -1007,7 +1038,7 @@ pub fn uninstall<G>(
                             .collect()
                     })
                     .unwrap_or_default();
-                files.sort();
+                af_core::sort::ord(&mut files);
                 for file in files {
                     let inner = format!("{rel}/{file}");
                     match root.read(Path::new(&inner)) {
@@ -1147,7 +1178,7 @@ pub fn uninstall<G>(
 
     if opts.purge {
         let mut lines = Vec::new();
-        let result = execute_purge(&root, &layout, &purge_plan, &lock, &mut lines);
+        let result = execute_purge(&root, &layout, &purge_plan, with_lock, &mut lines);
         for line in lines {
             out.say(line);
         }
@@ -1331,7 +1362,7 @@ fn plan_purge(layout: &Layout, runs: &[active::RunState], env: &state_root::Env)
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(".purged-"))
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         out.extend(names.into_iter().map(Purge::Finish));
     }
     let state = state_root::state_root(env);
@@ -1407,11 +1438,11 @@ fn plan_purge(layout: &Layout, runs: &[active::RunState], env: &state_root::Env)
 
 /// Carry out the purge plan: seal, release the claim, take the run out of
 /// the judgement in one rename, then remove what was renamed.
-fn execute_purge<G>(
+fn execute_purge(
     root: &Root,
     layout: &Layout,
     plan: &[Purge],
-    lock: &impl Fn(&Path, &str) -> io::Result<G>,
+    with_lock: PurgeLockFn<'_>,
     lines: &mut Vec<String>,
 ) -> io::Result<()> {
     let common = Root::open(&layout.common)?;
@@ -1431,35 +1462,41 @@ fn execute_purge<G>(
                 digest,
                 archive,
             } => {
-                let guard = match lock(&layout.common, run) {
-                    Ok(g) => g,
+                let gone = runs.join(format!(".purged-{run}"));
+                let locked = with_lock(&layout.common, run, &mut || {
+                    let ledger = layout.runtime().join("runs").join(run).join("ledger.jsonl");
+                    let bytes = fsutil::read_regular(&ledger)?.unwrap_or_default();
+                    if &fsutil::sha256_hex(&bytes) != digest {
+                        lines.push(format!(
+                            "kept: run {run} (its ledger changed since the plan)"
+                        ));
+                        return Ok(false);
+                    }
+                    let parent = archive.parent().expect("archive/<repo>/<run>");
+                    seal(parent, run, &bytes)?;
+                    let claim = format!(".agent-flow/runs/{run}");
+                    if fsutil::unsafe_component(&layout.leader, Path::new(&claim)).is_some() {
+                        lines.push(format!(
+                            "kept: run {run} ({claim} is a symlink or not a directory)"
+                        ));
+                        return Ok(false);
+                    }
+                    root.remove_tree(Path::new(&claim))?;
+                    common.remove_tree(&gone)?;
+                    common.rename(&runs.join(run), &gone)?;
+                    Ok(true)
+                });
+                let renamed = match locked {
+                    Ok(Ok(renamed)) => renamed,
+                    Ok(Err(e)) => return Err(e),
                     Err(e) => {
                         lines.push(format!("kept: run {run} (run lock: {e})"));
                         continue;
                     }
                 };
-                let ledger = layout.runtime().join("runs").join(run).join("ledger.jsonl");
-                let bytes = fsutil::read_regular(&ledger)?.unwrap_or_default();
-                if &fsutil::sha256_hex(&bytes) != digest {
-                    lines.push(format!(
-                        "kept: run {run} (its ledger changed since the plan)"
-                    ));
+                if !renamed {
                     continue;
                 }
-                let parent = archive.parent().expect("archive/<repo>/<run>");
-                seal(parent, run, &bytes)?;
-                let claim = format!(".agent-flow/runs/{run}");
-                if fsutil::unsafe_component(&layout.leader, Path::new(&claim)).is_some() {
-                    lines.push(format!(
-                        "kept: run {run} ({claim} is a symlink or not a directory)"
-                    ));
-                    continue;
-                }
-                root.remove_tree(Path::new(&claim))?;
-                let gone = runs.join(format!(".purged-{run}"));
-                common.remove_tree(&gone)?;
-                common.rename(&runs.join(run), &gone)?;
-                drop(guard);
                 common.remove_tree(&gone)?;
                 lines.push(format!(
                     "purged: run {run} (ledger sealed in {})",

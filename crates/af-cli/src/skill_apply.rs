@@ -343,7 +343,7 @@ fn export_roots(record: &KitRecord) -> BTreeMap<&'static str, Vec<String>> {
         }
     }
     for hosts in out.values_mut() {
-        hosts.sort();
+        af_core::sort::ord(hosts);
     }
     out
 }
@@ -360,7 +360,8 @@ fn desired_exports(
     if roots.is_empty() {
         return out;
     }
-    let names: BTreeSet<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+    let names: BTreeSet<&String> =
+        af_core::sort::btree_set(set.nodes.values().flatten().map(|(n, _)| n));
     for name in names {
         let Some(s) = set.skills.get(name) else {
             continue;
@@ -463,7 +464,7 @@ fn plan_exports(
         owned.get(path).and_then(|r| r["sha256"].as_str()) == Some(digest)
             || journal.accepted(path).iter().any(|d| d == digest)
     };
-    let owned_dirs: BTreeSet<String> = owned.keys().map(|p| dir_of(p)).collect();
+    let owned_dirs: BTreeSet<String> = af_core::sort::btree_set(owned.keys().map(|p| dir_of(p)));
     // Desired files, by directory (one skill × one root is one unit).
     let mut units: BTreeMap<String, Vec<Planned>> = BTreeMap::new();
     for p in desired {
@@ -546,11 +547,10 @@ fn plan_exports(
             retire(root, journal, path, rec, &mut plan, warnings);
         }
     }
-    plan.prune.sort();
+    af_core::sort::ord(&mut plan.prune);
     plan.prune.dedup();
     // Deeper directories first.
-    plan.prune
-        .sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    af_core::sort::by_depth_desc(&mut plan.prune);
     plan
 }
 
@@ -606,52 +606,50 @@ fn plan_removal(
     let mut plan = ExportPlan {
         changes: Vec::new(),
         rows: Vec::new(),
-        record: owned
-            .iter()
-            .filter(|(_, rec)| rec["name"] != name)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        record: af_core::sort::json_map(
+            owned
+                .iter()
+                .filter(|(_, rec)| rec["name"] != name)
+                .map(|(k, v)| (k.clone(), v.clone())),
+        ),
         prune: Vec::new(),
     };
     for (path, rec) in owned.iter().filter(|(_, rec)| rec["name"] == name) {
         retire(root, journal, path, rec, &mut plan, warnings);
     }
-    plan.prune.sort();
+    af_core::sort::ord(&mut plan.prune);
     plan.prune.dedup();
-    plan.prune
-        .sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    af_core::sort::by_depth_desc(&mut plan.prune);
     plan
 }
 
 // --- the verbs -------------------------------------------------------------------------------------
 
 fn rows_multiset(set: &Set) -> BTreeMap<String, Vec<(String, String)>> {
-    set.nodes
-        .iter()
-        .map(|(node, list)| {
-            let mut v: Vec<(String, String)> = list
-                .iter()
-                .map(|(n, _)| {
-                    (
-                        n.clone(),
-                        set.skills
-                            .get(n)
-                            .map(|s| s.sha256.clone())
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect();
-            v.sort();
-            (node.clone(), v)
-        })
-        .collect()
+    af_core::sort::btree_map(set.nodes.iter().map(|(node, list)| {
+        let mut v: Vec<(String, String)> = list
+            .iter()
+            .map(|(n, _)| {
+                (
+                    n.clone(),
+                    set.skills
+                        .get(n)
+                        .map(|s| s.sha256.clone())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        af_core::sort::ord(&mut v);
+        (node.clone(), v)
+    }))
 }
 
 fn order(set: &Set) -> BTreeMap<String, Vec<String>> {
-    set.nodes
-        .iter()
-        .map(|(node, list)| (node.clone(), list.iter().map(|(n, _)| n.clone()).collect()))
-        .collect()
+    af_core::sort::btree_map(
+        set.nodes
+            .iter()
+            .map(|(node, list)| (node.clone(), list.iter().map(|(n, _)| n.clone()).collect())),
+    )
 }
 
 pub(crate) fn new_errors(before: &Set, after: &Set) -> Vec<Finding> {
@@ -951,11 +949,12 @@ pub fn run(verb: &Verb) -> Outcome {
             "apply" => {
                 errors.extend(after.errors.iter().cloned());
                 // Entries naming another composition: its overlay must read too.
-                let others: BTreeSet<&str> = staged
-                    .iter()
-                    .filter_map(|e| e["composition"].as_str())
-                    .filter(|c| *c != t.key)
-                    .collect();
+                let others: BTreeSet<&str> = af_core::sort::btree_set(
+                    staged
+                        .iter()
+                        .filter_map(|e| e["composition"].as_str())
+                        .filter(|c| *c != t.key),
+                );
                 if let Some(d) = &new_decls {
                     for comp in others {
                         match skill_cmd::target(d, Some(comp)) {
@@ -981,7 +980,7 @@ pub fn run(verb: &Verb) -> Outcome {
                 }
                 // W-S1: what this apply registers and nothing attaches.
                 let attached: BTreeSet<&String> =
-                    after.nodes.values().flatten().map(|(n, _)| n).collect();
+                    af_core::sort::btree_set(after.nodes.values().flatten().map(|(n, _)| n));
                 for e in staged
                     .iter()
                     .filter(|e| e["op"] == "add" && e["node"].is_null())
@@ -1126,7 +1125,8 @@ pub fn run(verb: &Verb) -> Outcome {
                 });
             }
         }
-        let dirs: BTreeSet<String> = exports.record.keys().map(|p| dir_of(p)).collect();
+        let dirs: BTreeSet<String> =
+            af_core::sort::btree_set(exports.record.keys().map(|p| dir_of(p)));
         match r.root.read(Path::new(EXCLUDE)) {
             Ok(current) => match exclude_with(current.as_deref().unwrap_or_default(), &dirs) {
                 Ok(Some(bytes)) => changes.push(Change {
@@ -1221,7 +1221,7 @@ pub fn run(verb: &Verb) -> Outcome {
     fields.insert("consumed".into(), json!(consumed));
     fields.insert(
         "warnings".into(),
-        json!(warnings.iter().map(|w| w.code).collect::<BTreeSet<_>>()),
+        json!(af_core::sort::btree_set(warnings.iter().map(|w| w.code))),
     );
     let by =
         json!({"principal": r.principal.kind(), "channel": "cli", "run": null, "session_id": null});
@@ -1274,7 +1274,7 @@ pub fn observe(h: &Here, owned: &BTreeSet<String>) -> (Vec<Value>, Option<String
             .filter_map(|e| e.file_name().to_str().map(str::to_owned))
             .filter(|n| !n.starts_with('.'))
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         for name in names {
             let rel = format!("{root}/{name}");
             let shown = if scope == "repo" {
@@ -1339,9 +1339,10 @@ pub fn owned_exports(common: &Path) -> BTreeMap<String, Vec<Value>> {
 }
 
 pub fn owned_dirs(common: &Path) -> BTreeSet<String> {
-    owned_exports(common)
-        .values()
-        .flatten()
-        .filter_map(|r| r["path"].as_str().map(dir_of))
-        .collect()
+    af_core::sort::btree_set(
+        owned_exports(common)
+            .values()
+            .flatten()
+            .filter_map(|r| r["path"].as_str().map(dir_of)),
+    )
 }
