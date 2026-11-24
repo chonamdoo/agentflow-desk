@@ -1542,6 +1542,7 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--message"
             | "--tag"
             | "--model"
+            | "--effort"
             | "--transcript"
             | "--path"
             | "--status-file"

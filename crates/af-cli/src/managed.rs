@@ -1014,14 +1014,14 @@ fn launch(
     {
         return Err(fail("managed invocation id is not a render file name"));
     }
-    let model = records
+    let (model, worker_effort) = records
         .iter()
         .find_map(|r| match &r.payload {
             Payload::RunCreated(c) => c
                 .providers
                 .iter()
                 .find(|p| p.role == "worker")
-                .map(|p| p.model.clone()),
+                .map(|p| (p.model.clone(), p.effort.clone())),
             _ => None,
         })
         .ok_or_else(|| fail("managed worker requires start --model worker=<model>"))?;
@@ -1191,7 +1191,7 @@ fn launch(
     let reviewer = af_review::launch::Reviewer {
         provider: provider.into(),
         model: Some(model.clone()),
-        effort: None,
+        effort: worker_effort.clone(),
     };
     // Reuse the pinned provider adapters and their isolation/fallback policy.
     let mut args = af_review::launch::argv(
@@ -1282,13 +1282,22 @@ fn launch(
     let mut call = if let Some(cost) = prior_cost {
         if spawn.is_none()
             || cost.model_requested.as_deref() != Some(&model)
+            || cost.effort != worker_effort
             || cost.reserved_usd != reserved
         {
             return Err(unknown());
         }
-        serde_json::to_value(cost).map_err(io_fail)?
+        let mut recovered = serde_json::to_value(cost).map_err(io_fail)?;
+        crate::cost::stamp_v2(
+            &mut recovered,
+            Some(&model),
+            worker_effort.as_deref(),
+            cost.effort_observed.as_deref(),
+        );
+        recovered
     } else {
         let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
+        crate::cost::stamp_v2(&mut call, Some(&model), worker_effort.as_deref(), None);
         if let Some(v) = reserved {
             call["reserved_usd"] = json!(v);
         }
@@ -1556,6 +1565,12 @@ fn launch(
         call["cache_creation_input_tokens"] = json!(u.cache_creation_input_tokens);
         call["cache_read_input_tokens"] = json!(u.cache_read_input_tokens);
         call["output_tokens"] = json!(u.output_tokens);
+        crate::cost::stamp_v2(
+            &mut call,
+            Some(&model),
+            worker_effort.as_deref(),
+            u.effort.as_deref(),
+        );
     } else if provider == "codex"
         && let Some(total) = af_review::usage::codex_total_tokens(&outcome.stderr)
     {

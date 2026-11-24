@@ -171,7 +171,7 @@ fn confirm_host_calls(l: &mut impl Ledger, root: &Path, all: bool) -> Result<usi
         if !over {
             continue;
         }
-        let payload = match host_usage(l.records(), root, attempt) {
+        let mut payload = match host_usage(l.records(), root, attempt) {
             Some(u) => json!({
                 "call_id": call_id, "kind": "host", "model_requested": null,
                 "model_observed": u.model_observed, "fallback": null, "kit_version": VERSION,
@@ -189,6 +189,7 @@ fn confirm_host_calls(l: &mut impl Ledger, root: &Path, all: bool) -> Result<usi
                 "node_invocation": invocation,
             }),
         };
+        crate::cost::stamp_v2(&mut payload, None, None, None);
         l.push(rec("cost.call", payload, task.as_deref(), attempt))?;
         n += 1;
     }

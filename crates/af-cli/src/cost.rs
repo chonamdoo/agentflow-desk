@@ -98,7 +98,7 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
         Payload::BundlePinned(b) => Some(format!("{}@{}", b.graph.id, b.graph.version)),
         _ => None,
     });
-    let mut latest: BTreeMap<&str, Value> = BTreeMap::new();
+    let mut latest: BTreeMap<&str, (Value, Option<Value>, Option<Value>)> = BTreeMap::new();
     for r in records {
         match &r.payload {
             Payload::NodeEntered(n) => {
@@ -130,7 +130,7 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
         }
         let previous = latest.get(c.call_id.as_str());
         let invocation = c.node_invocation.as_deref().or_else(|| match previous {
-            Some(row) => row["node_invocation"].as_str(),
+            Some((row, _, _)) => row["node_invocation"].as_str(),
             None => None,
         });
         let node = invocation.and_then(|inv| nodes.get(inv));
@@ -159,14 +159,18 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
         row["path"] = json!(node.map(|n| n.0));
         row["stage"] = json!(node.and_then(|n| n.1));
         row["composition"] = json!(composition);
-        row["strata"] = Value::Null; // No experiment stratum is recorded in domain ledgers.
-        if let Some(previous) = previous {
+        row["strata"] = Value::Null;
+        row["effort_observed"] = json!(c.effort_observed);
+        let mut raw_effort_origin = c.effort_origin.map(|o| json!(o));
+        let mut raw_model_origin = c.model_origin.map(|o| json!(o));
+        if let Some((previous, prev_effort_origin, prev_model_origin)) = previous {
             for key in [
                 "kind",
                 "task",
                 "attempt",
                 "node_invocation",
                 "model_requested",
+                "effort",
                 "kit_version",
                 "reserved_usd",
             ] {
@@ -180,11 +184,73 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
                     row[key] = previous[key].clone();
                 }
             }
+            for (key, cur, prev) in [
+                ("effort_origin", &mut raw_effort_origin, prev_effort_origin),
+                ("model_origin", &mut raw_model_origin, prev_model_origin),
+            ] {
+                if let (Some(p), Some(n)) = (prev.as_ref(), cur.as_ref())
+                    && p != n
+                {
+                    return Err((
+                        format!("run {run}: conflicting cost.call {key} at seq {}", r.seq),
+                        2,
+                    ));
+                }
+                if cur.is_none() {
+                    *cur = prev.clone();
+                }
+            }
         }
+        row["effort_origin"] = raw_effort_origin.clone().unwrap_or_else(|| {
+            json!(if row["effort"].is_null() {
+                "none"
+            } else {
+                "explicit"
+            })
+        });
+        row["model_origin"] = raw_model_origin.clone().unwrap_or_else(|| {
+            json!(if row["model_requested"].is_null() {
+                "none"
+            } else {
+                "explicit"
+            })
+        });
+        let obs = row["effort_observed"].as_str().map(str::to_owned);
+        row["effort_effective"] = match obs.as_deref() {
+            Some(v) => json!({"value": v, "source": "cli_report"}),
+            None => json!({"value": null, "source": "unknown"}),
+        };
+        row["effort_drift"] = json!(matches!(
+            (row["effort"].as_str(), obs.as_deref()),
+            (Some(req), Some(got)) if req != got
+        ));
         row["cache_hit_ratio"] = cache_ratio(&row);
-        latest.insert(c.call_id.as_str(), row);
+        latest.insert(
+            c.call_id.as_str(),
+            (row, raw_effort_origin, raw_model_origin),
+        );
     }
-    Ok(latest.into_values().collect())
+    Ok(latest.into_values().map(|(row, _, _)| row).collect())
+}
+
+pub(crate) fn stamp_v2(
+    payload: &mut Value,
+    model_requested: Option<&str>,
+    effort: Option<&str>,
+    effort_observed: Option<&str>,
+) {
+    let clean_observed = effort_observed.filter(|s| {
+        af_review::usage::is_effort_token(s) && af_core::secret::secret_shaped(s).is_none()
+    });
+    payload["format"] = json!(af_core::record::COST_CALL_FORMAT);
+    payload["effort"] = json!(effort);
+    payload["effort_origin"] = json!(if effort.is_some() { "explicit" } else { "none" });
+    payload["effort_observed"] = json!(clean_observed);
+    payload["model_origin"] = json!(if model_requested.is_some() {
+        "explicit"
+    } else {
+        "none"
+    });
 }
 
 fn ratio(numerator: u64, denominator: u64) -> Value {
@@ -417,4 +483,195 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
         ),
         0,
     ))
+}
+
+#[cfg(test)]
+mod s3_cost_v2_tests {
+    use super::*;
+    use af_core::ledger::{read, seal_genesis, seal_next};
+    use serde_json::Map;
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000077";
+
+    fn rec(kind: &str, payload: Value) -> Map<String, Value> {
+        json!({"ts": "2026-11-24T00:00:00Z", "type": kind, "run": RUN, "schema": 1,
+               "actor": {"kind": "controller"}, "payload": payload})
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn stamp_v2_and_cost_rows_project_v1_v2_origins_effective_effort_and_drift() {
+        let mut p = json!({
+            "call_id": "w1", "kind": "worker", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.2", "status": "observed"
+        });
+        let fake_secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        stamp_v2(
+            &mut p,
+            Some("claude-sonnet-5-5"),
+            Some("high"),
+            Some(&fake_secret),
+        );
+        assert_eq!(p["format"], 2);
+        assert_eq!(p["effort"], "high");
+        assert_eq!(p["effort_origin"], "explicit");
+        assert_eq!(p["effort_observed"], Value::Null);
+        assert_eq!(p["model_origin"], "explicit");
+
+        let mut host_p = json!({
+            "call_id": "h1", "kind": "host", "model_requested": null,
+            "kit_version": "2.0.0-alpha.2", "status": "unobserved"
+        });
+        stamp_v2(&mut host_p, None, None, None);
+
+        let mut rev_drift = json!({
+            "call_id": "r1", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+            "kit_version": "2.0.0-alpha.2", "status": "observed"
+        });
+        stamp_v2(
+            &mut rev_drift,
+            Some("claude-opus-5-5"),
+            Some("high"),
+            Some("medium"),
+        );
+
+        let v1_legacy = json!({
+            "call_id": "leg1", "kind": "reviewer", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.1", "effort": "low", "status": "observed"
+        });
+
+        let created = rec(
+            "run.created",
+            json!({
+                "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                "prompt_protocol_digest": "d", "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "c"}, "security_digest": "S"
+            }),
+        );
+        let mut bytes = seal_genesis(RUN, created).unwrap();
+        for payload in [p, host_p, rev_drift, v1_legacy] {
+            let line = seal_next(&bytes, RUN, rec("cost.call", payload)).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let parsed = read(&bytes, RUN);
+        assert_eq!(parsed.error, None);
+        let rows = calls(RUN, &parsed.ledger.records).unwrap();
+        assert_eq!(rows.len(), 4);
+
+        let by_id = |id: &str| rows.iter().find(|r| r["call_id"] == id).unwrap();
+        assert_eq!(by_id("w1")["effort_origin"], "explicit");
+        assert_eq!(
+            by_id("w1")["effort_effective"],
+            json!({"value": null, "source": "unknown"})
+        );
+        assert_eq!(by_id("w1")["effort_drift"], false);
+
+        assert_eq!(by_id("h1")["effort_origin"], "none");
+        assert_eq!(by_id("h1")["model_origin"], "none");
+        assert_eq!(
+            by_id("h1")["effort_effective"],
+            json!({"value": null, "source": "unknown"})
+        );
+
+        assert_eq!(
+            by_id("r1")["effort_effective"],
+            json!({"value": "medium", "source": "cli_report"})
+        );
+        assert_eq!(by_id("r1")["effort_drift"], true);
+
+        assert_eq!(by_id("leg1")["effort_origin"], "explicit");
+        assert_eq!(by_id("leg1")["model_origin"], "explicit");
+        assert_eq!(
+            by_id("leg1")["effort_effective"],
+            json!({"value": null, "source": "unknown"})
+        );
+
+        let mut p_oversized = json!({
+            "call_id": "w2", "kind": "worker", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.2", "status": "observed"
+        });
+        stamp_v2(
+            &mut p_oversized,
+            Some("claude-sonnet-5-5"),
+            Some("high"),
+            Some("UPPERCASE_TOKEN_OR_SECRET_1234567890"),
+        );
+        assert_eq!(p_oversized["effort_observed"], Value::Null);
+    }
+
+    #[test]
+    fn legacy_v1_carry_forward_and_v2_origin_conflict_and_post_merge_drift() {
+        let created = rec(
+            "run.created",
+            json!({
+                "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                "prompt_protocol_digest": "d", "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "c"}, "security_digest": "S"
+            }),
+        );
+        let mut bytes = seal_genesis(RUN, created.clone()).unwrap();
+        let v1_pre = json!({
+            "call_id": "v1-carry", "kind": "reviewer", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.1", "effort": "high", "status": "incomplete"
+        });
+        let v1_confirm_omitted = json!({
+            "call_id": "v1-carry", "kind": "reviewer", "model_requested": null,
+            "kit_version": "2.0.0-alpha.1", "effort": null, "status": "observed", "usd": 0.02
+        });
+        let v1_pre_none = json!({
+            "call_id": "v1-late", "kind": "reviewer", "model_requested": null,
+            "kit_version": "2.0.0-alpha.1", "effort": null, "status": "incomplete"
+        });
+        let v1_confirm_set = json!({
+            "call_id": "v1-late", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+            "kit_version": "2.0.0-alpha.1", "effort": "medium", "status": "observed", "usd": 0.03
+        });
+        for payload in [v1_pre, v1_confirm_omitted, v1_pre_none, v1_confirm_set] {
+            let line = seal_next(&bytes, RUN, rec("cost.call", payload)).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let parsed = read(&bytes, RUN);
+        assert_eq!(parsed.error, None);
+        let rows = calls(RUN, &parsed.ledger.records).unwrap();
+        let carry = rows.iter().find(|r| r["call_id"] == "v1-carry").unwrap();
+        assert_eq!(carry["model_requested"], "claude-sonnet-5-5");
+        assert_eq!(carry["effort"], "high");
+        assert_eq!(carry["model_origin"], "explicit");
+        assert_eq!(carry["effort_origin"], "explicit");
+        let late = rows.iter().find(|r| r["call_id"] == "v1-late").unwrap();
+        assert_eq!(late["model_requested"], "claude-opus-5-5");
+        assert_eq!(late["effort"], "medium");
+        assert_eq!(late["model_origin"], "explicit");
+        assert_eq!(late["effort_origin"], "explicit");
+
+        let mut conflict_bytes = seal_genesis(RUN, created).unwrap();
+        let mut v2_pre = json!({
+            "call_id": "v2-bad", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+            "kit_version": "2.0.0-alpha.2", "status": "incomplete"
+        });
+        stamp_v2(&mut v2_pre, Some("claude-opus-5-5"), Some("high"), None);
+        let mut v2_bad_confirm = json!({
+            "call_id": "v2-bad", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+            "kit_version": "2.0.0-alpha.2", "status": "observed"
+        });
+        stamp_v2(&mut v2_bad_confirm, Some("claude-opus-5-5"), None, None);
+        for payload in [v2_pre, v2_bad_confirm] {
+            let line = seal_next(&conflict_bytes, RUN, rec("cost.call", payload)).unwrap();
+            conflict_bytes.extend_from_slice(&line);
+        }
+        let conflict_parsed = read(&conflict_bytes, RUN);
+        assert_eq!(conflict_parsed.error, None);
+        let err = calls(RUN, &conflict_parsed.ledger.records).unwrap_err();
+        assert_eq!(err.1, 2);
+        assert!(
+            err.0.contains("conflicting cost.call effort_origin"),
+            "{err:?}"
+        );
+    }
 }

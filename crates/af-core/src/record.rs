@@ -290,6 +290,8 @@ pub enum BaseSelectedBy {
 pub struct ProviderPin {
     pub role: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2052,6 +2054,35 @@ pub enum ObservedFrom {
     Stderr,
 }
 
+/// Highest `cost.call` payload format supported by this kit (`format` omitted = v1, `2` = v2).
+pub const COST_CALL_FORMAT: u64 = 2;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallOrigin {
+    Explicit,
+    None,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortSource {
+    CliReport,
+    Unknown,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveEffort<'a> {
+    pub value: Option<&'a str>,
+    pub source: EffortSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CostCallError {
+    Corrupt(String),
+    SchemaAhead(u64),
+}
+
 /// `cost.call` (§16.2): `null` means unobserved, never zero.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -2068,6 +2099,14 @@ pub struct CostCall {
     pub kit_version: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_origin: Option<CallOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_observed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_origin: Option<CallOrigin>,
     #[serde(default)]
     pub input_tokens: Option<u64>,
     #[serde(default)]
@@ -2094,6 +2133,120 @@ pub struct CostCall {
     pub started: Option<String>,
     #[serde(default)]
     pub ended: Option<String>,
+}
+
+impl CostCall {
+    pub fn effective_effort_origin(&self) -> CallOrigin {
+        self.effort_origin.unwrap_or_else(|| {
+            if self.effort.is_some() {
+                CallOrigin::Explicit
+            } else {
+                CallOrigin::None
+            }
+        })
+    }
+
+    pub fn effective_model_origin(&self) -> CallOrigin {
+        self.model_origin.unwrap_or_else(|| {
+            if self.model_requested.is_some() {
+                CallOrigin::Explicit
+            } else {
+                CallOrigin::None
+            }
+        })
+    }
+
+    pub fn effective_effort(&self) -> EffectiveEffort<'_> {
+        match self.effort_observed.as_deref() {
+            Some(v) => EffectiveEffort {
+                value: Some(v),
+                source: EffortSource::CliReport,
+            },
+            None => EffectiveEffort {
+                value: None,
+                source: EffortSource::Unknown,
+            },
+        }
+    }
+
+    pub fn effort_drift(&self) -> bool {
+        matches!(
+            (self.effort.as_deref(), self.effort_observed.as_deref()),
+            (Some(req), Some(obs)) if req != obs
+        )
+    }
+}
+
+pub fn parse_cost_call(payload: Value) -> Result<CostCall, CostCallError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(CostCallError::Corrupt(
+            "cost.call: payload is not an object".into(),
+        ));
+    };
+    let v2_keys = ["effort_origin", "effort_observed", "model_origin"];
+    match obj.get("format") {
+        None => {
+            for key in v2_keys {
+                if obj.contains_key(key) {
+                    return Err(CostCallError::Corrupt(alloc::format!(
+                        "cost.call: legacy format without `format: 2` must not contain `{key}`"
+                    )));
+                }
+            }
+        }
+        Some(raw) => {
+            let Some(fmt) = raw.as_u64() else {
+                return Err(CostCallError::Corrupt(
+                    "cost.call: `format` must be a positive integer".into(),
+                ));
+            };
+            if fmt > COST_CALL_FORMAT {
+                return Err(CostCallError::SchemaAhead(fmt));
+            }
+            if fmt < COST_CALL_FORMAT {
+                return Err(CostCallError::Corrupt(alloc::format!(
+                    "cost.call: unsupported `format` {fmt} (omit for v1 or use {COST_CALL_FORMAT})"
+                )));
+            }
+            for key in ["effort", "effort_origin", "effort_observed", "model_origin"] {
+                if !obj.contains_key(key) {
+                    return Err(CostCallError::Corrupt(alloc::format!(
+                        "cost.call: format {COST_CALL_FORMAT} requires `{key}`"
+                    )));
+                }
+            }
+        }
+    }
+    let call: CostCall = serde_json::from_value(payload)
+        .map_err(|e| CostCallError::Corrupt(alloc::format!("cost.call: {e}")))?;
+    if call.format == Some(COST_CALL_FORMAT) {
+        let want_effort = if call.effort.is_some() {
+            CallOrigin::Explicit
+        } else {
+            CallOrigin::None
+        };
+        if call.effort_origin != Some(want_effort) {
+            return Err(CostCallError::Corrupt(
+                "cost.call: `effort_origin` disagrees with `effort` presence".into(),
+            ));
+        }
+        let want_model = if call.model_requested.is_some() {
+            CallOrigin::Explicit
+        } else {
+            CallOrigin::None
+        };
+        if call.model_origin != Some(want_model) {
+            return Err(CostCallError::Corrupt(
+                "cost.call: `model_origin` disagrees with `model_requested` presence".into(),
+            ));
+        }
+        if call.effort_observed.as_deref() == Some("") {
+            return Err(CostCallError::Corrupt(
+                "cost.call: `effort_observed` must be non-empty when present".into(),
+            ));
+        }
+    }
+    Ok(call)
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -2438,6 +2591,16 @@ pub fn parse_payload(kind: &str, payload: Value) -> Result<Payload, String> {
     if !payload.is_object() {
         return Err(alloc::format!("{kind}: payload is not an object"));
     }
+    if kind == "cost.call" {
+        return parse_cost_call(payload)
+            .map(Payload::CostCall)
+            .map_err(|e| match e {
+                CostCallError::Corrupt(detail) => detail,
+                CostCallError::SchemaAhead(fmt) => {
+                    alloc::format!("cost.call: schema_ahead format {fmt}")
+                }
+            });
+    }
     let parsed = match parse_known(kind, payload.clone()) {
         Some(result) => result,
         None if is_approval_kind(kind) => serde_json::from_value(payload)
@@ -2657,5 +2820,184 @@ mod tests {
         };
         assert_eq!(rem.rule_config_sha256, None);
         assert_eq!(serde_json::to_value(&rem).unwrap(), legacy_render);
+    }
+
+    #[test]
+    fn cost_call_v1_v2_boundaries_origins_effective_effort_and_schema_ahead() {
+        // R8: legacy v1 without `format` reads cleanly; origins derived, effective effort unknown.
+        let v1_explicit = json!({
+            "call_id": "c1", "kind": "reviewer", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.2", "effort": "high", "status": "observed"
+        });
+        let call = parse_cost_call(v1_explicit).expect("v1 explicit parses");
+        assert_eq!(call.format, None);
+        assert_eq!(call.effective_effort_origin(), CallOrigin::Explicit);
+        assert_eq!(call.effective_model_origin(), CallOrigin::Explicit);
+        assert_eq!(
+            call.effective_effort(),
+            EffectiveEffort {
+                value: None,
+                source: EffortSource::Unknown
+            }
+        );
+        assert!(!call.effort_drift());
+
+        let v1_none = json!({
+            "call_id": "c2", "kind": "host", "model_requested": null,
+            "kit_version": "2.0.0-alpha.2", "effort": null, "status": "unobserved"
+        });
+        let call_none = parse_cost_call(v1_none).expect("v1 none parses");
+        assert_eq!(call_none.effective_effort_origin(), CallOrigin::None);
+        assert_eq!(call_none.effective_model_origin(), CallOrigin::None);
+        assert_eq!(call_none.effective_effort().source, EffortSource::Unknown);
+        assert_eq!(call_none.effective_effort().value, None);
+
+        // R4b, R9, R10: v2 effective effort NEVER copies requested effort; drift derived only on observed mismatch.
+        let v2_unobs = json!({
+            "call_id": "c3", "kind": "worker", "model_requested": "claude-sonnet-5-5",
+            "kit_version": "2.0.0-alpha.2", "effort": "high", "status": "incomplete",
+            "format": 2, "effort_origin": "explicit", "effort_observed": null, "model_origin": "explicit"
+        });
+        let c3 = parse_cost_call(v2_unobs).expect("v2 unobserved");
+        assert_eq!(
+            c3.effective_effort(),
+            EffectiveEffort {
+                value: None,
+                source: EffortSource::Unknown
+            }
+        );
+        assert!(!c3.effort_drift());
+
+        let v2_drift = json!({
+            "call_id": "c4", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+            "kit_version": "2.0.0-alpha.2", "effort": "high", "status": "observed",
+            "format": 2, "effort_origin": "explicit", "effort_observed": "medium", "model_origin": "explicit"
+        });
+        let c4 = parse_cost_call(v2_drift).expect("v2 cli_report");
+        assert_eq!(
+            c4.effective_effort(),
+            EffectiveEffort {
+                value: Some("medium"),
+                source: EffortSource::CliReport
+            }
+        );
+        assert!(c4.effort_drift());
+
+        // R14(a): format=2 missing any required v2 key -> Corrupt.
+        for drop_key in ["effort", "effort_origin", "effort_observed", "model_origin"] {
+            let mut m = json!({
+                "call_id": "cx", "kind": "host", "model_requested": null,
+                "kit_version": "x", "effort": null, "status": "incomplete",
+                "format": 2, "effort_origin": "none", "effort_observed": null, "model_origin": "none"
+            });
+            m.as_object_mut().unwrap().remove(drop_key);
+            assert!(
+                matches!(parse_cost_call(m), Err(CostCallError::Corrupt(_))),
+                "missing {drop_key} must be Corrupt"
+            );
+        }
+
+        // R14(b): legacy v1 (no format) with any v2 key -> Corrupt.
+        for bad_pair in [
+            ("effort_origin", json!("none")),
+            ("effort_observed", json!(null)),
+            ("model_origin", json!("none")),
+        ] {
+            let mut m = json!({
+                "call_id": "cx", "kind": "host", "model_requested": null,
+                "kit_version": "x", "effort": null, "status": "incomplete"
+            });
+            m[bad_pair.0] = bad_pair.1;
+            assert!(
+                matches!(parse_cost_call(m), Err(CostCallError::Corrupt(_))),
+                "v1 with {} must be Corrupt",
+                bad_pair.0
+            );
+        }
+
+        // R14(c): invalid format values (0, 1, -1, string, float, bool, null) -> Corrupt.
+        for bad_fmt in [
+            json!(0),
+            json!(1),
+            json!(-1),
+            json!("2"),
+            json!(2.5),
+            json!(true),
+            json!(null),
+        ] {
+            let m = json!({
+                "call_id": "cx", "kind": "host", "model_requested": null,
+                "kit_version": "x", "effort": null, "status": "incomplete",
+                "format": bad_fmt, "effort_origin": "none", "effort_observed": null, "model_origin": "none"
+            });
+            assert!(
+                matches!(parse_cost_call(m), Err(CostCallError::Corrupt(_))),
+                "format={bad_fmt} must be Corrupt"
+            );
+        }
+
+        // R14(d): enum/type/consistency mismatches -> Corrupt.
+        for bad_case in [
+            json!({"call_id": "cx", "kind": "host", "model_requested": null, "kit_version": "x", "effort": null, "status": "incomplete", "format": 2, "effort_origin": "auto", "effort_observed": null, "model_origin": "none"}),
+            json!({"call_id": "cx", "kind": "host", "model_requested": null, "kit_version": "x", "effort": null, "status": "incomplete", "format": 2, "effort_origin": "explicit", "effort_observed": null, "model_origin": "none"}),
+            json!({"call_id": "cx", "kind": "host", "model_requested": null, "kit_version": "x", "effort": "high", "status": "incomplete", "format": 2, "effort_origin": "none", "effort_observed": null, "model_origin": "none"}),
+            json!({"call_id": "cx", "kind": "host", "model_requested": null, "kit_version": "x", "effort": null, "status": "incomplete", "format": 2, "effort_origin": "none", "effort_observed": null, "model_origin": "explicit"}),
+            json!({"call_id": "cx", "kind": "worker", "model_requested": "claude-sonnet-5-5", "kit_version": "x", "effort": null, "status": "incomplete", "format": 2, "effort_origin": "none", "effort_observed": null, "model_origin": "none"}),
+            json!({"call_id": "cx", "kind": "host", "model_requested": null, "kit_version": "x", "effort": null, "status": "incomplete", "format": 2, "effort_origin": "none", "effort_observed": "", "model_origin": "none"}),
+        ] {
+            assert!(
+                matches!(
+                    parse_cost_call(bad_case.clone()),
+                    Err(CostCallError::Corrupt(_))
+                ),
+                "invalid v2 must be Corrupt: {bad_case}"
+            );
+        }
+
+        // R14(e): format > COST_CALL_FORMAT -> SchemaAhead (NOT Corrupt), including in ledger::read.
+        let ahead_payload = json!({
+            "call_id": "c9", "kind": "host", "model_requested": null,
+            "kit_version": "x", "effort": null, "status": "incomplete",
+            "format": 3, "effort_origin": "none", "effort_observed": null, "model_origin": "none"
+        });
+        assert_eq!(
+            parse_cost_call(ahead_payload.clone()),
+            Err(CostCallError::SchemaAhead(3))
+        );
+        let run = "0192f3a4-5b6c-7000-8000-000000000099";
+        let created = json!({
+            "ts": "t", "type": "run.created", "run": run, "schema": 1,
+            "actor": {"kind": "controller"},
+            "payload": {
+                "kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                "prompt_protocol_digest": "d", "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "c"}, "security_digest": "S"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mut bytes = crate::ledger::seal_genesis(run, created).unwrap();
+        let mut next_rec = json!({
+            "seq": 2, "ts": "t", "type": "cost.call", "run": run, "schema": 1,
+            "actor": {"kind": "controller"}, "payload": ahead_payload,
+            "prev_hash": crate::ledger::read(&bytes, run).ledger.tail_hash()
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let h =
+            crate::ledger::sha256_hex(&crate::ledger::canonical(&Value::Object(next_rec.clone())));
+        next_rec.insert("hash".into(), Value::String(h));
+        let mut line = crate::ledger::canonical(&Value::Object(next_rec));
+        line.push(b'\n');
+        bytes.extend_from_slice(&line);
+        let parsed = crate::ledger::read(&bytes, run);
+        assert_eq!(
+            parsed.error,
+            Some(crate::ledger::ReadError::SchemaAhead { line: 2, schema: 3 })
+        );
     }
 }

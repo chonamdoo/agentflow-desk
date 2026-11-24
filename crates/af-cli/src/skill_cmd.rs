@@ -552,6 +552,7 @@ pub(crate) fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
         &set.placements(),
         decls,
         index.as_ref(),
+        None,
     )
 }
 
