@@ -246,6 +246,10 @@ export const WorkspaceRequest = z.object({
   path: z.string().min(1).optional(),
   branch: z.string().min(1).optional(),
   baseRef: z.string().min(1).optional(),
+  detachedSha: z
+    .string()
+    .regex(/^[0-9a-fA-F]{7,64}$/)
+    .optional(),
   setupCommands: z.array(z.string()).optional(),
   /**
    * Fetch `origin` before creating the worktree (for a `baseRef` such as `origin/<branch>`

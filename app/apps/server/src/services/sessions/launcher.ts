@@ -584,16 +584,24 @@ export class SessionLauncher {
       req.mode === "existing"
         ? (req.path as string)
         : join(this.deps.worktreesDir, project.slug, session.id.slice(0, 8));
+    const detachedSha = req.mode === "worktree" ? req.detachedSha : undefined;
     const branch =
-      req.branch ??
-      (req.mode === "worktree"
-        ? `codeden/${slugWords(session.title ?? session.purpose, 5, 40)}-${session.id.slice(0, 4)}`
-        : undefined);
-    const baseRef = req.baseRef ?? project.defaultBranch ?? undefined;
+      detachedSha !== undefined
+        ? undefined
+        : (req.branch ??
+          (req.mode === "worktree"
+            ? `codeden/${slugWords(session.title ?? session.purpose, 5, 40)}-${session.id.slice(0, 4)}`
+            : undefined));
+    const baseRef =
+      detachedSha !== undefined ? undefined : (req.baseRef ?? project.defaultBranch ?? undefined);
     // A new worktree of a GitHub project starts from the freshly fetched default branch when the
     // local one is merely behind (§9); the pull request still targets the default branch.
     const fetch =
-      req.fetch ?? (project.kind === "github" && req.mode === "worktree" && !req.baseRef);
+      req.fetch ??
+      (project.kind === "github" &&
+        req.mode === "worktree" &&
+        !req.baseRef &&
+        detachedSha === undefined);
     const isAf = Boolean(session.af_run || session.afScope);
     try {
       const result = await runner.request(
@@ -605,6 +613,7 @@ export class SessionLauncher {
           path,
           branch,
           baseRef,
+          ...(detachedSha !== undefined ? { detachedSha } : {}),
           setupCommands: isAf ? [] : (req.setupCommands ?? []),
           seenSetups: seenSetups(project),
           ...(isAf ? { runProjectSetup: false } : {}),

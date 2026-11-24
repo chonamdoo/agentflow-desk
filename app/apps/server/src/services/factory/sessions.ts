@@ -294,7 +294,7 @@ export class FactorySessions {
     reviewer: { provider: string; model: string | null },
     note: string | null,
     /** The PR's head to review in a fresh worktree; null to use the builder's worktree. */
-    pr: { headBranch: string; baseBranch: string } | null,
+    pr: { headBranch: string; baseBranch: string; headSha?: string | null } | null,
     autoMerge: boolean,
     /** A brief of its own instead of the whole review (a conflict resolution's re-check). */
     text?: string,
@@ -309,12 +309,22 @@ export class FactorySessions {
     let workspace: StartSessionRequest["workspace"] = { mode: "worktree" };
     let localBase: string | null = null;
     if (pr) {
-      workspace = {
-        mode: "worktree",
-        branch: `codeden/review-${item.pr?.number ?? item.id.slice(0, 8)}-${item.id.slice(0, 4)}`,
-        baseRef: `origin/${pr.headBranch}`,
-        fetch: true,
-      };
+      const pinnedSha =
+        typeof pr.headSha === "string" && /^[0-9a-fA-F]{7,64}$/.test(pr.headSha)
+          ? pr.headSha
+          : undefined;
+      workspace = pinnedSha
+        ? {
+            mode: "worktree",
+            detachedSha: pinnedSha,
+            fetch: true,
+          }
+        : {
+            mode: "worktree",
+            branch: `codeden/review-${item.pr?.number ?? item.id.slice(0, 8)}-${item.id.slice(0, 4)}`,
+            baseRef: `origin/${pr.headBranch}`,
+            fetch: true,
+          };
       localBase = `origin/${pr.baseBranch}`;
     } else if (worktree) {
       workspace = { mode: "existing", path: worktree };

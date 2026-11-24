@@ -57,11 +57,11 @@ function reviewHead(
   project: Project,
   item: FactoryItem,
   pr: FactoryPr,
-): { headBranch: string; baseBranch: string } | null {
+): { headBranch: string; baseBranch: string; headSha: string | null } | null {
   const builder = item.builderSessionId ? ctx.repo.find(item.builderSessionId)?.session : undefined;
   const shared = builder?.worktreePath && !builder.worktreeRemovedAt;
   if (shared && !item.nudges[CLEAN_REVIEW]) return null;
-  return { headBranch: pr.headBranch, baseBranch: baseBranchOf(project) };
+  return { headBranch: pr.headBranch, baseBranch: baseBranchOf(project), headSha: pr.headSha };
 }
 
 /**
