@@ -1,0 +1,565 @@
+import { timingSafeEqual } from "node:crypto";
+import {
+  buildDeterministicMemoryPack,
+  compareCodeUnits,
+  type MutableMemoryNote,
+  sweepExpiredNotes,
+} from "./memory-pack.js";
+import {
+  type ApproveProposalInput,
+  assertMemoryId,
+  assertProvenance,
+  assertSha256,
+  assertStatus,
+  assertValidBody,
+  assertValidTitle,
+  BOT_MEMORY_TOOL_SURFACE,
+  type BotMemoryStoreOptions,
+  type BotMemoryToolDescriptor,
+  countNumberedSteps,
+  type ExpirySweepResult,
+  MEMORY_MAX_ACTIVE_PER_BOT,
+  MEMORY_MAX_PROPOSALS_PER_RUN,
+  MEMORY_SKILL_PROMOTION_STEP_THRESHOLD,
+  MEMORY_SKILL_PROMOTION_UPDATE_THRESHOLD,
+  MEMORY_VERIFIED_TTL_MS,
+  MemoryNoteError,
+  type MemoryNoteRecord,
+  type MemoryNoteStatus,
+  type MemoryPackResult,
+  type MemoryProvenance,
+  type MemoryStoreClock,
+  type MemoryWarningBadge,
+  normalizeTitleFamily,
+  type ProposeNoteInput,
+  type SkillPromotionSuggestion,
+  scanImperativeWarnings,
+  sha256Hex,
+  type UpsertOwnerNoteInput,
+} from "./memory-types.js";
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+export class BotMemoryStore {
+  private readonly now: MemoryStoreClock;
+  private readonly disableBotProposedActiveInvariant: boolean;
+  private readonly disableApprovalHashBinding: boolean;
+
+  private readonly notes = new Map<string, MutableMemoryNote>();
+  private readonly proposalsPerRun = new Map<string, number>();
+  private readonly titleFamilyUpdates = new Map<string, number>();
+  private seqCounter = 0;
+
+  constructor(options: BotMemoryStoreOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.disableBotProposedActiveInvariant =
+      options.guardFlags?.disableBotProposedActiveInvariant === true;
+    this.disableApprovalHashBinding = options.guardFlags?.disableApprovalHashBinding === true;
+  }
+
+  getBotToolSurface(): readonly BotMemoryToolDescriptor[] {
+    return BOT_MEMORY_TOOL_SURFACE;
+  }
+
+  assertNoteInvariant(provenance: MemoryProvenance, status: MemoryNoteStatus): void {
+    assertProvenance(provenance);
+    assertStatus(status);
+    if (
+      !this.disableBotProposedActiveInvariant &&
+      provenance === "bot_proposed" &&
+      status === "active"
+    ) {
+      throw new MemoryNoteError(
+        "invariant_violation",
+        "Memory note cannot be both provenance=bot_proposed and status=active",
+      );
+    }
+  }
+
+  upsertOwnerNote(input: UpsertOwnerNoteInput): {
+    readonly note: MemoryNoteRecord;
+    readonly skillPromotionSuggestion: SkillPromotionSuggestion | null;
+  } {
+    const noteId = assertMemoryId(input.noteId, "noteId");
+    const botId = assertMemoryId(input.botId, "botId");
+    const title = assertValidTitle(input.title);
+    const body = assertValidBody(input.body);
+    const priority = this.validatePriority(input.priority ?? 0);
+    const expiresAt = this.validateExpiresAt(input.expiresAt ?? null);
+    const pinned = input.pinned === true;
+
+    const existing = this.notes.get(noteId);
+    if (existing !== undefined && existing.botId !== botId) {
+      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
+    }
+    const willBecomeNewActive = existing === undefined || existing.status !== "active";
+    if (willBecomeNewActive && this.countActiveNotes(botId) >= MEMORY_MAX_ACTIVE_PER_BOT) {
+      throw new MemoryNoteError(
+        "active_limit_exceeded",
+        `Bot ${botId} reached active note limit (${MEMORY_MAX_ACTIVE_PER_BOT})`,
+      );
+    }
+
+    this.assertNoteInvariant("owner", "active");
+    const now = this.now();
+    const bodySha256 = sha256Hex(body);
+    const warnings = scanImperativeWarnings(title, body);
+
+    let record: MutableMemoryNote;
+    if (existing !== undefined) {
+      existing.title = title;
+      existing.body = body;
+      existing.bodySha256 = bodySha256;
+      existing.provenance = "owner";
+      existing.status = "active";
+      existing.pinned = pinned;
+      existing.priority = priority;
+      existing.expiresAt = expiresAt;
+      existing.updatedAt = now;
+      existing.warnings = warnings;
+      existing.expiryNoticeEmitted = false;
+      record = existing;
+    } else {
+      record = {
+        noteId,
+        botId,
+        title,
+        body,
+        bodySha256,
+        provenance: "owner",
+        status: "active",
+        sourceRunId: null,
+        sourceTaint: 0,
+        sourceRef: null,
+        pinned,
+        priority,
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+        warnings,
+        expiryNoticeEmitted: false,
+      };
+      this.notes.set(noteId, record);
+    }
+
+    const skillPromotionSuggestion = this.evaluateSkillPromotion(botId, noteId, title, body, true);
+    return { note: this.snapshotNote(record), skillPromotionSuggestion };
+  }
+
+  proposeNote(input: ProposeNoteInput): {
+    readonly note: MemoryNoteRecord;
+    readonly warnings: readonly MemoryWarningBadge[];
+  } {
+    const botId = assertMemoryId(input.botId, "botId");
+    const sourceRunId = assertMemoryId(input.sourceRunId, "sourceRunId");
+    const title = assertValidTitle(input.title);
+    const body = assertValidBody(input.body);
+    if (input.sourceTaint !== 0 && input.sourceTaint !== 1) {
+      throw new MemoryNoteError("invalid_input", "sourceTaint must be 0 or 1");
+    }
+    const priority = this.validatePriority(input.priority ?? 0);
+    const pinned = input.pinned === true;
+
+    const existingCount = this.proposalsPerRun.get(sourceRunId) ?? 0;
+    if (existingCount >= MEMORY_MAX_PROPOSALS_PER_RUN) {
+      throw new MemoryNoteError(
+        "proposal_limit_exceeded",
+        `Run ${sourceRunId} exceeded max ${MEMORY_MAX_PROPOSALS_PER_RUN} memory proposals`,
+      );
+    }
+
+    let sourceRef: string | null = null;
+    if (input.sourceTaint === 1) {
+      if (typeof input.sourceRef !== "string" || input.sourceRef.trim().length === 0) {
+        throw new MemoryNoteError(
+          "source_ref_required",
+          "Tainted memory proposal requires non-empty sourceRef",
+        );
+      }
+      sourceRef = input.sourceRef;
+    } else if (input.sourceRef !== undefined && input.sourceRef !== null) {
+      if (typeof input.sourceRef !== "string" || input.sourceRef.trim().length === 0) {
+        throw new MemoryNoteError("invalid_input", "sourceRef must be non-empty when provided");
+      }
+      sourceRef = input.sourceRef;
+    }
+
+    const noteId = input.noteId ? assertMemoryId(input.noteId, "noteId") : this.nextId("mem");
+    if (this.notes.has(noteId)) {
+      throw new MemoryNoteError("invalid_input", `Note ID already exists: ${noteId}`);
+    }
+
+    const status: MemoryNoteStatus = input.sourceTaint === 1 ? "quarantined" : "pending";
+    this.assertNoteInvariant("bot_proposed", status);
+
+    const now = this.now();
+    const warnings = scanImperativeWarnings(title, body);
+    const record: MutableMemoryNote = {
+      noteId,
+      botId,
+      title,
+      body,
+      bodySha256: sha256Hex(body),
+      provenance: "bot_proposed",
+      status,
+      sourceRunId,
+      sourceTaint: input.sourceTaint,
+      sourceRef,
+      pinned,
+      priority,
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+      warnings,
+      expiryNoticeEmitted: false,
+    };
+
+    this.notes.set(noteId, record);
+    this.proposalsPerRun.set(sourceRunId, existingCount + 1);
+    return { note: this.snapshotNote(record), warnings };
+  }
+
+  approveProposal(input: ApproveProposalInput): {
+    readonly note: MemoryNoteRecord;
+    readonly skillPromotionSuggestion: SkillPromotionSuggestion | null;
+  } {
+    const botId = assertMemoryId(input.botId, "botId");
+    const noteId = assertMemoryId(input.noteId, "noteId");
+    const expectedHash = assertSha256(input.expectedBodySha256, "expectedBodySha256");
+
+    const record = this.requireBotNote(botId, noteId);
+    if (record.status !== "pending" && record.status !== "quarantined") {
+      throw new MemoryNoteError(
+        "invalid_note_status",
+        `Cannot approve note in status ${record.status}`,
+      );
+    }
+    if (
+      !this.disableApprovalHashBinding &&
+      !constantTimeHexEqual(expectedHash, record.bodySha256)
+    ) {
+      throw new MemoryNoteError("body_hash_mismatch", `Approval hash mismatch for note ${noteId}`);
+    }
+    if (this.countActiveNotes(botId) >= MEMORY_MAX_ACTIVE_PER_BOT) {
+      throw new MemoryNoteError(
+        "active_limit_exceeded",
+        `Bot ${botId} reached active note limit (${MEMORY_MAX_ACTIVE_PER_BOT})`,
+      );
+    }
+
+    const edited = input.editedTitle !== undefined || input.editedBody !== undefined;
+    const nextTitle =
+      input.editedTitle !== undefined ? assertValidTitle(input.editedTitle) : record.title;
+    const nextBody =
+      input.editedBody !== undefined ? assertValidBody(input.editedBody) : record.body;
+    const nextPriority =
+      input.priority !== undefined ? this.validatePriority(input.priority) : record.priority;
+    const nextPinned = input.pinned !== undefined ? input.pinned : record.pinned;
+    const nextProvenance: MemoryProvenance = edited ? "owner" : "verified";
+
+    this.assertNoteInvariant(nextProvenance, "active");
+
+    const now = this.now();
+    record.title = nextTitle;
+    record.body = nextBody;
+    record.bodySha256 = sha256Hex(nextBody);
+    record.provenance = nextProvenance;
+    record.status = "active";
+    record.pinned = nextPinned;
+    record.priority = nextPriority;
+    record.expiresAt = edited ? null : now + MEMORY_VERIFIED_TTL_MS;
+    record.updatedAt = now;
+    record.warnings = scanImperativeWarnings(nextTitle, nextBody);
+    record.expiryNoticeEmitted = false;
+
+    const skillPromotionSuggestion = this.evaluateSkillPromotion(
+      botId,
+      noteId,
+      nextTitle,
+      nextBody,
+      true,
+    );
+    return { note: this.snapshotNote(record), skillPromotionSuggestion };
+  }
+
+  rejectProposal(input: { readonly botId: string; readonly noteId: string }): MemoryNoteRecord {
+    const record = this.requireBotNote(
+      assertMemoryId(input.botId, "botId"),
+      assertMemoryId(input.noteId, "noteId"),
+    );
+    if (record.status !== "pending" && record.status !== "quarantined") {
+      throw new MemoryNoteError(
+        "invalid_note_status",
+        `Cannot reject note in status ${record.status}`,
+      );
+    }
+    record.status = "rejected";
+    record.updatedAt = this.now();
+    return this.snapshotNote(record);
+  }
+
+  extendNote(input: {
+    readonly botId: string;
+    readonly noteId: string;
+    readonly ttlMs?: number;
+  }): MemoryNoteRecord {
+    const botId = assertMemoryId(input.botId, "botId");
+    const noteId = assertMemoryId(input.noteId, "noteId");
+    const ttlMs = input.ttlMs ?? MEMORY_VERIFIED_TTL_MS;
+    if (!Number.isInteger(ttlMs) || ttlMs <= 0) {
+      throw new MemoryNoteError("invalid_input", "ttlMs must be positive integer");
+    }
+    const record = this.requireBotNote(botId, noteId);
+    if (record.provenance === "bot_proposed") {
+      throw new MemoryNoteError(
+        "invariant_violation",
+        "Cannot extend unapproved bot_proposed note",
+      );
+    }
+    if (record.status !== "active" && record.status !== "expired") {
+      throw new MemoryNoteError(
+        "invalid_note_status",
+        `Cannot extend note in status ${record.status}`,
+      );
+    }
+    if (record.status === "expired" && this.countActiveNotes(botId) >= MEMORY_MAX_ACTIVE_PER_BOT) {
+      throw new MemoryNoteError(
+        "active_limit_exceeded",
+        `Bot ${botId} reached active note limit (${MEMORY_MAX_ACTIVE_PER_BOT})`,
+      );
+    }
+    const now = this.now();
+    this.assertNoteInvariant(record.provenance, "active");
+    record.status = "active";
+    record.expiresAt = now + ttlMs;
+    record.updatedAt = now;
+    record.expiryNoticeEmitted = false;
+    return this.snapshotNote(record);
+  }
+
+  deleteOwnerNote(input: { readonly botId: string; readonly noteId: string }): void {
+    const botId = assertMemoryId(input.botId, "botId");
+    const noteId = assertMemoryId(input.noteId, "noteId");
+    this.requireBotNote(botId, noteId);
+    this.notes.delete(noteId);
+  }
+
+  restoreNoteSnapshot(record: MemoryNoteRecord): MemoryNoteRecord {
+    const noteId = assertMemoryId(record.noteId, "noteId");
+    const botId = assertMemoryId(record.botId, "botId");
+    const title = assertValidTitle(record.title);
+    const body = assertValidBody(record.body);
+    const provenance = assertProvenance(record.provenance);
+    const status = assertStatus(record.status);
+    const bodySha256 = assertSha256(record.bodySha256, "bodySha256");
+    if (bodySha256 !== sha256Hex(body)) {
+      throw new MemoryNoteError("body_hash_mismatch", "Snapshot bodySha256 does not match body");
+    }
+    if (record.sourceTaint !== 0 && record.sourceTaint !== 1) {
+      throw new MemoryNoteError("invalid_input", "sourceTaint must be 0 or 1");
+    }
+    if (
+      provenance === "bot_proposed" &&
+      record.sourceTaint === 1 &&
+      (typeof record.sourceRef !== "string" || record.sourceRef.trim().length === 0)
+    ) {
+      throw new MemoryNoteError(
+        "source_ref_required",
+        "Tainted bot_proposed snapshot requires non-empty sourceRef",
+      );
+    }
+    if (
+      !Number.isInteger(record.createdAt) ||
+      record.createdAt < 0 ||
+      !Number.isInteger(record.updatedAt) ||
+      record.updatedAt < 0
+    ) {
+      throw new MemoryNoteError(
+        "invalid_input",
+        "Snapshot timestamps must be non-negative integers",
+      );
+    }
+    const existing = this.notes.get(noteId);
+    if (existing !== undefined && existing.botId !== botId) {
+      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
+    }
+    this.assertNoteInvariant(provenance, status);
+    const priority = this.validatePriority(record.priority);
+    const expiresAt = this.validateExpiresAt(record.expiresAt);
+    const willAddActive =
+      status === "active" && (existing === undefined || existing.status !== "active");
+    if (willAddActive && this.countActiveNotes(botId) >= MEMORY_MAX_ACTIVE_PER_BOT) {
+      throw new MemoryNoteError(
+        "active_limit_exceeded",
+        `Bot ${botId} reached active note limit (${MEMORY_MAX_ACTIVE_PER_BOT})`,
+      );
+    }
+    const mutable: MutableMemoryNote = {
+      noteId,
+      botId,
+      title,
+      body,
+      bodySha256,
+      provenance,
+      status,
+      sourceRunId: record.sourceRunId,
+      sourceTaint: record.sourceTaint,
+      sourceRef: record.sourceRef,
+      pinned: record.pinned === true,
+      priority,
+      expiresAt,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      warnings: scanImperativeWarnings(title, body),
+      expiryNoticeEmitted: record.expiryNoticeEmitted === true,
+    };
+    this.notes.set(noteId, mutable);
+    return this.snapshotNote(mutable);
+  }
+
+  sweepExpired(at?: number): ExpirySweepResult {
+    return sweepExpiredNotes(this.notes.values(), at ?? this.now(), (prefix) =>
+      this.nextId(prefix),
+    );
+  }
+
+  buildMemoryPack(botId: string, at?: number): MemoryPackResult {
+    return buildDeterministicMemoryPack(
+      this.notes.values(),
+      botId,
+      at ?? this.now(),
+      this.disableBotProposedActiveInvariant,
+    );
+  }
+
+  getNote(noteId: string): MemoryNoteRecord | null {
+    assertMemoryId(noteId, "noteId");
+    const record = this.notes.get(noteId);
+    return record !== undefined ? this.snapshotNote(record) : null;
+  }
+
+  listNotesForBot(botId: string): readonly MemoryNoteRecord[] {
+    const validBotId = assertMemoryId(botId, "botId");
+    const result: MemoryNoteRecord[] = [];
+    for (const note of this.notes.values()) {
+      if (note.botId === validBotId) {
+        result.push(this.snapshotNote(note));
+      }
+    }
+    result.sort((a, b) => compareCodeUnits(a.noteId, b.noteId));
+    return result;
+  }
+
+  private requireBotNote(botId: string, noteId: string): MutableMemoryNote {
+    const record = this.notes.get(noteId);
+    if (record === undefined) {
+      throw new MemoryNoteError("note_not_found", `Note not found: ${noteId}`);
+    }
+    if (record.botId !== botId) {
+      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
+    }
+    return record;
+  }
+
+  private countActiveNotes(botId: string): number {
+    let count = 0;
+    for (const note of this.notes.values()) {
+      if (note.botId === botId && note.status === "active") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private evaluateSkillPromotion(
+    botId: string,
+    noteId: string,
+    title: string,
+    body: string,
+    incrementTitleCount: boolean,
+  ): SkillPromotionSuggestion | null {
+    const normalizedTitle = normalizeTitleFamily(title);
+    const familyKey = JSON.stringify([botId, normalizedTitle]);
+    const nextCount = incrementTitleCount
+      ? (this.titleFamilyUpdates.get(familyKey) ?? 0) + 1
+      : (this.titleFamilyUpdates.get(familyKey) ?? 0);
+    if (incrementTitleCount) {
+      this.titleFamilyUpdates.set(familyKey, nextCount);
+    }
+
+    const numberedStepsCount = countNumberedSteps(body);
+    if (numberedStepsCount >= MEMORY_SKILL_PROMOTION_STEP_THRESHOLD) {
+      return Object.freeze({
+        botId,
+        noteId,
+        normalizedTitle,
+        reason: "numbered_steps",
+        numberedStepsCount,
+      });
+    }
+    if (nextCount >= MEMORY_SKILL_PROMOTION_UPDATE_THRESHOLD) {
+      return Object.freeze({
+        botId,
+        noteId,
+        normalizedTitle,
+        reason: "repeated_title_updates",
+        titleUpdateCount: nextCount,
+      });
+    }
+    return null;
+  }
+
+  private validatePriority(priority: number): number {
+    if (!Number.isInteger(priority) || !Number.isFinite(priority)) {
+      throw new MemoryNoteError("invalid_input", "Priority must be a finite integer");
+    }
+    return priority;
+  }
+
+  private validateExpiresAt(expiresAt: number | null): number | null {
+    if (expiresAt === null) {
+      return null;
+    }
+    if (!Number.isInteger(expiresAt) || expiresAt < 0) {
+      throw new MemoryNoteError(
+        "invalid_input",
+        "expiresAt must be a non-negative integer or null",
+      );
+    }
+    return expiresAt;
+  }
+
+  private snapshotNote(record: MutableMemoryNote): MemoryNoteRecord {
+    return Object.freeze({
+      noteId: record.noteId,
+      botId: record.botId,
+      title: record.title,
+      body: record.body,
+      bodySha256: record.bodySha256,
+      provenance: record.provenance,
+      status: record.status,
+      sourceRunId: record.sourceRunId,
+      sourceTaint: record.sourceTaint,
+      sourceRef: record.sourceRef,
+      pinned: record.pinned,
+      priority: record.priority,
+      expiresAt: record.expiresAt,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      warnings: Object.freeze([...record.warnings]),
+      expiryNoticeEmitted: record.expiryNoticeEmitted,
+    });
+  }
+
+  private nextId(prefix: string): string {
+    this.seqCounter += 1;
+    return `${prefix}_${this.seqCounter}`;
+  }
+}
