@@ -12,6 +12,7 @@ import {
   RetroProposalError,
   type RetroProposalProjection,
   type RetroRecommendationSeverity,
+  SAFE_LESSON_ID_RE,
   type SubtractLxSkillProposal,
 } from "./retro-proposal-types";
 
@@ -34,6 +35,7 @@ export {
   type RetroProposalKind,
   type RetroProposalProjection,
   type RetroRecommendationSeverity,
+  SAFE_LESSON_ID_RE,
   type SubtractLxSkillProposal,
 } from "./retro-proposal-types";
 
@@ -73,15 +75,22 @@ function compareAscii(left: string, right: string): number {
 }
 
 function sanitizeLine(raw: string): string {
-  return raw.replace(UNSAFE_TEXT_RE, " ").replace(/\s+/g, " ").trim();
+  return raw.replace(UNSAFE_TEXT_RE, "").replace(/\s+/g, " ").trim();
 }
 
-function slugifySegment(raw: string): string {
+function normalizeModelId(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = sanitizeLine(raw);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function slugifySegment(raw: string, maxLen: number): string {
   const slug = raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
+    .slice(0, maxLen)
+    .replace(/-+$/g, "");
   return slug || "general";
 }
 
@@ -141,9 +150,62 @@ export function parseAfRetroJson(rawJson: string): AfRetroReport {
   return validated.data;
 }
 
-function buildGateFirstProposal(projectId: string, rec: AfRetroRecommendation): GateFirstProposal {
-  const cleanCode = sanitizeLine(rec.code);
-  const cleanCategory = sanitizeLine(rec.category);
+function parseReportInput(input: string | AfRetroReport): AfRetroReport {
+  if (typeof input === "string") {
+    return parseAfRetroJson(input);
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(input);
+  } catch {
+    throw new RetroProposalError(
+      "invalid_retro_json",
+      "Retro report input is not JSON-serializable",
+    );
+  }
+  return parseAfRetroJson(serialized);
+}
+
+function validateAttachedLessons(
+  rawLessons: readonly AttachedLxLesson[] | undefined,
+): readonly AttachedLxLesson[] {
+  if (rawLessons === undefined) return [];
+  if (!Array.isArray(rawLessons)) {
+    throw new RetroProposalError("invalid_attached_lesson", "attachedLessons must be an array");
+  }
+  const validated: AttachedLxLesson[] = [];
+  for (const rawLesson of rawLessons) {
+    const parsed = AttachedLxLessonSchema.safeParse(rawLesson);
+    if (!parsed.success) {
+      throw new RetroProposalError(
+        "invalid_attached_lesson",
+        `Invalid attached lesson entry: ${parsed.error.issues[0]?.message ?? "validation failed"}`,
+      );
+    }
+    const cleanModel = normalizeModelId(parsed.data.attachedAtModel);
+    const cleanCategory = sanitizeLine(parsed.data.category).toLowerCase();
+    if (!cleanModel || !cleanCategory) {
+      throw new RetroProposalError(
+        "invalid_attached_lesson",
+        "Attached lesson requires printable attachedAtModel and category",
+      );
+    }
+    validated.push({
+      lessonId: parsed.data.lessonId,
+      attachedAtModel: cleanModel,
+      category: cleanCategory,
+      relatedCodes: parsed.data.relatedCodes.map((code) => sanitizeLine(code)),
+    });
+  }
+  return validated;
+}
+
+function buildGateFirstProposal(
+  projectId: string,
+  cleanCategory: string,
+  cleanCode: string,
+  rec: AfRetroRecommendation,
+): GateFirstProposal {
   const cleanEvidence = sanitizeLine(rec.evidence);
   const cleanAction = sanitizeLine(rec.action);
   const proposalId = `prop_${shortHash(`gate|${projectId}|${cleanCode}|${cleanEvidence}`)}`;
@@ -166,20 +228,26 @@ function buildGateFirstProposal(projectId: string, rec: AfRetroRecommendation): 
 
 function buildExperienceDraftProposal(
   projectId: string,
+  cleanCategory: string,
+  cleanCode: string,
   rec: AfRetroRecommendation,
   modelObserved: string | null,
   minSustainedDoneRuns: number,
 ): LxExperienceDraftProposal {
-  const cleanCode = sanitizeLine(rec.code);
-  const cleanCategory = sanitizeLine(rec.category);
   const cleanEvidence = sanitizeLine(rec.evidence);
   const cleanAction = sanitizeLine(rec.action);
   const idDigest = shortHash(`lx|${projectId}|${cleanCategory}|${cleanCode}`).slice(0, 8);
-  const lessonId = `lx-${slugifySegment(cleanCategory)}-${slugifySegment(cleanCode)}-${idDigest}`;
+  const lessonId = `lx-${slugifySegment(cleanCategory, 16)}-${slugifySegment(cleanCode, 32)}-${idDigest}`;
+  if (!SAFE_LESSON_ID_RE.test(lessonId)) {
+    throw new RetroProposalError(
+      "invalid_lesson_id",
+      `Generated lessonId failed validation: ${lessonId}`,
+    );
+  }
   const targetLessonPath = `.agent-flow/lessons/${lessonId}/EXPERIENCE.md`;
   const cue = `When working in ${projectId} on ${cleanCategory} flows matching ${cleanCode}`;
   const lesson = cleanAction;
-  const removeWhen = `Retire after a model upgrade achieves >= ${minSustainedDoneRuns} consecutive done runs with 0 verify failures, 0 review rework, and 0 ${cleanCode} signals`;
+  const removeWhen = `Retire after a verified model upgrade achieves >= ${minSustainedDoneRuns} consecutive done runs with 100% green verify, 0 review rework, and 0 ${cleanCode} signals`;
   const modelLabel = modelObserved ?? "unknown";
   const experienceMarkdown = [
     `# ${lessonId}`,
@@ -217,21 +285,65 @@ function buildExperienceDraftProposal(
 
 function isCleanPostUpgradeGreenStreak(
   report: AfRetroReport,
+  modelObserved: string,
+  verifiedRunModels: Readonly<Record<string, string | null>> | undefined,
   minSustainedDoneRuns: number,
 ): boolean {
   if (report.outcomes.done < minSustainedDoneRuns) return false;
-  if (report.outcomes.aborted > 0 || report.outcomes.task_failures > 0) return false;
   if (
+    report.outcomes.aborted > 0 ||
+    report.outcomes.active > 0 ||
+    report.outcomes.blocked_events > 0 ||
+    report.outcomes.task_failures > 0 ||
+    report.outcomes.provider_errors > 0
+  ) {
+    return false;
+  }
+  if (
+    report.verify.total === 0 ||
+    report.verify.green !== report.verify.total ||
     report.verify.failed > 0 ||
     report.verify.error > 0 ||
+    report.verify.unavailable > 0 ||
+    report.verify.incomplete > 0 ||
     report.verify.invalid > 0 ||
     report.verify.flaky > 0 ||
     report.verify.contract_broken > 0
   ) {
     return false;
   }
-  if (report.review.request_changes > 0 || report.review.rework_renders > 0) return false;
+  if (
+    report.review.request_changes > 0 ||
+    report.review.rework_renders > 0 ||
+    report.review.unavailable > 0 ||
+    report.review.ungrounded_findings > 0 ||
+    report.review.partial_or_failed_coverage > 0
+  ) {
+    return false;
+  }
   if (report.cost.model_drift_calls > 0) return false;
+
+  const targetModelLower = modelObserved.toLowerCase();
+  for (const run of report.runs) {
+    if (
+      run.status !== "done" ||
+      run.verify_total === 0 ||
+      run.verify_failed > 0 ||
+      run.verify_error > 0 ||
+      run.verify_unavailable > 0 ||
+      run.verify_incomplete > 0 ||
+      run.verify_invalid > 0 ||
+      run.verify_flaky > 0 ||
+      run.review_request_changes > 0 ||
+      run.rework_renders > 0
+    ) {
+      return false;
+    }
+    const runModel = normalizeModelId(run.model_observed ?? verifiedRunModels?.[run.run]);
+    if (!runModel || runModel.toLowerCase() !== targetModelLower) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -239,38 +351,38 @@ function buildSubtractionProposals(
   projectId: string,
   report: AfRetroReport,
   modelObserved: string | null,
+  verifiedRunModels: Readonly<Record<string, string | null>> | undefined,
   attachedLessons: readonly AttachedLxLesson[],
   minSustainedDoneRuns: number,
 ): readonly SubtractLxSkillProposal[] {
   if (!modelObserved || attachedLessons.length === 0) return [];
-  if (!isCleanPostUpgradeGreenStreak(report, minSustainedDoneRuns)) return [];
+  if (
+    !isCleanPostUpgradeGreenStreak(report, modelObserved, verifiedRunModels, minSustainedDoneRuns)
+  ) {
+    return [];
+  }
 
-  const activeCodes = new Set(report.recommendations.map((rec) => rec.code));
-  const activeCategories = new Set(report.recommendations.map((rec) => rec.category));
+  const activeCodes = new Set(report.recommendations.map((rec) => sanitizeLine(rec.code)));
+  const activeCategories = new Set(
+    report.recommendations.map((rec) => sanitizeLine(rec.category).toLowerCase()),
+  );
+  const currentModelLower = modelObserved.toLowerCase();
   const proposals: SubtractLxSkillProposal[] = [];
 
-  for (const rawLesson of attachedLessons) {
-    const parsedLesson = AttachedLxLessonSchema.safeParse(rawLesson);
-    if (!parsedLesson.success) {
-      throw new RetroProposalError(
-        "invalid_attached_lesson",
-        `Invalid attached lesson entry: ${parsedLesson.error.issues[0]?.message ?? "validation failed"}`,
-      );
-    }
-    const lesson = parsedLesson.data;
-    if (lesson.attachedAtModel === modelObserved) continue;
+  for (const lesson of attachedLessons) {
+    if (lesson.attachedAtModel.toLowerCase() === currentModelLower) continue;
     if (activeCategories.has(lesson.category)) continue;
     if (lesson.relatedCodes.some((code) => activeCodes.has(code))) continue;
 
-    const evidence = `Post-upgrade streak on ${modelObserved} (attached at ${lesson.attachedAtModel}): ${report.outcomes.done} done runs, 0 verify failures/flaky/broken contracts, 0 review rework, 0 drift`;
-    const proposalId = `prop_${shortHash(`subtract|${projectId}|${lesson.lessonId}|${modelObserved}`)}`;
+    const evidence = `Verified post-upgrade streak on ${modelObserved} (attached at ${lesson.attachedAtModel}): ${report.outcomes.done} done runs, ${report.verify.green}/${report.verify.total} green verify, 0 rework, 0 drift`;
+    const proposalId = `prop_${shortHash(`subtract|${projectId}|${lesson.lessonId}|${currentModelLower}`)}`;
     proposals.push(
       Object.freeze({
         proposalId,
         kind: "subtract_lx_skill",
         deviceClass: "B",
         severity: "low",
-        category: sanitizeLine(lesson.category),
+        category: lesson.category,
         lessonId: lesson.lessonId,
         attachedAtModel: lesson.attachedAtModel,
         currentModelObserved: modelObserved,
@@ -315,24 +427,32 @@ export function projectRetroProposals(
       "minSustainedDoneRunsForSubtraction must be a positive integer",
     );
   }
-  const modelObserved = ctx.modelObserved === null ? null : sanitizeLine(ctx.modelObserved) || null;
-
-  const report =
-    typeof input === "string" ? parseAfRetroJson(input) : parseAfRetroJson(JSON.stringify(input));
+  const attachedLessons = validateAttachedLessons(ctx.attachedLessons);
+  const modelObserved = normalizeModelId(ctx.modelObserved);
+  const report = parseReportInput(input);
 
   const proposals: RetroInboxProposal[] = [];
   const seenRecommendationKeys = new Set<string>();
 
   for (const rec of report.recommendations) {
-    const dedupKey = `${rec.category}:${rec.code}`;
+    const cleanCategory = sanitizeLine(rec.category).toLowerCase();
+    const cleanCode = sanitizeLine(rec.code);
+    const dedupKey = `${cleanCategory}:${cleanCode}`;
     if (seenRecommendationKeys.has(dedupKey)) continue;
     seenRecommendationKeys.add(dedupKey);
 
-    if (GATE_FIRST_CATEGORIES.has(rec.category)) {
-      proposals.push(buildGateFirstProposal(projectId, rec));
+    if (GATE_FIRST_CATEGORIES.has(cleanCategory)) {
+      proposals.push(buildGateFirstProposal(projectId, cleanCategory, cleanCode, rec));
     }
     proposals.push(
-      buildExperienceDraftProposal(projectId, rec, modelObserved, minSustainedDoneRuns),
+      buildExperienceDraftProposal(
+        projectId,
+        cleanCategory,
+        cleanCode,
+        rec,
+        modelObserved,
+        minSustainedDoneRuns,
+      ),
     );
   }
 
@@ -341,7 +461,8 @@ export function projectRetroProposals(
       projectId,
       report,
       modelObserved,
-      ctx.attachedLessons ?? [],
+      ctx.verifiedRunModels,
+      attachedLessons,
       minSustainedDoneRuns,
     ),
   );

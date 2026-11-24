@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   type AfRetroReport,
+  AttachedLxLessonSchema,
   parseAfRetroJson,
   projectRetroProposals,
   RetroProposalError,
+  SAFE_LESSON_ID_RE,
 } from "../src/af/retro-proposals";
 
 function createBaseRetroReport(overrides: Partial<AfRetroReport> = {}): AfRetroReport {
@@ -121,8 +123,8 @@ function createBaseRetroReport(overrides: Partial<AfRetroReport> = {}): AfRetroR
       {
         code: "repeated_verify_failures",
         severity: "high",
-        category: "verify",
-        evidence: "2 failed verify runs across 4 total (top gates: unit (2))",
+        category: "verify\u200b",
+        evidence: "2 failed verify runs \u202Eacross 4 total (top gates: unit (2))",
         action: "Isolate the failing verify gate and add a fast targeted pre-check.",
       },
       {
@@ -138,8 +140,19 @@ function createBaseRetroReport(overrides: Partial<AfRetroReport> = {}): AfRetroR
 }
 
 describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2-B4)", () => {
-  it("projects Gate-First Class J notes before versioned lx- experience drafts outside .agent-flow/skills/ with deterministic byte-identical idempotency", () => {
-    const report = createBaseRetroReport();
+  it("projects Gate-First Class J notes before versioned lx- experience drafts outside .agent-flow/skills/, sanitizes bidi/zero-width chars, bounds lessonId length, and stays byte-identical", () => {
+    const report = createBaseRetroReport({
+      recommendations: [
+        ...createBaseRetroReport().recommendations,
+        {
+          code: "very_long_recommendation_code_exceeding_forty_characters_total",
+          severity: "low",
+          category: "very_long_category_name_exceeding_forty_chars",
+          evidence: "Long identifier test evidence",
+          action: "Check generated lessonId satisfies SAFE_LESSON_ID_RE",
+        },
+      ],
+    });
     const rawJson = JSON.stringify(report);
 
     const first = projectRetroProposals(rawJson, {
@@ -160,6 +173,7 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
       "lx_experience_draft",
       "lx_experience_draft",
       "lx_experience_draft",
+      "lx_experience_draft",
     ]);
 
     const gateNotes = first.proposals.filter((p) => p.kind === "gate_first_note");
@@ -167,6 +181,8 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
       "repeated_verify_failures",
       "high_review_rework",
     ]);
+    expect(gateNotes[0]?.evidence).not.toContain("\u202E");
+    expect(gateNotes[0]?.category).toBe("verify");
     for (const note of gateNotes) {
       expect(note.deviceClass).toBe("J");
       expect(note.requiresHumanApproval).toBe(true);
@@ -176,15 +192,23 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     }
 
     const drafts = first.proposals.filter((p) => p.kind === "lx_experience_draft");
-    expect(drafts).toHaveLength(3);
+    expect(drafts).toHaveLength(4);
     for (const draft of drafts) {
       expect(draft.deviceClass).toBe("B");
-      expect(draft.lessonId.startsWith("lx-")).toBe(true);
+      expect(SAFE_LESSON_ID_RE.test(draft.lessonId)).toBe(true);
+      expect(
+        AttachedLxLessonSchema.safeParse({
+          lessonId: draft.lessonId,
+          attachedAtModel: "claude-sonnet-4-6",
+          category: draft.category,
+          relatedCodes: [draft.recommendationCode],
+        }).success,
+      ).toBe(true);
       expect(draft.targetLessonPath).toBe(`.agent-flow/lessons/${draft.lessonId}/EXPERIENCE.md`);
       expect(draft.targetLessonPath.includes(".agent-flow/skills/")).toBe(false);
       expect(draft.cue.length).toBeGreaterThan(0);
       expect(draft.lesson.length).toBeGreaterThan(0);
-      expect(draft.evidence.length).toBeGreaterThan(0);
+      expect(draft.evidence).not.toContain("\u202E");
       expect(draft.removeWhen.length).toBeGreaterThan(0);
       expect(draft.modelObserved).toBe("claude-sonnet-4-6");
       expect(draft.modelObservedUnknown).toBe(false);
@@ -197,12 +221,16 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     expect(() => {
       (first.proposals as unknown as { push: (x: unknown) => void }).push({});
     }).toThrowError(TypeError);
+    expect(() => {
+      (first.proposals[0] as unknown as { category: string }).category = "tampered";
+    }).toThrowError(TypeError);
   });
 
-  it("emits trailing-edge SUBTRACT proposals only on clean sustained post-upgrade green streaks with zero failures, zero rework, and zero model drift", () => {
+  it("emits SUBTRACT proposals only with per-run model proof, 100% green verify, zero unavailable/incomplete/rework/drift, normalized model comparison, and no active matching recommendation", () => {
     const cleanRuns = Array.from({ length: 5 }, (_, idx) => ({
       run: `0194a000-0000-7000-8000-00000000010${idx}`,
       composition: "default@1",
+      model_observed: "claude-opus-5-5",
       status: "done" as const,
       verify_total: 1,
       verify_failed: 0,
@@ -263,13 +291,13 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     const attachedLessons = [
       {
         lessonId: "lx-verify-unit-precheck",
-        attachedAtModel: "claude-sonnet-4-5",
+        attachedAtModel: "claude-sonnet-4-5\u202E",
         category: "verify",
         relatedCodes: ["repeated_verify_failures"],
       },
       {
-        lessonId: "lx-review-same-model",
-        attachedAtModel: "claude-opus-5-5",
+        lessonId: "lx-review-same-model-case",
+        attachedAtModel: "Claude-Opus-5-5\u200b",
         category: "review",
         relatedCodes: ["high_review_rework"],
       },
@@ -287,75 +315,198 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     if (sub?.kind === "subtract_lx_skill") {
       expect(sub.lessonId).toBe("lx-verify-unit-precheck");
       expect(sub.attachedAtModel).toBe("claude-sonnet-4-5");
+      expect(sub.evidence).not.toContain("\u202E");
       expect(sub.currentModelObserved).toBe("claude-opus-5-5");
       expect(sub.suggestedHumanCommand).toBe("af skill detach lx-verify-unit-precheck");
       expect(sub.requiresHumanApproval).toBe(true);
       expect(sub.mutatesLedger).toBe(false);
     }
 
-    const unknownModel = projectRetroProposals(cleanReport, {
-      projectId: "proj-core",
-      modelObserved: null,
-      attachedLessons,
-    });
-    expect(unknownModel.proposals).toHaveLength(0);
-
-    const driftedReport = createBaseRetroReport({
+    const noPerRunModelReport = createBaseRetroReport({
       ...cleanReport,
-      cost: { ...cleanReport.cost, model_drift_calls: 1 },
+      runs: cleanRuns.map(({ model_observed: _omitted, ...rest }) => rest),
     });
-    const confounded = projectRetroProposals(driftedReport, {
+    expect(
+      projectRetroProposals(noPerRunModelReport, {
+        projectId: "proj-core",
+        modelObserved: "claude-opus-5-5",
+        attachedLessons,
+      }).proposals,
+    ).toHaveLength(0);
+
+    const verifiedViaContext = projectRetroProposals(noPerRunModelReport, {
       projectId: "proj-core",
       modelObserved: "claude-opus-5-5",
+      verifiedRunModels: Object.fromEntries(cleanRuns.map((r) => [r.run, "claude-opus-5-5"])),
       attachedLessons,
     });
-    expect(confounded.proposals).toHaveLength(0);
+    expect(verifiedViaContext.proposals).toHaveLength(1);
 
-    const flakyReport = createBaseRetroReport({
+    const mixedModelReport = createBaseRetroReport({
       ...cleanReport,
-      verify: { ...cleanReport.verify, flaky: 1 },
+      runs: cleanRuns.map((r, i) => (i === 0 ? { ...r, model_observed: "claude-sonnet-4-5" } : r)),
     });
-    const blockedByFlaky = projectRetroProposals(flakyReport, {
-      projectId: "proj-core",
-      modelObserved: "claude-opus-5-5",
-      attachedLessons,
+    expect(
+      projectRetroProposals(mixedModelReport, {
+        projectId: "proj-core",
+        modelObserved: "claude-opus-5-5",
+        attachedLessons,
+      }).proposals,
+    ).toHaveLength(0);
+
+    const blockingReports: readonly AfRetroReport[] = [
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, green: 0, unavailable: 5 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, green: 4, incomplete: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, green: 4, error: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, green: 4, invalid: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, contract_broken: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        verify: { ...cleanReport.verify, flaky: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        cost: { ...cleanReport.cost, model_drift_calls: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        review: { ...cleanReport.review, rework_renders: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        review: { ...cleanReport.review, unavailable: 1 },
+      }),
+      createBaseRetroReport({
+        ...cleanReport,
+        outcomes: { ...cleanReport.outcomes, done: 4, aborted: 1 },
+        runs: cleanRuns.map((r, i) => (i === 0 ? { ...r, status: "aborted" as const } : r)),
+      }),
+    ];
+
+    for (const blockedReport of blockingReports) {
+      expect(
+        projectRetroProposals(blockedReport, {
+          projectId: "proj-core",
+          modelObserved: "claude-opus-5-5",
+          attachedLessons,
+        }).proposals,
+      ).toHaveLength(0);
+    }
+
+    const blockedByActiveRec = createBaseRetroReport({
+      ...cleanReport,
+      recommendations: [
+        {
+          code: "repeated_verify_failures",
+          severity: "high",
+          category: "verify",
+          evidence: "Active verify warning",
+          action: "Keep verify lesson attached",
+        },
+      ],
     });
-    expect(blockedByFlaky.proposals).toHaveLength(0);
+    expect(
+      projectRetroProposals(blockedByActiveRec, {
+        projectId: "proj-core",
+        modelObserved: "claude-opus-5-5",
+        attachedLessons,
+      }).proposals.filter((p) => p.kind === "subtract_lx_skill"),
+    ).toHaveLength(0);
+
+    expect(
+      projectRetroProposals(cleanReport, {
+        projectId: "proj-core",
+        modelObserved: null,
+        attachedLessons,
+      }).proposals,
+    ).toHaveLength(0);
   });
 
-  it("fails closed on malformed retro JSON, wrong format, non-read-only reports, runs_analyzed mismatch, prototype pollution, and invalid context options", () => {
+  it("fails closed on malformed/oversized/null-byte/circular/incomplete retro JSON and validates attachedLessons even when modelObserved is null", () => {
     expect(() => parseAfRetroJson("")).toThrowError(RetroProposalError);
     expect(() => parseAfRetroJson("{not json")).toThrowError(
+      expect.objectContaining({ code: "invalid_retro_json" }),
+    );
+    expect(() => parseAfRetroJson(`{"a":"${"x".repeat(2 * 1024 * 1024 + 10)}"}`)).toThrowError(
+      expect.objectContaining({ code: "invalid_retro_json" }),
+    );
+    expect(() => parseAfRetroJson('{"format":"af-retro/1\0"}')).toThrowError(
       expect.objectContaining({ code: "invalid_retro_json" }),
     );
     expect(() =>
       parseAfRetroJson('{"format":"af-retro/1","__proto__":{"polluted":true}}'),
     ).toThrowError(expect.objectContaining({ code: "invalid_retro_json" }));
 
-    const wrongFormat = { ...createBaseRetroReport(), format: "af-retro/99" };
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() =>
+      projectRetroProposals(circular as unknown as AfRetroReport, {
+        projectId: "proj-core",
+        modelObserved: "claude-sonnet-4-6",
+      }),
+    ).toThrowError(expect.objectContaining({ code: "invalid_retro_json" }));
+
+    const base = createBaseRetroReport();
+    const { unavailable: _removedUnavailable, ...verifyWithoutUnavailable } = base.verify;
+    const missingVerifyField = { ...base, verify: verifyWithoutUnavailable };
+    expect(() => parseAfRetroJson(JSON.stringify(missingVerifyField))).toThrowError(
+      expect.objectContaining({ code: "invalid_retro_schema" }),
+    );
+
+    const wrongFormat = { ...base, format: "af-retro/99" };
     expect(() => parseAfRetroJson(JSON.stringify(wrongFormat))).toThrowError(
       expect.objectContaining({ code: "invalid_retro_schema" }),
     );
 
-    const nonReadOnly = { ...createBaseRetroReport(), read_only: false };
+    const nonReadOnly = { ...base, read_only: false };
     expect(() => parseAfRetroJson(JSON.stringify(nonReadOnly))).toThrowError(
       expect.objectContaining({ code: "invalid_retro_schema" }),
     );
 
-    const mismatchedCount = { ...createBaseRetroReport(), runs_analyzed: 99 };
+    const mismatchedCount = { ...base, runs_analyzed: 99 };
     expect(() => parseAfRetroJson(JSON.stringify(mismatchedCount))).toThrowError(
       expect.objectContaining({ code: "invalid_retro_schema" }),
     );
 
     expect(() =>
-      projectRetroProposals(createBaseRetroReport(), {
+      projectRetroProposals(base, {
+        projectId: "proj-core",
+        modelObserved: null,
+        attachedLessons: [
+          {
+            lessonId: "bad-prefix",
+            attachedAtModel: "m1",
+            category: "verify",
+            relatedCodes: ["repeated_verify_failures"],
+          },
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "invalid_attached_lesson" }));
+
+    expect(() =>
+      projectRetroProposals(base, {
         projectId: "../escape",
         modelObserved: "claude-sonnet-4-6",
       }),
     ).toThrowError(expect.objectContaining({ code: "invalid_project_id" }));
 
     expect(() =>
-      projectRetroProposals(createBaseRetroReport(), {
+      projectRetroProposals(base, {
         projectId: "proj-core",
         modelObserved: "claude-sonnet-4-6",
         minSustainedDoneRunsForSubtraction: 0,

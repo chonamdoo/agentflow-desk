@@ -25,7 +25,7 @@ export class RetroProposalError extends Error {
 
 const NonNegIntSchema = z.number().int().min(0);
 const FiniteNonNegNumberSchema = z.number().finite().min(0);
-const SAFE_LESSON_ID_RE = /^lx-[a-z0-9][a-z0-9-]{2,63}$/;
+export const SAFE_LESSON_ID_RE = /^lx-[a-z0-9][a-z0-9-]{2,63}$/;
 const SAFE_CODE_RE = /^[a-z0-9][a-z0-9_.-]{0,95}$/;
 
 export const AfRetroRecommendationSchema = z.object({
@@ -41,13 +41,14 @@ export type AfRetroRecommendation = z.infer<typeof AfRetroRecommendationSchema>;
 export const AfRetroRunSummarySchema = z.object({
   run: z.string().trim().min(1).max(128),
   composition: z.string().trim().min(1).max(256).nullable().optional(),
+  model_observed: z.string().trim().min(1).max(128).nullable().optional(),
   status: z.enum(["done", "aborted", "active"]),
   verify_total: NonNegIntSchema,
   verify_failed: NonNegIntSchema,
-  verify_error: NonNegIntSchema.optional().default(0),
-  verify_unavailable: NonNegIntSchema.optional().default(0),
-  verify_incomplete: NonNegIntSchema.optional().default(0),
-  verify_invalid: NonNegIntSchema.optional().default(0),
+  verify_error: NonNegIntSchema,
+  verify_unavailable: NonNegIntSchema,
+  verify_incomplete: NonNegIntSchema,
+  verify_invalid: NonNegIntSchema,
   verify_flaky: NonNegIntSchema,
   review_request_changes: NonNegIntSchema,
   rework_renders: NonNegIntSchema,
@@ -78,10 +79,10 @@ export const AfRetroReportSchema = z
       total: NonNegIntSchema,
       green: NonNegIntSchema,
       failed: NonNegIntSchema,
-      error: NonNegIntSchema.optional().default(0),
-      unavailable: NonNegIntSchema.optional().default(0),
-      incomplete: NonNegIntSchema.optional().default(0),
-      invalid: NonNegIntSchema.optional().default(0),
+      error: NonNegIntSchema,
+      unavailable: NonNegIntSchema,
+      incomplete: NonNegIntSchema,
+      invalid: NonNegIntSchema,
       flaky: NonNegIntSchema,
       contract_broken: NonNegIntSchema,
       test_first: NonNegIntSchema,
@@ -132,7 +133,17 @@ export const AfRetroReportSchema = z
   .refine((report) => report.runs_analyzed === report.runs.length, {
     message: "runs_analyzed must match runs.length",
     path: ["runs_analyzed"],
-  });
+  })
+  .refine(
+    (report) =>
+      report.outcomes.done === report.runs.filter((run) => run.status === "done").length &&
+      report.outcomes.aborted === report.runs.filter((run) => run.status === "aborted").length &&
+      report.outcomes.active === report.runs.filter((run) => run.status === "active").length,
+    {
+      message: "outcomes status counts must match runs[].status totals",
+      path: ["outcomes"],
+    },
+  );
 
 export type AfRetroReport = z.infer<typeof AfRetroReportSchema>;
 
@@ -148,6 +159,7 @@ export type AttachedLxLesson = z.infer<typeof AttachedLxLessonSchema>;
 export interface RetroProposalContext {
   readonly projectId: string;
   readonly modelObserved: string | null;
+  readonly verifiedRunModels?: Readonly<Record<string, string | null>>;
   readonly attachedLessons?: readonly AttachedLxLesson[];
   readonly minSustainedDoneRunsForSubtraction?: number;
 }
