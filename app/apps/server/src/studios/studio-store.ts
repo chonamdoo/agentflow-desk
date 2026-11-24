@@ -888,7 +888,10 @@ export class StudioStore {
     this.home = options.home;
     this.now = options.now ?? (() => new Date());
     this.maxCatalogBytes = options.maxCatalogBytes ?? MAX_CATALOG_BYTES;
-    this.maxBackupTotalBytes = options.maxBackupTotalBytes ?? MAX_BACKUP_TOTAL_BYTES;
+    this.maxBackupTotalBytes = Math.min(
+      Math.max(1, options.maxBackupTotalBytes ?? MAX_BACKUP_TOTAL_BYTES),
+      MAX_BACKUP_TOTAL_BYTES,
+    );
     this.fchmodFn = options.fsHooks?.fchmodSync ?? fchmodSync;
     this.writeAllFn = options.fsHooks?.writeAllSync ?? defaultWriteAllSync;
     this.fsyncFn = options.fsHooks?.fsyncSync ?? fsyncSync;

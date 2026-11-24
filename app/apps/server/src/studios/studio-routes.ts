@@ -1,4 +1,5 @@
 import { type Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { getRequestMobileSession } from "../network/ingress";
 import { errorResponse, jsonBody, queryOf } from "../routes/validate";
@@ -63,38 +64,7 @@ function contentDispositionAttachment(filename: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
-async function parseJsonObject(c: Context, maxBytes?: number): Promise<Record<string, unknown>> {
-  if (maxBytes !== undefined) {
-    const contentLengthHeader = c.req.header("content-length");
-    if (contentLengthHeader) {
-      const declared = Number(contentLengthHeader);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        throw new ServiceError(
-          413,
-          "payload_too_large",
-          `Request body exceeds maximum size of ${maxBytes} bytes`,
-        );
-      }
-    }
-    const text = await c.req.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new ServiceError(
-        413,
-        "payload_too_large",
-        `Request body exceeds maximum size of ${maxBytes} bytes`,
-      );
-    }
-    let raw: unknown;
-    try {
-      raw = JSON.parse(text);
-    } catch {
-      throw new ServiceError(400, "bad_request", "Invalid JSON body");
-    }
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new ServiceError(400, "bad_request", "Request body must be a JSON object");
-    }
-    return raw as Record<string, unknown>;
-  }
+async function parseJsonObject(c: Context): Promise<Record<string, unknown>> {
   let raw: unknown;
   try {
     raw = await c.req.json();
@@ -141,17 +111,28 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.use("*", async (c, next) => {
     const method = c.req.method.toUpperCase();
     const session = resolveMobileSession(c);
+    if (session && isHostAdminBackupPath(c.req.path)) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "Mobile sessions cannot access raw off-host studio backups.",
+          },
+        },
+        403,
+      );
+    }
     const isBotCommandDispatch = method === "POST" && isBotCommandPath(c.req.path);
     if (
       session?.scope === "mobile:readonly" &&
-      (isHostAdminBackupPath(c.req.path) ||
-        (!READONLY_SAFE_METHODS.has(method) && !isBotCommandDispatch))
+      !READONLY_SAFE_METHODS.has(method) &&
+      !isBotCommandDispatch
     ) {
       return c.json(
         {
           error: {
             code: "mobile_scope_denied",
-            message: "Read-only mobile session cannot mutate studios or access raw backups.",
+            message: "Read-only mobile session cannot mutate studios.",
           },
         },
         403,
@@ -219,9 +200,22 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     return c.json({ bundle });
   });
 
-  app.post("/backup/verify", async (c) => {
-    const maxBodyBytes = deps.maxBackupVerifyBodyBytes ?? DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES;
-    const raw = await parseJsonObject(c, maxBodyBytes);
+  const backupVerifyBodyLimit = bodyLimit({
+    maxSize: deps.maxBackupVerifyBodyBytes ?? DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES,
+    onError: (c) =>
+      c.json(
+        {
+          error: {
+            code: "payload_too_large",
+            message: `Request body exceeds maximum size of ${deps.maxBackupVerifyBodyBytes ?? DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES} bytes`,
+          },
+        },
+        413,
+      ),
+  });
+
+  app.post("/backup/verify", backupVerifyBodyLimit, async (c) => {
+    const raw = await parseJsonObject(c);
     const verification = deps.store.verifyBackupManifest(raw);
     return c.json({ verification }, verification.valid ? 200 : 422);
   });

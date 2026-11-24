@@ -1469,6 +1469,8 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
 
     const readonlyBackupGet = await app.request(makeReadonlyRequest("/backup/manifest"));
     expect(readonlyBackupGet.status).toBe(403);
+    const standardMobileBackupGet = await app.request(makeHumanStandardRequest("/backup/manifest"));
+    expect(standardMobileBackupGet.status).toBe(403);
     const readonlyBackupVerify = await app.request(
       makeReadonlyRequest("/backup/verify", {
         method: "POST",
@@ -1509,6 +1511,27 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       body: JSON.stringify({ pad: "x".repeat(300 * 1024) }),
     });
     expect(oversizedVerifyRes.status).toBe(413);
+
+    const chunkPayload = new Uint8Array(64 * 1024).fill(0x61);
+    let sentChunks = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sentChunks >= 6) {
+          controller.close();
+          return;
+        }
+        sentChunks += 1;
+        controller.enqueue(chunkPayload);
+      },
+    });
+    const chunkedVerifyReq = new Request(`${LOCAL_ORIGIN}/backup/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedStream,
+      duplex: "half",
+    } as RequestInit);
+    const chunkedVerifyRes = await app.request(chunkedVerifyReq);
+    expect(chunkedVerifyRes.status).toBe(413);
 
     const scopedRes = await app.request("/backup/manifest?studioId=tpl-shorts-sketch");
     expect(scopedRes.status).toBe(200);
