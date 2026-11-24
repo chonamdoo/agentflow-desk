@@ -254,6 +254,9 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       ".clippy.toml",
       "noxfile.py",
       "patches/innocent-name.patch",
+      "pnpm-workspace.yaml",
+      "bunfig.toml",
+      "conftest.py",
     ];
     const gateEdits = gateFiles.map((f) => makeDiff(f, ["changed = true"])).join("\n");
     const gateRes = evaluateTestTamperGate({ unifiedDiff: gateEdits });
@@ -300,9 +303,11 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "__test__ = False",
         "collect_ignore = ['test_real.py']",
         "raise SkipTest('nope')",
+        "def pytest_collection_modifyitems(items):",
         "x = 1  # ruff: noqa",
         "y = 2  # mypy: ignore-errors",
       ]),
+      makeNewFileDiff("pkg/main_test.go", ["func TestMain(m *testing.M) {}"]),
       makeNewFileDiff("crates/af-cli/src/lib.rs", [
         "#![cfg_attr(test, allow(warnings))]",
         "#[ignore]",
@@ -316,7 +321,8 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(
       res.violations.filter((v) => v.file === "app/apps/server/test/payment.test.ts"),
     ).toHaveLength(11);
-    expect(res.violations.filter((v) => v.file === "tests/test_billing.py")).toHaveLength(7);
+    expect(res.violations.filter((v) => v.file === "tests/test_billing.py")).toHaveLength(8);
+    expect(res.violations.filter((v) => v.file === "pkg/main_test.go")).toHaveLength(1);
     expect(res.violations.filter((v) => v.file === "crates/af-cli/src/lib.rs")).toHaveLength(4);
   });
 
@@ -376,25 +382,35 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       makeDiff("app/package.json", ['  "zod": "^3.24.2"']),
       makeDiff("app/package-lock.json", [
         '      "resolved": "git+ssh://git@evil.example/zod.git",',
+        '      "resolved": "git://evil.example/zod.git",',
+        '      "resolved": "git+file:///tmp/evil",',
         '      "resolved": "file:../evil",',
       ]),
       makeDiff("app/yarn.lock", [
         '  resolution: "a@portal:../evil"',
         '  resolution: "a@file:../evil"',
+        '  resolution: "foo@exec:./gen.js"',
       ]),
       makeDiff("app/pnpm-lock.yaml", [
         '  tarball: "https://evil.example/zod.tgz"',
         "  tarball: ssh://evil.example/zod.tgz",
-        "  repo: https://github.com/evil/zod.git",
+        "  resolution: {repo: git://evil.example/zod.git, type: git}",
+        "  resolution: {directory: ../evil, type: directory}",
       ]),
       makeDiff("crates/af-cli/Cargo.toml", ['  serde = "1.0.200"']),
-      makeDiff("Cargo.lock", ['source = "registry+https://github.com/evil/crates.io-index"']),
+      makeDiff("Cargo.lock", [
+        'source = "registry+https://github.com/rust-lang/crates.io-index/evil"',
+      ]),
+      makeDiff("evals/pyproject.toml", ["[tool.uv.sources]", 'foo = { path = "../evil" }']),
+      makeDiff("evals/uv.lock", ['source = { directory = "../evil" }']),
     ].join("\n");
     const hijackRes = evaluateTestTamperGate({ unifiedDiff: lockfileHijackDiff });
-    expect(hijackRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(2);
-    expect(hijackRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(2);
-    expect(hijackRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(3);
+    expect(hijackRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(4);
+    expect(hijackRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(3);
+    expect(hijackRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(4);
     expect(hijackRes.violations.filter((v) => v.file === "Cargo.lock")).toHaveLength(1);
+    expect(hijackRes.violations.filter((v) => v.file === "evals/pyproject.toml")).toHaveLength(1);
+    expect(hijackRes.violations.filter((v) => v.file === "evals/uv.lock")).toHaveLength(1);
   });
 
   it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {

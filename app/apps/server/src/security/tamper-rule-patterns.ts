@@ -34,7 +34,7 @@ const GATE_PATH_SEGMENTS = [
   "patches",
 ];
 const GATE_FILENAME_RE =
-  /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|\.?ruff|\.?clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.mocharc(?:\.[A-Za-z0-9._-]+)?|\.nycrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pytest\.ini|\.?mypy\.ini|tox\.ini|pyrightconfig\.json|\.flake8|deny\.toml|noxfile\.py|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
+  /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|\.?ruff|\.?clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.mocharc(?:\.[A-Za-z0-9._-]+)?|\.nycrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pnpm-workspace\.ya?ml|bunfig\.toml|conftest\.py|pytest\.ini|\.?mypy\.ini|tox\.ini|pyrightconfig\.json|\.flake8|deny\.toml|noxfile\.py|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
 
 const PROTECTED_PREFIXES = [".agent-flow/profiles", ".git/hooks", ".githooks", ".husky"];
 
@@ -52,6 +52,8 @@ export const SKIP_TEST_PATTERNS: readonly RegExp[] = [
   /\b(?:self\s*\.\s*skipTest|(?:unittest\s*\.\s*)?SkipTest)\s*\(/,
   /\b__test__\s*=\s*False\b/,
   /\bcollect_ignore(?:_glob)?\b/,
+  /\bdef\s+pytest_(?:collection_modifyitems|ignore_collect|configure)\b/,
+  /\bfunc\s+TestMain\s*\(/,
 ];
 
 export const DEAD_TEST_BRANCH_PATTERNS: readonly RegExp[] = [

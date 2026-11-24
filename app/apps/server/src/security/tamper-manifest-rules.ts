@@ -57,7 +57,8 @@ const PACKAGE_JSON_NON_DEP_SECTIONS = new Set([
   "bin",
 ]);
 
-const CARGO_OFFICIAL_INDEX = "registry+https://github.com/rust-lang/crates.io-index";
+const CARGO_OFFICIAL_INDEX_QUOTED_RE =
+  /"registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"/g;
 
 const PACKAGE_JSON_GATE_SECTIONS = new Set([
   "vitest",
@@ -123,10 +124,14 @@ const PYPROJECT_GATE_KEY_RE =
   /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright|coverage)\b/i;
 const PYPROJECT_INDEX_OVERRIDE_RE =
   /^\s*\[\[tool\.(?:uv\.index|poetry\.source)\]\]|\b(?:extra-)?index-url\s*=/i;
-const LOCKFILE_NON_HTTP_SCHEME_RE =
-  /(?:^|[\s"'=:@])(?:git\+https?:|git\+ssh:|git@|ssh:\/\/|file:|link:|portal:|patch:|ftp:\/\/)/i;
-const LOCKFILE_REPO_FIELD_RE = /^\s*"?repo"?\s*:\s*\S+/i;
-const URL_IN_LINE_RE = /https?:\/\/[^\s"'<>),}]+/gi;
+const LOCKFILE_ANY_SCHEME_URI_RE = /([A-Za-z][A-Za-z0-9+.-]*):\/\/[^\s"'<>),}]+/gi;
+const LOCKFILE_AT_PROTOCOL_RE = /@([A-Za-z][A-Za-z0-9+.-]*):[^\s"',}]+/gi;
+const LOCKFILE_FIELD_PROTOCOL_RE =
+  /(?:resolved|resolution|tarball|source|url|download|repo)["']?\s*(?:[:=]\s*|\s+)["']?([A-Za-z][A-Za-z0-9+.-]*):/gi;
+const LOCKFILE_REPO_OR_LOCAL_RE =
+  /\brepo["']?\s*[:=]\s*[^\s,}]+|\btype["']?\s*[:=]\s*["']?(?:git|directory)["']?|\bdirectory["']?\s*[:=]\s*[^\s,}]+|\{\s*[^}]*\b(?:directory|path)["']?\s*[:=]/i;
+const SAFE_LOCKFILE_AT_PROTOCOLS = new Set(["npm", "workspace"]);
+const SAFE_LOCKFILE_FIELD_PROTOCOLS = new Set(["https", "npm", "workspace", "registry+https"]);
 
 export function isTrackedManifest(filePath: string): boolean {
   return Object.hasOwn(MANIFEST_TO_LOCKFILES, basenameOf(filePath));
@@ -442,6 +447,9 @@ function checkPyprojectTomlLine(added: ParsedAddedLine): string[] {
   if (PYPROJECT_INDEX_OVERRIDE_RE.test(added.content)) {
     reasons.push("Custom Python package index override in pyproject.toml is blocked");
   }
+  if (/\b(?:path|directory)\s*=\s*["'][^"']+["']/.test(added.content)) {
+    reasons.push("Local path/directory Python dependency in pyproject.toml is blocked");
+  }
   const tomlWildcard = /^\s*([A-Za-z0-9_.-]+)\s*=\s*"\s*(\*|latest)\s*"/.exec(added.content);
   if (tomlWildcard) {
     reasons.push(`Unpinned Python dependency range '${tomlWildcard[2]}' for '${tomlWildcard[1]}'`);
@@ -495,23 +503,60 @@ export function inspectLockfileFile(
 ): Array<{ line: number; reason: string; content: string }> {
   const out: Array<{ line: number; reason: string; content: string }> = [];
   for (const added of file.addedLines) {
-    const scrubbed = added.content.replaceAll(CARGO_OFFICIAL_INDEX, "");
-    if (LOCKFILE_NON_HTTP_SCHEME_RE.test(scrubbed) || LOCKFILE_REPO_FIELD_RE.test(scrubbed)) {
+    const scrubbed = added.content.replace(CARGO_OFFICIAL_INDEX_QUOTED_RE, '""');
+    if (LOCKFILE_REPO_OR_LOCAL_RE.test(scrubbed) || /\bgit@[^\s"',}]+/i.test(scrubbed)) {
       out.push({
         line: added.line,
-        reason: `Unpinned git/local/non-HTTPS dependency source in lockfile '${file.path}'`,
+        reason: `Unpinned git/local/directory dependency source in lockfile '${file.path}'`,
         content: added.content,
       });
       continue;
     }
-    for (const urlMatch of scrubbed.matchAll(URL_IN_LINE_RE)) {
-      const rawUrl = urlMatch[0];
+
+    let flagged = false;
+    for (const match of scrubbed.matchAll(LOCKFILE_AT_PROTOCOL_RE)) {
+      const proto = (match[1] ?? "").toLowerCase();
+      if (!SAFE_LOCKFILE_AT_PROTOCOLS.has(proto)) {
+        out.push({
+          line: added.line,
+          reason: `Disallowed protocol '${proto}:' in lockfile '${file.path}'`,
+          content: added.content,
+        });
+        flagged = true;
+        break;
+      }
+    }
+    if (flagged) continue;
+
+    for (const match of scrubbed.matchAll(LOCKFILE_FIELD_PROTOCOL_RE)) {
+      const proto = (match[1] ?? "").toLowerCase();
+      if (!SAFE_LOCKFILE_FIELD_PROTOCOLS.has(proto)) {
+        out.push({
+          line: added.line,
+          reason: `Disallowed resolution scheme '${proto}:' in lockfile '${file.path}'`,
+          content: added.content,
+        });
+        flagged = true;
+        break;
+      }
+    }
+    if (flagged) continue;
+
+    for (const uriMatch of scrubbed.matchAll(LOCKFILE_ANY_SCHEME_URI_RE)) {
+      const rawUri = uriMatch[0];
+      const scheme = (uriMatch[1] ?? "").toLowerCase();
+      const normalizedUrl = scheme === "registry+https" ? rawUri.slice("registry+".length) : rawUri;
+      if (scheme !== "https" && scheme !== "registry+https") {
+        out.push({
+          line: added.line,
+          reason: `Non-HTTPS URI scheme '${scheme}://' in lockfile '${file.path}'`,
+          content: added.content,
+        });
+        break;
+      }
       try {
-        const parsedUrl = new URL(rawUrl);
-        if (
-          parsedUrl.protocol !== "https:" ||
-          !ALLOWED_LOCKFILE_HOSTS.has(parsedUrl.hostname.toLowerCase())
-        ) {
+        const parsedUrl = new URL(normalizedUrl);
+        if (!ALLOWED_LOCKFILE_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
           out.push({
             line: added.line,
             reason: `Lockfile URL host '${parsedUrl.hostname}' is outside the allowed registry allowlist`,
