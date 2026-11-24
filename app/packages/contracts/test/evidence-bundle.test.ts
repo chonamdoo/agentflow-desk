@@ -2,15 +2,16 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   ALLOWED_EVIDENCE_MIME_TYPES,
+  assertEvidenceNeverGrantsCompletion,
   canonicalizeEvidenceBundle,
   EVIDENCE_BUNDLE_SCHEMA_VERSION,
   EvidenceBundle,
   type EvidenceItem,
-  evaluateCompletionWithEvidence,
   fingerprintEvidenceBundle,
   isSafeRelativeEvidencePath,
   MAX_EVIDENCE_BYTES_PER_ITEM,
   MAX_EVIDENCE_ITEMS,
+  MAX_EVIDENCE_LABELS,
   MAX_EVIDENCE_TOTAL_BYTES,
   serializeCanonicalEvidenceBundle,
 } from "../src/evidence-bundle";
@@ -98,14 +99,19 @@ function makeBundle(patch: Partial<EvidenceBundle> = {}): EvidenceBundle {
 }
 
 describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
-  it("parses all five multimodal evidence sources and computes a deterministic SHA-256 fingerprint matching node:crypto", () => {
+  it("parses all five multimodal evidence sources, normalizes timestamps and tie-breaker ordering, and matches node:crypto SHA-256", () => {
     const bundleA = makeBundle({
+      createdAt: "2026-11-24T10:05:00Z",
       labels: ["release-check", "qa"],
       items: makeAllModalitiesItems().reverse(),
     });
     const bundleB = makeBundle({
+      createdAt: "2026-11-24T10:05:00.000Z",
       labels: ["qa", "release-check"],
-      items: makeAllModalitiesItems(),
+      items: makeAllModalitiesItems().map((item) => ({
+        ...item,
+        capturedAt: item.capturedAt.replace("Z", ".000Z"),
+      })),
     });
 
     expect(EvidenceBundle.parse(bundleA).items).toHaveLength(5);
@@ -135,6 +141,21 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
     const nodeSha256 = createHash("sha256").update(serializedA, "utf8").digest("hex");
     expect(fpA).toBe(nodeSha256);
 
+    const baseItem = makeAllModalitiesItems()[0];
+    if (!baseItem) throw new Error("expected base item");
+    const sameSourceCanon = canonicalizeEvidenceBundle(
+      makeBundle({
+        items: [
+          { ...baseItem, id: "gate-b", relativePath: "verify/z.log" },
+          { ...baseItem, id: "gate-a", relativePath: "verify/a.log" },
+        ],
+      }),
+    );
+    expect(sameSourceCanon.items.map((item) => item.relativePath)).toEqual([
+      "verify/a.log",
+      "verify/z.log",
+    ]);
+
     const modified = makeBundle({
       items: makeAllModalitiesItems().map((item, idx) =>
         idx === 0 ? { ...item, sizeBytes: item.sizeBytes + 1 } : item,
@@ -143,7 +164,7 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
     expect(fingerprintEvidenceBundle(modified)).not.toBe(fpA);
   });
 
-  it("rejects forbidden MIME types (SVG/HTML/JS), mismatched extensions, and invalid source/kind pairs", () => {
+  it("rejects forbidden MIME types (SVG/HTML/JS), mismatched extensions, source/kind mismatches, and kind/MIME mismatches", () => {
     const baseItem = makeAllModalitiesItems()[0];
     if (!baseItem) throw new Error("expected base item");
 
@@ -162,44 +183,83 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       expect(parsed.success, `MIME ${badMime} must be rejected`).toBe(false);
     }
 
-    const svgWithPngMime = EvidenceBundle.safeParse(
-      makeBundle({
-        items: [
-          {
-            ...baseItem,
-            source: "mobile_mcp_maestro",
-            kind: "mobile_screenshot",
-            relativePath: "mobile/evil.svg",
-            mimeType: "image/png",
-          },
-        ],
-      }),
-    );
-    expect(svgWithPngMime.success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [
+            {
+              ...baseItem,
+              source: "mobile_mcp_maestro",
+              kind: "mobile_screenshot",
+              relativePath: "mobile/evil.svg",
+              mimeType: "image/png",
+            },
+          ],
+        }),
+      ).success,
+    ).toBe(false);
 
-    const htmlWithPlainMime = EvidenceBundle.safeParse(
-      makeBundle({
-        items: [{ ...baseItem, relativePath: "verify/report.html", mimeType: "text/plain" }],
-      }),
-    );
-    expect(htmlWithPlainMime.success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, relativePath: "verify/report.html", mimeType: "text/plain" }],
+        }),
+      ).success,
+    ).toBe(false);
 
-    const mismatchedSourceKind = EvidenceBundle.safeParse(
-      makeBundle({
-        items: [{ ...baseItem, source: "af_verify_gate", kind: "web_video" }],
-      }),
-    );
-    expect(mismatchedSourceKind.success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, source: "af_verify_gate", kind: "web_video" }],
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [
+            {
+              ...baseItem,
+              source: "playwright_web",
+              kind: "web_video",
+              relativePath: "web/fake-video.json",
+              mimeType: "application/json",
+            },
+          ],
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [
+            {
+              ...baseItem,
+              source: "mobile_mcp_maestro",
+              kind: "mobile_screenshot",
+              relativePath: "mobile/wrong.webm",
+              mimeType: "video/webm",
+            },
+          ],
+        }),
+      ).success,
+    ).toBe(false);
   });
 
-  it("rejects path traversal, absolute paths, .agent-flow/.git segments, control/BiDi chars, invalid sha256, and invalid dates", () => {
+  it("rejects path traversal, absolute/Windows/ADS/reserved paths, trailing-dot/space/HFS+/.agent-flow/.git bypasses, control/BiDi/zero-width chars, invalid sha256, and invalid dates", () => {
     const baseItem = makeAllModalitiesItems()[0];
     if (!baseItem) throw new Error("expected base item");
+
+    const overlongPath = `${"a".repeat(253)}.log`;
+    expect(overlongPath.length).toBeGreaterThan(256);
 
     for (const unsafePath of [
       "../secret.log",
       "verify/../../etc/passwd.log",
       "/etc/passwd.log",
+      "C:/Windows/win.log",
       "C:\\Windows\\win.log",
       "verify\\nested.log",
       "./verify/unit.log",
@@ -207,10 +267,25 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       "verify/unit.log/",
       ".agent-flow/runs/r1/ledger.json",
       "sub/.Agent-Flow/ledger.json",
+      ".agent-flow./ledger.json",
       ".git/config.log",
+      ".git./config.log",
+      ".git /config.log",
+      ".g\u200cit/config.log",
+      "verify/a:b.log",
+      "CON.log",
+      "verify/NUL.txt",
+      "verify/com1.log",
       "verify/unit\u0000.log",
+      "verify/unit\u0085.log",
+      "verify/unit\u061c.log",
+      "verify/unit\u200b.log",
+      "verify/unit\u2028.log",
       "verify/unit\u202e.log",
+      "verify/unit\u2066.log",
+      "verify/unit\ufeff.log",
       " verify/unit.log",
+      overlongPath,
     ]) {
       expect(isSafeRelativeEvidencePath(unsafePath), `path ${unsafePath}`).toBe(false);
       const parsed = EvidenceBundle.safeParse(
@@ -224,7 +299,7 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       "a".repeat(63),
       "a".repeat(65),
       `${"a".repeat(63)}g`,
-      "sha256:" + "a".repeat(64),
+      `sha256:${"a".repeat(64)}`,
     ]) {
       const parsed = EvidenceBundle.safeParse(
         makeBundle({ items: [{ ...baseItem, sha256: badSha }] }),
@@ -232,16 +307,30 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       expect(parsed.success, `sha256 ${badSha}`).toBe(false);
     }
 
-    const badDate = EvidenceBundle.safeParse(makeBundle({ createdAt: "2026-02-31T10:00:00Z" }));
-    expect(badDate.success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ createdAt: "2026-02-31T10:00:00Z" })).success,
+    ).toBe(false);
 
-    const bidiCaption = EvidenceBundle.safeParse(
-      makeBundle({ items: [{ ...baseItem, caption: "ok \u202e spoofed" }] }),
-    );
-    expect(bidiCaption.success).toBe(false);
+    for (const badCaption of [
+      " untrimmed",
+      "untrimmed ",
+      "ok \u0085 c1",
+      "ok \u061c alm",
+      "ok \u200b zwsp",
+      "ok \u2028 lsep",
+      "ok \u202e spoofed",
+      "ok \u2066 isolate",
+      "ok \ufeff bom",
+    ]) {
+      expect(
+        EvidenceBundle.safeParse(makeBundle({ items: [{ ...baseItem, caption: badCaption }] }))
+          .success,
+        `caption ${JSON.stringify(badCaption)}`,
+      ).toBe(false);
+    }
   });
 
-  it("enforces bounded item counts, size caps, uniqueness, studioId/runId requirement, and strict extra-field rejection", () => {
+  it("enforces bounded item/label counts, size caps, uniqueness, metadata strictness, studioId/runId requirement, and extra-field rejection", () => {
     const baseItem = makeAllModalitiesItems()[0];
     if (!baseItem) throw new Error("expected base item");
 
@@ -260,11 +349,13 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       ).success,
     ).toBe(false);
 
+    const perItemForTotalTest = Math.floor(MAX_EVIDENCE_TOTAL_BYTES / 5) + 1024 * 1024;
+    expect(perItemForTotalTest).toBeLessThanOrEqual(MAX_EVIDENCE_BYTES_PER_ITEM);
     const exceedsTotalBytes = Array.from({ length: 5 }, (_, i) => ({
       ...baseItem,
       id: `big-${i}`,
       relativePath: `verify/big-${i}.log`,
-      sizeBytes: 220 * 1024 * 1024,
+      sizeBytes: perItemForTotalTest,
     }));
     const totalRes = EvidenceBundle.safeParse(makeBundle({ items: exceedsTotalBytes }));
     expect(totalRes.success).toBe(false);
@@ -273,6 +364,43 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
         totalRes.error.issues.some((issue) => issue.message.includes("Total evidence bundle size")),
       ).toBe(true);
     }
+
+    expect(EvidenceBundle.safeParse(makeBundle({ labels: ["qa", "qa"] })).success).toBe(false);
+    expect(EvidenceBundle.safeParse(makeBundle({ labels: ["INVALID LABEL"] })).success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          labels: Array.from({ length: MAX_EVIDENCE_LABELS + 1 }, (_, i) => `label-${i}`),
+        }),
+      ).success,
+    ).toBe(false);
+
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [
+            {
+              ...baseItem,
+              metadata: { gateName: "unit", unknownMeta: 1 } as EvidenceItem["metadata"],
+            },
+          ],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { exitCode: 999 } }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { viewport: "wide" } }],
+        }),
+      ).success,
+    ).toBe(false);
 
     expect(
       EvidenceBundle.safeParse(
@@ -308,7 +436,7 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
     ).toBe(false);
   });
 
-  it("enforces non-escalation invariant: EvidenceBundle never grants completion truth without run.done", () => {
+  it("enforces non-escalation and non-interference: EvidenceBundle never grants completion truth or blocks af run.done authority", () => {
     expect(
       EvidenceBundle.safeParse({
         ...makeBundle(),
@@ -325,41 +453,41 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
 
     const bundle = makeBundle();
 
-    const withoutRunDone = evaluateCompletionWithEvidence({
-      bundle,
-      ledgerEvents: [
-        { kind: "run.started" },
-        { kind: "verify.passed" },
-        { kind: "review.approved" },
-      ],
-    });
-    expect(withoutRunDone).toEqual({
-      complete: false,
+    expect(assertEvidenceNeverGrantsCompletion({ afRunDone: false, bundle })).toEqual({
+      afRunDone: false,
       authority: "run.done",
-      evidencePresent: true,
-      reason: "missing_run_done_evidence_is_advisory_only",
+      evidenceGrantsCompletion: false,
+      evidenceValid: true,
+      effectiveComplete: false,
     });
 
-    const failedAfterDone = evaluateCompletionWithEvidence({
-      bundle,
-      ledgerEvents: [{ kind: "run.started" }, { kind: "run.done" }, { kind: "run.failed" }],
-    });
-    expect(failedAfterDone.complete).toBe(false);
-
-    const withRunDone = evaluateCompletionWithEvidence({
-      bundle,
-      ledgerEvents: [
-        { kind: "run.started" },
-        { kind: "verify.passed" },
-        { kind: "review.approved" },
-        { kind: "run.done" },
-      ],
-    });
-    expect(withRunDone).toEqual({
-      complete: true,
+    expect(assertEvidenceNeverGrantsCompletion({ afRunDone: true, bundle })).toEqual({
+      afRunDone: true,
       authority: "run.done",
-      evidencePresent: true,
-      reason: "run_done_recorded",
+      evidenceGrantsCompletion: false,
+      evidenceValid: true,
+      effectiveComplete: true,
+    });
+
+    expect(
+      assertEvidenceNeverGrantsCompletion({
+        afRunDone: true,
+        bundle: { invalid: true },
+      }),
+    ).toEqual({
+      afRunDone: true,
+      authority: "run.done",
+      evidenceGrantsCompletion: false,
+      evidenceValid: false,
+      effectiveComplete: true,
+    });
+
+    expect(assertEvidenceNeverGrantsCompletion({ afRunDone: false, bundle: null })).toEqual({
+      afRunDone: false,
+      authority: "run.done",
+      evidenceGrantsCompletion: false,
+      evidenceValid: false,
+      effectiveComplete: false,
     });
   });
 });

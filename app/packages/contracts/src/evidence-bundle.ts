@@ -45,7 +45,8 @@ const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_LABEL_RE = /^[a-z0-9][a-z0-9._:-]{0,47}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
-const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const FORBIDDEN_PATH_SEGMENTS = new Set([".agent-flow", ".git"]);
 
 const ALLOWED_EXTENSIONS_BY_MIME: Readonly<Record<EvidenceMimeType, readonly string[]>> = {
   "image/png": [".png"],
@@ -67,7 +68,17 @@ const ALLOWED_KINDS_BY_SOURCE: Readonly<
   studio_contact_sheet: new Set(["contact_sheet_frame", "structured_report"]),
 };
 
-const FORBIDDEN_PATH_SEGMENTS = new Set([".agent-flow", ".git"]);
+const ALLOWED_MIMES_BY_KIND: Readonly<Record<EvidenceArtifactKind, ReadonlySet<EvidenceMimeType>>> =
+  {
+    gate_log: new Set(["text/plain"]),
+    web_video: new Set(["video/mp4", "video/webm"]),
+    web_trace: new Set(["application/json"]),
+    mobile_screenshot: new Set(["image/png", "image/jpeg", "image/webp"]),
+    mobile_recording: new Set(["video/mp4", "video/webm"]),
+    cli_transcript: new Set(["text/plain"]),
+    contact_sheet_frame: new Set(["image/png", "image/jpeg", "image/webp"]),
+    structured_report: new Set(["application/json"]),
+  };
 
 function hasControlOrBidiChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -75,8 +86,11 @@ function hasControlOrBidiChar(value: string): boolean {
     if (
       code <= 0x1f ||
       (code >= 0x7f && code <= 0x9f) ||
-      (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
+      code === 0x061c ||
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x2028 && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff
     ) {
       return true;
     }
@@ -87,13 +101,22 @@ function hasControlOrBidiChar(value: string): boolean {
 function isValidIsoUtcTimestamp(value: string): boolean {
   const match = ISO_UTC_RE.exec(value);
   if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number);
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    hour === undefined ||
+    minute === undefined ||
+    second === undefined ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
     return false;
   }
   const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
@@ -110,20 +133,17 @@ function isValidIsoUtcTimestamp(value: string): boolean {
 export function isSafeRelativeEvidencePath(raw: string): boolean {
   if (!raw || raw.length > 256 || raw !== raw.trim()) return false;
   if (hasControlOrBidiChar(raw)) return false;
-  if (raw.includes("\\") || raw.startsWith("/") || raw.endsWith("/")) return false;
-  if (WINDOWS_DRIVE_RE.test(raw)) return false;
-  const segments = raw.split("/");
-  for (const segment of segments) {
+  if (raw.includes("\\") || raw.includes(":") || raw.startsWith("/") || raw.endsWith("/")) {
+    return false;
+  }
+  for (const segment of raw.split("/")) {
     if (!segment || segment === "." || segment === "..") return false;
+    if (segment !== segment.trim() || segment.endsWith(".")) return false;
     if (FORBIDDEN_PATH_SEGMENTS.has(segment.toLowerCase())) return false;
+    const stem = segment.split(".")[0] ?? "";
+    if (WINDOWS_RESERVED_RE.test(stem)) return false;
   }
   return true;
-}
-
-function pathMatchesMimeExtension(relativePath: string, mimeType: EvidenceMimeType): boolean {
-  const lower = relativePath.toLowerCase();
-  const allowed = ALLOWED_EXTENSIONS_BY_MIME[mimeType];
-  return allowed.some((ext) => lower.endsWith(ext));
 }
 
 function safeTextField(maxLength: number) {
@@ -174,7 +194,8 @@ export const EvidenceItem = z
   })
   .strict()
   .superRefine((item, ctx) => {
-    if (!pathMatchesMimeExtension(item.relativePath, item.mimeType)) {
+    const lowerPath = item.relativePath.toLowerCase();
+    if (!ALLOWED_EXTENSIONS_BY_MIME[item.mimeType].some((ext) => lowerPath.endsWith(ext))) {
       ctx.addIssue({
         code: "custom",
         path: ["relativePath"],
@@ -186,6 +207,13 @@ export const EvidenceItem = z
         code: "custom",
         path: ["kind"],
         message: `Artifact kind ${item.kind} is not valid for source ${item.source}`,
+      });
+    }
+    if (!ALLOWED_MIMES_BY_KIND[item.kind].has(item.mimeType)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["mimeType"],
+        message: `MIME type ${item.mimeType} is not valid for artifact kind ${item.kind}`,
       });
     }
   });
@@ -266,6 +294,10 @@ function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function canonicalizeTimestamp(isoUtc: string): string {
+  return new Date(isoUtc).toISOString();
+}
+
 function canonicalizeValue(value: unknown): string {
   if (value === null) return "null";
   if (typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
@@ -273,9 +305,7 @@ function canonicalizeValue(value: unknown): string {
     if (!Number.isFinite(value)) throw new Error("Non-finite number in canonical evidence bundle");
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((entry) => canonicalizeValue(entry)).join(",")}]`;
-  }
+  if (Array.isArray(value)) return `[${value.map((entry) => canonicalizeValue(entry)).join(",")}]`;
   if (typeof value === "object") {
     const rec = value as Record<string, unknown>;
     const keys = Object.keys(rec)
@@ -312,33 +342,21 @@ function sha256HexUtf8(input: string): string {
   view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
   view.setUint32(paddedLen - 4, bitLen >>> 0, false);
 
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
+  let [h0, h1, h2, h3, h4, h5, h6, h7] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
   const w = new Uint32Array(64);
 
   for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i += 1) {
-      w[i] = view.getUint32(offset + i * 4, false);
-    }
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
     for (let i = 16; i < 64; i += 1) {
-      const s0 = rotr(w[i - 15] ?? 0, 7) ^ rotr(w[i - 15] ?? 0, 18) ^ ((w[i - 15] ?? 0) >>> 3);
-      const s1 = rotr(w[i - 2] ?? 0, 17) ^ rotr(w[i - 2] ?? 0, 19) ^ ((w[i - 2] ?? 0) >>> 10);
+      const w15 = w[i - 15] ?? 0;
+      const w2 = w[i - 2] ?? 0;
+      const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
+      const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
       w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
     }
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-    let f = h5;
-    let g = h6;
-    let h = h7;
+    let [a, b, c, d, e, f, g, h] = [h0, h1, h2, h3, h4, h5, h6, h7];
     for (let i = 0; i < 64; i += 1) {
       const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
       const ch = (e & f) ^ (~e & g);
@@ -372,57 +390,49 @@ function sha256HexUtf8(input: string): string {
 
 export function canonicalizeEvidenceBundle(input: EvidenceBundle): EvidenceBundle {
   const parsed = EvidenceBundle.parse(input);
-  const items = [...parsed.items].sort(
-    (a, b) =>
-      compareCodeUnits(a.source, b.source) ||
-      compareCodeUnits(a.relativePath, b.relativePath) ||
-      compareCodeUnits(a.id, b.id),
-  );
+  const items = parsed.items
+    .map((item) => ({ ...item, capturedAt: canonicalizeTimestamp(item.capturedAt) }))
+    .sort(
+      (a, b) =>
+        compareCodeUnits(a.source, b.source) ||
+        compareCodeUnits(a.relativePath, b.relativePath) ||
+        compareCodeUnits(a.id, b.id),
+    );
   const labels = parsed.labels ? [...parsed.labels].sort(compareCodeUnits) : undefined;
   return {
     ...parsed,
+    createdAt: canonicalizeTimestamp(parsed.createdAt),
     ...(labels !== undefined ? { labels } : {}),
     items,
   };
 }
 
 export function serializeCanonicalEvidenceBundle(input: EvidenceBundle): string {
-  const canonical = canonicalizeEvidenceBundle(input);
-  return canonicalizeValue(canonical);
+  return canonicalizeValue(canonicalizeEvidenceBundle(input));
 }
 
 export function fingerprintEvidenceBundle(input: EvidenceBundle): string {
   return sha256HexUtf8(serializeCanonicalEvidenceBundle(input));
 }
 
-export interface EvidenceCompletionEvaluation {
-  readonly complete: boolean;
+export interface EvidenceCompletionTruthCheck {
+  readonly afRunDone: boolean;
   readonly authority: "run.done";
-  readonly evidencePresent: boolean;
-  readonly reason: "run_done_recorded" | "missing_run_done_evidence_is_advisory_only";
+  readonly evidenceGrantsCompletion: false;
+  readonly evidenceValid: boolean;
+  readonly effectiveComplete: boolean;
 }
 
-export function evaluateCompletionWithEvidence(params: {
-  readonly bundle: EvidenceBundle;
-  readonly ledgerEvents: readonly { readonly kind: string }[];
-}): EvidenceCompletionEvaluation {
-  const parsed = EvidenceBundle.parse(params.bundle);
-  let sawRunDone = false;
-  let terminalAfterRunDone = false;
-  for (const evt of params.ledgerEvents) {
-    if (sawRunDone) {
-      terminalAfterRunDone = true;
-      break;
-    }
-    if (evt.kind === "run.done") {
-      sawRunDone = true;
-    }
-  }
-  const complete = sawRunDone && !terminalAfterRunDone;
+export function assertEvidenceNeverGrantsCompletion(params: {
+  readonly afRunDone: boolean;
+  readonly bundle: unknown;
+}): EvidenceCompletionTruthCheck {
+  const parsed = EvidenceBundle.safeParse(params.bundle);
   return {
-    complete,
-    authority: parsed.completionAuthority,
-    evidencePresent: parsed.items.length > 0,
-    reason: complete ? "run_done_recorded" : "missing_run_done_evidence_is_advisory_only",
+    afRunDone: params.afRunDone,
+    authority: "run.done",
+    evidenceGrantsCompletion: false,
+    evidenceValid: parsed.success,
+    effectiveComplete: params.afRunDone,
   };
 }
