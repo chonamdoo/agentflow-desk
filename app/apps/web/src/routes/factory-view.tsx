@@ -1,4 +1,10 @@
-import { type FactoryStatus, isFactoryMode, type Session, type Snapshot } from "@codeden/contracts";
+import {
+  type FactoryStatus,
+  isActiveSession,
+  isFactoryMode,
+  type Session,
+  type Snapshot,
+} from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { Bot, Factory, MessageSquare } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
@@ -69,11 +75,22 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
   const { data: snapshot } = useSnapshot();
   const project = useProject(projectId);
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
-  const { data: f } = useFactoryStatus(projectId, factory);
+  const { data: f, isFetching: factoryFetching } = useFactoryStatus(projectId, factory);
   const sessionList = useSnapshotData((s) => s.sessions, noSessions);
-  // The items' sessions by id, in one request: finished work's are archived and may be out of
-  // the snapshot (§6).
-  const itemSessions = useSessionLookups(useMemo(() => (f ? sessionIdsOf(f) : []), [f]));
+  const factoryOwnedIds = useMemo(() => (f ? sessionIdsOf(f) : []), [f]);
+  const factoryOwnedSet = useMemo(() => new Set(factoryOwnedIds), [factoryOwnedIds]);
+  const activeProjectSessionsCount = useMemo(
+    () =>
+      sessionList.filter(
+        (s) =>
+          s.projectId === projectId &&
+          s.role === "agent" &&
+          isActiveSession(s) &&
+          !factoryOwnedSet.has(s.id),
+      ).length,
+    [sessionList, projectId, factoryOwnedSet],
+  );
+  const itemSessions = useSessionLookups(factoryOwnedIds);
   const providers = useSnapshotData((s) => s.runner.providers, noProviders);
   const sessions = useMemo(() => {
     const names = new Map(providers.map((p) => [p.id, p.displayName]));
@@ -238,7 +255,14 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
                 </p>
               )}
               <StatsStrip f={f} />
-              <PipelineBoard f={f} pipeline={pipeline} now={now} onOpen={setSelected} />
+              <PipelineBoard
+                f={f}
+                pipeline={pipeline}
+                now={now}
+                onOpen={setSelected}
+                refreshing={factoryFetching}
+                activeProjectSessionsCount={activeProjectSessionsCount}
+              />
             </main>
           )}
           {chatColumn && chatOpen && !scene && (

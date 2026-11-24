@@ -120,8 +120,8 @@ export function ViewCardButton({
 }) {
   const w = card.item;
   const number = cardNumber(w);
-  const pr = prLabel(card.pr, PR_LABELS);
-  // The checks matter while it's reviewed and queued; elsewhere they're old news.
+  const rawPr = prLabel(card.pr, PR_LABELS);
+  const pr = card.waitBadge && card.pr?.state === "waiting_for_you" ? null : rawPr;
   const checks = card.place === "reviewing" || card.place === "merge" ? w.checks : null;
   const cost = hasCost(w.cost) ? w.cost : null;
   const since = ageShort(card.since, now);
@@ -158,13 +158,14 @@ export function ViewCardButton({
         </span>
       </div>
       <div className="mt-1 line-clamp-2 text-[12.5px] leading-snug font-medium">{w.title}</div>
-      {(w.attempts > 0 || pr || checks || cost) && (
+      {(w.attempts > 0 || card.waitBadge || pr || checks || card.ownerLabel || cost) && (
         <div className="mt-1 flex flex-wrap items-center gap-1">
           {w.attempts > 0 && (
             <Pill tone="person" title={`Revise round ${w.attempts}`}>
               <RotateCcw className="size-2.5" aria-hidden /> {w.attempts}
             </Pill>
           )}
+          {card.waitBadge && <Pill testId="factory-view-card-wait">{card.waitBadge}</Pill>}
           {pr && (
             <Pill
               tone={
@@ -182,6 +183,11 @@ export function ViewCardButton({
               title={`${checks.passed} of ${checks.total} merge checks passed${checks.failed ? `, ${checks.failed} failed` : ""}`}
             >
               <ListChecks className="size-2.5" aria-hidden /> {checks.passed}/{checks.total}
+            </Pill>
+          )}
+          {card.ownerLabel && (
+            <Pill testId="factory-view-card-owner" title={card.ownerLabel}>
+              {card.ownerLabel}
             </Pill>
           )}
           {cost && (

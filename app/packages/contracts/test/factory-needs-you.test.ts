@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyNonActionableWait,
+  classifySupersededStop,
+  extractWorkReference,
   FACTORY_FAILED_SHOWN_MS,
   FactoryDismissRequest,
   type FactoryNeedItem,
@@ -77,5 +80,119 @@ describe("what factory work needs from a person (#265)", () => {
     expect(FactoryDismissRequest.parse(JSON.parse(JSON.stringify(req)))).toEqual(req);
     expect(FactoryDismissRequest.parse({})).toEqual({});
     expect(FactoryDismissRequest.safeParse({ reason: " " }).success).toBe(false);
+  });
+
+  it("excludes draft PRs, prerequisite waits, and superseded duplicates from Needs you (#656)", () => {
+    const at = { now: NOW, ownsOpenPr: true };
+    expect(
+      factoryNeed(item({ stage: "verifying", failureKind: null }), {
+        ...at,
+        prWaitsForYou: true,
+        prIsDraft: true,
+      }),
+    ).toBeNull();
+    expect(
+      factoryNeed(item({ stage: "failed", failureKind: "checks" }), {
+        ...at,
+        prIsDraft: true,
+      }),
+    ).toBeNull();
+    expect(
+      classifyNonActionableWait(item({ stage: "verifying", failureKind: null }), {
+        prIsDraft: true,
+      }),
+    ).toBe("draft_pr");
+
+    expect(
+      factoryNeed(
+        item({
+          stage: "failed",
+          failureKind: "checks",
+          reason: "Waiting on prerequisite PR #40 before merge checks can pass",
+        }),
+        at,
+      ),
+    ).toBeNull();
+    expect(
+      factoryNeed(
+        item({
+          stage: "verifying",
+          failureKind: null,
+          note: "Blocked by dependency #88",
+        }),
+        { ...at, prWaitsForYou: true },
+      ),
+    ).toBeNull();
+    expect(
+      classifyNonActionableWait(
+        item({ stage: "verifying", failureKind: null, note: "Blocked by dependency #88" }),
+        {},
+      ),
+    ).toBe("dependency_wait");
+
+    expect(
+      factoryNeed(
+        item({
+          stage: "failed",
+          reason: "Superseded by PR #123",
+        }),
+        { now: NOW, ownsOpenPr: false },
+      ),
+    ).toBeNull();
+    expect(
+      factoryNeed(
+        item({
+          stage: "failed",
+          reason: "Intentionally stopped: duplicate of #42",
+        }),
+        { now: NOW, ownsOpenPr: false },
+      ),
+    ).toBeNull();
+    expect(
+      classifySupersededStop(item({ stage: "failed", reason: "Superseded by PR #123" })),
+    ).toEqual({ originalRef: "PR #123" });
+    expect(
+      classifySupersededStop(
+        item({ stage: "failed", reason: "Intentionally stopped: duplicate of #42" }),
+      ),
+    ).toEqual({ originalRef: "#42" });
+    expect(extractWorkReference("Replaced by #77")).toBe("#77");
+
+    expect(
+      factoryNeed(
+        item({ stage: "failed", reason: "The builder session stopped without a pull request" }),
+        { now: NOW, ownsOpenPr: false },
+      ),
+    ).toBe("retry_or_dismiss");
+    expect(
+      factoryNeed(
+        item({
+          stage: "failed",
+          reason:
+            "The builder finished without a pull request (success: No pull request is needed)",
+        }),
+        { now: NOW, ownsOpenPr: false },
+      ),
+    ).toBe("retry_or_dismiss");
+    expect(
+      factoryNeed(item({ stage: "escalated", failureKind: "stuck" }), {
+        ...at,
+        prIsDraft: true,
+      }),
+    ).toBe("merge");
+    expect(
+      factoryNeed(item({ stage: "building", failureKind: null }), {
+        ...at,
+        prIsDraft: true,
+        specPending: true,
+      }),
+    ).toBe("approve_spec");
+    expect(
+      factoryNeed(item({ stage: "building", failureKind: null }), {
+        ...at,
+        prIsDraft: true,
+        agentWaiting: true,
+      }),
+    ).toBe("answer");
   });
 });

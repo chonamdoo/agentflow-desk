@@ -30,29 +30,33 @@ export type FactoryNeedKind = z.infer<typeof FactoryNeedKind>;
 /** How long a failure without an open pull request waits for a decision before it drops off. */
 export const FACTORY_FAILED_SHOWN_MS = 24 * 60 * 60 * 1000;
 
-/** The work item's side of the decision (`FactoryItem` and `FactoryWorkItem` both fit). */
+export type FactoryNonActionableWaitKind = "draft_pr" | "dependency_wait";
+
+export interface FactorySupersededStop {
+  originalRef: string | null;
+}
+
 export interface FactoryNeedItem {
   stage: FactoryItemStage;
   failureKind: FactoryFailureKind | null;
   finishedAt: string | null;
   updatedAt: string;
-  /** Revise rounds so far. */
   attempts: number;
+  reason?: string | null;
+  note?: string | null;
 }
 
-/** What is known around the item. */
 export interface FactoryNeedContext {
-  /** Epoch milliseconds. */
   now: number;
-  /** The factory still holds an open pull request for it. */
   ownsOpenPr: boolean;
-  /** A failure outside its code that the loop still puts back by itself. */
   recovering?: boolean;
-  /** Its pull request waits for a person to merge it. */
   prWaitsForYou?: boolean;
-  /** Its agent waits on a person (a question or an approval). */
+  prIsDraft?: boolean;
+  prSuperseded?: boolean;
+  prNote?: string | null;
+  waitingOnDependency?: boolean;
+  superseded?: boolean;
   agentWaiting?: boolean;
-  /** Its spec waits for a person's approval (`SpecApproval` pending). */
   specPending?: boolean;
 }
 
@@ -64,14 +68,72 @@ const LIVE: ReadonlySet<FactoryItemStage> = new Set([
   "watching",
 ]);
 
-/** What a person has to do for the item now, or null when nothing waits on them. */
+const WORK_REF_RE = /(?:^|[^\w])(pr\s*)?#(\d+)\b/i;
+const SUPERSEDED_PATTERNS: readonly RegExp[] = [
+  /\bsuperseded\b/i,
+  /\bduplicate\b/i,
+  /\breplaced\s+by\s+(?:pr\s*)?#\d+\b/i,
+  /\balready\s+(?:covered|resolved|fixed)\s+by\s+(?:pr\s*)?#\d+\b/i,
+  /\b(?:intentionally\s+stopped|stopped\s+intentionally|stopped\s+by\s+(?:operator|user|human)|cancell?ed\s+as\s+duplicate)\b/i,
+];
+const DEPENDENCY_WAIT_PATTERNS: readonly RegExp[] = [
+  /\b(?:waiting\s+(?:on|for)|awaiting|blocked\s+by|depends\s+on)\s+(?:a\s+|the\s+)?(?:prerequisite\w*|dependenc\w*|upstream|base\s+pr|parent\s+pr|earlier\s+pr|(?:pr\s*)?#\d+)/i,
+  /\b(?:prerequisite|dependency)\s+(?:check|checks|pr|issue|merge|not\s+met|pending|waiting)\b/i,
+];
+
+export function extractWorkReference(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const match = WORK_REF_RE.exec(text);
+  if (!match?.[2]) return null;
+  return match[1] ? `PR #${match[2]}` : `#${match[2]}`;
+}
+
+export function classifySupersededStop(
+  item: Pick<FactoryNeedItem, "stage" | "reason" | "note">,
+  ctx?: Pick<FactoryNeedContext, "superseded" | "prSuperseded" | "prNote">,
+): FactorySupersededStop | null {
+  if (item.stage === "merged" || item.stage === "watching") return null;
+  const texts = [ctx?.prNote, item.reason, item.note].filter(
+    (t): t is string => typeof t === "string" && t.trim().length > 0,
+  );
+  const originalRef = texts.map((t) => extractWorkReference(t)).find((ref) => ref !== null) ?? null;
+  if (ctx?.superseded || ctx?.prSuperseded) return { originalRef };
+  if (item.stage !== "failed" && item.stage !== "rejected") return null;
+  if (texts.some((t) => SUPERSEDED_PATTERNS.some((re) => re.test(t)))) {
+    return { originalRef };
+  }
+  return null;
+}
+
+export function classifyNonActionableWait(
+  item: Pick<FactoryNeedItem, "stage" | "failureKind" | "reason" | "note">,
+  ctx: Pick<
+    FactoryNeedContext,
+    "prIsDraft" | "waitingOnDependency" | "prNote" | "agentWaiting" | "specPending"
+  >,
+): FactoryNonActionableWaitKind | null {
+  if (item.stage === "escalated" || ctx.agentWaiting || ctx.specPending) return null;
+  if (ctx.prIsDraft) return "draft_pr";
+  if (ctx.waitingOnDependency) return "dependency_wait";
+  if (item.failureKind === "stuck") return null;
+  const texts = [ctx.prNote, item.reason, item.note].filter(
+    (t): t is string => typeof t === "string" && t.trim().length > 0,
+  );
+  if (texts.some((t) => DEPENDENCY_WAIT_PATTERNS.some((re) => re.test(t)))) {
+    return "dependency_wait";
+  }
+  return null;
+}
+
 export function factoryNeed(
   item: FactoryNeedItem,
   ctx: FactoryNeedContext,
 ): FactoryNeedKind | null {
   if (item.stage === "escalated") return "merge";
+  if (classifySupersededStop(item, ctx)) return null;
   if (item.stage === "failed") {
     if (ctx.recovering) return null;
+    if (classifyNonActionableWait(item, ctx)) return null;
     if (ctx.ownsOpenPr) return "retry";
     const at = Date.parse(item.finishedAt ?? item.updatedAt);
     return ctx.now - at < FACTORY_FAILED_SHOWN_MS ? "retry_or_dismiss" : null;
@@ -79,6 +141,7 @@ export function factoryNeed(
   if (!LIVE.has(item.stage)) return null;
   if (ctx.agentWaiting) return "answer";
   if (ctx.specPending) return "approve_spec";
+  if (classifyNonActionableWait(item, ctx)) return null;
   if (ctx.prWaitsForYou) return "merge";
   return null;
 }
