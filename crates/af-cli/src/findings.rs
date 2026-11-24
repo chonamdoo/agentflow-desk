@@ -165,6 +165,29 @@ fn baselined_spec_ids(records: &[Record]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn is_spec_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn contains_spec_id(text: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(id) {
+        let pos = start + offset;
+        let after = pos + id.len();
+        let before_ok = !text[..pos].chars().next_back().is_some_and(is_spec_id_char);
+        let after_ok = !text[after..].chars().next().is_some_and(is_spec_id_char);
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = text[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
+    }
+    false
+}
+
 /// Deterministic document checks for `doc-stage1@1`: plain UTF-8 (no BOM/NUL),
 /// zero unresolved placeholder tokens, and every baselined `spec_id` addressed.
 pub fn check_doc_gates(body: &[u8], spec_ids: &[String], unbound: &mut Vec<FindingsUnbound>) {
@@ -183,7 +206,7 @@ pub fn check_doc_gates(body: &[u8], spec_ids: &[String], unbound: &mut Vec<Findi
     if has_unresolved_placeholder(text) {
         unbound.push(FindingsUnbound::UnresolvedPlaceholder);
     }
-    if spec_ids.iter().any(|id| !text.contains(id.as_str())) {
+    if spec_ids.iter().any(|id| !contains_spec_id(text, id)) {
         unbound.push(FindingsUnbound::SpecMissing);
     }
 }
@@ -332,5 +355,46 @@ mod tests {
         let mut u_missing = Vec::new();
         check_doc_gates(b"Only addresses S1.\n", &spec_ids, &mut u_missing);
         assert_eq!(u_missing, vec![FindingsUnbound::SpecMissing]);
+    }
+
+    #[test]
+    fn doc_stage1_spec_ids_require_token_boundaries() {
+        let s1 = vec!["S1".to_owned()];
+        for false_hit in [
+            "Covers S10 cleanly.\n",
+            "Covers AS1 cleanly.\n",
+            "Covers S1-extra cleanly.\n",
+            "Covers S1_v2 cleanly.\n",
+            "Covers pre-S1 cleanly.\n",
+        ] {
+            let mut unbound = Vec::new();
+            check_doc_gates(false_hit.as_bytes(), &s1, &mut unbound);
+            assert_eq!(
+                unbound,
+                vec![FindingsUnbound::SpecMissing],
+                "{false_hit} -> {unbound:?}"
+            );
+        }
+
+        for valid in [
+            "S1",
+            "- S1: satisfied\n",
+            "Addresses (S1) and S10.\n",
+            "Mentioned `S1`.\n",
+            "S10 first, then S1.\n",
+        ] {
+            let mut unbound = Vec::new();
+            check_doc_gates(valid.as_bytes(), &s1, &mut unbound);
+            assert!(unbound.is_empty(), "{valid} -> {unbound:?}");
+        }
+
+        let dashed = vec!["DOC-1".to_owned(), "S2".to_owned()];
+        let mut u_dashed_miss = Vec::new();
+        check_doc_gates(b"DOC-10 and S2.\n", &dashed, &mut u_dashed_miss);
+        assert_eq!(u_dashed_miss, vec![FindingsUnbound::SpecMissing]);
+
+        let mut u_dashed_hit = Vec::new();
+        check_doc_gates(b"DOC-10, DOC-1, and S2.\n", &dashed, &mut u_dashed_hit);
+        assert!(u_dashed_hit.is_empty(), "{u_dashed_hit:?}");
     }
 }

@@ -1470,10 +1470,10 @@ fn import_from_host(name: &str, user: bool, dry_run: bool) -> Outcome {
     } else {
         None
     };
-    let unchanged = match existing {
+    let (unchanged, allow_empty_existing) = match existing {
         Some(entries) if !entries.is_empty() => {
             if ss::safe_tree(entries).ok().as_ref() == Some(&tree) {
-                true
+                (true, false)
             } else {
                 return Err((
                     format!(
@@ -1483,7 +1483,8 @@ fn import_from_host(name: &str, user: bool, dry_run: bool) -> Outcome {
                 ));
             }
         }
-        _ => false,
+        Some(_) => (false, true),
+        None => (false, false),
     };
     if !dry_run && !unchanged {
         if user {
@@ -1492,11 +1493,19 @@ fn import_from_host(name: &str, user: bool, dry_run: bool) -> Outcome {
         }
         let root = Root::open(&dest_base)
             .map_err(|e| (format!("skill import: {}: {e}", dest_base.display()), 1))?;
-        for (rel, bytes) in &tree {
-            let target = format!("{dest_rel}/{rel}");
-            root.write_checked(Path::new(&target), bytes, 0o644, Some(None))
-                .map_err(|e| (format!("skill import: {target}: {e}"), 1))?;
-        }
+        root.write_dir_tree_atomic(Path::new(&dest_rel), &tree, 0o644, allow_empty_existing)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    (
+                        format!(
+                            "skill import: {dest_display} already exists — move or remove it first"
+                        ),
+                        2,
+                    )
+                } else {
+                    (format!("skill import: {dest_display}: {e}"), 1)
+                }
+            })?;
     }
     let out = json!({
         "ok": true,

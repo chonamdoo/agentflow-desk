@@ -18,7 +18,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
-    AtFlags, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, renameat, symlinkat, unlinkat,
+    AtFlags, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, renameat, statat, symlinkat,
+    unlinkat,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -272,7 +273,11 @@ impl Root {
         self.dir(rel, Some(mode)).map(drop)
     }
 
-    fn read_in(dir: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
+    fn read_in_capped(
+        dir: &OwnedFd,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
         let fd = match openat(
             dir,
             name,
@@ -286,22 +291,64 @@ impl Root {
             }
             Err(e) => return Err(e.into()),
         };
-        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+        let stat = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
             return Err(io::Error::other(format!("{name} is not a regular file")));
         }
+        if let Some(limit) = max_bytes
+            && u64::try_from(stat.st_size).is_ok_and(|sz| sz > limit as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} exceeds {limit} bytes"),
+            ));
+        }
         let mut bytes = Vec::new();
-        File::from(fd).read_to_end(&mut bytes)?;
+        let mut file = File::from(fd);
+        match max_bytes {
+            Some(limit) => {
+                file.take((limit as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} exceeds {limit} bytes"),
+                    ));
+                }
+            }
+            None => {
+                file.read_to_end(&mut bytes)?;
+            }
+        }
         Ok(Some(bytes))
+    }
+
+    fn read_in(dir: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
+        Self::read_in_capped(dir, name, None)
+    }
+
+    fn read_maybe_capped(
+        &self,
+        rel: &Path,
+        max_bytes: Option<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let (parent, name) = name_of(rel)?;
+        match self.dir(&parent, None) {
+            Ok(dir) => Self::read_in_capped(&dir, &name, max_bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The bytes of `rel` read through the walked directory fd.
     pub fn read(&self, rel: &Path) -> io::Result<Option<Vec<u8>>> {
-        let (parent, name) = name_of(rel)?;
-        match self.dir(&parent, None) {
-            Ok(dir) => Self::read_in(&dir, &name),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.read_maybe_capped(rel, None)
+    }
+
+    /// The bytes of `rel` read through the walked directory fd, refusing with
+    /// `InvalidData` without reading past `max_bytes + 1` bytes when larger.
+    pub fn read_capped(&self, rel: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        self.read_maybe_capped(rel, Some(max_bytes))
     }
 
     #[cfg(target_os = "linux")]
@@ -617,6 +664,131 @@ impl Root {
         self.remove_empty_dir(rel)
     }
 
+    fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let res = rustix::fs::renameat_with(dir, from, dir, to, rustix::fs::RenameFlags::NOREPLACE);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let res = renameat(dir, from, dir, to);
+        match res {
+            Ok(()) => Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL,
+            ) => renameat(dir, from, dir, to).map_err(io::Error::from),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Write `files` into a unique staging directory beside `rel` and rename
+    /// it into `rel` atomically through the parent directory fd. Any write
+    /// error or concurrent destination conflict removes the staging directory
+    /// and leaves `rel` untouched.
+    pub fn write_dir_tree_atomic<S, B, I>(
+        &self,
+        rel: &Path,
+        files: I,
+        mode: u32,
+        allow_empty_existing: bool,
+    ) -> io::Result<()>
+    where
+        S: AsRef<str>,
+        B: AsRef<[u8]>,
+        I: IntoIterator<Item = (S, B)>,
+    {
+        let (parent, name) = name_of(rel)?;
+        let parent_dir = self.dir(&parent, Some(0o755))?;
+        mutation()?;
+        let staging = loop {
+            let candidate = format!(
+                ".{name}.af-staging.{}.{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            match mkdirat(&parent_dir, candidate.as_str(), raw_mode(0o755)) {
+                Ok(()) => break candidate,
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let stage_rel = if parent.as_os_str().is_empty() {
+            PathBuf::from(&staging)
+        } else {
+            parent.join(&staging)
+        };
+        let result = (|| -> io::Result<()> {
+            for (file_rel, bytes) in files {
+                let file_rel = file_rel.as_ref();
+                let file_path = Path::new(file_rel);
+                if file_rel.is_empty()
+                    || !file_path
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{file_rel}: not a plain relative path"),
+                    ));
+                }
+                let target = stage_rel.join(file_path);
+                self.write_checked(&target, bytes.as_ref(), mode, Some(None))?;
+            }
+            let stage_fd = openat(
+                &parent_dir,
+                staging.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            fsync(&stage_fd)?;
+            drop(stage_fd);
+            #[cfg(test)]
+            faults::before_rename();
+            match statat(&parent_dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir();
+                    if !allow_empty_existing || !is_dir {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("{} already exists", rel.display()),
+                        ));
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let rename_res = if !allow_empty_existing {
+                Self::rename_noreplace(&parent_dir, staging.as_str(), name.as_str())
+            } else {
+                renameat(&parent_dir, staging.as_str(), &parent_dir, name.as_str())
+                    .map_err(io::Error::from)
+            };
+            match rename_res {
+                Ok(()) => {
+                    fsync(&parent_dir)?;
+                    Ok(())
+                }
+                Err(e)
+                    if matches!(
+                        rustix::io::Errno::from_io_error(&e),
+                        Some(
+                            rustix::io::Errno::EXIST
+                                | rustix::io::Errno::NOTEMPTY
+                                | rustix::io::Errno::NOTDIR
+                        )
+                    ) =>
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} already exists", rel.display()),
+                    ))
+                }
+                Err(e) => Err(e),
+            }
+        })();
+        if result.is_err() {
+            let _ = self.remove_tree(&stage_rel);
+        }
+        result
+    }
+
     /// Move `from` to `to` (both below this root; `to`'s parent is created).
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from_parent, from_name) = name_of(from)?;
@@ -793,6 +965,105 @@ mod tests {
             root.fence_executable_replacement(Path::new("bin/af"), Some(b"new-binary"))
                 .unwrap()
                 .is_none()
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn read_capped_enforces_limit_before_full_read_and_preserves_nofollow() {
+        let base = scratch("read-capped");
+        let root = Root::open(&base).unwrap();
+        root.write(Path::new("d/exact.txt"), b"12345", 0o644)
+            .unwrap();
+        root.write(Path::new("d/over.txt"), &vec![b'x'; 1024], 0o644)
+            .unwrap();
+        symlink(base.join("d/exact.txt"), base.join("d/link.txt")).unwrap();
+
+        assert_eq!(
+            root.read_capped(Path::new("d/missing.txt"), 5).unwrap(),
+            None
+        );
+        assert_eq!(
+            root.read_capped(Path::new("d/exact.txt"), 5)
+                .unwrap()
+                .as_deref(),
+            Some(&b"12345"[..])
+        );
+        let err_one_over = root.read_capped(Path::new("d/exact.txt"), 4).unwrap_err();
+        assert_eq!(err_one_over.kind(), io::ErrorKind::InvalidData);
+        let err_big = root.read_capped(Path::new("d/over.txt"), 64).unwrap_err();
+        assert_eq!(err_big.kind(), io::ErrorKind::InvalidData);
+        let err_link = root.read_capped(Path::new("d/link.txt"), 64).unwrap_err();
+        assert!(err_link.to_string().contains("symlink"), "{err_link}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn write_dir_tree_atomic_cleans_up_on_error_and_blocks_concurrent_conflict() {
+        let base = scratch("tree-atomic");
+        let root = Root::open(&base).unwrap();
+
+        let bad_tree = [
+            ("SKILL.md", b"# ok\n".as_slice()),
+            ("../escape.md", b"nope"),
+        ];
+        let err = root
+            .write_dir_tree_atomic(Path::new("skills/retryable"), bad_tree, 0o644, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!base.join("skills/retryable").exists());
+        assert_eq!(fs::read_dir(base.join("skills")).unwrap().count(), 0);
+
+        let good_tree = [
+            ("SKILL.md", b"# imported\n".as_slice()),
+            ("references/guide.md", b"guide\n"),
+        ];
+        root.write_dir_tree_atomic(Path::new("skills/retryable"), good_tree, 0o644, false)
+            .unwrap();
+        assert_eq!(
+            fs::read(base.join("skills/retryable/references/guide.md")).unwrap(),
+            b"guide\n"
+        );
+        let entries: Vec<String> = fs::read_dir(base.join("skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["retryable".to_owned()]);
+
+        let race_dest = base.join("skills/raced");
+        let race_dest_clone = race_dest.clone();
+        faults::BEFORE_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                if !race_dest_clone.exists() {
+                    fs::create_dir_all(&race_dest_clone).unwrap();
+                    fs::write(race_dest_clone.join("SKILL.md"), b"concurrent").unwrap();
+                }
+            }));
+        });
+        let race_err = root
+            .write_dir_tree_atomic(Path::new("skills/raced"), good_tree, 0o644, false)
+            .unwrap_err();
+        faults::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+        assert_eq!(race_err.kind(), io::ErrorKind::AlreadyExists, "{race_err}");
+        assert_eq!(fs::read(race_dest.join("SKILL.md")).unwrap(), b"concurrent");
+        assert!(!race_dest.join("references/guide.md").exists());
+
+        let empty_dest = base.join("skills/empty-ok");
+        fs::create_dir_all(&empty_dest).unwrap();
+        root.write_dir_tree_atomic(Path::new("skills/empty-ok"), good_tree, 0o644, true)
+            .unwrap();
+        assert_eq!(
+            fs::read(empty_dest.join("SKILL.md")).unwrap(),
+            b"# imported\n"
+        );
+
+        let all_names: Vec<String> = fs::read_dir(base.join("skills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            all_names.iter().all(|n| !is_staging_name(n)),
+            "leftover staging entries: {all_names:?}"
         );
         fs::remove_dir_all(base).unwrap();
     }

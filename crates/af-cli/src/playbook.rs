@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::skillset::{COMPANION_MAX_FILE, read_under, text_problem};
+use crate::skillset::{COMPANION_MAX_FILE, read_under_capped, text_problem};
 
 pub const EXPERIENCE_DIR: &str = ".agent-flow/experience";
 pub const EXPERIENCE_MAX_DOMAINS: usize = 32;
@@ -182,13 +182,10 @@ pub fn discover_experience(leader: &Path) -> Vec<ExperienceFile> {
     for domain in domains {
         for file in ["INDEX.md", "EXPERIENCE.md"] {
             let rel = format!("{EXPERIENCE_DIR}/{domain}/{file}");
-            let Ok(Some(bytes)) = read_under(leader, &rel) else {
+            let Ok(Some(bytes)) = read_under_capped(leader, &rel, COMPANION_MAX_FILE) else {
                 continue;
             };
-            if bytes.is_empty()
-                || bytes.len() > COMPANION_MAX_FILE
-                || text_problem(&bytes).is_some()
-            {
+            if bytes.is_empty() || text_problem(&bytes).is_some() {
                 continue;
             }
             if let Ok(text) = std::str::from_utf8(&bytes)
@@ -356,13 +353,30 @@ mod tests {
         let fake_secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
         std::fs::write(secret_dir.join("INDEX.md"), fake_secret).unwrap();
 
+        let huge_dir = tmp.join(EXPERIENCE_DIR).join("oversized");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        std::fs::write(huge_dir.join("INDEX.md"), "# Valid index\n").unwrap();
+        std::fs::write(
+            huge_dir.join("EXPERIENCE.md"),
+            vec![b'a'; COMPANION_MAX_FILE + 64 * 1024],
+        )
+        .unwrap();
+
+        let sym_dir = tmp.join(EXPERIENCE_DIR).join("symlinked");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(rust_dir.join("INDEX.md"), sym_dir.join("INDEX.md")).unwrap();
+
         let found = discover_experience(&tmp);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].domain, "rust-compiler");
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].domain, "oversized");
         assert_eq!(found[0].rel_in_domain, "INDEX.md");
-        assert_eq!(found[1].rel_in_domain, "EXPERIENCE.md");
+        assert_eq!(found[1].domain, "rust-compiler");
+        assert_eq!(found[1].rel_in_domain, "INDEX.md");
+        assert_eq!(found[2].domain, "rust-compiler");
+        assert_eq!(found[2].rel_in_domain, "EXPERIENCE.md");
         assert_eq!(found[0].sha256.len(), 64);
         assert_eq!(found[1].sha256.len(), 64);
+        assert_eq!(found[2].sha256.len(), 64);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
