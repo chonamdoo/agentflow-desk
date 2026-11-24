@@ -139,7 +139,7 @@ const FORBIDDEN_ENV_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-  /\b(?:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]{16,}(?:\s|$))(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]+/i,
+  /\b(?:[Bb]earer|[Bb]asic|BEARER|BASIC)\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])|(?=[A-Za-z]*[a-z][A-Z])|(?=[A-Za-z]*[A-Z]{2}[a-z]))[A-Za-z0-9._~+/=-]{12,}/,
   /:\/\/[^/\s:@]+:[^/\s@]+@/,
   /\baf_(?:cap|tok)_[A-Za-z0-9._-]{8,}/,
 ];
@@ -348,14 +348,26 @@ function discoverNestedProtectedTargets(
   fsOps: PinFsOps,
   limits?: { maxDepth?: number; maxEntries?: number },
 ): DiscoveredProtectedScan {
-  const maxDepth = Math.min(
-    MAX_ALLOWED_WALK_DEPTH,
-    Math.max(1, limits?.maxDepth ?? DEFAULT_PROTECTED_WALK_DEPTH),
-  );
-  const maxEntries = Math.min(
-    MAX_ALLOWED_WALK_ENTRIES,
-    Math.max(1, limits?.maxEntries ?? DEFAULT_PROTECTED_WALK_ENTRIES),
-  );
+  const rawMaxDepth = limits?.maxDepth ?? DEFAULT_PROTECTED_WALK_DEPTH;
+  const rawMaxEntries = limits?.maxEntries ?? DEFAULT_PROTECTED_WALK_ENTRIES;
+  if (!Number.isInteger(rawMaxDepth) || rawMaxDepth < 1 || rawMaxDepth > MAX_ALLOWED_WALK_DEPTH) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      `maxProtectedWalkDepth must be an integer between 1 and ${MAX_ALLOWED_WALK_DEPTH}`,
+    );
+  }
+  if (
+    !Number.isInteger(rawMaxEntries) ||
+    rawMaxEntries < 1 ||
+    rawMaxEntries > MAX_ALLOWED_WALK_ENTRIES
+  ) {
+    throw new JailProfileError(
+      "E_INSECURE_PROFILE",
+      `maxProtectedWalkEntries must be an integer between 1 and ${MAX_ALLOWED_WALK_ENTRIES}`,
+    );
+  }
+  const maxDepth = rawMaxDepth;
+  const maxEntries = rawMaxEntries;
   const existsCheck = fsOps.existsSync ?? existsSync;
   if (!existsCheck(workspaceDir)) {
     return { topLevelGitKind: "dir", topLevelAfKind: "dir", nested: [] };

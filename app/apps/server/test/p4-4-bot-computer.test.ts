@@ -364,6 +364,21 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     expect(bypassArbiter.getOwner()).toBe("none");
     expect(() => bypassCtrl.acknowledgeNeedsYou()).toThrow(TakeoverTransitionError);
 
+    bypassCtrl.humanTake({ source: "desktop_local", site: "app.example.com" });
+    bypassCtrl.humanHandback();
+    const failedPreRecovery = bypassCtrl.completeHandbackVerification({
+      observation: { url: "https://evil.example.net/phish", statusCode: 200 },
+      pinnedOrigins: ["https://app.example.com"],
+    });
+    expect(failedPreRecovery).toBe(false);
+    expect(bypassCtrl.getState()).toBe("BLOCKED_RECOVERY");
+    expect(bypassCtrl.getStepOutcome()).toBe("blocked_recovery");
+    expect(bypassArbiter.getOwner()).toBe("none");
+    expect(() => bypassCtrl.expireOrSkipCard("expired")).toThrow(TakeoverTransitionError);
+    bypassCtrl.recoverToAutonomous();
+    expect(bypassCtrl.getState()).toBe("AUTONOMOUS");
+    expect(bypassArbiter.getOwner()).toBe("bot");
+
     controller.recoverToAutonomous();
     expect(controller.getState()).toBe("AUTONOMOUS");
     expect(controller.getRunAttention()).toBe("active");

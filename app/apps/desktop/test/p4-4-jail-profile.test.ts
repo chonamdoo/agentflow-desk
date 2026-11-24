@@ -420,6 +420,36 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(() =>
       buildBwrapCommand({
         platform: "linux",
+        botId: "bot-nan-depth",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/ws-nan",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: pin,
+        args: [],
+        maxProtectedWalkDepth: Number.NaN,
+        fsOps,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
+
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-nan-entries",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/ws-nan",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: pin,
+        args: [],
+        maxProtectedWalkEntries: Number.NaN,
+        fsOps,
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
+
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
         botId: "bot-unreadable",
         workspacesRoot: "/var/lib/bots",
         workspaceDir: "/var/lib/bots/ws-unreadable",
@@ -580,6 +610,9 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       },
       { BOT_URL: "https://alice:hunter2@db.example.com/app" },
       { BOT_HEADER: "Bearer secret_token_12345678" },
+      { BOT_BASIC: "Basic dXNlcjpwYXNz" },
+      { BOT_COMMA: "Bearer abcd1234efgh5678ijkl," },
+      { BOT_JSON: '{"auth":"Bearer abcd1234efgh5678ijkl"}' },
       { BOT_CAP: "af_cap_1234567890abcdef" },
       { BOT_PEM: "-----BEGIN RSA PRIVATE KEY-----" },
     ];

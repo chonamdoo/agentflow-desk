@@ -489,6 +489,13 @@ export class TakeoverController {
     if (activeCard) {
       activeCard.status = "open";
     }
+    if (!this.recoveryCompleted) {
+      this.state = "BLOCKED_RECOVERY";
+      this.runAttention = "NEEDS_YOU";
+      this.stepOutcome = "blocked_recovery";
+      this.arbiter.setOwner("none");
+      return false;
+    }
     this.state = "WAITING_HUMAN_WALL";
     this.arbiter.setOwner("none");
     return false;
