@@ -241,8 +241,8 @@ def test_open_decisions_and_rebuttals_never_add_evidence_or_change_a_verdict(af_
     # At done with an answered decision but no approvals: still unmet.
     other = _run(af_bin, repo, 2)
     other.add(gh.tree(lf.SHA_B), _opened("d1"), lf.edge_taken("i3", "exited", "verify", "i4"),
-              lf.edge_taken("i4", "green", "review", "i5"), lf.edge_taken("i5", "approve", "spec_check", "i6"),
-              lf.edge_taken("i6", "met", "done", "i7"))
+              gh.verify(lf.SHA_B), lf.edge_taken("i4", "green", "review", "i5"),
+              lf.edge_taken("i5", "approve", "spec_check", "i6"), lf.edge_taken("i6", "met", "done", "i7"))
     other.add(_answer("d1", _seq(other, "decision.opened")))
     blocked = other.decision()
     assert blocked["reason"] == "done_unmet" and "review" in blocked["missing"]
