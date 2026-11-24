@@ -88,6 +88,7 @@ const TOP: &[&str] = &[
     "branching",
     "gates",
     "execution",
+    "review",
     "review_angles",
     "skills",
     "architecture",
@@ -112,6 +113,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "gates",
     "pr",
     "provision",
+    "review",
     "review_angles",
     "test_paths",
     "test_config_paths",
@@ -772,6 +774,23 @@ fn section(cx: &Cx, key: &str, node: &Node, pid: &str) -> R<J> {
                 gradle(cx, v, &o.at("gradle"))?;
             }
         }
+        "review" => {
+            let o = obj(
+                cx,
+                node,
+                path,
+                &["require_full_coverage", "exclude", "rules"],
+            )?;
+            if let Some(v) = o.get("require_full_coverage") {
+                crate::schema::boolean(cx, v, &o.at("require_full_coverage"))?;
+            }
+            if let Some(v) = o.get("exclude") {
+                globs(cx, v, &o.at("exclude"))?;
+            }
+            if let Some(v) = o.get("rules") {
+                crate::review_rules::validate_rule_entries(cx, v, &o.at("rules"))?;
+            }
+        }
         "retention" => {
             let o = obj(cx, node, path, &["runs_days", "transcripts_days"])?;
             for key in ["runs_days", "transcripts_days"] {
@@ -1294,5 +1313,51 @@ mod tests {
             overridden.local_override_digest,
             Some(canonical_digest(&overridden.profile))
         );
+    }
+
+    #[test]
+    fn review_section_is_accepted_overridable_and_validated() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "p",
+            None,
+            Some(src(
+                "p.yaml",
+                concat!(
+                    "id: p\n",
+                    "branching: {base: main, integration: main}\n",
+                    "review:\n",
+                    "  require_full_coverage: true\n",
+                    "  exclude: [dist/**]\n",
+                    "  rules:\n",
+                    "    - path: \"**/*.rs\"\n",
+                    "      rule: \"Check error propagation\"\n",
+                    "      merge_system_rule: true\n",
+                ),
+            )),
+            Some(src(
+                "p.local.yaml",
+                "review:\n  require_full_coverage: false\n",
+            )),
+            None,
+        )
+        .unwrap();
+        let cfg = crate::review_rules::profile_review_config(&resolved.profile);
+        assert!(!cfg.require_full_coverage);
+        assert_eq!(cfg.exclude, vec!["dist/**"]);
+        assert_eq!(cfg.rules.len(), 1);
+        assert!(cfg.rules[0].merge_system_rule);
+
+        let bad = resolve(
+            "p",
+            None,
+            Some(src("p.yaml", "id: p\nreview:\n  unknown_key: true\n")),
+            None,
+            None,
+        );
+        assert!(bad.is_err());
     }
 }

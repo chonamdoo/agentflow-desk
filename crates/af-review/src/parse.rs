@@ -22,6 +22,23 @@ pub enum Verdict {
     RequestChanges,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingSeverity {
+    MustFix,
+    ShouldFix,
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub id: String,
+    pub severity: FindingSeverity,
+    pub path: String,
+    pub line: u64,
+    pub message: String,
+    pub snippet: Option<String>,
+}
+
 /// Why an output is unreadable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreadable {
@@ -52,6 +69,9 @@ pub struct Parsed {
     pub verdict: Result<Verdict, Unreadable>,
     /// The unfenced `<key>: fail` markers, in order.
     pub fail_markers: Vec<String>,
+    pub findings: Vec<Finding>,
+    pub coverage: Vec<crate::diff_index::CoverageEntry>,
+    pub contradiction_overridden: bool,
 }
 
 fn fence_run(line: &str) -> Option<(u8, usize)> {
@@ -106,11 +126,89 @@ fn is_marker_key(key: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn parse_finding_line(line: &str) -> Option<Finding> {
+    let mut parts = line.splitn(4, [' ', '\t']);
+    let id = parts.next()?.trim();
+    if !id.starts_with('F') || id.len() < 2 || !id[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let rest_after_id = line[id.len()..].trim_start_matches([' ', '\t']);
+    let mut tokens = rest_after_id.split_whitespace();
+    let sev_tok = tokens.next()?;
+    let severity = match sev_tok {
+        "must-fix" => FindingSeverity::MustFix,
+        "should-fix" => FindingSeverity::ShouldFix,
+        "note" => FindingSeverity::Note,
+        _ => return None,
+    };
+    let rest_after_sev = rest_after_id[sev_tok.len()..].trim_start_matches([' ', '\t']);
+    let loc_tok = rest_after_sev.split_whitespace().next()?;
+    let cleaned_loc = loc_tok
+        .trim_matches('`')
+        .trim_end_matches([',', ';', ':', ')']);
+    let (raw_path, raw_line) = cleaned_loc.rsplit_once(':')?;
+    let line_num: u64 = raw_line.parse().ok()?;
+    if line_num == 0 || raw_path.is_empty() {
+        return None;
+    }
+    let message = rest_after_sev[loc_tok.len()..]
+        .trim_start_matches([' ', '\t', '—', '-', ':'])
+        .trim()
+        .to_owned();
+    Some(Finding {
+        id: id.to_owned(),
+        severity,
+        path: raw_path.to_owned(),
+        line: line_num,
+        message,
+        snippet: None,
+    })
+}
+
+fn parse_coverage_line(line: &str) -> Option<crate::diff_index::CoverageEntry> {
+    let rest = line
+        .strip_prefix("coverage:")?
+        .trim_start_matches([' ', '\t']);
+    let (status, tail) = if let Some(after) = rest.strip_prefix("reviewed")
+        && after.starts_with([' ', '\t'])
+    {
+        (
+            crate::diff_index::CoverageStatus::Reviewed,
+            after.trim_start_matches([' ', '\t']),
+        )
+    } else if let Some(after) = rest.strip_prefix("skipped")
+        && after.starts_with([' ', '\t'])
+    {
+        (
+            crate::diff_index::CoverageStatus::Skipped,
+            after.trim_start_matches([' ', '\t']),
+        )
+    } else {
+        return None;
+    };
+    let path_tok = tail.split_whitespace().next()?;
+    let path = path_tok.trim_matches('`').trim_end_matches([',', ';']);
+    if path.is_empty() {
+        return None;
+    }
+    let reason = tail[path_tok.len()..]
+        .trim_start_matches([' ', '\t', '—', '-', ':'])
+        .trim();
+    Some(crate::diff_index::CoverageEntry {
+        status,
+        path: path.to_owned(),
+        reason: (!reason.is_empty()).then(|| reason.to_owned()),
+    })
+}
+
 /// Judge one reviewer output.
 pub fn parse(output: &[u8]) -> Parsed {
     let unreadable = |why| Parsed {
         verdict: Err(why),
         fail_markers: Vec::new(),
+        findings: Vec::new(),
+        coverage: Vec::new(),
+        contradiction_overridden: false,
     };
     let Ok(text) = core::str::from_utf8(output) else {
         return unreadable(Unreadable::InvalidUtf8);
@@ -122,6 +220,10 @@ pub fn parse(output: &[u8]) -> Parsed {
     let mut fence: Option<(u8, usize)> = None;
     let mut verdicts: Vec<Verdict> = Vec::new();
     let mut fail_markers = Vec::new();
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut coverage: Vec<crate::diff_index::CoverageEntry> = Vec::new();
+    let mut expect_snippet = false;
+    let mut active_snippet_fence: Option<Vec<String>> = None;
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if ambiguous(line, fence.is_some()) {
@@ -130,39 +232,93 @@ pub fn parse(output: &[u8]) -> Parsed {
         if let Some(open) = fence {
             if closes(line, open) {
                 fence = None;
+                if let Some(buf) = active_snippet_fence.take()
+                    && let Some(last) = findings.last_mut()
+                    && last.snippet.is_none()
+                {
+                    let joined = buf.join("\n");
+                    if !joined.trim().is_empty() {
+                        last.snippet = Some(joined);
+                    }
+                }
+            } else if let Some(buf) = active_snippet_fence.as_mut() {
+                buf.push(line.to_owned());
             }
             continue;
         }
         if let Some(open) = fence_run(line) {
             fence = Some(open);
+            if expect_snippet {
+                active_snippet_fence = Some(Vec::new());
+                expect_snippet = false;
+            }
             continue;
         }
         let line = line.trim_end_matches([' ', '\t']);
         match line {
-            "verdict: approve" => verdicts.push(Verdict::Approve),
-            "verdict: request-changes" => verdicts.push(Verdict::RequestChanges),
+            "verdict: approve" => {
+                verdicts.push(Verdict::Approve);
+                expect_snippet = false;
+            }
+            "verdict: request-changes" => {
+                verdicts.push(Verdict::RequestChanges);
+                expect_snippet = false;
+            }
             _ => {
                 if let Some(key) = line.strip_suffix(": fail")
                     && key != "verdict"
                     && is_marker_key(key)
                 {
                     fail_markers.push(key.to_owned());
+                    expect_snippet = false;
+                } else if let Some(finding) = parse_finding_line(line) {
+                    findings.push(finding);
+                    expect_snippet = true;
+                } else if let Some(entry) = parse_coverage_line(line) {
+                    coverage.push(entry);
+                    expect_snippet = false;
+                } else if expect_snippet
+                    && let Some(snip) = line.trim_start().strip_prefix("snippet:")
+                {
+                    if let Some(last) = findings.last_mut()
+                        && last.snippet.is_none()
+                    {
+                        let trimmed = snip.trim().trim_matches('`');
+                        if !trimmed.is_empty() {
+                            last.snippet = Some(trimmed.to_owned());
+                        }
+                    }
+                    expect_snippet = false;
+                } else if !line.trim().is_empty() {
+                    expect_snippet = false;
                 }
             }
         }
     }
+    let has_must_fix = findings
+        .iter()
+        .any(|f| f.severity == FindingSeverity::MustFix);
+    let mut contradiction_overridden = false;
     let verdict = match verdicts.as_slice() {
         [] => Err(Unreadable::NoVerdict),
-        [one] => Ok(if fail_markers.is_empty() {
-            *one
-        } else {
-            Verdict::RequestChanges
-        }),
+        [one] => {
+            if *one == Verdict::Approve && has_must_fix {
+                contradiction_overridden = true;
+                Ok(Verdict::RequestChanges)
+            } else if fail_markers.is_empty() {
+                Ok(*one)
+            } else {
+                Ok(Verdict::RequestChanges)
+            }
+        }
         _ => Err(Unreadable::MultipleVerdicts),
     };
     Parsed {
         verdict,
         fail_markers,
+        findings,
+        coverage,
+        contradiction_overridden,
     }
 }
 
@@ -282,5 +438,65 @@ mod tests {
             n += 1;
         }
         assert!(n >= 20, "{n}");
+    }
+
+    #[test]
+    fn must_fix_finding_overrides_approve_fail_closed() {
+        let out = parse(b"F1 must-fix src/auth.rs:42 -- unwrap on user token\nverdict: approve\n");
+        assert_eq!(out.verdict, Ok(Verdict::RequestChanges));
+        assert!(out.contradiction_overridden);
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].id, "F1");
+        assert_eq!(out.findings[0].severity, FindingSeverity::MustFix);
+        assert_eq!(out.findings[0].path, "src/auth.rs");
+        assert_eq!(out.findings[0].line, 42);
+    }
+
+    #[test]
+    fn should_fix_and_note_do_not_override_approve() {
+        let out = parse(
+            b"F1 should-fix src/a.rs:10 -- naming\nF2 note src/b.rs:5 -- minor\nverdict: approve\n",
+        );
+        assert_eq!(out.verdict, Ok(Verdict::Approve));
+        assert!(!out.contradiction_overridden);
+        assert_eq!(out.findings.len(), 2);
+    }
+
+    #[test]
+    fn fenced_findings_and_coverage_are_ignored_while_snippets_and_coverage_parse() {
+        let text = concat!(
+            "```\n",
+            "F1 must-fix src/fake.rs:1 -- inside fence\n",
+            "coverage: reviewed src/fake.rs\n",
+            "```\n",
+            "F2 should-fix `src/real.rs:12` — check error path\n",
+            "```rust\n",
+            "let x = foo()?;\n",
+            "```\n",
+            "F3 note src/other.rs:7 -- check default\n",
+            "snippet: let y = 0;\n",
+            "coverage: reviewed src/real.rs\n",
+            "coverage: skipped src/other.rs — generated fixture\n",
+            "verdict: approve\n",
+        );
+        let out = parse(text.as_bytes());
+        assert_eq!(out.verdict, Ok(Verdict::Approve));
+        assert!(!out.contradiction_overridden);
+        assert_eq!(out.findings.len(), 2);
+        assert_eq!(out.findings[0].path, "src/real.rs");
+        assert_eq!(out.findings[0].snippet.as_deref(), Some("let x = foo()?;"));
+        assert_eq!(out.findings[1].snippet.as_deref(), Some("let y = 0;"));
+        assert_eq!(out.coverage.len(), 2);
+        assert_eq!(
+            out.coverage[0].status,
+            crate::diff_index::CoverageStatus::Reviewed
+        );
+        assert_eq!(out.coverage[0].path, "src/real.rs");
+        assert_eq!(
+            out.coverage[1].status,
+            crate::diff_index::CoverageStatus::Skipped
+        );
+        assert_eq!(out.coverage[1].path, "src/other.rs");
+        assert_eq!(out.coverage[1].reason.as_deref(), Some("generated fixture"));
     }
 }
