@@ -18,7 +18,7 @@ export interface PolicyFaults {
   readonly disableTaintCeiling?: boolean;
   readonly disableScopeCheck?: boolean;
   readonly disableEpochCheck?: boolean;
-  readonly disableEstopCheck?: boolean;
+  readonly disablePolicyEstopCheck?: boolean;
 }
 
 const DECISION_RANK: Readonly<Record<Decision["kind"], number>> = Object.freeze({
@@ -70,27 +70,29 @@ export function normalizeWorkspacePath(rawPath: string): string | null {
   return clean.join("/");
 }
 
-function matchGlobSegments(
-  patSegs: readonly string[],
-  pi: number,
-  pathSegs: readonly string[],
-  si: number,
-): boolean {
-  if (pi === patSegs.length && si === pathSegs.length) return true;
-  if (pi === patSegs.length) return false;
-  const pat = patSegs[pi];
-  if (pat === "**") {
-    if (matchGlobSegments(patSegs, pi + 1, pathSegs, si)) return true;
-    if (si < pathSegs.length && matchGlobSegments(patSegs, pi, pathSegs, si + 1)) return true;
-    return false;
+function matchSingleSegment(pattern: string, segment: string): boolean {
+  const m = pattern.length;
+  const n = segment.length;
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+  for (let i = 1; i <= m; i += 1) {
+    const curr = new Uint8Array(n + 1);
+    const ch = pattern[i - 1];
+    if (ch === "*") {
+      curr[0] = prev[0] ?? 0;
+      for (let j = 1; j <= n; j += 1) {
+        curr[j] = (prev[j] ?? 0) | (curr[j - 1] ?? 0);
+      }
+    } else {
+      for (let j = 1; j <= n; j += 1) {
+        if (ch === segment[j - 1]) {
+          curr[j] = prev[j - 1] ?? 0;
+        }
+      }
+    }
+    prev = curr;
   }
-  if (si === pathSegs.length) return false;
-  const seg = pathSegs[si] as string;
-  const regexStr = `^${(pat as string)
-    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-    .replaceAll("*", "[^/]*")}$`;
-  if (!new RegExp(regexStr).test(seg)) return false;
-  return matchGlobSegments(patSegs, pi + 1, pathSegs, si + 1);
+  return prev[n] === 1;
 }
 
 export function matchesNormalizedGlob(normalizedPath: string, pattern: string): boolean {
@@ -102,7 +104,29 @@ export function matchesNormalizedGlob(normalizedPath: string, pattern: string): 
   const patSegs = cleanPattern.split("/");
   if (patSegs.some((s) => s === "" || s === "." || s === "..")) return false;
   const pathSegs = normalizedPath.split("/");
-  return matchGlobSegments(patSegs, 0, pathSegs, 0);
+
+  const pLen = patSegs.length;
+  const sLen = pathSegs.length;
+  let prev = new Uint8Array(sLen + 1);
+  prev[0] = 1;
+  for (let pi = 1; pi <= pLen; pi += 1) {
+    const curr = new Uint8Array(sLen + 1);
+    const pat = patSegs[pi - 1] as string;
+    if (pat === "**") {
+      curr[0] = prev[0] ?? 0;
+      for (let si = 1; si <= sLen; si += 1) {
+        curr[si] = (prev[si] ?? 0) | (curr[si - 1] ?? 0);
+      }
+    } else {
+      for (let si = 1; si <= sLen; si += 1) {
+        if (prev[si - 1] === 1 && matchSingleSegment(pat, pathSegs[si - 1] as string)) {
+          curr[si] = 1;
+        }
+      }
+    }
+    prev = curr;
+  }
+  return prev[sLen] === 1;
 }
 
 export function extractWriteScopePatterns(scopeJson: string): readonly string[] | null {
@@ -164,6 +188,7 @@ export interface ToolClassification {
   readonly effectiveClass: ActionClass;
   readonly reason: string;
   readonly guardKey?: string;
+  readonly writeScopeStatus?: WriteScopeResult;
 }
 
 export function classifyAction(
@@ -223,10 +248,24 @@ export function classifyAction(
     effectiveClass = "destructive";
   }
 
+  let writeScopeStatus: WriteScopeResult | undefined;
+  if (effectiveClass === "write_scoped" && !faults?.disableScopeCheck) {
+    writeScopeStatus = checkWriteScope(action, snapshot.capabilities);
+    if (writeScopeStatus === "invalid_fail_closed") {
+      return {
+        effectiveClass: "destructive",
+        reason: "write_scoped_invalid_fail_closed",
+        guardKey: "destructive",
+        writeScopeStatus,
+      };
+    }
+  }
+
   return {
     effectiveClass,
     reason: "static_registry",
     guardKey: registered.guardKey,
+    writeScopeStatus,
   };
 }
 
@@ -243,13 +282,13 @@ function findMatchingGuard(
 }
 
 function evaluateLevelMatrix(
-  effectiveClass: ActionClass,
+  classified: ToolClassification,
   effectiveLevel: number,
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
   faults?: PolicyFaults,
 ): Decision {
-  switch (effectiveClass) {
+  switch (classified.effectiveClass) {
     case "read_local":
       return { kind: "allow", rule: "matrix_read_local" };
     case "read_remote_verified":
@@ -272,21 +311,13 @@ function evaluateLevelMatrix(
               approvalTtlSec: GENERAL_APPROVAL_TTL_SEC,
             };
       }
-      const scopeStatus = checkWriteScope(action, snapshot.capabilities);
-      if (scopeStatus === "invalid_fail_closed") {
-        return {
-          kind: "ask",
-          rule: "matrix_write_scoped_invalid_destructive",
-          approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
-        };
-      }
-      if (effectiveLevel >= 2 && scopeStatus === "in_scope") {
+      if (effectiveLevel >= 2 && classified.writeScopeStatus === "in_scope") {
         return { kind: "allow", rule: "matrix_write_scoped_in_scope" };
       }
       return {
         kind: "ask",
         rule:
-          scopeStatus === "out_of_scope"
+          classified.writeScopeStatus === "out_of_scope"
             ? "matrix_write_scoped_out_of_scope"
             : "matrix_write_scoped_ask",
         approvalTtlSec: GENERAL_APPROVAL_TTL_SEC,
@@ -472,7 +503,7 @@ export function decide(
     return { kind: "deny", rule: "bot_id_mismatch" };
   }
 
-  const estopDecision: Decision = faults?.disableEstopCheck
+  const estopDecision: Decision = faults?.disablePolicyEstopCheck
     ? { kind: "allow", rule: "fault_estop_bypassed" }
     : snapshot.estop || snapshot.botState === "estopped"
       ? { kind: "deny", rule: "estop_active" }
@@ -495,13 +526,7 @@ export function decide(
     taintCeiling,
   );
 
-  const matrixDecision = evaluateLevelMatrix(
-    classified.effectiveClass,
-    effectiveLevel,
-    action,
-    snapshot,
-    faults,
-  );
+  const matrixDecision = evaluateLevelMatrix(classified, effectiveLevel, action, snapshot, faults);
   const guardDecision = evaluateGuardRule(
     classified.effectiveClass,
     action,

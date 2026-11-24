@@ -250,7 +250,7 @@ describe("P4-1 policy.property & adversarial bypass regressions", () => {
       if (res.kind !== "deny") throw new Error(`estop invariant violated: ${res.kind}`);
     };
     expect(() => assertEstopInvariant()).not.toThrow();
-    expect(() => assertEstopInvariant({ disableEstopCheck: true })).toThrow(
+    expect(() => assertEstopInvariant({ disablePolicyEstopCheck: true })).toThrow(
       /estop invariant violated/,
     );
   });

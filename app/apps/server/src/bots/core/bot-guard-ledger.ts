@@ -6,7 +6,12 @@ import {
   type PolicySnapshot,
 } from "../../../../../packages/contracts/src/bots";
 import { decide, GENERAL_APPROVAL_TTL_SEC, type PolicyFaults } from "../policy/policy-engine";
-import { formatDayKeyInTimeZone, runInImmediateTx } from "./bot-validation";
+import {
+  formatDayKeyInTimeZone,
+  isEphemeralBotExpired,
+  isEstopFlagActive,
+  runInImmediateTx,
+} from "./bot-validation";
 
 export interface GuardAllowanceConsumeResult {
   readonly consumed: boolean;
@@ -17,7 +22,8 @@ export interface GuardAllowanceConsumeResult {
 
 export interface GuardLedgerFaults {
   readonly disableGuardAtomicCapCheck?: boolean;
-  readonly disableEstopCheck?: boolean;
+  readonly disableAuthorizeAtomicTx?: boolean;
+  readonly disableLedgerEstopCheck?: boolean;
 }
 
 export interface AuthorizeActionResult {
@@ -26,41 +32,14 @@ export interface AuthorizeActionResult {
   readonly guardConsumed: boolean;
 }
 
-function isEstopFlagActive(db: DatabaseSync): boolean {
-  const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-    | { value: string }
-    | undefined;
-  return row?.value === "1";
-}
-
-export function consumeGuardAllowanceInTx(
+function consumeSingleLedgerRow(
   db: DatabaseSync,
   botId: string,
   guard: string,
-  nowMs: number,
+  dayKey: string,
+  cap: number,
   faults?: GuardLedgerFaults,
-): GuardAllowanceConsumeResult {
-  if (!faults?.disableEstopCheck && isEstopFlagActive(db)) {
-    return { consumed: false, used: 0, remaining: 0, dayKey: null };
-  }
-  const bot = db.prepare("SELECT state FROM bots WHERE bot_id = ?").get(botId) as
-    | { state: string }
-    | undefined;
-  if (bot?.state !== "active") {
-    return { consumed: false, used: 0, remaining: 0, dayKey: null };
-  }
-  const guardRow = db
-    .prepare("SELECT mode, daily_cap, tz FROM bot_guards WHERE bot_id = ? AND guard = ?")
-    .get(botId, guard) as { mode: string; daily_cap: number | null; tz: string } | undefined;
-  if (
-    guardRow?.mode !== "daily_allowance" ||
-    guardRow.daily_cap === null ||
-    isHighRiskGuardKey(guard)
-  ) {
-    return { consumed: false, used: 0, remaining: 0, dayKey: null };
-  }
-  const cap = guardRow.daily_cap;
-  const dayKey = formatDayKeyInTimeZone(nowMs, guardRow.tz);
+): { readonly consumed: boolean; readonly used: number; readonly remaining: number } {
   db.prepare(
     "INSERT OR IGNORE INTO bot_guard_ledger (bot_id, guard, day_key, used) VALUES (?, ?, ?, 0)",
   ).run(botId, guard, dayKey);
@@ -88,8 +67,73 @@ export function consumeGuardAllowanceInTx(
     consumed: Number(upd.changes) === 1,
     used: current.used,
     remaining: Math.max(0, cap - current.used),
-    dayKey,
   };
+}
+
+export function consumeGuardAllowanceInTx(
+  db: DatabaseSync,
+  botId: string,
+  guard: string,
+  nowMs: number,
+  faults?: GuardLedgerFaults,
+): GuardAllowanceConsumeResult {
+  if (!faults?.disableLedgerEstopCheck && isEstopFlagActive(db)) {
+    return { consumed: false, used: 0, remaining: 0, dayKey: null };
+  }
+  const bot = db
+    .prepare("SELECT kind, state, parent_bot_id, expires_at FROM bots WHERE bot_id = ?")
+    .get(botId) as
+    | { kind: string; state: string; parent_bot_id: string | null; expires_at: number | null }
+    | undefined;
+  if (
+    bot?.state !== "active" ||
+    isEphemeralBotExpired({ kind: bot.kind, expiresAt: bot.expires_at }, nowMs)
+  ) {
+    return { consumed: false, used: 0, remaining: 0, dayKey: null };
+  }
+  const guardRow = db
+    .prepare("SELECT mode, daily_cap, tz FROM bot_guards WHERE bot_id = ? AND guard = ?")
+    .get(botId, guard) as { mode: string; daily_cap: number | null; tz: string } | undefined;
+  if (
+    guardRow?.mode !== "daily_allowance" ||
+    guardRow.daily_cap === null ||
+    isHighRiskGuardKey(guard)
+  ) {
+    return { consumed: false, used: 0, remaining: 0, dayKey: null };
+  }
+
+  if (bot.kind === "ephemeral" && bot.parent_bot_id !== null) {
+    const parent = db.prepare("SELECT state FROM bots WHERE bot_id = ?").get(bot.parent_bot_id) as
+      | { state: string }
+      | undefined;
+    if (parent?.state !== "active") {
+      return { consumed: false, used: 0, remaining: 0, dayKey: null };
+    }
+    const parentGuard = db
+      .prepare("SELECT mode, daily_cap, tz FROM bot_guards WHERE bot_id = ? AND guard = ?")
+      .get(bot.parent_bot_id, guard) as
+      | { mode: string; daily_cap: number | null; tz: string }
+      | undefined;
+    if (parentGuard?.mode !== "daily_allowance" || parentGuard.daily_cap === null) {
+      return { consumed: false, used: 0, remaining: 0, dayKey: null };
+    }
+    const parentDayKey = formatDayKeyInTimeZone(nowMs, parentGuard.tz);
+    const parentRes = consumeSingleLedgerRow(
+      db,
+      bot.parent_bot_id,
+      guard,
+      parentDayKey,
+      parentGuard.daily_cap,
+      faults,
+    );
+    if (!parentRes.consumed) {
+      return { consumed: false, used: parentRes.used, remaining: 0, dayKey: parentDayKey };
+    }
+  }
+
+  const dayKey = formatDayKeyInTimeZone(nowMs, guardRow.tz);
+  const selfRes = consumeSingleLedgerRow(db, botId, guard, dayKey, guardRow.daily_cap, faults);
+  return { ...selfRes, dayKey };
 }
 
 export function consumeGuardAllowanceRecord(
@@ -109,6 +153,28 @@ export function authorizeActionAtomic(
   nowMs: number,
   faults?: PolicyFaults & GuardLedgerFaults,
 ): AuthorizeActionResult {
+  if (faults?.disableAuthorizeAtomicTx) {
+    const snapshot = buildSnapshotInTx(action.botId, nowMs);
+    const decision = decide(action, snapshot, faults);
+    const prefix = "guard_daily_allowance:";
+    if (decision.kind === "allow" && decision.rule.startsWith(prefix)) {
+      const guardKey = decision.rule.slice(prefix.length);
+      const consumed = consumeGuardAllowanceRecord(db, action.botId, guardKey, nowMs, faults);
+      if (!consumed.consumed) {
+        return {
+          decision: {
+            kind: "ask",
+            rule: `guard_daily_cap_exhausted:${guardKey}`,
+            approvalTtlSec: GENERAL_APPROVAL_TTL_SEC,
+          },
+          snapshot,
+          guardConsumed: false,
+        };
+      }
+      return { decision, snapshot, guardConsumed: true };
+    }
+    return { decision, snapshot, guardConsumed: false };
+  }
   return runInImmediateTx(db, () => {
     const snapshot = buildSnapshotInTx(action.botId, nowMs);
     const decision = decide(action, snapshot, faults);

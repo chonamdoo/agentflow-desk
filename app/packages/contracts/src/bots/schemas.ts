@@ -275,6 +275,8 @@ export const BotApprovalSchema = z
     runId: z.string().min(1).max(128),
     actionId: z.string().min(1).max(128),
     actionClass: ActionClassSchema,
+    reversible: z.boolean(),
+    tainted: z.boolean(),
     payloadSha256: Sha256HexSchema,
     policyEpoch: z.number().int().min(1),
     status: ApprovalStatusSchema,

@@ -5,13 +5,17 @@ import { describe, expect, it } from "vitest";
 import { decide } from "../policy/policy-engine";
 import {
   BASE_REGISTERED_TOOLS,
+  COMMIT_40,
+  MANIFEST_V1,
   makeAction,
   PAYLOAD_HASH_A,
   SOUL_HASH,
+  TREE_HASH_64,
   WORKSPACE_GLOB,
   WORKSPACE_REPORTS_GLOB,
 } from "../policy/test-fixtures";
 import { BotStore, BotStoreError, DEFAULT_EPHEMERAL_TTL_MS } from "./bot-store";
+import { isScopeSubset } from "./bot-validation";
 
 function createStore(dbPath = ":memory:", now = () => 1_700_000_000_000): BotStore {
   const store = new BotStore(dbPath, { now });
@@ -26,8 +30,8 @@ function createStore(dbPath = ":memory:", now = () => 1_700_000_000_000): BotSto
   return store;
 }
 
-describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagation", () => {
-  it("voids open approvals and denies stale queued actions on permission updates and estop", () => {
+describe("P4-1 epoch.stale, estop persistence, ephemeral expiry & hierarchy propagation", () => {
+  it("voids open approvals and denies stale queued actions on permission, skill, binding updates and estop", () => {
     const dir = mkdtempSync(join(tmpdir(), "afdesk-p4-estop-"));
     const dbPath = join(dir, "desk.db");
     let nowMs = 1_700_000_000_000;
@@ -61,7 +65,7 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
         payloadSha256: PAYLOAD_HASH_A,
         ttlSec: 300,
       });
-      store.approveRequest(apr.approvalId, { approvedBy: "owner", channel: "desktop", nowMs });
+      store.approveRequest(apr.approvalId, { approvedBy: "owner", channel: "desktop" });
 
       nowMs += 1_000;
       const updated = store.updatePermissions(bot.botId, {
@@ -78,6 +82,25 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
       expect(updated.policyEpoch).toBe(2);
       expect(store.getApproval(apr.approvalId)?.status).toBe("void");
 
+      store.pinSkill({
+        botId: bot.botId,
+        skillId: "sk_audit",
+        gitCommit: COMMIT_40,
+        treeSha256: TREE_HASH_64,
+        pinnedBy: "owner",
+      });
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(3);
+
+      store.upsertProviderBinding({
+        bindingId: "bind_cli",
+        harness: "claude-code",
+        model: "claude-opus-4-6",
+        authMode: "host_cli_login",
+        vaultRef: null,
+        endpoint: null,
+      });
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(4);
+
       const snap = store.buildPolicySnapshot(bot.botId, {
         chainAuthorityCeiling: 3,
         registeredTools: BASE_REGISTERED_TOOLS,
@@ -87,7 +110,7 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
         kind: "deny",
         rule: "stale_policy_epoch",
       });
-      expect(decide(makeAction("send", { botId: bot.botId, policyEpoch: 2 }), snap).kind).toBe(
+      expect(decide(makeAction("send", { botId: bot.botId, policyEpoch: 4 }), snap).kind).toBe(
         "ask",
       );
 
@@ -99,12 +122,13 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
         payloadSha256: PAYLOAD_HASH_A,
         ttlSec: 300,
       });
-      store.approveRequest(apr2.approvalId, { approvedBy: "owner", channel: "desktop", nowMs });
+      store.approveRequest(apr2.approvalId, { approvedBy: "owner", channel: "desktop" });
 
-      const estopRes = store.triggerEstop(nowMs + 500);
+      nowMs += 500;
+      const estopRes = store.triggerEstop();
       expect(estopRes.voidedApprovals).toBe(1);
       expect(store.isEstopActive()).toBe(true);
-      expect(store.getBot(bot.botId)?.policyEpoch).toBe(3);
+      expect(store.getBot(bot.botId)?.policyEpoch).toBe(5);
       expect(store.getBot(bot.botId)?.state).toBe("estopped");
       expect(store.getApproval(apr2.approvalId)?.status).toBe("void");
 
@@ -117,7 +141,7 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
           registeredTools: BASE_REGISTERED_TOOLS,
         });
         expect(
-          decide(makeAction("read_local", { botId: bot.botId, policyEpoch: 3 }), estopSnap),
+          decide(makeAction("read_local", { botId: bot.botId, policyEpoch: 5 }), estopSnap),
         ).toEqual({ kind: "deny", rule: "estop_active" });
 
         expect(() =>
@@ -127,6 +151,18 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
         reopened.clearEstop({ clearedBy: "owner", channel: "mobile_biometric" });
         expect(reopened.isEstopActive()).toBe(false);
         expect(reopened.getBot(bot.botId)?.state).toBe("paused");
+
+        expect(() =>
+          reopened.createBot({
+            slug: "eph-from-paused",
+            displayName: "Paused Child",
+            kind: "ephemeral",
+            role: "Tmp",
+            soulSha256: SOUL_HASH,
+            bindingId: "bind_cli",
+            parentBotId: bot.botId,
+          }),
+        ).toThrow(/must be an active/);
       } finally {
         reopened.close();
       }
@@ -135,8 +171,22 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
     }
   });
 
-  it("H2: enforces ephemeral level/scope/guard/TTL subset on create & update and propagates parent restriction/archival", () => {
-    const nowMs = 1_700_000_000_000;
+  it("H-C & H-D & M-c: denies expired ephemeral bot before sweep, blocks multi-key scope bypass, and checks connection hierarchy", () => {
+    expect(
+      isScopeSubset(
+        JSON.stringify({ origins: ["a"], repos: ["*"], globs: [WORKSPACE_GLOB] }),
+        JSON.stringify({ origins: ["a"], repos: ["r1"] }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isScopeSubset(
+        JSON.stringify({ origins: ["a"], repos: ["r1"] }),
+        JSON.stringify({ origins: ["a", "b"], repos: ["r1", "r2"] }),
+      ),
+    ).toBe(true);
+
+    let nowMs = 1_700_000_000_000;
     const store = createStore(":memory:", () => nowMs);
     const { bot: parent } = store.createBot({
       botId: "bot_parent",
@@ -157,6 +207,16 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
           dailyCap: null,
           perActionCapMinor: 500,
           tz: "UTC",
+        },
+      ],
+    });
+    store.updatePermissions(parent.botId, {
+      connections: [
+        {
+          connectorId: "conn_docs",
+          toolManifestSha256: MANIFEST_V1,
+          verifiedReadOnly: false,
+          vaultRef: null,
         },
       ],
     });
@@ -186,7 +246,7 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
         bindingId: "bind_cli",
         parentBotId: parent.botId,
       }),
-    ).toThrow(/ephemeral_level_exceeds_parent|exceeds parent/i);
+    ).toThrow(/exceeds parent/i);
 
     expect(() =>
       store.createBot({
@@ -236,6 +296,7 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
       autonomyLevel: 2,
       bindingId: "bind_cli",
       parentBotId: parent.botId,
+      expiresAt: nowMs + 60_000,
       capabilities: [
         { capability: "fs.write", scopeJson: JSON.stringify({ glob: "workspace/reports/q1.md" }) },
       ],
@@ -250,9 +311,18 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
       ],
     });
 
-    expect(() => store.updatePermissions(child.botId, { autonomyLevel: 3 })).toThrow(
-      /exceeds parent/,
-    );
+    expect(() =>
+      store.updatePermissions(child.botId, {
+        connections: [
+          {
+            connectorId: "conn_docs",
+            toolManifestSha256: MANIFEST_V1,
+            verifiedReadOnly: true,
+            vaultRef: null,
+          },
+        ],
+      }),
+    ).toThrow(/verifiedReadOnly/);
 
     const childApr = store.createApprovalRequest({
       botId: child.botId,
@@ -262,34 +332,25 @@ describe("P4-1 epoch.stale, estop persistence, and ephemeral hierarchy propagati
       payloadSha256: PAYLOAD_HASH_A,
       ttlSec: 300,
     });
-    store.approveRequest(childApr.approvalId, { approvedBy: "owner", channel: "desktop", nowMs });
+    store.approveRequest(childApr.approvalId, { approvedBy: "owner", channel: "desktop" });
 
-    store.updatePermissions(parent.botId, { autonomyLevel: 1 });
-    expect(store.getBot(child.botId)?.state).toBe("archived");
-    expect(store.getApproval(childApr.approvalId)?.status).toBe("void");
+    nowMs += 60_001;
+    const expiredAuth = store.authorizeAction(
+      makeAction("read_local", { botId: child.botId, policyEpoch: child.policyEpoch }),
+      { chainAuthorityCeiling: 3, registeredTools: BASE_REGISTERED_TOOLS },
+    );
+    expect(expiredAuth.decision).toEqual({ kind: "deny", rule: "bot_archived" });
+    expect(
+      store.consumeApproval({
+        approvalId: childApr.approvalId,
+        botId: child.botId,
+        payloadSha256: PAYLOAD_HASH_A,
+        policyEpoch: child.policyEpoch,
+      }),
+    ).toEqual({ consumed: false, reason: "bot_not_active" });
 
-    const { bot: child2 } = store.createBot({
-      botId: "bot_child2",
-      slug: "eph-ok-2",
-      displayName: "Eph OK 2",
-      kind: "ephemeral",
-      role: "Tmp 2",
-      soulSha256: SOUL_HASH,
-      autonomyLevel: 1,
-      bindingId: "bind_cli",
-      parentBotId: parent.botId,
-      guards: [
-        {
-          guard: "send:email",
-          mode: "deny",
-          dailyCap: null,
-          perActionCapMinor: 100,
-          tz: "UTC",
-        },
-      ],
-    });
     store.archiveBot(parent.botId);
-    expect(store.getBot(child2.botId)?.state).toBe("archived");
+    expect(store.getBot(child.botId)?.state).toBe("archived");
     store.close();
   });
 });

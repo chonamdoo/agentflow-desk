@@ -3,6 +3,7 @@ import {
   type ActionClass,
   type ApprovalChannel,
   type AutonomyLevel,
+  type BotConnection,
   type BotGuard,
   type GuardMode,
   isValidIanaTimeZone,
@@ -31,6 +32,21 @@ export interface CapabilityInput {
 }
 
 export type GuardInput = Omit<BotGuard, "botId">;
+export type ConnectionInput = Omit<BotConnection, "botId">;
+
+export function isEstopFlagActive(db: DatabaseSync): boolean {
+  const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+    | { value: string }
+    | undefined;
+  return row?.value === "1";
+}
+
+export function isEphemeralBotExpired(
+  bot: { readonly kind: string; readonly expiresAt: number | null },
+  nowMs: number,
+): boolean {
+  return bot.kind === "ephemeral" && bot.expiresAt !== null && bot.expiresAt <= nowMs;
+}
 
 export function runInImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE;");
@@ -92,35 +108,51 @@ export function getMaxApprovalTtlSec(actionClass: ActionClass): number {
     : GENERAL_APPROVAL_TTL_SEC;
 }
 
+const MOBILE_NO_BIO_ALLOWLIST = new Set<ActionClass>([
+  "read_local",
+  "read_remote_verified",
+  "read_remote",
+  "draft_local",
+  "write_scoped",
+  "write_external",
+  "send",
+  "bot_contact",
+]);
+
+const MESSENGER_REVERSIBLE_ALLOWLIST = new Set<ActionClass>([
+  "read_local",
+  "read_remote_verified",
+  "read_remote",
+  "draft_local",
+  "write_scoped",
+  "write_external",
+]);
+
 export function assertApprovalChannelAuthorized(
   actionClass: ActionClass,
   channel: ApprovalChannel,
-  opts: { readonly biometricVerified?: boolean; readonly tainted?: boolean } = {},
+  opts: {
+    readonly biometricVerified?: boolean;
+    readonly reversible: boolean;
+    readonly tainted: boolean;
+  },
 ): void {
   if (channel === "desktop") return;
   if (channel === "mobile") {
-    if (
-      (actionClass === "financial" || actionClass === "destructive") &&
-      opts.biometricVerified !== true
-    ) {
-      throw new BotStoreError(
-        "channel_requires_biometric",
-        `Mobile approval for '${actionClass}' requires biometric verification`,
-      );
-    }
-    return;
-  }
-  if (
-    actionClass === "financial" ||
-    actionClass === "destructive" ||
-    actionClass === "credential_fill" ||
-    (actionClass === "af_delegate" && opts.tainted === true)
-  ) {
+    if (opts.biometricVerified === true) return;
+    if (MOBILE_NO_BIO_ALLOWLIST.has(actionClass)) return;
     throw new BotStoreError(
-      "channel_not_authorized_for_class",
-      `Channel '${channel}' cannot approve '${actionClass}' actions`,
+      "channel_requires_biometric",
+      `Mobile approval for '${actionClass}' requires biometric verification`,
     );
   }
+  if (opts.reversible && !opts.tainted && MESSENGER_REVERSIBLE_ALLOWLIST.has(actionClass)) {
+    return;
+  }
+  throw new BotStoreError(
+    "channel_not_authorized_for_class",
+    `Channel '${channel}' cannot approve '${actionClass}' (reversible=${String(opts.reversible)}, tainted=${String(opts.tainted)})`,
+  );
 }
 
 const GUARD_STRICTNESS: Readonly<Record<GuardMode, number>> = Object.freeze({
@@ -179,6 +211,9 @@ function canonicalJsonEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+const SCOPE_PATH_KEYS = new Set<string>(["glob", "globs", "prefix"]);
+const SCOPE_LIST_KEYS = new Set<string>(["origins", "repos", "targets", "recipients"]);
+
 export function isScopeSubset(childScopeJson: string, parentScopeJson: string): boolean {
   let childParsed: unknown;
   let parentParsed: unknown;
@@ -191,30 +226,61 @@ export function isScopeSubset(childScopeJson: string, parentScopeJson: string): 
   if (canonicalJsonEqual(childParsed, parentParsed)) {
     return true;
   }
-  const childPatterns = extractWriteScopePatterns(childScopeJson);
-  const parentPatterns = extractWriteScopePatterns(parentScopeJson);
-  if (childPatterns !== null && parentPatterns !== null) {
-    return childPatterns.every((cp) => isPatternCoveredByParent(cp, parentPatterns));
-  }
   if (
-    typeof childParsed === "object" &&
-    childParsed !== null &&
-    typeof parentParsed === "object" &&
-    parentParsed !== null &&
-    !Array.isArray(childParsed) &&
-    !Array.isArray(parentParsed)
+    typeof childParsed !== "object" ||
+    childParsed === null ||
+    Array.isArray(childParsed) ||
+    typeof parentParsed !== "object" ||
+    parentParsed === null ||
+    Array.isArray(parentParsed)
   ) {
-    const childObj = childParsed as Record<string, unknown>;
-    const parentObj = parentParsed as Record<string, unknown>;
-    const listKeys = ["origins", "repos", "targets", "recipients"] as const;
-    for (const key of listKeys) {
-      if (Array.isArray(childObj[key]) && Array.isArray(parentObj[key])) {
-        const parentSet = new Set(parentObj[key] as unknown[]);
-        return (childObj[key] as unknown[]).every((item) => parentSet.has(item));
+    return false;
+  }
+
+  const childObj = childParsed as Record<string, unknown>;
+  const parentObj = parentParsed as Record<string, unknown>;
+  const childKeys = Object.keys(childObj);
+  if (childKeys.length === 0) return Object.keys(parentObj).length === 0;
+
+  let checkedPathPatterns = false;
+  for (const key of childKeys) {
+    if (SCOPE_PATH_KEYS.has(key)) {
+      if (!checkedPathPatterns) {
+        const childPatterns = extractWriteScopePatterns(childScopeJson);
+        const parentPatterns = extractWriteScopePatterns(parentScopeJson);
+        if (childPatterns === null || parentPatterns === null) return false;
+        if (!childPatterns.every((cp) => isPatternCoveredByParent(cp, parentPatterns))) {
+          return false;
+        }
+        checkedPathPatterns = true;
       }
+      continue;
+    }
+    if (!Object.hasOwn(parentObj, key)) {
+      return false;
+    }
+    if (SCOPE_LIST_KEYS.has(key)) {
+      const childVal = childObj[key];
+      const parentVal = parentObj[key];
+      if (
+        !Array.isArray(childVal) ||
+        !Array.isArray(parentVal) ||
+        !childVal.every((x) => typeof x === "string") ||
+        !parentVal.every((x) => typeof x === "string")
+      ) {
+        return false;
+      }
+      const parentSet = new Set(parentVal as string[]);
+      if (!(childVal as string[]).every((item) => parentSet.has(item))) {
+        return false;
+      }
+      continue;
+    }
+    if (!canonicalJsonEqual(childObj[key], parentObj[key])) {
+      return false;
     }
   }
-  return false;
+  return true;
 }
 
 export function findEphemeralHierarchyViolation(params: {
@@ -224,6 +290,8 @@ export function findEphemeralHierarchyViolation(params: {
   readonly childCaps: readonly CapabilityInput[];
   readonly parentGuards: readonly GuardInput[];
   readonly childGuards: readonly GuardInput[];
+  readonly parentConnections?: readonly ConnectionInput[];
+  readonly childConnections?: readonly ConnectionInput[];
 }): { readonly code: string; readonly message: string } | null {
   if (params.childLevel > params.parentLevel) {
     return {
@@ -281,6 +349,37 @@ export function findEphemeralHierarchyViolation(params: {
         return {
           code: "ephemeral_guard_per_action_exceeds_parent",
           message: `Ephemeral guard '${key}' perActionCapMinor exceeds parent`,
+        };
+      }
+    }
+  }
+
+  if (params.childConnections && params.childConnections.length > 0) {
+    const parentConnMap = new Map((params.parentConnections ?? []).map((c) => [c.connectorId, c]));
+    for (const childConn of params.childConnections) {
+      const parentConn = parentConnMap.get(childConn.connectorId);
+      if (!parentConn) {
+        return {
+          code: "ephemeral_connection_exceeds_parent",
+          message: `Ephemeral connection '${childConn.connectorId}' is not granted to parent`,
+        };
+      }
+      if (parentConn.toolManifestSha256 !== childConn.toolManifestSha256) {
+        return {
+          code: "ephemeral_connection_manifest_mismatch",
+          message: `Ephemeral connection '${childConn.connectorId}' manifest does not match parent`,
+        };
+      }
+      if (childConn.verifiedReadOnly && !parentConn.verifiedReadOnly) {
+        return {
+          code: "ephemeral_connection_verified_exceeds_parent",
+          message: `Ephemeral connection '${childConn.connectorId}' cannot claim verifiedReadOnly when parent is unverified`,
+        };
+      }
+      if (childConn.vaultRef !== parentConn.vaultRef) {
+        return {
+          code: "ephemeral_connection_vault_mismatch",
+          message: `Ephemeral connection '${childConn.connectorId}' vaultRef must match parent`,
         };
       }
     }

@@ -13,6 +13,8 @@ import {
   assertApprovalChannelAuthorized,
   BotStoreError,
   getMaxApprovalTtlSec,
+  isEphemeralBotExpired,
+  isEstopFlagActive,
   runInImmediateTx,
 } from "./bot-validation";
 
@@ -22,6 +24,8 @@ export interface CreateApprovalInput {
   readonly runId: string;
   readonly actionId: string;
   readonly actionClass: ActionClass;
+  readonly reversible?: boolean;
+  readonly tainted?: boolean;
   readonly payloadSha256: string;
   readonly ttlSec: number;
 }
@@ -41,7 +45,7 @@ export type ConsumeApprovalResult =
 export interface ApprovalStoreFaults {
   readonly disableApprovalCasEpochCheck?: boolean;
   readonly disableApprovalSingleUseCheck?: boolean;
-  readonly disableEstopCheck?: boolean;
+  readonly disableApprovalEstopCheck?: boolean;
 }
 
 type SqlRow = Record<string, unknown>;
@@ -53,6 +57,8 @@ export function mapApprovalRow(row: SqlRow): BotApproval {
     runId: String(row.run_id),
     actionId: String(row.action_id),
     actionClass: String(row.action_class),
+    reversible: Number(row.reversible) === 1,
+    tainted: Number(row.tainted) === 1,
     payloadSha256: String(row.payload_sha256),
     policyEpoch: Number(row.policy_epoch),
     status: String(row.status),
@@ -65,13 +71,6 @@ export function mapApprovalRow(row: SqlRow): BotApproval {
   });
 }
 
-function isEstopFlagActive(db: DatabaseSync): boolean {
-  const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-    | { value: string }
-    | undefined;
-  return row?.value === "1";
-}
-
 export function createApprovalRequestRecord(
   db: DatabaseSync,
   input: CreateApprovalInput,
@@ -79,6 +78,8 @@ export function createApprovalRequestRecord(
 ): BotApproval {
   const actionClass = ActionClassSchema.parse(input.actionClass);
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
+  const reversible = input.reversible === true ? 1 : 0;
+  const tainted = input.tainted === false ? 0 : 1;
   const maxTtl = getMaxApprovalTtlSec(actionClass);
   if (!Number.isInteger(input.ttlSec) || input.ttlSec <= 0) {
     throw new BotStoreError("invalid_ttl", "Approval ttlSec must be a positive integer");
@@ -95,24 +96,37 @@ export function createApprovalRequestRecord(
       throw new BotStoreError("estop_active", "Cannot create approval while estop is active");
     }
     const bot = db
-      .prepare("SELECT bot_id, policy_epoch, state FROM bots WHERE bot_id = ?")
-      .get(input.botId) as { bot_id: string; policy_epoch: number; state: string } | undefined;
+      .prepare("SELECT bot_id, kind, policy_epoch, state, expires_at FROM bots WHERE bot_id = ?")
+      .get(input.botId) as
+      | {
+          bot_id: string;
+          kind: string;
+          policy_epoch: number;
+          state: string;
+          expires_at: number | null;
+        }
+      | undefined;
     if (!bot) throw new BotStoreError("bot_not_found", `Bot '${input.botId}' not found`);
-    if (bot.state !== "active") {
+    if (
+      bot.state !== "active" ||
+      isEphemeralBotExpired({ kind: bot.kind, expiresAt: bot.expires_at }, nowMs)
+    ) {
       throw new BotStoreError("bot_not_active", `Bot '${input.botId}' is not active`);
     }
     const expiresAt = nowMs + input.ttlSec * 1000;
     db.prepare(
       `INSERT INTO bot_approvals (
-         approval_id, bot_id, run_id, action_id, action_class, payload_sha256,
+         approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256,
          policy_epoch, status, created_at, expires_at, approved_at, consumed_at, approved_by, channel
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
     ).run(
       approvalId,
       bot.bot_id,
       input.runId,
       input.actionId,
       actionClass,
+      reversible,
+      tainted,
       payloadSha256,
       bot.policy_epoch,
       nowMs,
@@ -132,7 +146,6 @@ export function approveRequestRecord(
     readonly approvedBy: string;
     readonly channel: ApprovalChannel;
     readonly biometricVerified?: boolean;
-    readonly tainted?: boolean;
     readonly nowMs: number;
   },
 ): BotApproval | null {
@@ -140,19 +153,36 @@ export function approveRequestRecord(
   return runInImmediateTx(db, () => {
     if (isEstopFlagActive(db)) return null;
     const existing = db
-      .prepare("SELECT bot_id, policy_epoch, action_class FROM bot_approvals WHERE approval_id = ?")
+      .prepare(
+        "SELECT bot_id, policy_epoch, action_class, reversible, tainted FROM bot_approvals WHERE approval_id = ?",
+      )
       .get(approvalId) as
-      | { bot_id: string; policy_epoch: number; action_class: ActionClass }
+      | {
+          bot_id: string;
+          policy_epoch: number;
+          action_class: ActionClass;
+          reversible: number;
+          tainted: number;
+        }
       | undefined;
     if (!existing) return null;
     assertApprovalChannelAuthorized(existing.action_class, channel, {
       biometricVerified: opts.biometricVerified,
-      tainted: opts.tainted,
+      reversible: existing.reversible === 1,
+      tainted: existing.tainted === 1,
     });
     const bot = db
-      .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
-      .get(existing.bot_id) as { policy_epoch: number; state: string } | undefined;
-    if (bot?.state !== "active" || bot.policy_epoch !== existing.policy_epoch) return null;
+      .prepare("SELECT kind, policy_epoch, state, expires_at FROM bots WHERE bot_id = ?")
+      .get(existing.bot_id) as
+      | { kind: string; policy_epoch: number; state: string; expires_at: number | null }
+      | undefined;
+    if (
+      bot?.state !== "active" ||
+      bot.policy_epoch !== existing.policy_epoch ||
+      isEphemeralBotExpired({ kind: bot.kind, expiresAt: bot.expires_at }, opts.nowMs)
+    ) {
+      return null;
+    }
     const upd = db
       .prepare(
         `UPDATE bot_approvals
@@ -181,14 +211,21 @@ export function consumeApprovalRecord(
 ): ConsumeApprovalResult {
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
   return runInImmediateTx(db, () => {
-    if (!faults?.disableEstopCheck && isEstopFlagActive(db)) {
+    if (!faults?.disableApprovalEstopCheck && isEstopFlagActive(db)) {
       return { consumed: false, reason: "estop_active" };
     }
     const bot = db
-      .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
-      .get(input.botId) as { policy_epoch: number; state: string } | undefined;
+      .prepare("SELECT kind, policy_epoch, state, expires_at FROM bots WHERE bot_id = ?")
+      .get(input.botId) as
+      | { kind: string; policy_epoch: number; state: string; expires_at: number | null }
+      | undefined;
     if (!bot) return { consumed: false, reason: "bot_not_found" };
-    if (bot.state !== "active") return { consumed: false, reason: "bot_not_active" };
+    if (
+      bot.state !== "active" ||
+      isEphemeralBotExpired({ kind: bot.kind, expiresAt: bot.expires_at }, input.nowMs)
+    ) {
+      return { consumed: false, reason: "bot_not_active" };
+    }
     if (!faults?.disableApprovalCasEpochCheck && bot.policy_epoch !== input.policyEpoch) {
       return { consumed: false, reason: "epoch_mismatch" };
     }
@@ -235,7 +272,7 @@ export function consumeApprovalRecord(
   });
 }
 
-export function expireStaleApprovalsInTx(db: DatabaseSync, nowMs: number): number {
+export function expireStaleApprovalsRecord(db: DatabaseSync, nowMs: number): number {
   return runInImmediateTx(db, () => {
     const res = db
       .prepare(

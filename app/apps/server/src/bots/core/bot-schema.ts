@@ -99,6 +99,8 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
       'read_local','read_remote_verified','read_remote','draft_local','write_scoped',
       'write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate'
     )),
+    reversible INTEGER NOT NULL DEFAULT 0 CHECK (reversible IN (0, 1)),
+    tainted INTEGER NOT NULL DEFAULT 1 CHECK (tainted IN (0, 1)),
     payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
     policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
     status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),

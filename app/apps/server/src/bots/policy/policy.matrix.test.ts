@@ -6,7 +6,7 @@ import {
   type GuardMode,
   PolicySnapshotSchema,
 } from "../../../../../packages/contracts/src/bots";
-import { decide, HIGH_RISK_APPROVAL_TTL_SEC } from "./policy-engine";
+import { classifyAction, decide, HIGH_RISK_APPROVAL_TTL_SEC } from "./policy-engine";
 import {
   ALL_ACTION_CLASSES,
   ALL_LEVELS,
@@ -136,7 +136,7 @@ describe("P4-1 policy.matrix", () => {
     }
   });
 
-  it("enforces write_scoped glob matching, rejects out-of-scope, and fails closed on traversal or invalid scopeJson", () => {
+  it("M-a & H3: enforces write_scoped glob matching and escalates traversal/malformed scope to effectiveClass destructive", () => {
     const scopedSnap = makeSnapshot({
       autonomyLevel: 3,
       capabilities: [
@@ -164,35 +164,48 @@ describe("P4-1 policy.matrix", () => {
       ),
     ).toMatchObject({ kind: "ask", rule: "matrix_write_scoped_out_of_scope" });
 
-    const traversal = decide(
-      makeAction("write_scoped", {
-        target: { kind: "path", value: "workspace/reports/../../etc/passwd" },
-      }),
-      scopedSnap,
-    );
-    expect(traversal).toMatchObject({
+    const traversalAction = makeAction("write_scoped", {
+      target: { kind: "path", value: "workspace/reports/../../etc/passwd" },
+    });
+    expect(classifyAction(traversalAction, scopedSnap)).toMatchObject({
+      effectiveClass: "destructive",
+      reason: "write_scoped_invalid_fail_closed",
+    });
+    expect(decide(traversalAction, scopedSnap)).toMatchObject({
       kind: "ask",
-      rule: "matrix_write_scoped_invalid_destructive",
       approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
     });
 
-    const absPath = decide(
-      makeAction("write_scoped", { target: { kind: "path", value: "/etc/passwd" } }),
-      scopedSnap,
-    );
-    expect(absPath).toMatchObject({
-      kind: "ask",
-      approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
+    const destructiveDenySnap = makeSnapshot({
+      autonomyLevel: 3,
+      capabilities: scopedSnap.capabilities,
+      guards: [
+        {
+          botId: "bot_primary",
+          guard: "destructive",
+          mode: "deny",
+          dailyCap: null,
+          perActionCapMinor: null,
+          tz: "UTC",
+        },
+      ],
+    });
+    expect(decide(traversalAction, destructiveDenySnap)).toEqual({
+      kind: "deny",
+      rule: "guard_deny:destructive",
     });
 
     const malformedScopeSnap = makeSnapshot({
       autonomyLevel: 2,
       capabilities: [{ botId: "bot_primary", capability: "fs.write", scopeJson: "{bad-json" }],
+      guards: destructiveDenySnap.guards,
     });
-    expect(decide(makeAction("write_scoped"), malformedScopeSnap)).toMatchObject({
-      kind: "ask",
-      rule: "matrix_write_scoped_invalid_destructive",
-      approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
+    expect(classifyAction(makeAction("write_scoped"), malformedScopeSnap).effectiveClass).toBe(
+      "destructive",
+    );
+    expect(decide(makeAction("write_scoped"), malformedScopeSnap)).toEqual({
+      kind: "deny",
+      rule: "guard_deny:destructive",
     });
   });
 
