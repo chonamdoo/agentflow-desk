@@ -183,6 +183,16 @@ export class AfDelegationManager {
   private estopped = false;
   private seq = 0;
 
+  private markApprovalConsumed(approvalId: string): void {
+    this.consumedApprovalIds.delete(approvalId);
+    this.consumedApprovalIds.add(approvalId);
+    while (this.consumedApprovalIds.size > 4096) {
+      const oldest = this.consumedApprovalIds.values().next().value;
+      if (oldest === undefined) break;
+      this.consumedApprovalIds.delete(oldest);
+    }
+  }
+
   constructor(private readonly opts: AfDelegationManagerOptions) {
     this.now = opts.now ?? Date.now;
   }
@@ -216,7 +226,7 @@ export class AfDelegationManager {
         }),
       );
       if (!ok || this.estopped || this.consumedApprovalIds.has(input.approvalId)) return false;
-      this.consumedApprovalIds.add(input.approvalId);
+      this.markApprovalConsumed(input.approvalId);
       return true;
     }
     const grant = this.ownerApprovals.get(input.approvalId);
@@ -233,7 +243,7 @@ export class AfDelegationManager {
       return false;
     }
     this.ownerApprovals.delete(input.approvalId);
-    this.consumedApprovalIds.add(input.approvalId);
+    this.markApprovalConsumed(input.approvalId);
     return true;
   }
 

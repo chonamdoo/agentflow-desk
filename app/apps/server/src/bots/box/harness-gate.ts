@@ -167,6 +167,7 @@ export class HarnessGate {
   private readonly wsTickets = new Map<string, StoredWsTicket>();
   private estopped = false;
   private estopEpoch = 0;
+  private minValidIssuedAt = 0;
 
   constructor(private readonly opts: HarnessGateOptions = {}) {
     const resolvedKey =
@@ -353,7 +354,8 @@ export class HarnessGate {
     if (
       this.revokedTurns.has(stored.turnId) ||
       this.revokedBots.has(stored.botId) ||
-      stored.epoch !== this.estopEpoch
+      stored.epoch !== this.estopEpoch ||
+      stored.issuedAt < this.minValidIssuedAt
     ) {
       stored.consumed = true;
       return {
@@ -416,9 +418,16 @@ export class HarnessGate {
         if (exp <= now) target.delete(k);
       }
       while (target.size > MAX_REVOCATION_ENTRIES) {
-        const oldest = target.keys().next().value;
-        if (oldest === undefined) break;
-        target.delete(oldest);
+        const entry = target.entries().next().value;
+        if (!entry) break;
+        const [oldestKey, oldestExp] = entry;
+        target.delete(oldestKey);
+        if (oldestExp > now) {
+          const revokedAt = oldestExp - MAX_CAP_TTL_MS;
+          if (revokedAt + 1 > this.minValidIssuedAt) {
+            this.minValidIssuedAt = revokedAt + 1;
+          }
+        }
       }
     }
   }
@@ -503,7 +512,8 @@ export class HarnessGate {
     if (
       this.revokedTurns.has(claims.turnId) ||
       this.revokedBots.has(claims.botId) ||
-      claims.epoch !== this.estopEpoch
+      claims.epoch !== this.estopEpoch ||
+      claims.iat < this.minValidIssuedAt
     ) {
       return {
         ok: false,

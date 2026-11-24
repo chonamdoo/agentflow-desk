@@ -1,9 +1,9 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Worker } from "node:worker_threads";
 
 export const MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384;
 export const TOOL_PREVIEW_BYTES = 2_048;
@@ -13,20 +13,23 @@ export const MAX_INGEST_CSV_ROWS = 100_000;
 export const MAX_DATA_QUERY_ROWS = 50;
 export const MAX_DATA_QUERY_BYTES = 8_192;
 export const MAX_SQL_QUERY_LENGTH = 4_096;
+export const MAX_CONCURRENT_DATA_QUERIES = 4;
 export const DEFAULT_DATA_QUERY_TIMEOUT_MS = 1_000;
 export const MAX_DATA_QUERY_TIMEOUT_MS = 10_000;
 export const MAX_INLINE_DOC_PAGES = 5;
 export const MAX_INLINE_DOC_BYTES = 32_768;
 
+const MAX_CHILD_STDOUT_BYTES = 65_536;
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const FORBIDDEN_SQL_RE =
   /\b(?:insert|update|delete|drop|alter|create|replace|attach|detach|pragma|pragma_[a-z0-9_]+|vacuum|reindex|begin|commit|rollback|savepoint|release|load_extension|recursive|randomblob|zeroblob|printf|format|sqlite_[a-z0-9_]+)\b/i;
 
-const QUERY_WORKER_SCRIPT = [
-  'const { parentPort, workerData } = require("node:worker_threads");',
+const QUERY_CHILD_SCRIPT = [
+  'const { readFileSync } = require("node:fs");',
   'const { DatabaseSync, constants } = require("node:sqlite");',
-  "const forbiddenFns = new Set(workerData.forbiddenFns);",
-  "const db = new DatabaseSync(workerData.dbPath, { readOnly: true });",
+  'const input = JSON.parse(readFileSync(0, "utf8"));',
+  "const forbiddenFns = new Set(input.forbiddenFns);",
+  "const db = new DatabaseSync(input.dbPath, { readOnly: true });",
   "try {",
   "  db.setAuthorizer((actionCode, arg1, arg2) => {",
   "    if (actionCode === constants.SQLITE_SELECT) return constants.SQLITE_OK;",
@@ -44,26 +47,26 @@ const QUERY_WORKER_SCRIPT = [
   "    }",
   "    return constants.SQLITE_DENY;",
   "  });",
-  '  const wrapped = "SELECT * FROM (" + workerData.sql + ") LIMIT " + (workerData.maxRows + 1);',
-  "  const rawRows = db.prepare(wrapped).all(...workerData.params);",
+  '  const wrapped = "SELECT * FROM (" + input.sql + ") LIMIT " + (input.maxRows + 1);',
+  "  const rawRows = db.prepare(wrapped).all(...input.params);",
   "  const rows = [];",
-  "  let truncated = rawRows.length > workerData.maxRows;",
+  "  let truncated = rawRows.length > input.maxRows;",
   "  let totalBytes = 2;",
-  "  const limit = Math.min(rawRows.length, workerData.maxRows);",
+  "  const limit = Math.min(rawRows.length, input.maxRows);",
   "  for (let i = 0; i < limit; i += 1) {",
   "    const candidate = rawRows[i];",
   "    if (!candidate) continue;",
   '    const rowBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") + 1;',
-  "    if (totalBytes + rowBytes > workerData.maxBytes) {",
+  "    if (totalBytes + rowBytes > input.maxBytes) {",
   "      truncated = true;",
   "      break;",
   "    }",
   "    rows.push(candidate);",
   "    totalBytes += rowBytes;",
   "  }",
-  "  parentPort.postMessage({ ok: true, result: { rows, rowCount: rows.length, truncated, bytes: totalBytes } });",
+  "  process.stdout.write(JSON.stringify({ ok: true, result: { rows, rowCount: rows.length, truncated, bytes: totalBytes } }));",
   "} catch (err) {",
-  "  parentPort.postMessage({ ok: false, message: err instanceof Error ? err.message : String(err) });",
+  "  process.stdout.write(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : String(err) }));",
   "} finally {",
   "  db.setAuthorizer(null);",
   "  db.close();",
@@ -221,7 +224,7 @@ export interface DataQueryResult {
 export class TabularDataSandbox {
   private readonly tempDir: string;
   private readonly dbPath: string;
-  private readonly activeWorkers = new Set<Worker>();
+  private readonly activeChildren = new Set<ChildProcess>();
   private closed = false;
 
   constructor() {
@@ -234,6 +237,10 @@ export class TabularDataSandbox {
     } finally {
       initDb.close();
     }
+  }
+
+  activeQueryCount(): number {
+    return this.activeChildren.size;
   }
 
   ingestCsv(input: {
@@ -322,6 +329,9 @@ export class TabularDataSandbox {
     if (this.closed) {
       throw new Error("TabularDataSandbox is closed");
     }
+    if (this.activeChildren.size >= MAX_CONCURRENT_DATA_QUERIES) {
+      throw new Error("Too many concurrent SQL queries");
+    }
     const trimmed = sql.trim();
     if (!trimmed) throw new Error("SQL query is empty");
     if (trimmed.length > MAX_SQL_QUERY_LENGTH) {
@@ -340,65 +350,113 @@ export class TabularDataSandbox {
       10,
       Math.min(opts.timeoutMs ?? DEFAULT_DATA_QUERY_TIMEOUT_MS, MAX_DATA_QUERY_TIMEOUT_MS),
     );
+    const payload = JSON.stringify({
+      dbPath: this.dbPath,
+      sql: trimmed,
+      params,
+      maxRows: MAX_DATA_QUERY_ROWS,
+      maxBytes: MAX_DATA_QUERY_BYTES,
+      forbiddenFns: FORBIDDEN_SQL_FUNCTIONS,
+    });
+
     return await new Promise<DataQueryResult>((resolve, reject) => {
       let settled = false;
-      const worker = new Worker(QUERY_WORKER_SCRIPT, {
-        eval: true,
-        workerData: {
-          dbPath: this.dbPath,
-          sql: trimmed,
-          params,
-          maxRows: MAX_DATA_QUERY_ROWS,
-          maxBytes: MAX_DATA_QUERY_BYTES,
-          forbiddenFns: FORBIDDEN_SQL_FUNCTIONS,
+      let timedOut = false;
+      let stdoutOverflow = false;
+      const chunks: Buffer[] = [];
+      let stdoutBytes = 0;
+
+      const child = spawn(
+        process.execPath,
+        ["--no-warnings", "--max-old-space-size=64", "-e", QUERY_CHILD_SCRIPT],
+        {
+          stdio: ["pipe", "pipe", "ignore"],
+          env: { PATH: process.env.PATH ?? "" },
         },
-        resourceLimits: {
-          maxOldGenerationSizeMb: 64,
-        },
-      });
-      this.activeWorkers.add(worker);
+      );
+      this.activeChildren.add(child);
 
       const finish = (cb: () => void) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        this.activeWorkers.delete(worker);
-        void worker.terminate();
+        this.activeChildren.delete(child);
         cb();
       };
 
       const timer = setTimeout(() => {
-        finish(() => reject(new Error(`SQL query timed out after ${timeoutMs}ms`)));
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {}
       }, timeoutMs);
 
-      worker.on(
-        "message",
-        (msg: { ok: true; result: DataQueryResult } | { ok: false; message: string }) => {
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_CHILD_STDOUT_BYTES) {
+          stdoutOverflow = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      child.on("error", (err) => {
+        finish(() => reject(err));
+      });
+
+      child.on("close", (code, signal) => {
+        if (timedOut) {
+          finish(() => reject(new Error(`SQL query timed out after ${timeoutMs}ms`)));
+          return;
+        }
+        if (stdoutOverflow) {
+          finish(() => reject(new Error("SQL query output exceeded child buffer limit")));
+          return;
+        }
+        if (this.closed) {
+          finish(() => reject(new Error("TabularDataSandbox closed during query")));
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) {
+          finish(() =>
+            reject(
+              new Error(`SQL query process exited without output (code=${code}, signal=${signal})`),
+            ),
+          );
+          return;
+        }
+        try {
+          const msg = JSON.parse(raw) as
+            | { ok: true; result: DataQueryResult }
+            | { ok: false; message: string };
           if (msg.ok) {
             finish(() => resolve(msg.result));
           } else {
             finish(() => reject(new Error(msg.message)));
           }
-        },
-      );
-      worker.on("error", (err) => {
-        finish(() => reject(err));
-      });
-      worker.on("exit", (code) => {
-        if (!settled) {
-          finish(() => reject(new Error(`SQL query worker exited unexpectedly (${code})`)));
+        } catch {
+          finish(() => reject(new Error("Malformed SQL query worker output")));
         }
       });
+
+      child.stdin.on("error", () => {});
+      child.stdin.end(payload, "utf8");
     });
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const worker of this.activeWorkers) {
-      void worker.terminate();
+    for (const child of this.activeChildren) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
     }
-    this.activeWorkers.clear();
+    this.activeChildren.clear();
     rmSync(this.tempDir, { recursive: true, force: true });
   }
 }

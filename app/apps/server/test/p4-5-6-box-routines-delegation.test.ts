@@ -1219,12 +1219,13 @@ describe("P4-6 GovernanceDetectors and ContextBudget guardrails", () => {
       ).rejects.toThrow();
       await expect(sandbox.query("SELECT randomblob(10000000)")).rejects.toThrow();
 
-      const vals = Array.from({ length: 60 }, (_, i) => `(${i})`).join(",");
-      const crossJoinDos = `WITH x(v) AS (VALUES ${vals}) SELECT sum(a.v + b.v + c.v + d.v + e.v) FROM x a, x b, x c, x d, x e`;
+      const vals = Array.from({ length: 100 }, (_, i) => `(${i})`).join(",");
+      const crossJoinDos = `WITH x(v) AS (VALUES ${vals}) SELECT sum(a.v + b.v + c.v + d.v + e.v + f.v) FROM x a, x b, x c, x d, x e, x f`;
       let mainLoopTicks = 0;
       const ticker = setInterval(() => {
         mainLoopTicks += 1;
       }, 20);
+      const startedAt = Date.now();
       try {
         await expect(sandbox.query(crossJoinDos, [], { timeoutMs: 120 })).rejects.toThrow(
           /timed out/i,
@@ -1232,7 +1233,20 @@ describe("P4-6 GovernanceDetectors and ContextBudget guardrails", () => {
       } finally {
         clearInterval(ticker);
       }
+      expect(Date.now() - startedAt).toBeLessThan(1_500);
       expect(mainLoopTicks).toBeGreaterThanOrEqual(2);
+      expect(sandbox.activeQueryCount()).toBe(0);
+
+      const concurrentRuns = Array.from({ length: 5 }, () =>
+        sandbox.query(crossJoinDos, [], { timeoutMs: 100 }).catch((err: unknown) => err),
+      );
+      const concurrentResults = await Promise.all(concurrentRuns);
+      expect(
+        concurrentResults.some(
+          (r) => r instanceof Error && /Too many concurrent SQL queries/.test(r.message),
+        ),
+      ).toBe(true);
+      expect(sandbox.activeQueryCount()).toBe(0);
 
       const afterTimeout = await sandbox.query("SELECT COUNT(*) AS cnt FROM eob_claims");
       expect(afterTimeout.rows).toEqual([{ cnt: 5_000 }]);
