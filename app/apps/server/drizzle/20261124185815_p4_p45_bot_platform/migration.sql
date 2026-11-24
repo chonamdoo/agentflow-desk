@@ -688,11 +688,11 @@ CREATE TABLE `bot_watch_cursors` (
 	`watermark_json` text NOT NULL,
 	`consecutive_errors` integer DEFAULT 0 NOT NULL,
 	`needs_you_card_id` text,
-	`paused` integer DEFAULT 0 NOT NULL,
+	`watch_disabled` integer DEFAULT 0 NOT NULL,
 	`updated_at` integer NOT NULL,
 	CONSTRAINT `fk_bot_watch_cursors_bot_id_bots_bot_id_fk` FOREIGN KEY (`bot_id`) REFERENCES `bots`(`bot_id`),
 	CONSTRAINT "bot_watch_cursors_baseline_chk" CHECK("baseline_recorded" IN (0, 1)),
-	CONSTRAINT "bot_watch_cursors_paused_chk" CHECK("paused" IN (0, 1)),
+	CONSTRAINT "bot_watch_cursors_disabled_chk" CHECK("watch_disabled" IN (0, 1)),
 	CONSTRAINT "bot_watch_cursors_wm_json_chk" CHECK(json_valid("watermark_json"))
 );
 --> statement-breakpoint
@@ -891,8 +891,7 @@ CREATE INDEX `bot_external_effects_bot_state_idx` ON `bot_external_effects` (`bo
 CREATE INDEX `bot_external_effects_run_idx` ON `bot_external_effects` (`run_id`,`slot_index`);--> statement-breakpoint
 CREATE INDEX `idx_bot_pages_bot_updated` ON `bot_pages` (`bot_id`,`updated_at`);--> statement-breakpoint
 CREATE INDEX `draft_fence_drafts_run_idx` ON `draft_fence_drafts` (`run_id`);--> statement-breakpoint
-CREATE UNIQUE INDEX `idx_p45_scenario_packs_builtin_ver` ON `p45_scenario_packs` (`pack_id`,`pack_version`) WHERE "p45_scenario_packs"."origin" = 'builtin';
---> statement-breakpoint
+CREATE UNIQUE INDEX `idx_p45_scenario_packs_builtin_ver` ON `p45_scenario_packs` (`pack_id`,`pack_version`) WHERE "p45_scenario_packs"."origin" = 'builtin';--> statement-breakpoint
 CREATE TRIGGER IF NOT EXISTS `trg_retired_worktree_slugs_no_update`
 BEFORE UPDATE ON `retired_worktree_slugs`
 BEGIN

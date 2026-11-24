@@ -1443,8 +1443,8 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
       if (tables.has("bot_watch_cursors")) {
         const cursorCols = listSqliteColumns(db, "bot_watch_cursors");
-        if (cursorCols.has("paused")) {
-          db.prepare("UPDATE bot_watch_cursors SET paused = 1, updated_at = ?").run(nowMs);
+        if (cursorCols.has("watch_disabled")) {
+          db.prepare("UPDATE bot_watch_cursors SET watch_disabled = 1, updated_at = ?").run(nowMs);
         }
       }
       if (tables.has("p45_install_intents")) {

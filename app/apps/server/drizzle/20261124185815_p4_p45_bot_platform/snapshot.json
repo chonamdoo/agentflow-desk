@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "e07bb4ba-3c75-4073-aac7-64fe5d27df10",
+  "id": "6c5089df-7f09-4a33-ad79-1f72a6e2b8b0",
   "prevIds": [
     "403507ef-f40f-40f9-8b2b-79aa9d54484e"
   ],
@@ -7380,7 +7380,7 @@
     },
     {
       "table": "bot_watch_cursors",
-      "name": "paused",
+      "name": "watch_disabled",
       "type": "integer",
       "notNull": true,
       "autoincrement": false,
@@ -11909,8 +11909,8 @@
     },
     {
       "table": "bot_watch_cursors",
-      "name": "bot_watch_cursors_paused_chk",
-      "value": "\"paused\" IN (0, 1)",
+      "name": "bot_watch_cursors_disabled_chk",
+      "value": "\"watch_disabled\" IN (0, 1)",
       "entityType": "checks"
     },
     {

@@ -227,12 +227,12 @@ export const botWatchCursors = sqliteTable(
     watermarkJson: text("watermark_json").notNull(),
     consecutiveErrors: integer("consecutive_errors").notNull().default(0),
     needsYouCardId: text("needs_you_card_id"),
-    paused: integer("paused").notNull().default(0),
+    watchDisabled: integer("watch_disabled").notNull().default(0),
     updatedAt: integer("updated_at").notNull(),
   },
   (t) => [
     check("bot_watch_cursors_baseline_chk", sql`${t.baselineRecorded} IN (0, 1)`),
-    check("bot_watch_cursors_paused_chk", sql`${t.paused} IN (0, 1)`),
+    check("bot_watch_cursors_disabled_chk", sql`${t.watchDisabled} IN (0, 1)`),
     check("bot_watch_cursors_wm_json_chk", sql`json_valid(${t.watermarkJson})`),
   ],
 );

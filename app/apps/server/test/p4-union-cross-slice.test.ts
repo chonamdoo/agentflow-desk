@@ -476,7 +476,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         .run(hashA, hashB, now);
       opened.client
         .prepare(
-          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, watermark_json, paused, updated_at)
+          `INSERT INTO bot_watch_cursors (watch_id, bot_id, routine_id, baseline_recorded, watermark_json, watch_disabled, updated_at)
            VALUES ('w-1', 'bot-bak-1', 'rt-1', 1, '{}', 0, ?)`,
         )
         .run(now);
@@ -542,9 +542,9 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         expect(scriptApprovals.cnt).toBe(0);
 
         const watch = reopened
-          .prepare("SELECT paused FROM bot_watch_cursors WHERE watch_id = 'w-1'")
-          .get() as { paused: number };
-        expect(watch.paused).toBe(1);
+          .prepare("SELECT watch_disabled FROM bot_watch_cursors WHERE watch_id = 'w-1'")
+          .get() as { watch_disabled: number };
+        expect(watch.watch_disabled).toBe(1);
       } finally {
         reopened.close();
       }

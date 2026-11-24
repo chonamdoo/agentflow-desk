@@ -77,7 +77,7 @@ export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
       watermark_json TEXT NOT NULL CHECK (json_valid(watermark_json)),
       consecutive_errors INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
       needs_you_card_id TEXT,
-      paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+      watch_disabled INTEGER NOT NULL DEFAULT 0 CHECK (watch_disabled IN (0, 1)),
       updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
     );
     CREATE TABLE IF NOT EXISTS bot_outbox_deliveries (
