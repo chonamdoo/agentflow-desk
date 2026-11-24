@@ -19,6 +19,9 @@ export type RecycleBlockedReason =
   | "no_window"
   | "already_destroyed"
   | "wake_in_flight"
+  | "recycle_in_flight"
+  | "flush_failed"
+  | "destroy_failed"
   | "window_visible"
   | "window_focused"
   | "devtools_open"
@@ -87,6 +90,10 @@ export interface RendererLifecycleOptions {
     reason: WakeReason,
   ) => Promise<RendererWindowHandle> | RendererWindowHandle;
   readonly captureUiState?: () => RendererUiState | null | undefined;
+  readonly flushState?: (
+    window: RendererWindowHandle,
+    snapshot: RendererStateSnapshot,
+  ) => Promise<void> | void;
   readonly restoreUiState?: (
     window: RendererWindowHandle,
     snapshot: RendererStateSnapshot,

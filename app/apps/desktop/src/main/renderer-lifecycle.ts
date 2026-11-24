@@ -70,6 +70,7 @@ export class RendererLifecycleController {
   private disposed = false;
   private lifecycleGeneration = 0;
   private inFlightWake: Promise<RendererWindowHandle | null> | null = null;
+  private inFlightRecycle: Promise<RecycleAttemptResult> | null = null;
   private pendingWakeOverride: RendererUiState | null = null;
   private recycleCount = 0;
   private wakeCount = 0;
@@ -112,6 +113,12 @@ export class RendererLifecycleController {
       throw new RendererLifecycleError(
         "wake_in_flight",
         "Cannot attach window while wake is in flight",
+      );
+    }
+    if (this.inFlightRecycle !== null) {
+      throw new RendererLifecycleError(
+        "recycle_in_flight",
+        "Cannot attach window while recycle is in flight",
       );
     }
     if (this.window && this.window !== window && !this.window.isDestroyed()) {
@@ -200,7 +207,7 @@ export class RendererLifecycleController {
     this.cancelPendingTimer();
   }
 
-  forceRecycleIfHidden(): RecycleAttemptResult {
+  async forceRecycleIfHidden(): Promise<RecycleAttemptResult> {
     return this.attemptRecycle("force_hidden");
   }
 
@@ -210,6 +217,13 @@ export class RendererLifecycleController {
     if (this.disposed || this.quitting) return null;
     if (override) {
       this.mergePendingOverride(override);
+    }
+    if (this.inFlightRecycle !== null) {
+      this.lifecycleGeneration += 1;
+      try {
+        await this.inFlightRecycle;
+      } catch {}
+      if (this.disposed || this.quitting) return null;
     }
     if (this.inFlightWake !== null) {
       return this.inFlightWake;
@@ -408,6 +422,7 @@ export class RendererLifecycleController {
     if (this.quitting) return "quitting";
     if (this.paused) return "paused";
     if (this.inFlightWake !== null) return "wake_in_flight";
+    if (this.inFlightRecycle !== null) return "recycle_in_flight";
     if (!this.window) return "no_window";
     if (this.window.isDestroyed()) return "already_destroyed";
     if (this.window.isVisible()) return "window_visible";
@@ -435,7 +450,7 @@ export class RendererLifecycleController {
     return null;
   }
 
-  private attemptRecycle(reason: RecycleReason): RecycleAttemptResult {
+  private attemptRecycle(reason: RecycleReason): Promise<RecycleAttemptResult> {
     const blockedBy = this.evaluateRecycleSafety(reason);
     if (blockedBy !== null) {
       if (reason === "idle_timeout" && this.hiddenSinceMs !== null) {
@@ -445,26 +460,103 @@ export class RendererLifecycleController {
           this.scheduleIdleRecycle(0);
         }
       }
-      return { recycled: false, blockedBy };
+      return Promise.resolve({ recycled: false, blockedBy });
     }
 
     const target = this.window;
-    if (!target) return { recycled: false, blockedBy: "no_window" };
+    if (!target) return Promise.resolve({ recycled: false, blockedBy: "no_window" });
 
     const snapshot = this.buildSnapshot(target, reason, null);
+    if (!this.opts.flushState) {
+      return Promise.resolve(this.completeDestroyAndCommit(target, snapshot, reason));
+    }
+
+    const generation = this.lifecycleGeneration;
+    const flushFn = this.opts.flushState;
+    const recyclePromise = (async (): Promise<RecycleAttemptResult> => {
+      try {
+        await flushFn(target, snapshot);
+      } catch (err) {
+        this.safeLog(`renderer-lifecycle: flushState threw: ${String(err)}`);
+        if (reason === "idle_timeout" && this.hiddenSinceMs !== null && !target.isDestroyed()) {
+          this.scheduleIdleRecycle(this.retryBackoffMs);
+        }
+        return { recycled: false, blockedBy: "flush_failed" };
+      }
+
+      if (this.isGenerationStale(generation)) {
+        const postBlock = this.disposed
+          ? "disposed"
+          : this.quitting
+            ? "quitting"
+            : "wake_in_flight";
+        return { recycled: false, blockedBy: postBlock };
+      }
+      if (this.window !== target) {
+        return { recycled: false, blockedBy: "no_window" };
+      }
+
+      const recheckBlocked = this.evaluateRecycleSafetyIgnoringInFlightRecycle(reason);
+      if (recheckBlocked !== null) {
+        if (reason === "idle_timeout" && this.hiddenSinceMs !== null) {
+          if (recheckBlocked === "devtools_open" || recheckBlocked === "external_guard_active") {
+            this.scheduleIdleRecycle(this.retryBackoffMs);
+          } else if (
+            recheckBlocked === "idle_threshold_not_met" ||
+            recheckBlocked === "anti_thrash_cooldown"
+          ) {
+            this.scheduleIdleRecycle(0);
+          }
+        }
+        return { recycled: false, blockedBy: recheckBlocked };
+      }
+
+      return this.completeDestroyAndCommit(target, snapshot, reason);
+    })();
+
+    this.inFlightRecycle = recyclePromise;
+    void recyclePromise.finally(() => {
+      if (this.inFlightRecycle === recyclePromise) {
+        this.inFlightRecycle = null;
+      }
+    });
+    return recyclePromise;
+  }
+
+  private evaluateRecycleSafetyIgnoringInFlightRecycle(
+    reason: RecycleReason,
+  ): RecycleBlockedReason | null {
+    const saved = this.inFlightRecycle;
+    this.inFlightRecycle = null;
+    try {
+      return this.evaluateRecycleSafety(reason);
+    } finally {
+      this.inFlightRecycle = saved;
+    }
+  }
+
+  private completeDestroyAndCommit(
+    target: RendererWindowHandle,
+    snapshot: RendererStateSnapshot,
+    reason: RecycleReason,
+  ): RecycleAttemptResult {
+    this.cancelPendingTimer();
+    try {
+      target.destroy();
+    } catch (err) {
+      this.safeLog(`renderer-lifecycle: destroy threw: ${String(err)}`);
+      if (reason === "idle_timeout" && this.hiddenSinceMs !== null && !target.isDestroyed()) {
+        this.scheduleIdleRecycle(this.retryBackoffMs);
+      }
+      return { recycled: false, blockedBy: "destroy_failed" };
+    }
+
     this.lastSnapshot = snapshot;
     this.lastKnownRoute = snapshot.route;
     this.lastKnownSessionId = snapshot.activeSessionId;
     this.window = null;
     this.hiddenSinceMs = null;
-    this.cancelPendingTimer();
     this.recycleCount += 1;
-
-    try {
-      target.destroy();
-    } catch (err) {
-      this.safeLog(`renderer-lifecycle: destroy threw: ${String(err)}`);
-    }
     this.safeLog(`renderer-lifecycle: recycled hidden renderer (${reason})`);
     try {
       this.opts.onRecycled?.(snapshot);
@@ -529,7 +621,9 @@ export class RendererLifecycleController {
       this.pendingRecycleAtMs = null;
       if (this.lifecycleGeneration !== generation) return;
       try {
-        this.attemptRecycle("idle_timeout");
+        void this.attemptRecycle("idle_timeout").catch((err) => {
+          this.safeLog(`renderer-lifecycle: idle timer recycle error: ${String(err)}`);
+        });
       } catch (err) {
         this.safeLog(`renderer-lifecycle: idle timer recycle error: ${String(err)}`);
       }

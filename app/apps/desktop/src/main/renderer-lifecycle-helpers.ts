@@ -55,6 +55,7 @@ export function validateLifecycleCallbacks(opts: RendererLifecycleOptions): void
   }
   const optionalFns: ReadonlyArray<readonly [string, unknown]> = [
     ["captureUiState", opts.captureUiState],
+    ["flushState", opts.flushState],
     ["restoreUiState", opts.restoreUiState],
     ["canRecycle", opts.canRecycle],
     ["onRecycled", opts.onRecycled],
