@@ -641,6 +641,54 @@ describe("P3-1 AfControlBridge security & single-core boundaries (B1, B2)", () =
     await expect(
       cappedBridge.execute({ op: "status", project: "demo" }, { human: true }),
     ).rejects.toMatchObject({ status: 503, code: "action_token_capacity" });
+
+    const singleRunAfterRollback = await cappedBridge.execute(
+      { op: "status", project: "demo", run: "r1" },
+      { human: true },
+    );
+    expect(singleRunAfterRollback.op).toBe("status");
+    if (singleRunAfterRollback.op !== "status") throw new Error("expected status");
+    expect(singleRunAfterRollback.runs[0]?.actions).toHaveLength(1);
+  });
+
+  it("does not mint duplicate tokens for an action while its act call is in flight", async () => {
+    const board = makeBoard([
+      makeRunRow({
+        run: "run-inflight",
+        actions: [{ op: "approve", label: "Approve", argv: ["approve", "--run", "run-inflight"] }],
+      }),
+    ]);
+    let releaseAct: (() => void) | undefined;
+    const actStarted = new Promise<void>((resolve) => {
+      releaseAct = resolve;
+    });
+    let resumeAct: (() => void) | undefined;
+    const bridge = makeEnabledBridge(async (call) => {
+      if (call.kind === "read") return okResult(JSON.stringify(board));
+      releaseAct?.();
+      await new Promise<void>((resolve) => {
+        resumeAct = resolve;
+      });
+      return okResult("ok");
+    });
+
+    const initial = await bridge.execute({ op: "status", project: "demo" }, { human: true });
+    if (initial.op !== "status") throw new Error("expected status");
+    const token = initial.runs[0]?.actions[0]?.action_id;
+    if (!token) throw new Error("expected token");
+
+    const inflightPromise = bridge.execute(
+      { op: "act", project: "demo", action_id: token },
+      { human: true },
+    );
+    await actStarted;
+
+    const midStatus = await bridge.execute({ op: "status", project: "demo" }, { human: true });
+    if (midStatus.op !== "status") throw new Error("expected status");
+    expect(midStatus.runs[0]?.actions).toHaveLength(0);
+
+    resumeAct?.();
+    await inflightPromise;
   });
 
   it("fails closed when live board action disappears, token expires, or project mismatches", async () => {

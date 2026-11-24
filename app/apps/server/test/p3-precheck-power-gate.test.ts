@@ -232,13 +232,22 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(launchOnLateAbort).not.toHaveBeenCalled();
   });
 
-  it("enforces timeout even with grandchild holding stdout open, handles signal-killed child, AbortSignal, spawn errors, and UTF-8 safe truncation", async () => {
+  it("enforces timeout and cleans up pipe-holding grandchildren on both timeout and normal exit, handles signal-killed child, AbortSignal, spawn errors, and UTF-8 safe truncation", async () => {
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     const grandchildStarted = Date.now();
     const grandchildTimedOut = await runPrecheck({
       command: process.execPath,
       args: [
         "-e",
-        "const cp = require('node:child_process'); cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); setTimeout(() => {}, 60000);",
+        "const cp = require('node:child_process'); const g = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); process.stdout.write(String(g.pid)); setTimeout(() => {}, 60000);",
       ],
       cwd: process.cwd(),
       timeoutMs: 150,
@@ -246,6 +255,26 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(grandchildTimedOut.shouldRun).toBe(false);
     expect(grandchildTimedOut.timedOut).toBe(true);
     expect(Date.now() - grandchildStarted).toBeLessThan(4_000);
+    const timedOutPid = Number.parseInt(grandchildTimedOut.stdout.trim(), 10);
+    if (Number.isFinite(timedOutPid) && timedOutPid > 0) {
+      await new Promise((r) => setTimeout(r, 80));
+      expect(isPidAlive(timedOutPid)).toBe(false);
+    }
+
+    const normalExitGrandchild = await runPrecheck({
+      command: process.execPath,
+      args: [
+        "-e",
+        "const cp = require('node:child_process'); const g = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); process.stdout.write(String(g.pid)); process.exit(0);",
+      ],
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+    });
+    expect(normalExitGrandchild.shouldRun).toBe(true);
+    const leakedPid = Number.parseInt(normalExitGrandchild.stdout.trim(), 10);
+    expect(Number.isFinite(leakedPid) && leakedPid > 0).toBe(true);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(isPidAlive(leakedPid)).toBe(false);
 
     const signalKilled = await runPrecheck({
       command: process.execPath,

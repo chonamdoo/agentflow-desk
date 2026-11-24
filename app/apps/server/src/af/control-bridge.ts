@@ -322,10 +322,10 @@ function parseBoardOutput(result: AfResult): AfBoardProjectBoard {
   return board as AfBoardProjectBoard;
 }
 
-function sanitizeStartErrorMessage(code: string): string {
-  if (code === "af_start_timeout") return "af start timed out";
+function sanitizeRouteErrorMessage(op: "start" | "abort" | "act", code: string): string {
+  if (code === "af_start_timeout") return `af ${op} timed out`;
   if (code === "invalid_start_response") return "af start did not confirm the requested run";
-  return "af start failed";
+  return `af ${op} failed`;
 }
 
 function sanitizeOperationResult(result: AfOperationResult): AfOperationResult {
@@ -478,6 +478,7 @@ export class AfControlBridge {
 
   private mintToken(
     spec: Omit<ActionTokenRecord, "tokenHash" | "slotKey" | "expiresAt" | "used">,
+    mintedHashes?: string[],
   ): {
     token: string;
     expiresAt: number;
@@ -495,6 +496,7 @@ export class AfControlBridge {
       expiresAt,
       used: false,
     });
+    mintedHashes?.push(tokenHash);
     return { token, expiresAt };
   }
 
@@ -502,6 +504,7 @@ export class AfControlBridge {
     project: string,
     row: AfBoardRunRow,
     isHuman: boolean,
+    mintedHashes?: string[],
   ): BridgeOfferedAction[] {
     const actions = extractRunActions(row);
     const offered: BridgeOfferedAction[] = [];
@@ -510,14 +513,18 @@ export class AfControlBridge {
         if (!isHuman) continue;
         const actionKey = afActionKey(action);
         if (!isValidArgv(action.argv) || actionKey === null) continue;
-        const { token, expiresAt } = this.mintToken({
-          project,
-          run: row.run,
-          op: action.op,
-          actionKey,
-          argv: [...action.argv],
-          requiresText: false,
-        });
+        if (this.activeActions.has(actionLockKey(project, row.run, actionKey))) continue;
+        const { token, expiresAt } = this.mintToken(
+          {
+            project,
+            run: row.run,
+            op: action.op,
+            actionKey,
+            argv: [...action.argv],
+            requiresText: false,
+          },
+          mintedHashes,
+        );
         offered.push({
           action_id: token,
           run: row.run,
@@ -531,20 +538,24 @@ export class AfControlBridge {
       if (action.op !== "decide") continue;
       const actionKey = afActionKey(action);
       if (actionKey === null) continue;
+      if (this.activeActions.has(actionLockKey(project, row.run, actionKey))) continue;
       if (action.input === "text") {
         const parsed = AfTextDecisionArgv.safeParse(action.argv);
         if (!parsed.success || parsed.data[5] !== row.run || parsed.data[7] !== action.decision) {
           continue;
         }
-        const { token, expiresAt } = this.mintToken({
-          project,
-          run: row.run,
-          op: "decide",
-          actionKey,
-          argv: [...parsed.data],
-          requiresText: true,
-          decision: action.decision,
-        });
+        const { token, expiresAt } = this.mintToken(
+          {
+            project,
+            run: row.run,
+            op: "decide",
+            actionKey,
+            argv: [...parsed.data],
+            requiresText: true,
+            decision: action.decision,
+          },
+          mintedHashes,
+        );
         offered.push({
           action_id: token,
           run: row.run,
@@ -568,17 +579,20 @@ export class AfControlBridge {
         ) {
           continue;
         }
-        const { token, expiresAt } = this.mintToken({
-          project,
-          run: row.run,
-          op: "decide",
-          actionKey,
-          argv: [...parsedArgv.data],
-          choiceKey: afActionChoiceKey(parsedChoice.data),
-          choiceLabel: parsedChoice.data.label,
-          requiresText: false,
-          decision: action.decision,
-        });
+        const { token, expiresAt } = this.mintToken(
+          {
+            project,
+            run: row.run,
+            op: "decide",
+            actionKey,
+            argv: [...parsedArgv.data],
+            choiceKey: afActionChoiceKey(parsedChoice.data),
+            choiceLabel: parsedChoice.data.label,
+            requiresText: false,
+            decision: action.decision,
+          },
+          mintedHashes,
+        );
         offered.push({
           action_id: token,
           run: row.run,
@@ -667,7 +681,7 @@ export class AfControlBridge {
       throw new ServiceError(
         executed.status,
         executed.body.error.code,
-        sanitizeStartErrorMessage(executed.body.error.code),
+        sanitizeRouteErrorMessage(op, executed.body.error.code),
       );
     }
     const mapped = route.mapResult
@@ -704,25 +718,40 @@ export class AfControlBridge {
         command.run !== undefined
           ? board.runs.filter((row) => row.run === command.run)
           : board.runs;
-      const runs: BridgeRunStatus[] = selectedRows.map((row) => ({
-        run: row.run,
-        desired: row.desired,
-        cardState: row.card_state,
-        complete: isBoardRunComplete(row),
-        authority: "af_status_board",
-        waitingOn: row.waiting_on,
-        actions: this.issueActionsForRun(command.project, row, isHuman),
-      }));
-      return {
-        op: "status",
-        project: command.project,
-        runs,
-      };
+      const mintedHashes: string[] = [];
+      try {
+        const runs: BridgeRunStatus[] = selectedRows.map((row) => ({
+          run: row.run,
+          desired: row.desired,
+          cardState: row.card_state,
+          complete: isBoardRunComplete(row),
+          authority: "af_status_board",
+          waitingOn: row.waiting_on,
+          actions: this.issueActionsForRun(command.project, row, isHuman, mintedHashes),
+        }));
+        return {
+          op: "status",
+          project: command.project,
+          runs,
+        };
+      } catch (error) {
+        for (const hash of mintedHashes) {
+          this.tokens.delete(hash);
+        }
+        throw error;
+      }
     }
 
     if (command.op === "start") {
       const { op: _op, ...startPayload } = command;
-      const startInput = AF_ROUTES.start.schema.parse(startPayload);
+      const parsedStart = AF_ROUTES.start.schema.safeParse(startPayload);
+      if (!parsedStart.success) {
+        throw badRequest(
+          parsedStart.error.issues.map((issue) => issue.message).join("; ") ||
+            "Invalid start command",
+          "invalid_bridge_command",
+        );
+      }
       let expectedStartTarget: AfStartTarget | undefined;
       const ctx = this.buildContext(
         cwd,
@@ -731,7 +760,7 @@ export class AfControlBridge {
           expectedStartTarget = target;
         },
       );
-      const call = await AF_ROUTES.start.buildCall(startInput, ctx);
+      const call = await AF_ROUTES.start.buildCall(parsedStart.data, ctx);
       return this.executeRouteWriteCall(
         "start",
         command.project,
@@ -745,9 +774,16 @@ export class AfControlBridge {
     if (command.op === "abort") {
       const { op: _op, ...abortPayload } = command;
       const route = "run" in abortPayload ? AF_ROUTES["abort-run"] : AF_ROUTES.abort;
-      const abortInput = route.schema.parse(abortPayload);
+      const parsedAbort = route.schema.safeParse(abortPayload);
+      if (!parsedAbort.success) {
+        throw badRequest(
+          parsedAbort.error.issues.map((issue) => issue.message).join("; ") ||
+            "Invalid abort command",
+          "invalid_bridge_command",
+        );
+      }
       const ctx = this.buildContext(cwd, async () => []);
-      const call = await route.buildCall(abortInput, ctx);
+      const call = await route.buildCall(parsedAbort.data, ctx);
       return this.executeRouteWriteCall("abort", command.project, route, call, isHuman);
     }
 
@@ -811,7 +847,7 @@ export class AfControlBridge {
         throw conflict("Action is no longer available on live board", "action_unavailable");
       }
 
-      const actInput = AF_ROUTES.act.schema.parse({
+      const parsedAct = AF_ROUTES.act.schema.safeParse({
         project: record.project,
         run: record.run,
         op: record.op,
@@ -821,9 +857,15 @@ export class AfControlBridge {
         ...(record.choiceKey !== undefined ? { choice_key: record.choiceKey } : {}),
         ...(record.requiresText ? { text: command.text } : {}),
       });
+      if (!parsedAct.success) {
+        throw badRequest(
+          parsedAct.error.issues.map((issue) => issue.message).join("; ") || "Invalid act command",
+          "invalid_bridge_command",
+        );
+      }
 
       const ctx = this.buildContext(cwd, async () => liveActions);
-      const call = await AF_ROUTES.act.buildCall(actInput, ctx);
+      const call = await AF_ROUTES.act.buildCall(parsedAct.data, ctx);
       if (!arraysEqual(call.argv, record.argv)) {
         throw conflict("Resolved action argv diverged from issued token", "action_unavailable");
       }

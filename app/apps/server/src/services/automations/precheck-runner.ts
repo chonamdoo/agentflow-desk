@@ -267,7 +267,13 @@ function buildPrecheckEnv(
   );
   if (!override) return base;
   const filteredOverride = agentEnv({}, override);
-  return { ...base, ...filteredOverride };
+  const merged: NodeJS.ProcessEnv = { ...base, ...filteredOverride };
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) {
+      delete merged[key];
+    }
+  }
+  return merged;
 }
 
 function sliceValidUtf8Prefix(buf: Buffer, maxBytes: number): Buffer {
@@ -415,6 +421,8 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
     let truncated = false;
     let timedOut = false;
     let aborted = false;
+    let childExited = false;
+    let closed = false;
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let closeDrainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -462,9 +470,14 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
       delayMs: number,
       exitCode: number | null,
       signal: NodeJS.Signals | null,
+      killSurvivingGroup: boolean,
     ) => {
       if (closeDrainTimer !== undefined) clearTimeout(closeDrainTimer);
       closeDrainTimer = setTimeout(() => {
+        if (settled) return;
+        if (killSurvivingGroup && !closed) {
+          signalProcessTree(child, "SIGKILL");
+        }
         destroyStreams();
         finish(exitCode, signal);
       }, delayMs);
@@ -472,12 +485,16 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
     };
 
     const terminateChild = () => {
-      signalProcessTree(child, "SIGTERM");
+      if (!childExited || !closed) {
+        signalProcessTree(child, "SIGTERM");
+      }
       if (killTimer === undefined) {
         killTimer = setTimeout(() => {
-          signalProcessTree(child, "SIGKILL");
+          if (!childExited || !closed) {
+            signalProcessTree(child, "SIGKILL");
+          }
           destroyStreams();
-          scheduleForceSettle(CLOSE_DRAIN_FAST_MS, null, "SIGKILL");
+          scheduleForceSettle(CLOSE_DRAIN_FAST_MS, null, "SIGKILL", false);
         }, KILL_GRACE_MS);
         killTimer.unref();
       }
@@ -527,6 +544,7 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
     });
 
     child.once("exit", (code, signal) => {
+      childExited = true;
       clearTimeout(timer);
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
@@ -534,15 +552,18 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
       }
       if (settled) return;
       if (timedOut || aborted) {
-        signalProcessTree(child, "SIGKILL");
+        if (!closed) {
+          signalProcessTree(child, "SIGKILL");
+        }
         destroyStreams();
-        scheduleForceSettle(CLOSE_DRAIN_FAST_MS, code, signal);
+        scheduleForceSettle(CLOSE_DRAIN_FAST_MS, code, signal, false);
         return;
       }
-      scheduleForceSettle(CLOSE_DRAIN_NORMAL_MS, code, signal);
+      scheduleForceSettle(CLOSE_DRAIN_NORMAL_MS, code, signal, true);
     });
 
     child.once("close", (code, signal) => {
+      closed = true;
       finish(code, signal);
     });
   });

@@ -153,6 +153,15 @@ describe("P3-1 diff comment formatter & 3-way conflict-free merge (B12c)", () =>
     expect(mergedC1?.author).toBe("desktop");
     expect(mergedC1?.updatedAt).toBe(SERVER_TS);
     expect(result.merged.find((c) => c.id === "c-2")?.body).toBe("Mobile reviewer note");
+
+    const newWithServerActor = mergeDiffCommentMutation(
+      [],
+      [],
+      [makeComment({ id: "c-new", author: "spoofed-client", updatedAt: "9999-01-01T00:00:00Z" })],
+      { serverTimestamp: SERVER_TS, actor: "authenticated-user" },
+    );
+    expect(newWithServerActor.merged[0]?.author).toBe("authenticated-user");
+    expect(newWithServerActor.merged[0]?.updatedAt).toBe(SERVER_TS);
   });
 
   it("merges non-overlapping field edits, protects concurrent edits against stale deletes, and judges deletes by content not timestamps", () => {

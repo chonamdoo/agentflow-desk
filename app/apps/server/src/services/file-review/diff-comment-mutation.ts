@@ -27,6 +27,7 @@ export interface DiffCommentMergeResult {
 export interface MergeDiffCommentMutationOptions {
   readonly serverTimestamp?: string;
   readonly now?: () => Date | string;
+  readonly actor?: string;
 }
 
 function anchorsEqual(a: DiffCommentAnchor, b: DiffCommentAnchor): boolean {
@@ -195,7 +196,10 @@ export function mergeDiffCommentMutation(
     }
 
     if (!b && !c && r) {
-      merged.push(withServerMetadata(r, serverTimestamp, r.author, false));
+      const hasActor = options?.actor !== undefined;
+      merged.push(
+        withServerMetadata(r, serverTimestamp, hasActor ? options.actor : r.author, hasActor),
+      );
       continue;
     }
 
