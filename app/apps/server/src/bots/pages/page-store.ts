@@ -20,8 +20,9 @@ import {
   PageRecordSchema,
   type PageVisibility,
   SafeEntityIdSchema,
-} from "../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
 import { authorizePageShare, type PageApprovalConsumePort } from "./page-approval-gate";
+import { runInSavepointTx } from "../runtime/run-fsm";
 import { compileSandboxedPage, verifyCompiledPageBundle } from "./sandboxed-page-compiler";
 
 export const BOT_PAGES_DDL = `
@@ -89,35 +90,6 @@ interface RawPageRow {
   revoked_at: number | null;
   created_at: number;
   updated_at: number;
-}
-
-let savepointSeq = 0;
-
-function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
-  const isNested = db.isTransaction;
-  const spName = `p45_page_${++savepointSeq}`;
-  if (isNested) {
-    db.exec(`SAVEPOINT ${spName}`);
-  } else {
-    db.exec("BEGIN IMMEDIATE");
-  }
-  try {
-    const out = fn();
-    if (isNested) {
-      db.exec(`RELEASE SAVEPOINT ${spName}`);
-    } else {
-      db.exec("COMMIT");
-    }
-    return out;
-  } catch (err) {
-    if (isNested) {
-      db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
-      db.exec(`RELEASE SAVEPOINT ${spName}`);
-    } else {
-      db.exec("ROLLBACK");
-    }
-    throw err;
-  }
 }
 
 export function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {

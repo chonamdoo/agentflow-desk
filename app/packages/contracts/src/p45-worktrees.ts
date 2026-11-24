@@ -1,22 +1,12 @@
 import { z } from "zod";
+import {
+  P45_ACTION_CLASSES,
+  type P45ActionClass,
+  P45ActionClassSchema,
+  Sha256HexSchema,
+} from "./bots/schemas";
 
-export const P45_ACTION_CLASSES = [
-  "read_local",
-  "read_remote_verified",
-  "read_remote",
-  "draft_local",
-  "write_scoped",
-  "write_external",
-  "send",
-  "financial",
-  "destructive",
-  "bot_contact",
-  "credential_fill",
-  "af_delegate",
-] as const;
-
-export const P45ActionClassSchema = z.enum(P45_ACTION_CLASSES);
-export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
+export { P45_ACTION_CLASSES, type P45ActionClass, P45ActionClassSchema, Sha256HexSchema };
 
 export const MAX_FOLLOW_UPS_PER_WORKTREE = 16;
 export const MAX_WALKTHROUGH_VISIBLE_NODES = 50;
@@ -29,7 +19,6 @@ export const NESTED_REPO_MAX_DEPTH = 12;
 export const NESTED_REPO_MAX_ENTRIES = 200_000;
 export const NESTED_REPO_MAX_FINDINGS = 256;
 
-export const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 export const GitCommitShaSchema = z.string().regex(/^[0-9a-f]{40}$/);
 export const SafeIdentifierSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/);
 

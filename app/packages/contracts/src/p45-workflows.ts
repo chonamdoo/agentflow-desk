@@ -1,23 +1,12 @@
 import { z } from "zod";
+import {
+  P45_CANONICAL_ACTION_CLASSES,
+  type P45ActionClass,
+  P45ActionClassSchema,
+  Sha256HexSchema,
+} from "./bots/schemas";
 
-export const P45_CANONICAL_ACTION_CLASSES = [
-  "read_local",
-  "read_remote_verified",
-  "read_remote",
-  "draft_local",
-  "write_scoped",
-  "write_external",
-  "send",
-  "financial",
-  "destructive",
-  "bot_contact",
-  "credential_fill",
-  "af_delegate",
-] as const;
-
-export const P45ActionClassSchema = z.enum(P45_CANONICAL_ACTION_CLASSES);
-
-export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
+export { P45_CANONICAL_ACTION_CLASSES, type P45ActionClass, P45ActionClassSchema, Sha256HexSchema };
 
 export const P45_WORKFLOW_LIMITS = {
   maxWatchRawBytes: 4_194_304,
@@ -42,8 +31,6 @@ export const P45_WORKFLOW_LIMITS = {
   maxPlaybookParameters: 24,
   maxPlaybookCoalesceWindowMs: 5_000,
 } as const;
-
-export const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const NonEmptyIdSchema = z.string().trim().min(1).max(128);
 

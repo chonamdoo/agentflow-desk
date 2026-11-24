@@ -9,7 +9,7 @@ import {
   type InspectionGitCommand,
   InspectionGitCommandSchema,
   SafeIdentifierSchema,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 
 const execFileAsync = promisify(execFile);
 

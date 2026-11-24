@@ -9,7 +9,7 @@ import {
   type WorkflowPredicate,
   type WorkflowRunRecord,
   type WorkflowStepSpec,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 import type { HandoffDispatch, HandoffEscalationEvent } from "./handoff-dispatch.js";
 import type { WorkflowStore } from "./workflow-store.js";

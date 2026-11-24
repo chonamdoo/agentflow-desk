@@ -1,3 +1,9 @@
+export * from "../p45-content-media";
+export * from "../p45-pages";
+export * from "../p45-scenarios";
+export * from "../p45-skills";
+export * from "../p45-workflows";
+export * from "../p45-worktrees";
 export {
   type AfRunCompositeParts,
   type AfRunEvidence,
@@ -45,6 +51,7 @@ export {
   BotSlugSchema,
   type BotState,
   BotStateSchema,
+  CANONICAL_ACTION_CLASSES,
   type CredentialGrant,
   CredentialGrantSchema,
   type Decision,
@@ -63,6 +70,14 @@ export {
   HarnessIdSchema,
   isHighRiskGuardKey,
   isValidIanaTimeZone,
+  P45_ACTION_CLASSES,
+  P45_CANONICAL_ACTION_CLASSES,
+  P45_DELIVERABLE_TYPES,
+  type P45ActionClass,
+  P45ActionClassSchema,
+  type P45DeliverableType,
+  P45DeliverableTypeSchema,
+  P45Sha256HexSchema,
   type PolicySnapshot,
   PolicySnapshotSchema,
   type ProviderAuthMode,
@@ -73,6 +88,7 @@ export {
   RegisteredToolSchema,
   SHA256_HEX_RE,
   Sha256HexSchema,
+  stableStringify,
   VAULT_REF_RE,
   VaultRefSchema,
   validateProviderEndpoint,

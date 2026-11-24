@@ -13,7 +13,7 @@ import {
   PageCompileInputSchema,
   type PageDataSnapshot,
   PageDataSnapshotSchema,
-} from "../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
 
 export class PageCompileError extends Error {
   readonly code: string;

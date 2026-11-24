@@ -1,9 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  HandoffKind,
-  WorkflowHandoffRecord,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+import type { HandoffKind, WorkflowHandoffRecord } from "@codeden/contracts/bots";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 import { ensureWorkflowSchema, mapHandoffRow } from "./workflow-store.js";
 

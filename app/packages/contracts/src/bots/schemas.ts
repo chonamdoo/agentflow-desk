@@ -64,7 +64,35 @@ export function validateProviderEndpoint(
 }
 
 export const Sha256HexSchema = z.string().regex(SHA256_HEX_RE);
+export const P45Sha256HexSchema = Sha256HexSchema;
 export const GitCommitHexSchema = z.string().regex(GIT_COMMIT_HEX_RE);
+
+export function stableStringify(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`Non-finite number in stableStringify: ${String(value)}`);
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : stableStringify(item))).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const entries: string[] = [];
+    for (const key of keys) {
+      const prop = obj[key];
+      if (prop === undefined) continue;
+      entries.push(`${JSON.stringify(key)}:${stableStringify(prop)}`);
+    }
+    return `{${entries.join(",")}}`;
+  }
+  throw new Error(`Unsupported value type in stableStringify: ${typeof value}`);
+}
 export const BotSlugSchema = z.string().regex(BOT_SLUG_RE);
 export const VaultRefSchema = z.string().regex(VAULT_REF_RE);
 export const GuardKeySchema = z.string().regex(GUARD_KEY_RE);
@@ -246,7 +274,7 @@ export const ApprovalStatusSchema = z.enum([
 ]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
 
-export const ActionClassSchema = z.enum([
+export const CANONICAL_ACTION_CLASSES = [
   "read_local",
   "read_remote_verified",
   "read_remote",
@@ -259,8 +287,32 @@ export const ActionClassSchema = z.enum([
   "bot_contact",
   "credential_fill",
   "af_delegate",
-]);
+] as const;
+
+export const P45_CANONICAL_ACTION_CLASSES = CANONICAL_ACTION_CLASSES;
+export const P45_ACTION_CLASSES = CANONICAL_ACTION_CLASSES;
+export const ActionClassSchema = z.enum(CANONICAL_ACTION_CLASSES);
 export type ActionClass = z.infer<typeof ActionClassSchema>;
+export const P45ActionClassSchema = ActionClassSchema;
+export type P45ActionClass = ActionClass;
+
+export const P45_DELIVERABLE_TYPES = [
+  "csv",
+  "pdf",
+  "media",
+  "image_set",
+  "email_draft",
+  "post_draft",
+  "research_report",
+  "ledger_entry",
+  "skill_patch",
+  "external_effect",
+  "af_run",
+  "bot_page",
+  "calendar_ics",
+] as const;
+export const P45DeliverableTypeSchema = z.enum(P45_DELIVERABLE_TYPES);
+export type P45DeliverableType = z.infer<typeof P45DeliverableTypeSchema>;
 
 export const ApprovalChannelSchema = z.enum(["desktop", "mobile", "telegram", "slack", "discord"]);
 export type ApprovalChannel = z.infer<typeof ApprovalChannelSchema>;

@@ -5,7 +5,7 @@ import {
   type WatchItemDelta,
   type WatchSpec,
   WatchSpecSchema,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
 import { type OccurrenceOutbox, runInImmediateSavepoint } from "./occurrence-outbox.js";
 
 const FORBIDDEN_POINTER_KEYS = new Set(["__proto__", "constructor", "prototype"]);

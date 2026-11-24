@@ -7,7 +7,7 @@ import {
   SHADOW_CHECKPOINT_LARGE_FILE_BYTES,
   type ShadowCheckpointReceipt,
   type SkippedLargeFile,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 import { execHardenedGit, InspectionGitError } from "./inspection-git";
 
 const PROTECTED_METADATA_NAMES = new Set([".git", ".agent-flow", "agent-flow"]);

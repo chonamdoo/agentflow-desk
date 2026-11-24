@@ -1,5 +1,20 @@
 import { z } from "zod";
+import {
+  type P45ActionClass,
+  P45ActionClassSchema,
+  type P45DeliverableType,
+  P45DeliverableTypeSchema,
+  P45Sha256HexSchema,
+} from "./bots/schemas";
 import { SkillManifestEntrySchema, SkillRelPathSchema } from "./p45-skills";
+
+export {
+  type P45ActionClass,
+  P45ActionClassSchema,
+  type P45DeliverableType,
+  P45DeliverableTypeSchema,
+  P45Sha256HexSchema,
+};
 
 export const P45_SCENARIO_LIMITS = {
   packBytes: 524_288,
@@ -26,25 +41,8 @@ export function utf8ByteLength(value: string): number {
 const utf8Max = (max: number) =>
   z.string().refine((v) => utf8ByteLength(v) <= max, `Exceeds ${max} UTF-8 bytes`);
 
-export const P45Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 export const P45GitCommitHexSchema = z.string().regex(/^[0-9a-f]{40}$/);
 export const P45SlugSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,46}[a-z0-9]$/);
-
-export const P45ActionClassSchema = z.enum([
-  "read_local",
-  "read_remote_verified",
-  "read_remote",
-  "draft_local",
-  "write_scoped",
-  "write_external",
-  "send",
-  "financial",
-  "destructive",
-  "bot_contact",
-  "credential_fill",
-  "af_delegate",
-]);
-export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
 
 export const P45BotRunDomainSchema = z.enum([
   "research",
@@ -58,22 +56,6 @@ export const P45BotRunDomainSchema = z.enum([
   "custom",
 ]);
 export type P45BotRunDomain = z.infer<typeof P45BotRunDomainSchema>;
-
-export const P45DeliverableTypeSchema = z.enum([
-  "csv",
-  "pdf",
-  "media",
-  "image_set",
-  "email_draft",
-  "post_draft",
-  "research_report",
-  "ledger_entry",
-  "skill_patch",
-  "external_effect",
-  "af_run",
-  "bot_page",
-]);
-export type P45DeliverableType = z.infer<typeof P45DeliverableTypeSchema>;
 
 export const ScenarioCategorySchema = z.enum([
   "coding",

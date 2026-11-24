@@ -13,13 +13,13 @@ import {
   type InstallLossReport,
   isPublicHttpsUrl,
   P45_SCENARIO_LIMITS,
+  P45_SKILL_LIMITS,
   type ScenarioDeliverableSpec,
   type ScenarioPackV1,
   ScenarioPackV1Schema,
   type ScenarioRoutineSpec,
   type ScenarioSkillPin,
-} from "../../../../../packages/contracts/src/p45-scenarios";
-import { P45_SKILL_LIMITS } from "../../../../../packages/contracts/src/p45-skills";
+} from "@codeden/contracts/bots";
 import {
   type ApprovalsPort,
   type BotProvisionPort,

@@ -8,7 +8,7 @@ import {
   type ReadOnlyPtyViewDescriptor,
   ReadOnlyPtyViewDescriptorSchema,
   SafeIdentifierSchema,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 import { type WorktreeStore, WorktreeStoreError } from "./worktree-store";
 
 const UUIDV5_NAMESPACE_BYTES = Buffer.from("6ba7b8109dad11d180b400c04fd430c8", "hex");

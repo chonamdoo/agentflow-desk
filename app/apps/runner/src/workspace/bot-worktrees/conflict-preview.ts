@@ -7,7 +7,7 @@ import {
   MAX_CONFLICT_PREVIEW_FILES,
   MAX_CONFLICT_PREVIEW_HUNKS,
   type WalkthroughDiffHunk,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 import {
   InspectionGitError,
   type RunInspectionGitOptions,

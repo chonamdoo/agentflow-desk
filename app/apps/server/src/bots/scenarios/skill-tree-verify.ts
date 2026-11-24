@@ -15,7 +15,7 @@ import {
   type SkillFileRole,
   type SkillManifestEntry,
   SkillRelPathSchema,
-} from "../../../../../packages/contracts/src/p45-skills";
+} from "@codeden/contracts/bots";
 import {
   canonicalJson,
   type SkillTreeFileReadError,

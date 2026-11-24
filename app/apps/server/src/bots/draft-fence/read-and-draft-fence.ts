@@ -12,7 +12,7 @@ import {
   type P45ActionClass,
   type SeenThreadRecord,
   SeenThreadRecordSchema,
-} from "../../../../../packages/contracts/src/p45-content-media";
+} from "@codeden/contracts/bots";
 import { buildLocalIcsCalendarDraft, IcsCalendarValidator } from "../content/artifact-export";
 import { runInP45Savepoint } from "../content/media-slot-ledger";
 

@@ -8,39 +8,13 @@ import {
   type OutboxDeliveryState,
   P45_WORKFLOW_LIMITS,
   type WatchCursorRecord,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
+import { runInSavepointTx } from "../runtime/run-fsm";
 
 const P45_OCCURRENCE_NAMESPACE_BYTES = Buffer.from("a74f9c2e81b450d39e2a7c410b6d5e91", "hex");
 
-let outboxSavepointSeq = 0;
-
-export function runInImmediateSavepoint<T>(db: DatabaseSync, prefix: string, fn: () => T): T {
-  outboxSavepointSeq += 1;
-  const sp = `p45_${prefix}_${outboxSavepointSeq}`;
-  const startedImmediate = !db.isTransaction;
-  if (startedImmediate) {
-    db.exec("BEGIN IMMEDIATE");
-  }
-  db.exec(`SAVEPOINT ${sp}`);
-  try {
-    const result = fn();
-    db.exec(`RELEASE SAVEPOINT ${sp}`);
-    if (startedImmediate) {
-      db.exec("COMMIT");
-    }
-    return result;
-  } catch (error) {
-    try {
-      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-    } catch {}
-    if (startedImmediate && db.isTransaction) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {}
-    }
-    throw error;
-  }
+export function runInImmediateSavepoint<T>(db: DatabaseSync, _prefix: string, fn: () => T): T {
+  return runInSavepointTx(db, fn);
 }
 
 export function computeOccurrenceId(input: {
@@ -103,6 +77,7 @@ export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
       watermark_json TEXT NOT NULL CHECK (json_valid(watermark_json)),
       consecutive_errors INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
       needs_you_card_id TEXT,
+      paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
       updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
     );
     CREATE TABLE IF NOT EXISTS bot_outbox_deliveries (

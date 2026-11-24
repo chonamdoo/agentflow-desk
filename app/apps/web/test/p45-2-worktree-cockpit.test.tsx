@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
 import {
   MAX_COCKPIT_VISIBLE_FILES,
   MAX_WALKTHROUGH_VISIBLE_NODES,
   type WorktreeCockpitSnapshot,
-} from "../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { WorktreeCockpitPanel } from "../src/components/bots/p45-worktrees/WorktreeCockpitPanel";
 
 function makeSnapshot(nodeCount: number, fileCount: number): WorktreeCockpitSnapshot {

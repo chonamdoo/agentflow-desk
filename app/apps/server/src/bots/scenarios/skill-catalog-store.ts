@@ -4,7 +4,7 @@ import {
   type SkillManifestEntry,
   SkillManifestEntrySchema,
   type SkillOrigin,
-} from "../../../../../packages/contracts/src/p45-skills";
+} from "@codeden/contracts/bots";
 import {
   canonicalJson,
   defaultP45SecretScanner,

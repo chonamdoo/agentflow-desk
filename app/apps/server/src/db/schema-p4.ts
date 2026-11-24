@@ -1,0 +1,719 @@
+import { sql } from "drizzle-orm";
+import {
+  type AnySQLiteColumn,
+  check,
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+
+const GENESIS_EVENT_SHA256 = "0".repeat(64);
+
+export const providerBindings = sqliteTable(
+  "provider_bindings",
+  {
+    bindingId: text("binding_id").primaryKey(),
+    harness: text("harness").notNull(),
+    model: text("model").notNull(),
+    authMode: text("auth_mode").notNull(),
+    vaultRef: text("vault_ref"),
+    endpoint: text("endpoint"),
+  },
+  (t) => [
+    check(
+      "provider_bindings_harness_chk",
+      sql`${t.harness} IN ('claude-code','codex','gemini','grok','ollama','lmstudio','acp')`,
+    ),
+    check(
+      "provider_bindings_auth_mode_chk",
+      sql`${t.authMode} IN ('host_cli_login','vault_ref','none')`,
+    ),
+    check(
+      "provider_bindings_vault_ref_mode_chk",
+      sql`(${t.authMode} = 'vault_ref') = (${t.vaultRef} IS NOT NULL)`,
+    ),
+    check(
+      "provider_bindings_vault_ref_prefix_chk",
+      sql`${t.vaultRef} IS NULL OR ${t.vaultRef} GLOB 'vault:*'`,
+    ),
+    check(
+      "provider_bindings_endpoint_harness_chk",
+      sql`${t.endpoint} IS NULL OR ${t.harness} IN ('ollama','lmstudio','acp')`,
+    ),
+    check(
+      "provider_bindings_endpoint_url_chk",
+      sql`${t.endpoint} IS NULL OR ((${t.endpoint} LIKE 'http:' || char(47) || char(47) || '%' OR ${t.endpoint} LIKE 'https:' || char(47) || char(47) || '%') AND instr(${t.endpoint}, '@') = 0 AND instr(${t.endpoint}, '?') = 0 AND instr(${t.endpoint}, '#') = 0)`,
+    ),
+  ],
+);
+
+export const bots = sqliteTable(
+  "bots",
+  {
+    botId: text("bot_id").primaryKey(),
+    slug: text("slug").notNull().unique(),
+    displayName: text("display_name").notNull(),
+    kind: text("kind").notNull(),
+    role: text("role").notNull(),
+    soulSha256: text("soul_sha256").notNull(),
+    autonomyLevel: integer("autonomy_level").notNull().default(0),
+    execTier: integer("exec_tier").notNull().default(1),
+    bindingId: text("binding_id")
+      .notNull()
+      .references(() => providerBindings.bindingId),
+    policyEpoch: integer("policy_epoch").notNull().default(1),
+    state: text("state").notNull().default("active"),
+    parentBotId: text("parent_bot_id").references((): AnySQLiteColumn => bots.botId),
+    expiresAt: integer("expires_at"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    uniqueIndex("bots_one_primary")
+      .on(t.kind)
+      .where(sql`${t.kind} = 'primary' AND ${t.state} != 'archived'`),
+    check("bots_kind_chk", sql`${t.kind} IN ('primary','specialist','ephemeral')`),
+    check(
+      "bots_soul_sha_chk",
+      sql`length(${t.soulSha256}) = 64 AND ${t.soulSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bots_autonomy_chk", sql`${t.autonomyLevel} BETWEEN 0 AND 3`),
+    check("bots_exec_tier_chk", sql`${t.execTier} IN (1, 2)`),
+    check("bots_policy_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check("bots_state_chk", sql`${t.state} IN ('active','paused','estopped','archived')`),
+    check(
+      "bots_ephemeral_chk",
+      sql`(${t.kind} = 'ephemeral') = (${t.parentBotId} IS NOT NULL AND ${t.expiresAt} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const botCapabilities = sqliteTable(
+  "bot_capabilities",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    capability: text("capability").notNull(),
+    scopeJson: text("scope_json").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.capability] }),
+    check("bot_capabilities_scope_json_chk", sql`json_valid(${t.scopeJson})`),
+  ],
+);
+
+export const botConnections = sqliteTable(
+  "bot_connections",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    connectorId: text("connector_id").notNull(),
+    toolManifestSha256: text("tool_manifest_sha256").notNull(),
+    verifiedReadOnly: integer("verified_read_only").notNull().default(0),
+    vaultRef: text("vault_ref"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.connectorId] }),
+    check(
+      "bot_connections_manifest_sha_chk",
+      sql`length(${t.toolManifestSha256}) = 64 AND ${t.toolManifestSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_connections_ro_chk", sql`${t.verifiedReadOnly} IN (0, 1)`),
+    check(
+      "bot_connections_vault_ref_chk",
+      sql`${t.vaultRef} IS NULL OR ${t.vaultRef} GLOB 'vault:*'`,
+    ),
+  ],
+);
+
+export const botSkills = sqliteTable(
+  "bot_skills",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    skillId: text("skill_id").notNull(),
+    gitCommit: text("git_commit").notNull(),
+    treeSha256: text("tree_sha256").notNull(),
+    pinnedBy: text("pinned_by").notNull(),
+    pinnedAt: integer("pinned_at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.skillId] }),
+    check(
+      "bot_skills_git_commit_chk",
+      sql`length(${t.gitCommit}) = 40 AND ${t.gitCommit} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check(
+      "bot_skills_tree_sha_chk",
+      sql`length(${t.treeSha256}) = 64 AND ${t.treeSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_skills_pinned_by_chk", sql`${t.pinnedBy} = 'owner'`),
+  ],
+);
+
+export const botGuards = sqliteTable(
+  "bot_guards",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    guard: text("guard").notNull(),
+    mode: text("mode").notNull(),
+    dailyCap: integer("daily_cap"),
+    perActionCapMinor: integer("per_action_cap_minor"),
+    tz: text("tz").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.guard] }),
+    check("bot_guards_lower_chk", sql`${t.guard} NOT GLOB '*[A-Z]*'`),
+    check("bot_guards_mode_chk", sql`${t.mode} IN ('ask_every_time','daily_allowance','deny')`),
+    check(
+      "bot_guards_high_risk_chk",
+      sql`(lower(${t.guard}) NOT IN ('financial','destructive') AND lower(${t.guard}) NOT LIKE 'financial:%' AND lower(${t.guard}) NOT LIKE 'destructive:%') OR ${t.mode} IN ('ask_every_time','deny')`,
+    ),
+    check(
+      "bot_guards_daily_cap_chk",
+      sql`(${t.mode} = 'daily_allowance') = (${t.dailyCap} IS NOT NULL AND ${t.dailyCap} > 0)`,
+    ),
+  ],
+);
+
+export const botGuardLedger = sqliteTable(
+  "bot_guard_ledger",
+  {
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    guard: text("guard").notNull(),
+    dayKey: text("day_key").notNull(),
+    used: integer("used").notNull().default(0),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.guard, t.dayKey] }),
+    check("bot_guard_ledger_used_chk", sql`${t.used} >= 0`),
+  ],
+);
+
+export const botApprovals = sqliteTable(
+  "bot_approvals",
+  {
+    approvalId: text("approval_id").primaryKey(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    runId: text("run_id").notNull(),
+    actionId: text("action_id").notNull(),
+    actionClass: text("action_class").notNull(),
+    reversible: integer("reversible").notNull().default(0),
+    tainted: integer("tainted").notNull().default(1),
+    payloadSha256: text("payload_sha256").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    status: text("status").notNull(),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    approvedAt: integer("approved_at"),
+    consumedAt: integer("consumed_at"),
+    approvedBy: text("approved_by"),
+    channel: text("channel"),
+  },
+  (t) => [
+    index("bot_approvals_bot_status_idx").on(t.botId, t.status),
+    check(
+      "bot_approvals_action_class_chk",
+      sql`${t.actionClass} IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate')`,
+    ),
+    check("bot_approvals_rev_chk", sql`${t.reversible} IN (0, 1)`),
+    check("bot_approvals_tainted_chk", sql`${t.tainted} IN (0, 1)`),
+    check(
+      "bot_approvals_payload_sha_chk",
+      sql`length(${t.payloadSha256}) = 64 AND ${t.payloadSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("bot_approvals_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check(
+      "bot_approvals_status_chk",
+      sql`${t.status} IN ('pending','approved','denied','consumed','expired','void')`,
+    ),
+    check("bot_approvals_exp_chk", sql`${t.expiresAt} > ${t.createdAt}`),
+    check(
+      "bot_approvals_consumed_chk",
+      sql`(${t.status} = 'consumed') = (${t.consumedAt} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const deskFlags = sqliteTable("desk_flags", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const botRuns = sqliteTable(
+  "bot_runs",
+  {
+    runId: text("run_id").primaryKey(),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    domain: text("domain").notNull(),
+    parentRunId: text("parent_run_id").references((): AnySQLiteColumn => botRuns.runId),
+    chainId: text("chain_id").notNull(),
+    routineId: text("routine_id"),
+    studioId: text("studio_id"),
+    rootPrincipal: text("root_principal").notNull(),
+    taint: integer("taint").notNull(),
+    authorityCeiling: integer("authority_ceiling").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    state: text("state").notNull(),
+    consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+    tokenBudget: integer("token_budget").notNull(),
+    tokensUsed: integer("tokens_used").notNull().default(0),
+    lastEventSeq: integer("last_event_seq").notNull().default(0),
+    lastEventSha256: text("last_event_sha256").notNull().default(GENESIS_EVENT_SHA256),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    finishedAt: integer("finished_at"),
+  },
+  (t) => [
+    check("bot_runs_id_chk", sql`length(trim(${t.runId})) > 0`),
+    check("bot_runs_bot_id_chk", sql`length(trim(${t.botId})) > 0`),
+    check(
+      "bot_runs_domain_chk",
+      sql`${t.domain} IN ('research','browser_ops','studio','inbox','calendar','finance','crm','hardware','custom')`,
+    ),
+    check("bot_runs_taint_chk", sql`${t.taint} IN (0, 1)`),
+    check("bot_runs_ceiling_chk", sql`${t.authorityCeiling} BETWEEN 0 AND 3`),
+    check("bot_runs_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check(
+      "bot_runs_state_chk",
+      sql`${t.state} IN ('QUEUED','PRECHECK','QUIET_SKIP','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL','WAITING_DELEGATION','VERIFYING','AWAITING_SIGNOFF','DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED')`,
+    ),
+    check("bot_runs_budget_chk", sql`${t.tokenBudget} > 0 AND ${t.tokensUsed} >= 0`),
+  ],
+);
+
+export const botRunSteps = sqliteTable(
+  "bot_run_steps",
+  {
+    stepId: text("step_id").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => botRuns.runId),
+    seq: integer("seq").notNull(),
+    kind: text("kind").notNull(),
+    actionClass: text("action_class"),
+    sideEffect: integer("side_effect").notNull().default(0),
+    idempotencyKey: text("idempotency_key").unique(),
+    state: text("state").notNull(),
+    inputSha256: text("input_sha256"),
+    outputSha256: text("output_sha256"),
+    outputRef: text("output_ref"),
+    approvalId: text("approval_id"),
+    memoryPackSha256: text("memory_pack_sha256"),
+    startedAt: integer("started_at"),
+    endedAt: integer("ended_at"),
+  },
+  (t) => [
+    unique("bot_run_steps_run_seq_uniq").on(t.runId, t.seq),
+    check("bot_run_steps_seq_chk", sql`${t.seq} >= 1`),
+    check(
+      "bot_run_steps_kind_chk",
+      sql`${t.kind} IN ('llm_turn','tool','precheck','validate','af_delegate','wait')`,
+    ),
+    check("bot_run_steps_se_chk", sql`${t.sideEffect} IN (0, 1)`),
+    check(
+      "bot_run_steps_state_chk",
+      sql`${t.state} IN ('planned','gated','executing','succeeded','failed','uncertain','skipped','blocked_wall')`,
+    ),
+  ],
+);
+
+export const botDeliverables = sqliteTable(
+  "bot_deliverables",
+  {
+    deliverableId: text("deliverable_id").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => botRuns.runId),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.botId),
+    stepId: text("step_id").references(() => botRunSteps.stepId),
+    issuer: text("issuer").notNull().default("bot"),
+    type: text("type").notNull(),
+    artifactSha256: text("artifact_sha256").notNull(),
+    bytes: integer("bytes").notNull(),
+    vaultRef: text("vault_ref").notNull(),
+    receiptState: text("receipt_state").notNull(),
+    required: integer("required").notNull().default(1),
+    validatorsJson: text("validators_json"),
+    validatorsSha256: text("validators_sha256"),
+    signoffRequired: integer("signoff_required").notNull(),
+    signoffApprovalId: text("signoff_approval_id"),
+    externalEffectRef: text("external_effect_ref"),
+    supersededBy: text("superseded_by").references(
+      (): AnySQLiteColumn => botDeliverables.deliverableId,
+    ),
+    sealedSha256: text("sealed_sha256"),
+    sealedAt: integer("sealed_at"),
+  },
+  (t) => [
+    uniqueIndex("bot_deliverables_unique_step_desk")
+      .on(t.runId, t.stepId)
+      .where(
+        sql`${t.stepId} IS NOT NULL AND ${t.issuer} = 'desk' AND ${t.receiptState} != 'INVALID'`,
+      ),
+    uniqueIndex("bot_deliverables_unique_effect_ref")
+      .on(t.externalEffectRef)
+      .where(sql`${t.externalEffectRef} IS NOT NULL`),
+    check("bot_deliverables_issuer_chk", sql`${t.issuer} IN ('bot','desk')`),
+    check(
+      "bot_deliverables_type_chk",
+      sql`${t.type} IN ('csv','pdf','media','image_set','email_draft','post_draft','research_report','ledger_entry','skill_patch','external_effect','af_run','bot_page','calendar_ics')`,
+    ),
+    check(
+      "bot_deliverables_state_chk",
+      sql`${t.receiptState} IN ('DRAFT','VALIDATED','INVALID','SIGNED_OFF','SEALED')`,
+    ),
+  ],
+);
+
+export const botRunEvents = sqliteTable(
+  "bot_run_events",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => botRuns.runId),
+    seq: integer("seq").notNull(),
+    type: text("type").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    prevSha256: text("prev_sha256").notNull(),
+    sha256: text("sha256").notNull(),
+    at: integer("at").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.runId, t.seq] }),
+    check("bot_run_events_seq_chk", sql`${t.seq} >= 1`),
+    check("bot_run_events_payload_chk", sql`length(CAST(${t.payloadJson} AS BLOB)) <= 8192`),
+  ],
+);
+
+export const p4RoomBots = sqliteTable(
+  "p4_room_bots",
+  {
+    botId: text("bot_id").primaryKey(),
+    slug: text("slug").notNull(),
+    autonomyLevel: integer("autonomy_level").notNull(),
+    isPrimary: integer("is_primary").notNull(),
+  },
+  (t) => [
+    check("p4_room_bots_autonomy_chk", sql`${t.autonomyLevel} BETWEEN 0 AND 3`),
+    check("p4_room_bots_primary_chk", sql`${t.isPrimary} IN (0, 1)`),
+  ],
+);
+
+export const p4Rooms = sqliteTable(
+  "p4_rooms",
+  {
+    roomId: text("room_id").primaryKey(),
+    name: text("name").notNull(),
+    mode: text("mode").notNull(),
+    coordinatorBotId: text("coordinator_bot_id"),
+    state: text("state").notNull(),
+    turnOwner: text("turn_owner"),
+    turnSeq: integer("turn_seq").notNull(),
+    turnDeadline: integer("turn_deadline"),
+    policyEpoch: integer("policy_epoch").notNull(),
+    maxHops: integer("max_hops").notNull(),
+    chainTokenBudget: integer("chain_token_budget").notNull(),
+    activeChainId: text("active_chain_id"),
+    activeTurnBody: text("active_turn_body"),
+    activeTurnEnvelopeXml: text("active_turn_envelope_xml"),
+    pendingBotId: text("pending_bot_id"),
+    pendingFromBotId: text("pending_from_bot_id"),
+    pendingDeliveryBody: text("pending_delivery_body"),
+    pendingDeliveryEnvelopeXml: text("pending_delivery_envelope_xml"),
+    pendingIsLeaseRetry: integer("pending_is_lease_retry").notNull(),
+    pendingPipelineTargetsJson: text("pending_pipeline_targets_json").notNull(),
+    pendingPipelineIndex: integer("pending_pipeline_index").notNull(),
+    standupNextIndex: integer("standup_next_index").notNull(),
+    leaseRetryBotId: text("lease_retry_bot_id"),
+    leaseRetryCount: integer("lease_retry_count").notNull(),
+    interruptRequested: integer("interrupt_requested").notNull(),
+    ingressQueueJson: text("ingress_queue_json").notNull(),
+    recentRouteTimestampsJson: text("recent_route_timestamps_json").notNull(),
+  },
+  (t) => [
+    check("p4_rooms_mode_chk", sql`${t.mode} IN ('pipeline','coordinator','standup')`),
+    check(
+      "p4_rooms_state_chk",
+      sql`${t.state} IN ('IDLE','ROUTING','TURN_ACTIVE','AWAITING_OWNER','HALTED_LOOP','HALTED_BUDGET','ESTOPPED')`,
+    ),
+  ],
+);
+
+export const p4RoomMembers = sqliteTable(
+  "p4_room_members",
+  {
+    roomId: text("room_id").notNull(),
+    botId: text("bot_id").notNull(),
+    ordinal: integer("ordinal").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.roomId, t.botId] }),
+    unique("p4_room_members_ordinal_uniq").on(t.roomId, t.ordinal),
+  ],
+);
+
+export const p4RoomChains = sqliteTable(
+  "p4_room_chains",
+  {
+    chainId: text("chain_id").primaryKey(),
+    roomId: text("room_id").notNull(),
+    rootPrincipal: text("root_principal").notNull(),
+    taint: integer("taint").notNull(),
+    authorityCeiling: integer("authority_ceiling").notNull(),
+    hop: integer("hop").notNull(),
+    tokensUsed: integer("tokens_used").notNull(),
+    status: text("status").notNull(),
+    createdAt: integer("created_at").notNull(),
+    maxHops: integer("max_hops").notNull(),
+    tokenBudget: integer("token_budget").notNull(),
+    botVisitCountsJson: text("bot_visit_counts_json").notNull(),
+    seenEdgesJson: text("seen_edges_json").notNull(),
+    seenBriefsJson: text("seen_briefs_json").notNull(),
+  },
+  (t) => [
+    check("p4_room_chains_taint_ceiling_chk", sql`${t.taint} = 0 OR ${t.authorityCeiling} <= 1`),
+  ],
+);
+
+export const p4RoomMessages = sqliteTable("p4_room_messages", {
+  msgId: text("msg_id").primaryKey(),
+  roomId: text("room_id").notNull(),
+  chainId: text("chain_id"),
+  originClass: text("origin_class").notNull(),
+  authorRef: text("author_ref").notNull(),
+  taint: integer("taint").notNull(),
+  bodyRef: text("body_ref").notNull(),
+  bodyText: text("body_text").notNull(),
+  bodySha256: text("body_sha256").notNull(),
+  envelopeXml: text("envelope_xml"),
+  createdAt: integer("created_at").notNull(),
+  seqOrder: integer("seq_order").notNull(),
+});
+
+export const p4RoomHandoffs = sqliteTable(
+  "p4_room_handoffs",
+  {
+    chainId: text("chain_id").notNull(),
+    hop: integer("hop").notNull(),
+    fromBot: text("from_bot").notNull(),
+    toBot: text("to_bot").notNull(),
+    briefSha256: text("brief_sha256").notNull(),
+    normalizedBriefSha256: text("normalized_brief_sha256").notNull(),
+    envelopeXml: text("envelope_xml").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.chainId, t.hop] })],
+);
+
+export const p4RoomApprovals = sqliteTable("p4_room_approvals", {
+  approvalId: text("approval_id").primaryKey(),
+  roomId: text("room_id").notNull(),
+  chainId: text("chain_id").notNull(),
+  botId: text("bot_id").notNull(),
+  actionClass: text("action_class").notNull(),
+  payloadSha256: text("payload_sha256").notNull(),
+  policyEpoch: integer("policy_epoch").notNull(),
+  status: text("status").notNull(),
+  createdAt: integer("created_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  consumedAt: integer("consumed_at"),
+});
+
+export const p4RoomOwnerCards = sqliteTable("p4_room_owner_cards", {
+  cardId: text("card_id").primaryKey(),
+  kind: text("kind").notNull(),
+  roomId: text("room_id").notNull(),
+  chainId: text("chain_id").notNull(),
+  reason: text("reason").notNull(),
+  botId: text("bot_id"),
+  prompt: text("prompt"),
+  createdAt: integer("created_at").notNull(),
+  seqOrder: integer("seq_order").notNull(),
+});
+
+export const p4RoomMeta = sqliteTable("p4_room_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const p4BotMemoryNotes = sqliteTable(
+  "p4_bot_memory_notes",
+  {
+    botId: text("bot_id").notNull(),
+    noteId: text("note_id").notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    bodySha256: text("body_sha256").notNull(),
+    provenance: text("provenance").notNull(),
+    status: text("status").notNull(),
+    sourceRunId: text("source_run_id"),
+    sourceTaint: integer("source_taint").notNull(),
+    sourceRef: text("source_ref"),
+    pinned: integer("pinned").notNull(),
+    priority: integer("priority").notNull(),
+    expiresAt: integer("expires_at"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    expiryNoticeEmitted: integer("expiry_notice_emitted").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.botId, t.noteId] }),
+    check(
+      "p4_mem_notes_bot_proposed_active_chk",
+      sql`NOT (${t.provenance} = 'bot_proposed' AND ${t.status} = 'active')`,
+    ),
+    check(
+      "p4_mem_notes_verified_exp_chk",
+      sql`${t.provenance} != 'verified' OR ${t.expiresAt} IS NOT NULL`,
+    ),
+  ],
+);
+
+export const p4BotMemoryRunProposals = sqliteTable("p4_bot_memory_run_proposals", {
+  sourceRunId: text("source_run_id").primaryKey(),
+  botId: text("bot_id").notNull(),
+  proposalCount: integer("proposal_count").notNull(),
+});
+
+export const p4BotMemoryTitleFamilies = sqliteTable("p4_bot_memory_title_families", {
+  familyKey: text("family_key").primaryKey(),
+  updateCount: integer("update_count").notNull(),
+  promoted: integer("promoted").notNull(),
+});
+
+export const p4BotMemoryMeta = sqliteTable("p4_bot_memory_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const triggerDedupKeys = sqliteTable("trigger_dedup_keys", {
+  dedupKey: text("dedup_key").primaryKey(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
+export const triggerRoutineState = sqliteTable(
+  "trigger_routine_state",
+  {
+    routineId: text("routine_id").primaryKey(),
+    lastPrecheckSha256: text("last_precheck_sha256"),
+    consecutivePrecheckFailures: integer("consecutive_precheck_failures").notNull().default(0),
+    state: text("state").notNull(),
+  },
+  (t) => [check("trigger_routine_state_chk", sql`${t.state} IN ('enabled','paused','needs_you')`)],
+);
+
+export const triggerTicks = sqliteTable("trigger_ticks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  routineId: text("routine_id").notNull(),
+  tickId: text("tick_id").notNull(),
+  at: integer("at").notNull(),
+  result: text("result").notNull(),
+  runId: text("run_id"),
+});
+
+export const afDelegations = sqliteTable(
+  "af_delegations",
+  {
+    delegationId: text("delegation_id").primaryKey(),
+    requestId: text("request_id").notNull().unique(),
+    botId: text("bot_id").notNull(),
+    runId: text("run_id").notNull(),
+    stepId: text("step_id").notNull(),
+    repoId: text("repo_id").notNull(),
+    taskSha256: text("task_sha256").notNull(),
+    repeatFailedTaskKey: text("repeat_failed_task_key").notNull(),
+    taint: integer("taint").notNull(),
+    afRunId: text("af_run_id"),
+    status: text("status").notNull(),
+    observedAt: integer("observed_at"),
+    runDoneEventSha256: text("run_done_event_sha256"),
+    tamperVerdictSha256: text("tamper_verdict_sha256"),
+    receiptJson: text("receipt_json"),
+  },
+  (t) => [
+    unique("af_delegations_run_step_uniq").on(t.runId, t.stepId),
+    check("af_delegations_taint_chk", sql`${t.taint} IN (0, 1)`),
+  ],
+);
+
+export const afDelegationFailedTasks = sqliteTable("af_delegation_failed_tasks", {
+  repeatKey: text("repeat_key").primaryKey(),
+});
+
+export const afDelegationApprovals = sqliteTable("af_delegation_approvals", {
+  approvalId: text("approval_id").primaryKey(),
+  botId: text("bot_id").notNull(),
+  repoId: text("repo_id").notNull(),
+  taskSha256: text("task_sha256").notNull(),
+  expiresAt: integer("expires_at"),
+  consumedAt: integer("consumed_at"),
+});
+
+export const actionTicketBotEpochs = sqliteTable(
+  "action_ticket_bot_epochs",
+  {
+    botId: text("bot_id").primaryKey(),
+    policyEpoch: integer("policy_epoch").notNull(),
+  },
+  (t) => [check("action_ticket_bot_epochs_chk", sql`${t.policyEpoch} >= 1`)],
+);
+
+export const actionTicketApprovals = sqliteTable(
+  "action_ticket_approvals",
+  {
+    approvalId: text("approval_id").primaryKey(),
+    cardId: text("card_id").notNull(),
+    botId: text("bot_id").notNull(),
+    payloadSha256: text("payload_sha256").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    riskClass: text("risk_class").notNull(),
+    status: text("status").notNull(),
+  },
+  (t) => [
+    index("action_ticket_approvals_bot_status_idx").on(t.botId, t.status),
+    check("action_ticket_approvals_status_chk", sql`${t.status} IN ('pending','consumed','void')`),
+  ],
+);
+
+export const actionTickets = sqliteTable(
+  "action_tickets",
+  {
+    ticketId: text("ticket_id").primaryKey(),
+    cardId: text("card_id").notNull(),
+    approvalId: text("approval_id").notNull(),
+    action: text("action").notNull(),
+    payloadSha256: text("payload_sha256").notNull(),
+    botId: text("bot_id").notNull(),
+    policyEpoch: integer("policy_epoch").notNull(),
+    channel: text("channel").notNull(),
+    deviceBinding: text("device_binding").notNull(),
+    exp: integer("exp").notNull(),
+    nonce: text("nonce").notNull().unique(),
+    mac: text("mac").notNull(),
+    status: text("status").notNull(),
+    consumedAt: integer("consumed_at"),
+  },
+  (t) => [
+    index("action_tickets_bot_status_idx").on(t.botId, t.status),
+    check("action_tickets_status_chk", sql`${t.status} IN ('pending','consumed','void')`),
+  ],
+);

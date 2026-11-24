@@ -7,7 +7,7 @@ import {
   type RetiredWorktreeSlug,
   SafeIdentifierSchema,
   WorktreeSlugSchema,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 import { type WorktreeStore, WorktreeStoreError } from "./worktree-store";
 
 export interface InspectionWorktreeRunnerPort {

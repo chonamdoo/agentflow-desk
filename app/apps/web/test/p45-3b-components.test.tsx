@@ -1,15 +1,15 @@
+import {
+  type BotLibraryEntry,
+  type CompiledPageBundle,
+  PAGE_COMPILER_VERSION,
+  type PackInstallPreview,
+} from "@codeden/contracts/bots";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, decodeDataUriToBlob } from "@/components/bots/p45-pages/BotPagesViewer";
-import {
-  type BotLibraryEntry,
-  type CompiledPageBundle,
-  PAGE_COMPILER_VERSION,
-  type PackInstallPreview,
-} from "../../../packages/contracts/src/p45-pages";
 
 const HEX = "a".repeat(64);
 

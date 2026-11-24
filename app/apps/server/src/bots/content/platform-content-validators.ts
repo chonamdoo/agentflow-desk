@@ -18,7 +18,7 @@ import {
   THREADS_RULE_TABLE_DATA,
   type XThreadPayload,
   XThreadPayloadSchema,
-} from "../../../../../packages/contracts/src/p45-content-media";
+} from "@codeden/contracts/bots";
 
 export { PLATFORM_VALIDATOR_RULES_VERSION, THREADS_RULE_TABLE_DATA };
 

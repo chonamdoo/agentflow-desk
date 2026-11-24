@@ -728,7 +728,7 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
       issuer TEXT NOT NULL DEFAULT 'bot' CHECK (issuer IN ('bot','desk')),
       type TEXT NOT NULL CHECK (type IN (
         'csv','pdf','media','image_set','email_draft','post_draft','research_report',
-        'ledger_entry','skill_patch','external_effect','af_run'
+        'ledger_entry','skill_patch','external_effect','af_run','bot_page','calendar_ics'
       )),
       artifact_sha256 TEXT NOT NULL,
       bytes INTEGER NOT NULL CHECK (bytes >= 0),

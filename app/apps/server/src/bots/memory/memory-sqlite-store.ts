@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { runInSavepointTx } from "../runtime/run-fsm";
 import type { MutableMemoryNote } from "./memory-pack.js";
 import {
   type MemoryNoteStatus,
@@ -6,22 +7,8 @@ import {
   scanImperativeWarnings,
 } from "./memory-types.js";
 
-let memorySavepointSeq = 0;
-
 function runInSavepoint(db: DatabaseSync, fn: () => void): void {
-  memorySavepointSeq += 1;
-  const sp = `sp_p4_mem_${memorySavepointSeq}`;
-  db.exec(`SAVEPOINT ${sp}`);
-  try {
-    fn();
-    db.exec(`RELEASE SAVEPOINT ${sp}`);
-  } catch (error) {
-    try {
-      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-    } catch {}
-    throw error;
-  }
+  runInSavepointTx(db, fn);
 }
 
 export function ensureMemorySqliteSchema(db: DatabaseSync): void {

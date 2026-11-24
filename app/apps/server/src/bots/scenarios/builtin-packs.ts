@@ -5,7 +5,7 @@ import {
   RoutineOptimizationProposalSchema,
   type ScenarioPackV1,
   ScenarioPackV1Schema,
-} from "../../../../../packages/contracts/src/p45-scenarios";
+} from "@codeden/contracts/bots";
 import { canonicalJson, sha256Hex } from "./scenario-ports";
 
 export const BUILTIN_SCENARIO_PACK_IDS = [

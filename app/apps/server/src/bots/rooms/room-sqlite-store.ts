@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { runInSavepointTx } from "../runtime/run-fsm";
 import type {
   InternalRoomState,
   MutableChainRecord,
@@ -35,22 +36,8 @@ export interface MutableApprovalRecord {
   consumedAt: number | null;
 }
 
-let roomSavepointSeq = 0;
-
 function runInSavepoint(db: DatabaseSync, fn: () => void): void {
-  roomSavepointSeq += 1;
-  const sp = `sp_p4_rooms_${roomSavepointSeq}`;
-  db.exec(`SAVEPOINT ${sp}`);
-  try {
-    fn();
-    db.exec(`RELEASE SAVEPOINT ${sp}`);
-  } catch (error) {
-    try {
-      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-    } catch {}
-    throw error;
-  }
+  runInSavepointTx(db, fn);
 }
 
 export function ensureRoomSqliteSchema(db: DatabaseSync): void {

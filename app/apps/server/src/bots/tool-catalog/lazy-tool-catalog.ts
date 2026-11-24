@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { z } from "zod";
 import {
   type CatalogExecuteRequest,
   CatalogExecuteRequestSchema,
@@ -12,7 +11,8 @@ import {
   P45ActionClassSchema,
   STATIC_CATALOG_META_TOOLS,
   type StaticMetaTool,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
+import type { z } from "zod";
 
 const ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING = new Set<P45ActionClass>([
   "write_scoped",

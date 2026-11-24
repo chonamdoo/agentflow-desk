@@ -1,4 +1,12 @@
 import { z } from "zod";
+import {
+  type P45ActionClass,
+  P45ActionClassSchema,
+  SHA256_HEX_RE,
+  Sha256HexSchema,
+} from "./bots/schemas";
+
+export { type P45ActionClass, P45ActionClassSchema, SHA256_HEX_RE, Sha256HexSchema };
 
 export const PAGE_COMPILER_VERSION = "p45-page-compiler/1" as const;
 export const MAX_PAGE_DATA_SNAPSHOT_BYTES = 1_048_576;
@@ -8,27 +16,9 @@ export const PREVIEW_BLOB_LRU_MAX_BYTES = 64 * 1024 * 1024;
 export const CAROUSEL_WINDOW_SIZE = 5;
 export const MAX_RENDERED_LIBRARY_ROWS = 50;
 
-export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
-export const Sha256HexSchema = z.string().regex(SHA256_HEX_RE);
 export const SafeEntityIdSchema = z.string().regex(SAFE_ID_RE);
-
-export const P45ActionClassSchema = z.enum([
-  "read_local",
-  "read_remote_verified",
-  "read_remote",
-  "draft_local",
-  "write_scoped",
-  "write_external",
-  "send",
-  "financial",
-  "destructive",
-  "bot_contact",
-  "credential_fill",
-  "af_delegate",
-]);
-export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
 
 export const PageSourceKindSchema = z.enum(["html_subset", "page_blocks_v1"]);
 export type PageSourceKind = z.infer<typeof PageSourceKindSchema>;

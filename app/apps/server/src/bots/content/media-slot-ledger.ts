@@ -8,7 +8,8 @@ import {
   type P45ExternalEffectKind,
   P45ExternalEffectKindSchema,
   type P45ExternalEffectState,
-} from "../../../../../packages/contracts/src/p45-content-media";
+} from "@codeden/contracts/bots";
+import { runInSavepointTx } from "../runtime/run-fsm";
 
 export const DEFAULT_MEDIA_SLOTS_PER_RUN = 4;
 export const HARD_MEDIA_SLOTS_PER_RUN = 8;
@@ -41,41 +42,8 @@ export const BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS: readonly string[] = [
     ON bot_external_effects(run_id, slot_index);`,
 ];
 
-let savepointCounter = 0;
-
 export function runInP45Savepoint<T>(db: DatabaseSync, fn: () => T): T {
-  const isNested = (db as DatabaseSync & { isTransaction?: boolean }).isTransaction === true;
-  if (isNested) {
-    savepointCounter += 1;
-    const sp = `p45_sp_${savepointCounter}`;
-    db.exec(`SAVEPOINT ${sp}`);
-    try {
-      const result = fn();
-      db.exec(`RELEASE SAVEPOINT ${sp}`);
-      return result;
-    } catch (error) {
-      try {
-        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch (rollbackError) {
-        void rollbackError;
-      }
-      throw error;
-    }
-  }
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = fn();
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch (rollbackError) {
-      void rollbackError;
-    }
-    throw error;
-  }
+  return runInSavepointTx(db, fn);
 }
 
 export const runInMediaSavepoint = runInP45Savepoint;

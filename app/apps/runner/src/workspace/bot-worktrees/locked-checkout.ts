@@ -5,7 +5,7 @@ import {
   GitCommitShaSchema,
   SafeIdentifierSchema,
   WorktreeSlugSchema,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 import {
   assertInsideDeskPrivateRoot,
   assertNotCodingCommonRepo,

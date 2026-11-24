@@ -1,7 +1,4 @@
-import type {
-  ExternalEffectRecord,
-  P45ExternalEffectKind,
-} from "../../../../../packages/contracts/src/p45-content-media";
+import type { ExternalEffectRecord, P45ExternalEffectKind } from "@codeden/contracts/bots";
 import type { MediaSlotLedger } from "./media-slot-ledger";
 
 export type ProviderEffectReadbackVerdict =

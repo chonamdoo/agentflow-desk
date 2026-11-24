@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { DirtyInspectionResult } from "../../../../../packages/contracts/src/p45-worktrees";
+import type { DirtyInspectionResult } from "@codeden/contracts/bots";
 import type { InspectionWorktreeRunnerPort } from "./bot-worktree-manager";
 import type { WorktreeStore } from "./worktree-store";
 

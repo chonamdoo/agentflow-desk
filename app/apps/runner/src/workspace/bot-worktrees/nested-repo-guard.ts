@@ -7,7 +7,7 @@ import {
   NESTED_REPO_MAX_FINDINGS,
   type NestedRepoFinding,
   type NestedRepoScanResult,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 
 export type NestedRepoGuardErrorCode =
   | "E_NESTED_SCAN_DEPTH_EXCEEDED"

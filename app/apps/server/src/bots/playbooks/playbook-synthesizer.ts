@@ -9,7 +9,7 @@ import {
   type PlaybookStructuralTarget,
   type RawTeachEvent,
   RawTeachEventSchema,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
 import type { PlaybookStore } from "./playbook-store.js";
 
 const SECRET_PATTERNS: ReadonlyArray<{ readonly category: string; readonly pattern: RegExp }> = [

@@ -1,9 +1,9 @@
-import { useMemo } from "react";
 import {
   MAX_WALKTHROUGH_VISIBLE_NODES,
   type WalkthroughGraph,
   type WalkthroughNode,
-} from "../../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
+import { useMemo } from "react";
 
 export interface WalkthroughSvgGraphProps {
   graph: WalkthroughGraph;

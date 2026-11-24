@@ -7,7 +7,7 @@ import type {
   WorkflowRunRecord,
   WorkflowRunStatus,
   WorkflowStepKind,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 
 export function ensureWorkflowSchema(db: DatabaseSync): void {

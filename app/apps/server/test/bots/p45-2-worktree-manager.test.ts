@@ -1,10 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type ConflictPreviewResult,
   type DirtyInspectionResult,
   MAX_FOLLOW_UPS_PER_WORKTREE,
-} from "../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BotWorktreeManager,
   BotWorktreeManagerError,

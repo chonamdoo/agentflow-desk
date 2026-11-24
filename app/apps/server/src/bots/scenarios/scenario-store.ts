@@ -5,7 +5,7 @@ import {
   type InstallLossReport,
   type ScenarioPackV1,
   ScenarioPackV1Schema,
-} from "../../../../../packages/contracts/src/p45-scenarios";
+} from "@codeden/contracts/bots";
 import { canonicalJson, runInP45SavepointTx, sha256Hex } from "./scenario-ports";
 
 export interface StoredScenarioPackRecord {

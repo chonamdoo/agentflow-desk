@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { deflateSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
 import type {
   P45ArtifactVault,
   P45DeliverableType,
   P45DeliverableValidator,
-} from "../../../../packages/contracts/src/p45-content-media";
+} from "@codeden/contracts/bots";
+import { describe, expect, it } from "vitest";
 import {
   buildLocalIcsCalendarDraft,
   CsvReconcileValidator,

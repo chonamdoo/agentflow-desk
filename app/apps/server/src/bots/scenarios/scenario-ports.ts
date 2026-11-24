@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { P45ActionClass } from "../../../../../packages/contracts/src/p45-scenarios";
+import type { P45ActionClass } from "@codeden/contracts/bots";
+import { runInSavepointTx } from "../runtime/run-fsm";
 
 export function sha256Hex(input: Buffer | Uint8Array | string): string {
   return createHash("sha256").update(input).digest("hex");
@@ -251,38 +252,8 @@ export interface BlobSpillPort {
   put(content: string): string;
 }
 
-let p45SavepointSeq = 0;
-
 export function runInP45SavepointTx<T>(db: DatabaseSync, fn: () => T): T {
-  if (!db.isTransaction) {
-    db.exec("BEGIN IMMEDIATE;");
-    try {
-      const result = fn();
-      db.exec("COMMIT;");
-      return result;
-    } catch (err) {
-      if (db.isTransaction) {
-        try {
-          db.exec("ROLLBACK;");
-        } catch {}
-      }
-      throw err;
-    }
-  }
-  p45SavepointSeq += 1;
-  const sp = `p45_${p45SavepointSeq}`;
-  db.exec(`SAVEPOINT ${sp};`);
-  try {
-    const result = fn();
-    db.exec(`RELEASE SAVEPOINT ${sp};`);
-    return result;
-  } catch (err) {
-    try {
-      db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
-      db.exec(`RELEASE SAVEPOINT ${sp};`);
-    } catch {}
-    throw err;
-  }
+  return runInSavepointTx(db, fn);
 }
 
 export type P45VitestFaultKind =

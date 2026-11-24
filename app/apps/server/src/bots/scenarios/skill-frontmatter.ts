@@ -2,7 +2,7 @@ import {
   P45_SKILL_LIMITS,
   type SkillFrontmatterMetadata,
   SkillFrontmatterMetadataSchema,
-} from "../../../../../packages/contracts/src/p45-skills";
+} from "@codeden/contracts/bots";
 
 export class SkillFrontmatterError extends Error {
   readonly code:

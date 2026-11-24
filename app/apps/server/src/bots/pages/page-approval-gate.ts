@@ -4,7 +4,7 @@ import {
   type PageLineDiffHunk,
   type PageShareApprovalInput,
   PageShareApprovalInputSchema,
-} from "../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
 import { sha256Hex } from "./sandboxed-page-compiler";
 
 export interface PageApprovalConsumePort {

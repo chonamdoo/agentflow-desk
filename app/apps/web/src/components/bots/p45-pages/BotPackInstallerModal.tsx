@@ -1,5 +1,5 @@
+import type { PackInstallPreview } from "@codeden/contracts/bots";
 import { useState } from "react";
-import type { PackInstallPreview } from "../../../../../../packages/contracts/src/p45-pages";
 
 export interface BotPackInstallerModalProps {
   preview: PackInstallPreview;

@@ -12,7 +12,7 @@ import {
   RetiredWorktreeSlugSchema,
   SafeAbsolutePathSchema,
   WorktreeSlugSchema,
-} from "../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
 
 export class WorktreeStoreError extends Error {
   readonly code:

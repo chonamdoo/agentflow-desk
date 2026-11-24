@@ -1,25 +1,21 @@
 import { z } from "zod";
+import {
+  P45_CANONICAL_ACTION_CLASSES,
+  P45_DELIVERABLE_TYPES,
+  type P45ActionClass,
+  P45ActionClassSchema,
+  type P45DeliverableType,
+  P45Sha256HexSchema,
+} from "./bots/schemas";
 
-export const P45_CANONICAL_ACTION_CLASSES = [
-  "read_local",
-  "read_remote_verified",
-  "read_remote",
-  "draft_local",
-  "write_scoped",
-  "write_external",
-  "send",
-  "financial",
-  "destructive",
-  "bot_contact",
-  "credential_fill",
-  "af_delegate",
-] as const;
-
-export type P45ActionClass = (typeof P45_CANONICAL_ACTION_CLASSES)[number];
-
-export const P45ActionClassSchema = z.enum(P45_CANONICAL_ACTION_CLASSES);
-
-export const P45Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
+export {
+  P45_CANONICAL_ACTION_CLASSES,
+  P45_DELIVERABLE_TYPES,
+  type P45ActionClass,
+  P45ActionClassSchema,
+  type P45DeliverableType,
+  P45Sha256HexSchema,
+};
 
 export const P45_EXTERNAL_EFFECT_KINDS = ["image", "video", "tts", "post"] as const;
 export type P45ExternalEffectKind = (typeof P45_EXTERNAL_EFFECT_KINDS)[number];
@@ -288,23 +284,6 @@ export const SlideDeckSpecSchema = z
 
 export type SlideCardSpec = z.infer<typeof SlideCardSpecSchema>;
 export type SlideDeckSpec = z.infer<typeof SlideDeckSpecSchema>;
-
-export const P45_DELIVERABLE_TYPES = [
-  "csv",
-  "pdf",
-  "media",
-  "image_set",
-  "email_draft",
-  "post_draft",
-  "research_report",
-  "ledger_entry",
-  "skill_patch",
-  "external_effect",
-  "af_run",
-  "calendar_ics",
-] as const;
-
-export type P45DeliverableType = (typeof P45_DELIVERABLE_TYPES)[number];
 
 export interface P45ArtifactVaultBlob {
   readonly vaultRef: string;

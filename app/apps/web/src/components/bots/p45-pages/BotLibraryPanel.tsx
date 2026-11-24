@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
 import {
   type BotLibraryEntry,
   type LibraryCategory,
   type LibraryIntegrityStatus,
   MAX_RENDERED_LIBRARY_ROWS,
-} from "../../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
+import { useMemo, useState } from "react";
 
 export interface BotLibraryPanelProps {
   entries: readonly BotLibraryEntry[];

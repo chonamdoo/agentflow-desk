@@ -1,4 +1,4 @@
-import type { P45ActionClass } from "../../../../../packages/contracts/src/p45-scenarios";
+import type { P45ActionClass } from "@codeden/contracts/bots";
 import {
   P45_SKILL_LIMITS,
   PROGRESSIVE_SKILL_META_TOOLS,
@@ -7,7 +7,7 @@ import {
   type SkillStage2ActivateResult,
   type SkillStage3ReferenceResult,
   type SkillStage3ScriptResult,
-} from "../../../../../packages/contracts/src/p45-skills";
+} from "@codeden/contracts/bots";
 import {
   type ApprovalsPort,
   type BlobSpillPort,

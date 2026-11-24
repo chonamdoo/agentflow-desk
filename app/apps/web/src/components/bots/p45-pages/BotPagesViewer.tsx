@@ -1,4 +1,3 @@
-import { useEffect, useMemo, useState } from "react";
 import {
   CAROUSEL_WINDOW_SIZE,
   type CompiledPageBundle,
@@ -7,7 +6,8 @@ import {
   type PageDataSnapshot,
   PREVIEW_BLOB_LRU_MAX_BYTES,
   PREVIEW_BLOB_LRU_MAX_ENTRIES,
-} from "../../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
+import { useEffect, useMemo, useState } from "react";
 
 export interface BlobUrlApi {
   createObjectURL: (blob: Blob) => string;

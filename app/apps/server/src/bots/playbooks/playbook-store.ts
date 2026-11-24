@@ -5,7 +5,7 @@ import type {
   PlaybookRecord,
   PlaybookStatus,
   PlaybookStep,
-} from "../../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 
 export function ensurePlaybookSchema(db: DatabaseSync): void {

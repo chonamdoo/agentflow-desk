@@ -9,7 +9,7 @@ import {
   type SlideCardSpec,
   type SlideDeckSpec,
   SlideDeckSpecSchema,
-} from "../../../../../packages/contracts/src/p45-content-media";
+} from "@codeden/contracts/bots";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;

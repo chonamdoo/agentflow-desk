@@ -1,11 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
-import { z } from "zod";
 import {
   P45_WORKFLOW_LIMITS,
   type WatchSpec,
   type WorkflowDefinition,
-} from "../../../../packages/contracts/src/p45-workflows.js";
+} from "@codeden/contracts/bots";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { PlaybookStore } from "../../src/bots/playbooks/playbook-store.js";
 import { PlaybookSynthesizer } from "../../src/bots/playbooks/playbook-synthesizer.js";
 import {

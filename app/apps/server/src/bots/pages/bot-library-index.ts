@@ -8,7 +8,7 @@ import {
   MAX_RENDERED_LIBRARY_ROWS,
   type PageVisibility,
   SHA256_HEX_RE,
-} from "../../../../../packages/contracts/src/p45-pages";
+} from "@codeden/contracts/bots";
 import { readRegularFileNoFollow, verifyBundleMatchesRecord } from "./page-store";
 import { sha256Hex, verifyCompiledPageBundle } from "./sandboxed-page-compiler";
 

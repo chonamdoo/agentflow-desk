@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
 import {
   MAX_COCKPIT_VISIBLE_FILES,
   MAX_FOLLOW_UPS_PER_WORKTREE,
   type WorktreeCockpitSnapshot,
-} from "../../../../../../packages/contracts/src/p45-worktrees";
+} from "@codeden/contracts/bots";
+import { useMemo, useState } from "react";
 import { WalkthroughSvgGraph } from "./WalkthroughSvgGraph";
 
 export interface WorktreeCockpitPanelProps {

@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { P45_SKILL_LIMITS } from "@codeden/contracts/bots";
 import { afterEach, describe, expect, it } from "vitest";
-import { P45_SKILL_LIMITS } from "../../../../packages/contracts/src/p45-skills";
 import {
   analyzeRoutineOptimizations,
   BUILTIN_SCENARIO_PACK_IDS,
