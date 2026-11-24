@@ -48,6 +48,12 @@ function makeReadonlyRequest(path: string, init?: RequestInit): Request {
   return req;
 }
 
+function makeHumanStandardRequest(path: string, init?: RequestInit): Request {
+  const req = new Request(`${LOCAL_ORIGIN}${path}`, init);
+  setRequestMobileSession(req, { id: "namdoo-verified", scope: "mobile:standard" });
+  return req;
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -85,6 +91,20 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       body: JSON.stringify({ activeCount: 99 }),
     });
     expect(spoofPatch.status).toBe(400);
+
+    for (const reservedId of ["recipes", "vault", "bot"]) {
+      const reservedRes = await app.request("/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: reservedId,
+          name: "예약어 충돌 시도",
+          category: "custom",
+          description: "정적 라우트와 겹치는 ID 차단 검증",
+        }),
+      });
+      expect(reservedRes.status).toBe(400);
+    }
 
     const createRes = await app.request("/", {
       method: "POST",
@@ -177,6 +197,68 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
     });
     expect(cloneRes.status).toBe(201);
 
+    const badImageTemplateRes = await app.request("/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "bad-image-tpl",
+        name: "이미지 템플릿 오류",
+        category: "custom",
+        description: "텍스트 초기값에 image/png 지정 시 400 거부",
+        targetPlatforms: ["web"],
+        locales: ["ko"],
+        pipelineStages: ["초안"],
+        criteriaMarkdown: "# 기준표",
+        artifactTemplates: [
+          {
+            filename: "cover.png",
+            kind: "media",
+            mimeType: "image/png",
+            initialContent: "not real png bytes",
+            unverifiedReason: "이미지",
+          },
+        ],
+        qaChecks: ["확인"],
+      }),
+    });
+    expect(badImageTemplateRes.status).toBe(400);
+
+    const longRecipeId = `custom-recipe-${"a".repeat(42)}`;
+    const longRecipeRes = await app.request("/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: longRecipeId,
+        name: "긴 설명·긴 ID 커스텀 레시피",
+        category: "research_ops",
+        description: "가".repeat(560),
+        targetPlatforms: ["web", "telegram"],
+        locales: ["ko"],
+        pipelineStages: ["수집", "요약"],
+        criteriaMarkdown: "# 기준표",
+        artifactTemplates: [
+          {
+            filename: "기준표.md",
+            kind: "spec",
+            mimeType: "text/markdown",
+            initialContent: "# 기준표",
+            unverifiedReason: "확인 필요",
+          },
+        ],
+        qaChecks: ["확인"],
+      }),
+    });
+    expect(longRecipeRes.status).toBe(201);
+
+    const botCreateLongRes = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        command: `/bot create ${longRecipeId} "긴 레시피 기반 스튜디오"`,
+      }),
+    });
+    expect(botCreateLongRes.status).toBe(201);
+
     const customRes = await app.request("/recipes", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -211,7 +293,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
 
     const reloadedStore = new StudioStore({ home });
     const reloadedRecipes = new BotRecipeCatalog({ store: reloadedStore });
-    expect(reloadedRecipes.listRecipes()).toHaveLength(8);
+    expect(reloadedRecipes.listRecipes()).toHaveLength(9);
     expect(reloadedRecipes.getRecipe("sns-cardnews-jp").clonedFrom).toBe("sns-cardnews-carousel");
     expect(reloadedRecipes.getRecipe("custom-newsletter-bot").isBuiltIn).toBe(false);
   });
@@ -318,31 +400,50 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
     const targetArtifact = runBody.artifacts.find((a) => a.filename === "final_receipt.json");
     expect(targetArtifact).toBeDefined();
 
-    const botSelfApprove = await app.request("/bot/command", {
+    const unverifiedCallerApprove = await app.request("/bot/command", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
-        actor: { kind: "bot", id: "auto-publisher", confirmedHuman: true },
+        confirmedHuman: true,
+        expectedSha256: targetArtifact?.sha256,
       }),
     });
-    expect(botSelfApprove.status).toBe(403);
-    expect(((await botSelfApprove.json()) as { error: { code: string } }).error.code).toBe(
+    expect(unverifiedCallerApprove.status).toBe(403);
+    expect(((await unverifiedCallerApprove.json()) as { error: { code: string } }).error.code).toBe(
       "bot_self_approval_denied",
     );
 
-    const spoofedHeaderApprove = await app.request("/bot/command", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-studio-actor-kind": "bot",
-      },
-      body: JSON.stringify({
-        command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
-        actor: { kind: "human", id: "namdoo", confirmedHuman: true },
+    const spoofedHeaderApprove = await app.request(
+      makeHumanStandardRequest("/bot/command", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-studio-actor-kind": "bot",
+        },
+        body: JSON.stringify({
+          command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+          confirmedHuman: true,
+          expectedSha256: targetArtifact?.sha256,
+        }),
       }),
-    });
+    );
     expect(spoofedHeaderApprove.status).toBe(403);
+
+    const missingShaApprove = await app.request(
+      makeHumanStandardRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+          confirmedHuman: true,
+        }),
+      }),
+    );
+    expect(missingShaApprove.status).toBe(400);
+    expect(((await missingShaApprove.json()) as { error: { code: string } }).error.code).toBe(
+      "expected_sha256_required",
+    );
 
     const roApproveRes = await app.request(
       makeReadonlyRequest("/bot/command", {
@@ -350,27 +451,34 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
-          actor: { kind: "human", id: "namdoo", confirmedHuman: true },
+          confirmedHuman: true,
+          expectedSha256: targetArtifact?.sha256,
         }),
       }),
     );
     expect(roApproveRes.status).toBe(403);
 
-    const humanApproveRes = await app.request("/bot/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
-        actor: { kind: "human", id: "namdoo", confirmedHuman: true },
-        expectedSha256: targetArtifact?.sha256,
-        note: "사진 라이선스 원문 확인 완료",
+    const humanApproveRes = await app.request(
+      makeHumanStandardRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+          confirmedHuman: true,
+          expectedSha256: targetArtifact?.sha256,
+          note: "사진 라이선스 원문 확인 완료",
+        }),
       }),
-    });
+    );
     expect(humanApproveRes.status).toBe(201);
     const approvedBody = (await humanApproveRes.json()) as {
-      deliverable: { verified: boolean; signOffHistory: Array<{ artifactSha256: string }> };
+      deliverable: {
+        verified: boolean;
+        signOffHistory: Array<{ reviewer: string; artifactSha256: string }>;
+      };
     };
     expect(approvedBody.deliverable.verified).toBe(true);
+    expect(approvedBody.deliverable.signOffHistory[0]?.reviewer).toBe("namdoo-verified");
     expect(approvedBody.deliverable.signOffHistory[0]?.artifactSha256).toBe(targetArtifact?.sha256);
 
     const badCommandRes = await app.request("/bot/command", {
@@ -749,6 +857,46 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       existsSync(join(home, "studios", "tpl-shorts-sketch", "artifacts", "art-rollback.md")),
     ).toBe(false);
 
+    expect(() =>
+      store.createSessionWithDeliverables(
+        "tpl-shorts-sketch",
+        {
+          id: "sess-atomic-rollback",
+          title: "원자적 롤백 세션",
+          status: "running",
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          effort: "medium",
+          contextUsedPct: 10,
+          activeCount: 1,
+        },
+        [
+          {
+            id: "art-atomic-1",
+            filename: "기준표.md",
+            kind: "spec",
+            mimeType: "text/markdown",
+            contentBase64: Buffer.from("criteria").toString("base64"),
+          },
+          {
+            id: "art-atomic-2",
+            filename: "진행.md",
+            kind: "report",
+            mimeType: "text/markdown",
+            contentBase64: Buffer.from("progress").toString("base64"),
+          },
+        ],
+      ),
+    ).toThrow("Simulated ENOSPC");
+    expect(store.listSessions("tpl-shorts-sketch")).toHaveLength(0);
+    expect(store.listDeliverables()).toHaveLength(0);
+    expect(
+      existsSync(join(home, "studios", "tpl-shorts-sketch", "artifacts", "art-atomic-1.md")),
+    ).toBe(false);
+    expect(
+      existsSync(join(home, "studios", "tpl-shorts-sketch", "artifacts", "art-atomic-2.md")),
+    ).toBe(false);
+
     const leftoverTmps = readdirSync(join(home, "studios")).filter((f) => f.endsWith(".tmp"));
     expect(leftoverTmps).toEqual([]);
 
@@ -825,78 +973,110 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
     expect(regBody.deliverable.verified).toBe(false);
     expect(regBody.deliverable.verificationStatus).toBe("unverified");
 
-    const missingConfirmRes = await app.request(
+    const unverifiedSignOffRes = await app.request(
       "/tpl-longform-docu/deliverables/art-history/sign-off",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ decision: "approved", reviewer: "namdoo" }),
+        body: JSON.stringify({
+          decision: "approved",
+          confirmedHuman: true,
+          reviewer: "spoofed-human",
+          expectedSha256: regBody.deliverable.sha256,
+        }),
       },
+    );
+    expect(unverifiedSignOffRes.status).toBe(403);
+
+    const missingConfirmRes = await app.request(
+      makeHumanStandardRequest("/tpl-longform-docu/deliverables/art-history/sign-off", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "approved",
+          reviewer: "namdoo",
+          expectedSha256: regBody.deliverable.sha256,
+        }),
+      }),
     );
     expect(missingConfirmRes.status).toBe(400);
 
-    const botHeaderRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-studio-actor-kind": "bot",
-      },
-      body: JSON.stringify({
-        decision: "approved",
-        confirmedHuman: true,
-        reviewer: "auto-bot",
+    const botHeaderRes = await app.request(
+      makeHumanStandardRequest("/tpl-longform-docu/deliverables/art-history/sign-off", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-studio-actor-kind": "bot",
+        },
+        body: JSON.stringify({
+          decision: "approved",
+          confirmedHuman: true,
+          reviewer: "auto-bot",
+          expectedSha256: regBody.deliverable.sha256,
+        }),
       }),
-    });
+    );
     expect(botHeaderRes.status).toBe(403);
 
-    const wrongShaRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        decision: "approved",
-        confirmedHuman: true,
-        reviewer: "namdoo",
-        expectedSha256: "f".repeat(64),
+    const wrongShaRes = await app.request(
+      makeHumanStandardRequest("/tpl-longform-docu/deliverables/art-history/sign-off", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "approved",
+          confirmedHuman: true,
+          reviewer: "namdoo",
+          expectedSha256: "f".repeat(64),
+        }),
       }),
-    });
+    );
     expect(wrongShaRes.status).toBe(409);
 
-    const recheckRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        decision: "recheck_requested",
-        confirmedHuman: true,
-        reviewer: "namdoo",
-        recheckReason: "2번 클립 출처 링크 누락",
+    const recheckRes = await app.request(
+      makeHumanStandardRequest("/tpl-longform-docu/deliverables/art-history/sign-off", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "recheck_requested",
+          confirmedHuman: true,
+          reviewer: "namdoo",
+          recheckReason: "2번 클립 출처 링크 누락",
+        }),
       }),
-    });
+    );
     expect(recheckRes.status).toBe(200);
     expect(store.getStudio("tpl-longform-docu").deliverables[0]?.verified).toBe(false);
 
-    const approveRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        decision: "approved",
-        confirmedHuman: true,
-        reviewer: "namdoo",
-        expectedSha256: regBody.deliverable.sha256,
-        note: "음원 라이선스 및 출처 직접 확인 완료",
+    const approveRes = await app.request(
+      makeHumanStandardRequest("/tpl-longform-docu/deliverables/art-history/sign-off", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: "approved",
+          confirmedHuman: true,
+          reviewer: "ignored-spoofed-name",
+          expectedSha256: regBody.deliverable.sha256,
+          note: "음원 라이선스 및 출처 직접 확인 완료",
+        }),
       }),
-    });
+    );
     expect(approveRes.status).toBe(200);
     const approveBody = (await approveRes.json()) as {
       deliverable: {
         verified: boolean;
         verificationStatus: string;
         unverifiedReason: string | null;
-        signOffHistory: Array<{ artifactSha256: string; confirmedHuman: boolean }>;
+        signOffHistory: Array<{
+          reviewer: string;
+          artifactSha256: string;
+          confirmedHuman: boolean;
+        }>;
       };
     };
     expect(approveBody.deliverable.verified).toBe(true);
     expect(approveBody.deliverable.verificationStatus).toBe("verified");
     expect(approveBody.deliverable.unverifiedReason).toBeNull();
+    expect(approveBody.deliverable.signOffHistory.at(-1)?.reviewer).toBe("namdoo-verified");
     expect(approveBody.deliverable.signOffHistory.at(-1)?.artifactSha256).toBe(
       regBody.deliverable.sha256,
     );

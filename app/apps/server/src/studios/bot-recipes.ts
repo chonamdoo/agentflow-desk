@@ -6,13 +6,21 @@ import { badRequest, conflict, notFound } from "../services/errors";
 import type { StudioStore } from "./studio-store";
 import {
   DeliverableKindSchema,
-  DeliverableMimeSchema,
   hasControlChars,
   SafeFilenameSchema,
   type StudioCategory,
   StudioCategorySchema,
   StudioIdSchema,
 } from "./studio-types";
+
+export const TEXT_TEMPLATE_MIMES = [
+  "text/markdown",
+  "text/plain",
+  "application/json",
+  "text/csv",
+] as const;
+
+export const TextTemplateMimeSchema = z.enum(TEXT_TEMPLATE_MIMES);
 
 export const BOT_TARGET_PLATFORMS = [
   "youtube_shorts",
@@ -65,7 +73,7 @@ export const ArtifactTemplateSchema = z
   .object({
     filename: SafeFilenameSchema,
     kind: DeliverableKindSchema,
-    mimeType: DeliverableMimeSchema,
+    mimeType: TextTemplateMimeSchema,
     initialContent: multiLineText(1, 8000),
     unverifiedReason: multiLineText(1, 500),
   })

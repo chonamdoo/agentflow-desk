@@ -945,6 +945,152 @@ export class StudioStore {
     return structuredClone(nextSession);
   }
 
+  createSessionWithDeliverables(
+    studioId: string,
+    rawSession: CreateStudioSessionRequest,
+    rawDeliverables: readonly RegisterDeliverableRequest[],
+  ): { session: StudioSession; deliverables: DeliverableArtifact[] } {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    if (!validStudioId.success) {
+      throw badRequest("Invalid studio identifier", "invalid_studio_id");
+    }
+    const sessionInput = CreateStudioSessionRequestSchema.parse(rawSession);
+    const parsedDeliverables = rawDeliverables.map((raw) => {
+      if (
+        typeof (raw as { mimeType?: unknown }).mimeType === "string" &&
+        !isAllowedDeliverableMime((raw as { mimeType: string }).mimeType)
+      ) {
+        throw new ServiceError(
+          415,
+          "unsupported_media_type",
+          `Disallowed deliverable MIME type: ${(raw as { mimeType: string }).mimeType}`,
+        );
+      }
+      if (
+        typeof (raw as { filename?: unknown }).filename === "string" &&
+        !isSafeFilename((raw as { filename: string }).filename)
+      ) {
+        throw badRequest("Unsafe deliverable filename", "invalid_filename");
+      }
+      const parsed = RegisterDeliverableRequestSchema.parse(raw);
+      const bytes = safeBase64Decode(parsed.contentBase64, MAX_ARTIFACT_BYTES);
+      if (
+        isAllowedVisualEvidenceMime(parsed.mimeType) &&
+        !matchesVisualMagicBytes(parsed.mimeType, bytes)
+      ) {
+        throw new ServiceError(
+          415,
+          "unsupported_media_type",
+          `File bytes do not match declared MIME type ${parsed.mimeType}`,
+        );
+      }
+      return { parsed, bytes };
+    });
+
+    const nextCatalog = cloneCatalog(this.catalog);
+    const studio = nextCatalog.studios.find((s) => s.id === validStudioId.data);
+    if (!studio) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    const existingSessions = nextCatalog.sessions.filter(
+      (s) => s.studioId === validStudioId.data,
+    ).length;
+    if (existingSessions >= MAX_SESSIONS_PER_STUDIO) {
+      throw conflict(
+        `Session limit reached for studio (${MAX_SESSIONS_PER_STUDIO})`,
+        "studio_session_limit_exceeded",
+      );
+    }
+    const existingDeliverables = nextCatalog.deliverables.filter(
+      (d) => d.studioId === validStudioId.data,
+    ).length;
+    if (existingDeliverables + parsedDeliverables.length > MAX_ARTIFACTS_PER_STUDIO) {
+      throw conflict(
+        `Deliverable limit reached for studio (${MAX_ARTIFACTS_PER_STUDIO})`,
+        "studio_deliverable_limit_exceeded",
+      );
+    }
+    const sessionId = sessionInput.id ?? makeScopedId("sess");
+    if (nextCatalog.sessions.some((s) => s.id === sessionId)) {
+      throw conflict(`Studio session already exists: ${sessionId}`, "session_already_exists");
+    }
+
+    const iso = this.now().toISOString();
+    const nextSession: StudioSession = {
+      id: sessionId,
+      studioId: validStudioId.data,
+      title: sessionInput.title,
+      status: sessionInput.status,
+      model: sessionInput.model,
+      provider: sessionInput.provider,
+      effort: sessionInput.effort,
+      contextUsedPct: sessionInput.contextUsedPct,
+      activeCount: sessionInput.activeCount,
+      ...(sessionInput.deskSessionId ? { deskSessionId: sessionInput.deskSessionId } : {}),
+      ...(sessionInput.afRunId ? { afRunId: sessionInput.afRunId } : {}),
+      createdAt: iso,
+      updatedAt: iso,
+    };
+
+    const usedIds = new Set(nextCatalog.deliverables.map((d) => d.id));
+    const prepared: Array<{ artifact: DeliverableArtifact; bytes: Buffer }> = [];
+    for (const { parsed, bytes } of parsedDeliverables) {
+      const artifactId = parsed.id ?? makeScopedId("art");
+      if (usedIds.has(artifactId)) {
+        throw conflict(`Deliverable already exists: ${artifactId}`, "deliverable_already_exists");
+      }
+      usedIds.add(artifactId);
+      const storageKey = storageKeyForMime(artifactId, parsed.mimeType);
+      prepared.push({
+        bytes,
+        artifact: {
+          id: artifactId,
+          studioId: validStudioId.data,
+          sessionId,
+          filename: parsed.filename,
+          kind: parsed.kind,
+          mimeType: parsed.mimeType,
+          sizeBytes: bytes.length,
+          sha256: sha256Hex(bytes),
+          verificationStatus: "unverified",
+          verified: false,
+          unverifiedReason: parsed.unverifiedReason ?? DEFAULT_UNVERIFIED_REASON,
+          signOffHistory: [],
+          storageKey,
+          createdAt: iso,
+          updatedAt: iso,
+        },
+      });
+    }
+
+    const writtenKeys: string[] = [];
+    try {
+      for (const item of prepared) {
+        this.writeContainedFileAtomic(
+          [validStudioId.data, ARTIFACTS_BUCKET],
+          item.artifact.storageKey,
+          item.bytes,
+        );
+        writtenKeys.push(item.artifact.storageKey);
+      }
+      nextCatalog.sessions.push(nextSession);
+      for (const item of prepared) {
+        nextCatalog.deliverables.push(item.artifact);
+      }
+      this.recomputeActiveCount(nextCatalog, validStudioId.data, iso);
+      this.commitCatalog(nextCatalog);
+      return {
+        session: structuredClone(nextSession),
+        deliverables: prepared.map((item) => structuredClone(item.artifact)),
+      };
+    } catch (error) {
+      for (const key of writtenKeys) {
+        this.unlinkContainedFileBestEffort([validStudioId.data, ARTIFACTS_BUCKET], key);
+      }
+      throw error;
+    }
+  }
+
   updateSession(
     studioId: string,
     sessionId: string,

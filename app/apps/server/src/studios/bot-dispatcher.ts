@@ -12,6 +12,7 @@ import type { StudioStore } from "./studio-store";
 import {
   type DeliverableArtifact,
   hasControlChars,
+  type RegisterDeliverableRequest,
   StudioCategorySchema,
   type StudioChannel,
   StudioIdSchema,
@@ -32,20 +33,10 @@ export type BotCommandVerb = (typeof BOT_COMMAND_VERBS)[number];
 
 const READONLY_VERBS = new Set<BotCommandVerb>(["recipes", "status", "vault"]);
 
-export const BotCommandActorSchema = z
-  .object({
-    kind: z.enum(["human", "bot"]),
-    id: z
-      .string()
-      .trim()
-      .min(1)
-      .max(120)
-      .refine((v) => !hasControlChars(v), "Actor id must not contain control characters"),
-    confirmedHuman: z.boolean().default(false),
-  })
-  .strict();
-
-export type BotCommandActor = z.infer<typeof BotCommandActorSchema>;
+export interface VerifiedStudioActor {
+  readonly kind: "human" | "bot";
+  readonly id: string;
+}
 
 export const BotCommandRequestSchema = z
   .object({
@@ -55,7 +46,7 @@ export const BotCommandRequestSchema = z
       .min(1)
       .max(1000)
       .refine((v) => !hasControlChars(v), "Command must not contain control characters"),
-    actor: BotCommandActorSchema.optional(),
+    confirmedHuman: z.boolean().optional(),
     expectedSha256: z
       .string()
       .regex(/^[0-9a-f]{64}$/)
@@ -238,17 +229,51 @@ function parseCsvPlatforms(raw: string): BotTargetPlatform[] {
   });
 }
 
+function buildBoundedStudioDescription(
+  recipeDescription: string,
+  platforms: readonly BotTargetPlatform[],
+  locales: readonly string[],
+): string {
+  const suffix = ` [${platforms.join(", ")} · ${locales.join("/")}]`;
+  const maxBaseLen = Math.max(1, 500 - suffix.length);
+  const trimmedBase = recipeDescription.trim().slice(0, maxBaseLen).trim();
+  return `${trimmedBase}${suffix}`.slice(0, 500);
+}
+
+function buildBoundedTags(
+  recipeId: string,
+  platforms: readonly BotTargetPlatform[],
+  locales: readonly string[],
+): string[] {
+  const rawTags = [recipeId, ...platforms, ...locales];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawTags) {
+    const clamped = raw.trim().slice(0, 40);
+    if (!clamped || seen.has(clamped)) continue;
+    seen.add(clamped);
+    out.push(clamped);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 export interface BotCommandDispatchDeps {
   store: StudioStore;
   recipes: BotRecipeCatalog;
   readOnly?: boolean;
+  verifiedActor?: VerifiedStudioActor;
 }
 
 export function dispatchBotCommand(
   deps: BotCommandDispatchDeps,
   rawRequest: BotCommandRequest,
 ): BotDispatchResult {
-  const req = BotCommandRequestSchema.parse(rawRequest);
+  const parsedReq = BotCommandRequestSchema.safeParse(rawRequest);
+  if (!parsedReq.success) {
+    throw badRequest(z.prettifyError(parsedReq.error), "invalid_bot_command");
+  }
+  const req = parsedReq.data;
   const parsed = parseBotCommand(req.command);
 
   if (deps.readOnly && parsed.mutating) {
@@ -288,18 +313,23 @@ export function dispatchBotCommand(
           "invalid_bot_command",
         );
       }
+      if (studioName.length > 120) {
+        throw badRequest(
+          "Studio name exceeds maximum length of 120 characters",
+          "invalid_bot_command",
+        );
+      }
       const recipe = deps.recipes.getRecipe(recipeId);
       const locales = parsed.flags.locales ? parseCsvLocales(parsed.flags.locales) : recipe.locales;
       const platforms = parsed.flags.platforms
         ? parseCsvPlatforms(parsed.flags.platforms)
         : recipe.targetPlatforms;
-      const tags = Array.from(new Set([recipe.id, ...platforms, ...locales])).slice(0, 20);
       const studio = deps.store.createStudio({
         name: studioName,
         category: recipe.category,
-        description: `${recipe.description} [${platforms.join(", ")} · ${locales.join("/")}]`,
+        description: buildBoundedStudioDescription(recipe.description, platforms, locales),
         channelCount: platforms.length,
-        tags,
+        tags: buildBoundedTags(recipe.id, platforms, locales),
       });
       return {
         verb: "create",
@@ -335,15 +365,6 @@ export function dispatchBotCommand(
         "육안·근거 검수",
         "게시 승인",
       ];
-      const session = deps.store.createSession(detail.studio.id, {
-        title: topic.slice(0, 160),
-        status: "running",
-        model: "claude-sonnet-4-6",
-        provider: "anthropic",
-        effort: "medium",
-        contextUsedPct: 12,
-        activeCount: 1,
-      });
       const criteriaBody =
         recipeFromFlag?.criteriaMarkdown ??
         `# 기준표 — ${detail.studio.name}\n\n- 주제: ${topic}\n- 자동 생성 항목은 사람 확인 전까지 미검증 상태입니다.\n`;
@@ -355,47 +376,58 @@ export function dispatchBotCommand(
       ].join("\n");
 
       const runSuffix = randomBytes(3).toString("hex");
-      const criteriaArtifact = deps.store.registerDeliverable(detail.studio.id, {
-        id: `art-criteria-${runSuffix}`,
-        sessionId: session.id,
-        filename: "기준표.md",
-        kind: "spec",
-        mimeType: "text/markdown",
-        contentBase64: Buffer.from(criteriaBody, "utf8").toString("base64"),
-        unverifiedReason: "봇이 생성한 기준표: 게시 기준·라이선스를 사람이 직접 확인해야 합니다.",
-      });
-      const progressArtifact = deps.store.registerDeliverable(detail.studio.id, {
-        id: `art-progress-${runSuffix}`,
-        sessionId: session.id,
-        filename: "진행.md",
-        kind: "report",
-        mimeType: "text/markdown",
-        contentBase64: Buffer.from(progressBody, "utf8").toString("base64"),
-        unverifiedReason: "파이프라인 단계 진행 상태: 검수 단계 완료 전까지 미검증입니다.",
-      });
-
-      const artifacts: DeliverableArtifact[] = [criteriaArtifact, progressArtifact];
+      const deliverableRequests: RegisterDeliverableRequest[] = [
+        {
+          id: `art-criteria-${runSuffix}`,
+          filename: "기준표.md",
+          kind: "spec",
+          mimeType: "text/markdown",
+          contentBase64: Buffer.from(criteriaBody, "utf8").toString("base64"),
+          unverifiedReason: "봇이 생성한 기준표: 게시 기준·라이선스를 사람이 직접 확인해야 합니다.",
+        },
+        {
+          id: `art-progress-${runSuffix}`,
+          filename: "진행.md",
+          kind: "report",
+          mimeType: "text/markdown",
+          contentBase64: Buffer.from(progressBody, "utf8").toString("base64"),
+          unverifiedReason: "파이프라인 단계 진행 상태: 검수 단계 완료 전까지 미검증입니다.",
+        },
+      ];
       if (recipeFromFlag) {
         for (const tpl of recipeFromFlag.artifactTemplates) {
           if (tpl.filename === "기준표.md" || tpl.filename === "진행.md") continue;
-          const extra = deps.store.registerDeliverable(detail.studio.id, {
+          deliverableRequests.push({
             id: `art-tpl-${randomBytes(4).toString("hex")}`,
-            sessionId: session.id,
             filename: tpl.filename,
             kind: tpl.kind,
             mimeType: tpl.mimeType,
             contentBase64: Buffer.from(tpl.initialContent, "utf8").toString("base64"),
             unverifiedReason: tpl.unverifiedReason,
           });
-          artifacts.push(extra);
         }
       }
+
+      const { session, deliverables } = deps.store.createSessionWithDeliverables(
+        detail.studio.id,
+        {
+          title: topic.slice(0, 160),
+          status: "running",
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          effort: "medium",
+          contextUsedPct: 12,
+          activeCount: 1,
+        },
+        deliverableRequests,
+      );
+
       return {
         verb: "run",
         mutating: true,
         studioId: detail.studio.id,
         session,
-        artifacts,
+        artifacts: deliverables,
       };
     }
 
@@ -451,18 +483,29 @@ export function dispatchBotCommand(
       if (!studioId || !artifactId) {
         throw badRequest("Usage: /bot approve <studioId> <artifactId>", "invalid_bot_command");
       }
-      const actor = req.actor;
-      if (actor?.kind !== "human" || actor.confirmedHuman !== true) {
+      if (deps.verifiedActor?.kind !== "human" || !deps.verifiedActor.id.trim()) {
         throw forbidden(
-          "Bot self-approval is forbidden: explicit human actor with confirmedHuman=true is required.",
+          "Bot self-approval is forbidden: connection-verified human identity is required.",
           "bot_self_approval_denied",
+        );
+      }
+      if (req.confirmedHuman !== true) {
+        throw badRequest(
+          "Explicit human confirmation (confirmedHuman: true) is required for /bot approve",
+          "human_confirmation_required",
+        );
+      }
+      if (!req.expectedSha256) {
+        throw badRequest(
+          "expectedSha256 is required to confirm the reviewed deliverable digest",
+          "expected_sha256_required",
         );
       }
       const deliverable = deps.store.signOffDeliverable(studioId, artifactId, {
         decision: "approved",
         confirmedHuman: true,
-        reviewer: actor.id,
-        ...(req.expectedSha256 ? { expectedSha256: req.expectedSha256 } : {}),
+        reviewer: deps.verifiedActor.id.trim(),
+        expectedSha256: req.expectedSha256,
         ...(req.note ? { note: req.note } : {}),
       });
       return {

@@ -511,14 +511,24 @@ describe("StudioHub, Recipes Tab, StudioSessionView, and StudioVaultTab", () => 
     expect(onStopSession).not.toHaveBeenCalled();
   });
 
-  it("filters deliverables across studios in StudioVaultTab and inspects safe metadata", () => {
-    render(<StudioVaultTab entries={SAMPLE_VAULT_ENTRIES} />);
+  it("filters deliverables across studios in StudioVaultTab, clears pending sign-off on filter change, and inspects safe metadata", () => {
+    const onSignOff = vi.fn();
+    render(<StudioVaultTab entries={SAMPLE_VAULT_ENTRIES} onSignOff={onSignOff} />);
 
     expect(screen.getByTestId("studio-vault-tab")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "재검수 요청" }));
+    fireEvent.click(screen.getByRole("button", { name: /final_receipt\.json/ }));
+    fireEvent.click(screen.getByRole("button", { name: "확인 완료" }));
+    expect(screen.getByTestId("vault-signoff-confirm-panel").textContent).toContain(
+      "final_receipt.json",
+    );
+
+    const filterButtons = screen.getAllByRole("button", { name: "재검수 요청" });
+    fireEvent.click(filterButtons[0] as HTMLElement);
+    expect(screen.queryByTestId("vault-signoff-confirm-panel")).toBeNull();
     const inspector = screen.getByTestId("vault-metadata-inspector");
     expect(inspector.textContent).toContain("_게시이력.json");
     expect(inspector.textContent).toContain("참고 문헌 URL 재검수 필요");
     expect(inspector.textContent).toContain("3".repeat(64));
+    expect(onSignOff).not.toHaveBeenCalled();
   });
 });

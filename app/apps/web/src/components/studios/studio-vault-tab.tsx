@@ -56,9 +56,13 @@ export function StudioVaultTab({
   const [verificationFilter, setVerificationFilter] = useState<VerificationStatus | "all">("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(entries[0]?.deliverable.id ?? null);
-  const [pendingDecision, setPendingDecision] = useState<StudioSignOffDecision | null>(null);
+  const [pendingSignOff, setPendingSignOff] = useState<{
+    entry: StudioVaultEntry;
+    decision: StudioSignOffDecision;
+  } | null>(null);
   const [reviewerName, setReviewerName] = useState(defaultReviewer);
   const [noteText, setNoteText] = useState("");
+  const [signOffError, setSignOffError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const filtered = useMemo(() => {
@@ -90,21 +94,27 @@ export function StudioVaultTab({
     filtered.find((entry) => entry.deliverable.id === selectedId) ?? filtered[0] ?? null;
 
   const submitVaultSignOff = async () => {
-    if (!selectedEntry || !pendingDecision || readOnly || submitting) return;
+    if (!pendingSignOff || readOnly || submitting) return;
     const reviewer = reviewerName.trim();
     if (!reviewer) return;
     const note = noteText.trim();
+    const target = pendingSignOff.entry.deliverable;
     setSubmitting(true);
+    setSignOffError(null);
     try {
-      await onSignOff?.(selectedEntry.deliverable.studioId, selectedEntry.deliverable.id, {
-        decision: pendingDecision,
+      await onSignOff?.(target.studioId, target.id, {
+        decision: pendingSignOff.decision,
         reviewer,
         ...(note ? { note } : {}),
-        expectedSha256: selectedEntry.deliverable.sha256,
+        expectedSha256: target.sha256,
         confirmedHuman: true,
       });
-      setPendingDecision(null);
+      setPendingSignOff(null);
       setNoteText("");
+    } catch (error) {
+      setSignOffError(
+        error instanceof Error ? error.message : "검수 확정에 실패했습니다. 다시 시도해 주세요.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -127,7 +137,10 @@ export function StudioVaultTab({
               type="search"
               aria-label="창고 검색"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPendingSignOff(null);
+              }}
               placeholder="파일명·스튜디오·사유로 찾기"
               className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
             />
@@ -139,7 +152,10 @@ export function StudioVaultTab({
             <button
               key={item.id}
               type="button"
-              onClick={() => setCategoryFilter(item.id)}
+              onClick={() => {
+                setCategoryFilter(item.id);
+                setPendingSignOff(null);
+              }}
               className={cn(
                 "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                 categoryFilter === item.id
@@ -157,7 +173,10 @@ export function StudioVaultTab({
             <button
               key={item.id}
               type="button"
-              onClick={() => setVerificationFilter(item.id)}
+              onClick={() => {
+                setVerificationFilter(item.id);
+                setPendingSignOff(null);
+              }}
               className={cn(
                 "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
                 verificationFilter === item.id
@@ -186,7 +205,8 @@ export function StudioVaultTab({
                   type="button"
                   onClick={() => {
                     setSelectedId(entry.deliverable.id);
-                    setPendingDecision(null);
+                    setPendingSignOff(null);
+                    setSignOffError(null);
                   }}
                   className={cn(
                     "flex items-center justify-between gap-3 rounded-xl border bg-card px-3.5 py-3 text-left transition-colors",
@@ -277,7 +297,10 @@ export function StudioVaultTab({
                       type="button"
                       size="xs"
                       disabled={readOnly || submitting}
-                      onClick={() => setPendingDecision("approved")}
+                      onClick={() => {
+                        setSignOffError(null);
+                        setPendingSignOff({ entry: selectedEntry, decision: "approved" });
+                      }}
                     >
                       <CheckCircle2 className="size-3" />
                       확인 완료
@@ -287,14 +310,28 @@ export function StudioVaultTab({
                       size="xs"
                       variant="outline"
                       disabled={readOnly || submitting}
-                      onClick={() => setPendingDecision("recheck_requested")}
+                      onClick={() => {
+                        setSignOffError(null);
+                        setPendingSignOff({ entry: selectedEntry, decision: "recheck_requested" });
+                      }}
                     >
                       <RotateCcw className="size-3" />
                       재검수 요청
                     </Button>
                   </div>
-                  {pendingDecision && !readOnly && (
-                    <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 p-2.5">
+                  {pendingSignOff && !readOnly && (
+                    <div
+                      data-testid="vault-signoff-confirm-panel"
+                      className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold">
+                          대상: {pendingSignOff.entry.deliverable.filename}
+                        </span>
+                        <span className="font-mono text-muted-foreground">
+                          {pendingSignOff.entry.deliverable.sha256.slice(0, 12)}
+                        </span>
+                      </div>
                       <input
                         type="text"
                         aria-label="창고 검수자 이름"
@@ -313,13 +350,18 @@ export function StudioVaultTab({
                         placeholder="검수 메모 (선택)"
                         className="h-7 rounded-md border border-border bg-background px-2 text-xs"
                       />
+                      {signOffError && (
+                        <p role="alert" className="text-[11px] text-red-600 dark:text-red-400">
+                          {signOffError}
+                        </p>
+                      )}
                       <div className="flex justify-end gap-1.5">
                         <Button
                           type="button"
                           size="xs"
                           variant="ghost"
                           disabled={submitting}
-                          onClick={() => setPendingDecision(null)}
+                          onClick={() => setPendingSignOff(null)}
                         >
                           취소
                         </Button>
@@ -331,7 +373,9 @@ export function StudioVaultTab({
                             void submitVaultSignOff();
                           }}
                         >
-                          {pendingDecision === "approved" ? "사람 확인 확정" : "재검수 확정"}
+                          {pendingSignOff.decision === "approved"
+                            ? "사람 확인 확정"
+                            : "재검수 확정"}
                         </Button>
                       </div>
                     </div>

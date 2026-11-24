@@ -199,6 +199,7 @@ export function StudioSessionView({
   const [pendingSignOff, setPendingSignOff] = useState<PendingSignOffDraft | null>(null);
   const [reviewerName, setReviewerName] = useState(defaultReviewer);
   const [signOffNote, setSignOffNote] = useState("");
+  const [signOffError, setSignOffError] = useState<string | null>(null);
   const [submittingSignOff, setSubmittingSignOff] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -241,6 +242,7 @@ export function StudioSessionView({
 
   const beginSignOff = (artifact: StudioDeliverableItem, decision: StudioSignOffDecision) => {
     if (readOnly || submittingSignOff) return;
+    setSignOffError(null);
     setPendingSignOff({ artifact, decision });
     setSignOffNote("");
   };
@@ -251,6 +253,7 @@ export function StudioSessionView({
     if (!reviewer) return;
     const note = signOffNote.trim();
     setSubmittingSignOff(true);
+    setSignOffError(null);
     try {
       await onSignOff?.(pendingSignOff.artifact.id, {
         decision: pendingSignOff.decision,
@@ -261,6 +264,10 @@ export function StudioSessionView({
       });
       setPendingSignOff(null);
       setSignOffNote("");
+    } catch (error) {
+      setSignOffError(
+        error instanceof Error ? error.message : "검수 확정에 실패했습니다. 다시 시도해 주세요.",
+      );
     } finally {
       setSubmittingSignOff(false);
     }
@@ -399,6 +406,11 @@ export function StudioSessionView({
                   className="h-8 rounded-md border border-border bg-background px-2.5 text-xs outline-none focus-visible:border-ring"
                 />
               </div>
+              {signOffError && (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                  {signOffError}
+                </p>
+              )}
               <div className="flex items-center justify-end gap-2">
                 <Button
                   type="button"

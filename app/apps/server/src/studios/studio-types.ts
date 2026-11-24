@@ -181,9 +181,12 @@ export function matchesVisualMagicBytes(mime: VisualEvidenceMime, bytes: Uint8Ar
   return false;
 }
 
+const RESERVED_STUDIO_IDS = new Set(["recipes", "vault", "bot"]);
+
 export const StudioIdSchema = z
   .string()
-  .regex(STUDIO_ID_RE, "Identifier must match ^[a-z0-9][a-z0-9_-]{0,63}$");
+  .regex(STUDIO_ID_RE, "Identifier must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+  .refine((id) => !RESERVED_STUDIO_IDS.has(id), "Identifier uses a reserved studio route name");
 
 export const SafeStorageKeySchema = z
   .string()
@@ -477,7 +480,16 @@ export const HumanSignOffRequestSchema = z
     note: multiLineText(1, 500).optional(),
     recheckReason: multiLineText(1, 500).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((req, ctx) => {
+    if (req.decision === "approved" && !req.expectedSha256) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expectedSha256"],
+        message: "expectedSha256 is required when approving a deliverable",
+      });
+    }
+  });
 
 export type HumanSignOffRequest = z.infer<typeof HumanSignOffRequestSchema>;
 

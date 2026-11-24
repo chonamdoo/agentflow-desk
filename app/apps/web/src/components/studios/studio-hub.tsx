@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import { Bot, Clock, Copy, Globe, Layers, Plus, Search, Sparkles } from "lucide-react";
-import { type KeyboardEvent, useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import {
   type StudioCategory,
@@ -162,6 +162,7 @@ export function StudioHub({
   const [recipeSearch, setRecipeSearch] = useState("");
   const [selectedStudioId, setSelectedStudioId] = useState<string | null>(studios[0]?.id ?? null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const tabButtonRefs = useRef<Partial<Record<StudioHubTab, HTMLButtonElement | null>>>({});
 
   const counts = useMemo(() => {
     const byCategory: Record<StudioCategory, number> = {
@@ -289,13 +290,22 @@ export function StudioHub({
   };
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % TOP_NAV_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + TOP_NAV_TABS.length) % TOP_NAV_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = TOP_NAV_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
     event.preventDefault();
-    const delta = event.key === "ArrowRight" ? 1 : -1;
-    const nextIndex = (currentIndex + delta + TOP_NAV_TABS.length) % TOP_NAV_TABS.length;
     const nextTab = TOP_NAV_TABS[nextIndex];
     if (nextTab) {
       setActiveTab(nextTab.id);
+      tabButtonRefs.current[nextTab.id]?.focus();
     }
   };
 
@@ -308,6 +318,9 @@ export function StudioHub({
             return (
               <button
                 key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[tab.id] = el;
+                }}
                 id={`studio-tab-${tab.id}`}
                 type="button"
                 role="tab"
@@ -590,8 +603,11 @@ export function StudioHub({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                    {recipe.pipelineStages.map((stage, idx) => (
-                      <span key={stage} className="inline-flex items-center gap-1">
+                    {Array.from(new Set(recipe.pipelineStages)).map((stage, idx) => (
+                      <span
+                        key={`${recipe.id}-stage-${stage}`}
+                        className="inline-flex items-center gap-1"
+                      >
                         {idx > 0 && <span>→</span>}
                         <span className="rounded bg-muted/60 px-1.5 py-0.5 text-foreground">
                           {stage}
@@ -601,9 +617,9 @@ export function StudioHub({
                   </div>
 
                   <div className="flex flex-wrap gap-1 text-[11px]">
-                    {recipe.artifactFilenames.map((file) => (
+                    {Array.from(new Set(recipe.artifactFilenames)).map((file) => (
                       <span
-                        key={file}
+                        key={`${recipe.id}-file-${file}`}
                         className="rounded-full border border-border px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
                       >
                         {file}

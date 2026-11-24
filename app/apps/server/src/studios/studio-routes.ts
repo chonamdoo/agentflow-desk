@@ -3,7 +3,11 @@ import { z } from "zod";
 import { getRequestMobileSession } from "../network/ingress";
 import { errorResponse, jsonBody, queryOf } from "../routes/validate";
 import { ServiceError } from "../services/errors";
-import { BotCommandRequestSchema, dispatchBotCommand } from "./bot-dispatcher";
+import {
+  BotCommandRequestSchema,
+  dispatchBotCommand,
+  type VerifiedStudioActor,
+} from "./bot-dispatcher";
 import {
   BotRecipeCatalog,
   CloneBotRecipeRequestSchema,
@@ -28,12 +32,16 @@ import {
 export interface StudioRoutesDeps {
   store: StudioStore;
   recipes?: BotRecipeCatalog;
-  getMobileSession?: (c: Context) => { scope: string } | undefined;
+  getMobileSession?: (c: Context) => { id?: string; scope: string } | undefined;
+  resolveVerifiedActor?: (c: Context) => VerifiedStudioActor | undefined;
   log?: (message: string) => void;
 }
 
 const READONLY_SAFE_METHODS = new Set(["GET", "HEAD"]);
-const BOT_COMMAND_PATHS = new Set(["/bot/command", "/api/studios/bot/command"]);
+
+function isBotCommandPath(path: string): boolean {
+  return path === "/bot/command" || path.endsWith("/studios/bot/command");
+}
 
 function contentDispositionAttachment(filename: string): string {
   const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
@@ -66,6 +74,20 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   const recipes = deps.recipes ?? new BotRecipeCatalog({ store: deps.store });
   const resolveMobileSession =
     deps.getMobileSession ?? ((c: Context) => getRequestMobileSession(c.req.raw));
+  const resolveActor = (c: Context): VerifiedStudioActor | undefined => {
+    const actorHeader = c.req.header("x-studio-actor-kind")?.trim().toLowerCase();
+    if (actorHeader === "bot") {
+      return { kind: "bot", id: "bot-transport" };
+    }
+    if (deps.resolveVerifiedActor) {
+      return deps.resolveVerifiedActor(c);
+    }
+    const mobile = resolveMobileSession(c);
+    if (mobile && mobile.scope !== "mobile:readonly") {
+      return { kind: "human", id: mobile.id ?? "mobile-human" };
+    }
+    return undefined;
+  };
 
   const app = new Hono();
 
@@ -74,7 +96,7 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.use("*", async (c, next) => {
     const method = c.req.method.toUpperCase();
     const session = resolveMobileSession(c);
-    const isBotCommandDispatch = method === "POST" && BOT_COMMAND_PATHS.has(c.req.path);
+    const isBotCommandDispatch = method === "POST" && isBotCommandPath(c.req.path);
     if (
       session?.scope === "mobile:readonly" &&
       !READONLY_SAFE_METHODS.has(method) &&
@@ -137,21 +159,13 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.post("/bot/command", async (c) => {
     const raw = await parseJsonObject(c);
     const input = parseStrict(BotCommandRequestSchema, raw);
-    const actorHeader = c.req.header("x-studio-actor-kind")?.trim().toLowerCase();
-    const sanitizedInput =
-      actorHeader === "bot"
-        ? {
-            ...input,
-            actor: {
-              kind: "bot" as const,
-              id: input.actor?.id ?? "bot",
-              confirmedHuman: false,
-            },
-          }
-        : input;
     const session = resolveMobileSession(c);
     const readOnly = session?.scope === "mobile:readonly";
-    const result = dispatchBotCommand({ store: deps.store, recipes, readOnly }, sanitizedInput);
+    const verifiedActor = resolveActor(c);
+    const result = dispatchBotCommand(
+      { store: deps.store, recipes, readOnly, verifiedActor },
+      input,
+    );
     return c.json(result, result.mutating ? 201 : 200);
   });
 
@@ -236,13 +250,14 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.post("/:studioId/deliverables/:artifactId/sign-off", async (c) => {
-    const actorHeader = c.req.header("x-studio-actor-kind")?.trim().toLowerCase();
-    if (actorHeader === "bot") {
+    const verifiedActor = resolveActor(c);
+    if (verifiedActor?.kind !== "human" || !verifiedActor.id.trim()) {
       return c.json(
         {
           error: {
             code: "bot_self_approval_denied",
-            message: "Bots cannot self-approve deliverable verification gates.",
+            message:
+              "Connection-verified human identity is required for deliverable verification sign-off.",
           },
         },
         403,
@@ -260,7 +275,10 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
         400,
       );
     }
-    const input = parseStrict(HumanSignOffRequestSchema, raw);
+    const input = parseStrict(HumanSignOffRequestSchema, {
+      ...raw,
+      reviewer: verifiedActor.id.trim(),
+    });
     const deliverable = deps.store.signOffDeliverable(
       c.req.param("studioId"),
       c.req.param("artifactId"),
