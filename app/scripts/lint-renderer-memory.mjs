@@ -29,7 +29,9 @@ const TIME_POLL_CALLS = new Set(["Date.now", "performance.now"]);
 const DISPOSER_NAME_RE =
   /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop|close|disconnect|abort|cancel|clear|remove|off)/;
 const CUSTOM_DISPOSER_HELPER_RE =
-  /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop)[A-Z0-9_]*$/;
+  /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop)(?:[A-Z_][A-Za-z0-9_]*)?$/;
+const DISPOSER_FACTORY_RE =
+  /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop|subscribe|observe|listen|watch|connect|bind|on[A-Z])/;
 const AST_SKIP_KEYS = new Set(["start", "end", "loc", "type", "raw"]);
 const TS_TYPE_ONLY_NODES = new Set([
   "TSTypeAnnotation",
@@ -393,6 +395,7 @@ function buildEffectContext(effectBody) {
   const localVarInits = new Map();
   const localAbortControllers = new Set();
   const localWebSockets = new Set();
+  const localSignalToController = new Map();
   const parentMap = new WeakMap();
 
   const indexParents = (node) => {
@@ -445,7 +448,43 @@ function buildEffectContext(effectBody) {
     { stopAtFunctions: false },
   );
 
-  return { localFunctions, localVarInits, localAbortControllers, localWebSockets, parentMap };
+  walkAst(
+    effectBody,
+    (node) => {
+      if (node.type !== "VariableDeclarator") return true;
+      const init = unwrapExpr(node.init);
+      if (node.id?.type === "ObjectPattern") {
+        const owner = getMemberChain(init);
+        if (owner && localAbortControllers.has(owner)) {
+          for (const prop of node.id.properties ?? []) {
+            if (prop.type !== "Property") continue;
+            if (getPropertyName(prop.key) === "signal" && prop.value?.type === "Identifier") {
+              localSignalToController.set(prop.value.name, owner);
+            }
+          }
+        }
+      } else if (node.id?.type === "Identifier") {
+        const initChain = getMemberChain(init);
+        if (initChain?.endsWith(".signal")) {
+          const owner = initChain.slice(0, -".signal".length);
+          if (localAbortControllers.has(owner)) {
+            localSignalToController.set(node.id.name, owner);
+          }
+        }
+      }
+      return true;
+    },
+    { stopAtFunctions: false },
+  );
+
+  return {
+    localFunctions,
+    localVarInits,
+    localAbortControllers,
+    localSignalToController,
+    localWebSockets,
+    parentMap,
+  };
 }
 
 function classifyEffectResource(node, ctx) {
@@ -460,6 +499,7 @@ function classifyEffectResource(node, ctx) {
         resource: "setInterval",
         expectedCleanups: ["clearInterval"],
         varName: extractAssignedVarName(node, ctx.parentMap),
+        hasLocalAbortSignal: false,
         node,
       };
     }
@@ -475,6 +515,8 @@ function classifyEffectResource(node, ctx) {
         const owner = sigChain?.split(".")[0] ?? "";
         if (ctx.localAbortControllers.has(owner)) {
           abortCtrlVar = owner;
+        } else if (sigChain && ctx.localSignalToController.has(sigChain)) {
+          abortCtrlVar = ctx.localSignalToController.get(sigChain);
         } else {
           externalSignal = true;
         }
@@ -482,12 +524,14 @@ function classifyEffectResource(node, ctx) {
       if (externalSignal) return null;
       const targetName = getMemberChain(node.callee.object);
       const isLocalWs = Boolean(targetName && ctx.localWebSockets.has(targetName));
+      const expectedCleanups = ["removeEventListener"];
+      if (abortCtrlVar) expectedCleanups.push("abort");
+      if (isLocalWs) expectedCleanups.push("close");
       return {
         resource: "addEventListener",
-        expectedCleanups: isLocalWs
-          ? ["removeEventListener", "abort", "close"]
-          : ["removeEventListener", "abort"],
+        expectedCleanups,
         varName: abortCtrlVar ?? targetName,
+        hasLocalAbortSignal: abortCtrlVar !== null,
         node,
       };
     }
@@ -582,17 +626,21 @@ function analyzeCleanupExpr(expr, ctx) {
       ) {
         return { kind: "none" };
       }
-      if (init.type === "CallExpression") return { kind: "delegated_disposer" };
+      if (init.type === "CallExpression") {
+        const initCallee = getCalleeMethodName(init.callee) ?? "";
+        if (DISPOSER_FACTORY_RE.test(initCallee)) return { kind: "delegated_disposer" };
+        return { kind: "none" };
+      }
     }
-    if (DISPOSER_NAME_RE.test(unwrapped.name)) return { kind: "delegated_disposer" };
+    if (CUSTOM_DISPOSER_HELPER_RE.test(unwrapped.name)) return { kind: "delegated_disposer" };
     return { kind: "none" };
   }
   if (unwrapped.type === "CallExpression") {
     const calleeName = getCalleeMethodName(unwrapped.callee) ?? "";
-    if (DISPOSER_NAME_RE.test(calleeName) || calleeName === "bind") {
+    if (DISPOSER_FACTORY_RE.test(calleeName)) {
       return { kind: "delegated_disposer" };
     }
-    return { kind: "delegated_disposer" };
+    return { kind: "none" };
   }
   if (unwrapped.type === "ConditionalExpression") {
     const a = analyzeCleanupExpr(unwrapped.consequent, ctx);
@@ -749,18 +797,14 @@ function analyzeEffectCall(callNode, relPath, lineStarts, violations) {
       );
       if (matchingCount === 0) return false;
       if (reg.varName && !cleanup.hasLoop) {
-        if (
-          cleanup.tornDownVars.has(reg.varName) ||
-          (reg.resource === "addEventListener" && (cleanup.callCounts.get("abort") ?? 0) > 0)
-        ) {
+        if (cleanup.tornDownVars.has(reg.varName)) {
           return true;
         }
-        const totalOfKind = resourceTotals.get(reg.resource) ?? 1;
-        return totalOfKind === 1 && matchingCount >= 1;
+        return false;
       }
       const totalOfKind = resourceTotals.get(reg.resource) ?? 1;
       if (totalOfKind > 1 && !cleanup.hasLoop) {
-        if (reg.resource === "addEventListener" && (cleanup.callCounts.get("abort") ?? 0) > 0) {
+        if (reg.hasLocalAbortSignal && (cleanup.callCounts.get("abort") ?? 0) > 0) {
           return true;
         }
         return matchingCount >= totalOfKind;
@@ -994,13 +1038,6 @@ function analyzeDataUriStorage(program, bindings, relPath, lineStarts, maxChars,
       ) {
         const second = node.id?.type === "ArrayPattern" ? node.id.elements?.[1] : null;
         if (second?.type === "Identifier") stateSetters.add(second.name);
-      }
-      if (
-        node.id?.type === "Identifier" &&
-        init?.type === "NewExpression" &&
-        getMemberChain(init.callee)?.split(".").pop() === "FileReader"
-      ) {
-        fileReaderVars.add(node.id.name);
       }
     }
     if (node.type === "CallExpression" && getCalleeMethodName(node.callee) === "readAsDataURL") {

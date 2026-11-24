@@ -65,12 +65,29 @@ describe("lint-renderer-memory AST static guard", () => {
       `      new WebSocket(${wsUrlExpr});`,
       "    })();",
       "  }, []);",
+      "  useEffect(() => {",
+      "    const controller = new AbortController();",
+      "    const { signal } = controller;",
+      '    window.addEventListener("resize", () => {}, { signal });',
+      "  }, []);",
+      "  useEffect(() => {",
+      "    const other = new AbortController();",
+      '    window.addEventListener("scroll", () => {});',
+      "    return () => other.abort();",
+      "  }, []);",
+      "  useEffect(() => {",
+      "    setInterval(() => {}, 1000);",
+      '    return console.log("x") as unknown as void;',
+      "  }, []);",
       "  return <div />;",
       "}",
     ].join("\n");
 
     const badViolations = analyzeRendererSource(badSource, "apps/web/src/leaky.tsx");
     expect(badViolations.map((v) => v.ruleId)).toEqual([
+      "uncleaned-effect-resource",
+      "uncleaned-effect-resource",
+      "uncleaned-effect-resource",
       "uncleaned-effect-resource",
       "uncleaned-effect-resource",
       "uncleaned-effect-resource",
@@ -115,8 +132,11 @@ describe("lint-renderer-memory AST static guard", () => {
       'import { memo } from "react";',
       "const makeUrl = URL.createObjectURL.bind(URL);",
       "export default memo(function PreviewA({ blob }: { blob: Blob }) {",
-      "  const url = makeUrl(blob);",
-      "  return <img src={url} />;",
+      "  function NestedChild() {",
+      "    const url = makeUrl(blob);",
+      "    return <img src={url} />;",
+      "  }",
+      "  return <NestedChild />;",
       "});",
       "export function UnrelatedCleanup({ url }: { url: string }) {",
       "  URL.revokeObjectURL(url);",
@@ -171,11 +191,30 @@ describe("lint-renderer-memory AST static guard", () => {
       "large-inline-data-uri",
       "large-inline-data-uri",
     ]);
+
+    const cleanTextReader = [
+      'import { useState } from "react";',
+      "export function TextLoader({ file }: { file: File }) {",
+      "  const [text, setText] = useState<string>('');",
+      "  const onRead = () => {",
+      "    const reader = new FileReader();",
+      "    reader.onload = () => setText(String(reader.result));",
+      "    reader.readAsText(file);",
+      "  };",
+      "  return <button onClick={onRead}>{text}</button>;",
+      "}",
+    ].join("\n");
+    expect(analyzeRendererSource(cleanTextReader, "apps/web/src/text-loader.tsx")).toEqual([]);
   });
 
   it("flags busy loops including while(1), render-path JSON, and global listeners while allowing frame-budget chunk loops and non-exported helper functions", () => {
     const badSource = [
       'window.addEventListener("message", () => {});',
+      'self.addEventListener("message", () => {});',
+      'document.body.addEventListener("click", () => {});',
+      "namespace RuntimeNs {",
+      '  window.addEventListener("hashchange", () => {});',
+      "}",
       "export function HeavyView({ raw }: { raw: string }) {",
       "  while (1) {}",
       "  const start = Date.now();",
@@ -188,6 +227,9 @@ describe("lint-renderer-memory AST static guard", () => {
 
     const violations = analyzeRendererSource(badSource, "apps/web/src/heavy.tsx");
     expect(violations.map((v) => v.ruleId)).toEqual([
+      "unguarded-global-listener",
+      "unguarded-global-listener",
+      "unguarded-global-listener",
       "unguarded-global-listener",
       "render-sync-busy-loop",
       "render-sync-busy-loop",
@@ -283,6 +325,9 @@ describe("lint-renderer-memory AST static guard", () => {
 
     const symlinkParent = mkdtempSync(join(tmpdir(), "renderer-mem-symlink-"));
     tempDirs.push(symlinkParent);
+    const outsideFile = join(symlinkParent, "outside-bad.tsx");
+    writeFileSync(outsideFile, 'window.addEventListener("message", () => {});', "utf8");
+    symlinkSync(outsideFile, join(repoRoot, "apps/web/src/features/symlink-escape.tsx"));
     const linkedRoot = join(symlinkParent, "linked-app");
     const linkedScript = join(symlinkParent, "linked-lint.mjs");
     symlinkSync(repoRoot, linkedRoot);
