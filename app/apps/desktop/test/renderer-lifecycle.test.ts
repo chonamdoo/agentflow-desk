@@ -84,6 +84,7 @@ class FakeBrowserWindow implements RendererWindowHandle {
   focusCalls = 0;
   restoreCalls = 0;
   destroyCalls = 0;
+  devToolsChecks = 0;
 
   constructor(readonly id: string) {}
 
@@ -103,6 +104,7 @@ class FakeBrowserWindow implements RendererWindowHandle {
     return !this.destroyed && this.maximized;
   }
   isDevToolsOpened(): boolean {
+    this.devToolsChecks += 1;
     return !this.destroyed && this.devToolsOpened;
   }
   getBounds() {
@@ -272,13 +274,18 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     externalAllow = true;
 
     initialWindow.devToolsOpened = true;
+    initialWindow.devToolsChecks = 0;
     canRecycle.mockClear();
     clock.advanceBy(15_000);
     expect(initialWindow.destroyed).toBe(false);
     expect(canRecycle).not.toHaveBeenCalled();
-    expect(clock.pendingCount()).toBe(1);
+    expect(initialWindow.devToolsChecks).toBe(1);
+    expect(controller.getDiagnostics().pendingRecycleAtMs).toBe(clock.nowMs() + 15_000);
     clock.advanceBy(10_000);
+    expect(initialWindow.devToolsChecks).toBe(1);
     expect(initialWindow.destroyed).toBe(false);
+    clock.advanceBy(5_000);
+    expect(initialWindow.devToolsChecks).toBe(2);
     initialWindow.devToolsOpened = false;
 
     controller.pause();
@@ -502,11 +509,13 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     const invalidRoutes = [
       "javascript:alert(1)",
       "//evil.example/path",
-      "/a\\b",
+      "/a?x=\\",
       "/a/../b",
       "/a/./b",
       "/a//b",
       "/a/%2e%2e/b",
+      "/a/%2F/b",
+      "/a/%5C/b",
       "/inbox\u202E",
       "/inbox\u0007",
     ];
@@ -515,7 +524,7 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     }
     expect(sanitizeInternalRoute("/sessions/sess-42?tab=logs")).toBe("/sessions/sess-42?tab=logs");
 
-    const invalidSessionIds = ["../x", "a/b", "a b", "sess\u202E", ""];
+    const invalidSessionIds = ["a..b", "a/b", "a b", "sess\u202E", ""];
     for (const badSessionId of invalidSessionIds) {
       expect(sanitizeSessionId(badSessionId)).toBeNull();
     }

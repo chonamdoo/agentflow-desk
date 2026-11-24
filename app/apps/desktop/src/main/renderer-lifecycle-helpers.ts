@@ -9,7 +9,6 @@ import {
 export const SAFE_GUARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONTROL_CHAR_RE = /[\0\r\n\u2028\u2029\p{Cc}\p{Cf}]/u;
-const PROTOCOL_RELATIVE_RE = /^\/\//;
 const MAX_COORD_ABS = 100_000;
 const MAX_DIMENSION = 32_768;
 const MAX_ZOOM_FACTOR = 5;
@@ -91,7 +90,6 @@ export function sanitizeInternalRoute(raw: string | null | undefined): string | 
     trimmed.length === 0 ||
     trimmed.length > 512 ||
     !trimmed.startsWith("/") ||
-    PROTOCOL_RELATIVE_RE.test(trimmed) ||
     trimmed.includes("\\") ||
     CONTROL_CHAR_RE.test(trimmed)
   ) {
