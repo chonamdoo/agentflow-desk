@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { agentEnv, isInsidePath } from "@codeden/providers";
@@ -18,6 +19,8 @@ const KILL_GRACE_MS = 1_500;
 const CLOSE_DRAIN_FAST_MS = 50;
 const CLOSE_DRAIN_NORMAL_MS = 250;
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
 const isWindows = process.platform === "win32";
 
 export interface ValidateExtraAgentArgsOptions {
@@ -36,10 +39,16 @@ export interface PrecheckCommandSpec {
   readonly maxOutputBytes?: number;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly signal?: AbortSignal;
+  readonly previousOutputSha256?: string;
+  readonly unchangedSkip?: boolean;
 }
+
+export type PrecheckSkipReason = "unchanged_precheck_hash";
 
 export interface PrecheckResult {
   readonly shouldRun: boolean;
+  readonly reason?: PrecheckSkipReason;
+  readonly outputSha256?: string;
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly timedOut: boolean;
@@ -54,6 +63,29 @@ export interface PrecheckResult {
 export type PrecheckLaunchOutcome<T> =
   | { readonly launched: true; readonly precheck: PrecheckResult; readonly value: T }
   | { readonly launched: false; readonly precheck: PrecheckResult };
+
+export function computePrecheckOutputSha256(output: string | Buffer): string {
+  const hash = createHash("sha256");
+  if (typeof output === "string") {
+    hash.update(output, "utf8");
+  } else {
+    hash.update(output);
+  }
+  return hash.digest("hex");
+}
+
+function normalizeSha256Hex(value: string | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!SHA256_HEX_RE.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+function digestsEqual(aHex: string, bHex: string): boolean {
+  const aBuf = Buffer.from(aHex, "hex");
+  const bBuf = Buffer.from(bHex, "hex");
+  return aBuf.length === 32 && bBuf.length === 32 && timingSafeEqual(aBuf, bBuf);
+}
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -416,6 +448,7 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    const stdoutHasher = createHash("sha256");
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let truncated = false;
@@ -426,6 +459,8 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let closeDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    const expectedPrevSha256 =
+      spec.unchangedSkip === true ? normalizeSha256Hex(spec.previousOutputSha256) : null;
 
     const finish = (
       exitCode: number | null,
@@ -446,9 +481,18 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
             ? `${stderrText}\n${errorMessage}`
             : errorMessage
           : stderrText;
+      const cleanSuccess =
+        exitCode === 0 && signal === null && !timedOut && !aborted && errorCode === undefined;
+      const outputSha256 = cleanSuccess && closed ? stdoutHasher.digest("hex") : undefined;
+      const unchangedHashMatch =
+        cleanSuccess &&
+        outputSha256 !== undefined &&
+        expectedPrevSha256 !== null &&
+        digestsEqual(outputSha256, expectedPrevSha256);
       resolvePromise({
-        shouldRun:
-          exitCode === 0 && signal === null && !timedOut && !aborted && errorCode === undefined,
+        shouldRun: cleanSuccess && !unchangedHashMatch,
+        ...(unchangedHashMatch ? { reason: "unchanged_precheck_hash" as const } : {}),
+        ...(outputSha256 !== undefined ? { outputSha256 } : {}),
         exitCode,
         signal,
         timedOut,
@@ -524,7 +568,10 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
       truncated = true;
     };
 
-    child.stdout?.on("data", (chunk: Buffer) => appendChunk("stdout", chunk));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutHasher.update(chunk);
+      appendChunk("stdout", chunk);
+    });
     child.stderr?.on("data", (chunk: Buffer) => appendChunk("stderr", chunk));
 
     const timer = setTimeout(() => {

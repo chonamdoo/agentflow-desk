@@ -10,6 +10,7 @@ import {
 } from "../src/services/automations/power-gate";
 import {
   assertValidExtraAgentArgs,
+  computePrecheckOutputSha256,
   runPrecheck,
   runWithPrecheck,
   validateExtraAgentArgs,
@@ -326,6 +327,149 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     });
     expect(spawnErr.shouldRun).toBe(false);
     expect(spawnErr.errorCode).toBeDefined();
+  });
+
+  it("short-circuits unchanged stdout via canonical SHA-256 fast-path, wakes on changed stdout/full-stream truncation diff, and fails closed on non-zero/timeout/error (W3)", async () => {
+    const expectedHash = computePrecheckOutputSha256("pr-list:101,102\n");
+    expect(expectedHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const launchTick1 = vi.fn(async () => "launched-tick-1");
+    const tick1 = await runWithPrecheck({
+      precheck: {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('pr-list:101,102\\n')"],
+        cwd: process.cwd(),
+        unchangedSkip: true,
+      },
+      launch: launchTick1,
+    });
+    expect(tick1.launched).toBe(true);
+    expect(tick1.precheck.shouldRun).toBe(true);
+    expect(tick1.precheck.reason).toBeUndefined();
+    expect(tick1.precheck.outputSha256).toBe(expectedHash);
+    expect(launchTick1).toHaveBeenCalledTimes(1);
+
+    const launchTick2 = vi.fn(async () => "should-not-wake");
+    const tick2 = await runWithPrecheck({
+      precheck: {
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stderr.write('poll diagnostic noise'); process.stdout.write('pr-list:101,102\\n')",
+        ],
+        cwd: process.cwd(),
+        previousOutputSha256: expectedHash.toUpperCase(),
+        unchangedSkip: true,
+      },
+      launch: launchTick2,
+    });
+    expect(tick2.launched).toBe(false);
+    expect(tick2.precheck.shouldRun).toBe(false);
+    expect(tick2.precheck.reason).toBe("unchanged_precheck_hash");
+    expect(tick2.precheck.outputSha256).toBe(expectedHash);
+    expect(launchTick2).not.toHaveBeenCalled();
+
+    const launchOptOut = vi.fn(async () => "ran-without-skip-flag");
+    const optOut = await runWithPrecheck({
+      precheck: {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('pr-list:101,102\\n')"],
+        cwd: process.cwd(),
+        previousOutputSha256: expectedHash,
+        unchangedSkip: false,
+      },
+      launch: launchOptOut,
+    });
+    expect(optOut.launched).toBe(true);
+    expect(optOut.precheck.shouldRun).toBe(true);
+    expect(optOut.precheck.reason).toBeUndefined();
+    expect(optOut.precheck.outputSha256).toBe(expectedHash);
+
+    const launchTick3 = vi.fn(async () => "launched-tick-3");
+    const tick3 = await runWithPrecheck({
+      precheck: {
+        command: process.execPath,
+        args: ["-e", "process.stdout.write('pr-list:101,102,103\\n')"],
+        cwd: process.cwd(),
+        previousOutputSha256: expectedHash,
+        unchangedSkip: true,
+      },
+      launch: launchTick3,
+    });
+    expect(tick3.launched).toBe(true);
+    expect(tick3.precheck.shouldRun).toBe(true);
+    expect(tick3.precheck.reason).toBeUndefined();
+    expect(tick3.precheck.outputSha256).toBe(computePrecheckOutputSha256("pr-list:101,102,103\n"));
+    expect(launchTick3).toHaveBeenCalledTimes(1);
+
+    const truncBase = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('A'.repeat(400) + '1')"],
+      cwd: process.cwd(),
+      maxOutputBytes: 256,
+    });
+    expect(truncBase.truncated).toBe(true);
+    expect(truncBase.outputSha256).toBe(computePrecheckOutputSha256(`${"A".repeat(400)}1`));
+
+    const truncChangedTail = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('A'.repeat(400) + '2')"],
+      cwd: process.cwd(),
+      maxOutputBytes: 256,
+      previousOutputSha256: truncBase.outputSha256,
+      unchangedSkip: true,
+    });
+    expect(truncChangedTail.shouldRun).toBe(true);
+    expect(truncChangedTail.reason).toBeUndefined();
+    expect(truncChangedTail.outputSha256).not.toBe(truncBase.outputSha256);
+
+    const emptyHash = computePrecheckOutputSha256("");
+    const nonZero = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.exit(1)"],
+      cwd: process.cwd(),
+      previousOutputSha256: emptyHash,
+      unchangedSkip: true,
+    });
+    expect(nonZero.shouldRun).toBe(false);
+    expect(nonZero.reason).toBeUndefined();
+    expect(nonZero.outputSha256).toBeUndefined();
+
+    const timedOut = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "setTimeout(() => {}, 10000)"],
+      cwd: process.cwd(),
+      timeoutMs: 120,
+      previousOutputSha256: emptyHash,
+      unchangedSkip: true,
+    });
+    expect(timedOut.shouldRun).toBe(false);
+    expect(timedOut.timedOut).toBe(true);
+    expect(timedOut.reason).toBeUndefined();
+    expect(timedOut.outputSha256).toBeUndefined();
+
+    const spawnFailed = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: join(tmpdir(), `nonexistent-precheck-hash-cwd-${Date.now()}`),
+      previousOutputSha256: emptyHash,
+      unchangedSkip: true,
+    });
+    expect(spawnFailed.shouldRun).toBe(false);
+    expect(spawnFailed.errorCode).toBeDefined();
+    expect(spawnFailed.reason).toBeUndefined();
+    expect(spawnFailed.outputSha256).toBeUndefined();
+
+    const malformedHash = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('pr-list:101,102\\n')"],
+      cwd: process.cwd(),
+      previousOutputSha256: "not-a-valid-sha256",
+      unchangedSkip: true,
+    });
+    expect(malformedHash.shouldRun).toBe(true);
+    expect(malformedHash.reason).toBeUndefined();
+    expect(malformedHash.outputSha256).toBe(expectedHash);
   });
 });
 
