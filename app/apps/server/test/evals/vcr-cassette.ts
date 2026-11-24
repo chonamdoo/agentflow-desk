@@ -1,6 +1,18 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 export type VcrMode = "replay" | "record";
 
@@ -19,6 +31,7 @@ export interface VcrResponse {
 
 export interface VcrEntry {
   readonly requestHash: string;
+  readonly entryHash: string;
   readonly request: VcrRequest;
   readonly response: VcrResponse;
   readonly sequenceIndex: number;
@@ -60,14 +73,23 @@ const SENSITIVE_HEADER_KEYS = new Set([
   "set-cookie",
 ]);
 
+const SENSITIVE_FIELD_KEY_RE =
+  /^(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|private_key|auth_token|token)$|(?:_secret|_token|_password|_api_key)$/i;
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:api_key|apikey|token|access_token|secret|client_secret|password|key|auth)=)([^&#]*)/gi;
+
 const DEFAULT_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{20,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g,
   /\bxai-[A-Za-z0-9_-]{16,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b/gi,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
 ];
 
@@ -133,6 +155,7 @@ function scrubString(input: string, opts?: VcrScrubOptions): string {
   for (const secret of known) {
     out = out.split(secret).join(REDACTED);
   }
+  out = out.replace(SENSITIVE_QUERY_PARAM_RE, `$1${REDACTED}`);
   const patterns = [...DEFAULT_SECRET_PATTERNS, ...(opts?.extraPatterns ?? [])];
   for (const pattern of patterns) {
     const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
@@ -152,6 +175,10 @@ export function scrubSecrets<T>(value: T, opts?: VcrScrubOptions): T {
     const out: Record<string, unknown> = {};
     for (const [key, entryVal] of Object.entries(node as Record<string, unknown>)) {
       if (entryVal === undefined) continue;
+      if (SENSITIVE_FIELD_KEY_RE.test(key) && typeof entryVal === "string") {
+        out[key] = REDACTED;
+        continue;
+      }
       out[key] = visit(entryVal);
     }
     return out;
@@ -180,11 +207,9 @@ function normalizeRequest(req: VcrRequest, opts?: VcrScrubOptions): VcrRequest {
   const method = req.method.trim().toUpperCase();
   const url = scrubString(req.url.trim(), opts);
   const headers = normalizeHeaders(req.headers, opts);
-  const base: VcrRequest =
-    req.body === undefined
-      ? { method, url, headers }
-      : { method, url, headers, body: scrubSecrets(req.body, opts) };
-  return base;
+  return req.body === undefined
+    ? { method, url, headers }
+    : { method, url, headers, body: scrubSecrets(req.body, opts) };
 }
 
 function normalizeResponse(res: VcrResponse, opts?: VcrScrubOptions): VcrResponse {
@@ -206,11 +231,86 @@ export function hashVcrRequest(req: VcrRequest, opts?: VcrScrubOptions): string 
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+function hashVcrEntry(requestHash: string, response: VcrResponse): string {
+  const canonical = canonicalizeJson({
+    requestHash,
+    status: response.status,
+    headers: response.headers ?? {},
+    body: response.body ?? null,
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function containsAgentFlowSegment(pathStr: string): boolean {
+  return pathStr
+    .replaceAll("\\", "/")
+    .split("/")
+    .some((segment) => segment.toLowerCase() === ".agent-flow");
+}
+
+function resolveWithExistingRealpath(filePath: string): string {
+  const abs = resolve(filePath);
+  const pending: string[] = [];
+  let probe = abs;
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    pending.unshift(probe.slice(parent.length).replace(/^[/\\]+/, ""));
+    probe = parent;
+  }
+  const realBase = existsSync(probe) ? realpathSync(probe) : probe;
+  return pending.length > 0 ? join(realBase, ...pending) : realBase;
+}
+
 function assertNotLedgerPath(filePath: string): void {
-  const normalized = resolve(filePath).replaceAll("\\", "/");
-  if (normalized.includes("/.agent-flow/") || normalized.endsWith("/.agent-flow")) {
+  const resolved = resolve(filePath);
+  const realTarget = resolveWithExistingRealpath(resolved);
+  if (containsAgentFlowSegment(resolved) || containsAgentFlowSegment(realTarget)) {
     throw new Error(`Refusing to write VCR cassette inside .agent-flow/: ${filePath}`);
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseEntry(raw: unknown, idx: number, scrub?: VcrScrubOptions): VcrEntry {
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Invalid VCR cassette entry at index ${idx}: expected object`);
+  }
+  if (typeof raw.requestHash !== "string" || typeof raw.entryHash !== "string") {
+    throw new Error(`Invalid VCR cassette entry at index ${idx}: missing hashes`);
+  }
+  if (!isPlainRecord(raw.request) || !isPlainRecord(raw.response)) {
+    throw new Error(`Invalid VCR cassette entry at index ${idx}: missing request/response`);
+  }
+  if (typeof raw.request.method !== "string" || typeof raw.request.url !== "string") {
+    throw new Error(`Invalid VCR cassette entry at index ${idx}: invalid request`);
+  }
+  if (typeof raw.response.status !== "number" || !Number.isInteger(raw.response.status)) {
+    throw new Error(`Invalid VCR cassette entry at index ${idx}: invalid response status`);
+  }
+  const req = raw.request as unknown as VcrRequest;
+  const res = raw.response as unknown as VcrResponse;
+  const expectedRequestHash = hashVcrRequest(req, scrub);
+  if (raw.requestHash !== expectedRequestHash) {
+    throw new VcrCassetteMismatchError({
+      requestHash: raw.requestHash,
+      method: req.method,
+      url: req.url,
+      reason: `corrupted_cassette_request_${idx}`,
+    });
+  }
+  const expectedEntryHash = hashVcrEntry(expectedRequestHash, normalizeResponse(res, scrub));
+  if (raw.entryHash !== expectedEntryHash) {
+    throw new VcrCassetteMismatchError({
+      requestHash: raw.requestHash,
+      method: req.method,
+      url: req.url,
+      reason: `corrupted_cassette_response_${idx}`,
+    });
+  }
+  return structuredClone(raw as unknown as VcrEntry);
 }
 
 export class VcrCassette {
@@ -236,31 +336,26 @@ export class VcrCassette {
     return new VcrCassette("record", name.trim(), [], opts);
   }
 
-  static fromDocument(doc: VcrCassetteDocument, opts?: VcrCassetteOptions): VcrCassette {
+  static fromDocument(doc: unknown, opts?: VcrCassetteOptions): VcrCassette {
+    if (!isPlainRecord(doc)) {
+      throw new Error("Invalid VCR cassette document: expected object");
+    }
     if (doc.version !== 1) {
       throw new Error(`Unsupported VCR cassette version: ${String(doc.version)}`);
     }
-    if (!doc.name.trim()) {
+    if (typeof doc.name !== "string" || !doc.name.trim()) {
       throw new Error("VCR cassette name must be non-empty");
     }
-    const validated: VcrEntry[] = doc.entries.map((entry, idx) => {
-      const expectedHash = hashVcrRequest(entry.request, opts?.scrub);
-      if (entry.requestHash !== expectedHash) {
-        throw new VcrCassetteMismatchError({
-          requestHash: entry.requestHash,
-          method: entry.request.method,
-          url: entry.request.url,
-          reason: `corrupted_cassette_entry_${idx}`,
-        });
-      }
-      return structuredClone(entry);
-    });
+    if (!Array.isArray(doc.entries)) {
+      throw new Error("Invalid VCR cassette document: entries must be an array");
+    }
+    const validated = doc.entries.map((entry, idx) => parseEntry(entry, idx, opts?.scrub));
     return new VcrCassette("replay", doc.name, validated, opts);
   }
 
   static loadFromFile(filePath: string, opts?: VcrCassetteOptions): VcrCassette {
     const raw = readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw) as VcrCassetteDocument;
+    const parsed: unknown = JSON.parse(raw);
     return VcrCassette.fromDocument(parsed, opts);
   }
 
@@ -270,8 +365,10 @@ export class VcrCassette {
     }
     const cleanReq = normalizeRequest(req, this.scrubOpts);
     const cleanRes = normalizeResponse(res, this.scrubOpts);
+    const requestHash = hashVcrRequest(cleanReq, this.scrubOpts);
     const entry: VcrEntry = {
-      requestHash: hashVcrRequest(cleanReq, this.scrubOpts),
+      requestHash,
+      entryHash: hashVcrEntry(requestHash, cleanRes),
       request: cleanReq,
       response: cleanRes,
       sequenceIndex: this.entries.length,
@@ -352,12 +449,25 @@ export class VcrCassette {
     assertNotLedgerPath(filePath);
     const resolved = resolve(filePath);
     mkdirSync(dirname(resolved), { recursive: true });
+    assertNotLedgerPath(resolved);
     const tmp = `${resolved}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const serialized = `${JSON.stringify(this.toDocument(), null, 2)}\n`;
-    writeFileSync(tmp, serialized, { mode: 0o600 });
+    const flags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    let fd: number | null = null;
     try {
+      fd = openSync(tmp, flags, 0o600);
+      writeFileSync(fd, serialized, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
       renameSync(tmp, resolved);
     } catch (error) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
       rmSync(tmp, { force: true });
       throw error;
     }

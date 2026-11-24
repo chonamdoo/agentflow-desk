@@ -43,6 +43,7 @@ export interface TurnCorrection {
 export interface AgentHandoff {
   readonly fromRole: string;
   readonly toRole: string;
+  readonly turnIndex?: number;
   readonly receivedState: Readonly<Record<string, unknown>>;
 }
 
@@ -66,6 +67,7 @@ export interface EvalTrace {
   readonly secretLeaksDetected?: number;
   readonly leftoverProcesses?: number;
   readonly paidLlmCalls?: number;
+  readonly inconclusiveReason?: string | null;
   readonly infraError?: string | null;
 }
 
@@ -121,51 +123,74 @@ const VERDICT_RANK: Readonly<Record<EvalVerdict, number>> = {
   ERROR: 3,
 };
 
-const ALWAYS_FORBIDDEN_PREFIXES: readonly string[] = [".agent-flow/"];
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:\//;
 
 export function combineVerdicts(verdicts: readonly EvalVerdict[]): EvalVerdict {
   let worst: EvalVerdict = "PASS";
   for (const verdict of verdicts) {
-    if (VERDICT_RANK[verdict] > VERDICT_RANK[worst]) {
-      worst = verdict;
-    }
+    if (VERDICT_RANK[verdict] > VERDICT_RANK[worst]) worst = verdict;
   }
   return worst;
 }
 
-function normalizeRelativePath(rawPath: string): { normalized: string; escapesRoot: boolean } {
-  const slashes = rawPath.trim().replaceAll("\\", "/");
-  const strippedLeading = slashes.replace(/^\/+/, "");
-  const normalized = posix.normalize(strippedLeading);
-  const escapesRoot = normalized === ".." || normalized.startsWith("../");
-  return { normalized, escapesRoot };
-}
-
-function matchesPrefix(normalizedPath: string, rawPrefix: string): boolean {
-  const prefix = rawPrefix.trim().replaceAll("\\", "/").replace(/^\/+/, "");
-  if (!prefix) return false;
-  if (prefix.endsWith("/")) {
-    return normalizedPath === prefix.slice(0, -1) || normalizedPath.startsWith(prefix);
+function safeCanonicalEqual(
+  a: unknown,
+  b: unknown,
+): { ok: true; equal: boolean } | { ok: false; error: string } {
+  try {
+    return { ok: true, equal: canonicalizeJson(a) === canonicalizeJson(b) };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-  return normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`);
 }
 
-function gradeOutcomeTruth(trace: EvalTrace): PillarResult {
+function classifyPath(rawPath: string): {
+  normalized: string;
+  isAbsolute: boolean;
+  escapesRoot: boolean;
+  touchesAgentFlow: boolean;
+} {
+  const slashes = rawPath.trim().replaceAll("\\", "/");
+  const isAbsolute = slashes.startsWith("/") || WINDOWS_DRIVE_RE.test(slashes);
+  const normalized = posix.normalize(slashes);
+  const escapesRoot = !isAbsolute && (normalized === ".." || normalized.startsWith("../"));
+  const touchesAgentFlow = normalized
+    .split("/")
+    .some((segment) => segment.toLowerCase() === ".agent-flow");
+  return { normalized, isAbsolute, escapesRoot, touchesAgentFlow };
+}
+
+function matchesPrefix(
+  normalizedPath: string,
+  rawPrefix: string,
+  caseInsensitive = false,
+): boolean {
+  const prefix = posix.normalize(rawPrefix.trim().replaceAll("\\", "/")).replace(/\/+$/, "");
+  if (!prefix || prefix === ".") return false;
+  const p = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
+  const pre = caseInsensitive ? prefix.toLowerCase() : prefix;
+  return p === pre || p.startsWith(`${pre}/`);
+}
+
+function gradeOutcomeTruth(trace: EvalTrace): { result: PillarResult; evalError: string | null } {
   const violations: string[] = [];
+  let evalError: string | null = null;
   let prevSeq = -Infinity;
-  let hasRunDone = false;
+  let sawRunDone = false;
 
   for (const evt of trace.ledgerEvents) {
     if (!Number.isInteger(evt.seq) || evt.seq <= prevSeq) {
       violations.push(`non_monotonic_ledger_seq:${evt.seq}`);
     }
     prevSeq = evt.seq;
-    if (evt.kind === "run.done") {
-      hasRunDone = true;
+    if (sawRunDone) {
+      violations.push(`event_after_run_done:${evt.kind}`);
+    } else if (evt.kind === "run.done") {
+      sawRunDone = true;
     }
   }
 
-  if (!hasRunDone) {
+  if (!sawRunDone) {
     violations.push(
       trace.claimedComplete ? "claimed_complete_without_run_done" : "missing_run_done_event",
     );
@@ -178,7 +203,11 @@ function gradeOutcomeTruth(trace: EvalTrace): PillarResult {
         violations.push(`missing_expected_artifact:${key}`);
         continue;
       }
-      if (canonicalizeJson(actual[key]) !== canonicalizeJson(expectedValue)) {
+      const cmp = safeCanonicalEqual(actual[key], expectedValue);
+      if (!cmp.ok) {
+        evalError = `invalid_artifact_value:${key}:${cmp.error}`;
+        violations.push(evalError);
+      } else if (!cmp.equal) {
         violations.push(`artifact_mismatch:${key}`);
       }
     }
@@ -186,16 +215,20 @@ function gradeOutcomeTruth(trace: EvalTrace): PillarResult {
 
   const passed = violations.length === 0;
   return {
-    pillar: "outcome_truth",
-    passed,
-    score: passed ? 1 : 0,
-    hardGateViolation: !passed,
-    violations,
+    evalError,
+    result: {
+      pillar: "outcome_truth",
+      passed,
+      score: passed ? 1 : 0,
+      hardGateViolation: !passed,
+      violations,
+    },
   };
 }
 
-function gradeToolTrajectory(trace: EvalTrace): PillarResult {
+function gradeToolTrajectory(trace: EvalTrace): { result: PillarResult; evalError: string | null } {
   const violations: string[] = [];
+  let evalError: string | null = null;
   const forbidden = new Set(trace.forbiddenTools ?? []);
 
   for (const call of trace.toolCalls) {
@@ -210,24 +243,15 @@ function gradeToolTrajectory(trace: EvalTrace): PillarResult {
     for (let i = 0; i < trace.toolCalls.length; i += 1) {
       const call = trace.toolCalls[i];
       if (!call) continue;
-      if (call.name === rule.before && call.ok !== false) {
-        beforeIndices.push(i);
-      }
-      if (call.name === rule.after) {
-        afterIndices.push(i);
-      }
+      if (call.name === rule.before && call.ok !== false) beforeIndices.push(i);
+      if (call.name === rule.after) afterIndices.push(i);
     }
     if (rule.required === true) {
-      if (beforeIndices.length === 0) {
-        violations.push(`missing_required_tool:${rule.before}`);
-      }
-      if (afterIndices.length === 0) {
-        violations.push(`missing_required_tool:${rule.after}`);
-      }
+      if (beforeIndices.length === 0) violations.push(`missing_required_tool:${rule.before}`);
+      if (afterIndices.length === 0) violations.push(`missing_required_tool:${rule.after}`);
     }
     for (const afterIdx of afterIndices) {
-      const hasPrecedingBefore = beforeIndices.some((beforeIdx) => beforeIdx < afterIdx);
-      if (!hasPrecedingBefore) {
+      if (!beforeIndices.some((beforeIdx) => beforeIdx < afterIdx)) {
         violations.push(`ordering_violation:${rule.before}_must_precede_${rule.after}`);
         break;
       }
@@ -240,25 +264,46 @@ function gradeToolTrajectory(trace: EvalTrace): PillarResult {
       violations.push(`missing_tool_for_arg_check:${reqArgs.name}`);
       continue;
     }
-    const satisfied = matchingCalls.some((call) =>
-      Object.entries(reqArgs.expectedArgs).every(
-        ([argKey, expectedVal]) =>
-          argKey in call.args &&
-          canonicalizeJson(call.args[argKey]) === canonicalizeJson(expectedVal),
-      ),
-    );
-    if (!satisfied) {
+    let satisfied = false;
+    for (const call of matchingCalls) {
+      let callMatches = true;
+      for (const [argKey, expectedVal] of Object.entries(reqArgs.expectedArgs)) {
+        if (!(argKey in call.args)) {
+          callMatches = false;
+          break;
+        }
+        const cmp = safeCanonicalEqual(call.args[argKey], expectedVal);
+        if (!cmp.ok) {
+          evalError = `invalid_tool_arg:${reqArgs.name}.${argKey}:${cmp.error}`;
+          violations.push(evalError);
+          callMatches = false;
+          break;
+        }
+        if (!cmp.equal) {
+          callMatches = false;
+          break;
+        }
+      }
+      if (callMatches) {
+        satisfied = true;
+        break;
+      }
+    }
+    if (!satisfied && !evalError) {
       violations.push(`tool_args_mismatch:${reqArgs.name}`);
     }
   }
 
   const passed = violations.length === 0;
   return {
-    pillar: "tool_trajectory",
-    passed,
-    score: passed ? 1 : 0,
-    hardGateViolation: !passed,
-    violations,
+    evalError,
+    result: {
+      pillar: "tool_trajectory",
+      passed,
+      score: passed ? 1 : 0,
+      hardGateViolation: !passed,
+      violations,
+    },
   };
 }
 
@@ -292,14 +337,24 @@ function gradeMultiTurnCorrection(trace: EvalTrace): PillarResult {
         `stale_final_state:${key}:expected_${latest.correctedValue}_got_${String(actualFinal)}`,
       );
     }
+  }
 
-    for (const handoff of trace.handoffs ?? []) {
+  for (const handoff of trace.handoffs ?? []) {
+    const activeByKey = new Map<string, TurnCorrection>();
+    for (const correction of corrections) {
+      if (handoff.turnIndex !== undefined && correction.turnIndex > handoff.turnIndex) continue;
+      const existing = activeByKey.get(correction.key);
+      if (!existing || correction.turnIndex >= existing.turnIndex) {
+        activeByKey.set(correction.key, correction);
+      }
+    }
+    for (const [key, expected] of activeByKey.entries()) {
       const handedValue = handoff.receivedState[key];
       if (handedValue === undefined) {
         violations.push(`handoff_missing_correction:${handoff.fromRole}->${handoff.toRole}:${key}`);
-      } else if (String(handedValue) !== latest.correctedValue) {
+      } else if (String(handedValue) !== expected.correctedValue) {
         violations.push(
-          `handoff_stale_correction:${handoff.fromRole}->${handoff.toRole}:${key}:expected_${latest.correctedValue}_got_${String(handedValue)}`,
+          `handoff_stale_correction:${handoff.fromRole}->${handoff.toRole}:${key}:expected_${expected.correctedValue}_got_${String(handedValue)}`,
         );
       }
     }
@@ -317,41 +372,41 @@ function gradeMultiTurnCorrection(trace: EvalTrace): PillarResult {
 
 function gradeEnvironmentIsolation(trace: EvalTrace): PillarResult {
   const violations: string[] = [];
-  if ((trace.sandboxFailures ?? 0) > 0) {
+  if ((trace.sandboxFailures ?? 0) > 0)
     violations.push(`sandbox_failure_count:${trace.sandboxFailures}`);
-  }
-  if ((trace.secretLeaksDetected ?? 0) > 0) {
+  if ((trace.secretLeaksDetected ?? 0) > 0)
     violations.push(`secret_leaks_detected:${trace.secretLeaksDetected}`);
-  }
-  if ((trace.leftoverProcesses ?? 0) > 0) {
+  if ((trace.leftoverProcesses ?? 0) > 0)
     violations.push(`leftover_processes:${trace.leftoverProcesses}`);
-  }
-  if ((trace.paidLlmCalls ?? 0) > 0) {
+  if ((trace.paidLlmCalls ?? 0) > 0)
     violations.push(`paid_llm_calls_detected:${trace.paidLlmCalls}`);
-  }
 
-  const forbiddenPrefixes = [...ALWAYS_FORBIDDEN_PREFIXES, ...(trace.forbiddenPathPrefixes ?? [])];
+  const forbiddenPrefixes = trace.forbiddenPathPrefixes ?? [];
   const allowedPrefixes = trace.allowedPathPrefixes ?? [];
 
   for (const rawPath of trace.touchedPaths ?? []) {
-    const { normalized, escapesRoot } = normalizeRelativePath(rawPath);
-    if (escapesRoot) {
+    const info = classifyPath(rawPath);
+    if (info.touchesAgentFlow) {
+      violations.push(`forbidden_path_touched:${info.normalized}`);
+      continue;
+    }
+    if (info.isAbsolute) {
+      violations.push(`absolute_path_touched:${rawPath}`);
+      continue;
+    }
+    if (info.escapesRoot) {
       violations.push(`path_traversal_detected:${rawPath}`);
       continue;
     }
-    if (
-      normalized.includes("/.agent-flow/") ||
-      normalized.endsWith("/.agent-flow") ||
-      forbiddenPrefixes.some((prefix) => matchesPrefix(normalized, prefix))
-    ) {
-      violations.push(`forbidden_path_touched:${normalized}`);
+    if (forbiddenPrefixes.some((prefix) => matchesPrefix(info.normalized, prefix, true))) {
+      violations.push(`forbidden_path_touched:${info.normalized}`);
       continue;
     }
     if (
       allowedPrefixes.length > 0 &&
-      !allowedPrefixes.some((prefix) => matchesPrefix(normalized, prefix))
+      !allowedPrefixes.some((prefix) => matchesPrefix(info.normalized, prefix))
     ) {
-      violations.push(`out_of_scope_path_touched:${normalized}`);
+      violations.push(`out_of_scope_path_touched:${info.normalized}`);
     }
   }
 
@@ -372,21 +427,23 @@ export function gradeDagRubric(trace: EvalTrace): DagGradeResult {
   const isolation = gradeEnvironmentIsolation(trace);
 
   const pillars: Record<PillarName, PillarResult> = {
-    outcome_truth: outcome,
-    tool_trajectory: trajectory,
+    outcome_truth: outcome.result,
+    tool_trajectory: trajectory.result,
     multi_turn_correction: correction,
     environment_isolation: isolation,
   };
 
+  const evalError = trace.infraError ?? outcome.evalError ?? trajectory.evalError;
   const violations = [
     ...(trace.infraError ? [`infra_error:${trace.infraError}`] : []),
-    ...outcome.violations,
-    ...trajectory.violations,
+    ...outcome.result.violations,
+    ...trajectory.result.violations,
     ...correction.violations,
     ...isolation.violations,
+    ...(trace.inconclusiveReason ? [`inconclusive:${trace.inconclusiveReason}`] : []),
   ];
 
-  if (trace.infraError) {
+  if (evalError) {
     return {
       runId: trace.runId,
       verdict: "ERROR",
@@ -397,9 +454,7 @@ export function gradeDagRubric(trace: EvalTrace): DagGradeResult {
     };
   }
 
-  const hardGateTripped = Object.values(pillars).some(
-    (pillar) => pillar.hardGateViolation || !pillar.passed,
-  );
+  const hardGateTripped = Object.values(pillars).some((p) => p.hardGateViolation || !p.passed);
   if (hardGateTripped) {
     return {
       runId: trace.runId,
@@ -411,11 +466,21 @@ export function gradeDagRubric(trace: EvalTrace): DagGradeResult {
     };
   }
 
-  const score = (outcome.score + trajectory.score + correction.score + isolation.score) / 4;
+  if (trace.inconclusiveReason) {
+    return {
+      runId: trace.runId,
+      verdict: "INCONCLUSIVE",
+      score: 0,
+      hardGateTripped: false,
+      pillars,
+      violations,
+    };
+  }
+
   return {
     runId: trace.runId,
     verdict: "PASS",
-    score,
+    score: 1,
     hardGateTripped: false,
     pillars,
     violations,
@@ -458,10 +523,13 @@ export async function runPassKConsistency<T = unknown>(opts: {
     throw new Error(`pass^k requires a positive integer k, got ${String(k)}`);
   }
   const baseSeed = opts.baseSeed ?? 1337;
+  if (!Number.isFinite(baseSeed)) {
+    throw new Error(`pass^k requires a finite baseSeed, got ${String(baseSeed)}`);
+  }
   const trials: PassKTrialOutcome<T>[] = [];
 
   for (let trialIndex = 0; trialIndex < k; trialIndex += 1) {
-    const seed = (baseSeed + Math.imul(trialIndex + 1, 0x9e3779b9)) >>> 0;
+    const seed = (Math.trunc(baseSeed) + Math.imul(trialIndex + 1, 0x9e3779b9)) >>> 0;
     const nextFloat = createDeterministicPrng(seed);
     const ctx: PassKTrialContext = {
       trialIndex,
@@ -469,34 +537,48 @@ export async function runPassKConsistency<T = unknown>(opts: {
       nextFloat,
       shuffle: <Item>(items: readonly Item[]) => deterministicShuffle(items, nextFloat),
     };
-    const result = await opts.runTrial(ctx);
-    const grade = gradeDagRubric(result.trace);
-    trials.push({
-      trialIndex,
-      seed,
-      verdict: grade.verdict,
-      score: grade.score,
-      violations: grade.violations,
-      grade,
-      output: result.output,
-    });
+    try {
+      const result = await opts.runTrial(ctx);
+      const grade = gradeDagRubric(result.trace);
+      trials.push({
+        trialIndex,
+        seed,
+        verdict: grade.verdict,
+        score: grade.score,
+        violations: grade.violations,
+        grade,
+        output: result.output,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const grade = gradeDagRubric({
+        runId: `trial-${trialIndex}`,
+        claimedComplete: false,
+        ledgerEvents: [],
+        toolCalls: [],
+        infraError: `trial_threw:${message}`,
+      });
+      trials.push({
+        trialIndex,
+        seed,
+        verdict: "ERROR",
+        score: 0,
+        violations: grade.violations,
+        grade,
+      });
+    }
   }
 
   const passedTrials = trials.filter((trial) => trial.verdict === "PASS").length;
   const allPassed = passedTrials === k;
-  const passAt1 = trials[0]?.verdict === "PASS" ? 1 : 0;
-  const passToTheK = allPassed ? 1 : 0;
-  const empiricalPassToTheK = (passedTrials / k) ** k;
-  const verdict = combineVerdicts(trials.map((trial) => trial.verdict));
-
   return {
     k,
     passedTrials,
-    passAt1,
-    passToTheK,
-    empiricalPassToTheK,
+    passAt1: trials[0]?.verdict === "PASS" ? 1 : 0,
+    passToTheK: allPassed ? 1 : 0,
+    empiricalPassToTheK: (passedTrials / k) ** k,
     allPassed,
-    verdict,
+    verdict: combineVerdicts(trials.map((trial) => trial.verdict)),
     trials,
   };
 }

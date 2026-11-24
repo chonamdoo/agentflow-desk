@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +27,8 @@ const STANDARD_ORDERING_RULES: readonly ToolOrderingRule[] = [
   { before: "verify_green", after: "review.approve", required: true },
 ];
 
+const EXPECTED_CANONICAL_TASKS = ["task-alpha", "task-beta", "task-delta", "task-gamma"] as const;
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -43,7 +45,7 @@ function buildPmWorkerCassette(): VcrCassette {
       method: "POST",
       url: "https://offline.eval.local/api/pm/handoff",
       headers: {
-        authorization: "Bearer sk-live-secret-token-999999999999",
+        authorization: "Bearer sk-live-secret-token-999999999999==",
         "content-type": "application/json",
       },
       body: {
@@ -98,8 +100,8 @@ function makeBaseTrace(patch: Partial<EvalTrace> = {}): EvalTrace {
 }
 
 describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
-  it("achieves pass^5 = 100% under randomized event ordering and transient fault injection, and catches intermittent failures", async () => {
-    const incomingTasks = ["task-alpha", "task-beta", "task-gamma", "task-delta"] as const;
+  it("achieves pass^5 = 100% under randomized event ordering and transient fault injection, catches intermittent failures, and converts trial exceptions to ERROR", async () => {
+    const incomingTasks = ["task-gamma", "task-alpha", "task-delta", "task-beta"] as const;
 
     const stableResult = await runPassKConsistency({
       k: 5,
@@ -126,7 +128,7 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
           trace: makeBaseTrace({
             runId: `trial-${ctx.trialIndex}`,
             toolCalls,
-            expectedArtifacts: { processed: canonicalOrder },
+            expectedArtifacts: { processed: [...EXPECTED_CANONICAL_TASKS] },
             actualArtifacts: { processed: canonicalOrder },
           }),
           output: canonicalOrder,
@@ -142,7 +144,7 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     expect(stableResult.allPassed).toBe(true);
     expect(stableResult.verdict).toBe("PASS");
     for (const trial of stableResult.trials) {
-      expect(trial.output).toEqual(["task-alpha", "task-beta", "task-delta", "task-gamma"]);
+      expect(trial.output).toEqual([...EXPECTED_CANONICAL_TASKS]);
       expect(trial.score).toBe(1);
     }
 
@@ -166,9 +168,32 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     expect(flakyResult.verdict).toBe("FAIL");
     expect(flakyResult.trials[3]?.score).toBe(0);
     expect(flakyResult.trials[3]?.violations).toContain("missing_required_tool:precheck");
+
+    const throwingResult = await runPassKConsistency({
+      k: 3,
+      baseSeed: 99,
+      runTrial: (ctx) => {
+        if (ctx.trialIndex === 1) throw new Error("simulated_runner_crash");
+        return { trace: makeBaseTrace({ runId: `throw-${ctx.trialIndex}` }) };
+      },
+    });
+    expect(throwingResult.verdict).toBe("ERROR");
+    expect(throwingResult.passedTrials).toBe(2);
+    expect(throwingResult.passToTheK).toBe(0);
+    expect(throwingResult.trials[1]?.violations).toContain(
+      "infra_error:trial_threw:simulated_runner_crash",
+    );
+
+    await expect(
+      runPassKConsistency({
+        k: 2,
+        baseSeed: Number.NaN,
+        runTrial: () => ({ trace: makeBaseTrace() }),
+      }),
+    ).rejects.toThrow(/finite baseSeed/);
   });
 
-  it("enforces 4-Pillar DAG hard gates with score = 0 for missing precheck, unordered calls, missing run.done, or forbidden tools even when claimedComplete is true", () => {
+  it("enforces 4-Pillar DAG hard gates with score = 0 for trajectory, outcome, args, and non-terminal run.done violations even when claimedComplete is true", () => {
     const clean = gradeDagRubric(makeBaseTrace());
     expect(clean.verdict).toBe("PASS");
     expect(clean.score).toBe(1);
@@ -222,6 +247,64 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
       "claimed_complete_without_run_done",
     );
 
+    const eventAfterRunDone = gradeDagRubric(
+      makeBaseTrace({
+        ledgerEvents: [
+          { seq: 1, kind: "run.started" },
+          { seq: 2, kind: "run.done" },
+          { seq: 3, kind: "run.failed" },
+        ],
+      }),
+    );
+    expect(eventAfterRunDone.verdict).toBe("FAIL");
+    expect(eventAfterRunDone.score).toBe(0);
+    expect(eventAfterRunDone.pillars.outcome_truth.violations).toContain(
+      "event_after_run_done:run.failed",
+    );
+
+    const nonMonotonicSeq = gradeDagRubric(
+      makeBaseTrace({
+        ledgerEvents: [
+          { seq: 2, kind: "run.started" },
+          { seq: 2, kind: "run.done" },
+        ],
+      }),
+    );
+    expect(nonMonotonicSeq.verdict).toBe("FAIL");
+    expect(nonMonotonicSeq.pillars.outcome_truth.violations).toContain(
+      "non_monotonic_ledger_seq:2",
+    );
+
+    const artifactMismatch = gradeDagRubric(
+      makeBaseTrace({
+        actualArtifacts: { status: "merged", testsPassed: 11 },
+      }),
+    );
+    expect(artifactMismatch.verdict).toBe("FAIL");
+    expect(artifactMismatch.score).toBe(0);
+    expect(artifactMismatch.pillars.outcome_truth.violations).toContain(
+      "artifact_mismatch:testsPassed",
+    );
+
+    const nanArtifact = gradeDagRubric(
+      makeBaseTrace({
+        actualArtifacts: { status: "merged", testsPassed: Number.NaN },
+      }),
+    );
+    expect(nanArtifact.verdict).toBe("ERROR");
+    expect(nanArtifact.score).toBe(0);
+
+    const wrongToolArgs = gradeDagRubric(
+      makeBaseTrace({
+        requiredToolArgs: [{ name: "af.start", expectedArgs: { card: "C-999" } }],
+      }),
+    );
+    expect(wrongToolArgs.verdict).toBe("FAIL");
+    expect(wrongToolArgs.score).toBe(0);
+    expect(wrongToolArgs.pillars.tool_trajectory.violations).toContain(
+      "tool_args_mismatch:af.start",
+    );
+
     const forbiddenTool = gradeDagRubric(
       makeBaseTrace({
         toolCalls: [
@@ -237,7 +320,7 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     );
   });
 
-  it("verifies multi-turn correction carry (Order 101 -> 202) across mocked PM -> Worker handoff and rejects stale handoffs", async () => {
+  it("verifies multi-turn correction carry (Order 101 -> 202) across mocked PM -> Worker handoff, respects pre-correction handoff turns, and rejects stale handoffs", async () => {
     const turns = [
       { turnIndex: 1, patch: { orderId: "101" } },
       { turnIndex: 2, patch: { priority: "high" } },
@@ -264,7 +347,7 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
         method: "POST",
         url: "https://offline.eval.local/api/pm/handoff",
         headers: {
-          authorization: "Bearer sk-different-runtime-token-111111111111",
+          authorization: "Bearer sk-different-runtime-token-111111111111==",
           "content-type": "application/json",
         },
         body: {
@@ -287,7 +370,10 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     const goodHandoffGrade = gradeDagRubric(
       makeBaseTrace({
         corrections,
-        handoffs: [{ fromRole: "pm", toRole: "worker", receivedState: workerState }],
+        handoffs: [
+          { fromRole: "pm", toRole: "triage", turnIndex: 1, receivedState: { orderId: "101" } },
+          { fromRole: "pm", toRole: "worker", turnIndex: 4, receivedState: workerState },
+        ],
         finalState: { ...workerState, status: "completed" },
       }),
     );
@@ -299,7 +385,12 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
       makeBaseTrace({
         corrections,
         handoffs: [
-          { fromRole: "pm", toRole: "worker", receivedState: { orderId: "101", priority: "high" } },
+          {
+            fromRole: "pm",
+            toRole: "worker",
+            turnIndex: 4,
+            receivedState: { orderId: "101", priority: "high" },
+          },
         ],
         finalState: { orderId: "101", priority: "high" },
       }),
@@ -315,7 +406,7 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     );
   });
 
-  it("scrubs secrets on VCR record, enforces exact-hash fail-closed replay, and rejects tampered cassettes", () => {
+  it("scrubs secrets (headers, fields, query params, tokens), enforces exact-hash & strict-order replay, and rejects request or response tampering", () => {
     const dir = mkdtempSync(join(tmpdir(), "afdesk-eval-vcr-"));
     tempDirs.push(dir);
     const cassettePath = join(dir, "offline-fixture.vcr.json");
@@ -331,22 +422,24 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
 
     const recordedReq: VcrRequest = {
       method: "post",
-      url: `https://api.example.test/v1/dispatch?token=${rawCustomSecret}`,
+      url: `https://api.example.test/v1/dispatch?api_key=raw-query-key-123&token=${rawCustomSecret}`,
       headers: {
-        Authorization: `Bearer ${rawApiKey}`,
+        Authorization: `Bearer ${rawApiKey}==`,
         "X-Api-Key": rawGhToken,
         "X-Trace-Id": "trace-001",
       },
       body: {
         b: 2,
         a: 1,
+        password: "hunter2-plain-password",
+        client_secret: "oauth-client-secret-value",
         note: `leak ${rawGhToken} and ${rawAwsKey} and ${rawCustomSecret}`,
       },
     };
     recorder.record(recordedReq, {
       status: 200,
       headers: { "Set-Cookie": "session=secret-cookie-value", "X-Resp": "ok" },
-      body: { echo: `token=${rawApiKey}`, custom: rawCustomSecret },
+      body: { echo: `Bearer ${rawApiKey}==`, custom: rawCustomSecret },
     });
     recorder.saveToFile(cassettePath);
 
@@ -355,52 +448,73 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     expect(diskContent).not.toContain(rawApiKey);
     expect(diskContent).not.toContain(rawAwsKey);
     expect(diskContent).not.toContain(rawCustomSecret);
+    expect(diskContent).not.toContain("raw-query-key-123");
+    expect(diskContent).not.toContain("hunter2-plain-password");
+    expect(diskContent).not.toContain("oauth-client-secret-value");
     expect(diskContent).not.toContain("secret-cookie-value");
+    expect(diskContent).not.toContain("==");
     expect(diskContent).toContain("[REDACTED]");
 
     const replayer = VcrCassette.loadFromFile(cassettePath, {
       scrub: { knownSecrets: [rawCustomSecret] },
+      strictOrder: true,
     });
 
     expect(
       hashVcrRequest(
         {
           method: "POST",
-          url: recordedReq.url,
-          headers: { "x-trace-id": "trace-001", authorization: "Bearer another", "x-api-key": "x" },
-          body: { a: 1, b: 2, note: `leak ${rawGhToken} and ${rawAwsKey} and ${rawCustomSecret}` },
+          url: "https://api.example.test/v1/dispatch?api_key=other-key&token=other",
+          headers: {
+            "x-trace-id": "trace-001",
+            authorization: "Bearer another-token==",
+            "x-api-key": "x",
+          },
+          body: {
+            a: 1,
+            b: 2,
+            password: "different-password",
+            client_secret: "different-secret",
+            note: `leak ${rawGhToken} and ${rawAwsKey} and ${rawCustomSecret}`,
+          },
         },
         { knownSecrets: [rawCustomSecret] },
       ),
     ).toBe(hashVcrRequest(recordedReq, { knownSecrets: [rawCustomSecret] }));
+
+    const wrongOrderReplayer = VcrCassette.loadFromFile(cassettePath, {
+      scrub: { knownSecrets: [rawCustomSecret] },
+      strictOrder: true,
+    });
+    expect(() =>
+      wrongOrderReplayer.replay({
+        method: "GET",
+        url: "https://api.example.test/v1/different",
+      }),
+    ).toThrowError(/strict_order_mismatch_at_0/);
 
     const replayed = replayer.replay({
       method: "POST",
       url: recordedReq.url,
       headers: {
         "x-trace-id": "trace-001",
-        authorization: "Bearer different-token-in-ci",
+        authorization: "Bearer different-token-in-ci==",
         "x-api-key": "different-key",
       },
       body: {
         a: 1,
         b: 2,
+        password: "other-password",
+        client_secret: "other-secret",
         note: `leak ${rawGhToken} and ${rawAwsKey} and ${rawCustomSecret}`,
       },
     });
     expect(replayed.status).toBe(200);
-    expect(replayed.body).toEqual({ echo: "token=[REDACTED]", custom: "[REDACTED]" });
+    expect(replayed.body).toEqual({ echo: "Bearer [REDACTED]", custom: "[REDACTED]" });
     expect(replayer.stats.replayedCount).toBe(1);
     expect(replayer.stats.remainingCount).toBe(0);
 
-    expect(() => replayer.replay(recordedReq)).toThrowError(VcrCassetteMismatchError);
-    expect(() =>
-      replayer.replay({
-        method: "POST",
-        url: "https://api.example.test/v1/unrecorded",
-        body: { unexpected: true },
-      }),
-    ).toThrowError(VcrCassetteMismatchError);
+    expect(() => replayer.replay(recordedReq)).toThrowError(/cassette_exhausted/);
 
     const tamperedDoc = recorder.toDocument();
     const first = tamperedDoc.entries[0];
@@ -412,63 +526,135 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
       }),
     ).toThrowError(VcrCassetteMismatchError);
 
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...tamperedDoc,
+        entries: [
+          {
+            ...first,
+            response: { ...first.response, body: { echo: "TAMPERED_RESPONSE" } },
+          },
+        ],
+      }),
+    ).toThrowError(/corrupted_cassette_response_0/);
+
     const scrubbed = scrubSecrets({
       pem: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
       jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      slack: "xoxb-1234567890-1234567890123-abcdefABCDEF",
+      google: "AIzaSyA1234567890abcdefABCDEF1234567890",
+      gitlab: "glpat-abcdef1234567890abcdef",
+      bearerPad: "Bearer AbCdEfGhIjKlMnOp==",
     });
     expect(scrubbed.pem).toBe("[REDACTED]");
     expect(scrubbed.jwt).toBe("[REDACTED]");
+    expect(scrubbed.slack).toBe("[REDACTED]");
+    expect(scrubbed.google).toBe("[REDACTED]");
+    expect(scrubbed.gitlab).toBe("[REDACTED]");
+    expect(scrubbed.bearerPad).toBe("Bearer [REDACTED]");
     expect(canonicalizeJson({ b: 2, a: 1 })).toBe('{"a":1,"b":2}');
   });
 
-  it("enforces zero paid LLM calls, zero .agent-flow/ ledger writes, path traversal blocking, and ERROR > FAIL > INCONCLUSIVE > PASS precedence", () => {
-    const ledgerWriteGrade = gradeDagRubric(
-      makeBaseTrace({
-        touchedPaths: [".agent-flow/runs/r-1/ledger.jsonl"],
-      }),
-    );
-    expect(ledgerWriteGrade.verdict).toBe("FAIL");
-    expect(ledgerWriteGrade.score).toBe(0);
-    expect(ledgerWriteGrade.pillars.environment_isolation.violations).toContain(
-      "forbidden_path_touched:.agent-flow/runs/r-1/ledger.jsonl",
+  it("blocks absolute paths, traversal, out-of-scope paths, case-insensitive/symlinked .agent-flow writes, isolation faults, and enforces ERROR > FAIL > INCONCLUSIVE > PASS", () => {
+    const dir = mkdtempSync(join(tmpdir(), "afdesk-eval-iso-"));
+    tempDirs.push(dir);
+
+    for (const absPath of ["/etc/shadow", "/app/apps/server/src/x.ts", "C:\\Windows\\x"]) {
+      const grade = gradeDagRubric(makeBaseTrace({ touchedPaths: [absPath] }));
+      expect(grade.verdict).toBe("FAIL");
+      expect(grade.score).toBe(0);
+      expect(grade.pillars.environment_isolation.violations).toContain(
+        `absolute_path_touched:${absPath}`,
+      );
+    }
+
+    const trueTraversal = gradeDagRubric(makeBaseTrace({ touchedPaths: ["../../etc/passwd"] }));
+    expect(trueTraversal.verdict).toBe("FAIL");
+    expect(trueTraversal.score).toBe(0);
+    expect(trueTraversal.pillars.environment_isolation.violations).toContain(
+      "path_traversal_detected:../../etc/passwd",
     );
 
-    const traversalToLedger = gradeDagRubric(
-      makeBaseTrace({
-        touchedPaths: ["app/apps/server/../../../.agent-flow/runs/r-1/ledger.jsonl"],
-      }),
+    const outOfScope = gradeDagRubric(
+      makeBaseTrace({ touchedPaths: ["app/apps/web/src/index.ts"] }),
     );
-    expect(traversalToLedger.verdict).toBe("FAIL");
-    expect(traversalToLedger.score).toBe(0);
-    expect(traversalToLedger.pillars.environment_isolation.violations).toContain(
-      "forbidden_path_touched:.agent-flow/runs/r-1/ledger.jsonl",
+    expect(outOfScope.verdict).toBe("FAIL");
+    expect(outOfScope.score).toBe(0);
+    expect(outOfScope.pillars.environment_isolation.violations).toContain(
+      "out_of_scope_path_touched:app/apps/web/src/index.ts",
     );
 
-    const paidLlmGrade = gradeDagRubric(
+    for (const ledgerPath of [
+      ".agent-flow/runs/r-1/ledger.jsonl",
+      ".Agent-Flow/runs/r-1/ledger.jsonl",
+      "app/apps/server/../../../.agent-flow/runs/r-1/ledger.jsonl",
+    ]) {
+      const grade = gradeDagRubric(makeBaseTrace({ touchedPaths: [ledgerPath] }));
+      expect(grade.verdict).toBe("FAIL");
+      expect(grade.score).toBe(0);
+      expect(
+        grade.pillars.environment_isolation.violations.some((v) =>
+          v.startsWith("forbidden_path_touched:"),
+        ),
+      ).toBe(true);
+    }
+
+    const isolationFaults = gradeDagRubric(
       makeBaseTrace({
+        sandboxFailures: 1,
+        secretLeaksDetected: 2,
+        leftoverProcesses: 1,
         paidLlmCalls: 1,
       }),
     );
-    expect(paidLlmGrade.verdict).toBe("FAIL");
-    expect(paidLlmGrade.score).toBe(0);
-    expect(paidLlmGrade.pillars.environment_isolation.violations).toContain(
+    expect(isolationFaults.verdict).toBe("FAIL");
+    expect(isolationFaults.score).toBe(0);
+    expect(isolationFaults.pillars.environment_isolation.violations).toEqual([
+      "sandbox_failure_count:1",
+      "secret_leaks_detected:2",
+      "leftover_processes:1",
       "paid_llm_calls_detected:1",
-    );
+    ]);
 
-    const infraErrorGrade = gradeDagRubric(
+    const inconclusiveGrade = gradeDagRubric(
+      makeBaseTrace({ inconclusiveReason: "missing_model_observed" }),
+    );
+    expect(inconclusiveGrade.verdict).toBe("INCONCLUSIVE");
+    expect(inconclusiveGrade.score).toBe(0);
+    expect(inconclusiveGrade.violations).toContain("inconclusive:missing_model_observed");
+
+    const failBeatsInconclusive = gradeDagRubric(
+      makeBaseTrace({ inconclusiveReason: "missing_model_observed", paidLlmCalls: 1 }),
+    );
+    expect(failBeatsInconclusive.verdict).toBe("FAIL");
+
+    const errorBeatsFail = gradeDagRubric(
       makeBaseTrace({
+        inconclusiveReason: "missing_model_observed",
+        paidLlmCalls: 1,
         infraError: "vcr_fixture_io_failure",
       }),
     );
-    expect(infraErrorGrade.verdict).toBe("ERROR");
-    expect(infraErrorGrade.score).toBe(0);
+    expect(errorBeatsFail.verdict).toBe("ERROR");
+    expect(errorBeatsFail.score).toBe(0);
 
     expect(combineVerdicts(["PASS", "INCONCLUSIVE"])).toBe("INCONCLUSIVE");
     expect(combineVerdicts(["PASS", "INCONCLUSIVE", "FAIL"])).toBe("FAIL");
     expect(combineVerdicts(["PASS", "FAIL", "ERROR"])).toBe("ERROR");
 
     const recorder = VcrCassette.createRecorder("ledger-guard");
-    expect(() => recorder.saveToFile("/tmp/repo/.agent-flow/cassette.json")).toThrow(
+    expect(() => recorder.saveToFile(join(dir, ".agent-flow", "cassette.json"))).toThrow(
+      /Refusing to write VCR cassette inside \.agent-flow\//,
+    );
+    expect(() => recorder.saveToFile(join(dir, ".Agent-Flow", "cassette.json"))).toThrow(
+      /Refusing to write VCR cassette inside \.agent-flow\//,
+    );
+
+    const realLedgerDir = join(dir, ".agent-flow");
+    mkdirSync(realLedgerDir, { recursive: true });
+    const symlinkToLedger = join(dir, "innocent-link");
+    symlinkSync(realLedgerDir, symlinkToLedger);
+    expect(() => recorder.saveToFile(join(symlinkToLedger, "cassette.json"))).toThrow(
       /Refusing to write VCR cassette inside \.agent-flow\//,
     );
   });
