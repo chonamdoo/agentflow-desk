@@ -1,15 +1,7 @@
+import { ActionDescriptorSchema, type Decision, type GuardMode } from "@codeden/contracts/bots";
 import { describe, expect, it } from "vitest";
-import {
-  ActionDescriptorSchema,
-  type Decision,
-  type GuardMode,
-} from "../../../../../packages/contracts/src/bots";
-import {
-  classifyAction,
-  decide,
-  HIGH_RISK_APPROVAL_TTL_SEC,
-  type PolicyFaults,
-} from "./policy-engine";
+import { type BotVitestFaults, withBotTestFaults } from "../core/vitest-fault-harness";
+import { classifyAction, decide, HIGH_RISK_APPROVAL_TTL_SEC } from "./policy-engine";
 import {
   ALL_ACTION_CLASSES,
   ALL_LEVELS,
@@ -187,68 +179,79 @@ describe("P4-1 policy.property & adversarial bypass regressions", () => {
     });
   });
 
-  it("guard-off probes: disabling each policy mechanism provably breaks its invariant", () => {
-    const assertTaintInvariant = (faults?: PolicyFaults) => {
-      const snap = makeSnapshot({
-        autonomyLevel: 3,
-        guards: [
-          {
-            botId: "bot_primary",
-            guard: "send:email",
-            mode: "daily_allowance",
-            dailyCap: 5,
-            perActionCapMinor: null,
-            tz: "UTC",
-          },
-        ],
-        guardRemainingByKey: { "send:email": 5 },
-      });
-      const res = decide(makeAction("send", { taint: true }), snap, faults);
-      if (res.kind !== "ask") throw new Error(`taint invariant violated: ${res.kind}`);
+  it("guard-off probes: VITEST-scoped faults provably break each policy mechanism", () => {
+    const runWithOptionalFault = (faults: BotVitestFaults | undefined, fn: () => void) => {
+      if (faults) {
+        withBotTestFaults(faults, fn);
+      } else {
+        fn();
+      }
     };
+
+    const assertTaintInvariant = (faults?: BotVitestFaults) =>
+      runWithOptionalFault(faults, () => {
+        const snap = makeSnapshot({
+          autonomyLevel: 3,
+          guards: [
+            {
+              botId: "bot_primary",
+              guard: "send:email",
+              mode: "daily_allowance",
+              dailyCap: 5,
+              perActionCapMinor: null,
+              tz: "UTC",
+            },
+          ],
+          guardRemainingByKey: { "send:email": 5 },
+        });
+        const res = decide(makeAction("send", { taint: true }), snap);
+        if (res.kind !== "ask") throw new Error(`taint invariant violated: ${res.kind}`);
+      });
     expect(() => assertTaintInvariant()).not.toThrow();
     expect(() => assertTaintInvariant({ disableTaintCeiling: true })).toThrow(
       /taint invariant violated/,
     );
 
-    const assertScopeInvariant = (faults?: PolicyFaults) => {
-      const snap = makeSnapshot({
-        autonomyLevel: 2,
-        capabilities: [
-          {
-            botId: "bot_primary",
-            capability: "fs.write",
-            scopeJson: JSON.stringify({ glob: WORKSPACE_REPORTS_GLOB }),
-          },
-        ],
+    const assertScopeInvariant = (faults?: BotVitestFaults) =>
+      runWithOptionalFault(faults, () => {
+        const snap = makeSnapshot({
+          autonomyLevel: 2,
+          capabilities: [
+            {
+              botId: "bot_primary",
+              capability: "fs.write",
+              scopeJson: JSON.stringify({ glob: WORKSPACE_REPORTS_GLOB }),
+            },
+          ],
+        });
+        const res = decide(
+          makeAction("write_scoped", { target: { kind: "path", value: "workspace/other/x.md" } }),
+          snap,
+        );
+        if (res.kind !== "ask") throw new Error(`scope invariant violated: ${res.kind}`);
       });
-      const res = decide(
-        makeAction("write_scoped", { target: { kind: "path", value: "workspace/other/x.md" } }),
-        snap,
-        faults,
-      );
-      if (res.kind !== "ask") throw new Error(`scope invariant violated: ${res.kind}`);
-    };
     expect(() => assertScopeInvariant()).not.toThrow();
     expect(() => assertScopeInvariant({ disableScopeCheck: true })).toThrow(
       /scope invariant violated/,
     );
 
-    const assertEpochInvariant = (faults?: PolicyFaults) => {
-      const snap = makeSnapshot({ autonomyLevel: 3, policyEpoch: 2 });
-      const res = decide(makeAction("read_local", { policyEpoch: 1 }), snap, faults);
-      if (res.kind !== "deny") throw new Error(`epoch invariant violated: ${res.kind}`);
-    };
+    const assertEpochInvariant = (faults?: BotVitestFaults) =>
+      runWithOptionalFault(faults, () => {
+        const snap = makeSnapshot({ autonomyLevel: 3, policyEpoch: 2 });
+        const res = decide(makeAction("read_local", { policyEpoch: 1 }), snap);
+        if (res.kind !== "deny") throw new Error(`epoch invariant violated: ${res.kind}`);
+      });
     expect(() => assertEpochInvariant()).not.toThrow();
     expect(() => assertEpochInvariant({ disableEpochCheck: true })).toThrow(
       /epoch invariant violated/,
     );
 
-    const assertEstopInvariant = (faults?: PolicyFaults) => {
-      const snap = makeSnapshot({ autonomyLevel: 3, estop: true });
-      const res = decide(makeAction("read_local"), snap, faults);
-      if (res.kind !== "deny") throw new Error(`estop invariant violated: ${res.kind}`);
-    };
+    const assertEstopInvariant = (faults?: BotVitestFaults) =>
+      runWithOptionalFault(faults, () => {
+        const snap = makeSnapshot({ autonomyLevel: 3, estop: true });
+        const res = decide(makeAction("read_local"), snap);
+        if (res.kind !== "deny") throw new Error(`estop invariant violated: ${res.kind}`);
+      });
     expect(() => assertEstopInvariant()).not.toThrow();
     expect(() => assertEstopInvariant({ disablePolicyEstopCheck: true })).toThrow(
       /estop invariant violated/,

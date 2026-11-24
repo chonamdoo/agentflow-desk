@@ -6,7 +6,7 @@ import type {
   BotGuard,
   PolicySnapshot,
   RegisteredTool,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
 
 export const SOUL_HASH = "a".repeat(64);
 export const MANIFEST_V1 = "1".repeat(64);

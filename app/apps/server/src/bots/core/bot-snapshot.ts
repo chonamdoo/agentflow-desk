@@ -13,7 +13,7 @@ import {
   type CredentialGrant,
   type PolicySnapshot,
   type RegisteredTool,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
 import {
   BotStoreError,
   formatDayKeyInTimeZone,

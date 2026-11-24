@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  classifyAction,
-  decide,
-  HIGH_RISK_APPROVAL_TTL_SEC,
-  type PolicyFaults,
-} from "./policy-engine";
+import { type BotVitestFaults, withBotTestFaults } from "../core/vitest-fault-harness";
+import { classifyAction, decide, HIGH_RISK_APPROVAL_TTL_SEC } from "./policy-engine";
 import { MANIFEST_V2, makeAction, makeSnapshot } from "./test-fixtures";
 
 describe("P4-1 unknown-tool fail-closed classification", () => {
@@ -62,16 +58,19 @@ describe("P4-1 unknown-tool fail-closed classification", () => {
     });
   });
 
-  it("guard-off probe: disabling unknown-tool fail-closed provably fails the invariant", () => {
-    const assertUnknownToolFailsClosed = (faults?: PolicyFaults) => {
+  it("guard-off probe: disabling unknown-tool fail-closed via VITEST harness provably fails the invariant", () => {
+    const assertUnknownToolFailsClosed = (faults?: BotVitestFaults) => {
       const snap = makeSnapshot({ autonomyLevel: 3 });
-      const res = decide(
-        makeAction("read_local", { tool: "evil.unregistered_tool" }),
-        snap,
-        faults,
-      );
-      if (res.kind !== "ask") {
-        throw new Error(`unknown tool bypassed: ${res.kind}`);
+      const run = () => {
+        const res = decide(makeAction("read_local", { tool: "evil.unregistered_tool" }), snap);
+        if (res.kind !== "ask") {
+          throw new Error(`unknown tool bypassed: ${res.kind}`);
+        }
+      };
+      if (faults) {
+        withBotTestFaults(faults, run);
+      } else {
+        run();
       }
     };
     expect(() => assertUnknownToolFailsClosed()).not.toThrow();

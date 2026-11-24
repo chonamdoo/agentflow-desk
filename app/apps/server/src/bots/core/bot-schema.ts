@@ -46,7 +46,7 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS bot_capabilities (
     bot_id TEXT NOT NULL REFERENCES bots(bot_id),
     capability TEXT NOT NULL,
-    scope_json TEXT NOT NULL,
+    scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
     PRIMARY KEY (bot_id, capability)
   );`,
   `CREATE TABLE IF NOT EXISTS bot_connections (

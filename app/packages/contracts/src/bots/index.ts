@@ -1,4 +1,12 @@
 export {
+  type AfRunCompositeParts,
+  type AfRunReceiptPayload,
+  AfRunReceiptPayloadSchema,
+  canonicalizeAfRunCompositeInput,
+  computeAfRunCompositeSha256,
+  sha256HexUtf8,
+} from "./af-run-receipt";
+export {
   type ActionAmount,
   ActionAmountSchema,
   type ActionClass,

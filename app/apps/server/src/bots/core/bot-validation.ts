@@ -8,7 +8,7 @@ import {
   type GuardMode,
   isValidIanaTimeZone,
   validateProviderEndpoint,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
 import {
   extractWriteScopePatterns,
   GENERAL_APPROVAL_TTL_SEC,
@@ -48,7 +48,25 @@ export function isEphemeralBotExpired(
   return bot.kind === "ephemeral" && bot.expiresAt !== null && bot.expiresAt <= nowMs;
 }
 
+let savepointSeq = 0;
+
 export function runInImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
+  if (db.isTransaction) {
+    savepointSeq += 1;
+    const sp = `af_bots_sp_${savepointSeq}`;
+    db.exec(`SAVEPOINT ${sp};`);
+    try {
+      const result = fn();
+      db.exec(`RELEASE SAVEPOINT ${sp};`);
+      return result;
+    } catch (error) {
+      if (db.isTransaction) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+        db.exec(`RELEASE SAVEPOINT ${sp};`);
+      }
+      throw error;
+    }
+  }
   db.exec("BEGIN IMMEDIATE;");
   try {
     const result = fn();
@@ -116,7 +134,6 @@ const MOBILE_NO_BIO_ALLOWLIST = new Set<ActionClass>([
   "write_scoped",
   "write_external",
   "send",
-  "bot_contact",
 ]);
 
 const MESSENGER_REVERSIBLE_ALLOWLIST = new Set<ActionClass>([
@@ -132,18 +149,27 @@ export function assertApprovalChannelAuthorized(
   actionClass: ActionClass,
   channel: ApprovalChannel,
   opts: {
+    readonly paired?: boolean;
     readonly biometricVerified?: boolean;
+    readonly mfaVerified?: boolean;
     readonly reversible: boolean;
     readonly tainted: boolean;
   },
 ): void {
   if (channel === "desktop") return;
+  if (opts.paired === false) {
+    throw new BotStoreError(
+      "unpaired_guest_sender",
+      `Unpaired sender on channel '${channel}' cannot approve actions`,
+    );
+  }
   if (channel === "mobile") {
-    if (opts.biometricVerified === true) return;
+    const strongAuth = opts.biometricVerified === true || opts.mfaVerified === true;
+    if (strongAuth) return;
     if (MOBILE_NO_BIO_ALLOWLIST.has(actionClass)) return;
     throw new BotStoreError(
       "channel_requires_biometric",
-      `Mobile approval for '${actionClass}' requires biometric verification`,
+      `Mobile approval for '${actionClass}' requires biometric or MFA verification`,
     );
   }
   if (opts.reversible && !opts.tainted && MESSENGER_REVERSIBLE_ALLOWLIST.has(actionClass)) {

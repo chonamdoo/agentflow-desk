@@ -422,18 +422,18 @@ export type AmbientStatus = z.infer<typeof AmbientStatusSchema>;
 
 export const ActionTicketSchema = z
   .object({
-    ticketId: z.string().min(1).max(128),
-    cardId: z.string().min(1).max(128),
-    approvalId: z.string().min(1).max(128),
+    ticketId: z.string().min(8).max(96),
+    cardId: z.string().min(1).max(96),
+    approvalId: z.string().min(1).max(96),
     action: z.enum(["approve", "deny", "skip", "signoff", "pause_routine", "run_less_often"]),
     payloadSha256: Sha256HexSchema,
-    botId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(64),
     policyEpoch: z.number().int().min(1),
     channel: ApprovalChannelSchema,
-    deviceBinding: z.string().min(1).max(256),
+    deviceBinding: z.string().min(1).max(128),
     exp: z.number().int().positive(),
-    nonce: z.string().min(1).max(128),
-    mac: z.string().min(1).max(256),
+    nonce: z.string().min(16).max(64),
+    mac: Sha256HexSchema,
   })
   .strict();
 export type ActionTicket = z.infer<typeof ActionTicketSchema>;

@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest";
 import {
   type ActionClass,
   type AutonomyLevel,
   type Decision,
   type GuardMode,
   PolicySnapshotSchema,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
+import { describe, expect, it } from "vitest";
 import { classifyAction, decide, HIGH_RISK_APPROVAL_TTL_SEC } from "./policy-engine";
 import {
   ALL_ACTION_CLASSES,
@@ -206,6 +206,25 @@ describe("P4-1 policy.matrix", () => {
     expect(decide(makeAction("write_scoped"), malformedScopeSnap)).toEqual({
       kind: "deny",
       rule: "guard_deny:destructive",
+    });
+
+    const writeScopedDenySnap = makeSnapshot({
+      autonomyLevel: 3,
+      capabilities: scopedSnap.capabilities,
+      guards: [
+        {
+          botId: "bot_primary",
+          guard: "write_scoped",
+          mode: "deny",
+          dailyCap: null,
+          perActionCapMinor: null,
+          tz: "UTC",
+        },
+      ],
+    });
+    expect(decide(traversalAction, writeScopedDenySnap)).toEqual({
+      kind: "deny",
+      rule: "guard_deny:write_scoped",
     });
   });
 

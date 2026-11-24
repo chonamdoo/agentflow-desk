@@ -4,26 +4,21 @@ import {
   type Decision,
   isHighRiskGuardKey,
   type PolicySnapshot,
-} from "../../../../../packages/contracts/src/bots";
-import { decide, GENERAL_APPROVAL_TTL_SEC, type PolicyFaults } from "../policy/policy-engine";
+} from "@codeden/contracts/bots";
+import { decide, GENERAL_APPROVAL_TTL_SEC } from "../policy/policy-engine";
 import {
   formatDayKeyInTimeZone,
   isEphemeralBotExpired,
   isEstopFlagActive,
   runInImmediateTx,
 } from "./bot-validation";
+import { type BotVitestFaults, readActiveVitestFaults } from "./vitest-fault-harness";
 
 export interface GuardAllowanceConsumeResult {
   readonly consumed: boolean;
   readonly used: number;
   readonly remaining: number;
   readonly dayKey: string | null;
-}
-
-export interface GuardLedgerFaults {
-  readonly disableGuardAtomicCapCheck?: boolean;
-  readonly disableAuthorizeAtomicTx?: boolean;
-  readonly disableLedgerEstopCheck?: boolean;
 }
 
 export interface AuthorizeActionResult {
@@ -38,7 +33,7 @@ function consumeSingleLedgerRow(
   guard: string,
   dayKey: string,
   cap: number,
-  faults?: GuardLedgerFaults,
+  faults?: BotVitestFaults,
 ): { readonly consumed: boolean; readonly used: number; readonly remaining: number } {
   db.prepare(
     "INSERT OR IGNORE INTO bot_guard_ledger (bot_id, guard, day_key, used) VALUES (?, ?, ?, 0)",
@@ -75,8 +70,8 @@ export function consumeGuardAllowanceInTx(
   botId: string,
   guard: string,
   nowMs: number,
-  faults?: GuardLedgerFaults,
 ): GuardAllowanceConsumeResult {
+  const faults = readActiveVitestFaults();
   if (!faults?.disableLedgerEstopCheck && isEstopFlagActive(db)) {
     return { consumed: false, used: 0, remaining: 0, dayKey: null };
   }
@@ -102,6 +97,8 @@ export function consumeGuardAllowanceInTx(
     return { consumed: false, used: 0, remaining: 0, dayKey: null };
   }
 
+  const dayKey = formatDayKeyInTimeZone(nowMs, guardRow.tz);
+
   if (bot.kind === "ephemeral" && bot.parent_bot_id !== null) {
     const parent = db.prepare("SELECT state FROM bots WHERE bot_id = ?").get(bot.parent_bot_id) as
       | { state: string }
@@ -118,20 +115,45 @@ export function consumeGuardAllowanceInTx(
       return { consumed: false, used: 0, remaining: 0, dayKey: null };
     }
     const parentDayKey = formatDayKeyInTimeZone(nowMs, parentGuard.tz);
-    const parentRes = consumeSingleLedgerRow(
-      db,
-      bot.parent_bot_id,
-      guard,
-      parentDayKey,
-      parentGuard.daily_cap,
-      faults,
-    );
-    if (!parentRes.consumed) {
-      return { consumed: false, used: parentRes.used, remaining: 0, dayKey: parentDayKey };
+    const parentBotId = bot.parent_bot_id;
+    const parentCap = parentGuard.daily_cap;
+    const selfCap = guardRow.daily_cap;
+
+    let failedResult: GuardAllowanceConsumeResult | null = null;
+    try {
+      return runInImmediateTx(db, () => {
+        const selfRes = consumeSingleLedgerRow(db, botId, guard, dayKey, selfCap, faults);
+        if (!selfRes.consumed) {
+          failedResult = { ...selfRes, dayKey };
+          throw new Error("self_cap_exhausted_rollback");
+        }
+        const parentRes = consumeSingleLedgerRow(
+          db,
+          parentBotId,
+          guard,
+          parentDayKey,
+          parentCap,
+          faults,
+        );
+        if (!parentRes.consumed) {
+          failedResult = {
+            consumed: false,
+            used: parentRes.used,
+            remaining: 0,
+            dayKey: parentDayKey,
+          };
+          throw new Error("parent_cap_exhausted_rollback");
+        }
+        return { ...selfRes, dayKey };
+      });
+    } catch (error) {
+      if (failedResult !== null) {
+        return failedResult;
+      }
+      throw error;
     }
   }
 
-  const dayKey = formatDayKeyInTimeZone(nowMs, guardRow.tz);
   const selfRes = consumeSingleLedgerRow(db, botId, guard, dayKey, guardRow.daily_cap, faults);
   return { ...selfRes, dayKey };
 }
@@ -141,9 +163,8 @@ export function consumeGuardAllowanceRecord(
   botId: string,
   guard: string,
   nowMs: number,
-  faults?: GuardLedgerFaults,
 ): GuardAllowanceConsumeResult {
-  return runInImmediateTx(db, () => consumeGuardAllowanceInTx(db, botId, guard, nowMs, faults));
+  return runInImmediateTx(db, () => consumeGuardAllowanceInTx(db, botId, guard, nowMs));
 }
 
 export function authorizeActionAtomic(
@@ -151,15 +172,15 @@ export function authorizeActionAtomic(
   buildSnapshotInTx: (botId: string, nowMs: number) => PolicySnapshot,
   action: ActionDescriptor,
   nowMs: number,
-  faults?: PolicyFaults & GuardLedgerFaults,
 ): AuthorizeActionResult {
+  const faults = readActiveVitestFaults();
   if (faults?.disableAuthorizeAtomicTx) {
     const snapshot = buildSnapshotInTx(action.botId, nowMs);
-    const decision = decide(action, snapshot, faults);
+    const decision = decide(action, snapshot);
     const prefix = "guard_daily_allowance:";
     if (decision.kind === "allow" && decision.rule.startsWith(prefix)) {
       const guardKey = decision.rule.slice(prefix.length);
-      const consumed = consumeGuardAllowanceRecord(db, action.botId, guardKey, nowMs, faults);
+      const consumed = consumeGuardAllowanceRecord(db, action.botId, guardKey, nowMs);
       if (!consumed.consumed) {
         return {
           decision: {
@@ -177,11 +198,11 @@ export function authorizeActionAtomic(
   }
   return runInImmediateTx(db, () => {
     const snapshot = buildSnapshotInTx(action.botId, nowMs);
-    const decision = decide(action, snapshot, faults);
+    const decision = decide(action, snapshot);
     const prefix = "guard_daily_allowance:";
     if (decision.kind === "allow" && decision.rule.startsWith(prefix)) {
       const guardKey = decision.rule.slice(prefix.length);
-      const consumed = consumeGuardAllowanceInTx(db, action.botId, guardKey, nowMs, faults);
+      const consumed = consumeGuardAllowanceInTx(db, action.botId, guardKey, nowMs);
       if (!consumed.consumed) {
         return {
           decision: {

@@ -7,19 +7,11 @@ import {
   type Decision,
   type PolicySnapshot,
   PolicySnapshotSchema,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
+import { type BotVitestFaults, readActiveVitestFaults } from "../core/vitest-fault-harness";
 
 export const GENERAL_APPROVAL_TTL_SEC = 600;
 export const HIGH_RISK_APPROVAL_TTL_SEC = 300;
-
-export interface PolicyFaults {
-  readonly alwaysAllow?: boolean;
-  readonly disableUnknownToolFailClosed?: boolean;
-  readonly disableTaintCeiling?: boolean;
-  readonly disableScopeCheck?: boolean;
-  readonly disableEpochCheck?: boolean;
-  readonly disablePolicyEstopCheck?: boolean;
-}
 
 const DECISION_RANK: Readonly<Record<Decision["kind"], number>> = Object.freeze({
   allow: 0,
@@ -188,13 +180,14 @@ export interface ToolClassification {
   readonly effectiveClass: ActionClass;
   readonly reason: string;
   readonly guardKey?: string;
+  readonly secondaryGuardKeys?: readonly string[];
   readonly writeScopeStatus?: WriteScopeResult;
 }
 
-export function classifyAction(
+function classifyActionInternal(
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
-  faults?: PolicyFaults,
+  faults?: BotVitestFaults,
 ): ToolClassification {
   if (action.reversible === null) {
     return { effectiveClass: "destructive", reason: "unknown_reversibility_fail_closed" };
@@ -208,12 +201,27 @@ export function classifyAction(
     return { effectiveClass: "destructive", reason: "unknown_tool_fail_closed" };
   }
 
+  const secondaryGuardKeys: string[] = [registered.class];
+  if (registered.guardKey !== undefined) {
+    secondaryGuardKeys.push(registered.guardKey);
+  }
+
   if (action.class !== registered.class) {
-    return { effectiveClass: "destructive", reason: "action_class_mismatch_fail_closed" };
+    return {
+      effectiveClass: "destructive",
+      reason: "action_class_mismatch_fail_closed",
+      guardKey: "destructive",
+      secondaryGuardKeys,
+    };
   }
 
   if (action.reversible && !registered.reversible) {
-    return { effectiveClass: "destructive", reason: "reversibility_mismatch_fail_closed" };
+    return {
+      effectiveClass: "destructive",
+      reason: "reversibility_mismatch_fail_closed",
+      guardKey: "destructive",
+      secondaryGuardKeys,
+    };
   }
 
   let effectiveClass: ActionClass = registered.class;
@@ -222,13 +230,23 @@ export function classifyAction(
   if (connectorId !== undefined) {
     const conn = snapshot.connections.find((c) => c.connectorId === connectorId);
     if (!conn) {
-      return { effectiveClass: "destructive", reason: "unregistered_connector_fail_closed" };
+      return {
+        effectiveClass: "destructive",
+        reason: "unregistered_connector_fail_closed",
+        guardKey: "destructive",
+        secondaryGuardKeys,
+      };
     }
     if (
       action.toolManifestSha256 === undefined ||
       action.toolManifestSha256 !== conn.toolManifestSha256
     ) {
-      return { effectiveClass: "destructive", reason: "tool_manifest_sha256_mismatch" };
+      return {
+        effectiveClass: "destructive",
+        reason: "tool_manifest_sha256_mismatch",
+        guardKey: "destructive",
+        secondaryGuardKeys,
+      };
     }
     if (effectiveClass === "read_remote_verified" && !conn.verifiedReadOnly) {
       effectiveClass = "read_remote";
@@ -256,6 +274,7 @@ export function classifyAction(
         effectiveClass: "destructive",
         reason: "write_scoped_invalid_fail_closed",
         guardKey: "destructive",
+        secondaryGuardKeys,
         writeScopeStatus,
       };
     }
@@ -265,8 +284,16 @@ export function classifyAction(
     effectiveClass,
     reason: "static_registry",
     guardKey: registered.guardKey,
+    secondaryGuardKeys,
     writeScopeStatus,
   };
+}
+
+export function classifyAction(
+  action: ActionDescriptor,
+  snapshot: PolicySnapshot,
+): ToolClassification {
+  return classifyActionInternal(action, snapshot, readActiveVitestFaults());
 }
 
 function findMatchingGuard(
@@ -281,12 +308,24 @@ function findMatchingGuard(
   return snapshot.guards.find((g) => g.guard === effectiveClass);
 }
 
+function findSecondaryDenyGuard(
+  snapshot: PolicySnapshot,
+  secondaryKeys: readonly string[] | undefined,
+): BotGuard | undefined {
+  if (!secondaryKeys || secondaryKeys.length === 0) return undefined;
+  for (const key of secondaryKeys) {
+    const match = snapshot.guards.find((g) => g.guard === key && g.mode === "deny");
+    if (match) return match;
+  }
+  return undefined;
+}
+
 function evaluateLevelMatrix(
   classified: ToolClassification,
   effectiveLevel: number,
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
-  faults?: PolicyFaults,
+  faults?: BotVitestFaults,
 ): Decision {
   switch (classified.effectiveClass) {
     case "read_local":
@@ -388,14 +427,18 @@ function evaluateLevelMatrix(
 }
 
 function evaluateGuardRule(
-  effectiveClass: ActionClass,
+  classified: ToolClassification,
   action: ActionDescriptor,
   snapshot: PolicySnapshot,
-  guardKey: string | undefined,
 ): Decision {
-  const guard = findMatchingGuard(snapshot, effectiveClass, guardKey);
+  const effectiveClass = classified.effectiveClass;
+  const guard = findMatchingGuard(snapshot, effectiveClass, classified.guardKey);
   if (guard?.mode === "deny") {
     return { kind: "deny", rule: `guard_deny:${guard.guard}` };
+  }
+  const secondaryDeny = findSecondaryDenyGuard(snapshot, classified.secondaryGuardKeys);
+  if (secondaryDeny) {
+    return { kind: "deny", rule: `guard_deny:${secondaryDeny.guard}` };
   }
 
   if (effectiveClass === "financial" || effectiveClass === "destructive") {
@@ -454,7 +497,7 @@ function evaluateGuardRule(
 function evaluateTaintRule(
   effectiveClass: ActionClass,
   action: ActionDescriptor,
-  faults?: PolicyFaults,
+  faults?: BotVitestFaults,
 ): Decision {
   if (!action.taint || faults?.disableTaintCeiling) {
     return { kind: "allow", rule: "taint_clean" };
@@ -482,11 +525,8 @@ function evaluateTaintRule(
   return { kind: "allow", rule: "taint_ceiling_applied" };
 }
 
-export function decide(
-  rawAction: ActionDescriptor,
-  rawSnapshot: PolicySnapshot,
-  faults?: PolicyFaults,
-): Decision {
+export function decide(rawAction: ActionDescriptor, rawSnapshot: PolicySnapshot): Decision {
+  const faults = readActiveVitestFaults();
   if (faults?.alwaysAllow) {
     return { kind: "allow", rule: "fault_always_allow" };
   }
@@ -518,7 +558,7 @@ export function decide(
       ? { kind: "deny", rule: "stale_policy_epoch" }
       : { kind: "allow", rule: "epoch_current" };
 
-  const classified = classifyAction(action, snapshot, faults);
+  const classified = classifyActionInternal(action, snapshot, faults);
   const taintCeiling = action.taint && !faults?.disableTaintCeiling ? 1 : 3;
   const effectiveLevel = Math.min(
     snapshot.autonomyLevel,
@@ -527,12 +567,7 @@ export function decide(
   );
 
   const matrixDecision = evaluateLevelMatrix(classified, effectiveLevel, action, snapshot, faults);
-  const guardDecision = evaluateGuardRule(
-    classified.effectiveClass,
-    action,
-    snapshot,
-    classified.guardKey,
-  );
+  const guardDecision = evaluateGuardRule(classified, action, snapshot);
   const taintDecision = evaluateTaintRule(classified.effectiveClass, action, faults);
 
   const finalDecision = mostRestrictive(

@@ -5,19 +5,15 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { describe, expect, it } from "vitest";
 import { BASE_REGISTERED_TOOLS, makeAction, SOUL_HASH } from "../policy/test-fixtures";
-import { BotStore, type BotStoreTestFaults, createBotStoreWithTestFaults } from "./bot-store";
+import { BotStore } from "./bot-store";
+import { type BotVitestFaults, withBotTestFaults } from "./vitest-fault-harness";
 
 const CORE_DIR = dirname(fileURLToPath(import.meta.url));
 const BOT_STORE_MODULE = join(CORE_DIR, "bot-store.ts");
+const FAULT_HARNESS_MODULE = join(CORE_DIR, "vitest-fault-harness.ts");
 
-function createStore(
-  dbPath = ":memory:",
-  now = () => 1_700_000_000_000,
-  faults?: BotStoreTestFaults,
-): BotStore {
-  const store = faults
-    ? createBotStoreWithTestFaults(dbPath, { now }, faults)
-    : new BotStore(dbPath, { now });
+function createStore(dbPath = ":memory:", now = () => 1_700_000_000_000): BotStore {
+  const store = new BotStore(dbPath, { now });
   store.upsertProviderBinding({
     bindingId: "bind_cli",
     harness: "claude-code",
@@ -31,13 +27,12 @@ function createStore(
 
 const PROD_AUTHORIZE_WORKER_SCRIPT = `
 import { parentPort, workerData } from "node:worker_threads";
-import { BotStore, createBotStoreWithTestFaults } from ${JSON.stringify(BOT_STORE_MODULE)};
+import { BotStore } from ${JSON.stringify(BOT_STORE_MODULE)};
+import { withBotTestFaults } from ${JSON.stringify(FAULT_HARNESS_MODULE)};
 
 const { dbPath, action, extra, nowMs, attempts, barrierBuf, workerCount, faults } = workerData;
 const barrier = new Int32Array(barrierBuf);
-const store = faults
-  ? createBotStoreWithTestFaults(dbPath, { now: () => nowMs }, faults)
-  : new BotStore(dbPath, { now: () => nowMs });
+const store = new BotStore(dbPath, { now: () => nowMs });
 
 const arrived = Atomics.add(barrier, 0, 1) + 1;
 if (arrived === workerCount) {
@@ -49,16 +44,20 @@ if (arrived === workerCount) {
   }
 }
 
-let allowed = 0;
-for (let i = 0; i < attempts; i += 1) {
-  const res = store.authorizeAction(action, extra);
-  if (res.decision.kind === "allow" && res.guardConsumed) allowed += 1;
-}
+const runLoop = () => {
+  let allowed = 0;
+  for (let i = 0; i < attempts; i += 1) {
+    const res = store.authorizeAction(action, extra);
+    if (res.decision.kind === "allow" && res.guardConsumed) allowed += 1;
+  }
+  return allowed;
+};
+const allowed = faults ? withBotTestFaults(faults, runLoop) : runLoop();
 store.close();
 parentPort!.postMessage(allowed);
 `;
 
-async function runConcurrentAuthorizeRace(faults?: BotStoreTestFaults): Promise<number> {
+async function runConcurrentAuthorizeRace(faults?: BotVitestFaults): Promise<number> {
   const dir = mkdtempSync(join(tmpdir(), "afdesk-p4-ledger-"));
   const dbPath = join(dir, "desk.db");
   const nowMs = Date.UTC(2026, 10, 24, 10, 0, 0);
@@ -135,10 +134,10 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
     expect(faultAllowed).toBeGreaterThan(5);
   });
 
-  it("guard-off probe: disabling SQL used < cap check on consumeGuardAllowance violates dailyCap", () => {
+  it("guard-off probe: disabling SQL used < cap check via VITEST harness violates dailyCap", () => {
     const nowMs = Date.UTC(2026, 10, 24, 10, 0, 0);
-    const runCapCheck = (faults?: BotStoreTestFaults) => {
-      const store = createStore(":memory:", () => nowMs, faults);
+    const runCapCheck = (faults?: BotVitestFaults) => {
+      const store = createStore(":memory:", () => nowMs);
       try {
         const { bot } = store.createBot({
           botId: "bot_cap_probe",
@@ -158,11 +157,14 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
             },
           ],
         });
-        let count = 0;
-        for (let i = 0; i < 5; i += 1) {
-          if (store.consumeGuardAllowance(bot.botId, "send:email").consumed) count += 1;
-        }
-        return count;
+        const runLoop = () => {
+          let count = 0;
+          for (let i = 0; i < 5; i += 1) {
+            if (store.consumeGuardAllowance(bot.botId, "send:email").consumed) count += 1;
+          }
+          return count;
+        };
+        return faults ? withBotTestFaults(faults, runLoop) : runLoop();
       } finally {
         store.close();
       }
@@ -171,7 +173,7 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
     expect(runCapCheck({ disableGuardAtomicCapCheck: true })).toBe(5);
   });
 
-  it("H1 & M-c: resets by guard tz midnight, blocks estop/archived, and shares parent dailyCap with ephemeral children", () => {
+  it("H1 & M-c: resets by guard tz midnight, blocks estop/archived, and atomically shares parent dailyCap with ephemeral children", () => {
     let nowMs = Date.UTC(2026, 10, 24, 14, 59, 0);
     const store = createStore(":memory:", () => nowMs);
     const { bot: parent } = store.createBot({
@@ -208,7 +210,7 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
         {
           guard: "send:email",
           mode: "daily_allowance",
-          dailyCap: 2,
+          dailyCap: 1,
           perActionCapMinor: null,
           tz: "Asia/Seoul",
         },
@@ -225,11 +227,9 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
     const parentAct = makeAction("send", { botId: parent.botId, policyEpoch: parent.policyEpoch });
 
     expect(store.authorizeAction(childAct, extra).guardConsumed).toBe(true);
+    expect(store.consumeGuardAllowance(child.botId, "send:email").consumed).toBe(false);
     expect(store.authorizeAction(parentAct, extra).guardConsumed).toBe(true);
-
-    const thirdViaChild = store.authorizeAction(childAct, extra);
-    expect(thirdViaChild.decision.kind).toBe("ask");
-    expect(thirdViaChild.guardConsumed).toBe(false);
+    expect(store.authorizeAction(parentAct, extra).decision.kind).toBe("ask");
 
     nowMs = Date.UTC(2026, 10, 24, 15, 1, 0);
     const nextSeoulDay = store.authorizeAction(parentAct, extra);

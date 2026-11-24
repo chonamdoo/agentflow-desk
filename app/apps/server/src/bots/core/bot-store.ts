@@ -24,10 +24,8 @@ import {
   type ProviderBinding,
   ProviderBindingSchema,
   Sha256HexSchema,
-} from "../../../../../packages/contracts/src/bots";
-import type { PolicyFaults } from "../policy/policy-engine";
+} from "@codeden/contracts/bots";
 import {
-  type ApprovalStoreFaults,
   approveRequestRecord,
   type ConsumeApprovalResult,
   type CreateApprovalInput,
@@ -41,7 +39,6 @@ import {
   authorizeActionAtomic,
   consumeGuardAllowanceRecord,
   type GuardAllowanceConsumeResult,
-  type GuardLedgerFaults,
 } from "./bot-guard-ledger";
 import { initBotCoreSchema } from "./bot-schema";
 import {
@@ -63,10 +60,10 @@ import {
   type GuardInput,
   isEstopFlagActive,
   runInImmediateTx,
+  runInReadTx,
 } from "./bot-validation";
 
 export {
-  type ApprovalStoreFaults,
   type AuthorizeActionResult,
   BotStoreError,
   type CapabilityInput,
@@ -75,8 +72,9 @@ export {
   type CreateApprovalInput,
   type GuardAllowanceConsumeResult,
   type GuardInput,
-  type GuardLedgerFaults,
   type PolicySnapshotExtra,
+  runInImmediateTx,
+  runInReadTx,
 };
 
 export const DEFAULT_SPECIALIST_SOFT_CAP = 7;
@@ -84,8 +82,6 @@ export const DEFAULT_SPECIALIST_HARD_CAP = 12;
 export const DEFAULT_EPHEMERAL_MAX_CONCURRENT = 4;
 export const DEFAULT_EPHEMERAL_TTL_MS = 24 * 60 * 60 * 1000;
 export const CAPABILITY_OVERLAP_THRESHOLD = 0.8;
-
-export type BotStoreTestFaults = PolicyFaults & ApprovalStoreFaults & GuardLedgerFaults;
 
 export interface BotStoreOptions {
   readonly specialistSoftCap?: number;
@@ -145,8 +141,6 @@ function computeCapabilityOverlap(
   return Math.max(jaccard, shared / requested.size);
 }
 
-const FAULTS_SYMBOL = Symbol("botStoreTestFaults");
-
 export class BotStore {
   readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
@@ -155,7 +149,6 @@ export class BotStore {
   private readonly ephemeralMaxConcurrent: number;
   private readonly allowedEndpointHosts: readonly string[];
   private readonly now: () => number;
-  private [FAULTS_SYMBOL]?: BotStoreTestFaults;
 
   constructor(dbOrPath: DatabaseSync | string = ":memory:", options: BotStoreOptions = {}) {
     if (typeof dbOrPath === "string") {
@@ -729,7 +722,7 @@ export class BotStore {
   }
 
   consumeGuardAllowance(botId: string, guard: string): GuardAllowanceConsumeResult {
-    return consumeGuardAllowanceRecord(this.db, botId, guard, this.now(), this[FAULTS_SYMBOL]);
+    return consumeGuardAllowanceRecord(this.db, botId, guard, this.now());
   }
 
   authorizeAction(
@@ -742,7 +735,6 @@ export class BotStore {
       (targetBotId, txNowMs) => buildPolicySnapshotInTx(this.db, targetBotId, txNowMs, extra),
       action,
       nowMs,
-      this[FAULTS_SYMBOL],
     );
   }
 
@@ -755,7 +747,9 @@ export class BotStore {
     opts: {
       readonly approvedBy: string;
       readonly channel: ApprovalChannel;
+      readonly paired?: boolean;
       readonly biometricVerified?: boolean;
+      readonly mfaVerified?: boolean;
     },
   ): BotApproval | null {
     return approveRequestRecord(this.db, approvalId, { ...opts, nowMs: this.now() });
@@ -767,7 +761,7 @@ export class BotStore {
     readonly payloadSha256: string;
     readonly policyEpoch: number;
   }): ConsumeApprovalResult {
-    return consumeApprovalRecord(this.db, { ...input, nowMs: this.now() }, this[FAULTS_SYMBOL]);
+    return consumeApprovalRecord(this.db, { ...input, nowMs: this.now() });
   }
 
   expireStaleApprovals(): number {
@@ -841,14 +835,4 @@ export class BotStore {
   buildPolicySnapshot(botId: string, extra: PolicySnapshotExtra = {}): PolicySnapshot {
     return buildPolicySnapshotRecord(this.db, botId, this.now(), extra);
   }
-}
-
-export function createBotStoreWithTestFaults(
-  dbOrPath: DatabaseSync | string,
-  options: BotStoreOptions,
-  faults: BotStoreTestFaults,
-): BotStore {
-  const store = new BotStore(dbOrPath, options);
-  store[FAULTS_SYMBOL] = faults;
-  return store;
 }

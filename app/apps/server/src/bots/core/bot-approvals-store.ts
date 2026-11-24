@@ -8,7 +8,7 @@ import {
   type BotApproval,
   BotApprovalSchema,
   Sha256HexSchema,
-} from "../../../../../packages/contracts/src/bots";
+} from "@codeden/contracts/bots";
 import {
   assertApprovalChannelAuthorized,
   BotStoreError,
@@ -17,6 +17,7 @@ import {
   isEstopFlagActive,
   runInImmediateTx,
 } from "./bot-validation";
+import { readActiveVitestFaults } from "./vitest-fault-harness";
 
 export interface CreateApprovalInput {
   readonly approvalId?: string;
@@ -41,12 +42,6 @@ export type ConsumeApprovalResult =
         | "epoch_mismatch"
         | "not_consumable";
     };
-
-export interface ApprovalStoreFaults {
-  readonly disableApprovalCasEpochCheck?: boolean;
-  readonly disableApprovalSingleUseCheck?: boolean;
-  readonly disableApprovalEstopCheck?: boolean;
-}
 
 type SqlRow = Record<string, unknown>;
 
@@ -145,7 +140,9 @@ export function approveRequestRecord(
   opts: {
     readonly approvedBy: string;
     readonly channel: ApprovalChannel;
+    readonly paired?: boolean;
     readonly biometricVerified?: boolean;
+    readonly mfaVerified?: boolean;
     readonly nowMs: number;
   },
 ): BotApproval | null {
@@ -167,7 +164,9 @@ export function approveRequestRecord(
       | undefined;
     if (!existing) return null;
     assertApprovalChannelAuthorized(existing.action_class, channel, {
+      paired: opts.paired,
       biometricVerified: opts.biometricVerified,
+      mfaVerified: opts.mfaVerified,
       reversible: existing.reversible === 1,
       tainted: existing.tainted === 1,
     });
@@ -207,8 +206,8 @@ export function consumeApprovalRecord(
     readonly policyEpoch: number;
     readonly nowMs: number;
   },
-  faults?: ApprovalStoreFaults,
 ): ConsumeApprovalResult {
+  const faults = readActiveVitestFaults();
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
   return runInImmediateTx(db, () => {
     if (!faults?.disableApprovalEstopCheck && isEstopFlagActive(db)) {

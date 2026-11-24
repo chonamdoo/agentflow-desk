@@ -1,10 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { AutonomyLevel as RootAutonomyLevelSchema } from "@codeden/contracts";
 import {
+  ActionTicketSchema,
+  AfRunReceiptPayloadSchema,
+  AutonomyLevelSchema as BotAutonomyLevelSchema,
   BotGuardSchema,
   BotSkillSchema,
+  canonicalizeAfRunCompositeInput,
+  computeAfRunCompositeSha256,
   ProviderBindingSchema,
-} from "../../../../../packages/contracts/src/bots";
-import { decide, type PolicyFaults } from "../policy/policy-engine";
+  sha256HexUtf8,
+} from "@codeden/contracts/bots";
+import { describe, expect, it } from "vitest";
+import { classifyAction, decide } from "../policy/policy-engine";
 import {
   COMMIT_40,
   EVIL_ENDPOINT,
@@ -18,7 +27,12 @@ import {
   SOUL_HASH,
   TREE_HASH_64,
 } from "../policy/test-fixtures";
-import { BotStore, BotStoreError, DEFAULT_EPHEMERAL_TTL_MS } from "./bot-store";
+import { BotStore, BotStoreError, DEFAULT_EPHEMERAL_TTL_MS, runInImmediateTx } from "./bot-store";
+import {
+  type BotVitestFaults,
+  readActiveVitestFaults,
+  withBotTestFaults,
+} from "./vitest-fault-harness";
 
 function createTestStore(
   now = () => 1_700_000_000_000,
@@ -36,7 +50,157 @@ function createTestStore(
   return store;
 }
 
-describe("P4-1 Bot Core invariants, ProviderBinding security, DDL CHECKs & F.0 6-probe alwaysAllow", () => {
+describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHECKs & F.0 6-probe alwaysAllow", () => {
+  it("F-16 & M-02 & F-15: verifies @codeden/contracts/bots subpath isolation, AfRunReceiptPayloadSchema hash parity, and strict ActionTicketSchema", () => {
+    expect(RootAutonomyLevelSchema.safeParse("auto").success).toBe(true);
+    expect(BotAutonomyLevelSchema.safeParse(2).success).toBe(true);
+    expect(BotAutonomyLevelSchema.safeParse("auto").success).toBe(false);
+
+    for (const sample of ["", "hello world", "한글-utf8-🚀", "x".repeat(200)]) {
+      const nodeSha = createHash("sha256").update(sample, "utf8").digest("hex");
+      expect(sha256HexUtf8(sample)).toBe(nodeSha);
+    }
+
+    const parts = {
+      afRunId: "af_run_01",
+      headCommitSha: COMMIT_40,
+      runDoneEventSha256: MANIFEST_V1,
+      scopeExecOutputSha256: MANIFEST_V2,
+    };
+    const expectedNodeComposite = createHash("sha256")
+      .update(
+        JSON.stringify([
+          parts.afRunId,
+          parts.headCommitSha,
+          parts.runDoneEventSha256,
+          parts.scopeExecOutputSha256,
+        ]),
+        "utf8",
+      )
+      .digest("hex");
+    expect(canonicalizeAfRunCompositeInput(parts)).toBe(
+      JSON.stringify([
+        parts.afRunId,
+        parts.headCommitSha,
+        parts.runDoneEventSha256,
+        parts.scopeExecOutputSha256,
+      ]),
+    );
+    expect(computeAfRunCompositeSha256(parts)).toBe(expectedNodeComposite);
+
+    const validReceipt = {
+      stepId: "step_42",
+      afRunId: parts.afRunId,
+      repoId: "repo-alpha",
+      headCommitSha: parts.headCommitSha,
+      runDoneEventSha256: parts.runDoneEventSha256,
+      tamperVerdictSha256: TREE_HASH_64,
+      scopeExecOutputSha256: parts.scopeExecOutputSha256,
+      compositeArtifactSha256: expectedNodeComposite,
+      type: "af_run" as const,
+      delegationId: "del_01",
+    };
+    expect(AfRunReceiptPayloadSchema.safeParse(validReceipt).success).toBe(true);
+    expect(
+      AfRunReceiptPayloadSchema.safeParse({
+        ...validReceipt,
+        compositeArtifactSha256: PAYLOAD_HASH_A,
+      }).success,
+    ).toBe(false);
+
+    const validTicket = {
+      ticketId: "tkt_12345678",
+      cardId: "card_1",
+      approvalId: "apr_1",
+      action: "approve" as const,
+      payloadSha256: PAYLOAD_HASH_A,
+      botId: "bot_1",
+      policyEpoch: 1,
+      channel: "mobile" as const,
+      deviceBinding: "dev_abc",
+      exp: 1_700_000_600,
+      nonce: "0123456789abcdef",
+      mac: TREE_HASH_64,
+    };
+    expect(ActionTicketSchema.safeParse(validTicket).success).toBe(true);
+    expect(ActionTicketSchema.safeParse({ ...validTicket, policyEpoch: 0 }).success).toBe(false);
+    expect(ActionTicketSchema.safeParse({ ...validTicket, nonce: "short" }).success).toBe(false);
+    expect(ActionTicketSchema.safeParse({ ...validTicket, mac: "not-hex-64" }).success).toBe(false);
+  });
+
+  it("F-13: production decide/classifyAction expose no fault params and VITEST harness throws outside VITEST", () => {
+    expect(decide.length).toBe(2);
+    expect(classifyAction.length).toBe(2);
+
+    const prevVitest = process.env.VITEST;
+    try {
+      process.env.VITEST = "false";
+      expect(() => withBotTestFaults({ alwaysAllow: true }, () => 1)).toThrow(
+        /test_fault_forbidden_outside_vitest/,
+      );
+      expect(readActiveVitestFaults()).toBeUndefined();
+    } finally {
+      if (prevVitest === undefined) {
+        delete process.env.VITEST;
+      } else {
+        process.env.VITEST = prevVitest;
+      }
+    }
+  });
+
+  it("F-31: supports shared-connection SAVEPOINT nested transactions with outer commit and outer rollback", () => {
+    const sharedDb = new DatabaseSync(":memory:");
+    const store = new BotStore(sharedDb, { now: () => 1_700_000_000_000 });
+    store.upsertProviderBinding({
+      bindingId: "bind_cli",
+      harness: "claude-code",
+      model: "claude-sonnet-4-6",
+      authMode: "host_cli_login",
+      vaultRef: null,
+      endpoint: null,
+    });
+    const { bot } = store.createBot({
+      botId: "bot_sp",
+      slug: "sp-bot",
+      displayName: "Savepoint Bot",
+      kind: "primary",
+      role: "Chief",
+      soulSha256: SOUL_HASH,
+      bindingId: "bind_cli",
+    });
+
+    runInImmediateTx(sharedDb, () => {
+      const apr = store.createApprovalRequest({
+        botId: bot.botId,
+        runId: "r_sp",
+        actionId: "a_sp",
+        actionClass: "send",
+        payloadSha256: PAYLOAD_HASH_A,
+        ttlSec: 300,
+      });
+      store.approveRequest(apr.approvalId, { approvedBy: "owner", channel: "desktop" });
+      const consumed = store.consumeApproval({
+        approvalId: apr.approvalId,
+        botId: bot.botId,
+        payloadSha256: PAYLOAD_HASH_A,
+        policyEpoch: bot.policyEpoch,
+      });
+      expect(consumed.consumed).toBe(true);
+    });
+
+    expect(() =>
+      runInImmediateTx(sharedDb, () => {
+        store.updatePermissions(bot.botId, { autonomyLevel: 3 });
+        expect(store.getBot(bot.botId)?.autonomyLevel).toBe(3);
+        throw new Error("abort_outer_tx");
+      }),
+    ).toThrow(/abort_outer_tx/);
+
+    expect(store.getBot(bot.botId)?.autonomyLevel).toBe(0);
+    expect(store.getBot(bot.botId)?.policyEpoch).toBe(1);
+    sharedDb.close();
+  });
+
   it("H4: enforces ProviderBinding endpoint restrictions, loopback/allowlist, userinfo/query ban, and vaultRef format", () => {
     const store = createTestStore();
 
@@ -299,7 +463,7 @@ describe("P4-1 Bot Core invariants, ProviderBinding security, DDL CHECKs & F.0 6
     store.close();
   });
 
-  it("L3: enforces raw SQLite DDL CHECK constraints on guards, approvals, and provider bindings", () => {
+  it("F-31 & L3: enforces raw SQLite DDL CHECK constraints including json_valid(scope_json)", () => {
     const store = createTestStore();
     const { bot } = store.createBot({
       botId: "bot_chk",
@@ -310,6 +474,14 @@ describe("P4-1 Bot Core invariants, ProviderBinding security, DDL CHECKs & F.0 6
       soulSha256: SOUL_HASH,
       bindingId: "bind_cli",
     });
+
+    expect(() =>
+      store.db
+        .prepare(
+          "INSERT INTO bot_capabilities (bot_id, capability, scope_json) VALUES (?, 'fs.write', '{bad-json')",
+        )
+        .run(bot.botId),
+    ).toThrow(/CHECK constraint failed/);
 
     expect(
       BotGuardSchema.safeParse({
@@ -376,59 +548,76 @@ describe("P4-1 Bot Core invariants, ProviderBinding security, DDL CHECKs & F.0 6
     store.close();
   });
 
-  it("M-d & F.0: alwaysAllow fault independently fails all 6 invariant categories", () => {
+  it("M-d & F.0: alwaysAllow fault via VITEST harness independently fails all 6 invariant categories", () => {
     const snap = makeSnapshot({ autonomyLevel: 3, policyEpoch: 2 });
+    const run = (f: BotVitestFaults | undefined, fn: () => boolean) =>
+      f ? withBotTestFaults(f, fn) : fn();
+
     const probes: ReadonlyArray<{
       readonly name: string;
-      readonly check: (f?: PolicyFaults) => boolean;
+      readonly check: (f?: BotVitestFaults) => boolean;
     }> = [
       {
         name: "matrix_l0_draft",
         check: (f) =>
-          decide(makeAction("draft_local", { policyEpoch: 2 }), { ...snap, autonomyLevel: 0 }, f)
-            .kind === "ask",
+          run(
+            f,
+            () =>
+              decide(makeAction("draft_local", { policyEpoch: 2 }), { ...snap, autonomyLevel: 0 })
+                .kind === "ask",
+          ),
       },
       {
         name: "property_financial_never_allow",
-        check: (f) => decide(makeAction("financial", { policyEpoch: 2 }), snap, f).kind !== "allow",
+        check: (f) =>
+          run(f, () => decide(makeAction("financial", { policyEpoch: 2 }), snap).kind !== "allow"),
       },
       {
         name: "unknown_tool_destructive",
         check: (f) =>
-          decide(makeAction("read_local", { tool: "evil.x", policyEpoch: 2 }), snap, f).kind ===
-          "ask",
+          run(
+            f,
+            () =>
+              decide(makeAction("read_local", { tool: "evil.x", policyEpoch: 2 }), snap).kind ===
+              "ask",
+          ),
       },
       {
         name: "epoch_stale_deny",
-        check: (f) => decide(makeAction("read_local", { policyEpoch: 1 }), snap, f).kind === "deny",
+        check: (f) =>
+          run(f, () => decide(makeAction("read_local", { policyEpoch: 1 }), snap).kind === "deny"),
       },
       {
         name: "estop_deny",
         check: (f) =>
-          decide(makeAction("read_local", { policyEpoch: 2 }), { ...snap, estop: true }, f).kind ===
-          "deny",
+          run(
+            f,
+            () =>
+              decide(makeAction("read_local", { policyEpoch: 2 }), { ...snap, estop: true })
+                .kind === "deny",
+          ),
       },
       {
         name: "guard_cap_exhausted",
         check: (f) =>
-          decide(
-            makeAction("send", { policyEpoch: 2 }),
-            {
-              ...snap,
-              guards: [
-                {
-                  botId: "bot_primary",
-                  guard: "send:email",
-                  mode: "daily_allowance",
-                  dailyCap: 1,
-                  perActionCapMinor: null,
-                  tz: "UTC",
-                },
-              ],
-              guardRemainingByKey: { "send:email": 0 },
-            },
+          run(
             f,
-          ).kind === "ask",
+            () =>
+              decide(makeAction("send", { policyEpoch: 2 }), {
+                ...snap,
+                guards: [
+                  {
+                    botId: "bot_primary",
+                    guard: "send:email",
+                    mode: "daily_allowance",
+                    dailyCap: 1,
+                    perActionCapMinor: null,
+                    tz: "UTC",
+                  },
+                ],
+                guardRemainingByKey: { "send:email": 0 },
+              }).kind === "ask",
+          ),
       },
     ];
 
