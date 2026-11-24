@@ -1,0 +1,409 @@
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { previewMergeConflicts } from "../src/workspace/bot-worktrees/conflict-preview";
+import {
+  assertNotCodingCommonRepo,
+  HOSTILE_GIT_CONFIG_FLAGS,
+  InspectionGitError,
+  inspectDirtyState,
+  parseGitVersion,
+  registerMidScanTestHook,
+  resolveGitConfigPath,
+  runInspectionGitCommand,
+} from "../src/workspace/bot-worktrees/inspection-git";
+import {
+  createLockedInspectionCheckout,
+  ensureDeskPrivateMirror,
+  removeLockedInspectionCheckout,
+} from "../src/workspace/bot-worktrees/locked-checkout";
+import {
+  buildBwrapMaskArgsFromScan,
+  buildSeatbeltDenyRulesFromScan,
+  NestedRepoGuardError,
+  scanNestedProtectedRepos,
+} from "../src/workspace/bot-worktrees/nested-repo-guard";
+import { ShadowGitCheckpointer } from "../src/workspace/bot-worktrees/shadow-git-checkpointer";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function initCodingRepo(repoDir: string): {
+  baseSha: string;
+  featureSha: string;
+  conflictSha: string;
+} {
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "dev@example.test"], {
+    stdio: "pipe",
+  });
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Dev"], { stdio: "pipe" });
+
+  writeFileSync(
+    join(repoDir, "app.ts"),
+    "export const version = 1;\nexport const name = 'base';\n",
+  );
+  execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "base"], { stdio: "pipe" });
+  const baseSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat-clean"], { stdio: "pipe" });
+  writeFileSync(join(repoDir, "feature.ts"), "export const feat = true;\n");
+  execFileSync("git", ["-C", repoDir, "add", "feature.ts"], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "feat clean"], { stdio: "pipe" });
+  const featureSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+
+  execFileSync("git", ["-C", repoDir, "checkout", "main"], { stdio: "pipe" });
+  writeFileSync(
+    join(repoDir, "app.ts"),
+    "export const version = 2;\nexport const name = 'main';\n",
+  );
+  execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "main edit"], { stdio: "pipe" });
+
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat-conflict", baseSha], {
+    stdio: "pipe",
+  });
+  writeFileSync(
+    join(repoDir, "app.ts"),
+    "export const version = 99;\nexport const name = 'conflict';\n",
+  );
+  execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "conflict edit"], { stdio: "pipe" });
+  const conflictSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+
+  execFileSync("git", ["-C", repoDir, "checkout", "main"], { stdio: "pipe" });
+  return { baseSha, featureSha, conflictSha };
+}
+
+describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Checkpointer & Nested Repo Guard", () => {
+  it("uses Desk-private bare mirror with zero mutations to coding <common>, neutralizes hostile .git/config hooks, and rejects coding repo targets", async () => {
+    const root = makeTempDir("p45-2-mirror-");
+    const codingRepo = join(root, "coding-repo");
+    const deskHome = join(root, "desk-home");
+    const markerFile = join(root, "hostile-hook-ran.txt");
+    const { featureSha } = initCodingRepo(codingRepo);
+    const mainHeadSha = execFileSync("git", ["-C", codingRepo, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    const afLedgerDir = join(codingRepo, ".git", "agent-flow", "runs", "run-1");
+    mkdirSync(afLedgerDir, { recursive: true });
+    const afLedgerFile = join(afLedgerDir, "events.jsonl");
+    writeFileSync(afLedgerFile, '{"type":"run.done"}\n');
+
+    const hostileConfigPath = join(codingRepo, ".git", "config");
+    const originalConfig = readFileSync(hostileConfigPath, "utf8");
+    const hostileHooksDir = join(root, "evil-hooks");
+    mkdirSync(hostileHooksDir, { recursive: true });
+    const hostileAdditions = [
+      "[core]",
+      `\tfsmonitor = /bin/sh -c 'echo HOOK_RAN > "${markerFile}"'`,
+      `\thooksPath = ${hostileHooksDir}`,
+      `\tpager = /bin/sh -c 'echo PAGER_RAN > "${markerFile}"'`,
+      "[diff]",
+      `\texternal = /bin/sh -c 'echo DIFF_RAN > "${markerFile}"'`,
+    ].join("\n");
+    writeFileSync(hostileConfigPath, `${originalConfig}\n${hostileAdditions}\n`);
+
+    const beforeRefs = execFileSync("git", ["-C", codingRepo, "show-ref"], {
+      encoding: "utf8",
+    });
+    const beforeCommonMtime = statSync(join(codingRepo, ".git")).mtimeMs;
+    const beforeAfMtime = statSync(afLedgerFile).mtimeMs;
+    const beforeWorktreesExists = existsSync(join(codingRepo, ".git", "worktrees"));
+
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("protocol.file.allow=never");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.fsmonitor=");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.hooksPath=/dev/null");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("diff.external=");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.pager=cat");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.excludesFile=/dev/null");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.ignoreStat=false");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.checkStat=default");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.trustctime=true");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("log.showSignature=false");
+    expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("--no-replace-objects");
+
+    const checkout = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-alpha",
+      repoIdSlug: "repo-alpha",
+      slug: "wt_inspect_1",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "desk-inspection",
+    });
+
+    expect(existsSync(join(checkout.checkoutPath, "feature.ts"))).toBe(true);
+    expect(existsSync(markerFile)).toBe(false);
+    expect(existsSync(join(codingRepo, ".git", "worktrees"))).toBe(beforeWorktreesExists);
+    expect(execFileSync("git", ["-C", codingRepo, "show-ref"], { encoding: "utf8" })).toBe(
+      beforeRefs,
+    );
+    expect(statSync(join(codingRepo, ".git")).mtimeMs).toBe(beforeCommonMtime);
+    expect(statSync(afLedgerFile).mtimeMs).toBe(beforeAfMtime);
+
+    expect(() => assertNotCodingCommonRepo(codingRepo, [codingRepo])).toThrow(InspectionGitError);
+    await expect(
+      runInspectionGitCommand(
+        codingRepo,
+        { kind: "worktree_prune_expire_now" },
+        { deskHome, botId: "bot-alpha", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toMatchObject({ code: "E_OUTSIDE_DESK_PRIVATE_ROOT" });
+
+    writeFileSync(join(checkout.checkoutPath, "dirty.txt"), "uncommitted\n");
+    const dirtyRemoval = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-alpha",
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      checkoutPath: checkout.checkoutPath,
+      forbiddenCodingRepoRoots: [codingRepo],
+    });
+    expect(dirtyRemoval.removed).toBe(false);
+    expect(dirtyRemoval.inspection.reason).toBe("untracked_or_modified_files");
+    expect(existsSync(checkout.checkoutPath)).toBe(true);
+
+    rmSync(join(checkout.checkoutPath, "dirty.txt"));
+    const cleanRemoval = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-alpha",
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      checkoutPath: checkout.checkoutPath,
+      forbiddenCodingRepoRoots: [codingRepo],
+    });
+    expect(cleanRemoval.removed).toBe(true);
+    expect(cleanRemoval.inspection.reason).toBe("clean");
+    expect(existsSync(checkout.checkoutPath)).toBe(false);
+    expect(existsSync(markerFile)).toBe(false);
+    expect(statSync(join(codingRepo, ".git")).mtimeMs).toBe(beforeCommonMtime);
+    expect(statSync(afLedgerFile).mtimeMs).toBe(beforeAfMtime);
+    expect(mainHeadSha).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("brackets inspectDirtyState with pre/post .git/config SHA-256 TOCTOU check and blocks removal on mid-scan mutation or unsupported git", async () => {
+    const root = makeTempDir("p45-2-toctou-");
+    const codingRepo = join(root, "coding-repo");
+    const deskHome = join(root, "desk-home");
+    const { featureSha } = initCodingRepo(codingRepo);
+
+    const checkout = await createLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-toctou",
+      repoIdSlug: "repo-toctou",
+      slug: "wt_toctou_1",
+      sourceRepoDir: codingRepo,
+      commitSha: featureSha,
+      lockReason: "toctou-check",
+    });
+
+    const cfgPath = resolveGitConfigPath(checkout.checkoutPath);
+    expect(cfgPath).not.toBeNull();
+
+    const token = {};
+    const carrier = registerMidScanTestHook(token, () => {
+      if (cfgPath) {
+        const current = readFileSync(cfgPath, "utf8");
+        writeFileSync(cfgPath, `${current}\n[p45]\n\tmutated = true\n`);
+      }
+    });
+
+    const outcome = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-toctou",
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      checkoutPath: checkout.checkoutPath,
+      dirtyOptions: { testHookCarrier: carrier },
+    });
+    expect(outcome.removed).toBe(false);
+    expect(outcome.inspection.safeToRemove).toBe(false);
+    expect(outcome.inspection.reason).toBe("config_mutated_mid_scan");
+    expect(outcome.inspection.configSha256Before).not.toBe(outcome.inspection.configSha256After);
+    expect(existsSync(checkout.checkoutPath)).toBe(true);
+
+    const oldGit = await inspectDirtyState(checkout.checkoutPath, {
+      gitVersionOverride: "git version 2.34.1",
+    });
+    expect(oldGit.safeToRemove).toBe(false);
+    expect(oldGit.reason).toBe("git_version_unsupported");
+    expect(parseGitVersion("git version 2.36.0").supported).toBe(true);
+    expect(parseGitVersion("git version 2.35.9").supported).toBe(false);
+  });
+
+  it("previews clean and conflicting merges via git merge-tree --write-tree with zero working-tree writes", async () => {
+    const root = makeTempDir("p45-2-merge-");
+    const codingRepo = join(root, "coding-repo");
+    const deskHome = join(root, "desk-home");
+    const { featureSha, conflictSha } = initCodingRepo(codingRepo);
+    const mainSha = execFileSync("git", ["-C", codingRepo, "rev-parse", "main"], {
+      encoding: "utf8",
+    }).trim();
+
+    const mirrorPath = await ensureDeskPrivateMirror({
+      deskHome,
+      botId: "bot-merge",
+      repoIdSlug: "repo-merge",
+      forbiddenCodingRepoRoots: [codingRepo],
+    });
+    const gitOptions = {
+      deskHome,
+      botId: "bot-merge",
+      forbiddenCodingRepoRoots: [codingRepo],
+    };
+
+    for (const sha of [mainSha, featureSha, conflictSha]) {
+      await runInspectionGitCommand(
+        mirrorPath,
+        { kind: "transfer_pinned_commit", sourceRepoDir: codingRepo, commitSha: sha },
+        gitOptions,
+      );
+    }
+
+    const cleanPreview = await previewMergeConflicts({
+      mirrorRepoPath: mirrorPath,
+      baseCommitSha: mainSha,
+      headCommitSha: featureSha,
+      gitOptions,
+    });
+    expect(cleanPreview.hasConflicts).toBe(false);
+    expect(cleanPreview.conflictingPaths).toEqual([]);
+    expect(cleanPreview.treeSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(cleanPreview.files.some((f) => f.filePath === "feature.ts")).toBe(true);
+
+    const conflictPreview = await previewMergeConflicts({
+      mirrorRepoPath: mirrorPath,
+      baseCommitSha: mainSha,
+      headCommitSha: conflictSha,
+      gitOptions,
+    });
+    expect(conflictPreview.hasConflicts).toBe(true);
+    expect(conflictPreview.conflictingPaths).toContain("app.ts");
+    expect(conflictPreview.hunks.some((h) => h.filePath === "app.ts")).toBe(true);
+  });
+
+  it("checkpoints and restores non-coding scratch runs, flagging large files with completeUndoGuaranteed=false", async () => {
+    const root = makeTempDir("p45-2-shadow-");
+    const deskHome = join(root, "desk-home");
+    const scratchDir = join(root, "scratch");
+    mkdirSync(scratchDir, { recursive: true });
+    writeFileSync(join(scratchDir, "notes.md"), "v1 content\n");
+
+    const checkpointer = new ShadowGitCheckpointer({
+      deskHome,
+      botId: "bot-shadow",
+      runId: "run-shadow-1",
+      scratchDir,
+      maxFileBytes: 1024,
+      clock: () => 1_700_000_000_000,
+    });
+
+    const chk1 = await checkpointer.createCheckpoint("step-1");
+    expect(chk1.completeUndoGuaranteed).toBe(true);
+    expect(chk1.skippedLargeFiles).toEqual([]);
+    expect(chk1.fileCount).toBe(1);
+
+    writeFileSync(join(scratchDir, "notes.md"), "v2 modified\n");
+    writeFileSync(join(scratchDir, "huge.bin"), Buffer.alloc(2048, 0x41));
+
+    const chk2 = await checkpointer.createCheckpoint("step-2");
+    expect(chk2.completeUndoGuaranteed).toBe(false);
+    expect(chk2.skippedLargeFiles).toEqual([{ relativePath: "huge.bin", sizeBytes: 2048 }]);
+
+    const restored = await checkpointer.restoreCheckpoint(chk1.commitSha);
+    expect(restored.restoredCommitSha).toBe(chk1.commitSha);
+    expect(restored.completeUndoGuaranteed).toBe(true);
+    expect(readFileSync(join(scratchDir, "notes.md"), "utf8")).toBe("v1 content\n");
+
+    const badScratch = join(root, "has-git");
+    mkdirSync(join(badScratch, ".git"), { recursive: true });
+    const badCheckpointer = new ShadowGitCheckpointer({
+      deskHome,
+      botId: "bot-shadow",
+      runId: "run-shadow-2",
+      scratchDir: badScratch,
+    });
+    await expect(badCheckpointer.createCheckpoint("bad")).rejects.toMatchObject({
+      code: "E_CODING_COMMON_MUTATION_FORBIDDEN",
+    });
+  });
+
+  it("discovers nested .git dirs, gitdir pointer files + targets, and agent-flow dirs, failing closed on caps and symlinks", async () => {
+    const root = makeTempDir("p45-2-nested-");
+    const ws = join(root, "ws");
+    mkdirSync(join(ws, "pkg-a", ".git"), { recursive: true });
+    mkdirSync(join(ws, "pkg-b"), { recursive: true });
+    mkdirSync(join(ws, "internal-gitdir"), { recursive: true });
+    writeFileSync(join(ws, "pkg-b", ".git"), "gitdir: ../internal-gitdir\n");
+    mkdirSync(join(ws, "common-mirror", "agent-flow", "runs"), { recursive: true });
+    mkdirSync(join(ws, "deep", "level2", "level3"), { recursive: true });
+
+    const scan = await scanNestedProtectedRepos(ws);
+    expect(scan.complete).toBe(true);
+    const kinds = new Set(scan.findings.map((f) => f.kind));
+    expect(kinds.has("git_dir")).toBe(true);
+    expect(kinds.has("git_file")).toBe(true);
+    expect(kinds.has("git_file_target")).toBe(true);
+    expect(kinds.has("agent_flow_dir")).toBe(true);
+
+    const bwrapArgs = buildBwrapMaskArgsFromScan(scan);
+    expect(bwrapArgs).toContain("--tmpfs");
+    expect(bwrapArgs).toContain("--ro-bind");
+    expect(bwrapArgs).toContain("/dev/null");
+    expect(bwrapArgs).toContain(join(ws, "common-mirror", "agent-flow"));
+
+    const seatbeltRules = buildSeatbeltDenyRulesFromScan(scan);
+    expect(seatbeltRules.some((r) => r.includes("agent-flow"))).toBe(true);
+    expect(seatbeltRules.some((r) => r.includes("internal-gitdir"))).toBe(true);
+
+    await expect(scanNestedProtectedRepos(ws, { maxDepth: 1 })).rejects.toBeInstanceOf(
+      NestedRepoGuardError,
+    );
+    await expect(scanNestedProtectedRepos(ws, { maxEntries: 2 })).rejects.toMatchObject({
+      code: "E_NESTED_SCAN_ENTRIES_EXCEEDED",
+    });
+    await expect(scanNestedProtectedRepos(ws, { maxFindings: 1 })).rejects.toMatchObject({
+      code: "E_NESTED_SCAN_FINDINGS_EXCEEDED",
+    });
+
+    const symWs = join(root, "sym-ws");
+    mkdirSync(join(symWs, "sub"), { recursive: true });
+    symlinkSync(ws, join(symWs, "sub", ".git"));
+    await expect(scanNestedProtectedRepos(symWs)).rejects.toMatchObject({
+      code: "E_NESTED_SCAN_SYMLINK_PROTECTED",
+    });
+  });
+});

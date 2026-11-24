@@ -1,0 +1,156 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  MAX_COCKPIT_VISIBLE_FILES,
+  MAX_WALKTHROUGH_VISIBLE_NODES,
+  type WorktreeCockpitSnapshot,
+} from "../../../packages/contracts/src/p45-worktrees";
+import { WorktreeCockpitPanel } from "../src/components/bots/p45-worktrees/WorktreeCockpitPanel";
+
+function makeSnapshot(nodeCount: number, fileCount: number): WorktreeCockpitSnapshot {
+  const nodes = Array.from(
+    { length: Math.min(nodeCount, MAX_WALKTHROUGH_VISIBLE_NODES) },
+    (_, i) => ({
+      nodeId: `node_${i}`,
+      label: `Module ${i}`,
+      layer: i % 3,
+      kind: (i === 0 ? "entry" : i % 2 === 0 ? "guard" : "module") as "entry" | "guard" | "module",
+      filePaths: [`src/file_${i}.ts`],
+      summary: `Summary for module ${i}`,
+    }),
+  );
+  const files = Array.from({ length: fileCount }, (_, i) => ({
+    filePath: `src/file_${i}.ts`,
+    status: (i === 1 ? "conflicted" : "modified") as "conflicted" | "modified",
+    additions: i + 1,
+    deletions: 1,
+    summary: `modified (${i + 1}+ / 1-)`,
+  }));
+  const hunks = [
+    {
+      hunkId: "hunk_0",
+      filePath: "src/file_0.ts",
+      header: "@@ -1,2 +1,3 @@",
+      additions: 1,
+      deletions: 0,
+      snippet: "+export const entry = true;",
+    },
+    {
+      hunkId: "hunk_1",
+      filePath: "src/file_1.ts",
+      header: "@@ -10,2 +10,4 @@",
+      additions: 2,
+      deletions: 0,
+      snippet: "+export const guard = true;",
+    },
+  ];
+  return {
+    worktree: {
+      worktreeId: "wt_1",
+      botId: "bot_1",
+      runId: "run_1",
+      repoId: "repo_1",
+      slug: "wt_cockpit_1",
+      canonicalPath: "/desk/bots/bot_1/inspection-checkouts/wt_cockpit_1",
+      mirrorRepoPath: "/desk/bots/bot_1/inspection-repos/repo_1.git",
+      commitSha: "a".repeat(40),
+      status: "ACTIVE",
+      lockReason: "inspect",
+      createdAt: 1000,
+      updatedAt: 1000,
+    },
+    afCompletionStatus: "run_done_verified",
+    afRunId: "af_run_9",
+    afRunDoneEventSha256: "b".repeat(64),
+    deskPreviewStatus: "conflict_preview",
+    conflictPreview: {
+      baseCommitSha: "a".repeat(40),
+      headCommitSha: "c".repeat(40),
+      hasConflicts: true,
+      treeSha: "d".repeat(40),
+      conflictingPaths: ["src/file_1.ts"],
+      files,
+      hunks,
+    },
+    graph: {
+      nodes,
+      edges: [{ from: "node_0", to: "node_1", relation: "calls" }],
+      totalNodeCount: nodeCount,
+    },
+    followUps: [
+      {
+        followUpId: "fu_1",
+        worktreeId: "wt_1",
+        botId: "bot_1",
+        repoId: "repo_1",
+        rawTask: "Add unit tests for guard",
+        rawAcceptance: "pnpm test",
+        briefSha256: "e".repeat(64),
+        taint: 1,
+        approvalId: "appr_1",
+        status: "queued",
+        delegatedRequestId: null,
+        createdAt: 1000,
+        dispatchedAt: null,
+      },
+    ],
+    activeCodingSessionId: "sess_live_1",
+    ptyViewer: {
+      viewerToken: "ptyv_0123456789abcdef",
+      sessionId: "sess_live_1",
+      generation: 1,
+      mode: "read_only",
+      issuedAt: 1000,
+      expiresAt: 9_999_999,
+      detached: false,
+    },
+  };
+}
+
+describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
+  it("caps visible graph nodes and file rows at <= 50, distinguishes af run.done vs Desk preview, filters hunks on node click, and handles human steer + PTY detach", () => {
+    const onHumanSteer = vi.fn();
+    const onDetachPtyViewer = vi.fn();
+    render(
+      <WorktreeCockpitPanel
+        snapshot={makeSnapshot(65, 80)}
+        onHumanSteer={onHumanSteer}
+        onDetachPtyViewer={onDetachPtyViewer}
+      />,
+    );
+
+    expect(screen.getByTestId("af-completion-badge").textContent).toBe("af run.done Verified");
+    expect(screen.getByTestId("desk-preview-badge").textContent).toBe("Desk Preview: Conflicts");
+    expect(screen.getByTestId("walkthrough-overflow-badge").textContent).toContain("+15 capped");
+
+    const renderedNodes = screen.getAllByTestId(/^walkthrough-node-/);
+    expect(renderedNodes.length).toBeLessThanOrEqual(MAX_WALKTHROUGH_VISIBLE_NODES);
+    expect(renderedNodes.length).toBe(MAX_WALKTHROUGH_VISIBLE_NODES);
+
+    const renderedFileRows = screen.getAllByTestId("cockpit-file-row");
+    expect(renderedFileRows.length).toBe(MAX_COCKPIT_VISIBLE_FILES);
+
+    expect(screen.getAllByTestId("cockpit-hunk-card")).toHaveLength(2);
+
+    fireEvent.click(screen.getByTestId("walkthrough-node-node_1"));
+    expect(screen.getByTestId("selected-node-summary").textContent).toContain(
+      "Summary for module 1",
+    );
+    expect(screen.getAllByTestId("cockpit-file-row")).toHaveLength(1);
+    expect(screen.getAllByTestId("cockpit-hunk-card")).toHaveLength(1);
+    expect(screen.getByTestId("cockpit-hunk-card").textContent).toContain("src/file_1.ts");
+
+    fireEvent.click(screen.getByText("Clear Filter"));
+    expect(screen.getAllByTestId("cockpit-hunk-card")).toHaveLength(2);
+
+    expect(screen.getByTestId("followup-queue-list").textContent).toContain("tainted");
+
+    fireEvent.click(screen.getByTestId("detach-pty-viewer-btn"));
+    expect(onDetachPtyViewer).toHaveBeenCalledWith("ptyv_0123456789abcdef");
+
+    const input = screen.getByLabelText("Human steer message");
+    fireEvent.change(input, { target: { value: "Focus on conflict in file_1" } });
+    fireEvent.click(screen.getByText("Steer Active Session"));
+    expect(onHumanSteer).toHaveBeenCalledWith("Focus on conflict in file_1");
+  });
+});
