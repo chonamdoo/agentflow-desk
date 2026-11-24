@@ -25,6 +25,11 @@ export interface PinFsOps {
   readdirSync?: (dirPath: string) => readonly PinDirEntry[];
 }
 
+export interface JailMountPlanData {
+  readonly readOnlySubpaths?: readonly string[];
+  readonly blockedSubpaths?: readonly string[];
+}
+
 export interface JailProfileOptions {
   platform: JailPlatform;
   botId: string;
@@ -40,6 +45,7 @@ export interface JailProfileOptions {
   fsOps?: PinFsOps;
   maxProtectedWalkDepth?: number;
   maxProtectedWalkEntries?: number;
+  mountPlan?: JailMountPlanData;
 }
 
 export type GitIsolationScope = "recursive_regex" | "recursive_discovered_mounts" | "acl_subpath";
@@ -147,8 +153,8 @@ const DEFAULT_PROTECTED_WALK_DEPTH = 16;
 const DEFAULT_PROTECTED_WALK_ENTRIES = 100_000;
 const MAX_ALLOWED_WALK_DEPTH = 32;
 const MAX_ALLOWED_WALK_ENTRIES = 250_000;
-const PROTECTED_DIR_NAMES = new Set([".git", ".agent-flow"]);
-const PROTECTED_PATH_SEGMENT_RE = /(?:^|\/)(?:\.git|\.agent-flow)(?:\/|$)/i;
+const PROTECTED_DIR_NAMES = new Set([".git", ".agent-flow", "agent-flow"]);
+const PROTECTED_PATH_SEGMENT_RE = /(?:^|\/)(?:\.git|\.agent-flow|agent-flow)(?:\/|$)/i;
 const SENSITIVE_PATH_SEGMENTS_RE =
   /(^|\/)(?:\.agent-flow|\.git|\.ssh|\.aws|\.gnupg|\.kube|LaunchAgents|LaunchDaemons|Keychains)(\/|$)/i;
 
@@ -507,10 +513,21 @@ export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec
     `(allow file-map-executable (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (literal "${escapedExec}"))`,
     `(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (subpath "/private/etc") (subpath "/dev") (subpath "${escapedWorkspace}") (literal "${escapedExec}"))`,
     '(deny file-read* (regex #"/\\.agent-flow(/|$)"))',
+    '(deny file-read* (regex #"/agent-flow(/|$)"))',
     '(deny file-read* (regex #"/\\.git(/|$)"))',
+    ...(opts.mountPlan?.blockedSubpaths ?? []).map(
+      (sub) => `(deny file-read* (subpath "${escapeSeatbeltString(sub)}"))`,
+    ),
     `(allow file-write* (subpath "${escapedWorkspace}"))`,
     '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
+    '(deny file-write* (regex #"/agent-flow(/|$)"))',
     '(deny file-write* (regex #"/\\.git(/|$)"))',
+    ...(opts.mountPlan?.readOnlySubpaths ?? []).map(
+      (sub) => `(deny file-write* (subpath "${escapeSeatbeltString(sub)}"))`,
+    ),
+    ...(opts.mountPlan?.blockedSubpaths ?? []).map(
+      (sub) => `(deny file-write* (subpath "${escapeSeatbeltString(sub)}"))`,
+    ),
     "(deny network*)",
     `(allow network-outbound (remote ip "localhost:${port}"))`,
   ].join("\n");
@@ -565,6 +582,16 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
       nestedMountArgs.push("--tmpfs", target.path);
     } else {
       nestedMountArgs.push("--ro-bind", "/dev/null", target.path);
+    }
+  }
+  for (const roPath of opts.mountPlan?.readOnlySubpaths ?? []) {
+    if (isAbsolute(roPath) && !/[\0\r\n]/.test(roPath)) {
+      nestedMountArgs.push("--ro-bind-try", roPath, roPath);
+    }
+  }
+  for (const blockedPath of opts.mountPlan?.blockedSubpaths ?? []) {
+    if (isAbsolute(blockedPath) && !/[\0\r\n]/.test(blockedPath)) {
+      nestedMountArgs.push("--tmpfs", blockedPath);
     }
   }
   const args: string[] = [

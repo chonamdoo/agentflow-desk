@@ -1403,6 +1403,64 @@ async function sanitizeAndVerifyRestoredDeskDb(
         }
       }
 
+      if (tables.has("workflow_handoffs")) {
+        db.prepare(
+          "UPDATE workflow_handoffs SET state = 'expired', updated_at = ? WHERE state IN ('queued', 'dispatched')",
+        ).run(nowMs);
+      }
+      if (tables.has("workflow_runs")) {
+        db.prepare(
+          "UPDATE workflow_runs SET status = 'NEEDS_YOU', updated_at = ? WHERE status IN ('RUNNING', 'WAITING_HANDOFF')",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_pages")) {
+        db.prepare(
+          "UPDATE bot_pages SET visibility = 'private', approved_version = NULL, share_approval_id = NULL, share_approval_digest = NULL, updated_at = ? WHERE visibility != 'private'",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_worktrees")) {
+        db.prepare(
+          "UPDATE bot_worktrees SET status = 'RESTORE_QUARANTINE', updated_at = ? WHERE status IN ('PREPARING', 'ACTIVE', 'RELEASING')",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_external_effects")) {
+        db.prepare(
+          "UPDATE bot_external_effects SET state = 'released', pending_cost_micros = 0, confirmed_cost_micros = 0, updated_at = ? WHERE state = 'reserved'",
+        ).run(nowMs);
+        db.prepare(
+          "UPDATE bot_external_effects SET state = 'uncertain', updated_at = ? WHERE state = 'submitted'",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_occurrences")) {
+        db.prepare(
+          "UPDATE bot_occurrences SET state = 'failed', updated_at = ? WHERE state IN ('pending', 'claimed')",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_outbox_deliveries")) {
+        db.prepare(
+          "UPDATE bot_outbox_deliveries SET consumer_lease_owner = NULL, lease_until = NULL, state = 'failed', updated_at = ? WHERE state IN ('pending', 'claimed')",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_watch_cursors")) {
+        const cursorCols = listSqliteColumns(db, "bot_watch_cursors");
+        if (cursorCols.has("paused")) {
+          db.prepare("UPDATE bot_watch_cursors SET paused = 1, updated_at = ?").run(nowMs);
+        }
+      }
+      if (tables.has("p45_install_intents")) {
+        db.prepare(
+          "UPDATE p45_install_intents SET state = 'rejected', updated_at = ? WHERE state = 'previewed'",
+        ).run(nowMs);
+      }
+      if (tables.has("bot_worktree_followups")) {
+        db.prepare(
+          "UPDATE bot_worktree_followups SET status = 'cancelled' WHERE status IN ('queued', 'dispatching')",
+        ).run();
+      }
+      if (tables.has("bot_skill_script_approvals")) {
+        db.prepare("DELETE FROM bot_skill_script_approvals").run();
+      }
+
       if (tables.has("desk_flags")) {
         const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
         const upsertFlag = flagCols.has("updated_at")
@@ -1698,6 +1756,65 @@ async function sanitizeAndVerifyRestoredDeskDb(
             `Post-restore verification failed: enabled rows remain in ${routineTable}`,
           );
         }
+      }
+    }
+
+    if (tables.has("workflow_handoffs")) {
+      const openHandoffs = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM workflow_handoffs WHERE state IN ('queued', 'dispatched')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openHandoffs !== 0) {
+        throw new Error("Post-restore verification failed: active workflow_handoffs remain");
+      }
+    }
+    if (tables.has("bot_pages")) {
+      const publicPages = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM bot_pages WHERE visibility != 'private'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (publicPages !== 0) {
+        throw new Error("Post-restore verification failed: non-private bot_pages remain");
+      }
+    }
+    if (tables.has("bot_worktrees")) {
+      const activeWts = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_worktrees WHERE status IN ('PREPARING', 'ACTIVE', 'RELEASING')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeWts !== 0) {
+        throw new Error("Post-restore verification failed: unquarantined bot_worktrees remain");
+      }
+    }
+    if (tables.has("bot_external_effects")) {
+      const liveEffects = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_external_effects WHERE state IN ('reserved', 'submitted')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (liveEffects !== 0) {
+        throw new Error(
+          "Post-restore verification failed: reserved or submitted bot_external_effects remain",
+        );
+      }
+    }
+    if (tables.has("bot_skill_script_approvals")) {
+      const scriptApprovals = (
+        verifyDb.prepare("SELECT COUNT(*) AS cnt FROM bot_skill_script_approvals").get() as {
+          cnt: number;
+        }
+      ).cnt;
+      if (scriptApprovals !== 0) {
+        throw new Error("Post-restore verification failed: bot_skill_script_approvals remain");
       }
     }
 

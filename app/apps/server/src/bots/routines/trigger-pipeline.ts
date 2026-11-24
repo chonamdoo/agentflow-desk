@@ -27,6 +27,7 @@ export const TriggerSourceSchema = z.enum([
   "mcp_event",
   "email",
   "channel",
+  "watch",
   "schedule",
   "manual",
 ]);
@@ -742,6 +743,8 @@ export class TriggerPipeline {
         }
         return { ok: true, auth: { method: "mcp_session", verified: true }, trust: "untrusted" };
       }
+      case "watch":
+        return { ok: true, auth: { method: "none", verified: true }, trust: "untrusted" };
       case "schedule":
       case "manual":
         return { ok: true, auth: { method: "none", verified: true }, trust: "trusted" };

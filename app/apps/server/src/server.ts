@@ -7,6 +7,8 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
+import { recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
+import { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -47,6 +49,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const log = opts.log ?? (() => {});
   const paths = ensureHome(opts.dataDir);
   const database = openDatabase(paths.db, opts.migrationsDir);
+  recoverBotPlatformOnBoot({ db: database.client });
+  const botRunDriver = new P45RunDriver({ db: database.client });
   const store = new EventStore(database.db);
   const settings = new SettingsStore(paths.settings);
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
@@ -222,6 +226,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   services.checksLoop.start();
   // Settles failed runs whose work moved on, including those left from before a restart.
   services.inboxSettler.start();
+  botRunDriver.start();
   const stopUpdateEvents = services.updates.onChange((status) => hub.broadcastUpdate(status));
   if (isAfdeskFeatureEnabled(flags, "selfUpdate")) services.updates.start();
 
@@ -390,6 +395,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       services.autoRetry.stop();
       services.checksLoop.stop();
       services.inboxSettler.stop();
+      botRunDriver.stop();
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();

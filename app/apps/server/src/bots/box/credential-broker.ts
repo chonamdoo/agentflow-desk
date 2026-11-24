@@ -1,5 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import {
+  assertDestinationAllowed,
+  createSafeEgressGuard,
+  type SsrfPolicyOptions,
+} from "../../security/ssrf-policy";
 import {
   isMetadataOrLocalHostname,
   isPrivateOrReservedIp,
@@ -788,6 +794,53 @@ export class CredentialBroker {
     }
     return out;
   }
+}
+
+export function createPinnedSafeUpstreamFetcher(
+  ssrfOptions: SsrfPolicyOptions = {},
+): UpstreamFetcher {
+  return async (call: UpstreamFetchCall): Promise<UpstreamFetchResponse> => {
+    const validated = await assertDestinationAllowed(call.url, ssrfOptions);
+    const guard = createSafeEgressGuard([validated], ssrfOptions);
+    if (validated.url.protocol !== "https:") {
+      throw new Error("Pinned safe upstream fetcher requires https:");
+    }
+    return new Promise<UpstreamFetchResponse>((resolvePromise, rejectPromise) => {
+      const req = httpsRequest(
+        validated.url,
+        {
+          method: call.method,
+          headers: call.headers,
+          lookup: guard.lookup,
+          timeout: 30_000,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            const headers: Record<string, string> = {};
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (typeof v === "string") headers[k] = v;
+              else if (Array.isArray(v)) headers[k] = v.join(", ");
+            }
+            resolvePromise({
+              status: res.statusCode ?? 502,
+              headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+        },
+      );
+      req.on("error", rejectPromise);
+      req.on("timeout", () => {
+        req.destroy(new Error("Upstream request timed out"));
+      });
+      if (call.body !== undefined) {
+        req.write(call.body);
+      }
+      req.end();
+    });
+  };
 }
 
 export function createCredentialBrokerForTest(

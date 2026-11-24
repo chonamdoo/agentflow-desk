@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { inflateRawSync, inflateSync } from "node:zlib";
+import { CompiledPageBundleSchema } from "@codeden/contracts/bots";
 import { z } from "zod";
+import { IcsCalendarValidator } from "../content/artifact-export";
+import { verifyCompiledPageBundle } from "../pages/sandboxed-page-compiler";
 
 export const DELIVERABLE_TYPES = [
   "csv",
@@ -14,6 +17,8 @@ export const DELIVERABLE_TYPES = [
   "skill_patch",
   "external_effect",
   "af_run",
+  "bot_page",
+  "calendar_ics",
 ] as const;
 
 export type DeliverableType = (typeof DELIVERABLE_TYPES)[number];
@@ -41,6 +46,8 @@ export const DEFAULT_SIGNOFF_REQUIRED: Readonly<Record<DeliverableType, boolean>
   skill_patch: true,
   external_effect: false,
   af_run: false,
+  bot_page: false,
+  calendar_ics: false,
 });
 
 export interface ArtifactVaultBlob {
@@ -2032,6 +2039,72 @@ const afRunValidator: DeliverableValidator = {
   },
 };
 
+const icsValidatorAdapter = new IcsCalendarValidator();
+
+export const calendarIcsValidator: DeliverableValidator = {
+  id: "validator.calendar_ics",
+  version: "1.0.0",
+  deliverableType: "calendar_ics",
+  validate(artifact: ValidatableArtifact): ValidatorResult {
+    const res = icsValidatorAdapter.validate({
+      type: "calendar_ics",
+      artifactSha256: artifact.artifactSha256,
+      vaultRef: artifact.vaultRef,
+      bytes: artifact.bytes,
+      expectedStepId: artifact.expectedStepId,
+      spec: artifact.spec,
+    });
+    return {
+      validatorId: this.id,
+      version: this.version,
+      pass: res.pass,
+      findings: res.findings,
+      metadata: res.metadata,
+    };
+  },
+};
+
+export const botPageValidator: DeliverableValidator = {
+  id: "validator.bot_page",
+  version: "1.0.0",
+  deliverableType: "bot_page",
+  validate(artifact: ValidatableArtifact): ValidatorResult {
+    const findings: ValidatorFinding[] = [];
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(artifact.bytes.toString("utf8"));
+    } catch {
+      return {
+        validatorId: this.id,
+        version: this.version,
+        pass: false,
+        findings: [{ code: "bot_page_invalid_json", message: "bot_page bundle is not valid JSON" }],
+      };
+    }
+    const parsedBundle = CompiledPageBundleSchema.safeParse(parsedJson);
+    if (!parsedBundle.success) {
+      findings.push({
+        code: "bot_page_schema_invalid",
+        message: parsedBundle.error.issues[0]?.message ?? "Invalid compiled page bundle",
+      });
+    } else {
+      const check = verifyCompiledPageBundle(parsedBundle.data);
+      if (!check.ok) {
+        findings.push({
+          code: "bot_page_integrity_failed",
+          message: check.reason,
+        });
+      }
+    }
+    return {
+      validatorId: this.id,
+      version: this.version,
+      pass: findings.length === 0,
+      findings,
+    };
+  },
+};
+
 export class DeliverableValidatorRegistry {
   private readonly validators = new Map<DeliverableType, DeliverableValidator>();
 
@@ -2048,6 +2121,8 @@ export class DeliverableValidatorRegistry {
       skillPatchValidator,
       externalEffectValidator,
       afRunValidator,
+      botPageValidator,
+      calendarIcsValidator,
     ];
     for (const v of defaults) {
       this.validators.set(v.deliverableType, v);
