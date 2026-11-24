@@ -957,6 +957,9 @@ impl Drop for JobClaim<'_> {
             self.remove_if_owned();
             return;
         }
+        if self.expected_owner.is_none() || job_owner(&self.root) != self.expected_owner {
+            return;
+        }
         match self
             .dir
             .lock_timeout_with_stale_or_frozen_ignoring_interrupt(self.drop_lock_timeout)
@@ -3266,6 +3269,32 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
         }
         assert!(!root.join(JOB_DIR).exists());
         drop(held_same);
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held_race = dir.lock().unwrap();
+        let common_bg = common.clone();
+        let root_bg = root.clone();
+        let dropper = std::thread::spawn(move || {
+            let dir_bg = RunDir::open(&common_bg, run).unwrap();
+            let mut claim = JobClaim::new(&dir_bg, root_bg, true);
+            claim.lock_released();
+            claim.drop_lock_timeout = Duration::from_secs(3);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let swapped_pid = std::process::id().saturating_add(2);
+        fs::write(
+            root.join(JOB_DIR).join("ctl/owner.json"),
+            format!("{{\"schema\":1,\"pid\":{swapped_pid},\"start_time\":777}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(JOB_DIR).join("ctl/owner"),
+            format!("{swapped_pid}:777"),
+        )
+        .unwrap();
+        drop(held_race);
+        dropper.join().unwrap();
+        assert!(root.join(JOB_DIR).exists());
 
         let _ = fs::remove_dir_all(&base);
     }

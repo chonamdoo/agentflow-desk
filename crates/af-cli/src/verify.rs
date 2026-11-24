@@ -4324,15 +4324,25 @@ fn write_atomic_nofollow(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
-    let seq = NEXT_OWNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{filename}.tmp.{}.{seq}", std::process::id());
-    let tmp_fd = openat(
-        &dir_fd,
-        &tmp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(io::Error::from)?;
+    let (tmp_name, tmp_fd) = {
+        let mut attempt = 0u8;
+        loop {
+            let seq = NEXT_OWNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".{filename}.tmp.{}.{seq}", std::process::id());
+            match openat(
+                &dir_fd,
+                &candidate,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => break (candidate, fd),
+                Err(rustix::io::Errno::EXIST) if attempt < 8 => {
+                    attempt += 1;
+                }
+                Err(errno) => return Err(io::Error::from(errno)),
+            }
+        }
+    };
     let write_res = (|| -> io::Result<()> {
         let mut file = fs::File::from(tmp_fd);
         file.write_all(bytes)?;
@@ -4351,18 +4361,23 @@ fn write_atomic_nofollow(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result
     Ok(())
 }
 
+fn parse_owner_json(text: &str) -> Option<(u32, u64)> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    if val.get("schema").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let pid = u32::try_from(val.get("pid").and_then(Value::as_u64)?).ok()?;
+    let start = val.get("start_time").and_then(Value::as_u64)?;
+    Some((pid, start))
+}
+
 pub(crate) fn owner_of(dir: &Path) -> Option<(u32, u64)> {
     let ctl = dir.join("ctl");
     let json_path = ctl.join("owner.json");
-    if fs::symlink_metadata(&json_path).is_ok() {
-        let text = crate::scope::read_small_regular_file(&json_path)?;
-        let val: Value = serde_json::from_str(&text).ok()?;
-        if val.get("schema").and_then(Value::as_u64) != Some(1) {
-            return None;
-        }
-        let pid = u32::try_from(val.get("pid").and_then(Value::as_u64)?).ok()?;
-        let start = val.get("start_time").and_then(Value::as_u64)?;
-        return Some((pid, start));
+    if let Some(text) = crate::scope::read_small_regular_file(&json_path)
+        && let Some(parsed) = parse_owner_json(&text)
+    {
+        return Some(parsed);
     }
     let text = crate::scope::read_small_regular_file(&ctl.join("owner"))?;
     let (pid, start) = text.trim().split_once(':')?;
@@ -9031,16 +9046,19 @@ mod probe_closure_guard_tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
         fs::write(job_dir.join("ctl/owner.json"), "{truncated").unwrap();
-        assert_eq!(owner_of(&job_dir), None);
-
-        fs::remove_file(job_dir.join("ctl/owner.json")).unwrap();
         assert_eq!(owner_of(&job_dir), Some((expected_pid, expected_start)));
+
+        fs::remove_file(job_dir.join("ctl/owner")).unwrap();
+        assert_eq!(owner_of(&job_dir), None);
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(job_dir.join("ctl/owner"), job_dir.join("ctl/owner.json"))
-                .unwrap();
-            assert_eq!(owner_of(&job_dir), None);
+            let target_dir = base.join("outside");
+            fs::create_dir_all(&target_dir).unwrap();
+            let sym_job = base.join("sym-job");
+            fs::create_dir_all(&sym_job).unwrap();
+            std::os::unix::fs::symlink(&target_dir, sym_job.join("ctl")).unwrap();
+            assert!(own(&sym_job).is_err());
         }
 
         let _ = fs::remove_dir_all(&base);
