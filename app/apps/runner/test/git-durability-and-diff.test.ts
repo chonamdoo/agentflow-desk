@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import { diffWorkingTree, mergeBase } from "../src/git/diff";
 import { diff as gitDiff } from "../src/git/ops";
 import { ProcessSupervisor } from "../src/process/supervisor";
 import {
+  pendingPruneGeneration,
   pendingPrunesFile,
   readPendingPrunes,
   recordPendingPrune,
@@ -176,6 +177,71 @@ describe("worktree metadata prune durability (#41386)", () => {
     expect(result.pruned.sort()).toEqual([repoA, repoB].sort());
     expect(result.remaining.sort()).toEqual([repoA, repoC].sort());
     expect((await readPendingPrunes(home)).sort()).toEqual([repoA, repoC].sort());
+  });
+
+  it("does not clear a newer pending prune recorded while pruneWorktrees was in flight and evicts generation on clean clear", async () => {
+    const home = tempDir("codeden-prune-gen-home-");
+    dirs.push(home);
+    homes.push(home);
+    const repo = resolve(makeRepo({ "a.txt": "a\n" }));
+    dirs.push(repo);
+
+    await recordPendingPrune(home, repo);
+    expect(pendingPruneGeneration(home, repo)).toBeGreaterThan(0);
+
+    let enteredPrune!: () => void;
+    const pruneEntered = new Promise<void>((resolveReady) => {
+      enteredPrune = resolveReady;
+    });
+    let releasePrune!: () => void;
+    const pruneRelease = new Promise<void>((resolveDone) => {
+      releasePrune = resolveDone;
+    });
+
+    const olderPrune = pruneWorktrees(repo, {
+      home,
+      runPrune: async () => {
+        enteredPrune();
+        await pruneRelease;
+      },
+    });
+
+    await pruneEntered;
+    await recordPendingPrune(home, repo);
+    releasePrune();
+
+    expect(await olderPrune).toBe(true);
+    expect(await readPendingPrunes(home)).toEqual([repo]);
+
+    expect(await pruneWorktrees(repo, { home, runPrune: async () => undefined })).toBe(true);
+    expect(await readPendingPrunes(home)).toEqual([]);
+    expect(pendingPruneGeneration(home, repo)).toBe(0);
+  });
+
+  it("treats only ENOENT as empty and surfaces corrupt or unreadable pending-prunes files", async () => {
+    const home = tempDir("codeden-prune-corrupt-home-");
+    dirs.push(home);
+    homes.push(home);
+    const repo = resolve(makeRepo({ "a.txt": "a\n" }));
+    dirs.push(repo);
+
+    expect(await readPendingPrunes(home)).toEqual([]);
+
+    const file = pendingPrunesFile(home);
+    mkdirSync(resolve(home, "wt"), { recursive: true });
+    writeFileSync(file, "{ not valid json");
+
+    await expect(readPendingPrunes(home)).rejects.toThrow();
+    await expect(recordPendingPrune(home, repo)).rejects.toThrow();
+    await expect(retryPendingPrunes(home)).rejects.toThrow();
+
+    rmSync(file, { force: true });
+    mkdirSync(file, { recursive: true });
+    await expect(readPendingPrunes(home)).rejects.toThrow();
+    await expect(recordPendingPrune(home, repo)).rejects.toThrow();
+
+    rmSync(file, { recursive: true, force: true });
+    expect(await readPendingPrunes(home)).toEqual([]);
   });
 });
 

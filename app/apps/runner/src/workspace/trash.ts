@@ -132,7 +132,11 @@ export function emptyTrash(home: string, opts: TrashOptions = {}): Promise<void>
             opts.log?.(`worktree trash: ${error instanceof Error ? error.message : String(error)}`),
           );
         }
-        await retryPendingPrunes(home, { log: opts.log }).catch(() => undefined);
+        await retryPendingPrunes(home, { log: opts.log }).catch((error: unknown) => {
+          opts.log?.(
+            `worktree pending prune retry failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
       }
     } finally {
       runs.delete(trash);

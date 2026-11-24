@@ -12,6 +12,10 @@ function repoGenKey(home: string, repo: string): string {
   return `${resolve(home)}\0${resolve(repo)}`;
 }
 
+export function pendingPruneGeneration(home: string, repo: string): number {
+  return repoRecordGen.get(repoGenKey(home, repo)) ?? 0;
+}
+
 async function withHomeLock<T>(home: string, task: () => Promise<T>): Promise<T> {
   const key = resolve(home);
   const prev = homeLocks.get(key) ?? Promise.resolve();
@@ -35,24 +39,28 @@ export function pendingPrunesFile(home: string): string {
 }
 
 async function readPendingPrunesUnlocked(home: string): Promise<string[]> {
+  let raw: string;
   try {
-    const raw = await readFile(pendingPrunesFile(home), "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of parsed) {
-      if (typeof item !== "string" || !item.trim()) continue;
-      const normalized = resolve(item);
-      if (seen.has(normalized)) continue;
-      seen.add(normalized);
-      out.push(normalized);
-      if (out.length >= MAX_PENDING_PRUNES) break;
-    }
-    return out;
-  } catch {
-    return [];
+    raw = await readFile(pendingPrunesFile(home), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return [];
+    throw error;
   }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Invalid pending-prunes file: expected a JSON array");
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const normalized = resolve(item);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= MAX_PENDING_PRUNES) break;
+  }
+  return out;
 }
 
 export async function readPendingPrunes(home: string): Promise<string[]> {
@@ -62,7 +70,7 @@ export async function readPendingPrunes(home: string): Promise<string[]> {
 async function writePendingPrunesUnlocked(home: string, repos: string[]): Promise<void> {
   const file = pendingPrunesFile(home);
   if (repos.length === 0) {
-    await rm(file, { force: true }).catch(() => undefined);
+    await rm(file, { force: true });
     return;
   }
   await mkdir(dirname(file), { recursive: true });
@@ -87,19 +95,31 @@ export async function recordPendingPrune(home: string, repo: string): Promise<vo
     const current = await readPendingPrunesUnlocked(home);
     if (current.includes(normalized)) return;
     current.push(normalized);
-    await writePendingPrunesUnlocked(home, current).catch(() => undefined);
+    await writePendingPrunesUnlocked(home, current);
   });
 }
 
-export async function clearPendingPrune(home: string, repo: string): Promise<void> {
+export async function clearPendingPrune(
+  home: string,
+  repo: string,
+  expectedGen?: number,
+): Promise<boolean> {
   const normalized = resolve(repo);
-  await withHomeLock(home, async () => {
+  return withHomeLock(home, async () => {
+    const key = repoGenKey(home, normalized);
+    const currentGen = repoRecordGen.get(key) ?? 0;
+    if (expectedGen !== undefined && currentGen !== expectedGen) return false;
     const current = await readPendingPrunesUnlocked(home);
-    if (!current.includes(normalized)) return;
+    if (!current.includes(normalized)) {
+      repoRecordGen.delete(key);
+      return false;
+    }
     await writePendingPrunesUnlocked(
       home,
       current.filter((item) => item !== normalized),
-    ).catch(() => undefined);
+    );
+    repoRecordGen.delete(key);
+    return true;
   });
 }
 
@@ -113,10 +133,7 @@ export async function retryPendingPrunes(
   home: string,
   opts: RetryPendingPrunesOptions = {},
 ): Promise<{ pruned: string[]; remaining: string[] }> {
-  const snapshot = await withHomeLock(home, async () => {
-    if (!existsSync(pendingPrunesFile(home))) return [];
-    return readPendingPrunesUnlocked(home);
-  });
+  const snapshot = await withHomeLock(home, () => readPendingPrunesUnlocked(home));
   if (snapshot.length === 0) return { pruned: [], remaining: [] };
 
   const skipped = new Set((opts.skip ?? []).map((repo) => resolve(repo)));
@@ -144,15 +161,20 @@ export async function retryPendingPrunes(
 
   const remaining = await withHomeLock(home, async () => {
     const latest = await readPendingPrunesUnlocked(home);
+    const evictedKeys: string[] = [];
     const nextRemaining = latest.filter((repo) => {
       const genAtAttempt = removable.get(repo);
       if (genAtAttempt === undefined) return true;
-      const currentGen = repoRecordGen.get(repoGenKey(home, repo)) ?? 0;
-      return currentGen !== genAtAttempt;
+      const key = repoGenKey(home, repo);
+      const currentGen = repoRecordGen.get(key) ?? 0;
+      if (currentGen !== genAtAttempt) return true;
+      evictedKeys.push(key);
+      return false;
     });
     if (nextRemaining.length !== latest.length) {
-      await writePendingPrunesUnlocked(home, nextRemaining).catch(() => undefined);
+      await writePendingPrunesUnlocked(home, nextRemaining);
     }
+    for (const key of evictedKeys) repoRecordGen.delete(key);
     return nextRemaining;
   });
 

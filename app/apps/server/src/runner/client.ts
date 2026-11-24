@@ -196,6 +196,12 @@ export class RunnerClient {
         const lastSeq = messages.at(-1)?.seq ?? 0;
         this.opts.log?.(`runner: failed to store event ${lastSeq}: ${String(error)}`);
       },
+      onRunnerHalted: (runnerId, bufferedCount) => {
+        this.opts.log?.(
+          `runner: halted after ${bufferedCount} uncommitted events for ${runnerId}; reconnecting to replay`,
+        );
+        void this.transport?.close("event batch commit halted");
+      },
     });
   }
 
@@ -410,6 +416,9 @@ export class RunnerClient {
           this.handle(msg, settle);
         } catch (error) {
           this.opts.log?.(`runner: bad message: ${(error as Error).message}`);
+          if (welcomed && this.current.state !== "connected") {
+            settle(error instanceof Error ? error : new Error(String(error)));
+          }
         }
       },
       onClose: (detail) => {
@@ -476,17 +485,21 @@ export class RunnerClient {
     const wasConnected = this.current.state === "connected";
     this.transport = undefined;
     if (wasConnected && this.runnerId) {
-      this.opts.store.append([
-        {
-          type: "runner.disconnected",
-          sessionId: null,
-          payload: {
-            ...this.recordRef(),
-            runnerId: this.runnerId,
-            reason: this.opts.link && detail ? detail : "connection closed",
+      try {
+        this.opts.store.append([
+          {
+            type: "runner.disconnected",
+            sessionId: null,
+            payload: {
+              ...this.recordRef(),
+              runnerId: this.runnerId,
+              reason: this.opts.link && detail ? detail : "connection closed",
+            },
           },
-        },
-      ]);
+        ]);
+      } catch (error) {
+        this.opts.log?.(`runner: failed to record disconnect: ${String(error)}`);
+      }
     }
     this.failPending("connection closed");
     if (this.current.state !== "incompatible") {
