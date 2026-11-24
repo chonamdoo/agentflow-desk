@@ -1653,7 +1653,9 @@ fn collection_lock(
         None => crate::scope::lock_run_bounded(&cx.dir, &cx.run),
         Some(until) => {
             let lock = cx.dir.try_lock_until(until).map_err(|e| {
-                if e.kind() == io::ErrorKind::TimedOut {
+                if e.kind() == io::ErrorKind::Interrupted || af_sandbox::interrupted() {
+                    ("interrupted; nothing was recorded".into(), 130)
+                } else if e.kind() == io::ErrorKind::TimedOut {
                     (COLLECT_LOCK_HELD.to_owned(), 2)
                 } else {
                     io_fail(e)

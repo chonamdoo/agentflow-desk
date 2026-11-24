@@ -218,6 +218,9 @@ pub(crate) fn probe_lock(cx: &Context<'_>) -> Result<Option<crate::store::RunLoc
     if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
         match cx.dir.try_lock_until(dl) {
             Ok(lock) => Ok(Some(lock)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                Err(("interrupted; nothing was recorded".into(), 130))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
             Err(e) => Err((format!("run lock: {e}"), 1)),
         }

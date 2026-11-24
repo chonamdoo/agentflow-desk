@@ -4276,9 +4276,6 @@ fn in_flight(
     busy
 }
 
-/// §33.14: the one-line note for a `Verify` decision whose every stack is
-/// run by a live verify of another process; `None` otherwise. Reads the
-/// ledger records and the owner files only — it creates and writes nothing.
 pub const RUNNING_ADVICE: &str = "do other work or wait before running it once";
 
 pub(crate) fn read_root(common: Option<&Path>, records: &[Record], run: &str) -> Option<PathBuf> {
@@ -4778,6 +4775,12 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         };
         let lock = match lock_res {
             Ok(lock) => lock,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                return Err((
+                    "interrupted; verify stopped and nothing was recorded".into(),
+                    130,
+                ));
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::TimedOut
                     && cx.wait_budget.is_some_and(|b| b.borrow().bounded()) =>
@@ -5023,6 +5026,9 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             }
             (vec![last_seq; n], seq)
         };
+        if let Some(budget) = cx.wait_budget {
+            budget.borrow_mut().mark_launched();
+        }
         let base = root.join(job_seq.to_string());
         if !is_outside_scoped {
             // Unscoped & InWorkerLeaf create `base` under lock; scoped never deletes an existing dir (#163 B1).
@@ -5168,6 +5174,12 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         {
             match cx.dir.try_lock_until(dl) {
                 Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                    return Err((
+                        "interrupted; verify stopped and nothing was recorded".into(),
+                        130,
+                    ));
+                }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     return Ok(Ran {
                         appended,

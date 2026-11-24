@@ -740,6 +740,9 @@ impl Writer<'_> {
                 self.after_acquire()?;
                 Ok(true)
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                Err(("interrupted; nothing was recorded".into(), 130))
+            }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
             Err(e) => Err((format!("run lock: {e}"), 1)),
         }
@@ -1709,14 +1712,27 @@ fn wait_for_review(
     )
 }
 
-fn lock_held_detail(next: &str) -> String {
-    format!(
-        "the run lock is held by another process; this call waited for it until its bound and wrote \
-         nothing; the run is not stuck — do not end the session; run `{next}` again"
-    )
+fn lock_held_detail(next: &str, appended_len: usize) -> String {
+    if appended_len == 0 {
+        format!(
+            "the run lock is held by another process; this call waited for it until its bound and wrote \
+             nothing; the run is not stuck — do not end the session; run `{next}` again"
+        )
+    } else {
+        format!(
+            "the run lock is held by another process; this call wrote {appended_len} earlier record(s) \
+             before waiting until its bound; the run is not stuck — do not end the session; run `{next}` again"
+        )
+    }
 }
 
-fn lock_held_outcome(dir: &RunDir, run: &str, ws: Option<&str>, principal: Principal) -> Outcome {
+fn lock_held_outcome(
+    dir: &RunDir,
+    run: &str,
+    ws: Option<&str>,
+    principal: Principal,
+    appended: &[u64],
+) -> Outcome {
     let read = read_records(dir)?;
     let raw_decision = af_core::decide_read(&read);
     let decision = if read.error.is_none() {
@@ -1727,7 +1743,7 @@ fn lock_held_outcome(dir: &RunDir, run: &str, ws: Option<&str>, principal: Princ
     let body = json!({
         "run": run,
         "decision": decision,
-        "appended": [],
+        "appended": appended,
         "observed": {"lock": "held_by_another_process"},
     });
     let mut out = line(&body);
@@ -1742,10 +1758,17 @@ fn lock_held_outcome(dir: &RunDir, run: &str, ws: Option<&str>, principal: Princ
             .unwrap_or("af continue")
             .to_owned();
         status["reason"] = json!("lock_held");
-        status["detail"] = json!(lock_held_detail(&next));
+        status["detail"] = json!(lock_held_detail(&next, appended.len()));
         out.push_str(&project::v1_lines(&status));
     }
     Ok((out, crate::exit_code(&decision)))
+}
+
+struct WaitOutcome<'a> {
+    kind: &'static str,
+    waited: crate::attach::Waited,
+    waited_s: u64,
+    appended: &'a [u64],
 }
 
 fn waiter_outcome(
@@ -1753,10 +1776,14 @@ fn waiter_outcome(
     dir: &RunDir,
     run: &str,
     principal: Principal,
-    kind: &'static str,
-    waited: crate::attach::Waited,
-    waited_s: u64,
+    wait: WaitOutcome<'_>,
 ) -> Outcome {
+    let WaitOutcome {
+        kind,
+        waited,
+        waited_s,
+        appended,
+    } = wait;
     let read = read_records(dir)?;
     let raw_decision = af_core::decide_read(&read);
     let decision = if read.error.is_none() {
@@ -1773,15 +1800,16 @@ fn waiter_outcome(
             crate::attach::Waited::Settled => "settled",
             crate::attach::Waited::OwnerGone => "owner_gone",
             crate::attach::Waited::Deadline => "deadline",
+            crate::attach::Waited::Unreadable => "unreadable",
         }),
     );
     let ended = read.error.is_none() && runsel::ended(&read.ledger.records);
     match waited {
-        crate::attach::Waited::Settled if !ended => {
+        crate::attach::Waited::Settled if !ended && read.error.is_none() => {
             observed.insert("deferred".into(), json!("continue"));
             observed.insert("deferred_reason".into(), json!("result_arrived"));
         }
-        crate::attach::Waited::OwnerGone if !ended => {
+        crate::attach::Waited::OwnerGone if !ended && read.error.is_none() => {
             observed.insert("deferred".into(), json!(kind));
             observed.insert("deferred_reason".into(), json!("owner_gone"));
         }
@@ -1790,7 +1818,7 @@ fn waiter_outcome(
     let body = json!({
         "run": run,
         "decision": decision,
-        "appended": [],
+        "appended": appended,
         "observed": observed,
     });
     let mut out = line(&body);
@@ -2095,8 +2123,14 @@ fn continue_run_in(
     let mut dir = open_run(&w.common, &run)?;
     let mut read = read_records(&dir)?;
     dir.report_appends(appends.clone());
+    let is_recovery =
+        opts.take_over || opts.approve.is_some() || opts.reject.is_some() || opts.clear_stale_lock;
     let budget = std::cell::RefCell::new(if opts.observe_only {
         crate::attach::WaitBudget::from_deadline(opts.observe_deadline)
+    } else if is_recovery && opts.wait_max.is_none() {
+        crate::attach::WaitBudget::new(
+            crate::attach::resolve_wait_max(None).unwrap_or(crate::attach::WAIT_MAX_DEFAULT_S),
+        )
     } else {
         crate::attach::WaitBudget::new(crate::attach::resolve_wait_max(opts.wait_max)?)
     });
@@ -2115,14 +2149,14 @@ fn continue_run_in(
             let principal =
                 principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
             let ws_name = runsel::integration_ws(&read.ledger.records).map(|w| w.0);
-            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal);
+            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal, &[]);
         }
         crate::seams::fault("continue.before_collect")?;
         if !crate::managed::collect_for_continue_bounded(&run, &mut progress.collected, dl)? {
             let principal =
                 principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
             let ws_name = runsel::integration_ws(&read.ledger.records).map(|w| w.0);
-            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal);
+            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal, &[]);
         }
         read = read_records(&dir)?;
     }
@@ -2203,9 +2237,12 @@ fn continue_run_in(
                     &dir,
                     &run,
                     principal,
-                    "verify",
-                    waited,
-                    budget.borrow().elapsed_s(),
+                    WaitOutcome {
+                        kind: "verify",
+                        waited,
+                        waited_s: budget.borrow().elapsed_s(),
+                        appended: &[],
+                    },
                 );
             }
             Decision::Review
@@ -2219,9 +2256,12 @@ fn continue_run_in(
                     &dir,
                     &run,
                     principal,
-                    "review",
-                    waited,
-                    budget.borrow().elapsed_s(),
+                    WaitOutcome {
+                        kind: "review",
+                        waited,
+                        waited_s: budget.borrow().elapsed_s(),
+                        appended: &[],
+                    },
                 );
             }
             _ => {}
@@ -2240,12 +2280,15 @@ fn continue_run_in(
         let lock = if let Some(dl) = budget.borrow_mut().next_lock_deadline() {
             match dir.try_lock_until(dl) {
                 Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                    return Err(("interrupted; nothing was recorded".into(), 130));
+                }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     if opts.observe_only {
                         return Err((OBSERVE_LOCK_HELD.to_owned(), 2));
                     }
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &[]);
                 }
                 Err(e) => return Err((format!("run lock: {e}"), 1)),
             }
@@ -2268,7 +2311,7 @@ fn continue_run_in(
                 return Err((OBSERVE_LOCK_HELD.to_owned(), 2));
             }
             let ws_name = ws.as_ref().map(|w| w.0.as_str());
-            return lock_held_outcome(&dir, &run, ws_name, principal);
+            return lock_held_outcome(&dir, &run, ws_name, principal, &[]);
         }
         if rounds == OBSERVE_ROUNDS {
             return Err((
@@ -2784,7 +2827,7 @@ fn continue_run_in(
                 check_delegated_interrupt()?;
                 if ran.timed_out || !wr.acquire_with_budget(&budget)? {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 observed.insert("task_verify".into(), json!("ran"));
                 ran_jobs.push((task, attempt, sha));
@@ -2943,7 +2986,7 @@ fn continue_run_in(
                 check_delegated_interrupt()?;
                 if timed_out || !wr.acquire_with_budget(&budget)? {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 observed.insert(probe_kind.into(), json!(outcome));
                 if recorded {
@@ -3016,7 +3059,7 @@ fn continue_run_in(
                 check_delegated_interrupt()?;
                 if ran.timed_out {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 if ran.busy
                     && !budget.borrow().launched()
@@ -3028,14 +3071,17 @@ fn continue_run_in(
                         &dir,
                         &run,
                         principal,
-                        "verify",
-                        waited,
-                        budget.borrow().elapsed_s(),
+                        WaitOutcome {
+                            kind: "verify",
+                            waited,
+                            waited_s: budget.borrow().elapsed_s(),
+                            appended: &wr.appended,
+                        },
                     );
                 }
                 if !wr.acquire_with_budget(&budget)? {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 if ran.cleanup_failed {
                     observed.insert("verify_cleanup".into(), json!("failed"));
@@ -3145,7 +3191,7 @@ fn continue_run_in(
                 check_delegated_interrupt()?;
                 if ran.timed_out {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 if ran.busy
                     && !budget.borrow().launched()
@@ -3157,14 +3203,17 @@ fn continue_run_in(
                         &dir,
                         &run,
                         principal,
-                        "review",
-                        waited,
-                        budget.borrow().elapsed_s(),
+                        WaitOutcome {
+                            kind: "review",
+                            waited,
+                            waited_s: budget.borrow().elapsed_s(),
+                            appended: &wr.appended,
+                        },
                     );
                 }
                 if !wr.acquire_with_budget(&budget)? {
                     let ws_name = ws.as_ref().map(|w| w.0.as_str());
-                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                    return lock_held_outcome(&dir, &run, ws_name, principal, &wr.appended);
                 }
                 // §21 2026-10-29: a reviewer's HOME has no login files; say
                 // which provider failed to authenticate and from which env.
@@ -8200,6 +8249,61 @@ mod target_changed_render_tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn lock_held_outcome_preserves_earlier_appended_seqs_and_detail() {
+        let base = std::env::temp_dir().join(format!(
+            "af-lock-held-appended-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run = "0192f3a4-5b6c-7001-8000-0000000000d9";
+        let run_dir = base.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let raw = af_core::ledger::seal_genesis(
+            run,
+            serde_json::json!({
+                "ts": "2026-11-24T00:00:00Z",
+                "type": "run.created",
+                "run": run,
+                "schema": 1,
+                "actor": {"kind": "controller"},
+                "payload": {
+                    "kit_version": crate::VERSION,
+                    "render_format": "1",
+                    "pricing_digest": "d".repeat(64),
+                    "prompt_protocol_digest": "d".repeat(64),
+                    "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+                    "enforcement": "none",
+                    "integration_base_oid": "a".repeat(40),
+                    "cost": {"coverage": "none"}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        std::fs::write(run_dir.join("ledger.jsonl"), raw).unwrap();
+        let dir = crate::store::RunDir::open(&base, run).unwrap();
+
+        let (out_with, _) =
+            lock_held_outcome(&dir, run, Some("int-run"), Principal::Human, &[7, 8]).unwrap();
+        let first_line = out_with.lines().next().unwrap();
+        let body: serde_json::Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(body["appended"], serde_json::json!([7, 8]));
+        assert!(out_with.contains("wrote 2 earlier record(s) before waiting"));
+
+        let (out_empty, _) =
+            lock_held_outcome(&dir, run, Some("int-run"), Principal::Human, &[]).unwrap();
+        assert!(out_empty.contains("wrote nothing"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

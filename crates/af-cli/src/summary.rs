@@ -162,6 +162,7 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
     af_core::sort::by(&mut verify, &mut |a, b| a.0.cmp(&b.0));
     af_core::sort::by(&mut observed_by_stack, &mut |a, b| a.0.cmp(&b.0));
     af_core::sort::by(&mut review, &mut |a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut calls, &mut |a, b| a.0.cmp(&b.0));
     let open: Vec<&String> = opened.iter().filter(|d| !answered.contains(d)).collect();
     let unobserved = calls
         .iter()

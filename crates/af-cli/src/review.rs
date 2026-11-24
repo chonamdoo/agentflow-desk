@@ -1736,6 +1736,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let dmg_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
             match cx.dir.try_lock_until(dl) {
                 Ok(lock) => lock,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() =>
+                {
+                    return Err((
+                        "interrupted; the reviewers were ended and nothing was recorded".into(),
+                        130,
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     return Ok(Ran::timed_out(appended));
                 }
@@ -1898,6 +1906,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let pre_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
             match cx.dir.try_lock_until(dl) {
                 Ok(lock) => lock,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() =>
+                {
+                    return Err((
+                        "interrupted; the reviewers were ended and nothing was recorded".into(),
+                        130,
+                    ));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     return Ok(Ran::timed_out(appended));
                 }
@@ -1935,6 +1951,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             pre,
             &vec![None; n],
         )?);
+        if let Some(wb) = cx.wait_budget {
+            wb.borrow_mut().mark_launched();
+        }
         budget_crash("after_reservation");
         drop(pre_lock);
     }
@@ -2520,6 +2539,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     {
         match cx.dir.try_lock_until(dl) {
             Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+                return Err((
+                    "interrupted; the reviewers were ended and nothing was recorded".into(),
+                    130,
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 return Ok(Ran::timed_out(appended));
             }

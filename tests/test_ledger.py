@@ -683,10 +683,7 @@ def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path,
         proc = subprocess.Popen([str(af_bin), "continue", "--run", run, *args], cwd=repo, env=_env(repo),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 20
-        if wait_max is None:
-            time.sleep(1.5)
-            assert proc.poll() is None, proc.communicate()
-        while wait_max is not None and not _waiting_on_lock(proc.pid):
+        while not _waiting_on_lock(proc.pid):
             assert proc.poll() is None, proc.communicate()
             assert time.monotonic() < deadline, "continue never waited on the run lock"
             time.sleep(0.02)

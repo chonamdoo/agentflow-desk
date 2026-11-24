@@ -528,7 +528,6 @@ pub fn budget_enforcement(records: &[Record]) -> Option<Value> {
     }))
 }
 
-/// The v1 keys (§5), with opt-in controller admission limits only.
 pub(crate) fn finish_pending(records: &[Record], decision: &Decision) -> bool {
     *decision == Decision::Done
         && !records
@@ -557,6 +556,7 @@ pub(crate) fn finish_pending_detail(ws: &str) -> String {
     )
 }
 
+/// The v1 keys (§5), with opt-in controller admission limits only.
 pub fn status_json(
     run: &str,
     ws: &str,

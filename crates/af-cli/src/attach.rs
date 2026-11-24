@@ -243,6 +243,7 @@ pub enum Waited {
     Settled,
     OwnerGone,
     Deadline,
+    Unreadable,
 }
 
 pub fn wait(
@@ -253,36 +254,55 @@ pub fn wait(
     settled: &mut dyn FnMut(&[Record]) -> bool,
 ) -> Result<Waited, Fail> {
     let unreadable = |e: io::Error| (format!("run {run}: the ledger cannot be followed: {e}"), 1);
+    let interrupted = || ("interrupted; waiting stopped".to_owned(), 130);
+    if af_sandbox::interrupted() {
+        return Err(interrupted());
+    }
     if Instant::now() >= deadline {
         return Ok(Waited::Deadline);
     }
     let stamp = dir.ledger_stamp().map_err(unreadable)?;
     let bytes = dir.read_ledger_quiet().map_err(unreadable)?;
     let read = af_core::read(&bytes, run);
-    if read.error.is_some() || settled(&read.ledger.records) {
+    if read.error.is_some() {
+        return Ok(Waited::Unreadable);
+    }
+    if settled(&read.ledger.records) {
         return Ok(Waited::Settled);
     }
     let mut records = read.ledger.records;
     let mut tail = LedgerTail::new(dir, stamp, &bytes).map_err(unreadable)?;
     drop(bytes);
     loop {
+        if af_sandbox::interrupted() {
+            return Err(interrupted());
+        }
         if Instant::now() >= deadline {
             return Ok(Waited::Deadline);
         }
         let owner_alive = alive(&records);
+        if af_sandbox::interrupted() {
+            return Err(interrupted());
+        }
         if Instant::now() >= deadline {
             return Ok(Waited::Deadline);
         }
         match tail.poll().map_err(unreadable)? {
             Tail::Quiet => {}
             changed @ (Tail::Appended(_) | Tail::Replaced) => {
+                if af_sandbox::interrupted() {
+                    return Err(interrupted());
+                }
                 if Instant::now() >= deadline {
                     return Ok(Waited::Deadline);
                 }
                 let stamp = dir.ledger_stamp().map_err(unreadable)?;
                 let bytes = dir.read_ledger_quiet().map_err(unreadable)?;
                 let read = af_core::read(&bytes, run);
-                if read.error.is_some() || settled(&read.ledger.records) {
+                if read.error.is_some() {
+                    return Ok(Waited::Unreadable);
+                }
+                if settled(&read.ledger.records) {
                     return Ok(Waited::Settled);
                 }
                 records = read.ledger.records;
@@ -293,6 +313,9 @@ pub fn wait(
         }
         if !owner_alive {
             return Ok(Waited::OwnerGone);
+        }
+        if af_sandbox::interrupted() {
+            return Err(interrupted());
         }
         let now = Instant::now();
         if now >= deadline {
@@ -540,7 +563,7 @@ mod tests {
         next_obj.insert("actor".into(), serde_json::json!({"kind": "controller"}));
         next_obj.insert(
             "payload".into(),
-            serde_json::json!({"state": "changed", "digest": "d1"}),
+            serde_json::json!({"state": "mismatch", "digest": "d1"}),
         );
         next_obj.insert("prev_hash".into(), serde_json::json!(prev));
         next_obj.insert("run".into(), serde_json::json!(RUN));
@@ -557,7 +580,7 @@ mod tests {
         appended.push(b'\n');
 
         let started = Instant::now();
-        let deadline = started + Duration::from_millis(600);
+        let deadline = started + Duration::from_secs(5);
         let writer_path = ledger_path.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(350));
@@ -580,12 +603,28 @@ mod tests {
         handle.join().unwrap();
         let elapsed = started.elapsed();
         assert!(cached_len > 0);
-        assert!(matches!(outcome, Waited::Settled | Waited::Deadline));
+        assert_eq!(outcome, Waited::Settled);
         assert!(
-            elapsed < Duration::from_millis(600) + WAIT_HEADROOM,
+            elapsed < Duration::from_secs(5) + WAIT_HEADROOM,
             "4MB arrival exceeded wait_max + headroom: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wait_reports_unreadable_when_ledger_corrupts() {
+        let lines = chain(2);
+        let (fx, dir) = Fixture::new("unreadable", &lines);
+        fx.replace("{corrupt\n");
+        let outcome = wait(
+            &dir,
+            RUN,
+            Instant::now() + Duration::from_secs(2),
+            &mut |_| true,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(outcome, Waited::Unreadable);
     }
 
     #[test]

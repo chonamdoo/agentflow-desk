@@ -678,8 +678,17 @@ impl RunDir {
     }
 
     pub fn read_ledger_from(&self, offset: u64) -> io::Result<Option<Vec<u8>>> {
-        use std::io::{Seek, SeekFrom};
+        use std::io::{Read, Seek, SeekFrom};
 
+        const MAX_TAIL_READ_BYTES: u64 = 64 * 1024 * 1024;
+        #[cfg(feature = "test-seams")]
+        if std::env::var("AF_TEST_FAULT")
+            .ok()
+            .is_some_and(|v| v.contains("ledger.corrupt_on_read"))
+            && crate::seams::fault_fail_quiet("ledger.corrupt_on_read")
+        {
+            return Ok(None);
+        }
         let fd = match openat(
             &self.dir,
             LEDGER,
@@ -694,13 +703,17 @@ impl RunDir {
         if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
             return Err(io::Error::other("ledger is not a regular file"));
         }
-        if u64::try_from(st.st_size).unwrap_or(0) < offset {
+        let size = u64::try_from(st.st_size).unwrap_or(0);
+        if size < offset || size.saturating_sub(offset) > MAX_TAIL_READ_BYTES {
             return Ok(None);
         }
         let mut file = File::from(fd);
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take(MAX_TAIL_READ_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_TAIL_READ_BYTES {
+            return Ok(None);
+        }
         Ok(Some(bytes))
     }
 
@@ -835,32 +848,55 @@ impl RunDir {
                 "the bound has passed; the run lock was not tried",
             )
         };
+        let interrupted_err = || {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "interrupted while waiting for run lock",
+            )
+        };
+        if af_sandbox::interrupted() {
+            return Err(interrupted_err());
+        }
         if std::time::Instant::now() >= deadline {
             return Err(timed_out());
         }
         self.ensure_lock_names(false)?;
+        let lock_path = self
+            .common
+            .join("agent-flow")
+            .join("runs")
+            .join(&self.run)
+            .join(LOCK);
         loop {
-            if std::time::Instant::now() >= deadline {
+            if af_sandbox::interrupted() {
+                return Err(interrupted_err());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return Err(timed_out());
             }
             let (file, held) = self.open_verified_run_lock()?;
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return Err(timed_out());
             }
-            match file.try_lock() {
-                Ok(()) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(timed_out());
-                    }
-                    let lock = self.finish_run_lock(file, &held)?;
-                    if std::time::Instant::now() >= deadline {
-                        drop(lock);
-                        return Err(timed_out());
-                    }
-                    return Ok(lock);
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            if af_sandbox::flock_exclusive_slice(&file, slice)? {
+                if std::time::Instant::now() >= deadline {
+                    drop(file);
+                    return Err(timed_out());
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                let lock = self.finish_run_lock(file, &held)?;
+                if std::time::Instant::now() >= deadline {
+                    drop(lock);
+                    return Err(timed_out());
+                }
+                return Ok(lock);
+            }
+            if af_sandbox::interrupted() {
+                return Err(interrupted_err());
             }
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -869,9 +905,38 @@ impl RunDir {
                     "the run lock is held; try again",
                 ));
             }
-            std::thread::sleep(
-                std::time::Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
-            );
+            if !crate::seams::disabled("lock_evidence")
+                && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+            {
+                let cur = crate::control::current_holder_evidence_in(
+                    &file,
+                    Some(&self.dir),
+                    Some("ledger.lock.owner"),
+                );
+                let kill_dl = deadline.min(now + Duration::from_secs(3));
+                if crate::control::kill_lock_holder_if_expired_or_frozen_in(
+                    &file,
+                    Some(&self.dir),
+                    Some("ledger.lock.owner"),
+                    &lock_path,
+                    cur,
+                    kill_dl,
+                )? {
+                    if std::time::Instant::now() < deadline
+                        && let Ok((f2, h2)) = self.open_verified_run_lock()
+                        && f2.try_lock().is_ok()
+                    {
+                        let lock = self.finish_run_lock(f2, &h2)?;
+                        if std::time::Instant::now() < deadline {
+                            return Ok(lock);
+                        }
+                        drop(lock);
+                        return Err(timed_out());
+                    }
+                    continue;
+                }
+            }
         }
     }
 

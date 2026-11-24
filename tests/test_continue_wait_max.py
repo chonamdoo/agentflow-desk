@@ -423,3 +423,49 @@ def test_waiter_waits_for_live_review_and_hits_deadline(af_bin: Path, tmp_path: 
         assert _ledger_bytes(rp, body) == before
     finally:
         _stop_proc(owner)
+
+
+def test_recovery_clear_stale_lock_tolerates_malformed_wait_max_env(af_bin: Path, tmp_path: Path):
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    run = body["run"]
+    ws = sh.ws_of(body)
+    env = ih.env(rp.home, {"AF_CONTINUE_WAIT_MAX": "not-a-number"}, path="/usr/bin:/bin")
+    res = subprocess.run(
+        [str(rp.binary), "continue", "--run", run, "--clear-stale-lock"],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert "AF_CONTINUE_WAIT_MAX" not in res.stderr, res.stderr
+    assert res.returncode != 2 or "AF_CONTINUE_WAIT_MAX" not in res.stderr, res.stderr
+
+
+def test_waiter_stops_promptly_on_sigint_without_mutating_ledger(af_bin: Path, tmp_path: Path):
+    rp, body, owner, _, _ = _setup_live_verify(af_bin, tmp_path)
+    try:
+        before = _ledger_bytes(rp, body)
+        ws = f"int-{body['run']}"
+        env = ih.env(rp.home, None, path="/usr/bin:/bin")
+        started = time.monotonic()
+        waiter = subprocess.Popen(
+            [str(rp.binary), "continue", "--worktree", ws, "--wait-max", "30"],
+            cwd=rp.leader,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.5)
+            assert waiter.poll() is None, waiter.communicate()
+            waiter.send_signal(signal.SIGINT)
+            waiter.communicate(timeout=5)
+        finally:
+            _stop_proc(waiter)
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, elapsed
+        assert waiter.returncode in (130, -signal.SIGINT), waiter.returncode
+        assert _ledger_bytes(rp, body) == before
+    finally:
+        _stop_proc(owner)

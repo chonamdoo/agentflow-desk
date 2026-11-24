@@ -158,14 +158,11 @@ impl Git {
                 ));
             }
         }
-        let listed: Vec<&[u8]> = output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .collect();
+        let listed: std::collections::BTreeSet<&[u8]> =
+            af_core::sort::btree_set(output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()));
         Ok(quoted
             .iter()
-            .map(|p| listed.contains(&p.as_slice()))
+            .map(|p| listed.contains(p.as_slice()))
             .collect())
     }
 }
