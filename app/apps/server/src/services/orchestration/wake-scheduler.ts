@@ -42,6 +42,8 @@ interface Pending {
   again: boolean;
 }
 
+const MAX_HISTORY_KEYS = 1024;
+
 /**
  * Batches notices into debounced wakes per target (`pm:<projectId>`, `orchestrator`) with a
  * loop guard (§8.2): notices arriving close together become one "updates since your last
@@ -50,8 +52,6 @@ interface Pending {
  * is dropped. The orchestration service runs one for notice wakes and one for the
  * orchestrator's messages to PMs (`LoopGuard`), so each conversation is counted on its own.
  */
-const MAX_HISTORY_KEYS = 1024;
-
 export class WakeScheduler {
   private readonly pending = new Map<string, Pending>();
   private readonly history = new Map<string, number[]>();
@@ -164,11 +164,6 @@ export class WakeScheduler {
       const kept = times.filter((t) => t > since);
       if (kept.length === 0) this.history.delete(k);
       else if (kept.length !== times.length) this.history.set(k, kept);
-    }
-    while (this.history.size > MAX_HISTORY_KEYS) {
-      const oldest = this.history.keys().next().value;
-      if (oldest === undefined) break;
-      this.history.delete(oldest);
     }
   }
 

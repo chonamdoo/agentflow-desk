@@ -265,18 +265,19 @@ export class WsHub {
   }
 
   private watch(client: Client, sessionId: string, fromSeq: number, threadIds?: string[]): void {
+    if (!client.watches.has(sessionId) && client.watches.size >= MAX_WATCHES_PER_CLIENT) {
+      send(client.ws, {
+        type: "error",
+        error: { code: "too_many_watches", message: "Too many watched sessions" },
+      });
+      return;
+    }
     const head = this.store.headSeq();
     const watch: Watch = {
       threadIds: threadIds ? new Set(threadIds) : undefined,
       dirty: emptyDirty(),
     };
-    client.watches.delete(sessionId);
     client.watches.set(sessionId, watch);
-    while (client.watches.size > MAX_WATCHES_PER_CLIENT) {
-      const oldest = client.watches.keys().next().value;
-      if (oldest === undefined) break;
-      client.watches.delete(oldest);
-    }
     if (fromSeq > head) {
       send(client.ws, { type: "transcript_resync", sessionId, seq: head });
       return;
@@ -339,15 +340,24 @@ export class WsHub {
   }
 
   private onEvents(events: RawEventEnvelope[]): void {
+    let eventBytes: number[] | undefined;
     for (const client of this.clients) {
       let schedule = false;
       const lastSent = client.lastSent;
       if (lastSent !== undefined) {
         let overflow = false;
-        for (const e of events) {
+        for (let i = 0; i < events.length; i += 1) {
+          const e = events[i];
+          if (!e) continue;
           if (e.seq > lastSent && this.visible(client, e)) {
+            if (!eventBytes) eventBytes = new Array<number>(events.length);
+            let bytes = eventBytes[i];
+            if (bytes === undefined) {
+              bytes = estimateEventBytes(e);
+              eventBytes[i] = bytes;
+            }
             client.pending.push(e);
-            client.pendingBytes += estimateEventBytes(e);
+            client.pendingBytes += bytes;
             if (client.pending.length > MAX_PENDING || client.pendingBytes > MAX_PENDING_BYTES) {
               overflow = true;
               break;
@@ -380,7 +390,7 @@ export class WsHub {
     if (!this.clients.has(client)) return;
     if (buffered(client.ws) > MAX_BUFFERED_BYTES) {
       const head = this.store.headSeq();
-      if (client.pending.length > 0 || client.lastSent !== undefined) {
+      if (client.pending.length > 0) {
         client.pending = [];
         client.pendingBytes = 0;
         client.lastSent = undefined;
@@ -424,7 +434,7 @@ function buffered(ws: WSContext): number {
 function estimateValueBytes(value: unknown, depth = 0): number {
   if (typeof value === "string") return value.length * 2;
   if (value === null || value === undefined || typeof value !== "object") return 16;
-  if (depth >= 4) return 64;
+  if (depth >= 8) return 256;
   let total = 32;
   if (Array.isArray(value)) {
     for (const item of value) total += estimateValueBytes(item, depth + 1);

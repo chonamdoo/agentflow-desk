@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
+  BrowserDialog,
   BrowserTab,
   DesktopUpdateState,
   RawEventEnvelope,
@@ -30,6 +31,10 @@ function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(dir);
   return dir;
+}
+
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
 }
 
 afterEach(() => {
@@ -150,7 +155,7 @@ describe("WsHub memory and backpressure bounds", () => {
     }
   });
 
-  it("resyncs backed-up sockets during flush instead of queuing unbounded outbound payloads", async () => {
+  it("resyncs only affected streams when backed up during flush", async () => {
     vi.useFakeTimers();
     const { database, hub } = setupHub(20);
     try {
@@ -159,7 +164,7 @@ describe("WsHub memory and backpressure bounds", () => {
       h.onOpen?.(new Event("open"), ws);
       h.onMessage?.(
         new MessageEvent("message", {
-          data: JSON.stringify({ type: "subscribe", fromSeq: 0, agentEvents: true }),
+          data: JSON.stringify({ type: "subscribe", fromSeq: 0, agentEvents: false }),
         }),
         ws,
       );
@@ -189,10 +194,24 @@ describe("WsHub memory and backpressure bounds", () => {
       ]);
       await vi.advanceTimersByTimeAsync(25);
 
-      expect(sent).toContainEqual(expect.objectContaining({ type: "resync", reason: "gap" }));
       expect(sent).toContainEqual(
         expect.objectContaining({ type: "transcript_resync", sessionId: "s1" }),
       );
+      expect(sent.some((m) => m.type === "resync")).toBe(false);
+
+      sent.length = 0;
+      (hub as unknown as { onEvents: (events: RawEventEnvelope[]) => void }).onEvents([
+        {
+          seq: 2,
+          sessionId: "s1",
+          type: "session.updated",
+          payload: { session: sampleSession },
+          ts: "2026-11-24T00:00:00.000Z",
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(25);
+
+      expect(sent).toContainEqual(expect.objectContaining({ type: "resync", reason: "gap" }));
       expect(sent.some((m) => m.type === "events")).toBe(false);
     } finally {
       hub.close();
@@ -200,7 +219,7 @@ describe("WsHub memory and backpressure bounds", () => {
     }
   });
 
-  it("replays watch_session in chunks and caps per-client watches and cleanup on close", () => {
+  it("replays watch_session in chunks, rejects new watches past cap without evicting active ones, and cleans up on close", () => {
     const { database, store, hub } = setupHub(20);
     try {
       const listSpy = vi.spyOn(store, "listAfter");
@@ -208,7 +227,7 @@ describe("WsHub memory and backpressure bounds", () => {
       const h = hub.handlers();
       h.onOpen?.(new Event("open"), ws);
 
-      for (let i = 0; i < 120; i += 1) {
+      for (let i = 0; i < 70; i += 1) {
         h.onMessage?.(
           new MessageEvent("message", {
             data: JSON.stringify({ type: "watch_session", sessionId: `s-${i}`, fromSeq: 0 }),
@@ -228,7 +247,12 @@ describe("WsHub memory and backpressure bounds", () => {
       const [client] = [...clients];
       expect(client).toBeDefined();
       expect(client?.watches.size).toBe(64);
-      expect(sent.filter((m) => m.type === "transcript").length).toBe(120);
+      expect(client?.watches.has("s-0")).toBe(true);
+      expect(client?.watches.has("s-64")).toBe(false);
+      expect(sent.filter((m) => m.type === "transcript").length).toBe(64);
+      expect(
+        sent.filter((m) => m.type === "error" && m.error.code === "too_many_watches").length,
+      ).toBe(6);
 
       h.onClose?.(new CloseEvent("close"), ws);
       expect(clients.size).toBe(0);
@@ -242,21 +266,13 @@ describe("WsHub memory and backpressure bounds", () => {
 });
 
 describe("TerminalBridge lifecycle and backpressure bounds", () => {
-  const tick = () => new Promise((r) => setTimeout(r, 0));
-
   it("cleans sockets and runners after pty.exited+close, failed pty.open, and early close", async () => {
     let failOpen = false;
-    let holdOpen: (() => void) | undefined;
     const runner = {
       isConnected: () => true,
       providers: () => [],
       request: async (cmd: { name: string }) => {
         if (cmd.name === "pty.open" && failOpen) throw new Error("spawn failed");
-        if (cmd.name === "pty.open" && holdOpen) {
-          await new Promise<void>((resolve) => {
-            holdOpen = resolve;
-          });
-        }
         return { pid: 42 };
       },
     };
@@ -277,7 +293,7 @@ describe("TerminalBridge lifecycle and backpressure bounds", () => {
       } as unknown as WSContext;
       const h = bridge.handlers({ cols: 80, rows: 24 });
       h.onOpen?.(new Event("open"), ws);
-      await tick();
+      await flushMicrotasks();
       const opened = sent
         .map((m) => (m.startsWith("\u0000") ? JSON.parse(m.slice(1)) : null))
         .find((m) => m?.type === "opened");
@@ -306,15 +322,13 @@ describe("TerminalBridge lifecycle and backpressure bounds", () => {
       } as unknown as WSContext;
       const h = bridge.handlers({ cols: 80, rows: 24 });
       h.onOpen?.(new Event("open"), ws);
-      await tick();
+      await flushMicrotasks();
       h.onClose?.(new CloseEvent("close"), ws);
     }
     expect(internal.sockets.size).toBe(0);
     expect(internal.runners.size).toBe(0);
 
-    failOpen = false;
     let release!: () => void;
-    holdOpen = () => {};
     const slowRunner = {
       isConnected: () => true,
       providers: () => [],
@@ -336,13 +350,13 @@ describe("TerminalBridge lifecycle and backpressure bounds", () => {
     eh.onOpen?.(new Event("open"), earlyWs);
     eh.onClose?.(new CloseEvent("close"), earlyWs);
     release();
-    await tick();
+    await flushMicrotasks();
     expect((earlyBridge as unknown as { sockets: Map<string, Set<WSContext>> }).sockets.size).toBe(
       0,
     );
   });
 
-  it("drops pty.output frames for sockets exceeding bufferedAmount limit or closed readyState", async () => {
+  it("closes slow consumer sockets with 1013 instead of silently dropping terminal bytes", async () => {
     const runner = {
       isConnected: () => true,
       providers: () => [],
@@ -352,6 +366,7 @@ describe("TerminalBridge lifecycle and backpressure bounds", () => {
     let ptyId = "";
     const raw = { bufferedAmount: 0 };
     const chunks: string[] = [];
+    const closes: Array<[number | undefined, string | undefined]> = [];
     const ws = {
       readyState: 1,
       raw,
@@ -363,42 +378,80 @@ describe("TerminalBridge lifecycle and backpressure bounds", () => {
           chunks.push(d);
         }
       },
-      close: () => {},
+      close: (code?: number, reason?: string) => closes.push([code, reason]),
     } as unknown as WSContext;
     const h = bridge.handlers({ cols: 80, rows: 24 });
     h.onOpen?.(new Event("open"), ws);
-    await tick();
+    await flushMicrotasks();
 
     bridge.onStream({ kind: "pty.output", ptyId, data: "ok" });
     raw.bufferedAmount = 8 * 1024 * 1024;
-    bridge.onStream({ kind: "pty.output", ptyId, data: "dropped-backpressure" });
+    bridge.onStream({ kind: "pty.output", ptyId, data: "stalled-chunk" });
     raw.bufferedAmount = 0;
-    (ws as unknown as { readyState: number }).readyState = 3;
-    bridge.onStream({ kind: "pty.output", ptyId, data: "dropped-closed" });
+    bridge.onStream({ kind: "pty.output", ptyId, data: "after-detach" });
 
     expect(chunks).toEqual(["ok"]);
+    expect(closes).toEqual([[1013, "slow consumer"]]);
+    expect((bridge as unknown as { sockets: Map<string, Set<WSContext>> }).sockets.size).toBe(0);
   });
 });
 
 describe("BrowserBridge, orchestration, updates and usage cache bounds", () => {
-  it("clears browser engine state on close and bounds tracked sessions", () => {
+  it("clears browser engine state on close, bounds orphan sessions, and preserves pending dialogs", async () => {
     const tab: BrowserTab = {
       tabId: "t1",
       url: "http://localhost:3000",
       title: "App",
       active: true,
     };
+    const dialog: BrowserDialog = {
+      dialogId: "d1",
+      tabId: "t1",
+      type: "confirm",
+      message: "Proceed?",
+    };
+    let resolveTabs!: (value: {
+      open: boolean;
+      tabs: BrowserTab[];
+      dialogs?: BrowserDialog[];
+    }) => void;
     const bridge = new BrowserBridge({
       browser: {
-        tabs: async () => ({ open: false, tabs: [] }),
+        tabs: () =>
+          new Promise<{ open: boolean; tabs: BrowserTab[]; dialogs?: BrowserDialog[] }>(
+            (resolve) => {
+              resolveTabs = resolve;
+            },
+          ),
         open: async () => ({ tabs: [] }),
         command: async () => ({}),
       } as unknown as BrowserService,
     });
     const internal = bridge as unknown as {
       engines: Map<string, string>;
-      dialogs: Map<string, unknown>;
+      dialogs: Map<string, BrowserDialog[]>;
     };
+
+    const earlyWs = {
+      readyState: 1,
+      raw: {},
+      send: () => {},
+      close: () => {},
+    } as unknown as WSContext;
+    const earlyHandlers = bridge.handlers({ sessionId: "active-dialog" });
+    earlyHandlers.onOpen?.(new Event("open"), earlyWs);
+    bridge.onStream({ kind: "browser.dialogs", sessionId: "active-dialog", dialogs: [dialog] });
+    earlyHandlers.onClose?.(new CloseEvent("close"), earlyWs);
+    resolveTabs({ open: true, tabs: [tab], dialogs: [dialog] });
+    await flushMicrotasks();
+
+    bridge.onStream({
+      kind: "browser.tabs",
+      sessionId: "active-dialog",
+      engine: "runner",
+      tabs: [tab],
+    });
+    expect(internal.dialogs.get("active-dialog")).toEqual([dialog]);
 
     for (let i = 0; i < 800; i += 1) {
       bridge.onStream({
@@ -409,7 +462,7 @@ describe("BrowserBridge, orchestration, updates and usage cache bounds", () => {
       });
       bridge.onStream({ kind: "browser.tabs", sessionId: `closed-${i}`, tabs: [] });
     }
-    expect(internal.engines.size).toBe(0);
+    expect(internal.engines.size).toBe(1);
 
     for (let i = 0; i < 700; i += 1) {
       bridge.onStream({
@@ -428,7 +481,7 @@ describe("BrowserBridge, orchestration, updates and usage cache bounds", () => {
     expect(internal.dialogs.size).toBe(512);
   });
 
-  it("prunes expired WakeScheduler history and bounds LoopGuard userTurns with DB reload", () => {
+  it("prunes expired WakeScheduler history and bounds DB-backed LoopGuard userTurns", () => {
     let now = 0;
     const wakes = new WakeScheduler(async () => "sent", { windowMs: 1_000, now: () => now });
     const wakeInternal = wakes as unknown as { history: Map<string, number[]> };
@@ -441,7 +494,7 @@ describe("BrowserBridge, orchestration, updates and usage cache bounds", () => {
     expect(wakeInternal.history.size).toBeLessThanOrEqual(1024);
 
     const saved = new Map<string, boolean>();
-    const guard = new LoopGuard({
+    const persistedGuard = new LoopGuard({
       wakes,
       notices: { create: () => ({}) as never, undelivered: () => [] },
       wakePm: async () => "empty",
@@ -452,18 +505,32 @@ describe("BrowserBridge, orchestration, updates and usage cache bounds", () => {
         },
       },
     });
-    const guardInternal = guard as unknown as { userTurns: Map<string, boolean> };
+    const persistedInternal = persistedGuard as unknown as { userTurns: Map<string, boolean> };
 
     for (let i = 0; i < 2_500; i += 1) {
       const sess: Session = { ...sampleSession, id: `pm-${i}`, role: "pm", projectId: `p-${i}` };
-      guard.turnStarted(sess, "user");
+      persistedGuard.turnStarted(sess, "user");
     }
-    expect(guardInternal.userTurns.size).toBe(2000);
-    expect(guard.humanLed({ caller: "mcp", sessionId: "pm-0" })).toBe(true);
+    expect(persistedInternal.userTurns.size).toBe(2000);
+    expect(persistedGuard.humanLed({ caller: "mcp", sessionId: "pm-0" })).toBe(true);
 
-    guard.dispose();
+    const memoryOnlyGuard = new LoopGuard({
+      wakes,
+      notices: { create: () => ({}) as never, undelivered: () => [] },
+      wakePm: async () => "empty",
+    });
+    const memInternal = memoryOnlyGuard as unknown as { userTurns: Map<string, boolean> };
+    for (let i = 0; i < 2_100; i += 1) {
+      const sess: Session = { ...sampleSession, id: `m-${i}`, role: "pm", projectId: `p-${i}` };
+      memoryOnlyGuard.turnStarted(sess, "user");
+    }
+    expect(memoryOnlyGuard.humanLed({ caller: "mcp", sessionId: "m-0" })).toBe(true);
+    memoryOnlyGuard.dispose();
+    expect(memInternal.userTurns.size).toBe(0);
+
+    persistedGuard.dispose();
     wakes.dispose();
-    expect(guardInternal.userTurns.size).toBe(0);
+    expect(persistedInternal.userTurns.size).toBe(0);
     expect(wakeInternal.history.size).toBe(0);
   });
 

@@ -111,6 +111,7 @@ export class BrowserBridge {
         viewer.closed = true;
         this.remove(viewer);
         if (viewer.watching) void this.setWatching(viewer, false).catch(() => undefined);
+        // The owner left: the page follows the next viewer (or keeps its size if none).
         const arbiter = this.arbiters.get(viewer.sessionId);
         if (arbiter) {
           const owner = arbiter.ownerId;
@@ -118,10 +119,6 @@ export class BrowserBridge {
           if (arbiter.viewers === 0) this.arbiters.delete(viewer.sessionId);
           else if (resized) this.applyViewport(viewer.sessionId);
           else if (owner !== arbiter.ownerId) this.announceViewport(viewer.sessionId);
-        }
-        if (!this.viewers.has(viewer.sessionId) && !viewer.open) {
-          this.applied.delete(viewer.sessionId);
-          this.engines.delete(viewer.sessionId);
         }
       },
     };
@@ -144,14 +141,16 @@ export class BrowserBridge {
       return;
     }
     if (stream.kind === "browser.tabs") {
+      const prevEngine = this.engines.get(stream.sessionId);
       const engineChanged =
-        stream.engine !== undefined && this.engines.get(stream.sessionId) !== stream.engine;
+        stream.engine !== undefined && prevEngine !== undefined && prevEngine !== stream.engine;
       if (stream.tabs.length === 0) {
         this.engines.delete(stream.sessionId);
       } else if (stream.engine) {
-        setBounded(this.engines, stream.sessionId, stream.engine, MAX_TRACKED_SESSIONS);
+        this.setSessionState(this.engines, stream.sessionId, stream.engine);
       }
       if (stream.tabs.length === 0 || engineChanged) this.applied.delete(stream.sessionId);
+      // A closed browser, or one moved to the runner's Chromium, has no dialogs open.
       if ((stream.tabs.length === 0 || engineChanged) && this.dialogs.delete(stream.sessionId)) {
         for (const v of this.viewers.get(stream.sessionId) ?? []) {
           send(v.ws, { type: "dialogs", dialogs: [] });
@@ -287,18 +286,13 @@ export class BrowserBridge {
           height: Math.min(size.height, 4320),
           deviceScaleFactor: size.deviceScaleFactor,
         });
-        setBounded(
-          this.applied,
-          sessionId,
-          {
-            key,
-            width: result.width ?? size.width,
-            height: result.height ?? size.height,
-            deviceScaleFactor: result.deviceScaleFactor ?? size.deviceScaleFactor,
-            fixed: result.fixed === true,
-          },
-          MAX_TRACKED_SESSIONS,
-        );
+        this.setSessionState(this.applied, sessionId, {
+          key,
+          width: result.width ?? size.width,
+          height: result.height ?? size.height,
+          deviceScaleFactor: result.deviceScaleFactor ?? size.deviceScaleFactor,
+          fixed: result.fixed === true,
+        });
         this.announceViewport(sessionId);
       } catch (error) {
         // Not open yet: applied when it opens.
@@ -363,12 +357,23 @@ export class BrowserBridge {
   }
 
   private noteEngine(sessionId: string, engine: BrowserEngine | undefined): void {
-    if (engine) setBounded(this.engines, sessionId, engine, MAX_TRACKED_SESSIONS);
+    if (engine) this.setSessionState(this.engines, sessionId, engine);
   }
 
   private noteDialogs(sessionId: string, dialogs: BrowserDialog[]): void {
-    if (dialogs.length > 0) setBounded(this.dialogs, sessionId, dialogs, MAX_TRACKED_SESSIONS);
+    if (dialogs.length > 0) this.setSessionState(this.dialogs, sessionId, dialogs);
     else this.dialogs.delete(sessionId);
+  }
+
+  private setSessionState<V>(map: Map<string, V>, sessionId: string, value: V): void {
+    map.delete(sessionId);
+    map.set(sessionId, value);
+    if (map.size <= MAX_TRACKED_SESSIONS) return;
+    for (const key of map.keys()) {
+      if (map.size <= MAX_TRACKED_SESSIONS) break;
+      if (this.viewers.has(key)) continue;
+      map.delete(key);
+    }
   }
 
   private fail(v: Viewer, error: unknown): void {
@@ -386,16 +391,6 @@ export class BrowserBridge {
     const set = this.viewers.get(v.sessionId);
     set?.delete(v);
     if (set?.size === 0) this.viewers.delete(v.sessionId);
-  }
-}
-
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
-  map.delete(key);
-  map.set(key, value);
-  while (map.size > max) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
   }
 }
 

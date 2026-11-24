@@ -328,7 +328,7 @@ describe("CDP relay: a browser endpoint that knows one session's views", () => {
         sessionId: pageId,
       }),
     );
-    await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(conn?.pending.size).toBe(0);
 
     handle.close();

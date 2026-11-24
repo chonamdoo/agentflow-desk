@@ -226,6 +226,7 @@ export class LoopGuard {
   private setTurn(sessionId: string, fromUser: boolean): void {
     this.userTurns.delete(sessionId);
     this.userTurns.set(sessionId, fromUser);
+    if (!this.deps.turnOrigins) return;
     while (this.userTurns.size > MAX_USER_TURNS) {
       const oldest = this.userTurns.keys().next().value;
       if (oldest === undefined) break;

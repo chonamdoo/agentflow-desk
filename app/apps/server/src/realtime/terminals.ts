@@ -20,6 +20,8 @@ export interface TerminalBridgeDeps extends RunnerDeps {
   log?: (message: string) => void;
 }
 
+const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+
 /**
  * Bridges UI terminal sockets (`/ws/pty`, §12.1) to runner terminals (`pty.*`). Terminals
  * live in the runner, so closing a socket only detaches; `kill` closes the terminal.
@@ -29,9 +31,6 @@ export interface TerminalBridgeDeps extends RunnerDeps {
  * makes every pty id (`pty-<uuid>`), so ids are unique across runners and output, exits and
  * sockets stay keyed by pty id alone.
  */
-const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
-const MAX_EXITED_PTYS = 1024;
-
 export class TerminalBridge {
   private readonly sockets = new Map<string, Set<WSContext>>();
   /** The runner of each terminal opened or attached through this server. */
@@ -45,6 +44,7 @@ export class TerminalBridge {
     let closed = false;
     return {
       onOpen: (_event, ws) => {
+        // Set before `opened` is sent, so input the client sends right away is not dropped.
         void this.open(
           ws,
           query,
@@ -76,8 +76,15 @@ export class TerminalBridge {
   /** Runner stream data: terminal output goes to the attached sockets. */
   onStream(stream: RunnerStream): void {
     if (stream.kind !== "pty.output") return;
-    for (const ws of this.sockets.get(stream.ptyId) ?? []) {
-      if (!isWritable(ws) || buffered(ws) > MAX_BUFFERED_BYTES) continue;
+    const attached = this.sockets.get(stream.ptyId);
+    if (!attached) return;
+    for (const ws of [...attached]) {
+      if (!isWritable(ws)) continue;
+      if (buffered(ws) > MAX_BUFFERED_BYTES) {
+        this.detach(stream.ptyId, ws);
+        ws.close(1013, "slow consumer");
+        continue;
+      }
       ws.send(stream.data);
     }
   }
@@ -94,7 +101,7 @@ export class TerminalBridge {
         this.exited.delete(ptyId);
         continue;
       }
-      this.markExited(ptyId);
+      this.exited.add(ptyId);
       for (const ws of attached) control(ws, { type: "exited", ptyId, exitCode });
     }
   }
@@ -116,7 +123,7 @@ export class TerminalBridge {
         this.runners.set(query.ptyId, runner);
         this.attach(query.ptyId, ws);
         attachedPtyId = query.ptyId;
-        if (attached.exited) this.markExited(query.ptyId);
+        if (attached.exited) this.exited.add(query.ptyId);
         onReady(query.ptyId);
         control(ws, { type: "opened", ptyId: query.ptyId, pid: attached.pid, attached: true });
         if (attached.scrollback && isWritable(ws)) ws.send(attached.scrollback);
@@ -173,6 +180,7 @@ export class TerminalBridge {
         return;
       case "kill": {
         await runner.request({ name: "pty.close", ptyId });
+        // A terminal closed on request reports no exit event of its own.
         for (const ws of this.sockets.get(ptyId) ?? []) {
           control(ws, { type: "exited", ptyId, exitCode: null });
         }
@@ -202,17 +210,6 @@ export class TerminalBridge {
     if (set.size > 0) return;
     this.sockets.delete(ptyId);
     if (this.exited.delete(ptyId)) this.runners.delete(ptyId);
-  }
-
-  private markExited(ptyId: string): void {
-    this.exited.delete(ptyId);
-    this.exited.add(ptyId);
-    while (this.exited.size > MAX_EXITED_PTYS) {
-      const oldest = this.exited.values().next().value;
-      if (oldest === undefined) break;
-      this.exited.delete(oldest);
-      if (!this.sockets.has(oldest)) this.runners.delete(oldest);
-    }
   }
 }
 
