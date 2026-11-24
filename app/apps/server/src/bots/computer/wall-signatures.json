@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "interstitialHeaders": [
+    {
+      "statusCodes": [403, 429, 503],
+      "header": "cf-mitigated",
+      "valueContains": "challenge"
+    },
+    {
+      "statusCodes": [403, 429],
+      "header": "x-ddos-protection",
+      "valueContains": "challenge"
+    }
+  ],
+  "captchaExactOrigins": [
+    "https://challenges.cloudflare.com",
+    "https://hcaptcha.com",
+    "https://newassets.hcaptcha.com",
+    "https://js.hcaptcha.com",
+    "https://client-api.arkoselabs.com"
+  ],
+  "captchaOriginPaths": [
+    {
+      "origin": "https://www.google.com",
+      "pathPrefix": "/recaptcha"
+    },
+    {
+      "origin": "https://www.recaptcha.net",
+      "pathPrefix": "/recaptcha"
+    },
+    {
+      "origin": "https://recaptcha.net",
+      "pathPrefix": "/recaptcha"
+    }
+  ],
+  "twoFactorAutocomplete": ["one-time-code"],
+  "twoFactorNameHints": ["otp", "totp", "mfa_code", "two_factor", "2fa", "verification_code"],
+  "signInRedirectThreshold": 2,
+  "signInPathSegments": [
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/oauth/authorize",
+    "/auth/login",
+    "/sso"
+  ],
+  "blockedSolverDomains": [
+    "2captcha.com",
+    "rucaptcha.com",
+    "anti-captcha.com",
+    "anticaptcha.net",
+    "capsolver.com",
+    "capmonster.cloud",
+    "deathbycaptcha.com",
+    "nopecha.com",
+    "yescaptcha.com",
+    "solve-captcha.com",
+    "twocaptcha.com"
+  ]
+}
