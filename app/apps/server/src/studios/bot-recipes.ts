@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -154,6 +154,174 @@ export const ListRecipesQuerySchema = z
   .strict();
 
 export type ListRecipesQuery = z.infer<typeof ListRecipesQuerySchema>;
+
+export const PortableBotRecipePayloadSchema = z
+  .object({
+    name: singleLineText(1, 120),
+    category: StudioCategorySchema,
+    description: multiLineText(1, 600),
+    targetPlatforms: z.array(BotTargetPlatformSchema).min(1).max(12),
+    locales: z.array(LocaleCodeSchema).min(1).max(12),
+    pipelineStages: z.array(singleLineText(1, 80)).min(1).max(16),
+    criteriaMarkdown: multiLineText(1, 8000),
+    artifactTemplates: z.array(ArtifactTemplateSchema).min(1).max(16),
+    qaChecks: z.array(singleLineText(1, 160)).min(1).max(20),
+  })
+  .strict();
+
+export type PortableBotRecipePayload = z.infer<typeof PortableBotRecipePayloadSchema>;
+
+export const PortableBotRecipeBundleSchema = z
+  .object({
+    schema: z.literal(1),
+    kind: z.literal("agentflow.studio.bot_recipe"),
+    exportedAt: z.string().datetime(),
+    redactions: z
+      .object({
+        localPaths: z.number().int().nonnegative(),
+        privateUrls: z.number().int().nonnegative(),
+        studioIds: z.number().int().nonnegative(),
+      })
+      .strict(),
+    recipe: PortableBotRecipePayloadSchema,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+export type PortableBotRecipeBundle = z.infer<typeof PortableBotRecipeBundleSchema>;
+
+export const ImportPortableRecipeRequestSchema = z.union([
+  PortableBotRecipeBundleSchema,
+  z
+    .object({
+      bundle: PortableBotRecipeBundleSchema,
+      id: StudioIdSchema.optional(),
+      name: singleLineText(1, 120).optional(),
+    })
+    .strict(),
+]);
+
+export type ImportPortableRecipeRequest = z.infer<typeof ImportPortableRecipeRequestSchema>;
+
+const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
+  { kind: "github_token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
+  { kind: "github_pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { kind: "api_sk_token", pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "xai_token", pattern: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "aws_access_key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { kind: "pem_private_key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { kind: "bearer_token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/i },
+  { kind: "basic_auth", pattern: /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/i },
+  { kind: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { kind: "url_credentials", pattern: /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@/i },
+];
+
+const PRIVATE_URL_RE =
+  /\bhttps?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|\[::ffff:127\.[^\]]+\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|[a-zA-Z0-9.-]+\.(?:local|internal|lan|home\.arpa|localhost))(?::\d+)?(?:\/[^\s"'`<>|)\]}]*)?/gi;
+
+const FILE_URL_RE = /\bfile:\/\/[^\s"'`<>|)\]}]+/gi;
+const POSIX_LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|private|var|tmp|etc|opt|Volumes)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+)/g;
+const WINDOWS_LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:[A-Za-z]:\\[^\s"'`<>|)\]}]+|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|)\]}]+)/g;
+const SCOPED_STUDIO_ID_RE =
+  /(?<![A-Za-z0-9_-])(?:tpl|studio|sess|art|ev)-[a-z0-9][a-z0-9_-]{2,60}(?![A-Za-z0-9_-])/gi;
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function detectSecretToken(text: string): string | null {
+  for (const { kind, pattern } of SECRET_TOKEN_PATTERNS) {
+    if (pattern.test(text)) return kind;
+  }
+  return null;
+}
+
+function assertNoSecretsInRecipeFields(
+  fields: readonly string[],
+  action: "export" | "import",
+): void {
+  for (const field of fields) {
+    const found = detectSecretToken(field);
+    if (found) {
+      throw badRequest(
+        `Recipe contains secret-shaped token (${found}) and cannot be ${action}ed`,
+        "recipe_secret_detected",
+      );
+    }
+  }
+}
+
+function collectRecipeTextFields(recipe: PortableBotRecipePayload): string[] {
+  const fields: string[] = [
+    recipe.name,
+    recipe.description,
+    ...recipe.pipelineStages,
+    recipe.criteriaMarkdown,
+    ...recipe.qaChecks,
+  ];
+  for (const tpl of recipe.artifactTemplates) {
+    fields.push(tpl.filename, tpl.initialContent, tpl.unverifiedReason);
+  }
+  return fields;
+}
+
+function canonicalPortableRecipeSha256(payload: PortableBotRecipePayload): string {
+  const normalized = PortableBotRecipePayloadSchema.parse(payload);
+  return createHash("sha256").update(JSON.stringify(normalized), "utf8").digest("hex");
+}
+
+function hexDigestsEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+interface RedactionCounters {
+  localPaths: number;
+  privateUrls: number;
+  studioIds: number;
+}
+
+function sanitizeRecipeText(
+  input: string,
+  knownStudioIds: readonly string[],
+  counters: RedactionCounters,
+): string {
+  let out = input;
+  out = out.replace(PRIVATE_URL_RE, () => {
+    counters.privateUrls += 1;
+    return "<PRIVATE_URL>";
+  });
+  out = out.replace(FILE_URL_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  out = out.replace(POSIX_LOCAL_PATH_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  out = out.replace(WINDOWS_LOCAL_PATH_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  if (knownStudioIds.length > 0) {
+    const sorted = [...knownStudioIds].sort((a, b) => b.length - a.length);
+    const knownPattern = new RegExp(
+      `(?<![A-Za-z0-9_-])(?:${sorted.map(escapeRegexLiteral).join("|")})(?![A-Za-z0-9_-])`,
+      "g",
+    );
+    out = out.replace(knownPattern, () => {
+      counters.studioIds += 1;
+      return "<STUDIO_ID>";
+    });
+  }
+  out = out.replace(SCOPED_STUDIO_ID_RE, () => {
+    counters.studioIds += 1;
+    return "<STUDIO_ID>";
+  });
+  return out;
+}
 
 const BUILTIN_TIMESTAMP = "2026-11-24T00:00:00.000Z";
 
@@ -625,5 +793,88 @@ export class BotRecipeCatalog {
     const next = [...structuredClone(this.customRecipes), cloned];
     this.persistAndCommit(next);
     return structuredClone(cloned);
+  }
+
+  exportSanitizedRecipe(recipeId: string): PortableBotRecipeBundle {
+    const source = this.getRecipe(recipeId);
+    const rawPayload: PortableBotRecipePayload = {
+      name: source.name,
+      category: source.category,
+      description: source.description,
+      targetPlatforms: [...source.targetPlatforms],
+      locales: [...source.locales],
+      pipelineStages: [...source.pipelineStages],
+      criteriaMarkdown: source.criteriaMarkdown,
+      artifactTemplates: structuredClone(source.artifactTemplates),
+      qaChecks: [...source.qaChecks],
+    };
+    assertNoSecretsInRecipeFields(collectRecipeTextFields(rawPayload), "export");
+    const knownStudioIds = this.store.listStudios().studios.map((studio) => studio.id);
+    const counters: RedactionCounters = { localPaths: 0, privateUrls: 0, studioIds: 0 };
+    const sanitized: PortableBotRecipePayload = PortableBotRecipePayloadSchema.parse({
+      name: sanitizeRecipeText(rawPayload.name, knownStudioIds, counters),
+      category: rawPayload.category,
+      description: sanitizeRecipeText(rawPayload.description, knownStudioIds, counters),
+      targetPlatforms: rawPayload.targetPlatforms,
+      locales: rawPayload.locales,
+      pipelineStages: rawPayload.pipelineStages.map((stage) =>
+        sanitizeRecipeText(stage, knownStudioIds, counters),
+      ),
+      criteriaMarkdown: sanitizeRecipeText(rawPayload.criteriaMarkdown, knownStudioIds, counters),
+      artifactTemplates: rawPayload.artifactTemplates.map((tpl) => ({
+        filename: tpl.filename,
+        kind: tpl.kind,
+        mimeType: tpl.mimeType,
+        initialContent: sanitizeRecipeText(tpl.initialContent, knownStudioIds, counters),
+        unverifiedReason: sanitizeRecipeText(tpl.unverifiedReason, knownStudioIds, counters),
+      })),
+      qaChecks: rawPayload.qaChecks.map((check) =>
+        sanitizeRecipeText(check, knownStudioIds, counters),
+      ),
+    });
+    assertNoSecretsInRecipeFields(collectRecipeTextFields(sanitized), "export");
+    const sha256 = canonicalPortableRecipeSha256(sanitized);
+    return PortableBotRecipeBundleSchema.parse({
+      schema: 1,
+      kind: "agentflow.studio.bot_recipe",
+      exportedAt: this.now().toISOString(),
+      redactions: counters,
+      recipe: sanitized,
+      sha256,
+    });
+  }
+
+  importPortableRecipe(rawInput: ImportPortableRecipeRequest): BotRecipe {
+    const parsed = ImportPortableRecipeRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw badRequest(z.prettifyError(parsed.error), "invalid_portable_recipe");
+    }
+    const bundle = "bundle" in parsed.data ? parsed.data.bundle : parsed.data;
+    const overrideId = "bundle" in parsed.data ? parsed.data.id : undefined;
+    const overrideName = "bundle" in parsed.data ? parsed.data.name : undefined;
+    const expectedSha = canonicalPortableRecipeSha256(bundle.recipe);
+    if (!hexDigestsEqual(bundle.sha256, expectedSha)) {
+      throw conflict(
+        "Portable recipe bundle failed SHA-256 integrity check",
+        "recipe_integrity_mismatch",
+      );
+    }
+    const candidateFields = [
+      ...collectRecipeTextFields(bundle.recipe),
+      ...(overrideName ? [overrideName] : []),
+    ];
+    assertNoSecretsInRecipeFields(candidateFields, "import");
+    return this.createCustomRecipe({
+      ...(overrideId ? { id: overrideId } : {}),
+      name: overrideName ?? bundle.recipe.name,
+      category: bundle.recipe.category,
+      description: bundle.recipe.description,
+      targetPlatforms: bundle.recipe.targetPlatforms,
+      locales: bundle.recipe.locales,
+      pipelineStages: bundle.recipe.pipelineStages,
+      criteriaMarkdown: bundle.recipe.criteriaMarkdown,
+      artifactTemplates: bundle.recipe.artifactTemplates,
+      qaChecks: bundle.recipe.qaChecks,
+    });
   }
 }

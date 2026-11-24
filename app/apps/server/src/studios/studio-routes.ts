@@ -12,6 +12,7 @@ import {
   BotRecipeCatalog,
   CloneBotRecipeRequestSchema,
   CreateBotRecipeRequestSchema,
+  ImportPortableRecipeRequestSchema,
   ListRecipesQuerySchema,
 } from "./bot-recipes";
 import type { StudioStore } from "./studio-store";
@@ -25,6 +26,7 @@ import {
   ListStudiosQuerySchema,
   ListVaultQuerySchema,
   RegisterDeliverableRequestSchema,
+  StudioIdSchema,
   UpdateStudioRequestSchema,
   UpdateStudioSessionRequestSchema,
 } from "./studio-types";
@@ -38,6 +40,7 @@ export interface StudioRoutesDeps {
 }
 
 const READONLY_SAFE_METHODS = new Set(["GET", "HEAD"]);
+const BackupManifestQuerySchema = z.object({ studioId: StudioIdSchema.optional() }).strict();
 
 function isBotCommandPath(path: string): boolean {
   return path === "/bot/command" || path.endsWith("/studios/bot/command");
@@ -141,6 +144,13 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     return c.json({ recipes: list, totalCount: list.length });
   });
 
+  app.post("/recipes/import", async (c) => {
+    const raw = await parseJsonObject(c);
+    const input = parseStrict(ImportPortableRecipeRequestSchema, raw);
+    const imported = recipes.importPortableRecipe(input);
+    return c.json({ recipe: imported }, 201);
+  });
+
   app.get("/recipes/:recipeId", (c) => {
     const recipe = recipes.getRecipe(c.req.param("recipeId"));
     return c.json({ recipe });
@@ -151,9 +161,26 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     return c.json({ recipe: created }, 201);
   });
 
+  app.post("/recipes/:recipeId/export", (c) => {
+    const bundle = recipes.exportSanitizedRecipe(c.req.param("recipeId"));
+    return c.json({ bundle });
+  });
+
   app.post("/recipes/:recipeId/clone", jsonBody(CloneBotRecipeRequestSchema), (c) => {
     const cloned = recipes.cloneRecipe(c.req.param("recipeId"), c.req.valid("json"));
     return c.json({ recipe: cloned }, 201);
+  });
+
+  app.get("/backup/manifest", queryOf(BackupManifestQuerySchema), (c) => {
+    const q = c.req.valid("query");
+    const bundle = deps.store.exportBackupManifest(q.studioId);
+    return c.json({ bundle });
+  });
+
+  app.post("/backup/verify", async (c) => {
+    const raw = await parseJsonObject(c);
+    const verification = deps.store.verifyBackupManifest(raw);
+    return c.json({ verification }, verification.valid ? 200 : 422);
   });
 
   app.post("/bot/command", async (c) => {

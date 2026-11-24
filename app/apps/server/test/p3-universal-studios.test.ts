@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   fchmodSync,
@@ -16,9 +17,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { setRequestMobileSession } from "../src/network/ingress";
-import { BotRecipeCatalog } from "../src/studios/bot-recipes";
+import { BotRecipeCatalog, type PortableBotRecipeBundle } from "../src/studios/bot-recipes";
 import { createStudioRoutes } from "../src/studios/studio-routes";
-import { StudioStore } from "../src/studios/studio-store";
+import {
+  type StudioBackupBundle,
+  StudioStore,
+  verifyBackupManifest,
+} from "../src/studios/studio-store";
 import { MAX_VISUAL_EVIDENCE_BYTES } from "../src/studios/studio-types";
 
 const LOCAL_ORIGIN = ["http:", "", "localhost"].join("/");
@@ -1093,5 +1098,377 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
 
     expect(readdirSync(afLedgerDir)).toEqual(["sentinel.txt"]);
     expect(readFileSync(sentinelPath, "utf8")).toBe("UNCHANGED_LEDGER_SENTINEL");
+  });
+
+  it("exports sanitized portable bot recipes, fails closed on secrets, validates import strictly, and enforces mobile:readonly 403", async () => {
+    const homeA = makeTempHome();
+    const storeA = new StudioStore({ home: homeA });
+    const recipesA = new BotRecipeCatalog({ store: storeA });
+    const appA = createStudioRoutes({ store: storeA, recipes: recipesA });
+
+    storeA.createStudio({
+      id: "acme-internal-hub",
+      name: "사내 캠페인 허브",
+      category: "sns_marketing",
+      description: "내부 캠페인 운영 스튜디오",
+      channelCount: 2,
+      tags: ["internal"],
+    });
+
+    const localEndpoint = ["http:", "", "localhost:4123/hooks/render"].join("/");
+    const lanEndpoint = ["http:", "", "192.168.10.22:8080/api"].join("/");
+    const rawRecipe = recipesA.createCustomRecipe({
+      id: "portable-source-recipe",
+      name: "로컬 경로 포함 레시피 acme-internal-hub",
+      category: "shorts",
+      description: `산출물 폴더 /Users/alice/work/shorts 및 C:\\Users\\alice\\Videos\\clip.mp4 에서 ${localEndpoint} 호출`,
+      targetPlatforms: ["youtube_shorts"],
+      locales: ["ko"],
+      pipelineStages: ["스카우트 /private/tmp/cache", "검수 tpl-shorts-sketch"],
+      criteriaMarkdown: `참고: ${lanEndpoint}\n세션 sess-abcdef123456\n스튜디오 acme-internal-hub\n경로 /Users/alice/docs/guide.md`,
+      artifactTemplates: [
+        {
+          filename: "기준표.md",
+          kind: "spec",
+          mimeType: "text/markdown",
+          initialContent: `기준서: C:\\Studio\\assets\\lut.cube 및 ${localEndpoint}`,
+          unverifiedReason: "스튜디오 tpl-shorts-sketch 경로 /Users/alice/raw 미검증",
+        },
+      ],
+      qaChecks: ["경로 /home/ops/out.mp4 노출 금지"],
+    });
+
+    const exportRes = await appA.request(`/recipes/${rawRecipe.id}/export`, { method: "POST" });
+    expect(exportRes.status).toBe(200);
+    const { bundle } = (await exportRes.json()) as { bundle: PortableBotRecipeBundle };
+    expect(bundle.kind).toBe("agentflow.studio.bot_recipe");
+    expect(bundle.redactions.localPaths).toBeGreaterThanOrEqual(5);
+    expect(bundle.redactions.privateUrls).toBeGreaterThanOrEqual(3);
+    expect(bundle.redactions.studioIds).toBeGreaterThanOrEqual(4);
+
+    const exportedText = JSON.stringify(bundle);
+    expect(exportedText).not.toContain("/Users/alice");
+    expect(exportedText).not.toContain("C:\\\\Users\\\\alice");
+    expect(exportedText).not.toContain("C:\\\\Studio");
+    expect(exportedText).not.toContain("/private/tmp");
+    expect(exportedText).not.toContain("/home/ops");
+    expect(exportedText).not.toContain("localhost:4123");
+    expect(exportedText).not.toContain("192.168.10.22");
+    expect(exportedText).not.toContain("acme-internal-hub");
+    expect(exportedText).not.toContain("tpl-shorts-sketch");
+    expect(exportedText).not.toContain("sess-abcdef123456");
+    expect(exportedText).toContain("<LOCAL_PATH>");
+    expect(exportedText).toContain("<PRIVATE_URL>");
+    expect(exportedText).toContain("<STUDIO_ID>");
+
+    const secretSamples = [
+      { id: "sec-ghp", text: `token ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2"}` },
+      { id: "sec-sk", text: `key sk-${"proj1234567890abcdefghij"}` },
+      { id: "sec-xai", text: `key xai-${"1234567890abcdefghijklmn"}` },
+      { id: "sec-akia", text: "aws AKIAIOSFODNN7EXAMPLE" },
+      { id: "sec-pem", text: "-----BEGIN RSA PRIVATE KEY-----\nMIIE..." },
+      { id: "sec-bearer", text: "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload" },
+    ];
+    for (const sample of secretSamples) {
+      recipesA.createCustomRecipe({
+        id: sample.id,
+        name: `Secret ${sample.id}`,
+        category: "custom",
+        description: "contains secret token",
+        targetPlatforms: ["web"],
+        locales: ["en"],
+        pipelineStages: ["run"],
+        criteriaMarkdown: sample.text,
+        artifactTemplates: [
+          {
+            filename: "note.md",
+            kind: "report",
+            mimeType: "text/markdown",
+            initialContent: "# note",
+            unverifiedReason: "pending",
+          },
+        ],
+        qaChecks: ["check"],
+      });
+      const failExport = await appA.request(`/recipes/${sample.id}/export`, { method: "POST" });
+      expect(failExport.status).toBe(400);
+      expect(((await failExport.json()) as { error: { code: string } }).error.code).toBe(
+        "recipe_secret_detected",
+      );
+    }
+
+    const homeB = makeTempHome();
+    const storeB = new StudioStore({ home: homeB });
+    const recipesB = new BotRecipeCatalog({ store: storeB });
+    const appB = createStudioRoutes({ store: storeB, recipes: recipesB });
+
+    const readonlyImport = await appB.request(
+      makeReadonlyRequest("/recipes/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bundle, id: "imported-ro" }),
+      }),
+    );
+    expect(readonlyImport.status).toBe(403);
+
+    const extraFieldImport = await appB.request("/recipes/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...bundle,
+        recipe: { ...bundle.recipe, studioId: "tpl-shorts-sketch" },
+      }),
+    });
+    expect(extraFieldImport.status).toBe(400);
+
+    const tamperedBundle: PortableBotRecipeBundle = {
+      ...structuredClone(bundle),
+      recipe: {
+        ...structuredClone(bundle.recipe),
+        description: `${bundle.recipe.description} tampered`,
+      },
+    };
+    const tamperedRes = await appB.request("/recipes/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle: tamperedBundle }),
+    });
+    expect(tamperedRes.status).toBe(409);
+    expect(((await tamperedRes.json()) as { error: { code: string } }).error.code).toBe(
+      "recipe_integrity_mismatch",
+    );
+
+    const secretImportPayload = {
+      ...structuredClone(bundle.recipe),
+      criteriaMarkdown: `leaked ghp_${"Z9y8X7w6V5u4T3s2R1q0P9o8"}`,
+    };
+    const secretImportBundle: PortableBotRecipeBundle = {
+      ...structuredClone(bundle),
+      recipe: secretImportPayload,
+      sha256: createHash("sha256")
+        .update(JSON.stringify(secretImportPayload), "utf8")
+        .digest("hex"),
+    };
+    const secretImportRes = await appB.request("/recipes/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(secretImportBundle),
+    });
+    expect(secretImportRes.status).toBe(400);
+    expect(((await secretImportRes.json()) as { error: { code: string } }).error.code).toBe(
+      "recipe_secret_detected",
+    );
+
+    const importRes = await appB.request("/recipes/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bundle, id: "imported-clean-recipe" }),
+    });
+    expect(importRes.status).toBe(201);
+    const { recipe: imported } = (await importRes.json()) as {
+      recipe: { id: string; isBuiltIn: boolean; description: string };
+    };
+    expect(imported.id).toBe("imported-clean-recipe");
+    expect(imported.isBuiltIn).toBe(false);
+    expect(imported.description).toContain("<LOCAL_PATH>");
+
+    const reloadedRecipesB = new BotRecipeCatalog({ store: new StudioStore({ home: homeB }) });
+    expect(reloadedRecipesB.getRecipe("imported-clean-recipe").id).toBe("imported-clean-recipe");
+  });
+
+  it("exports deterministic SHA-256 backup manifests and catches 1-byte corruption, path escapes, scope violations, and smuggled files", async () => {
+    const home = makeTempHome();
+    const afLedgerDir = join(home, ".agent-flow");
+    mkdirSync(afLedgerDir, { recursive: true });
+    writeFileSync(join(afLedgerDir, "ledger.txt"), "LEDGER_INTACT", "utf8");
+
+    const store = new StudioStore({ home });
+    const recipes = new BotRecipeCatalog({ store });
+    const app = createStudioRoutes({ store, recipes });
+
+    const session = store.createSession("tpl-shorts-sketch", {
+      id: "sess-backup-1",
+      title: "백업 대상 세션",
+      status: "running",
+      model: "claude-sonnet-4-6",
+      provider: "anthropic",
+      effort: "medium",
+      contextUsedPct: 12,
+      activeCount: 1,
+    });
+    const deliverable = store.registerDeliverable("tpl-shorts-sketch", {
+      id: "art-backup-1",
+      sessionId: session.id,
+      filename: "기준표.md",
+      kind: "spec",
+      mimeType: "text/markdown",
+      contentBase64: Buffer.from("# backup test content\n", "utf8").toString("base64"),
+      unverifiedReason: "검수 대기",
+    });
+    store.attachVisualEvidence("tpl-shorts-sketch", session.id, {
+      id: "ev-backup-1",
+      filename: "frame-01.png",
+      mimeType: "image/png",
+      dataBase64: PNG_1X1_BYTES.toString("base64"),
+    });
+    recipes.createCustomRecipe({
+      id: "backup-custom-recipe",
+      name: "백업용 커스텀 레시피",
+      category: "custom",
+      description: "백업 포함 검증",
+      targetPlatforms: ["web"],
+      locales: ["ko"],
+      pipelineStages: ["준비"],
+      criteriaMarkdown: "# 기준",
+      artifactTemplates: [
+        {
+          filename: "out.md",
+          kind: "report",
+          mimeType: "text/markdown",
+          initialContent: "init",
+          unverifiedReason: "pending",
+        },
+      ],
+      qaChecks: ["체크"],
+    });
+
+    const fullRes1 = await app.request("/backup/manifest");
+    expect(fullRes1.status).toBe(200);
+    const { bundle: fullBundle1 } = (await fullRes1.json()) as { bundle: StudioBackupBundle };
+    const fullBundle2 = store.exportBackupManifest();
+    expect(fullBundle1.manifestSha256).toBe(fullBundle2.manifestSha256);
+    expect(fullBundle1.files.map((f) => f.relativePath)).toContain("bot-recipes.json");
+    expect(fullBundle1.files.map((f) => f.relativePath)).toContain(
+      `tpl-shorts-sketch/artifacts/${deliverable.storageKey}`,
+    );
+
+    const verifyFullRes = await app.request("/backup/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fullBundle1),
+    });
+    expect(verifyFullRes.status).toBe(200);
+    expect(
+      ((await verifyFullRes.json()) as { verification: { valid: boolean } }).verification.valid,
+    ).toBe(true);
+
+    const scopedRes = await app.request("/backup/manifest?studioId=tpl-shorts-sketch");
+    expect(scopedRes.status).toBe(200);
+    const { bundle: scopedBundle } = (await scopedRes.json()) as { bundle: StudioBackupBundle };
+    expect(scopedBundle.scopeStudioId).toBe("tpl-shorts-sketch");
+    expect(verifyBackupManifest(scopedBundle).valid).toBe(true);
+
+    const flippedByteBundle = structuredClone(scopedBundle);
+    const artEntry = flippedByteBundle.files.find((f) => f.relativePath.includes("/artifacts/"));
+    expect(artEntry).toBeDefined();
+    if (artEntry) {
+      const buf = Buffer.from(artEntry.contentBase64, "base64");
+      buf[0] = (buf[0] ?? 0) ^ 0x01;
+      artEntry.contentBase64 = buf.toString("base64");
+    }
+    const flippedRes = await app.request("/backup/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(flippedByteBundle),
+    });
+    expect(flippedRes.status).toBe(422);
+    const flippedBody = (await flippedRes.json()) as {
+      verification: { valid: boolean; errors: Array<{ code: string }> };
+    };
+    expect(flippedBody.verification.valid).toBe(false);
+    expect(flippedBody.verification.errors.some((e) => e.code === "file_sha256_mismatch")).toBe(
+      true,
+    );
+
+    const badRootBundle = {
+      ...structuredClone(scopedBundle),
+      manifestSha256: `${scopedBundle.manifestSha256.slice(0, 63)}${scopedBundle.manifestSha256.endsWith("0") ? "1" : "0"}`,
+    };
+    const badRootResult = verifyBackupManifest(badRootBundle);
+    expect(badRootResult.valid).toBe(false);
+    expect(badRootResult.errors.some((e) => e.code === "manifest_sha256_mismatch")).toBe(true);
+
+    for (const badPath of [
+      "../etc/passwd",
+      "/etc/passwd",
+      "tpl-shorts-sketch/artifacts/../../evil.txt",
+      ".agent-flow/ledger.json",
+      "C:\\Windows\\win.ini",
+    ]) {
+      const escapeBundle = structuredClone(scopedBundle);
+      const payload = Buffer.from("x", "utf8");
+      escapeBundle.files.push({
+        relativePath: badPath,
+        sizeBytes: payload.length,
+        sha256: createHash("sha256").update(payload).digest("hex"),
+        contentBase64: payload.toString("base64"),
+      });
+      escapeBundle.fileCount = escapeBundle.files.length;
+      escapeBundle.totalBytes += payload.length;
+      const escapeResult = verifyBackupManifest(escapeBundle);
+      expect(escapeResult.valid).toBe(false);
+      expect(escapeResult.errors.some((e) => e.code === "path_escape")).toBe(true);
+    }
+
+    const crossScopeBundle = structuredClone(scopedBundle);
+    const foreignBytes = Buffer.from("foreign", "utf8");
+    crossScopeBundle.files.push({
+      relativePath: "tpl-longform-docu/artifacts/art-foreign.md",
+      sizeBytes: foreignBytes.length,
+      sha256: createHash("sha256").update(foreignBytes).digest("hex"),
+      contentBase64: foreignBytes.toString("base64"),
+    });
+    crossScopeBundle.files.sort((a, b) =>
+      a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0,
+    );
+    crossScopeBundle.fileCount = crossScopeBundle.files.length;
+    crossScopeBundle.totalBytes += foreignBytes.length;
+    const crossScopeResult = verifyBackupManifest(crossScopeBundle);
+    expect(crossScopeResult.valid).toBe(false);
+    expect(crossScopeResult.errors.some((e) => e.code === "scope_violation")).toBe(true);
+
+    const smuggledBundle = structuredClone(scopedBundle);
+    const smuggledBytes = Buffer.from("smuggled", "utf8");
+    smuggledBundle.files.push({
+      relativePath: "tpl-shorts-sketch/artifacts/art-smuggled.md",
+      sizeBytes: smuggledBytes.length,
+      sha256: createHash("sha256").update(smuggledBytes).digest("hex"),
+      contentBase64: smuggledBytes.toString("base64"),
+    });
+    smuggledBundle.files.sort((a, b) =>
+      a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0,
+    );
+    smuggledBundle.fileCount = smuggledBundle.files.length;
+    smuggledBundle.totalBytes += smuggledBytes.length;
+    smuggledBundle.manifestSha256 = createHash("sha256")
+      .update(
+        JSON.stringify({
+          schema: 1,
+          kind: "agentflow.studio.backup_manifest",
+          scopeStudioId: smuggledBundle.scopeStudioId,
+          files: smuggledBundle.files.map((f) => ({
+            relativePath: f.relativePath,
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+          })),
+        }),
+        "utf8",
+      )
+      .digest("hex");
+    const smuggledResult = verifyBackupManifest(smuggledBundle);
+    expect(smuggledResult.valid).toBe(false);
+    expect(smuggledResult.errors.some((e) => e.code === "unreferenced_file")).toBe(true);
+
+    const artifactDiskPath = join(
+      home,
+      "studios",
+      "tpl-shorts-sketch",
+      "artifacts",
+      deliverable.storageKey,
+    );
+    writeFileSync(artifactDiskPath, "CORRUPTED_ON_DISK", "utf8");
+    expect(() => store.exportBackupManifest("tpl-shorts-sketch")).toThrow(/SHA-256 integrity/);
+
+    expect(readFileSync(join(afLedgerDir, "ledger.txt"), "utf8")).toBe("LEDGER_INTACT");
   });
 });

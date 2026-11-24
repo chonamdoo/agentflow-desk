@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -18,6 +18,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { z } from "zod";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import {
   type AttachVisualEvidenceRequest,
@@ -67,8 +68,371 @@ import {
 
 const STUDIOS_DIR_NAME = "studios";
 const CATALOG_FILENAME = "catalog.json";
+const BACKUP_RECIPES_FILENAME = "bot-recipes.json";
 const ARTIFACTS_BUCKET = "artifacts";
 const EVIDENCE_BUCKET = "evidence";
+const MAX_BACKUP_FILES = 2048;
+const MAX_BACKUP_FILE_BYTES = Math.max(MAX_ARTIFACT_BYTES, MAX_VISUAL_EVIDENCE_BYTES);
+const MAX_BACKUP_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_BACKUP_RECIPES_BYTES = 4 * 1024 * 1024;
+const BACKUP_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const SAFE_STORAGE_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+
+export const BackupFileEntrySchema = z
+  .object({
+    relativePath: z.string().min(1).max(260),
+    sizeBytes: z.number().int().nonnegative().max(MAX_BACKUP_FILE_BYTES),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    contentBase64: z.string().max(Math.ceil((MAX_BACKUP_FILE_BYTES * 4) / 3) + 8),
+  })
+  .strict();
+
+export type BackupFileEntry = z.infer<typeof BackupFileEntrySchema>;
+
+export const StudioBackupBundleSchema = z
+  .object({
+    schema: z.literal(1),
+    kind: z.literal("agentflow.studio.backup_manifest"),
+    scopeStudioId: StudioIdSchema.nullable(),
+    createdAt: z.string().datetime(),
+    fileCount: z.number().int().nonnegative().max(MAX_BACKUP_FILES),
+    totalBytes: z.number().int().nonnegative().max(MAX_BACKUP_TOTAL_BYTES),
+    files: z.array(BackupFileEntrySchema).max(MAX_BACKUP_FILES),
+    manifestSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+export type StudioBackupBundle = z.infer<typeof StudioBackupBundleSchema>;
+
+export interface BackupVerificationError {
+  code:
+    | "invalid_schema"
+    | "count_mismatch"
+    | "total_bytes_mismatch"
+    | "path_escape"
+    | "scope_violation"
+    | "duplicate_path"
+    | "unsorted_manifest"
+    | "invalid_base64"
+    | "size_mismatch"
+    | "file_sha256_mismatch"
+    | "manifest_sha256_mismatch"
+    | "missing_catalog"
+    | "invalid_catalog"
+    | "missing_referenced_file"
+    | "referenced_file_sha256_mismatch"
+    | "unreferenced_file";
+  relativePath?: string;
+  message: string;
+}
+
+export interface BackupVerificationResult {
+  valid: boolean;
+  errors: BackupVerificationError[];
+  verifiedFileCount: number;
+  totalBytes: number;
+  manifestSha256: string | null;
+}
+
+function hasUnsafePathChars(value: string): boolean {
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      code <= 0x1f ||
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSafeBackupRelativePath(relativePath: string): boolean {
+  if (
+    relativePath.length === 0 ||
+    relativePath.length > 260 ||
+    relativePath.startsWith("/") ||
+    relativePath.endsWith("/") ||
+    relativePath.includes("\\") ||
+    relativePath.includes(":") ||
+    relativePath.includes("..") ||
+    hasUnsafePathChars(relativePath)
+  ) {
+    return false;
+  }
+  const segments = relativePath.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg === ".agent-flow" || seg === ".git") {
+      return false;
+    }
+  }
+  if (segments.length === 1) {
+    return segments[0] === CATALOG_FILENAME || segments[0] === BACKUP_RECIPES_FILENAME;
+  }
+  if (segments.length === 3) {
+    const [studioSeg, bucketSeg, fileSeg] = segments;
+    if (!studioSeg || !bucketSeg || !fileSeg) return false;
+    if (!StudioIdSchema.safeParse(studioSeg).success) return false;
+    if (bucketSeg !== ARTIFACTS_BUCKET && bucketSeg !== EVIDENCE_BUCKET) return false;
+    return SAFE_STORAGE_KEY_RE.test(fileSeg);
+  }
+  return false;
+}
+
+function strictBase64Decode(raw: string, maxBytes: number): Buffer | null {
+  if (raw.length === 0) return Buffer.alloc(0);
+  if (raw.length % 4 !== 0 || !BACKUP_BASE64_RE.test(raw)) return null;
+  const estimated = Math.ceil((raw.length * 3) / 4);
+  if (estimated > maxBytes + 4) return null;
+  const decoded = Buffer.from(raw, "base64");
+  if (decoded.length > maxBytes) return null;
+  if (decoded.toString("base64") !== raw) return null;
+  return decoded;
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function computeBackupManifestSha256(
+  scopeStudioId: string | null,
+  files: ReadonlyArray<Pick<BackupFileEntry, "relativePath" | "sizeBytes" | "sha256">>,
+): string {
+  const canonical = {
+    schema: 1,
+    kind: "agentflow.studio.backup_manifest",
+    scopeStudioId,
+    files: files.map((entry) => ({
+      relativePath: entry.relativePath,
+      sizeBytes: entry.sizeBytes,
+      sha256: entry.sha256,
+    })),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
+
+function safeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+export function verifyBackupManifest(rawBundle: unknown): BackupVerificationResult {
+  const parsed = StudioBackupBundleSchema.safeParse(rawBundle);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      errors: [{ code: "invalid_schema", message: z.prettifyError(parsed.error) }],
+      verifiedFileCount: 0,
+      totalBytes: 0,
+      manifestSha256: null,
+    };
+  }
+  const bundle = parsed.data;
+  const errors: BackupVerificationError[] = [];
+  if (bundle.fileCount !== bundle.files.length) {
+    errors.push({
+      code: "count_mismatch",
+      message: `Manifest fileCount (${bundle.fileCount}) does not match files length (${bundle.files.length})`,
+    });
+  }
+  const seenPaths = new Set<string>();
+  const verifiedBytesByPath = new Map<string, { bytes: Buffer; sha256: string }>();
+  let computedTotalBytes = 0;
+  let previousPath: string | null = null;
+  let verifiedFileCount = 0;
+
+  for (const entry of bundle.files) {
+    computedTotalBytes += entry.sizeBytes;
+    if (!isSafeBackupRelativePath(entry.relativePath)) {
+      errors.push({
+        code: "path_escape",
+        relativePath: entry.relativePath,
+        message: `Unsafe or disallowed backup path: ${entry.relativePath}`,
+      });
+      continue;
+    }
+    if (
+      bundle.scopeStudioId !== null &&
+      entry.relativePath !== CATALOG_FILENAME &&
+      !entry.relativePath.startsWith(`${bundle.scopeStudioId}/`)
+    ) {
+      errors.push({
+        code: "scope_violation",
+        relativePath: entry.relativePath,
+        message: `File ${entry.relativePath} escapes scoped studio ${bundle.scopeStudioId}`,
+      });
+    }
+    if (seenPaths.has(entry.relativePath)) {
+      errors.push({
+        code: "duplicate_path",
+        relativePath: entry.relativePath,
+        message: `Duplicate relativePath in backup manifest: ${entry.relativePath}`,
+      });
+    } else {
+      seenPaths.add(entry.relativePath);
+    }
+    if (previousPath !== null && compareAscii(previousPath, entry.relativePath) >= 0) {
+      errors.push({
+        code: "unsorted_manifest",
+        relativePath: entry.relativePath,
+        message: `Manifest entries must be strictly sorted by relativePath`,
+      });
+    }
+    previousPath = entry.relativePath;
+
+    const decoded = strictBase64Decode(entry.contentBase64, MAX_BACKUP_FILE_BYTES);
+    if (!decoded) {
+      errors.push({
+        code: "invalid_base64",
+        relativePath: entry.relativePath,
+        message: `File ${entry.relativePath} has invalid base64 content`,
+      });
+      continue;
+    }
+    if (decoded.length !== entry.sizeBytes) {
+      errors.push({
+        code: "size_mismatch",
+        relativePath: entry.relativePath,
+        message: `File ${entry.relativePath} decoded byte length (${decoded.length}) does not match declared sizeBytes (${entry.sizeBytes})`,
+      });
+      continue;
+    }
+    const actualSha = sha256Hex(decoded);
+    if (!safeHexEqual(actualSha, entry.sha256)) {
+      errors.push({
+        code: "file_sha256_mismatch",
+        relativePath: entry.relativePath,
+        message: `File ${entry.relativePath} failed SHA-256 integrity check`,
+      });
+      continue;
+    }
+    verifiedFileCount += 1;
+    verifiedBytesByPath.set(entry.relativePath, { bytes: decoded, sha256: actualSha });
+  }
+
+  if (computedTotalBytes !== bundle.totalBytes || computedTotalBytes > MAX_BACKUP_TOTAL_BYTES) {
+    errors.push({
+      code: "total_bytes_mismatch",
+      message: `Manifest totalBytes (${bundle.totalBytes}) does not match sum of file sizes (${computedTotalBytes})`,
+    });
+  }
+
+  const expectedManifestSha = computeBackupManifestSha256(bundle.scopeStudioId, bundle.files);
+  if (!safeHexEqual(bundle.manifestSha256, expectedManifestSha)) {
+    errors.push({
+      code: "manifest_sha256_mismatch",
+      message: "Backup manifest root SHA-256 digest mismatch",
+    });
+  }
+
+  const catalogFile = verifiedBytesByPath.get(CATALOG_FILENAME);
+  if (!catalogFile) {
+    errors.push({
+      code: "missing_catalog",
+      relativePath: CATALOG_FILENAME,
+      message: "Backup manifest must include a verified catalog.json",
+    });
+  } else {
+    let catalogJson: unknown;
+    try {
+      catalogJson = JSON.parse(catalogFile.bytes.toString("utf8"));
+    } catch {
+      errors.push({
+        code: "invalid_catalog",
+        relativePath: CATALOG_FILENAME,
+        message: "Backup catalog.json is not valid JSON",
+      });
+      catalogJson = null;
+    }
+    if (catalogJson !== null) {
+      const parsedCatalog = StudioCatalogSchema.safeParse(catalogJson);
+      if (!parsedCatalog.success) {
+        errors.push({
+          code: "invalid_catalog",
+          relativePath: CATALOG_FILENAME,
+          message: "Backup catalog.json failed schema validation",
+        });
+      } else {
+        const cat = parsedCatalog.data;
+        if (bundle.scopeStudioId !== null) {
+          const scopeId = bundle.scopeStudioId;
+          const outOfScope =
+            cat.studios.some((s) => s.id !== scopeId) ||
+            cat.sessions.some((s) => s.studioId !== scopeId) ||
+            cat.deliverables.some((d) => d.studioId !== scopeId) ||
+            cat.evidence.some((e) => e.studioId !== scopeId);
+          if (outOfScope) {
+            errors.push({
+              code: "scope_violation",
+              relativePath: CATALOG_FILENAME,
+              message: `Scoped backup catalog contains records outside studio ${scopeId}`,
+            });
+          }
+        }
+        const referencedPaths = new Set<string>([CATALOG_FILENAME]);
+        if (bundle.scopeStudioId === null) {
+          referencedPaths.add(BACKUP_RECIPES_FILENAME);
+        }
+        for (const d of cat.deliverables) {
+          const rel = `${d.studioId}/${ARTIFACTS_BUCKET}/${d.storageKey}`;
+          referencedPaths.add(rel);
+          const found = verifiedBytesByPath.get(rel);
+          if (!found) {
+            errors.push({
+              code: "missing_referenced_file",
+              relativePath: rel,
+              message: `Referenced deliverable missing from backup: ${rel}`,
+            });
+          } else if (!safeHexEqual(found.sha256, d.sha256)) {
+            errors.push({
+              code: "referenced_file_sha256_mismatch",
+              relativePath: rel,
+              message: `Deliverable ${rel} SHA-256 does not match catalog record`,
+            });
+          }
+        }
+        for (const e of cat.evidence) {
+          const rel = `${e.studioId}/${EVIDENCE_BUCKET}/${e.storageKey}`;
+          referencedPaths.add(rel);
+          const found = verifiedBytesByPath.get(rel);
+          if (!found) {
+            errors.push({
+              code: "missing_referenced_file",
+              relativePath: rel,
+              message: `Referenced visual evidence missing from backup: ${rel}`,
+            });
+          } else if (!safeHexEqual(found.sha256, e.sha256)) {
+            errors.push({
+              code: "referenced_file_sha256_mismatch",
+              relativePath: rel,
+              message: `Visual evidence ${rel} SHA-256 does not match catalog record`,
+            });
+          }
+        }
+        for (const rel of verifiedBytesByPath.keys()) {
+          if (!referencedPaths.has(rel)) {
+            errors.push({
+              code: "unreferenced_file",
+              relativePath: rel,
+              message: `Backup contains unreferenced file: ${rel}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    verifiedFileCount,
+    totalBytes: computedTotalBytes,
+    manifestSha256: expectedManifestSha,
+  };
+}
 const DEFAULT_UNVERIFIED_REASON =
   "자동 생성 산출물: 수치·라이선스·출처를 사람이 직접 확인해야 합니다.";
 
@@ -1495,5 +1859,150 @@ export class StudioStore {
       throw conflict("Visual evidence failed SHA-256 integrity check", "integrity_mismatch");
     }
     return { item: structuredClone(item), bytes };
+  }
+
+  exportBackupManifest(studioId?: string): StudioBackupBundle {
+    let scopeStudioId: string | null = null;
+    let targetCatalog: StudioCatalog;
+    if (studioId !== undefined) {
+      const validStudioId = StudioIdSchema.safeParse(studioId);
+      if (!validStudioId.success) {
+        throw badRequest("Invalid studio identifier", "invalid_studio_id");
+      }
+      const studio = this.catalog.studios.find((s) => s.id === validStudioId.data);
+      if (!studio) {
+        throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+      }
+      scopeStudioId = validStudioId.data;
+      targetCatalog = StudioCatalogSchema.parse({
+        schema: 1,
+        studios: [structuredClone(studio)],
+        sessions: structuredClone(
+          this.catalog.sessions.filter((s) => s.studioId === validStudioId.data),
+        ),
+        deliverables: structuredClone(
+          this.catalog.deliverables.filter((d) => d.studioId === validStudioId.data),
+        ),
+        evidence: structuredClone(
+          this.catalog.evidence.filter((e) => e.studioId === validStudioId.data),
+        ),
+      });
+    } else {
+      targetCatalog = cloneCatalog(this.catalog);
+    }
+
+    const files: BackupFileEntry[] = [];
+    let totalBytes = 0;
+
+    const addFile = (relativePath: string, bytes: Buffer): void => {
+      if (!isSafeBackupRelativePath(relativePath)) {
+        throw badRequest(`Unsafe backup path: ${relativePath}`, "invalid_backup_path");
+      }
+      if (files.length >= MAX_BACKUP_FILES) {
+        throw conflict(
+          `Backup exceeds maximum file limit (${MAX_BACKUP_FILES})`,
+          "backup_limit_exceeded",
+        );
+      }
+      if (bytes.length > MAX_BACKUP_FILE_BYTES) {
+        throw conflict(`Backup file ${relativePath} exceeds maximum size`, "backup_file_too_large");
+      }
+      if (totalBytes + bytes.length > MAX_BACKUP_TOTAL_BYTES) {
+        throw conflict(
+          `Backup exceeds maximum total size (${MAX_BACKUP_TOTAL_BYTES} bytes)`,
+          "backup_too_large",
+        );
+      }
+      totalBytes += bytes.length;
+      files.push({
+        relativePath,
+        sizeBytes: bytes.length,
+        sha256: sha256Hex(bytes),
+        contentBase64: bytes.toString("base64"),
+      });
+    };
+
+    let catalogBytes: Buffer;
+    if (scopeStudioId === null) {
+      catalogBytes = this.readContainedFile([], CATALOG_FILENAME, this.maxCatalogBytes);
+      let diskCatalogJson: unknown;
+      try {
+        diskCatalogJson = JSON.parse(catalogBytes.toString("utf8"));
+      } catch {
+        throw badRequest("Studio catalog on disk is not valid JSON", "corrupt_catalog");
+      }
+      const parsedDiskCatalog = StudioCatalogSchema.safeParse(diskCatalogJson);
+      if (!parsedDiskCatalog.success) {
+        throw badRequest("Studio catalog on disk failed schema validation", "corrupt_catalog");
+      }
+      targetCatalog = parsedDiskCatalog.data;
+    } else {
+      catalogBytes = Buffer.from(`${JSON.stringify(targetCatalog, null, 2)}\n`, "utf8");
+    }
+    addFile(CATALOG_FILENAME, catalogBytes);
+
+    if (scopeStudioId === null) {
+      const recipesPath = join(this.studiosRootDir(), BACKUP_RECIPES_FILENAME);
+      let hasRecipesFile = false;
+      try {
+        const stat = lstatSync(recipesPath);
+        if (stat.isSymbolicLink()) {
+          throw badRequest("Refusing to follow symbolic link", "invalid_studio_path");
+        }
+        hasRecipesFile = true;
+      } catch (error) {
+        if (error instanceof ServiceError) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (hasRecipesFile) {
+        const recipesBytes = this.readContainedFile(
+          [],
+          BACKUP_RECIPES_FILENAME,
+          MAX_BACKUP_RECIPES_BYTES,
+        );
+        addFile(BACKUP_RECIPES_FILENAME, recipesBytes);
+      }
+    }
+
+    for (const deliverable of targetCatalog.deliverables) {
+      const bytes = this.readContainedFile(
+        [deliverable.studioId, ARTIFACTS_BUCKET],
+        deliverable.storageKey,
+        MAX_ARTIFACT_BYTES,
+      );
+      if (!safeHexEqual(sha256Hex(bytes), deliverable.sha256)) {
+        throw conflict("Deliverable content failed SHA-256 integrity check", "integrity_mismatch");
+      }
+      addFile(`${deliverable.studioId}/${ARTIFACTS_BUCKET}/${deliverable.storageKey}`, bytes);
+    }
+
+    for (const item of targetCatalog.evidence) {
+      const bytes = this.readContainedFile(
+        [item.studioId, EVIDENCE_BUCKET],
+        item.storageKey,
+        MAX_VISUAL_EVIDENCE_BYTES,
+      );
+      if (!safeHexEqual(sha256Hex(bytes), item.sha256)) {
+        throw conflict("Visual evidence failed SHA-256 integrity check", "integrity_mismatch");
+      }
+      addFile(`${item.studioId}/${EVIDENCE_BUCKET}/${item.storageKey}`, bytes);
+    }
+
+    files.sort((a, b) => compareAscii(a.relativePath, b.relativePath));
+    const manifestSha256 = computeBackupManifestSha256(scopeStudioId, files);
+    return StudioBackupBundleSchema.parse({
+      schema: 1,
+      kind: "agentflow.studio.backup_manifest",
+      scopeStudioId,
+      createdAt: this.now().toISOString(),
+      fileCount: files.length,
+      totalBytes,
+      files,
+      manifestSha256,
+    });
+  }
+
+  verifyBackupManifest(rawBundle: unknown): BackupVerificationResult {
+    return verifyBackupManifest(rawBundle);
   }
 }
