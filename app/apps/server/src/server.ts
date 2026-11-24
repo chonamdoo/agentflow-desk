@@ -1,4 +1,5 @@
 import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { CODEDEN_VERSION, type ServerLock } from "@codeden/contracts";
 import { ImageEngineRegistry } from "@codeden/providers";
 import { upgradeWebSocket } from "@hono/node-server";
@@ -219,6 +220,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   });
   const botRunDriver = new P45RunDriver({
     db: database.client,
+    botsRoot: join(paths.home, "bots"),
+    skillTreeFs: botPlatform.ports.skillTreeFs,
+    grants: botPlatform.ports.toolGrants,
+    jail: botPlatform.jail,
+    workflowRunner: botPlatform.workflowRunner,
+    resolveWorkflowDefinition: botPlatform.resolveWorkflowDefinition,
     approvals: botPlatform.ports.approvals,
     policy: botPlatform.ports.policy,
     secrets: botPlatform.ports.secrets,

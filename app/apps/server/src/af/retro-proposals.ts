@@ -16,6 +16,7 @@ import {
   type RetroDeviceClass,
   type RetroInboxProposal,
   type RetroMetricsSummary,
+  type RetroObservationsSummary,
   type RetroProposalContext,
   RetroProposalError,
   type RetroProposalProjection,
@@ -29,6 +30,12 @@ import {
 } from "./retro-proposal-types";
 
 export {
+  type AfRetroCohort,
+  AfRetroCohortSchema,
+  type AfRetroComparability,
+  AfRetroComparabilitySchema,
+  type AfRetroObservations,
+  AfRetroObservationsSchema,
   type AfRetroRecommendation,
   AfRetroRecommendationSchema,
   type AfRetroReport,
@@ -54,6 +61,7 @@ export {
   type RetroDeviceClass,
   type RetroInboxProposal,
   type RetroMetricsSummary,
+  type RetroObservationsSummary,
   type RetroProposalContext,
   RetroProposalError,
   type RetroProposalKind,
@@ -681,8 +689,22 @@ function isCleanPostUpgradeGreenStreak(
       verifiedRunModels && Object.hasOwn(verifiedRunModels, run.run)
         ? verifiedRunModels[run.run]
         : undefined;
-    const rawRunModel = run.model_observed !== undefined ? run.model_observed : contextRunModel;
-    const runModel = typeof rawRunModel === "string" ? normalizeModelId(rawRunModel) : null;
+    let runModel: string | null = null;
+    if (Array.isArray(run.models_observed) && run.models_observed.length > 0) {
+      const normalizedModels = [
+        ...new Set(
+          run.models_observed
+            .map((entry) => normalizeModelId(entry))
+            .filter((entry): entry is string => entry !== null),
+        ),
+      ];
+      if (normalizedModels.length === 1 && normalizedModels[0]?.toLowerCase() !== "unknown") {
+        runModel = normalizedModels[0] ?? null;
+      }
+    } else {
+      const rawRunModel = run.model_observed !== undefined ? run.model_observed : contextRunModel;
+      runModel = typeof rawRunModel === "string" ? normalizeModelId(rawRunModel) : null;
+    }
     if (!runModel || runModel.toLowerCase() !== targetModelLower) {
       return false;
     }
@@ -720,6 +742,9 @@ function buildSubtractionProposals(
     if (lesson.relatedCodes.some((code) => activeCodes.has(code))) continue;
 
     const evidence = `Verified post-upgrade streak on ${modelObserved} (attached at ${lesson.attachedAtModel}): ${report.outcomes.done} done runs, ${report.verify.green}/${report.verify.total} green verify, 0 rework, 0 drift`;
+    const triggerCondition = `When attached lesson ${lesson.lessonId} (${lesson.category}, attached at ${lesson.attachedAtModel}) reaches >= ${minSustainedDoneRuns} clean done runs on ${modelObserved} with 0 active related recommendations`;
+    const summarySentence = `Propose detaching ${lesson.lessonId} after verified post-upgrade clean streak on ${modelObserved}`;
+    const removeWhen = `Close subtraction proposal if ${lesson.category} regressions or related signals (${lesson.relatedCodes.join(", ")}) recur before or after detach`;
     const proposalId = `prop_${shortHash(`subtract|${projectId}|${lesson.lessonId}|${currentModelLower}`)}`;
     proposals.push(
       Object.freeze({
@@ -733,6 +758,9 @@ function buildSubtractionProposals(
         severity: "low",
         category: lesson.category,
         lessonId: lesson.lessonId,
+        triggerCondition,
+        summarySentence,
+        removeWhen,
         attachedAtModel: lesson.attachedAtModel,
         currentModelObserved: modelObserved,
         sustainedDoneRuns: report.outcomes.done,
@@ -801,8 +829,25 @@ export function projectRetroProposals(
   const metricsSummary = buildMetricsSummary(report);
   const scope = buildScope(projectId, report, modelObserved, harnessVersion);
   const counterEvidence = buildCounterEvidence(report);
+  const observationsSummary: RetroObservationsSummary | null = report.observations
+    ? Object.freeze({
+        confirmedStartedRuns: report.observations.confirmed_started_runs,
+        unreadableRuns: report.observations.unreadable_runs ?? 0,
+        cohortCount: report.observations.cohorts.length,
+        comparabilityStatus: report.observations.comparability.status,
+        comparabilityReason: report.observations.comparability.reason
+          ? sanitizeLine(report.observations.comparability.reason)
+          : null,
+      })
+    : null;
 
   const holdReasons: string[] = [];
+  if (report.observations?.comparability.status === "withheld") {
+    const reason = report.observations.comparability.reason
+      ? sanitizeLine(report.observations.comparability.reason)
+      : "observational_p0_only";
+    holdReasons.push(`core_comparability_withheld: ${reason}`);
+  }
   if (metricsSummary.comparableRuns < minComparableRuns) {
     holdReasons.push(
       `insufficient_comparable_runs: observed=${metricsSummary.comparableRuns}, required>=${minComparableRuns}`,
@@ -818,6 +863,7 @@ export function projectRetroProposals(
       runsAnalyzed: report.runs_analyzed,
       modelObserved,
       metricsSummary,
+      observationsSummary,
       judgmentHeld: true,
       holdReasons,
       maxAllowedStage: "proposed" as const,
@@ -930,6 +976,7 @@ export function projectRetroProposals(
     runsAnalyzed: report.runs_analyzed,
     modelObserved,
     metricsSummary,
+    observationsSummary,
     judgmentHeld: false,
     holdReasons: [],
     maxAllowedStage: "proposed" as const,

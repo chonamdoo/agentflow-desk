@@ -116,6 +116,7 @@ export function isSideEffectStep(kind: BotStepKind, actionClass?: string | null)
 
 export type RuntimeApprovalActionClass =
   | "deliverable_signoff"
+  | "resume_run"
   | "needs_you_resume"
   | "uncertain_step_reconcile";
 
@@ -319,7 +320,7 @@ export const CreateBotRunInputSchema = z.object({
   routineId: z.string().trim().min(1).max(128).optional(),
   studioId: z.string().trim().min(1).max(128).optional(),
   rootPrincipal: z.string().trim().min(1).max(128),
-  taint: z.boolean().default(false),
+  taint: z.boolean().default(true),
   authorityCeiling: z.number().int().min(0).max(3).default(0),
   policyEpoch: z.number().int().min(1).default(1),
   tokenBudget: z.number().int().positive().default(100_000),
@@ -1138,7 +1139,7 @@ export class BotRunRuntime {
           approvalId: cleanApprovalId,
           botId: current.botId,
           runId: current.runId,
-          actionClass: "needs_you_resume",
+          actionClass: "resume_run",
           payloadSha256: computeNeedsYouResumePayloadSha256({
             runId: current.runId,
             to,
@@ -1252,7 +1253,11 @@ export class BotRunRuntime {
         throw new Error(`Step '${stepId}' cannot transition from '${step.state}' to 'executing'`);
       }
       const run = this.requireRun(step.runId);
-      if (run.state !== "RUNNING") {
+      const allowedState =
+        run.state === "RUNNING" ||
+        (step.kind === "precheck" && run.state === "PRECHECK") ||
+        (step.kind === "validate" && run.state === "VERIFYING");
+      if (!allowedState) {
         throw new Error(`Cannot execute step while run '${run.runId}' is ${run.state}`);
       }
       const ts = this.now();

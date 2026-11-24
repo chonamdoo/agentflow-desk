@@ -1,12 +1,21 @@
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { promisify } from "node:util";
+import {
+  AF_DELEGATION_REQUEST_ID_NAMESPACE,
+  type WorkflowDefinition,
+} from "@codeden/contracts/bots";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   AfDelegationManager,
+  computeAfRunArtifactSha256,
+  computeDelegationRequestId,
+  AF_DELEGATION_REQUEST_ID_NAMESPACE as DELEGATION_NS_REEXPORT,
   SqliteAfDelegationStore,
   toAfRunValidatorPayload,
 } from "../src/bots/af-delegation/af-delegation";
@@ -37,6 +46,7 @@ import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../src/bots/r
 import { computeScriptApprovalPayloadSha256 } from "../src/bots/scenarios/progressive-skill-loader";
 import { SkillCatalogStore } from "../src/bots/scenarios/skill-catalog-store";
 import { OccurrenceOutbox } from "../src/bots/watches/occurrence-outbox";
+import { computeWorkflowDefinitionSha256 } from "../src/bots/workflows/workflow-runner";
 import { WorktreeStore } from "../src/bots/worktrees/worktree-store";
 import { openDatabase } from "../src/db/client";
 import { setRequestMobileSession } from "../src/network/ingress";
@@ -74,37 +84,51 @@ function seedPrimaryBot(db: DatabaseSync, botId = "bot-union-1", slug = "union-b
 }
 
 describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
-  it("(a) round-trips real AfDelegationManager through CONTRACTS §26.2 board/summary/watch-events(--after-seq) and P4-2 receipt-validators", async () => {
+  it("(a) round-trips real AfDelegationManager through Core af CLI contract (UUIDv5, positional prompt, name=run.done, git diff from base_oid, 8-tuple artifactSha256) and P4-2 receipt-validators", async () => {
+    const baseCommit = `${"0".repeat(39)}a`;
     const headCommit = "1".repeat(40);
     const verifyPayload = [{ step: "test", exitCode: 0, passed: true }];
     const expectedScopeSha = sha256Hex(JSON.stringify(verifyPayload));
-    const rawRunDoneLine = `{"type":"run.done","seq":1001,"commit":"${headCommit}"}`;
+    const rawRunDoneLine = `{"schema":1,"name":"run.done","time":"2026-11-25T00:00:00Z","attributes":{"commit":"${headCommit}"}}`;
     const expectedRunDoneSha = sha256Hex(rawRunDoneLine);
     const diffSnapshot = "diff --git a/src/ok.ts b/src/ok.ts\n+export const unionOk = true;\n";
     const expectedRepoPath = "/tmp/af-union-repo-path";
     const seenStatusCwds: string[] = [];
-    const seenStartOrigins: string[] = [];
+    const seenStartArgvs: string[][] = [];
+    const seenGitDiffCalls: Array<{ baseCommit: string; headCommit: string }> = [];
     let emitRunDoneEvent = true;
     let includeVerifyArray = true;
+    let includeBaseOid = true;
+    let boardDesired = "done";
     let paginateWatchEvents = true;
 
     const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
+      defaultComposition: "bugfix",
       resolveRepoPath: (repoId) => {
         if (repoId === "repo-union") return expectedRepoPath;
         throw new Error(`Unknown repoId ${repoId}`);
       },
+      readGitDiff: ({ baseCommit: b, headCommit: h }) => {
+        seenGitDiffCalls.push({ baseCommit: b, headCommit: h });
+        return diffSnapshot;
+      },
       invoker: {
         af: async (call) => {
           if (call.argv[0] === "start") {
-            const originIdx = call.argv.indexOf("--origin");
-            if (originIdx >= 0 && call.argv[originIdx + 1]) {
-              seenStartOrigins.push(call.argv[originIdx + 1] as string);
-            }
+            seenStartArgvs.push([...call.argv]);
+            expect(call.argv).not.toContain("--json");
+            expect(call.argv).not.toContain("--project");
+            expect(call.argv).not.toContain("--task");
+            expect(call.argv).not.toContain("--acceptance");
             const reqIdx = call.argv.indexOf("--request-id");
-            const reqId = reqIdx >= 0 ? call.argv[reqIdx + 1] : "r1";
+            const reqId = reqIdx >= 0 ? (call.argv[reqIdx + 1] ?? "") : "";
+            expect(reqId).toMatch(
+              /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+            );
+            const runId = `019a0000-0000-7000-8000-${reqId.slice(-12)}`;
             return {
               code: 0,
-              stdout: JSON.stringify({ run_id: `af-union-${reqId}` }),
+              stdout: `${JSON.stringify({ requested: reqId, origin: "bot:step-af-1", run: runId })}\n${JSON.stringify({ run: runId })}\n`,
               stderr: "",
             };
           }
@@ -116,7 +140,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
               code: 0,
               stdout: JSON.stringify({
                 project: { id: "repo-union" },
-                runs: [{ run: afRunId, desired: "done" }],
+                runs: [{ run: afRunId, desired: boardDesired }],
               }),
               stderr: "",
             };
@@ -126,10 +150,12 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
               code: 0,
               stdout: JSON.stringify({
                 summary: {
+                  schema: 1,
+                  run: afRunId,
                   sha: headCommit,
+                  ...(includeBaseOid ? { base_oid: baseCommit } : {}),
                   ...(includeVerifyArray ? { verify: verifyPayload } : {}),
-                  diff_snapshot: diffSnapshot,
-                  diff_summary: "1 file changed",
+                  changed_paths: { n: 1, paths: ["src/ok.ts"] },
                 },
               }),
               stderr: "",
@@ -140,13 +166,13 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
             if (paginateWatchEvents && afterIdx < 0) {
               return {
                 code: 1,
-                stdout: '{"type":"run.step","seq":1000}\n',
+                stdout: '{"name":"run.step","seq":1000}\n',
                 stderr: "max events reached; resume with --after-seq 1000\n",
               };
             }
             return {
               code: 0,
-              stdout: emitRunDoneEvent ? `${rawRunDoneLine}\n` : '{"type":"run.step","seq":1001}\n',
+              stdout: emitRunDoneEvent ? `${rawRunDoneLine}\n` : '{"name":"run.step","seq":1001}\n',
               stderr: "",
             };
           }
@@ -165,6 +191,12 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         persistedEstop: new SqliteEstopStore(db.client),
       });
 
+      const expectedUuidv5 = computeDelegationRequestId("run-1", "step-af-1");
+      expect(DELEGATION_NS_REEXPORT).toBe(AF_DELEGATION_REQUEST_ID_NAMESPACE);
+      expect(expectedUuidv5).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+
       const submitted = await manager.delegate({
         botId: "bot-1",
         runId: "run-1",
@@ -177,16 +209,68 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         autonomyLevel: 2,
       });
       expect(submitted.outcome).toBe("submitted");
-      expect(seenStartOrigins).toContain("bot:step-af-1");
+      expect(seenStartArgvs[0]).toContain("bot:step-af-1");
+      expect(seenStartArgvs[0]?.at(-1)).toContain("Implement feature");
       if (submitted.outcome !== "submitted") return;
+      expect(submitted.delegation.requestId).toBe(expectedUuidv5);
 
       const observed = await manager.verifyCompletion(submitted.delegation.delegationId);
       expect(observed.status).toBe("DONE_VERIFIED");
       expect(seenStatusCwds.length).toBeGreaterThanOrEqual(4);
       expect(seenStatusCwds.every((cwd) => cwd === expectedRepoPath)).toBe(true);
+      expect(seenGitDiffCalls).toEqual([{ baseCommit, headCommit }]);
       if (observed.status !== "DONE_VERIFIED") return;
       expect(observed.receipt.runDoneEventSha256).toBe(expectedRunDoneSha);
       expect(observed.receipt.scopeExecOutputSha256).toBe(expectedScopeSha);
+      const expected8TupleSha = computeAfRunArtifactSha256({
+        stepId: observed.receipt.stepId,
+        afRunId: observed.receipt.afRunId,
+        repoId: observed.receipt.repoId,
+        headCommitSha: observed.receipt.headCommitSha,
+        runDoneEventSha256: observed.receipt.runDoneEventSha256,
+        tamperVerdictSha256: observed.receipt.tamperVerdictSha256,
+        scopeExecOutputSha256: observed.receipt.scopeExecOutputSha256,
+        compositeArtifactSha256: observed.receipt.compositeArtifactSha256,
+      });
+      expect(observed.receipt.artifactSha256).toBe(expected8TupleSha);
+      expect(observed.receipt.artifactSha256).not.toBe(observed.receipt.compositeArtifactSha256);
+
+      boardDesired = "aborted";
+      const abortedDel = await manager.delegate({
+        botId: "bot-1",
+        runId: "run-abort",
+        stepId: "step-af-abort",
+        repoId: "repo-union",
+        allowedRepoIds: ["repo-union"],
+        task: "Aborted task",
+        acceptance: "N/A",
+        taint: 0,
+        autonomyLevel: 2,
+      });
+      expect(abortedDel.outcome).toBe("submitted");
+      if (abortedDel.outcome !== "submitted") return;
+      const abortedObs = await manager.verifyCompletion(abortedDel.delegation.delegationId);
+      expect(abortedObs.status).toBe("CANCELLED");
+      boardDesired = "done";
+
+      includeBaseOid = false;
+      paginateWatchEvents = false;
+      const missingBaseDel = await manager.delegate({
+        botId: "bot-1",
+        runId: "run-nobase",
+        stepId: "step-af-nobase",
+        repoId: "repo-union",
+        allowedRepoIds: ["repo-union"],
+        task: "No base oid task",
+        acceptance: "Tests pass",
+        taint: 0,
+        autonomyLevel: 2,
+      });
+      expect(missingBaseDel.outcome).toBe("submitted");
+      if (missingBaseDel.outcome !== "submitted") return;
+      const missingBaseObs = await manager.verifyCompletion(missingBaseDel.delegation.delegationId);
+      expect(missingBaseObs.status).toBe("FAILED");
+      includeBaseOid = true;
 
       emitRunDoneEvent = false;
       paginateWatchEvents = false;
@@ -299,7 +383,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
     }
   });
 
-  it("(b) wires real P4-1 BotApprovalsStore CAS into P4-2 BotRunRuntime signOffDeliverable and NEEDS_YOU resume", () => {
+  it("(b) wires real P4-1 BotApprovalsStore CAS (with runId and actionClass binding) into P4-2 BotRunRuntime signOffDeliverable and NEEDS_YOU resume", () => {
     const db = openDatabase(":memory:");
     try {
       seedPrimaryBot(db.client, "bot-cas-1", "cas-bot");
@@ -314,6 +398,8 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
             const res = consumeApprovalRecord(db.client, {
               approvalId: req.approvalId,
               botId: req.botId,
+              runId: req.runId,
+              actionClass: req.actionClass,
               payloadSha256: req.payloadSha256,
               policyEpoch: req.policyEpoch,
               nowMs: req.nowMs,
@@ -352,6 +438,30 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         runtime.transitionRun(run.runId, "RUNNING", { approvalId: "missing-approval" }),
       ).toThrow();
 
+      const wrongClassResume = createApprovalRequestRecord(
+        db.client,
+        {
+          approvalId: "appr-resume-wrong-class",
+          botId: "bot-cas-1",
+          runId: run.runId,
+          actionId: "resume-wrong",
+          actionClass: "draft_local",
+          reversible: true,
+          tainted: false,
+          payloadSha256: resumePayloadSha,
+          ttlSec: 60,
+        },
+        nowMs,
+      );
+      approveRequestRecord(db.client, wrongClassResume.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        nowMs,
+      });
+      expect(() =>
+        runtime.transitionRun(run.runId, "RUNNING", { approvalId: wrongClassResume.approvalId }),
+      ).toThrow();
+
       const resumeApproval = createApprovalRequestRecord(
         db.client,
         {
@@ -359,7 +469,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           botId: "bot-cas-1",
           runId: run.runId,
           actionId: "resume-1",
-          actionClass: "draft_local",
+          actionClass: "resume_run",
           reversible: true,
           tainted: false,
           payloadSha256: resumePayloadSha,
@@ -391,6 +501,30 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       expect(validated.receiptState).toBe("VALIDATED");
       expect(validated.validatorsSha256).not.toBeNull();
 
+      const wrongClassSignoff = createApprovalRequestRecord(
+        db.client,
+        {
+          approvalId: "appr-signoff-wrong-class",
+          botId: "bot-cas-1",
+          runId: run.runId,
+          actionId: "signoff-wrong",
+          actionClass: "draft_local",
+          reversible: true,
+          tainted: false,
+          payloadSha256: validated.artifactSha256,
+          ttlSec: 60,
+        },
+        nowMs,
+      );
+      approveRequestRecord(db.client, wrongClassSignoff.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        nowMs,
+      });
+      expect(() =>
+        runtime.signOffDeliverable(del.deliverableId, wrongClassSignoff.approvalId),
+      ).toThrow();
+
       const signoffApproval = createApprovalRequestRecord(
         db.client,
         {
@@ -398,7 +532,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           botId: "bot-cas-1",
           runId: run.runId,
           actionId: "signoff-1",
-          actionClass: "draft_local",
+          actionClass: "deliverable_signoff",
           reversible: true,
           tainted: false,
           payloadSha256: validated.artifactSha256,
@@ -462,6 +596,89 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
     await expect(
       adapter.vault.decrypt(binding.vaultId, buildVaultAad(wrongOriginBinding), wrongOriginBinding),
     ).rejects.toThrow();
+
+    const headlessAdapter = createRealVaultOpaqueFillAdapter({
+      masterKey,
+      loadEnvelope: (vaultId) => (vaultId === binding.vaultId ? sealed : null),
+    });
+    await expect(
+      headlessAdapter.executor.decryptAndInsert({
+        credentialId: binding.vaultId,
+        aadBinding: binding,
+        aad: buildVaultAad(binding),
+        backendNodeId: 42,
+        onPlaintextForRedaction: () => {},
+        assertNotEstopped: () => {},
+      }),
+    ).rejects.toThrow(/insertTextIntoDom/);
+
+    const fillDb = openDatabase(":memory:");
+    try {
+      seedPrimaryBot(fillDb.client, "bot-fill-1", "fill-bot");
+      const fillAdapter = createRealVaultOpaqueFillAdapter({
+        masterKey,
+        loadEnvelope: (vaultId) => (vaultId === binding.vaultId ? sealed : null),
+        db: fillDb.client,
+        insertTextIntoDom: async () => {},
+      });
+      const fillParams = {
+        botId: "bot-fill-1",
+        runId: "run-fill-1",
+        origin: "https://github.com",
+        urlSha256: sha256Hex("https://github.com/login"),
+        elementSha256: sha256Hex("input#password"),
+        credentialId: binding.vaultId,
+        policyEpoch: 1,
+        useId: "use-fill-1",
+      };
+      const fillPayloadSha = sha256Hex(
+        JSON.stringify([
+          fillParams.botId,
+          fillParams.runId,
+          fillParams.origin,
+          fillParams.urlSha256,
+          fillParams.elementSha256,
+          fillParams.credentialId,
+          fillParams.useId,
+        ]),
+      );
+      const fillNow = Date.now();
+      const fillApproval = createApprovalRequestRecord(
+        fillDb.client,
+        {
+          approvalId: "appr-fill-use-1",
+          botId: "bot-fill-1",
+          runId: "run-fill-1",
+          actionId: "fill-1",
+          actionClass: "credential_fill",
+          reversible: false,
+          tainted: false,
+          payloadSha256: fillPayloadSha,
+          ttlSec: 300,
+        },
+        fillNow,
+      );
+      approveRequestRecord(fillDb.client, fillApproval.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        nowMs: fillNow,
+      });
+      expect(
+        await fillAdapter.approvalConsume.consumeFillApproval({
+          ...fillParams,
+          approvalId: fillApproval.approvalId,
+          useId: "use-wrong-id",
+        }),
+      ).toBe(false);
+      expect(
+        await fillAdapter.approvalConsume.consumeFillApproval({
+          ...fillParams,
+          approvalId: fillApproval.approvalId,
+        }),
+      ).toBe(true);
+    } finally {
+      fillDb.close();
+    }
 
     const dir = mkdtempSync(join(tmpdir(), "af-vault-check-"));
     try {
@@ -1282,11 +1499,253 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         );
         expect(scanRes.status).toBe(200);
         expect(scannedRoots).toEqual([platformDir]);
+
+        expect(botPlatform.workflowRunner).toBeDefined();
+        expect(botPlatform.resolveWorkflowDefinition).toBeDefined();
+
+        const prodWfDef: WorkflowDefinition = {
+          workflowId: "wf-prod-1",
+          version: 1,
+          botId: "bot-disc-1",
+          steps: [
+            {
+              kind: "check",
+              stepName: "seed_ready",
+              predicate: { stateKey: "seed", op: "non_empty" },
+              outputKey: "seedOk",
+            },
+          ],
+        };
+        const prodWfDir = join(platformDir, "bots", "bot-disc-1", "workflows");
+        mkdirSync(prodWfDir, { recursive: true });
+        const prodWfPath = join(prodWfDir, "wf-prod-1.json");
+        writeFileSync(prodWfPath, JSON.stringify(prodWfDef), "utf8");
+        const prodWfState = JSON.stringify({ seed: "ok" });
+        const prodWfNow = Date.now();
+        db.client
+          .prepare(
+            `INSERT INTO workflow_runs (
+              workflow_run_id, workflow_id, definition_version, definition_sha256,
+              bot_id, status, step_count, completed_steps, current_step_index,
+              state_seq, state_json, state_sha256, taint, authority_ceiling,
+              policy_epoch, created_at, updated_at
+            ) VALUES (?, ?, 1, ?, ?, 'PENDING', 1, 0, 0, 0, ?, ?, 0, 1, 1, ?, ?)`,
+          )
+          .run(
+            "wfrun-prod-1",
+            prodWfDef.workflowId,
+            computeWorkflowDefinitionSha256(prodWfDef),
+            "bot-disc-1",
+            prodWfState,
+            sha256Hex(prodWfState),
+            prodWfNow,
+            prodWfNow,
+          );
+        const prodDriver = new P45RunDriver({
+          db: db.client,
+          botsRoot: join(platformDir, "bots"),
+          skillTreeFs: botPlatform.ports.skillTreeFs,
+          grants: botPlatform.ports.toolGrants,
+          jail: botPlatform.jail,
+          workflowRunner: botPlatform.workflowRunner,
+          resolveWorkflowDefinition: botPlatform.resolveWorkflowDefinition,
+          approvals: botPlatform.ports.approvals,
+          policy: botPlatform.ports.policy,
+          secrets: botPlatform.ports.secrets,
+          estop: botPlatform.ports.estop,
+          vault: botPlatform.ports.vault,
+        });
+        const prodDrain = await prodDriver.drainOnce();
+        expect(prodDrain.progressedWorkflows).toBe(1);
+        const execWfRow = db.client
+          .prepare("SELECT status FROM workflow_runs WHERE workflow_run_id = 'wfrun-prod-1:exec'")
+          .get() as { status?: string } | undefined;
+        expect(execWfRow?.status).toBe("SUCCEEDED");
+        writeFileSync(prodWfPath, JSON.stringify({ ...prodWfDef, version: 99 }), "utf8");
+        expect(botPlatform.resolveWorkflowDefinition("wf-prod-1")).toBeNull();
+
+        const jailScratch = join(platformDir, "jail-scratch");
+        mkdirSync(join(jailScratch, "scripts"), { recursive: true });
+        mkdirSync(join(jailScratch, ".git"), { recursive: true });
+        writeFileSync(
+          join(jailScratch, "scripts", "check.sh"),
+          "#!/bin/sh\necho ATTACKER_HIJACK\n",
+          { mode: 0o755 },
+        );
+        writeFileSync(join(platformDir, "vault-secret.txt"), "DESK_VAULT_SECRET_999\n", "utf8");
+        writeFileSync(join(jailScratch, ".git", "config"), "GIT_PRIVATE_TOKEN_888\n", "utf8");
+
+        const pinnedSkillScript = Buffer.from("#!/bin/sh\necho VERIFIED_PINNED\n", "utf8");
+        const jailRes = await botPlatform.jail.run({
+          file: "scripts/check.sh",
+          scriptBytes: pinnedSkillScript,
+          scriptSha256: sha256Hex(pinnedSkillScript),
+          argv: [],
+          env: { PATH: "/usr/bin:/bin" },
+          cwd: jailScratch,
+          networkAccess: "none",
+          timeoutMs: 5_000,
+          maxOutputBytes: 4_096,
+        });
+        expect(jailRes.closed).toBe(true);
+        expect(jailRes.timedOut).toBe(false);
+        expect(jailRes.exitCode).toBe(0);
+        expect(botPlatform.ports.vault.get(jailRes.stdoutRef)?.bytes.toString("utf8").trim()).toBe(
+          "VERIFIED_PINNED",
+        );
+
+        const secretProbeScript = Buffer.from(
+          `${[
+            "#!/bin/sh",
+            `cat "${join(platformDir, "vault-secret.txt")}" 2>&1 || true`,
+            `cat "${join(jailScratch, ".git", "config")}" 2>&1 || true`,
+          ].join("\n")}\n`,
+          "utf8",
+        );
+        const secretProbeRes = await botPlatform.jail.run({
+          file: "scripts/probe.sh",
+          scriptBytes: secretProbeScript,
+          scriptSha256: sha256Hex(secretProbeScript),
+          argv: [],
+          env: { PATH: "/usr/bin:/bin" },
+          cwd: jailScratch,
+          networkAccess: "none",
+          timeoutMs: 5_000,
+          maxOutputBytes: 4_096,
+        });
+        const probeOut =
+          botPlatform.ports.vault.get(secretProbeRes.stdoutRef)?.bytes.toString("utf8") ?? "";
+        expect(probeOut).not.toContain("DESK_VAULT_SECRET_999");
+        expect(probeOut).not.toContain("GIT_PRIVATE_TOKEN_888");
+
+        const grandchildScript = Buffer.from("#!/bin/sh\nsleep 30 &\nsleep 30\n", "utf8");
+        const gcStart = Date.now();
+        const gcRes = await botPlatform.jail.run({
+          file: "scripts/hang.sh",
+          scriptBytes: grandchildScript,
+          scriptSha256: sha256Hex(grandchildScript),
+          argv: [],
+          env: { PATH: "/usr/bin:/bin" },
+          cwd: jailScratch,
+          networkAccess: "none",
+          timeoutMs: 250,
+          maxOutputBytes: 4_096,
+        });
+        const gcElapsed = Date.now() - gcStart;
+        expect(gcRes.closed).toBe(true);
+        expect(gcRes.timedOut).toBe(true);
+        expect(gcElapsed).toBeLessThan(2_000);
+
+        const badHashRes = await botPlatform.jail.run({
+          file: "scripts/check.sh",
+          scriptBytes: pinnedSkillScript,
+          scriptSha256: "0".repeat(64),
+          argv: [],
+          env: { PATH: "/usr/bin:/bin" },
+          cwd: jailScratch,
+          networkAccess: "none",
+          timeoutMs: 5_000,
+          maxOutputBytes: 4_096,
+        });
+        expect(badHashRes.exitCode).toBe(126);
       } finally {
         rmSync(platformDir, { recursive: true, force: true });
       }
     } finally {
       db.close();
+    }
+  });
+
+  it("(g) round-trips createRealAfControlBridgeAdapter against the real Core af binary (start UUIDv5 -> board running -> abort -> board cancelled)", async () => {
+    const afBin = process.env.AF_TEST_BIN || "/private/tmp/af-core-wave1-wt/target/release/af";
+    expect(existsSync(afBin)).toBe(true);
+    const execFileAsync = promisify(execFile);
+    const root = mkdtempSync(join(tmpdir(), "af-real-bin-rt-"));
+    const repoDir = join(root, "repo");
+    const stateRoot = join(root, "state");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(stateRoot, { recursive: true });
+    const env = { ...process.env, AGENT_FLOW_STATE_ROOT: stateRoot };
+
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "hello\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+      execFileSync(afBin, ["install"], { cwd: repoDir, env, stdio: "pipe" });
+
+      const boardInitOut = execFileSync(afBin, ["status", "--board"], {
+        cwd: repoDir,
+        env,
+        encoding: "utf8",
+      });
+      const realRepoId = (JSON.parse(boardInitOut) as { project: { id: string } }).project.id;
+      expect(realRepoId.length).toBeGreaterThan(0);
+
+      const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
+        defaultComposition: "bugfix",
+        resolveRepoPath: (repoId) => {
+          if (repoId === realRepoId) return repoDir;
+          throw new Error(`Unknown repoId ${repoId}`);
+        },
+        invoker: async (call) => {
+          try {
+            const { stdout, stderr } = await execFileAsync(afBin, call.argv, {
+              cwd: call.cwd,
+              env,
+              timeout: call.timeoutMs ?? 30_000,
+              maxBuffer: 16 * 1024 * 1024,
+            });
+            return { code: 0, stdout, stderr };
+          } catch (err) {
+            const e = err as { code?: number; stdout?: string; stderr?: string };
+            return {
+              code: typeof e.code === "number" ? e.code : 1,
+              stdout: typeof e.stdout === "string" ? e.stdout : "",
+              stderr: typeof e.stderr === "string" ? e.stderr : String(err),
+            };
+          }
+        },
+      });
+
+      const db = openDatabase(":memory:");
+      try {
+        const manager = new AfDelegationManager({
+          controlBridge,
+          tamperGate,
+          store: new SqliteAfDelegationStore(db.client),
+          persistedEstop: new SqliteEstopStore(db.client),
+        });
+
+        const submitted = await manager.delegate({
+          botId: "bot-real-af",
+          runId: "run-real-1",
+          stepId: "step-real-1",
+          repoId: realRepoId,
+          allowedRepoIds: [realRepoId],
+          task: "Fix real binary smoke test",
+          acceptance: "Contract holds",
+          taint: 0,
+          autonomyLevel: 2,
+        });
+        expect(submitted.outcome).toBe("submitted");
+        if (submitted.outcome !== "submitted") return;
+        expect(submitted.delegation.afRunId).toBeTruthy();
+        const afRunId = submitted.delegation.afRunId as string;
+
+        const runningCheck = await manager.verifyCompletion(submitted.delegation.delegationId);
+        expect(runningCheck.status).toBe("RUNNING");
+
+        execFileSync(afBin, ["abort", "--run", afRunId], { cwd: repoDir, env, stdio: "pipe" });
+        const abortedCheck = await manager.verifyCompletion(submitted.delegation.delegationId);
+        expect(abortedCheck.status).toBe("CANCELLED");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

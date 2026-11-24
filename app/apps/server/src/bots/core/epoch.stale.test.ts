@@ -344,6 +344,8 @@ describe("P4-1 epoch.stale, estop persistence, ephemeral expiry & hierarchy prop
       store.consumeApproval({
         approvalId: childApr.approvalId,
         botId: child.botId,
+        runId: "r_c",
+        actionClass: "send",
         payloadSha256: PAYLOAD_HASH_A,
         policyEpoch: child.policyEpoch,
       }),

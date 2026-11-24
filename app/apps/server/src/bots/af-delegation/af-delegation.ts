@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { AF_DELEGATION_REQUEST_ID_NAMESPACE } from "@codeden/contracts/bots";
 import { type PersistedEstopPort, readPersistedEstopFailClosed } from "../box/harness-gate";
+
+export { AF_DELEGATION_REQUEST_ID_NAMESPACE };
 
 const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
@@ -444,8 +447,21 @@ export function computeRepeatFailedTaskKey(input: {
   ]);
 }
 
+const AF_DELEGATION_NAMESPACE_BYTES = Buffer.from(
+  AF_DELEGATION_REQUEST_ID_NAMESPACE.replace(/-/g, ""),
+  "hex",
+);
+
 export function computeDelegationRequestId(runId: string, stepId: string): string {
-  return `afreq_${sha256JsonArray([runId, stepId]).slice(0, 32)}`;
+  const hash = createHash("sha1")
+    .update(AF_DELEGATION_NAMESPACE_BYTES)
+    .update(`${runId}:${stepId}`, "utf8")
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function computeAfRunCompositeSha256(parts: {
@@ -459,6 +475,28 @@ export function computeAfRunCompositeSha256(parts: {
     parts.headCommitSha.toLowerCase(),
     parts.runDoneEventSha256.toLowerCase(),
     parts.scopeExecOutputSha256.toLowerCase(),
+  ]);
+}
+
+export function computeAfRunArtifactSha256(parts: {
+  readonly stepId: string;
+  readonly afRunId: string;
+  readonly repoId: string;
+  readonly headCommitSha: string;
+  readonly runDoneEventSha256: string;
+  readonly tamperVerdictSha256: string;
+  readonly scopeExecOutputSha256: string;
+  readonly compositeArtifactSha256: string;
+}): string {
+  return sha256JsonArray([
+    parts.stepId,
+    parts.afRunId,
+    parts.repoId,
+    parts.headCommitSha.toLowerCase(),
+    parts.runDoneEventSha256.toLowerCase(),
+    parts.tamperVerdictSha256.toLowerCase(),
+    parts.scopeExecOutputSha256.toLowerCase(),
+    parts.compositeArtifactSha256.toLowerCase(),
   ]);
 }
 
@@ -836,6 +874,16 @@ export class AfDelegationManager {
         runDoneEventSha256: fakeRunDoneSha,
         scopeExecOutputSha256: fakeScopeSha,
       });
+      const artifactSha256 = computeAfRunArtifactSha256({
+        stepId: record.stepId,
+        afRunId: record.afRunId,
+        repoId: record.repoId,
+        headCommitSha: fakeHead,
+        runDoneEventSha256: fakeRunDoneSha,
+        tamperVerdictSha256: fakeTamperSha,
+        scopeExecOutputSha256: fakeScopeSha,
+        compositeArtifactSha256,
+      });
       const receipt: AfRunDeliverableReceipt = {
         type: "af_run",
         delegationId: record.delegationId,
@@ -847,7 +895,7 @@ export class AfDelegationManager {
         tamperVerdictSha256: fakeTamperSha,
         scopeExecOutputSha256: fakeScopeSha,
         compositeArtifactSha256,
-        artifactSha256: compositeArtifactSha256,
+        artifactSha256,
         evidence: { diffSummary: "self-reported", scopeExecOutputSha256: fakeScopeSha },
       };
       record.status = "DONE_VERIFIED";
@@ -1055,6 +1103,16 @@ export class AfDelegationManager {
       runDoneEventSha256,
       scopeExecOutputSha256,
     });
+    const artifactSha256 = computeAfRunArtifactSha256({
+      stepId: record.stepId,
+      afRunId: record.afRunId,
+      repoId: record.repoId,
+      headCommitSha,
+      runDoneEventSha256,
+      tamperVerdictSha256,
+      scopeExecOutputSha256,
+      compositeArtifactSha256,
+    });
     const receipt: AfRunDeliverableReceipt = {
       type: "af_run",
       delegationId: record.delegationId,
@@ -1066,7 +1124,7 @@ export class AfDelegationManager {
       tamperVerdictSha256,
       scopeExecOutputSha256,
       compositeArtifactSha256,
-      artifactSha256: compositeArtifactSha256,
+      artifactSha256,
       evidence: {
         ...freshRead.evidence,
         scopeExecOutputSha256,

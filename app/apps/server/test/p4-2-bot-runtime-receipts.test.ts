@@ -250,19 +250,50 @@ function createRuntimeHarness(opts: { maxConsecutiveFailures?: number; dbPath?: 
   };
 }
 
+function pngCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i] ?? 0;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(crcInput), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
 function makeTestPng(width: number, height: number): Buffer {
-  const buf = Buffer.alloc(24);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
-  buf.writeUInt32BE(13, 8);
-  Buffer.from("IHDR", "ascii").copy(buf, 12);
-  buf.writeUInt32BE(width, 16);
-  buf.writeUInt32BE(height, 20);
-  return buf;
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 0;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const rawScanlines = Buffer.alloc((1 + width) * height);
+  const compressed = deflateSync(rawScanlines);
+  return Buffer.concat([
+    sig,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
 function makeMinimalValidPdf(bodyText: string, extraObj = ""): Buffer {
   const content = [
-    "%PDF-1.7",
+    "%PDF-1.4",
     "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
     "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
     `3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R ${extraObj} >> endobj`,
@@ -355,7 +386,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
             approvalId: apprId,
             botId: snap.botId,
             runId: snap.runId,
-            actionClass: "needs_you_resume",
+            actionClass: "resume_run",
             payloadSha256: computeNeedsYouResumePayloadSha256({
               runId: snap.runId,
               to,
@@ -799,19 +830,21 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     );
     const cleanFlatePdf = Buffer.concat([
       Buffer.from(
-        `%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n4 0 obj << /Filter /FlateDecode /Length ${cleanCompressedBody.length} >>\nstream\n`,
+        `%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n4 0 obj << /Filter /FlateDecode /Length ${cleanCompressedBody.length} >>\nstream\n`,
         "latin1",
       ),
       cleanCompressedBody,
       Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
     ]);
+    const cleanFlateRes = registry.validate({
+      type: "pdf",
+      artifactSha256: sha256Hex(cleanFlatePdf),
+      vaultRef: "v://pdf-clean-flate",
+      bytes: cleanFlatePdf,
+    });
+    expect(cleanFlateRes.pass).toBe(false);
     expect(
-      registry.validate({
-        type: "pdf",
-        artifactSha256: sha256Hex(cleanFlatePdf),
-        vaultRef: "v://pdf-clean-flate",
-        bytes: cleanFlatePdf,
-      }).pass,
+      cleanFlateRes.findings.some((f) => f.code === "pdf_disallowed_structure_forbidden"),
     ).toBe(true);
 
     const compressedExploitPdf = makeCompressedObjStmExploitPdf(
@@ -1336,7 +1369,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-resume-1",
       botId: crashSnap.botId,
       runId: crashSnap.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: computeNeedsYouResumePayloadSha256({
         runId: crashSnap.runId,
         to: "RUNNING",
@@ -1427,7 +1460,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-cb-1",
       botId: cbSnap.botId,
       runId: cbSnap.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: computeNeedsYouResumePayloadSha256({
         runId: cbSnap.runId,
         to: "RUNNING",
@@ -2319,7 +2352,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     expect(defaultRun.authorityCeiling).toBe(0);
     expect(defaultRun.policyEpoch).toBe(1);
-    expect(defaultRun.taint).toBe(false);
+    expect(defaultRun.taint).toBe(true);
 
     expect(() =>
       db
@@ -2485,7 +2518,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-wrong-class",
       botId: m03Run.botId,
       runId: m03Run.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: draftBlob1.sha256,
       policyEpoch: 3,
       expiresAt: now() + 60_000,
@@ -2545,7 +2578,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-ny-wrong-target",
       botId: nySnap.botId,
       runId: nySnap.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: computeNeedsYouResumePayloadSha256({
         runId: nySnap.runId,
         to: "AWAITING_SIGNOFF",
@@ -2564,7 +2597,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-ny-atomic",
       botId: nySnap.botId,
       runId: nySnap.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: computeNeedsYouResumePayloadSha256({
         runId: nySnap.runId,
         to: "RUNNING",
@@ -2598,7 +2631,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       approvalId: "appr-ny-expiring",
       botId: nySnap2.botId,
       runId: nySnap2.runId,
-      actionClass: "needs_you_resume",
+      actionClass: "resume_run",
       payloadSha256: computeNeedsYouResumePayloadSha256({
         runId: nySnap2.runId,
         to: "RUNNING",

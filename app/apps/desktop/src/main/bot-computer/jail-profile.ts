@@ -347,6 +347,7 @@ interface DiscoveredProtectedTarget {
 interface DiscoveredProtectedScan {
   readonly topLevelGitKind: "dir" | "file";
   readonly topLevelAfKind: "dir" | "file";
+  readonly topLevelDotlessAfKind: "dir" | "file";
   readonly nested: readonly DiscoveredProtectedTarget[];
 }
 
@@ -377,13 +378,19 @@ function discoverNestedProtectedTargets(
   const maxEntries = rawMaxEntries;
   const existsCheck = fsOps.existsSync ?? existsSync;
   if (!existsCheck(workspaceDir)) {
-    return { topLevelGitKind: "dir", topLevelAfKind: "dir", nested: [] };
+    return {
+      topLevelGitKind: "dir",
+      topLevelAfKind: "dir",
+      topLevelDotlessAfKind: "dir",
+      nested: [],
+    };
   }
   const readDir =
     fsOps.readdirSync ?? ((dirPath: string) => readdirSync(dirPath, { withFileTypes: true }));
   const discovered: DiscoveredProtectedTarget[] = [];
   let topLevelGitKind: "dir" | "file" = "dir";
   let topLevelAfKind: "dir" | "file" = "dir";
+  let topLevelDotlessAfKind: "dir" | "file" = "dir";
   let visitedEntries = 0;
 
   const walk = (currentDir: string, depth: number): void => {
@@ -429,6 +436,8 @@ function discoverNestedProtectedTargets(
             topLevelGitKind = kind;
           } else if (lowerName === ".agent-flow") {
             topLevelAfKind = kind;
+          } else if (lowerName === "agent-flow") {
+            topLevelDotlessAfKind = kind;
           }
         } else {
           discovered.push({ path: childPath, kind });
@@ -443,7 +452,7 @@ function discoverNestedProtectedTargets(
 
   walk(workspaceDir, 0);
   discovered.sort((a, b) => a.path.localeCompare(b.path));
-  return { topLevelGitKind, topLevelAfKind, nested: discovered };
+  return { topLevelGitKind, topLevelAfKind, topLevelDotlessAfKind, nested: discovered };
 }
 
 export function verifyPinnedExecutable(
@@ -623,6 +632,10 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     protectedScan.topLevelAfKind === "file"
       ? ["--ro-bind", "/dev/null", posix.join(workspace, ".agent-flow")]
       : ["--tmpfs", posix.join(workspace, ".agent-flow")];
+  const topLevelDotlessAfMount =
+    protectedScan.topLevelDotlessAfKind === "file"
+      ? ["--ro-bind", "/dev/null", posix.join(workspace, "agent-flow")]
+      : ["--tmpfs", posix.join(workspace, "agent-flow")];
   const topLevelGitMount =
     protectedScan.topLevelGitKind === "file"
       ? ["--ro-bind", "/dev/null", posix.join(workspace, ".git")]
@@ -682,6 +695,7 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     workspace,
     ...readOnlyMountArgs,
     ...topLevelAfMount,
+    ...topLevelDotlessAfMount,
     ...topLevelGitMount,
     ...nestedMountArgs,
     "--ro-bind",
@@ -876,8 +890,10 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
       throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing writable workspace --bind");
     }
     const expectedAf = posix.join(boundWorkspaceTarget, ".agent-flow");
+    const expectedDotlessAf = posix.join(boundWorkspaceTarget, "agent-flow");
     const expectedGit = posix.join(boundWorkspaceTarget, ".git");
     let afMountIdx = -1;
+    let dotlessAfMountIdx = -1;
     let gitMountIdx = -1;
     for (let i = 0; i < spec.args.length - 1; i += 1) {
       const flag = spec.args[i];
@@ -895,6 +911,9 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         if (target === expectedAf && afMountIdx < 0) {
           afMountIdx = i;
         }
+        if (target === expectedDotlessAf && dotlessAfMountIdx < 0) {
+          dotlessAfMountIdx = i;
+        }
         if (target === expectedGit && gitMountIdx < 0) {
           gitMountIdx = i;
         }
@@ -903,6 +922,9 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         const target = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
         if (target === expectedAf && afMountIdx < 0) {
           afMountIdx = i;
+        }
+        if (target === expectedDotlessAf && dotlessAfMountIdx < 0) {
+          dotlessAfMountIdx = i;
         }
         if (target === expectedGit && gitMountIdx < 0) {
           gitMountIdx = i;
@@ -913,6 +935,12 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
       throw new JailProfileError(
         "E_INSECURE_PROFILE",
         "bwrap missing top-level .agent-flow isolation mount after workspace --bind",
+      );
+    }
+    if (dotlessAfMountIdx < 0 || dotlessAfMountIdx < wsBindIdx) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        "bwrap missing top-level agent-flow isolation mount after workspace --bind",
       );
     }
     if (gitMountIdx < 0 || gitMountIdx < wsBindIdx) {
@@ -931,7 +959,7 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
       if (
         flag === "--ro-bind" &&
         src === "/dev/null" &&
-        (dst.endsWith("/.git") || dst.endsWith("/.agent-flow"))
+        (dst.endsWith("/.git") || dst.endsWith("/.agent-flow") || dst.endsWith("/agent-flow"))
       ) {
         continue;
       }

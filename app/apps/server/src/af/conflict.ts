@@ -70,6 +70,47 @@ function intersectFiles(a: readonly string[], b: readonly string[]): string[] {
   return a.filter((path) => bSet.has(path));
 }
 
+function selectRunsForStep<T>(
+  allSortedRuns: readonly T[],
+  projectBudget: number,
+  step: number,
+): T[] {
+  if (allSortedRuns.length <= projectBudget) {
+    return [...allSortedRuns];
+  }
+  const halfBudget = Math.max(1, Math.floor(projectBudget / 2));
+  const blocks: Array<readonly T[]> = [];
+  for (let i = 0; i < allSortedRuns.length; i += halfBudget) {
+    blocks.push(allSortedRuns.slice(i, i + halfBudget));
+  }
+  const blockPairs: Array<readonly [number, number]> = [];
+  for (let a = 0; a < blocks.length; a += 1) {
+    for (let b = a + 1; b < blocks.length; b += 1) {
+      blockPairs.push([a, b]);
+    }
+  }
+  const pair = blockPairs[step % blockPairs.length];
+  if (!pair) {
+    return allSortedRuns.slice(0, projectBudget);
+  }
+  const [blockAIdx, blockBIdx] = pair;
+  const blockA = blocks[blockAIdx] ?? [];
+  const blockB = blocks[blockBIdx] ?? [];
+  const selected: T[] = [...blockA, ...blockB];
+  if (selected.length < projectBudget) {
+    const selectedSet = new Set<T>(selected);
+    const fillStart = (step * 7) % allSortedRuns.length;
+    for (let i = 0; i < allSortedRuns.length && selected.length < projectBudget; i += 1) {
+      const candidate = allSortedRuns[(fillStart + i) % allSortedRuns.length];
+      if (candidate !== undefined && !selectedSet.has(candidate)) {
+        selectedSet.add(candidate);
+        selected.push(candidate);
+      }
+    }
+  }
+  return selected.slice(0, projectBudget);
+}
+
 export class AfConflictTracker {
   private readonly shutdown = new AbortController();
   private overlaps: AfWorktreeOverlap[] = [];
@@ -200,12 +241,7 @@ export class AfConflictTracker {
       if (!project) continue;
       const allSortedRuns = [...projectRuns].sort((a, b) => a.run.localeCompare(b.run));
       const projectBudget = Math.min(maxRunsPerProject, remainingTotalRuns);
-      const offset = allSortedRuns.length > projectBudget ? step % allSortedRuns.length : 0;
-      const rotated =
-        offset === 0
-          ? allSortedRuns
-          : [...allSortedRuns.slice(offset), ...allSortedRuns.slice(0, offset)];
-      const sortedRuns = rotated.slice(0, projectBudget);
+      const sortedRuns = selectRunsForStep(allSortedRuns, projectBudget, step);
       remainingTotalRuns -= sortedRuns.length;
       if (allSortedRuns.length > sortedRuns.length) {
         const capSignature = `${sortedRuns.length}/${allSortedRuns.length}`;

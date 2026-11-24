@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AF_DELEGATION_REQUEST_ID_NAMESPACE, BotRecordSchema } from "../src/bots";
 import {
   BrandDictionarySchema,
   CalendarDraftRequestSchema,
@@ -157,6 +158,46 @@ describe("P4.5-3A Content, Media & Draft Fence Contracts", () => {
         dtStart: "20261125T090000",
         dtEnd: "20261125T100000",
         tzid: "Asia/Seoul\rATTENDEE:mailto:victim@example.com",
+      }).success,
+    ).toBe(false);
+
+    expect(AF_DELEGATION_REQUEST_ID_NAMESPACE).toBe("7c9e6679-7425-40de-944b-e07fc1f90ae7");
+    expect(
+      BotRecordSchema.safeParse({
+        botId: "bot-unbound",
+        slug: "bot-unbound",
+        displayName: "Unbound Pack Bot",
+        kind: "specialist",
+        role: "Unbound newly installed pack",
+        soulSha256: sha,
+        autonomyLevel: 0,
+        execTier: 1,
+        bindingId: null,
+        policyEpoch: 1,
+        state: "paused",
+        parentBotId: null,
+        expiresAt: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }).success,
+    ).toBe(true);
+    expect(
+      BotRecordSchema.safeParse({
+        botId: "bot-empty-binding",
+        slug: "bot-empty-binding",
+        displayName: "Bad Binding",
+        kind: "specialist",
+        role: "Empty string binding must fail",
+        soulSha256: sha,
+        autonomyLevel: 0,
+        execTier: 1,
+        bindingId: "",
+        policyEpoch: 1,
+        state: "paused",
+        parentBotId: null,
+        expiresAt: null,
+        createdAt: 1000,
+        updatedAt: 1000,
       }).success,
     ).toBe(false);
   });

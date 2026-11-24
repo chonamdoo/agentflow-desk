@@ -5,6 +5,7 @@ export const GIT_COMMIT_HEX_RE = /^[0-9a-f]{40}$/;
 export const BOT_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
 export const VAULT_REF_RE = /^vault:[a-zA-Z0-9._:-]{1,200}$/;
 export const GUARD_KEY_RE = /^[a-z0-9][a-z0-9:_-]{0,127}$/;
+export const AF_DELEGATION_REQUEST_ID_NAMESPACE = "7c9e6679-7425-40de-944b-e07fc1f90ae7" as const;
 
 const ENDPOINT_ALLOWED_HARNESSES = new Set<string>(["ollama", "lmstudio", "acp"]);
 const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -169,7 +170,7 @@ export const BotRecordSchema = z
     soulSha256: Sha256HexSchema,
     autonomyLevel: AutonomyLevelSchema,
     execTier: ExecTierSchema,
-    bindingId: z.string().min(1).max(128),
+    bindingId: z.string().min(1).max(128).nullable(),
     policyEpoch: z.number().int().min(1),
     state: BotStateSchema,
     parentBotId: z.string().min(1).max(128).nullable(),

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { P45_SKILL_LIMITS } from "@codeden/contracts/bots";
 import { afterEach, describe, expect, it } from "vitest";
+import { BotStore } from "../../src/bots/core/bot-store";
 import {
   analyzeRoutineOptimizations,
   BUILTIN_SCENARIO_PACK_IDS,
@@ -15,7 +16,12 @@ import {
   computeScriptApprovalPayloadSha256,
   ProgressiveSkillLoader,
 } from "../../src/bots/scenarios/progressive-skill-loader";
-import { IMPORT_KEY_MAPS, ScenarioImporter } from "../../src/bots/scenarios/scenario-importer";
+import {
+  approveOwnerInstallApproval,
+  createOwnerInstallApproval,
+  IMPORT_KEY_MAPS,
+  ScenarioImporter,
+} from "../../src/bots/scenarios/scenario-importer";
 import {
   type ApprovalsPort,
   attachVitestFault,
@@ -41,6 +47,7 @@ import {
   createFsSkillTreeReader,
   scanSkillTreeOnDisk,
 } from "../../src/bots/scenarios/skill-tree-verify";
+import { openDatabase } from "../../src/db/client";
 
 const tempDirs: string[] = [];
 
@@ -1474,5 +1481,109 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
     expect(catalogStore.listActivations("run-sp-abort", botId)).toEqual([]);
 
     db.close();
+  });
+
+  it("commits first-time pack installation on Drizzle DB via owner_install_approvals without any pre-existing bot row and provisions L0 unbound bot", () => {
+    const opened = openDatabase(":memory:");
+    try {
+      const nowMs = 1_700_000_000_000;
+      const botStore = new BotStore(opened.client, { now: () => nowMs, skipSchemaInit: true });
+      const scenarioStore = new ScenarioStore(opened.client);
+      const approvals = createSqlApprovalPort(opened.client);
+      const provision: BotProvisionPort = {
+        provisionFromPack(req) {
+          const slug = `pack-${req.packSha256.slice(0, 12)}`;
+          const existing = botStore.listBots(true).find((b) => b.slug === slug);
+          if (existing) return { botId: existing.botId, replayed: true };
+          const { bot } = botStore.createBot({
+            botId: `bot_${req.packSha256.slice(0, 12)}`,
+            slug,
+            displayName: "Fresh Starter",
+            kind: "primary",
+            role: "Starter",
+            soulSha256: req.packSha256,
+            autonomyLevel: req.autonomyLevel,
+            bindingId: req.providerBinding,
+          });
+          return { botId: bot.botId, replayed: false };
+        },
+        listConnectorSlots() {
+          return [];
+        },
+      };
+
+      const importer = new ScenarioImporter({
+        db: opened.client,
+        store: scenarioStore,
+        approvals: approvals.port,
+        provision,
+        estop: { isEstopped: () => false },
+        clock: { nowMs: () => nowMs },
+      });
+
+      expect(botStore.listBots(true)).toHaveLength(0);
+      const freshFiles = [
+        {
+          relPath: "recipe.json",
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: "Fresh Starter",
+            role: "First-time bot installed before any bot exists",
+            soulTemplate: "Stay safe at L0 until bound.",
+            autonomyLevel: 0,
+          }),
+        },
+      ];
+      const preview = importer.previewInstall({
+        ownerId: "owner-fresh",
+        format: "native_recipe_v2",
+        files: freshFiles,
+      });
+      expect(preview.hasBlockers).toBe(false);
+
+      const ownerApproval = createOwnerInstallApproval(opened.client, {
+        ownerId: "owner-fresh",
+        intentId: preview.intentId,
+        payloadSha256: preview.previewSha256,
+        policyEpoch: 1,
+        nowMs,
+      });
+      expect(
+        approveOwnerInstallApproval(opened.client, {
+          approvalId: ownerApproval.approvalId,
+          ownerId: "owner-fresh",
+          approvedBy: "owner-fresh",
+          channel: "desktop",
+          nowMs,
+        }),
+      ).toBe(true);
+
+      const committed = importer.commitInstall({
+        intentId: preview.intentId,
+        ownerId: "owner-fresh",
+        previewSha256: preview.previewSha256,
+        approvalId: ownerApproval.approvalId,
+        policyEpoch: 1,
+        files: freshFiles,
+      });
+      expect(committed.status).toBe("created");
+      if (committed.status !== "created") {
+        throw new Error(`Expected created install result, got ${committed.status}`);
+      }
+      expect(committed.botId).toMatch(/^bot_/);
+      const createdRow = opened.client
+        .prepare("SELECT autonomy_level, binding_id FROM bots WHERE bot_id = ?")
+        .get(committed.botId) as { autonomy_level: number; binding_id: string | null };
+      expect(createdRow).toEqual({ autonomy_level: 0, binding_id: null });
+
+      const approvalRow = opened.client
+        .prepare("SELECT status, consumed_at FROM owner_install_approvals WHERE approval_id = ?")
+        .get(ownerApproval.approvalId) as { status: string; consumed_at: number | null };
+      expect(approvalRow.status).toBe("consumed");
+      expect(approvalRow.consumed_at).toBe(nowMs);
+      expect(opened.client.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      opened.close();
+    }
   });
 });

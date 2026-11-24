@@ -43,7 +43,8 @@ export function mapBotRow(row: SqlRow): BotRecord {
     soulSha256: String(row.soul_sha256),
     autonomyLevel: Number(row.autonomy_level),
     execTier: Number(row.exec_tier),
-    bindingId: String(row.binding_id),
+    bindingId:
+      row.binding_id === null || row.binding_id === undefined ? null : String(row.binding_id),
     policyEpoch: Number(row.policy_epoch),
     state: String(row.state),
     parentBotId: row.parent_bot_id === null ? null : String(row.parent_bot_id),

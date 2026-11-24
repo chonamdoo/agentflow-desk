@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { PROGRESSIVE_SKILL_META_TOOLS, stableStringify } from "@codeden/contracts/bots";
+import {
+  PROGRESSIVE_SKILL_META_TOOLS,
+  stableStringify,
+  type WorkflowDefinition,
+} from "@codeden/contracts/bots";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import type { ArtifactVault } from "../receipts/receipt-validators";
 import { BotRunRuntime } from "../runtime/run-fsm";
@@ -11,14 +15,21 @@ import type {
   ApprovalsPort,
   ClockPort,
   EstopPort,
+  JailSpawnPort,
   PolicyPort,
   SecretScanPort,
   SkillTreeFsPort,
 } from "../scenarios/scenario-ports";
 import { SkillCatalogStore } from "../scenarios/skill-catalog-store";
-import { LazyToolCatalog, type RegisteredCatalogTool } from "../tool-catalog/lazy-tool-catalog";
+import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
+import {
+  type CatalogToolGrantPort,
+  LazyToolCatalog,
+  type RegisteredCatalogTool,
+} from "../tool-catalog/lazy-tool-catalog";
 import { type ClaimedOutboxItem, OccurrenceOutbox } from "../watches/occurrence-outbox";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
+import type { WorkflowRunner } from "../workflows/workflow-runner";
 
 export type OccurrenceDispatchOutcome = "completed" | "retry" | "failed";
 
@@ -42,7 +53,18 @@ export interface P45RunDriverOptions {
   readonly policy?: PolicyPort;
   readonly secrets?: SecretScanPort;
   readonly vault?: ArtifactVault;
+  readonly botsRoot?: string;
   readonly skillTreeFs?: SkillTreeFsPort;
+  readonly jail?: JailSpawnPort;
+  readonly grants?: CatalogToolGrantPort;
+  readonly workflowRunner?: WorkflowRunner;
+  readonly resolveWorkflowDefinition?: (workflowId: string) => WorkflowDefinition | null;
+  readonly onWorkflowHandoffDispatched?: (input: {
+    readonly handoffId: string;
+    readonly workflowRunId: string;
+    readonly stepIndex: number;
+    readonly generation: number;
+  }) => void | Promise<void>;
   readonly scratchRoot?: string;
   readonly catalogTools?: readonly RegisteredCatalogTool[];
   readonly pollIntervalMs?: number;
@@ -57,6 +79,9 @@ export class P45RunDriver {
   private readonly db: DatabaseSync;
   private readonly outbox: OccurrenceOutbox;
   private readonly handoffDispatch: HandoffDispatch;
+  private readonly workflowRunner?: WorkflowRunner;
+  private readonly resolveWorkflowDefinition?: (workflowId: string) => WorkflowDefinition | null;
+  private readonly onWorkflowHandoffDispatched?: P45RunDriverOptions["onWorkflowHandoffDispatched"];
   private readonly skillStore: SkillCatalogStore;
   private readonly skillLoader: ProgressiveSkillLoader;
   private readonly toolCatalog: LazyToolCatalog;
@@ -91,6 +116,9 @@ export class P45RunDriver {
     };
     this.outbox = new OccurrenceOutbox(this.db);
     this.handoffDispatch = new HandoffDispatch(this.db);
+    this.workflowRunner = opts.workflowRunner;
+    this.resolveWorkflowDefinition = opts.resolveWorkflowDefinition;
+    this.onWorkflowHandoffDispatched = opts.onWorkflowHandoffDispatched;
     this.skillStore = new SkillCatalogStore(this.db, { skipSchemaInit: true });
     this.runRuntime = new BotRunRuntime(this.db, {
       vault: opts.vault ?? { get: () => null },
@@ -101,6 +129,8 @@ export class P45RunDriver {
           const res = consumeApprovalRecord(opts.db, {
             approvalId: req.approvalId,
             botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
             payloadSha256: req.payloadSha256,
             policyEpoch: req.policyEpoch,
             nowMs: req.nowMs,
@@ -114,11 +144,15 @@ export class P45RunDriver {
       verifyTree: () => ({ ok: false, reason: "skill_fs_unconfigured" }),
       readFileNoFollow: () => ({ ok: false, code: "not_found" }),
     };
+    const resolvedSkillFs: SkillTreeFsPort =
+      opts.skillTreeFs ?? (opts.botsRoot ? createFsSkillTreeReader(opts.botsRoot) : fallbackFs);
     const approvalsPort: ApprovalsPort = opts.approvals ?? {
       consume(req) {
         const res = consumeApprovalRecord(opts.db, {
           approvalId: req.approvalId,
           botId: req.botId,
+          runId: req.runId,
+          actionClass: req.actionClass,
           payloadSha256: req.payloadSha256,
           policyEpoch: req.policyEpoch,
           nowMs: req.nowMs,
@@ -133,21 +167,43 @@ export class P45RunDriver {
         reason: "policy_unconfigured",
       }),
     };
+    const fallbackJail: JailSpawnPort = {
+      run: async () => ({ exitCode: 1, stdoutRef: "", closed: true, timedOut: false }),
+    };
     this.skillLoader = new ProgressiveSkillLoader({
       store: this.skillStore,
-      fs: opts.skillTreeFs ?? fallbackFs,
+      fs: resolvedSkillFs,
       scratchRoot: opts.scratchRoot ?? join(tmpdir(), "afdesk-skill-scratch"),
       approvals: approvalsPort,
       policy: policyPort,
-      jail: {
-        run: async () => ({ exitCode: 1, stdoutRef: "", closed: true, timedOut: false }),
-      },
+      jail: opts.jail ?? fallbackJail,
       estop: this.estop,
       clock: this.clock,
       secretScanner: opts.secrets,
     });
+    const defaultGrants: CatalogToolGrantPort = {
+      isToolGranted: (botId, toolName) => {
+        try {
+          const capHit = this.db
+            .prepare(
+              "SELECT 1 AS hit FROM bot_capabilities WHERE bot_id = ? AND (capability = ? OR capability = '*') LIMIT 1",
+            )
+            .get(botId, toolName);
+          if (capHit) return true;
+          const prefix = toolName.split(".")[0] ?? toolName;
+          const connHit = this.db
+            .prepare(
+              "SELECT 1 AS hit FROM bot_connections WHERE bot_id = ? AND (connector_id = ? OR connector_id = ?) LIMIT 1",
+            )
+            .get(botId, toolName, prefix);
+          return Boolean(connHit);
+        } catch {
+          return false;
+        }
+      },
+    };
     this.toolCatalog = new LazyToolCatalog({
-      grants: { isToolGranted: () => false },
+      grants: opts.grants ?? defaultGrants,
       policy: {
         decide: (req) => {
           const res = policyPort.decide({
@@ -217,7 +273,7 @@ export class P45RunDriver {
     if (this.started) return;
     this.started = true;
     this.timer = setInterval(() => {
-      void this.drainOnce();
+      void this.drainOnce().catch(() => undefined);
     }, this.pollIntervalMs);
     this.timer.unref?.();
   }
@@ -266,13 +322,116 @@ export class P45RunDriver {
     return "completed";
   }
 
+  private async dispatchPendingHandoffs(nowMs: number): Promise<number> {
+    let dispatched = 0;
+    const rows = this.db
+      .prepare(
+        `SELECT handoff_id, workflow_run_id, step_index, generation
+         FROM workflow_handoffs
+         WHERE state = 'queued' AND deadline_at > ?
+         ORDER BY created_at ASC
+         LIMIT 25`,
+      )
+      .all(nowMs) as unknown as Array<{
+      readonly handoff_id: string;
+      readonly workflow_run_id: string;
+      readonly step_index: number;
+      readonly generation: number;
+    }>;
+    for (const row of rows) {
+      if (this.estop.isEstopped()) break;
+      const moved = this.handoffDispatch.dispatchHandoff(row.handoff_id, row.generation, nowMs);
+      if (moved) {
+        dispatched += 1;
+        if (this.onWorkflowHandoffDispatched) {
+          await this.onWorkflowHandoffDispatched({
+            handoffId: row.handoff_id,
+            workflowRunId: row.workflow_run_id,
+            stepIndex: row.step_index,
+            generation: row.generation,
+          });
+        }
+      }
+    }
+    return dispatched;
+  }
+
+  private async progressPendingWorkflowRuns(nowMs: number): Promise<number> {
+    if (!this.workflowRunner || !this.resolveWorkflowDefinition) return 0;
+    let progressed = 0;
+    const rows = this.db
+      .prepare(
+        `SELECT workflow_run_id, workflow_id, state_json, taint, authority_ceiling, policy_epoch
+         FROM workflow_runs
+         WHERE status = 'PENDING' AND workflow_run_id NOT LIKE '%:exec'
+         ORDER BY created_at ASC
+         LIMIT 10`,
+      )
+      .all() as unknown as Array<{
+      readonly workflow_run_id: string;
+      readonly workflow_id: string;
+      readonly state_json: string;
+      readonly taint: number;
+      readonly authority_ceiling: number;
+      readonly policy_epoch: number;
+    }>;
+    for (const row of rows) {
+      if (this.estop.isEstopped()) break;
+      const definition = this.resolveWorkflowDefinition(row.workflow_id);
+      if (!definition) continue;
+      const claimed = this.db
+        .prepare(
+          "UPDATE workflow_runs SET status = 'RUNNING', updated_at = ? WHERE workflow_run_id = ? AND status = 'PENDING'",
+        )
+        .run(nowMs, row.workflow_run_id);
+      if (Number(claimed.changes) !== 1) continue;
+      let initialState: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(row.state_json) as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          initialState = parsed as Record<string, unknown>;
+        }
+      } catch {}
+      try {
+        await this.workflowRunner.startRun({
+          workflowRunId: `${row.workflow_run_id}:exec`,
+          definition,
+          initialState,
+          taint: row.taint === 1 ? 1 : 0,
+          authorityCeiling: row.authority_ceiling,
+          policyEpoch: row.policy_epoch,
+          nowMs,
+        });
+      } catch (err) {
+        this.db
+          .prepare(
+            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ? WHERE workflow_run_id = ? AND status = 'RUNNING'",
+          )
+          .run(this.clock.nowMs(), row.workflow_run_id);
+        throw err;
+      }
+      progressed += 1;
+    }
+    return progressed;
+  }
+
   async drainOnce(): Promise<{
     readonly claimedDeliveries: number;
     readonly completedDeliveries: number;
     readonly expiredHandoffs: number;
+    readonly dispatchedHandoffs: number;
+    readonly advancedQueuedRuns: number;
+    readonly progressedWorkflows: number;
   }> {
     if (this.draining || this.estop.isEstopped()) {
-      return { claimedDeliveries: 0, completedDeliveries: 0, expiredHandoffs: 0 };
+      return {
+        claimedDeliveries: 0,
+        completedDeliveries: 0,
+        expiredHandoffs: 0,
+        dispatchedHandoffs: 0,
+        advancedQueuedRuns: 0,
+        progressedWorkflows: 0,
+      };
     }
     this.draining = true;
     try {
@@ -281,50 +440,67 @@ export class P45RunDriver {
       this.handoffDispatch.sweepExpiredHandoffs(nowMs, () => {
         expiredCount += 1;
       });
+      const dispatchedHandoffs = await this.dispatchPendingHandoffs(nowMs);
+      const progressedWorkflows = await this.progressPendingWorkflowRuns(nowMs);
 
       const claimed = this.outbox.claimNextDue({
         consumerId: this.consumerOwnerId,
         leaseMs: 30_000,
         nowMs,
       });
-      if (!claimed) {
-        return {
-          claimedDeliveries: 0,
-          completedDeliveries: 0,
-          expiredHandoffs: expiredCount,
-        };
-      }
 
-      let outcome: OccurrenceDispatchOutcome;
-      try {
-        outcome = this.onOccurrenceClaimed
-          ? await this.onOccurrenceClaimed(claimed)
-          : await this.dispatchClaimedOccurrenceDefault(claimed);
-      } catch {
-        outcome = "retry";
-      }
-
+      let claimedDeliveries = 0;
       let completedDeliveries = 0;
-      if (outcome === "completed") {
-        const acked = this.outbox.completeDelivery({
-          deliveryId: claimed.delivery.deliveryId,
-          consumerId: this.consumerOwnerId,
-          nowMs: this.clock.nowMs(),
-        });
-        if (acked) completedDeliveries = 1;
-      } else {
-        this.outbox.failDelivery({
-          deliveryId: claimed.delivery.deliveryId,
-          consumerId: this.consumerOwnerId,
-          nowMs: this.clock.nowMs(),
-          retryable: outcome === "retry",
-        });
+      const notifiedRunIds = new Set<string>();
+      if (claimed) {
+        claimedDeliveries = 1;
+        let outcome: OccurrenceDispatchOutcome;
+        try {
+          if (this.onOccurrenceClaimed) {
+            outcome = await this.onOccurrenceClaimed(claimed);
+          } else {
+            outcome = await this.dispatchClaimedOccurrenceDefault(claimed);
+            notifiedRunIds.add(claimed.occurrence.runId);
+          }
+        } catch {
+          outcome = "retry";
+        }
+
+        if (outcome === "completed") {
+          const acked = this.outbox.completeDelivery({
+            deliveryId: claimed.delivery.deliveryId,
+            consumerId: this.consumerOwnerId,
+            nowMs: this.clock.nowMs(),
+          });
+          if (acked) completedDeliveries = 1;
+        } else {
+          this.outbox.failDelivery({
+            deliveryId: claimed.delivery.deliveryId,
+            consumerId: this.consumerOwnerId,
+            nowMs: this.clock.nowMs(),
+            retryable: outcome === "retry",
+          });
+        }
+      }
+
+      let advancedQueuedRuns = 0;
+      for (const queuedRunId of this.listQueuedRuns(25)) {
+        if (this.estop.isEstopped()) break;
+        if (this.advanceQueuedRunToPrecheck(queuedRunId)) {
+          advancedQueuedRuns += 1;
+          if (this.onRunQueued && !notifiedRunIds.has(queuedRunId)) {
+            await this.onRunQueued(queuedRunId);
+          }
+        }
       }
 
       return {
-        claimedDeliveries: 1,
+        claimedDeliveries,
         completedDeliveries,
         expiredHandoffs: expiredCount,
+        dispatchedHandoffs,
+        advancedQueuedRuns,
+        progressedWorkflows,
       };
     } finally {
       this.draining = false;

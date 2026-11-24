@@ -138,7 +138,7 @@ export class MainWindow {
   /** Let the next close really close (Quit). */
   allowClose(): void {
     this.quitting = true;
-    void this.flushState();
+    void this.flushState().catch(() => undefined);
   }
 
   flushState(): Promise<void> {
@@ -197,7 +197,7 @@ export class MainWindow {
       this.window.on(event as "resize", schedule);
     }
     this.window.on("close", (event) => {
-      void this.flushState();
+      void this.flushState().catch(() => undefined);
       if (this.quitting) return;
       event.preventDefault();
       // Keep running in the tray, or (with that setting off) closing the window quits.
@@ -220,7 +220,7 @@ export class MainWindow {
     this.clearSaveTimer();
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
-      void this.flushState();
+      void this.flushState().catch(() => undefined);
     }, 400);
   }
 
@@ -287,6 +287,7 @@ export class MainWindow {
         await unlink(tmpFile).catch(() => undefined);
       }
       this.opts.log(`window: could not save its state: ${String(error)}`);
+      throw error;
     }
   }
 

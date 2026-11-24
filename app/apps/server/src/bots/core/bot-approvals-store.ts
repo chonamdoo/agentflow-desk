@@ -9,6 +9,7 @@ import {
   BotApprovalSchema,
   Sha256HexSchema,
 } from "@codeden/contracts/bots";
+import { z } from "zod";
 import {
   assertApprovalChannelAuthorized,
   BotStoreError,
@@ -19,12 +20,23 @@ import {
 } from "./bot-validation";
 import { readActiveVitestFaults } from "./vitest-fault-harness";
 
+export const ExtendedApprovalActionClassSchema = z.union([
+  ActionClassSchema,
+  z.enum(["deliverable_signoff", "resume_run"]),
+]);
+export type ApprovalActionClass = z.infer<typeof ExtendedApprovalActionClassSchema>;
+
+const ExtendedBotApprovalSchema = z.object({
+  ...BotApprovalSchema.shape,
+  actionClass: ExtendedApprovalActionClassSchema,
+});
+
 export interface CreateApprovalInput {
   readonly approvalId?: string;
   readonly botId: string;
   readonly runId: string;
   readonly actionId: string;
-  readonly actionClass: ActionClass;
+  readonly actionClass: ApprovalActionClass;
   readonly reversible?: boolean;
   readonly tainted?: boolean;
   readonly payloadSha256: string;
@@ -46,7 +58,7 @@ export type ConsumeApprovalResult =
 type SqlRow = Record<string, unknown>;
 
 export function mapApprovalRow(row: SqlRow): BotApproval {
-  return BotApprovalSchema.parse({
+  const parsed = ExtendedBotApprovalSchema.parse({
     approvalId: String(row.approval_id),
     botId: String(row.bot_id),
     runId: String(row.run_id),
@@ -64,6 +76,14 @@ export function mapApprovalRow(row: SqlRow): BotApproval {
     approvedBy: row.approved_by === null ? null : String(row.approved_by),
     channel: row.channel === null ? null : String(row.channel),
   });
+  return parsed as unknown as BotApproval;
+}
+
+function toBaseActionClassForChannelCheck(actionClass: ApprovalActionClass): ActionClass {
+  if (actionClass === "deliverable_signoff" || actionClass === "resume_run") {
+    return "bot_contact";
+  }
+  return actionClass;
 }
 
 export function createApprovalRequestRecord(
@@ -71,11 +91,11 @@ export function createApprovalRequestRecord(
   input: CreateApprovalInput,
   nowMs: number,
 ): BotApproval {
-  const actionClass = ActionClassSchema.parse(input.actionClass);
+  const actionClass = ExtendedApprovalActionClassSchema.parse(input.actionClass);
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
   const reversible = input.reversible === true ? 1 : 0;
   const tainted = input.tainted === false ? 0 : 1;
-  const maxTtl = getMaxApprovalTtlSec(actionClass);
+  const maxTtl = getMaxApprovalTtlSec(toBaseActionClassForChannelCheck(actionClass));
   if (!Number.isInteger(input.ttlSec) || input.ttlSec <= 0) {
     throw new BotStoreError("invalid_ttl", "Approval ttlSec must be a positive integer");
   }
@@ -156,18 +176,22 @@ export function approveRequestRecord(
       | {
           bot_id: string;
           policy_epoch: number;
-          action_class: ActionClass;
+          action_class: ApprovalActionClass;
           reversible: number;
           tainted: number;
         }
       | undefined;
     if (!existing) return null;
-    assertApprovalChannelAuthorized(existing.action_class, channel, {
-      paired: opts.paired,
-      biometricVerified: opts.biometricVerified,
-      reversible: existing.reversible === 1,
-      tainted: existing.tainted === 1,
-    });
+    assertApprovalChannelAuthorized(
+      toBaseActionClassForChannelCheck(existing.action_class),
+      channel,
+      {
+        paired: opts.paired,
+        biometricVerified: opts.biometricVerified,
+        reversible: existing.reversible === 1,
+        tainted: existing.tainted === 1,
+      },
+    );
     const bot = db
       .prepare("SELECT kind, policy_epoch, state, expires_at FROM bots WHERE bot_id = ?")
       .get(existing.bot_id) as
@@ -200,6 +224,8 @@ export function consumeApprovalRecord(
   input: {
     readonly approvalId: string;
     readonly botId: string;
+    readonly runId: string;
+    readonly actionClass: ApprovalActionClass | string;
     readonly payloadSha256: string;
     readonly policyEpoch: number;
     readonly nowMs: number;
@@ -207,6 +233,11 @@ export function consumeApprovalRecord(
 ): ConsumeApprovalResult {
   const faults = readActiveVitestFaults();
   const payloadSha256 = Sha256HexSchema.parse(input.payloadSha256);
+  const runId = input.runId.trim();
+  const actionClass = input.actionClass.trim();
+  if (!runId || !actionClass) {
+    return { consumed: false, reason: "not_consumable" };
+  }
   return runInImmediateTx(db, () => {
     if (!faults?.disableApprovalEstopCheck && isEstopFlagActive(db)) {
       return { consumed: false, reason: "estop_active" };
@@ -231,10 +262,12 @@ export function consumeApprovalRecord(
       const row = db
         .prepare(
           `SELECT * FROM bot_approvals
-            WHERE approval_id = ? AND bot_id = ? AND payload_sha256 = ? AND expires_at > ?
+            WHERE approval_id = ? AND bot_id = ? AND run_id = ? AND action_class = ? AND payload_sha256 = ? AND expires_at > ?
               AND status IN ('approved', 'consumed')`,
         )
-        .get(input.approvalId, input.botId, payloadSha256, input.nowMs) as SqlRow | undefined;
+        .get(input.approvalId, input.botId, runId, actionClass, payloadSha256, input.nowMs) as
+        | SqlRow
+        | undefined;
       if (!row) return { consumed: false, reason: "not_consumable" };
       db.prepare(
         "UPDATE bot_approvals SET status = 'consumed', consumed_at = ? WHERE approval_id = ?",
@@ -250,14 +283,25 @@ export function consumeApprovalRecord(
         SET status = 'consumed', consumed_at = ?
       WHERE approval_id = ?
         AND bot_id = ?
+        AND run_id = ?
+        AND action_class = ?
         AND status = 'approved'
         AND consumed_at IS NULL
         AND payload_sha256 = ?
         ${epochClause}
         AND expires_at > ?`;
     const params = faults?.disableApprovalCasEpochCheck
-      ? [input.nowMs, input.approvalId, input.botId, payloadSha256, input.nowMs]
-      : [input.nowMs, input.approvalId, input.botId, payloadSha256, input.policyEpoch, input.nowMs];
+      ? [input.nowMs, input.approvalId, input.botId, runId, actionClass, payloadSha256, input.nowMs]
+      : [
+          input.nowMs,
+          input.approvalId,
+          input.botId,
+          runId,
+          actionClass,
+          payloadSha256,
+          input.policyEpoch,
+          input.nowMs,
+        ];
     const upd = db.prepare(sql).run(...params);
     if (Number(upd.changes) !== 1) {
       return { consumed: false, reason: "not_consumable" };

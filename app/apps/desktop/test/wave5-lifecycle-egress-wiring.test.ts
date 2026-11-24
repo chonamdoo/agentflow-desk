@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildBwrapCommand } from "../src/main/bot-computer/jail-profile";
 import { isAllowedBrowserEgressUrl } from "../src/main/browser/policy";
 import type { Connection } from "../src/main/connection";
 import { DesktopApp } from "../src/main/desktop-app";
@@ -288,5 +290,75 @@ describe("Wave 5 desktop E3+H1 DesktopApp lifecycle wiring (F-20 & B4)", () => {
       hasLiveWindow: false,
     });
     controller.dispose();
+  });
+
+  it("keeps window handles intact when flushState() propagates atomic write failure (F-20)", async () => {
+    const events: string[] = [];
+    const app = makeDesktopApp();
+    const { mainWindow } = makeFakeMainWindow({ events });
+    (mainWindow as unknown as { flushState: () => Promise<void> }).flushState = async () => {
+      events.push("flush:fail");
+      throw new Error("disk full during rename");
+    };
+    app.window = mainWindow;
+    app.loaded = true;
+
+    const controller = app.createRendererLifecycle();
+    app.rendererLifecycle = controller;
+    controller.attachWindow(app.toLifecycleWindowHandle(mainWindow));
+    app.bindWindowLifecycleEvents(mainWindow);
+
+    controller.onWindowHidden();
+    const res = await controller.forceRecycleIfHidden();
+    expect(res).toEqual({ recycled: false, blockedBy: "flush_failed" });
+    expect(events).toEqual(["flush:fail"]);
+    expect(controller.getDiagnostics()).toMatchObject({
+      phase: "hidden_armed",
+      hasLiveWindow: true,
+      recycleCount: 0,
+    });
+    controller.dispose();
+  });
+
+  it("isolates depth-0 dotless agent-flow directories and files in Linux bwrap specs (M-13)", () => {
+    const fakeBin = Buffer.from("fake-linux-bin", "utf8");
+    const sha256 = createHash("sha256").update(fakeBin).digest("hex");
+    const makeSpec = (agentFlowKind: "dir" | "file") =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-m13",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/bot-m13",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/afdesk/proxy.sock",
+        executable: { path: "/usr/bin/node", realpath: "/usr/bin/node", sha256 },
+        args: ["--version"],
+        fsOps: {
+          realpathSync: (p) => p,
+          readFileSync: () => fakeBin,
+          existsSync: () => true,
+          readdirSync: (dir) =>
+            dir === "/var/lib/bots/bot-m13"
+              ? [
+                  {
+                    name: "agent-flow",
+                    isDirectory: () => agentFlowKind === "dir",
+                    isSymbolicLink: () => false,
+                  },
+                ]
+              : [],
+        },
+      });
+
+    const dirSpec = makeSpec("dir");
+    const dirIdx = dirSpec.args.indexOf("/var/lib/bots/bot-m13/agent-flow");
+    expect(dirIdx).toBeGreaterThan(0);
+    expect(dirSpec.args[dirIdx - 1]).toBe("--tmpfs");
+
+    const fileSpec = makeSpec("file");
+    const fileIdx = fileSpec.args.indexOf("/var/lib/bots/bot-m13/agent-flow");
+    expect(fileIdx).toBeGreaterThan(1);
+    expect(fileSpec.args[fileIdx - 2]).toBe("--ro-bind");
+    expect(fileSpec.args[fileIdx - 1]).toBe("/dev/null");
   });
 });

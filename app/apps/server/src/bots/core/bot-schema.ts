@@ -32,7 +32,7 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     soul_sha256 TEXT NOT NULL CHECK (length(soul_sha256) = 64 AND soul_sha256 NOT GLOB '*[^0-9a-f]*'),
     autonomy_level INTEGER NOT NULL DEFAULT 0 CHECK (autonomy_level BETWEEN 0 AND 3),
     exec_tier INTEGER NOT NULL DEFAULT 1 CHECK (exec_tier IN (1, 2)),
-    binding_id TEXT NOT NULL REFERENCES provider_bindings(binding_id),
+    binding_id TEXT REFERENCES provider_bindings(binding_id),
     policy_epoch INTEGER NOT NULL DEFAULT 1 CHECK (policy_epoch >= 1),
     state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','paused','estopped','archived')),
     parent_bot_id TEXT REFERENCES bots(bot_id),
@@ -97,7 +97,8 @@ export const BOT_CORE_SCHEMA_STATEMENTS: readonly string[] = [
     action_id TEXT NOT NULL,
     action_class TEXT NOT NULL CHECK (action_class IN (
       'read_local','read_remote_verified','read_remote','draft_local','write_scoped',
-      'write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate'
+      'write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate',
+      'deliverable_signoff','resume_run'
     )),
     reversible INTEGER NOT NULL DEFAULT 0 CHECK (reversible IN (0, 1)),
     tainted INTEGER NOT NULL DEFAULT 1 CHECK (tainted IN (0, 1)),

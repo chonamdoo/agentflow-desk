@@ -44,18 +44,18 @@ interface PageIndexRow {
 interface DeliverableIndexRow {
   deliverable_id: string;
   bot_id: string;
-  title: string;
-  state: string;
+  type: string;
+  receipt_state: string;
   artifact_sha256: string | null;
-  vault_path: string | null;
-  byte_length: number | null;
-  updated_at: number;
+  vault_ref: string | null;
+  bytes: number | null;
+  sealed_at: number | null;
 }
 
 interface WorkflowIndexRow {
+  workflow_run_id: string;
   workflow_id: string;
   bot_id: string;
-  title: string;
   status: string;
   definition_sha256: string | null;
   updated_at: number;
@@ -153,16 +153,28 @@ export class BotLibraryIndex {
     });
   }
 
+  private resolveVaultRefPath(vaultRef: string): string {
+    const trimmed = vaultRef.trim();
+    if (trimmed.startsWith("sha256:")) {
+      const hex = trimmed.slice("sha256:".length).toLowerCase();
+      if (SHA256_HEX_RE.test(hex)) {
+        return resolve(this.homeDir, "deliverables", "sha256", hex);
+      }
+    }
+    return trimmed;
+  }
+
   private inspectDeliverableEntry(row: DeliverableIndexRow): BotLibraryEntry {
-    const isSealed = row.state === "SEALED" || row.state === "SIGNED_OFF";
+    const isSealed = row.receipt_state === "SEALED";
     let integrity: LibraryIntegrityStatus = isSealed ? "SEALED" : "DRAFT";
     let observedSha256: string | null = null;
-    let byteLength = row.byte_length ?? undefined;
+    let byteLength = row.bytes ?? undefined;
     let tamperReason: string | undefined;
 
-    if (row.vault_path && row.artifact_sha256) {
+    if (row.vault_ref && row.artifact_sha256) {
       try {
-        const bytes = readRegularFileNoFollow(row.vault_path, this.homeDir);
+        const targetPath = this.resolveVaultRefPath(row.vault_ref);
+        const bytes = readRegularFileNoFollow(targetPath, this.homeDir);
         byteLength = bytes.byteLength;
         observedSha256 = sha256Hex(bytes);
         if (observedSha256 !== row.artifact_sha256) {
@@ -184,17 +196,18 @@ export class BotLibraryIndex {
       tamperReason = "sealed_deliverable_missing_hash";
     }
 
+    const title = `${row.type}:${row.deliverable_id}`.slice(0, 200);
     return BotLibraryEntrySchema.parse({
       id: row.deliverable_id,
       botId: row.bot_id,
       category: "files",
       subtype: "deliverable",
-      title: row.title,
+      title,
       integrity,
       expectedSha256: row.artifact_sha256,
       observedSha256,
       byteLength,
-      updatedAt: row.updated_at,
+      updatedAt: row.sealed_at ?? 0,
       tamperReason,
     });
   }
@@ -209,7 +222,8 @@ export class BotLibraryIndex {
     updatedAt: number,
   ): BotLibraryEntry {
     const hasValidDigest = definitionSha256 !== null && SHA256_HEX_RE.test(definitionSha256);
-    const isApproved = status === "owner_approved";
+    const isApproved =
+      subtype === "workflow" ? status === "SUCCEEDED" : status === "owner_approved";
     const integrity: LibraryIntegrityStatus = isApproved
       ? hasValidDigest
         ? "SEALED"
@@ -259,43 +273,43 @@ export class BotLibraryIndex {
       const rows = (params.botId
         ? this.db
             .prepare(
-              "SELECT deliverable_id, bot_id, title, state, artifact_sha256, vault_path, byte_length, updated_at FROM bot_deliverables WHERE bot_id = ?",
+              "SELECT deliverable_id, bot_id, type, receipt_state, artifact_sha256, vault_ref, bytes, sealed_at FROM bot_deliverables WHERE bot_id = ?",
             )
             .all(params.botId)
         : this.db
             .prepare(
-              "SELECT deliverable_id, bot_id, title, state, artifact_sha256, vault_path, byte_length, updated_at FROM bot_deliverables",
+              "SELECT deliverable_id, bot_id, type, receipt_state, artifact_sha256, vault_ref, bytes, sealed_at FROM bot_deliverables",
             )
             .all()) as unknown as DeliverableIndexRow[];
       for (const row of rows) {
         candidates.push({
           kind: "deliverable",
           id: row.deliverable_id,
-          title: row.title,
-          updatedAt: row.updated_at,
+          title: `${row.type}:${row.deliverable_id}`.slice(0, 200),
+          updatedAt: row.sealed_at ?? 0,
           row,
         });
       }
     }
 
     if (!params.category || params.category === "apps") {
-      if (this.hasTable("bot_workflows")) {
+      if (this.hasTable("workflow_runs")) {
         const rows = (params.botId
           ? this.db
               .prepare(
-                "SELECT workflow_id, bot_id, title, status, definition_sha256, updated_at FROM bot_workflows WHERE bot_id = ?",
+                "SELECT workflow_run_id, workflow_id, bot_id, status, definition_sha256, updated_at FROM workflow_runs WHERE bot_id = ?",
               )
               .all(params.botId)
           : this.db
               .prepare(
-                "SELECT workflow_id, bot_id, title, status, definition_sha256, updated_at FROM bot_workflows",
+                "SELECT workflow_run_id, workflow_id, bot_id, status, definition_sha256, updated_at FROM workflow_runs",
               )
               .all()) as unknown as WorkflowIndexRow[];
         for (const row of rows) {
           candidates.push({
             kind: "workflow",
-            id: row.workflow_id,
-            title: row.title,
+            id: row.workflow_run_id,
+            title: `${row.workflow_id} (${row.status})`.slice(0, 200),
             updatedAt: row.updated_at,
             row,
           });
@@ -305,12 +319,12 @@ export class BotLibraryIndex {
         const rows = (params.botId
           ? this.db
               .prepare(
-                "SELECT playbook_id, bot_id, title, status, definition_sha256, updated_at FROM bot_playbooks WHERE bot_id = ?",
+                "SELECT playbook_id, bot_id, name AS title, status, playbook_sha256 AS definition_sha256, updated_at FROM bot_playbooks WHERE bot_id = ?",
               )
               .all(params.botId)
           : this.db
               .prepare(
-                "SELECT playbook_id, bot_id, title, status, definition_sha256, updated_at FROM bot_playbooks",
+                "SELECT playbook_id, bot_id, name AS title, status, playbook_sha256 AS definition_sha256, updated_at FROM bot_playbooks",
               )
               .all()) as unknown as PlaybookIndexRow[];
         for (const row of rows) {
@@ -365,9 +379,9 @@ export class BotLibraryIndex {
         case "workflow":
           entry = this.inspectAppEntry(
             "workflow",
-            candidate.row.workflow_id,
+            candidate.row.workflow_run_id,
             candidate.row.bot_id,
-            candidate.row.title,
+            `${candidate.row.workflow_id} (${candidate.row.status})`.slice(0, 200),
             candidate.row.status,
             candidate.row.definition_sha256,
             candidate.row.updated_at,

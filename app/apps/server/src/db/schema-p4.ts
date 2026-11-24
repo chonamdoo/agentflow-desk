@@ -62,9 +62,7 @@ export const bots = sqliteTable(
     soulSha256: text("soul_sha256").notNull(),
     autonomyLevel: integer("autonomy_level").notNull().default(0),
     execTier: integer("exec_tier").notNull().default(1),
-    bindingId: text("binding_id")
-      .notNull()
-      .references(() => providerBindings.bindingId),
+    bindingId: text("binding_id").references(() => providerBindings.bindingId),
     policyEpoch: integer("policy_epoch").notNull().default(1),
     state: text("state").notNull().default("active"),
     parentBotId: text("parent_bot_id").references((): AnySQLiteColumn => bots.botId),
@@ -227,7 +225,7 @@ export const botApprovals = sqliteTable(
     index("bot_approvals_bot_status_idx").on(t.botId, t.status),
     check(
       "bot_approvals_action_class_chk",
-      sql`${t.actionClass} IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate')`,
+      sql`${t.actionClass} IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate','deliverable_signoff','resume_run')`,
     ),
     check("bot_approvals_rev_chk", sql`${t.reversible} IN (0, 1)`),
     check("bot_approvals_tainted_chk", sql`${t.tainted} IN (0, 1)`),

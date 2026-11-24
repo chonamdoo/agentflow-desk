@@ -1,7 +1,14 @@
 import { type BrowserTab, MAX_FOCUS_TYPE_CHARS } from "@codeden/contracts";
 import { z } from "zod";
-import { defineTool, ToolError } from "../define";
+import {
+  assertDestinationAllowed,
+  createSafeEgressGuard,
+  type SafeEgressGuard,
+} from "../../security/ssrf-policy";
+import type { AppServices } from "../../services/container";
+import { type AnyServerTool, defineTool, ToolError } from "../define";
 import { dialogNote, withDialogNote } from "./browser-dialog";
+import { type ComputerBrowserStep, computeBrowserTargetBinding } from "./computer-commit-gate";
 
 /**
  * Agent browser tools (§12.2): agents drive the same session browser the user watches in the
@@ -19,11 +26,286 @@ export const ref = z
   .string()
   .regex(/^(f\d+)?e\d+$/, "An element ref from browser_snapshot, e.g. e12")
   .describe("Element ref from the latest browser_snapshot, e.g. e12");
+const approvalTokenSchema = z.string().min(1).max(256).optional();
+
+const SELF_GUARDED_BROWSER_TOOL_NAMES = new Set<string>([
+  "browser_navigate",
+  "browser_click",
+  "browser_type",
+  "browser_press",
+  "browser_evaluate",
+]);
+
+const GATED_MUTATING_BROWSER_TOOL_NAMES = new Set<string>([
+  ...SELF_GUARDED_BROWSER_TOOL_NAMES,
+  "browser_select",
+  "browser_upload",
+  "browser_mouse",
+  "browser_dialog",
+]);
+
+function normalizeCandidateUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  return `http://${trimmed}`;
+}
+
+function isLoopbackOriginUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.startsWith("127.")
+  );
+}
+
+function hasBotSessionMarker(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const lower = value.trim().toLowerCase();
+  return (
+    lower === "bot" ||
+    lower === "automation" ||
+    lower.startsWith("bot:") ||
+    lower.startsWith("bot_")
+  );
+}
+
+function isBotOrUntrustedSession(sessionId: string, services?: AppServices): boolean {
+  if (hasBotSessionMarker(sessionId)) return true;
+  const repo = (services as { sessionRepo?: { get?: (id: string) => unknown } } | undefined)
+    ?.sessionRepo;
+  if (!repo || typeof repo.get !== "function") return false;
+  try {
+    const session = repo.get(sessionId) as
+      | {
+          readonly automationRunId?: string | null;
+          readonly startedBy?: string | null;
+          readonly workKey?: string | null;
+          readonly purpose?: string | null;
+          readonly botId?: string | null;
+        }
+      | undefined;
+    if (!session || typeof session !== "object") return false;
+    if (session.automationRunId !== null && session.automationRunId !== undefined) return true;
+    if (typeof session.botId === "string" && session.botId.trim().length > 0) return true;
+    return (
+      hasBotSessionMarker(session.startedBy) ||
+      hasBotSessionMarker(session.workKey) ||
+      hasBotSessionMarker(session.purpose)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function tabLine(tabs: BrowserTab[]): string {
   return tabs
     .map((t) => `${t.active ? "*" : " "} ${t.tabId} ${t.title || "(untitled)"} - ${t.url}`)
     .join("\n");
+}
+
+export async function guardLegacyBrowserToolCall(opts: {
+  readonly toolName: string;
+  readonly services: AppServices;
+  readonly sessionId: string;
+  readonly input: Record<string, unknown>;
+}): Promise<SafeEgressGuard | undefined> {
+  if (!GATED_MUTATING_BROWSER_TOOL_NAMES.has(opts.toolName)) return undefined;
+  const untrustedSession = isBotOrUntrustedSession(opts.sessionId, opts.services);
+  const approvalToken =
+    typeof opts.input.approvalToken === "string" && opts.input.approvalToken.trim().length > 0
+      ? opts.input.approvalToken.trim()
+      : undefined;
+
+  if (opts.toolName === "browser_navigate") {
+    const rawUrl = typeof opts.input.url === "string" ? opts.input.url : "";
+    const normalized = normalizeCandidateUrl(rawUrl);
+    if (!untrustedSession && isLoopbackOriginUrl(normalized)) return undefined;
+    const validated = await assertDestinationAllowed(normalized);
+    const egressGuard = createSafeEgressGuard([validated]);
+    await egressGuard.assertUrlAllowed(validated.url.toString());
+    const step: ComputerBrowserStep = {
+      action: "navigate",
+      url: validated.url.toString(),
+      method: untrustedSession ? "POST" : "GET",
+    };
+    opts.services.computerCommitGate.assertAndConsumeApproval(step, {
+      sessionId: opts.sessionId,
+      approvalToken,
+      requireLiveTarget: false,
+    });
+    return egressGuard;
+  }
+
+  let activeTab: BrowserTab | undefined;
+  try {
+    const state = await opts.services.browser.tabs(opts.sessionId);
+    if (state.open && state.tabs.length > 0) {
+      const requestedTabId = typeof opts.input.tabId === "string" ? opts.input.tabId : undefined;
+      activeTab =
+        (requestedTabId ? state.tabs.find((t) => t.tabId === requestedTabId) : undefined) ??
+        state.tabs.find((t) => t.active) ??
+        state.tabs[0];
+    }
+  } catch {
+    if (!untrustedSession) return undefined;
+  }
+
+  const liveUrl = activeTab?.url?.trim() ?? "";
+  if (!liveUrl) {
+    if (!untrustedSession) return undefined;
+    throw new ToolError("External browser mutation requires an active validated tab");
+  }
+  if (!untrustedSession && (liveUrl === "about:blank" || isLoopbackOriginUrl(liveUrl))) {
+    return undefined;
+  }
+
+  const validated = await assertDestinationAllowed(liveUrl);
+  const egressGuard = createSafeEgressGuard([validated]);
+  const rechecked = await egressGuard.assertUrlAllowed(liveUrl, validated.url);
+  if (!untrustedSession && approvalToken === undefined) {
+    return egressGuard;
+  }
+  const validatedUrl = rechecked.url.toString();
+  const step = buildCommitStepForLegacyTool(opts.toolName, validatedUrl, opts.input);
+  const liveBinding = computeBrowserTargetBinding(step);
+  opts.services.computerCommitGate.assertAndConsumeApproval(step, {
+    sessionId: opts.sessionId,
+    approvalToken,
+    liveTarget: {
+      origin: liveBinding.origin,
+      url: liveBinding.url,
+      targetHash: liveBinding.targetHash,
+      tabId: activeTab?.tabId,
+    },
+    requireLiveTarget: true,
+  });
+  return egressGuard;
+}
+
+export function buildCommitStepForLegacyTool(
+  toolName: string,
+  url: string,
+  input: Record<string, unknown>,
+): ComputerBrowserStep {
+  const targetRef = typeof input.ref === "string" ? input.ref : undefined;
+  switch (toolName) {
+    case "browser_click":
+      return {
+        action: "click",
+        url,
+        ref: targetRef,
+        args: {
+          button: typeof input.button === "string" ? input.button : "left",
+          doubleClick: input.doubleClick === true,
+        },
+      };
+    case "browser_type":
+      return {
+        action: "type",
+        url,
+        method: "POST",
+        ref: targetRef,
+        text: typeof input.text === "string" ? input.text : "",
+        submitsForm: input.submit === true,
+      };
+    case "browser_press":
+      return {
+        action: "press",
+        url,
+        key: typeof input.key === "string" ? input.key : "Enter",
+      };
+    case "browser_select":
+      return { action: "select", url, ref: targetRef };
+    case "browser_upload":
+      return {
+        action: "upload",
+        url,
+        ref: targetRef,
+        fileNames: Array.isArray(input.paths)
+          ? input.paths.filter((p): p is string => typeof p === "string")
+          : undefined,
+      };
+    case "browser_mouse":
+      return {
+        action: input.action === "drag" ? "drag" : "click",
+        url,
+        args: {
+          mouseAction: typeof input.action === "string" ? input.action : "click",
+          x: typeof input.x === "number" ? input.x : 0,
+          y: typeof input.y === "number" ? input.y : 0,
+          ...(typeof input.toX === "number" ? { toX: input.toX } : {}),
+          ...(typeof input.toY === "number" ? { toY: input.toY } : {}),
+          ...(typeof input.button === "string" ? { button: input.button } : {}),
+          ...(typeof input.clickCount === "number" ? { clickCount: input.clickCount } : {}),
+        },
+      };
+    case "browser_dialog":
+      return {
+        action: "accept_dialog",
+        url,
+        dialogMessage: typeof input.dialogId === "string" ? input.dialogId : undefined,
+        args: {
+          accept: input.accept === true,
+          ...(typeof input.promptText === "string" ? { promptText: input.promptText } : {}),
+        },
+      };
+    case "browser_evaluate":
+      return {
+        action: "evaluate",
+        url,
+        args: {
+          expression: typeof input.expression === "string" ? input.expression : "",
+        },
+      };
+    default:
+      return { action: "click", url, ref: targetRef };
+  }
+}
+
+export function wrapBrowserToolsWithCommitGate(tools: readonly AnyServerTool[]): AnyServerTool[] {
+  return tools.map((tool) => {
+    if (
+      !GATED_MUTATING_BROWSER_TOOL_NAMES.has(tool.name) ||
+      SELF_GUARDED_BROWSER_TOOL_NAMES.has(tool.name)
+    ) {
+      return tool;
+    }
+    const extendedInput =
+      tool.input instanceof z.ZodObject
+        ? tool.input.safeExtend({ approvalToken: approvalTokenSchema })
+        : tool.input;
+    const wrapped: AnyServerTool = {
+      ...tool,
+      input: extendedInput,
+      handler: async (input, ctx) => {
+        const record = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+        if (ctx.sessionId) {
+          await guardLegacyBrowserToolCall({
+            toolName: tool.name,
+            services: ctx.services,
+            sessionId: ctx.sessionId,
+            input: record,
+          });
+        }
+        if ("approvalToken" in record) {
+          const { approvalToken: _approvalToken, ...rest } = record;
+          return tool.handler(rest, ctx);
+        }
+        return tool.handler(input, ctx);
+      },
+    };
+    return wrapped;
+  });
 }
 
 export const browserNavigate = defineTool({
@@ -32,14 +314,46 @@ export const browserNavigate = defineTool({
     "Open a URL in your session's browser (the same browser the user sees in CodeDen's browser panel). Opens the browser on first use. Bare host:port gets http://. Follow with browser_snapshot to read the page.",
   roles: ["agent"],
   scope: "session",
-  input: z.object({ url: z.string().min(1).max(8_000), tabId }),
+  input: z.object({
+    url: z.string().min(1).max(8_000),
+    tabId,
+    approvalToken: approvalTokenSchema,
+  }),
   handler: async (input, { services, sessionId }) => {
+    const egressGuard = await guardLegacyBrowserToolCall({
+      toolName: "browser_navigate",
+      services,
+      sessionId,
+      input,
+    });
     const result = await services.browser.agentNavigate(sessionId, input.url, input.tabId);
+    if (egressGuard && result.url) {
+      try {
+        await egressGuard.assertUrlAllowed(result.url);
+      } catch (err) {
+        await services.browser
+          .agentNavigate(sessionId, "about:blank", input.tabId)
+          .catch(() => undefined);
+        throw err;
+      }
+    }
     const { tabs } = await services.browser.tabs(sessionId);
     const status = result.status ? ` (HTTP ${result.status})` : "";
     return `Navigated to ${result.url ?? input.url}${status}.\nTabs:\n${tabLine(tabs)}`;
   },
 });
+
+async function assertSnapshotUrlAllowed(
+  rawUrl: string | undefined,
+  untrustedSession: boolean,
+): Promise<void> {
+  const trimmed = rawUrl?.trim() ?? "";
+  if (!trimmed || trimmed === "about:blank") return;
+  if (!untrustedSession && isLoopbackOriginUrl(trimmed)) return;
+  const validated = await assertDestinationAllowed(trimmed);
+  const egressGuard = createSafeEgressGuard([validated]);
+  await egressGuard.assertUrlAllowed(trimmed, validated.url);
+}
 
 export const browserSnapshot = defineTool({
   name: "browser_snapshot",
@@ -49,11 +363,27 @@ export const browserSnapshot = defineTool({
   scope: "session",
   input: z.object({ tabId }),
   handler: async (input, { services, sessionId }) => {
+    const untrustedSession = isBotOrUntrustedSession(sessionId, services);
+    try {
+      const state = await services.browser.tabs(sessionId);
+      if (state.open && state.tabs.length > 0) {
+        const activeTab =
+          (input.tabId ? state.tabs.find((t) => t.tabId === input.tabId) : undefined) ??
+          state.tabs.find((t) => t.active) ??
+          state.tabs[0];
+        await assertSnapshotUrlAllowed(activeTab?.url, untrustedSession);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "SsrfBlockedError") {
+        throw err;
+      }
+    }
     const snap = await services.browser.agentCommand({
       name: "browser.snapshot",
       sessionId,
       tabId: input.tabId,
     });
+    await assertSnapshotUrlAllowed(snap.url, untrustedSession);
     const head = `Tab ${snap.tabId}: ${snap.title} - ${snap.url}`;
     // The page is paused under a dialog: there is nothing else to read until it is answered.
     if (snap.dialog) return `${head}\n\n${dialogNote(snap.dialog)}`;
@@ -73,12 +403,20 @@ export const browserClick = defineTool({
     button: z.enum(["left", "middle", "right"]).optional(),
     doubleClick: z.boolean().optional(),
     tabId,
+    approvalToken: approvalTokenSchema,
   }),
   handler: async (input, { services, sessionId }) => {
+    await guardLegacyBrowserToolCall({
+      toolName: "browser_click",
+      services,
+      sessionId,
+      input,
+    });
+    const { approvalToken: _approvalToken, ...commandInput } = input;
     const { dialog } = await services.browser.agentCommand({
       name: "browser.click",
       sessionId,
-      ...input,
+      ...commandInput,
     });
     return withDialogNote(`Clicked ${input.ref}.`, dialog);
   },
@@ -95,16 +433,24 @@ export const browserType = defineTool({
       text: z.string().max(100_000),
       submit: z.boolean().optional(),
       tabId,
+      approvalToken: approvalTokenSchema,
     })
     .refine((v) => v.ref !== undefined || v.text.length <= MAX_FOCUS_TYPE_CHARS, {
       message: `Without a ref, type at most ${MAX_FOCUS_TYPE_CHARS} characters`,
       path: ["text"],
     }),
   handler: async (input, { services, sessionId }) => {
+    await guardLegacyBrowserToolCall({
+      toolName: "browser_type",
+      services,
+      sessionId,
+      input,
+    });
+    const { approvalToken: _approvalToken, ...commandInput } = input;
     const { dialog } = await services.browser.agentCommand({
       name: "browser.type",
       sessionId,
-      ...input,
+      ...commandInput,
     });
     const where = input.ref ? `into ${input.ref}` : "at the focused element";
     return withDialogNote(`Typed ${where}${input.submit ? " and pressed Enter" : ""}.`, dialog);
@@ -116,12 +462,23 @@ export const browserPress = defineTool({
   description: "Press a key or chord on the focused element, e.g. Enter, Escape, Control+A.",
   roles: ["agent"],
   scope: "session",
-  input: z.object({ key: z.string().min(1).max(60), tabId }),
+  input: z.object({
+    key: z.string().min(1).max(60),
+    tabId,
+    approvalToken: approvalTokenSchema,
+  }),
   handler: async (input, { services, sessionId }) => {
+    await guardLegacyBrowserToolCall({
+      toolName: "browser_press",
+      services,
+      sessionId,
+      input,
+    });
+    const { approvalToken: _approvalToken, ...commandInput } = input;
     const { dialog } = await services.browser.agentCommand({
       name: "browser.press",
       sessionId,
-      ...input,
+      ...commandInput,
     });
     return withDialogNote(`Pressed ${input.key}.`, dialog);
   },
@@ -199,12 +556,23 @@ export const browserEvaluate = defineTool({
     "Evaluate a JavaScript expression or function source in the page and return its JSON result. Use it to read page state that the snapshot does not show; prefer browser_click and browser_type for interaction. Runs with a 5 second timeout and a result size cap.",
   roles: ["agent"],
   scope: "session",
-  input: z.object({ expression: z.string().min(1).max(20_000), tabId }),
+  input: z.object({
+    expression: z.string().min(1).max(20_000),
+    tabId,
+    approvalToken: approvalTokenSchema,
+  }),
   handler: async (input, { services, sessionId }) => {
+    await guardLegacyBrowserToolCall({
+      toolName: "browser_evaluate",
+      services,
+      sessionId,
+      input,
+    });
+    const { approvalToken: _approvalToken, ...commandInput } = input;
     const result = await services.browser.agentCommand({
       name: "browser.evaluate",
       sessionId,
-      ...input,
+      ...commandInput,
     });
     return result.truncated ? `${result.json}\n(result truncated)` : result.json;
   },

@@ -1,9 +1,12 @@
 import { Hono } from "hono";
 import { z } from "zod";
+import type { IncidentTrackingStore } from "../af/incident-tracking-store";
 import {
   AfRetroReportSchema,
   AttachedLxLessonSchema,
   ExistingRetroProposalRefSchema,
+  IncidentCohortLinkageInputSchema,
+  linkIncidentCohortToStartedRuns,
   projectRetroProposals,
   RetroProposalError,
 } from "../af/retro-proposals";
@@ -14,6 +17,7 @@ import { jsonBody, queryOf } from "./validate";
 export interface AfRetroRouteDeps {
   readonly af: AfInvokeFn;
   readonly resolveProjectPath: (projectId: string) => Promise<string | undefined>;
+  readonly incidentTrackingStore?: IncidentTrackingStore;
 }
 
 const RetroProposalsQuery = z
@@ -95,6 +99,29 @@ export function afRetroRoutes(deps: AfRetroRouteDeps) {
           minSustainedDoneRunsForSubtraction: body.minSustainedDoneRunsForSubtraction,
         });
         return c.json(projection);
+      } catch (error) {
+        mapRetroError(error);
+      }
+    })
+    .get("/incidents", (c) => {
+      const tracking = deps.incidentTrackingStore ? deps.incidentTrackingStore.listTracking() : {};
+      return c.json({
+        readOnly: true as const,
+        trackedCount: Object.keys(tracking).length,
+        tracking,
+      });
+    })
+    .post("/incident-cohort", jsonBody(IncidentCohortLinkageInputSchema), (c) => {
+      const body = c.req.valid("json");
+      try {
+        const trackedRecords = deps.incidentTrackingStore
+          ? deps.incidentTrackingStore.listTracking()
+          : {};
+        const report = linkIncidentCohortToStartedRuns(body);
+        return c.json({
+          ...report,
+          trackedIncidentStoreCount: Object.keys(trackedRecords).length,
+        });
       } catch (error) {
         mapRetroError(error);
       }

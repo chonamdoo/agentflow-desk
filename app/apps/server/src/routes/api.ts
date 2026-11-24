@@ -283,6 +283,7 @@ export function createApi(ctx: ApiContext) {
         afRetroRoutes({
           af: afInvokeFn,
           resolveProjectPath,
+          incidentTrackingStore,
         }),
       )
       .route("/", afRoutes(afDeps))

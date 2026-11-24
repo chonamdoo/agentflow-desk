@@ -113,6 +113,11 @@ export interface WatchCursorUpdate {
   readonly watermark: Readonly<Record<string, string>>;
   readonly consecutiveErrors: number;
   readonly needsYouCardId: string | null;
+  readonly watchDisabled?: boolean;
+}
+
+export interface WatchCursorWithDisabled extends WatchCursorRecord {
+  readonly watchDisabled: boolean;
 }
 
 export interface EnqueueOccurrenceInput {
@@ -180,6 +185,7 @@ interface RawCursorRow {
   watermark_json: string;
   consecutive_errors: number;
   needs_you_card_id: string | null;
+  watch_disabled: number;
   updated_at: number;
 }
 
@@ -239,12 +245,14 @@ export class OccurrenceOutbox {
   }
 
   private upsertCursorInTx(cursor: WatchCursorUpdate, nowMs: number): void {
+    const disabledVal = cursor.watchDisabled === true ? 1 : 0;
+    const preserveExisting = cursor.watchDisabled === undefined;
     this.db
       .prepare(
         `INSERT INTO bot_watch_cursors (
           watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256,
-          watermark_json, consecutive_errors, needs_you_card_id, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(watch_id) DO UPDATE SET
           baseline_recorded = excluded.baseline_recorded,
           change_seq = excluded.change_seq,
@@ -252,6 +260,7 @@ export class OccurrenceOutbox {
           watermark_json = excluded.watermark_json,
           consecutive_errors = excluded.consecutive_errors,
           needs_you_card_id = excluded.needs_you_card_id,
+          watch_disabled = ${preserveExisting ? "bot_watch_cursors.watch_disabled" : "excluded.watch_disabled"},
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -264,15 +273,27 @@ export class OccurrenceOutbox {
         JSON.stringify(cursor.watermark),
         cursor.consecutiveErrors,
         cursor.needsYouCardId,
+        disabledVal,
         nowMs,
       );
   }
 
-  getWatchCursor(watchId: string): WatchCursorRecord | null {
+  setWatchDisabled(watchId: string, disabled: boolean, nowMs: number): boolean {
+    return runInImmediateSavepoint(this.db, "watch_disable", () => {
+      const res = this.db
+        .prepare(
+          "UPDATE bot_watch_cursors SET watch_disabled = ?, updated_at = ? WHERE watch_id = ?",
+        )
+        .run(disabled ? 1 : 0, nowMs, watchId);
+      return Number(res.changes) === 1;
+    });
+  }
+
+  getWatchCursor(watchId: string): WatchCursorWithDisabled | null {
     const row = this.db
       .prepare(
         `SELECT watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256,
-                watermark_json, consecutive_errors, needs_you_card_id, updated_at
+                watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at
          FROM bot_watch_cursors WHERE watch_id = ?`,
       )
       .get(watchId) as unknown as RawCursorRow | undefined;
@@ -289,6 +310,7 @@ export class OccurrenceOutbox {
       watermark: parseSafeWatermarkObject(row.watermark_json),
       consecutiveErrors: row.consecutive_errors,
       needsYouCardId: row.needs_you_card_id,
+      watchDisabled: row.watch_disabled === 1,
       updatedAt: row.updated_at,
     };
   }

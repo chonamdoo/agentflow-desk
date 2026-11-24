@@ -61,6 +61,7 @@ export type TriggerEnvelope = z.infer<typeof TriggerEnvelopeSchema>;
 export interface RoutineConfig {
   routineId: string;
   botId: string;
+  routineRev?: number;
   instruction: string;
   authorityCeiling: number;
   webhookSecret?: string;
@@ -325,10 +326,30 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
   }
 }
 
+export interface TriggerOutboxBridgePort {
+  enqueueOccurrenceAtomic(input: {
+    readonly botId: string;
+    readonly routineId: string;
+    readonly routineRev: number;
+    readonly source: TriggerSource;
+    readonly externalOccurrenceKey: string;
+    readonly taint: 0 | 1;
+    readonly authorityCeiling: number;
+    readonly payload: unknown;
+    readonly nowMs: number;
+  }): {
+    readonly occurrenceId: string;
+    readonly runId: string;
+    readonly deduplicated: boolean;
+    readonly deliveryId: string;
+  };
+}
+
 export interface TriggerPipelineOptions {
   now?: () => number;
   precheck?: PrecheckExecutor;
   store?: TriggerDedupStorePort;
+  outbox?: TriggerOutboxBridgePort;
   onRunQueued?: (
     runId: string,
     envelope: TriggerEnvelope,
@@ -607,10 +628,47 @@ export class TriggerPipeline {
         payloadSha256: payloadRef,
       });
 
+      let effectiveRunId = runId;
+      if (this.opts.outbox) {
+        try {
+          const enqueued = this.opts.outbox.enqueueOccurrenceAtomic({
+            botId: state.config.botId,
+            routineId: state.config.routineId,
+            routineRev: state.config.routineRev ?? 1,
+            source: envelope.source,
+            externalOccurrenceKey: `${envelope.triggerId}:${req.dedupKey}`,
+            taint: turnInput.taint,
+            authorityCeiling: turnInput.authorityCeiling,
+            payload: { envelope, turnInput },
+            nowMs: this.now(),
+          });
+          if (enqueued.deduplicated) {
+            state.inFlightRunIds.delete(runId);
+            const dedupTick: TriggerTickRecord = {
+              routineId: req.routineId,
+              tickId: req.triggerId,
+              at: this.now(),
+              result: "deduped",
+              runId: enqueued.runId,
+            };
+            this.commitOutcome(dedupKeys, now + DEDUP_WINDOW_MS, state, dedupTick);
+            return { accepted: false, status: 409, code: "deduped" };
+          }
+          if (enqueued.runId !== runId) {
+            state.inFlightRunIds.delete(runId);
+            state.inFlightRunIds.add(enqueued.runId);
+            effectiveRunId = enqueued.runId;
+          }
+        } catch {
+          state.inFlightRunIds.delete(runId);
+          return { accepted: false, status: 500, code: "queue_failed" };
+        }
+      }
+
       try {
-        await this.opts.onRunQueued?.(runId, envelope, turnInput);
+        await this.opts.onRunQueued?.(effectiveRunId, envelope, turnInput);
       } catch {
-        state.inFlightRunIds.delete(runId);
+        state.inFlightRunIds.delete(effectiveRunId);
         return { accepted: false, status: 500, code: "queue_failed" };
       }
 
@@ -621,10 +679,10 @@ export class TriggerPipeline {
         tickId: req.triggerId,
         at: this.now(),
         result: "run",
-        runId,
+        runId: effectiveRunId,
       };
       this.commitOutcome(dedupKeys, now + DEDUP_WINDOW_MS, state, runTick);
-      return { accepted: true, result: "run", envelope, turnInput, runId };
+      return { accepted: true, result: "run", envelope, turnInput, runId: effectiveRunId };
     } finally {
       for (const k of dedupKeys) this.inFlightDedupKeys.delete(k);
     }

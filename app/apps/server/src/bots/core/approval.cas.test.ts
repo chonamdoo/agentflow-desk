@@ -30,7 +30,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { BotStore } from ${JSON.stringify(BOT_STORE_MODULE)};
 import { withBotTestFaults } from ${JSON.stringify(FAULT_HARNESS_MODULE)};
 
-const { dbPath, approvalId, botId, payloadSha256, policyEpoch, nowMs, attempts, barrierBuf, workerCount, faults } = workerData;
+const { dbPath, approvalId, botId, runId, actionClass, payloadSha256, policyEpoch, nowMs, attempts, barrierBuf, workerCount, faults } = workerData;
 const barrier = new Int32Array(barrierBuf);
 const store = new BotStore(dbPath, { now: () => nowMs });
 
@@ -47,7 +47,7 @@ if (arrived === workerCount) {
 const runLoop = () => {
   let wins = 0;
   for (let i = 0; i < attempts; i += 1) {
-    const res = store.consumeApproval({ approvalId, botId, payloadSha256, policyEpoch });
+    const res = store.consumeApproval({ approvalId, botId, runId, actionClass, payloadSha256, policyEpoch });
     if (res.consumed) wins += 1;
   }
   return wins;
@@ -102,6 +102,8 @@ async function runConcurrentCasRace(faults?: BotVitestFaults): Promise<number> {
               dbPath,
               approvalId: req.approvalId,
               botId: bot.botId,
+              runId: "run_1",
+              actionClass: "financial",
               payloadSha256: PAYLOAD_HASH_A,
               policyEpoch: bot.policyEpoch,
               nowMs,
@@ -318,6 +320,8 @@ describe("P4-1 approval.cas", () => {
       store.consumeApproval({
         approvalId: finReq.approvalId,
         botId: bot.botId,
+        runId: "run_1",
+        actionClass: "financial",
         payloadSha256: PAYLOAD_HASH_B,
         policyEpoch: bot.policyEpoch,
       }),
@@ -327,6 +331,30 @@ describe("P4-1 approval.cas", () => {
       store.consumeApproval({
         approvalId: finReq.approvalId,
         botId: bot.botId,
+        runId: "run_wrong",
+        actionClass: "financial",
+        payloadSha256: PAYLOAD_HASH_A,
+        policyEpoch: bot.policyEpoch,
+      }),
+    ).toEqual({ consumed: false, reason: "not_consumable" });
+
+    expect(
+      store.consumeApproval({
+        approvalId: finReq.approvalId,
+        botId: bot.botId,
+        runId: "run_1",
+        actionClass: "send",
+        payloadSha256: PAYLOAD_HASH_A,
+        policyEpoch: bot.policyEpoch,
+      }),
+    ).toEqual({ consumed: false, reason: "not_consumable" });
+
+    expect(
+      store.consumeApproval({
+        approvalId: finReq.approvalId,
+        botId: bot.botId,
+        runId: "run_1",
+        actionClass: "financial",
         payloadSha256: PAYLOAD_HASH_A,
         policyEpoch: bot.policyEpoch + 1,
       }),
@@ -337,6 +365,8 @@ describe("P4-1 approval.cas", () => {
       store.consumeApproval({
         approvalId: finReq.approvalId,
         botId: bot.botId,
+        runId: "run_1",
+        actionClass: "financial",
         payloadSha256: PAYLOAD_HASH_A,
         policyEpoch: bot.policyEpoch,
       }),
@@ -374,6 +404,8 @@ describe("P4-1 approval.cas", () => {
           store.consumeApproval({
             approvalId: req.approvalId,
             botId: bot.botId,
+            runId: "r",
+            actionClass: "send",
             payloadSha256: PAYLOAD_HASH_A,
             policyEpoch: bot.policyEpoch + 99,
           });

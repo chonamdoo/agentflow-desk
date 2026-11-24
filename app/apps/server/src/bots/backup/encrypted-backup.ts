@@ -6,7 +6,7 @@ import {
   scrypt,
   timingSafeEqual,
 } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { existsSync, constants as fsConstants } from "node:fs";
 import {
   chmod,
   type FileHandle,
@@ -21,13 +21,16 @@ import {
   unlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 export const ENCRYPTED_BACKUP_SCHEMA_ID = "agentflow.encrypted-backup/1" as const;
 export const BOT_RUNTIME_STATE_FILENAME = "bot-runtime-state.json" as const;
 export const DESK_SQLITE_FILENAME = "desk.db" as const;
+export const CODEDEN_SQLITE_FILENAME = "codeden.db" as const;
+export const SERVER_LOCK_FILENAME = "server.json" as const;
+export const DESK_SERVER_LOCK_FILENAME = "desk.server.lock" as const;
 export const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
 export const DEFAULT_ENCRYPTED_CHUNK_BYTES = 1024 * 1024;
 export const MIN_ENCRYPTED_CHUNK_BYTES = 1024;
@@ -45,8 +48,11 @@ const KEY_BYTES = 32;
 const BUNDLE_ID_BYTES = 8;
 const GCM_TAG_BYTES = 16;
 
+const ROOT_SQLITE_FILENAMES = new Set<string>([DESK_SQLITE_FILENAME, CODEDEN_SQLITE_FILENAME]);
+
 const ALLOWED_BACKUP_ROOT_FILES = new Set([
   DESK_SQLITE_FILENAME,
+  CODEDEN_SQLITE_FILENAME,
   BOT_RUNTIME_STATE_FILENAME,
   "settings.json",
   "config.json",
@@ -509,10 +515,10 @@ async function indexSourceFilesStreaming(
           throw new Error(`File escaped backup source root: ${rel}`);
         }
         let readPath = abs;
-        const isDeskDb = rel.toLowerCase() === DESK_SQLITE_FILENAME;
+        const isRootSqliteDb = ROOT_SQLITE_FILENAMES.has(rel.toLowerCase());
         const hasSqliteMagic = await isSqliteDatabaseFile(abs);
-        if (isDeskDb && !hasSqliteMagic) {
-          throw new Error(`Backup source ${DESK_SQLITE_FILENAME} is not a valid SQLite database`);
+        if (isRootSqliteDb && !hasSqliteMagic) {
+          throw new Error(`Backup source ${rel} is not a valid SQLite database`);
         }
         if (hasSqliteMagic) {
           snapCounter += 1;
@@ -798,9 +804,9 @@ export interface CreateEncryptedBackupResult {
 export async function createEncryptedBackup(
   options: CreateEncryptedBackupOptions,
 ): Promise<CreateEncryptedBackupResult> {
-  if (options.passphrase.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+  if ([...options.passphrase].length < MIN_BACKUP_PASSPHRASE_LENGTH) {
     throw new RangeError(
-      `Backup passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters`,
+      `Backup passphrase must be at least ${MIN_BACKUP_PASSPHRASE_LENGTH} characters (Unicode code points)`,
     );
   }
   if (options.keychainKey && options.keychainKey.length !== KEY_BYTES) {
@@ -1460,6 +1466,14 @@ async function sanitizeAndVerifyRestoredDeskDb(
       if (tables.has("bot_skill_script_approvals")) {
         db.prepare("DELETE FROM bot_skill_script_approvals").run();
       }
+      if (tables.has("owner_install_approvals")) {
+        const res = db
+          .prepare(
+            "UPDATE owner_install_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
+          )
+          .run();
+        voidedApprovals += Number(res.changes);
+      }
 
       if (tables.has("desk_flags")) {
         const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
@@ -1484,6 +1498,7 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
 
       db.exec("COMMIT");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch (txErr) {
       try {
         db.exec("ROLLBACK");
@@ -1817,6 +1832,18 @@ async function sanitizeAndVerifyRestoredDeskDb(
         throw new Error("Post-restore verification failed: bot_skill_script_approvals remain");
       }
     }
+    if (tables.has("owner_install_approvals")) {
+      const openOwnerApprovals = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM owner_install_approvals WHERE status IN ('pending', 'approved')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openOwnerApprovals !== 0) {
+        throw new Error("Post-restore verification failed: open owner_install_approvals remain");
+      }
+    }
     if (tables.has("workflow_runs")) {
       const openWorkflowRuns = (
         verifyDb
@@ -1926,11 +1953,96 @@ async function sanitizeAndVerifyRestoredDeskDb(
 export interface RestoreEncryptedBackupOptions {
   bundleFilePath: string;
   targetDir: string;
+  liveHomeDir?: string;
   passphrase?: string;
   keychainKey?: Buffer;
   livePolicyEpochs?: Readonly<Record<string, number>>;
   liveEstopActive?: boolean;
   postRestoreState?: RestoreSafetySnapshot;
+}
+
+function assertServerNotRunning(homeDir: string): void {
+  const serverLockPath = join(homeDir, SERVER_LOCK_FILENAME);
+  if (existsSync(serverLockPath)) {
+    throw new Error(
+      `Failed to acquire exclusive server lock (live server active; ${SERVER_LOCK_FILENAME} present): ${serverLockPath}`,
+    );
+  }
+}
+
+function readLiveHomeSafetyState(liveHomeDir: string): {
+  readonly epochs: Map<string, number>;
+  readonly estopActive: boolean;
+} {
+  assertServerNotRunning(liveHomeDir);
+  const epochs = new Map<string, number>();
+  let estopActive = false;
+  for (const filename of [CODEDEN_SQLITE_FILENAME, DESK_SQLITE_FILENAME] as const) {
+    const dbPath = join(liveHomeDir, filename);
+    if (!existsSync(dbPath)) {
+      continue;
+    }
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+    } catch {
+      continue;
+    }
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      const tables = listSqliteTables(db);
+      if (tables.has("bots")) {
+        const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
+          bot_id: string;
+          policy_epoch: number;
+        }>;
+        for (const row of rows) {
+          const val = Number(row.policy_epoch);
+          if (Number.isSafeInteger(val) && val >= 0) {
+            epochs.set(row.bot_id, Math.max(epochs.get(row.bot_id) ?? 0, val));
+          }
+        }
+      }
+      if (tables.has("desk_flags")) {
+        const flag = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+          | { value?: string }
+          | undefined;
+        if (flag?.value === "1") {
+          estopActive = true;
+        }
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return { epochs, estopActive };
+}
+
+async function acquireExclusiveServerLock(lockPath: string): Promise<() => Promise<void>> {
+  const flags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  let fh: Awaited<ReturnType<typeof open>>;
+  try {
+    fh = await open(lockPath, flags, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
+    }
+    throw err;
+  }
+  try {
+    await fh.writeFile(Buffer.from(`${process.pid}\n`, "utf8"));
+    await fh.sync();
+  } catch (err) {
+    await fh.close().catch(() => undefined);
+    await unlink(lockPath).catch(() => undefined);
+    throw err;
+  }
+  return async () => {
+    await fh.close().catch(() => undefined);
+    await unlink(lockPath).catch(() => undefined);
+  };
 }
 
 export interface RestoreEncryptedBackupResult {
@@ -2097,11 +2209,35 @@ export async function restoreEncryptedBackup(
     const stageDir = await mkdtemp(join(dirname(realTarget), ".af-restore-stage-"));
     await chmod(stageDir, 0o700).catch(() => undefined);
     const realStageDir = await realpath(stageDir);
+    const liveHomeResolved = options.liveHomeDir ? resolve(options.liveHomeDir) : null;
+    if (liveHomeResolved) {
+      assertServerNotRunning(liveHomeResolved);
+    } else {
+      assertServerNotRunning(realTarget);
+    }
+    const lockBaseDir = liveHomeResolved ?? dirname(realTarget);
+    const lockPath = join(
+      lockBaseDir,
+      liveHomeResolved
+        ? DESK_SERVER_LOCK_FILENAME
+        : `.${basename(realTarget)}.${DESK_SERVER_LOCK_FILENAME}`,
+    );
+    const releaseLock = await acquireExclusiveServerLock(lockPath);
 
     let sqliteSanitization: SqliteRestoreSanitizationReport | undefined;
     try {
+      let mergedEstopActive = options.liveEstopActive === true;
+      const mergedEpochMap = new Map<string, number>(livePolicyEpochMap);
+      if (options.liveHomeDir) {
+        const liveState = readLiveHomeSafetyState(resolve(options.liveHomeDir));
+        if (liveState.estopActive) mergedEstopActive = true;
+        for (const [botId, ep] of liveState.epochs.entries()) {
+          mergedEpochMap.set(botId, Math.max(mergedEpochMap.get(botId) ?? 0, ep));
+        }
+      }
+
       const stageCreatedDirs: string[] = [];
-      let stagedDeskDbPath: string | null = null;
+      const stagedRootDbPaths: string[] = [];
       for (const entry of manifest.files) {
         const relDir = dirname(entry.relativePath);
         await ensureNoSymlinkAncestors(realStageDir, relDir, stageCreatedDirs);
@@ -2130,23 +2266,52 @@ export async function restoreEncryptedBackup(
         } finally {
           await outFh.close();
         }
-        if (entry.relativePath.toLowerCase() === DESK_SQLITE_FILENAME) {
-          stagedDeskDbPath = destPath;
+        if (ROOT_SQLITE_FILENAMES.has(entry.relativePath.toLowerCase())) {
+          stagedRootDbPaths.push(destPath);
         }
       }
       await writeReader.verifyEof();
 
-      if (stagedDeskDbPath) {
-        sqliteSanitization = await sanitizeAndVerifyRestoredDeskDb(
-          stagedDeskDbPath,
-          livePolicyEpochMap,
-          options.liveEstopActive === true,
+      for (const stagedDbPath of stagedRootDbPaths) {
+        const dbReport = await sanitizeAndVerifyRestoredDeskDb(
+          stagedDbPath,
+          mergedEpochMap,
+          mergedEstopActive,
         );
+        if (!sqliteSanitization) {
+          sqliteSanitization = dbReport;
+        } else {
+          sqliteSanitization = {
+            sanitizedDeskDb: true,
+            bumpedBotEpochs: { ...sqliteSanitization.bumpedBotEpochs, ...dbReport.bumpedBotEpochs },
+            bumpedRoomEpochs: {
+              ...sqliteSanitization.bumpedRoomEpochs,
+              ...dbReport.bumpedRoomEpochs,
+            },
+            voidedApprovals: sqliteSanitization.voidedApprovals + dbReport.voidedApprovals,
+            voidedTickets: sqliteSanitization.voidedTickets + dbReport.voidedTickets,
+            uncertainVaultUses: sqliteSanitization.uncertainVaultUses + dbReport.uncertainVaultUses,
+            pausedRoutines: sqliteSanitization.pausedRoutines + dbReport.pausedRoutines,
+            estoppedRuns: sqliteSanitization.estoppedRuns + dbReport.estoppedRuns,
+            uncertainRunSteps: sqliteSanitization.uncertainRunSteps + dbReport.uncertainRunSteps,
+            cancelledDelegations:
+              sqliteSanitization.cancelledDelegations + dbReport.cancelledDelegations,
+            estoppedRooms: sqliteSanitization.estoppedRooms + dbReport.estoppedRooms,
+            haltedRoomChains: sqliteSanitization.haltedRoomChains + dbReport.haltedRoomChains,
+            saturatedGuardLedgers:
+              sqliteSanitization.saturatedGuardLedgers + dbReport.saturatedGuardLedgers,
+          };
+        }
       }
 
       const recheckTarget = await readdir(realTarget);
       if (recheckTarget.length > 0) {
         throw new Error("Refusing to restore into non-empty target directory");
+      }
+      if (liveHomeResolved) {
+        assertServerNotRunning(liveHomeResolved);
+      } else {
+        assertServerNotRunning(realTarget);
       }
 
       const topEntries = await readdir(realStageDir);
@@ -2165,6 +2330,7 @@ export async function restoreEncryptedBackup(
         throw moveError;
       }
     } finally {
+      await releaseLock();
       await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     }
 

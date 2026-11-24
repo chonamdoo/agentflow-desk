@@ -108,7 +108,7 @@ export const ActionTicketSchema = z
     channel: ActionTicketChannelSchema,
     deviceBinding: z.string().min(1).max(256),
     exp: z.number().int().positive(),
-    nonce: z.string().min(16).max(128),
+    nonce: z.string().min(16).max(64),
     mac: z.string().regex(SHA256_HEX_RE),
   })
   .strict();
@@ -484,6 +484,7 @@ export class ActionTicketStore {
     signingKey: Buffer | string;
     nowSec?: () => number;
     db?: DatabaseSync;
+    skipSchemaInit?: boolean;
     maxTrackedApprovals?: number;
     maxTrackedBots?: number;
   }) {
@@ -507,7 +508,7 @@ export class ActionTicketStore {
       "maxTrackedBots",
     );
     this.db = options.db ?? null;
-    if (this.db) {
+    if (this.db && !options.skipSchemaInit) {
       initActionTicketSchema(this.db);
     }
   }

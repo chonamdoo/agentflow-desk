@@ -15,13 +15,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyPostRestoreSafetyState,
   BOT_RUNTIME_STATE_FILENAME,
+  CODEDEN_SQLITE_FILENAME,
   createEncryptedBackup,
+  DESK_SERVER_LOCK_FILENAME,
   DESK_SQLITE_FILENAME,
   ENCRYPTED_BACKUP_SCHEMA_ID,
   isAllowedBackupPath,
   isSafeEncryptedBackupRelPath,
   MIN_BACKUP_PASSPHRASE_LENGTH,
   restoreEncryptedBackup,
+  SERVER_LOCK_FILENAME,
 } from "../src/bots/backup/encrypted-backup";
 import {
   BOT_RECIPE_V2_SCHEMA_ID,
@@ -42,6 +45,7 @@ import {
   type PushPayload,
   parseMessengerCallbackData,
 } from "../src/bots/omnichannel/omnichannel-tickets";
+import { openDatabase } from "../src/db/client";
 
 type AssertExactKeys<T, Expected extends PropertyKey> =
   Exclude<keyof T, Expected> extends never
@@ -1889,6 +1893,134 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       expect(readFileSync(join(afLedgerDir, "ledger.txt"), "utf8")).toBe("AF_ONLY_LEDGER");
     } finally {
       srcDb.close();
+    }
+  });
+
+  it("backs up live codeden.db via online VACUUM INTO, enforces Unicode code-point passphrase length, acquires desk.server.lock, and sanitizes codeden.db + owner_install_approvals on restore", async () => {
+    const srcHome = makeTempDir("afdesk-codeden-src-");
+    const outDir = makeTempDir("afdesk-codeden-out-");
+    const restoreDir = makeTempDir("afdesk-codeden-restore-");
+    const codedenPath = join(srcHome, CODEDEN_SQLITE_FILENAME);
+    const liveDb = openDatabase(codedenPath);
+    try {
+      const nowMs = Date.UTC(2026, 10, 24, 16, 0, 0);
+      liveDb.client
+        .prepare(
+          `INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at)
+           VALUES (?, ?, ?, 'primary', 'Chief', ?, 1, 1, NULL, 2, 'active', ?, ?)`,
+        )
+        .run("bot_prod_1", "prod-chief", "Prod Chief", "a".repeat(64), nowMs, nowMs);
+      liveDb.client
+        .prepare(
+          `INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at)
+           VALUES ('apr_prod_1', 'bot_prod_1', 'run_1', 'act_1', 'send', 0, 0, ?, 2, 'approved', ?, ?)`,
+        )
+        .run("b".repeat(64), nowMs, nowMs + 60_000);
+      liveDb.client
+        .prepare(
+          `INSERT INTO p45_install_intents (intent_id, owner_id, format, importer_version, bundle_sha256, preview_sha256, loss_report_json, findings_json, has_blockers, state, expires_at, created_at, updated_at)
+           VALUES ('int_prod_1', 'owner_1', 'builtin', 1, ?, ?, '{}', '[]', 0, 'previewed', ?, ?, ?)`,
+        )
+        .run("c".repeat(64), "d".repeat(64), nowMs + 60_000, nowMs, nowMs);
+      liveDb.client
+        .prepare(
+          `INSERT INTO owner_install_approvals (approval_id, owner_id, intent_id, payload_sha256, policy_epoch, status, created_at, expires_at)
+           VALUES ('oia_prod_1', 'owner_1', 'int_prod_1', ?, 1, 'approved', ?, ?)`,
+        )
+        .run("c".repeat(64), nowMs, nowMs + 60_000);
+
+      expect(isAllowedBackupPath(CODEDEN_SQLITE_FILENAME, false)).toBe(true);
+
+      const elevenEmoji = "🔑".repeat(11);
+      expect(elevenEmoji.length).toBe(22);
+      expect([...elevenEmoji].length).toBe(11);
+      await expect(
+        createEncryptedBackup({
+          sourceDir: srcHome,
+          outputFilePath: join(outDir, "short-emoji.afbk"),
+          passphrase: elevenEmoji,
+        }),
+      ).rejects.toThrow(/at least 12 characters/);
+
+      const twelveEmoji = "🔑".repeat(12);
+      const bundlePath = join(outDir, "codeden-live.afbk");
+      const created = await createEncryptedBackup({
+        sourceDir: srcHome,
+        outputFilePath: bundlePath,
+        passphrase: twelveEmoji,
+      });
+      expect(created.manifest.files.map((f) => f.relativePath)).toContain(CODEDEN_SQLITE_FILENAME);
+
+      liveDb.client.prepare("UPDATE bots SET policy_epoch = 7 WHERE bot_id = 'bot_prod_1'").run();
+      liveDb.client
+        .prepare(
+          "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?)",
+        )
+        .run(nowMs + 500);
+
+      const serverJsonPath = join(srcHome, SERVER_LOCK_FILENAME);
+      writeFileSync(serverJsonPath, JSON.stringify({ pid: process.pid, port: 4310 }));
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bundlePath,
+          targetDir: restoreDir,
+          passphrase: twelveEmoji,
+          liveHomeDir: srcHome,
+        }),
+      ).rejects.toThrow(/server\.json present/i);
+      rmSync(serverJsonPath);
+
+      const lockPath = join(srcHome, DESK_SERVER_LOCK_FILENAME);
+      writeFileSync(lockPath, "held-by-server\n");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bundlePath,
+          targetDir: restoreDir,
+          passphrase: twelveEmoji,
+          liveHomeDir: srcHome,
+        }),
+      ).rejects.toThrow(/exclusive server lock/i);
+      rmSync(lockPath);
+
+      liveDb.close();
+      expect(existsSync(join(srcHome, DESK_SQLITE_FILENAME))).toBe(false);
+
+      const restored = await restoreEncryptedBackup({
+        bundleFilePath: bundlePath,
+        targetDir: restoreDir,
+        passphrase: twelveEmoji,
+        liveHomeDir: srcHome,
+      });
+      expect(existsSync(join(srcHome, DESK_SQLITE_FILENAME))).toBe(false);
+      expect(restored.sqliteSanitization?.sanitizedDeskDb).toBe(true);
+      expect(restored.sqliteSanitization?.bumpedBotEpochs.bot_prod_1).toBe(8);
+      expect(existsSync(lockPath)).toBe(false);
+
+      const restoredDb = new DatabaseSync(join(restoreDir, CODEDEN_SQLITE_FILENAME), {
+        readOnly: true,
+      });
+      try {
+        const botRow = restoredDb
+          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = 'bot_prod_1'")
+          .get() as { policy_epoch: number };
+        expect(botRow.policy_epoch).toBe(8);
+        const aprRow = restoredDb
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = 'apr_prod_1'")
+          .get() as { status: string };
+        expect(aprRow.status).toBe("void");
+        const oiaRow = restoredDb
+          .prepare("SELECT status FROM owner_install_approvals WHERE approval_id = 'oia_prod_1'")
+          .get() as { status: string };
+        expect(oiaRow.status).toBe("void");
+        const estopRow = restoredDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value: string };
+        expect(estopRow.value).toBe("1");
+      } finally {
+        restoredDb.close();
+      }
+    } finally {
+      liveDb.close();
     }
   });
 });

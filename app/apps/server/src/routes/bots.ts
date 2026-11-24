@@ -10,15 +10,26 @@ import {
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
-import { consumeApprovalRecord } from "../bots/core/bot-approvals-store";
+import { approveRequestRecord, consumeApprovalRecord } from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
-import { ActionTicketSchema } from "../bots/omnichannel/omnichannel-tickets";
+import { BotStoreError } from "../bots/core/bot-validation";
+import { type ActionRiskClass, ActionTicketSchema } from "../bots/omnichannel/omnichannel-tickets";
 import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { runInSavepointTx } from "../bots/runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
-import { ScenarioImporter } from "../bots/scenarios/scenario-importer";
+import {
+  approveOwnerInstallApproval,
+  consumeOwnerInstallApproval,
+  createOwnerInstallApproval,
+  ScenarioImporter,
+} from "../bots/scenarios/scenario-importer";
 import { ScenarioStore } from "../bots/scenarios/scenario-store";
 import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
+import {
+  type BotWorktreeManager,
+  BotWorktreeManagerError,
+} from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 
 export interface BotRouteActor {
@@ -30,6 +41,7 @@ export interface BotsRoutesDeps {
   readonly db?: DatabaseSync;
   readonly runDriver?: P45RunDriver;
   readonly botPlatform?: BotPlatformWiring;
+  readonly worktreeManager?: BotWorktreeManager;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
 
@@ -38,6 +50,55 @@ const PreviewInstallBodySchema = z.object({
   files: z.array(ImportBundleFileSchema).min(1),
   gitCommit: z.string().optional(),
 });
+
+const CreateInstallApprovalBodySchema = z.object({
+  intentId: z.string().trim().min(1).max(128),
+  payloadSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  approvalId: z.string().trim().min(1).max(128).optional(),
+  policyEpoch: z.number().int().min(1).optional(),
+  ttlMs: z.number().int().min(1_000).max(3_600_000).optional(),
+});
+
+class TicketDispatchRollbackError extends Error {
+  readonly status: 403 | 404 | 409;
+  readonly code: string;
+
+  constructor(status: 403 | 404 | 409, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function isTicketRiskCompatibleWithActionClass(
+  riskClass: ActionRiskClass | undefined,
+  actionClass: string,
+  reversible: number,
+  tainted: number,
+): boolean {
+  if (!riskClass) return false;
+  if (riskClass === actionClass) return true;
+  if (riskClass === "read") {
+    return (
+      actionClass === "read_local" ||
+      actionClass === "read_remote_verified" ||
+      actionClass === "read_remote"
+    );
+  }
+  if (riskClass === "reversible_l2") {
+    return (
+      reversible === 1 &&
+      tainted === 0 &&
+      (actionClass === "draft_local" || actionClass === "write_scoped")
+    );
+  }
+  if (riskClass === "signoff") return actionClass === "deliverable_signoff";
+  if (riskClass === "governance") {
+    return actionClass === "resume_run" || actionClass === "bot_contact";
+  }
+  if (riskClass === "af_delegate_tainted") return actionClass === "af_delegate";
+  return false;
+}
 
 const HandbackObservationSchema = z.object({
   url: z.string().trim().min(1).max(2048),
@@ -107,17 +168,35 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     }
   };
 
-  const buildImporter = (db: DatabaseSync): ScenarioImporter => {
+  const buildImporter = (
+    db: DatabaseSync,
+    explicitBindingId: string | null = null,
+  ): ScenarioImporter => {
     const scenarioStore = new ScenarioStore(db, { skipSchemaInit: true });
-    const botStore = new BotStore(db);
+    const botStore = new BotStore(db, { skipSchemaInit: true });
     return new ScenarioImporter({
       db,
       store: scenarioStore,
-      approvals: deps.botPlatform?.ports.approvals ?? {
+      approvals: {
         consume(req) {
+          if (req.botId.startsWith("install:")) {
+            return consumeOwnerInstallApproval(db, {
+              approvalId: req.approvalId,
+              ownerId: req.ownerId,
+              intentId: req.runId,
+              payloadSha256: req.payloadSha256,
+              policyEpoch: req.policyEpoch,
+              nowMs: req.nowMs,
+            });
+          }
+          if (deps.botPlatform?.ports.approvals) {
+            return deps.botPlatform.ports.approvals.consume(req);
+          }
           const res = consumeApprovalRecord(db, {
             approvalId: req.approvalId,
             botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
             payloadSha256: req.payloadSha256,
             policyEpoch: req.policyEpoch,
             nowMs: req.nowMs,
@@ -132,21 +211,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             throw new Error(`Scenario pack not found: ${req.packSha256}`);
           }
           const botId = `bot_${randomUUID().slice(0, 12)}`;
-          const existingBinding = db
-            .prepare("SELECT binding_id FROM provider_bindings ORDER BY binding_id ASC LIMIT 1")
-            .get() as { binding_id?: string } | undefined;
-          let bindingId = existingBinding?.binding_id;
-          if (!bindingId) {
-            bindingId = `bind_${botId}`;
-            botStore.upsertProviderBinding({
-              bindingId,
-              harness: "claude-code",
-              model: "claude-sonnet-4-6",
-              authMode: "host_cli_login",
-              vaultRef: null,
-              endpoint: null,
-            });
-          }
           const slugBase = packRec.pack.packId.slice(0, 24).replace(/[^a-z0-9-]/gi, "-");
           const uniqueSlug = `${slugBase}-${botId.slice(-6)}`.toLowerCase();
           const soulSha256 = createHash("sha256")
@@ -161,7 +225,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             soulSha256,
             autonomyLevel: 0,
             execTier: 1,
-            bindingId,
+            bindingId: explicitBindingId,
           });
           return { botId: created.bot.botId, replayed: false };
         },
@@ -221,11 +285,52 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       if (!deps.db) return c.json({ pages: [] });
       const botId = c.req.param("botId");
-      const pages = deps.db
+      const nowMs = Date.now();
+      const rows = deps.db
         .prepare(
-          "SELECT page_id AS pageId, bot_id AS botId, title, source_kind AS sourceKind, current_version AS currentVersion, approved_version AS approvedVersion, visibility, updated_at AS updatedAt FROM bot_pages WHERE bot_id = ? ORDER BY updated_at DESC LIMIT 50",
+          "SELECT page_id AS pageId, bot_id AS botId, owner_id AS ownerId, title, source_kind AS sourceKind, current_version AS currentVersion, approved_version AS approvedVersion, visibility, allowed_readers_json AS allowedReadersJson, expires_at AS expiresAt, revoked_at AS revokedAt, updated_at AS updatedAt FROM bot_pages WHERE bot_id = ? ORDER BY updated_at DESC LIMIT 50",
         )
-        .all(botId);
+        .all(botId) as unknown as Array<{
+        readonly pageId: string;
+        readonly botId: string;
+        readonly ownerId: string;
+        readonly title: string;
+        readonly sourceKind: string;
+        readonly currentVersion: number;
+        readonly approvedVersion: number | null;
+        readonly visibility: string;
+        readonly allowedReadersJson: string;
+        readonly expiresAt: number | null;
+        readonly revokedAt: number | null;
+        readonly updatedAt: number;
+      }>;
+      const pages = rows
+        .filter((row) => {
+          if (row.ownerId === actor.id) return true;
+          if (row.visibility === "private") return false;
+          if (row.revokedAt !== null) return false;
+          if (row.expiresAt !== null && row.expiresAt <= nowMs) return false;
+          if (row.visibility === "link") return true;
+          if (row.visibility === "people") {
+            try {
+              const readers = JSON.parse(row.allowedReadersJson) as unknown;
+              return Array.isArray(readers) && readers.includes(actor.id);
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        })
+        .map((row) => ({
+          pageId: row.pageId,
+          botId: row.botId,
+          title: row.title,
+          sourceKind: row.sourceKind,
+          currentVersion: row.currentVersion,
+          approvedVersion: row.approvedVersion,
+          visibility: row.visibility,
+          updatedAt: row.updatedAt,
+        }));
       return c.json({ pages });
     })
     .get("/:botId/worktrees", (c) => {
@@ -298,6 +403,85 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       });
       return c.json(preview);
     })
+    .post("/packs/install-approvals", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      if (isEstopActive(deps.db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Pack install approval blocked while estop is active",
+            },
+          },
+          409,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = CreateInstallApprovalBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_install_approval_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid install approval payload",
+            },
+          },
+          400,
+        );
+      }
+      const approval = createOwnerInstallApproval(deps.db, {
+        ownerId: actor.id,
+        intentId: parsed.data.intentId,
+        payloadSha256: parsed.data.payloadSha256,
+        approvalId: parsed.data.approvalId,
+        policyEpoch: parsed.data.policyEpoch,
+        ttlMs: parsed.data.ttlMs,
+        nowMs: Date.now(),
+      });
+      return c.json({ approval }, 201);
+    })
+    .post("/packs/install-approvals/:approvalId/approve", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      if (isEstopActive(deps.db)) {
+        return c.json(
+          {
+            error: {
+              code: "E_ESTOP",
+              message: "Pack install approval blocked while estop is active",
+            },
+          },
+          409,
+        );
+      }
+      const approvalId = c.req.param("approvalId");
+      const approved = approveOwnerInstallApproval(deps.db, {
+        approvalId,
+        ownerId: actor.id,
+        approvedBy: actor.id,
+        channel: "desktop",
+        nowMs: Date.now(),
+      });
+      if (!approved) {
+        return c.json(
+          {
+            error: {
+              code: "approval_not_approvable",
+              message: "Install approval not found, expired, or already processed",
+            },
+          },
+          409,
+        );
+      }
+      return c.json({ approved: true as const, approvalId });
+    })
     .post("/packs/commit", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
@@ -308,8 +492,13 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!rawBody || typeof rawBody !== "object") {
         return c.json({ error: { code: "invalid_request", message: "JSON body required" } }, 400);
       }
+      const { bindingId: rawBindingId, ...commitBody } = rawBody;
+      const explicitBindingId =
+        typeof rawBindingId === "string" && rawBindingId.trim().length > 0
+          ? rawBindingId.trim()
+          : null;
       const parsed = CommitInstallRequestSchema.safeParse({
-        ...rawBody,
+        ...commitBody,
         ownerId: actor.id,
       });
       if (!parsed.success) {
@@ -323,7 +512,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const importer = buildImporter(deps.db);
+      const importer = buildImporter(deps.db, explicitBindingId);
       const result = importer.commitInstall(parsed.data);
       if (result.status === "rejected") {
         const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
@@ -380,6 +569,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               const res = consumeApprovalRecord(db, {
                 approvalId: req.approvalId,
                 botId: req.botId,
+                runId: req.runId,
+                actionClass: req.actionClass,
                 payloadSha256: req.payloadSha256,
                 policyEpoch: req.policyEpoch,
                 nowMs: req.nowMs,
@@ -432,7 +623,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         scriptSha256: res.scriptSha256,
       });
     })
-    .post("/:botId/worktrees/:worktreeId/force-delete", (c) => {
+    .post("/:botId/worktrees/:worktreeId/force-delete", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) {
@@ -455,14 +646,39 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       try {
+        if (deps.worktreeManager) {
+          const outcome = await deps.worktreeManager.retireInspectionWorktree(
+            worktreeId,
+            "owner_force_delete",
+          );
+          if (!outcome.retired) {
+            return c.json(
+              {
+                error: {
+                  code: "worktree_quarantined",
+                  message: "Worktree cleanup blocked and quarantined",
+                },
+                inspection: outcome.inspection,
+              },
+              409,
+            );
+          }
+          return c.json({
+            retired: true as const,
+            worktreeId,
+            tombstone: outcome.tombstone,
+            inspection: outcome.inspection,
+          });
+        }
         if (existing.status !== "RELEASING") {
           store.transitionWorktreeStatus(worktreeId, [existing.status], "RELEASING");
         }
         const tombstone = store.retireWorktree(worktreeId, "owner_force_delete");
         return c.json({ retired: true as const, worktreeId, tombstone });
       } catch (err) {
-        if (err instanceof WorktreeStoreError) {
-          return c.json({ error: { code: err.code, message: err.message } }, 409);
+        if (err instanceof WorktreeStoreError || err instanceof BotWorktreeManagerError) {
+          const status = err.code === "E_WORKTREE_NOT_FOUND" ? 404 : 409;
+          return c.json({ error: { code: err.code, message: err.message } }, status);
         }
         throw err;
       }
@@ -551,12 +767,176 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
       }
 
-      const consumed = deps.botPlatform.ticketStore.consumeTicket(parsed.data.ticket, {
-        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
-        deviceBinding: actor.id,
-        paired: true,
-        biometricVerified: false,
-      });
+      const botPlatform = deps.botPlatform;
+      const ticket = parsed.data.ticket;
+      const channel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
+      const approvalBefore = botPlatform.ticketStore.getApproval(ticket.approvalId);
+      const hasTable = (db: DatabaseSync, tableName: string): boolean =>
+        Boolean(
+          db
+            .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .get(tableName),
+        );
+
+      const executeTicketDispatch = () => {
+        const consumed = botPlatform.ticketStore.consumeTicket(ticket, {
+          channel,
+          deviceBinding: actor.id,
+          paired: true,
+          biometricVerified: false,
+        });
+        if (!consumed.ok) {
+          return { consumed, domainEffect: null as string | null };
+        }
+        const approvalId = consumed.approvalId ?? ticket.approvalId;
+        const cardId = consumed.cardId ?? ticket.cardId;
+        const botId = consumed.botId ?? ticket.botId;
+        const nowMs = Date.now();
+        let domainEffect = "none";
+        if (deps.db) {
+          const db = deps.db;
+          const isEstopTicket =
+            approvalBefore?.riskClass === "estop_engage" || cardId.startsWith("estop:");
+          if (isEstopTicket) {
+            if (hasTable(db, "desk_flags")) {
+              db.prepare(
+                `INSERT INTO desk_flags (key, value, updated_at)
+                 VALUES ('estop', '1', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+              ).run(nowMs);
+            }
+            if (botPlatform.takeover.getState() !== "ESTOPPED") {
+              botPlatform.takeover.estop();
+            }
+            botPlatform.ticketStore.voidAllPending();
+            domainEffect = "estop_engaged";
+          } else if (consumed.action === "approve" || consumed.action === "signoff") {
+            if (hasTable(db, "bot_approvals")) {
+              const approvalRow = db
+                .prepare(
+                  `SELECT approval_id, bot_id, action_class, payload_sha256, policy_epoch, reversible, tainted
+                     FROM bot_approvals
+                    WHERE approval_id = ?`,
+                )
+                .get(approvalId) as
+                | {
+                    readonly approval_id: string;
+                    readonly bot_id: string;
+                    readonly action_class: string;
+                    readonly payload_sha256: string;
+                    readonly policy_epoch: number;
+                    readonly reversible: number;
+                    readonly tainted: number;
+                  }
+                | undefined;
+              if (approvalRow) {
+                if (
+                  approvalRow.bot_id !== botId ||
+                  approvalRow.payload_sha256 !== ticket.payloadSha256 ||
+                  approvalRow.policy_epoch !== ticket.policyEpoch ||
+                  !isTicketRiskCompatibleWithActionClass(
+                    approvalBefore?.riskClass,
+                    approvalRow.action_class,
+                    approvalRow.reversible,
+                    approvalRow.tainted,
+                  )
+                ) {
+                  throw new TicketDispatchRollbackError(
+                    403,
+                    "ticket_approval_mismatch",
+                    "ActionTicket binding does not match target bot_approvals record",
+                  );
+                }
+                let approvedRecord: ReturnType<typeof approveRequestRecord>;
+                try {
+                  approvedRecord = approveRequestRecord(db, approvalId, {
+                    approvedBy: actor.id,
+                    channel,
+                    paired: true,
+                    biometricVerified: false,
+                    nowMs,
+                  });
+                } catch (err) {
+                  if (err instanceof BotStoreError) {
+                    const status =
+                      err.code === "channel_requires_biometric" ||
+                      err.code === "channel_not_authorized_for_class" ||
+                      err.code === "unpaired_guest_sender" ||
+                      err.code === "E_CHANNEL_FORBIDDEN" ||
+                      err.code === "E_BIOMETRIC_REQUIRED"
+                        ? 403
+                        : 409;
+                    throw new TicketDispatchRollbackError(status, err.code, err.message);
+                  }
+                  throw err;
+                }
+                if (!approvedRecord) {
+                  throw new TicketDispatchRollbackError(
+                    409,
+                    "approval_not_approvable",
+                    "Approval could not be approved due to bot state, epoch, expiration, or estop",
+                  );
+                }
+                domainEffect = "approval_approved";
+              } else {
+                domainEffect = "approval_unchanged";
+              }
+            }
+          } else if (consumed.action === "deny" || consumed.action === "skip") {
+            if (hasTable(db, "bot_approvals")) {
+              const upd = db
+                .prepare(
+                  `UPDATE bot_approvals
+                      SET status = 'denied', approved_by = ?, channel = ?
+                    WHERE approval_id = ? AND bot_id = ? AND status = 'pending'`,
+                )
+                .run(actor.id, channel, approvalId, botId);
+              domainEffect = Number(upd.changes) === 1 ? "approval_denied" : "approval_unchanged";
+            }
+          } else if (consumed.action === "pause_routine" || consumed.action === "run_less_often") {
+            let pausedCount = 0;
+            if (hasTable(db, "trigger_routine_state")) {
+              const upd = db
+                .prepare("UPDATE trigger_routine_state SET state = 'paused' WHERE routine_id = ?")
+                .run(cardId);
+              pausedCount += Number(upd.changes);
+            }
+            if (hasTable(db, "bot_watch_cursors")) {
+              const specific = db
+                .prepare(
+                  `UPDATE bot_watch_cursors
+                      SET watch_disabled = 1, updated_at = ?
+                    WHERE bot_id = ? AND (routine_id = ? OR watch_id = ? OR needs_you_card_id = ?)`,
+                )
+                .run(nowMs, botId, cardId, cardId, cardId);
+              pausedCount += Number(specific.changes);
+            }
+            if (pausedCount === 0) {
+              throw new TicketDispatchRollbackError(
+                404,
+                "routine_not_found",
+                "Target routine or watch not found for pause ticket",
+              );
+            }
+            domainEffect = "routine_paused";
+          }
+        }
+        return { consumed, domainEffect };
+      };
+
+      let dispatchOutcome: ReturnType<typeof executeTicketDispatch>;
+      try {
+        dispatchOutcome = deps.db
+          ? runInSavepointTx(deps.db, executeTicketDispatch)
+          : executeTicketDispatch();
+      } catch (err) {
+        if (err instanceof TicketDispatchRollbackError) {
+          return c.json({ error: { code: err.code, message: err.message } }, err.status);
+        }
+        throw err;
+      }
+      const { consumed, domainEffect } = dispatchOutcome;
+
       if (!consumed.ok) {
         const status =
           consumed.code === "channel_tier_denied" ||
@@ -575,6 +955,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         cardId: consumed.cardId,
         approvalId: consumed.approvalId,
         action: consumed.action,
+        domainEffect,
       });
     })
     .post("/delegations/:delegationId/verify", async (c) => {

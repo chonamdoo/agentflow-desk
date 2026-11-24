@@ -320,6 +320,17 @@ export class WatchEvaluator {
 
   async evaluateTick(rawSpec: WatchSpec, nowMs: number): Promise<WatchEvaluationResult> {
     const spec = WatchSpecSchema.parse(rawSpec);
+    const existingCursor = this.outbox.getWatchCursor(spec.watchId);
+    if (existingCursor?.watchDisabled === true) {
+      return {
+        outcome: "quiet_skip",
+        watchId: spec.watchId,
+        tickResult: "quiet_skip",
+        itemCount: 0,
+        digestSha256: existingCursor.lastDigestSha256 ?? "0".repeat(64),
+        llmRunsTriggered: 0,
+      };
+    }
 
     let rawText: string;
     try {

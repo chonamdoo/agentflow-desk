@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
 import { inflateRawSync, inflateSync } from "node:zlib";
-import { CompiledPageBundleSchema, P45_DELIVERABLE_TYPES } from "@codeden/contracts/bots";
+import {
+  CompiledPageBundleSchema,
+  P45_DELIVERABLE_TYPES,
+  type P45DeliverableValidator,
+} from "@codeden/contracts/bots";
 import { z } from "zod";
-import { IcsCalendarValidator } from "../content/artifact-export";
+import {
+  composeDeliverableValidators,
+  createP45ContentDeliverableValidators,
+  IcsCalendarValidator,
+} from "../content/artifact-export";
 import { verifyCompiledPageBundle } from "../pages/sandboxed-page-compiler";
 
 export const DELIVERABLE_TYPES = P45_DELIVERABLE_TYPES;
@@ -2091,11 +2099,37 @@ export const botPageValidator: DeliverableValidator = {
   },
 };
 
+function adaptP45Validator(v: P45DeliverableValidator): DeliverableValidator {
+  return {
+    id: v.id,
+    version: v.version,
+    deliverableType: v.deliverableType,
+    validate(artifact: ValidatableArtifact): ValidatorResult {
+      const res = v.validate({
+        type: artifact.type,
+        artifactSha256: artifact.artifactSha256,
+        vaultRef: artifact.vaultRef,
+        bytes: artifact.bytes,
+        expectedStepId: artifact.expectedStepId,
+        vault: artifact.vault,
+        spec: artifact.spec,
+      });
+      return {
+        validatorId: v.id,
+        version: v.version,
+        pass: res.pass,
+        findings: res.findings,
+        metadata: res.metadata,
+      };
+    },
+  };
+}
+
 export class DeliverableValidatorRegistry {
   private readonly validators = new Map<DeliverableType, DeliverableValidator>();
 
   constructor(initial?: readonly DeliverableValidator[]) {
-    const defaults: readonly DeliverableValidator[] = initial ?? [
+    const baseDefaults: readonly DeliverableValidator[] = [
       csvValidator,
       pdfValidator,
       mediaValidator,
@@ -2110,6 +2144,14 @@ export class DeliverableValidatorRegistry {
       botPageValidator,
       calendarIcsValidator,
     ];
+    const defaults: readonly DeliverableValidator[] =
+      initial ??
+      (composeDeliverableValidators(
+        baseDefaults as readonly P45DeliverableValidator[],
+        createP45ContentDeliverableValidators().map(
+          adaptP45Validator,
+        ) as readonly P45DeliverableValidator[],
+      ) as readonly DeliverableValidator[]);
     for (const v of defaults) {
       this.validators.set(v.deliverableType, v);
     }

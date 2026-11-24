@@ -1,7 +1,7 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "6c5089df-7f09-4a33-ad79-1f72a6e2b8b0",
+  "id": "359b0147-702a-47da-9f82-ad3e7130d99c",
   "prevIds": [
     "403507ef-f40f-40f9-8b2b-79aa9d54484e"
   ],
@@ -312,6 +312,10 @@
     },
     {
       "name": "draft_fence_seen_threads",
+      "entityType": "tables"
+    },
+    {
+      "name": "owner_install_approvals",
       "entityType": "tables"
     },
     {
@@ -4702,7 +4706,7 @@
       "table": "bots",
       "name": "binding_id",
       "type": "text",
-      "notNull": true,
+      "notNull": false,
       "autoincrement": false,
       "default": null,
       "generated": null,
@@ -7859,6 +7863,126 @@
       "entityType": "columns"
     },
     {
+      "table": "owner_install_approvals",
+      "name": "approval_id",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "intent_id",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "payload_sha256",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "policy_epoch",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": "1",
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "created_at",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "expires_at",
+      "type": "integer",
+      "notNull": true,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "approved_at",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "consumed_at",
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "approved_by",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "channel",
+      "type": "text",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "entityType": "columns"
+    },
+    {
       "table": "p45_install_intents",
       "name": "intent_id",
       "type": "text",
@@ -9651,6 +9775,24 @@
       "entityType": "indexes"
     },
     {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_owner_status_idx",
+      "columns": [
+        {
+          "value": "owner_id",
+          "isExpression": false
+        },
+        {
+          "value": "status",
+          "isExpression": false
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "origin": "manual",
+      "entityType": "indexes"
+    },
+    {
       "table": "p45_scenario_packs",
       "name": "idx_p45_scenario_packs_builtin_ver",
       "columns": [
@@ -10313,6 +10455,21 @@
       "tableTo": "bot_runs",
       "columnsTo": [
         "run_id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "NO ACTION",
+      "nameExplicit": false,
+      "entityType": "fks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "fk_owner_install_approvals_intent_id_p45_install_intents_intent_id_fk",
+      "columns": [
+        "intent_id"
+      ],
+      "tableTo": "p45_install_intents",
+      "columnsTo": [
+        "intent_id"
       ],
       "onUpdate": "NO ACTION",
       "onDelete": "NO ACTION",
@@ -11131,6 +11288,15 @@
       "entityType": "pks"
     },
     {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_pk",
+      "columns": [
+        "approval_id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
       "table": "p45_install_intents",
       "name": "p45_install_intents_pk",
       "columns": [
@@ -11418,7 +11584,7 @@
     {
       "table": "bot_approvals",
       "name": "bot_approvals_action_class_chk",
-      "value": "\"action_class\" IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate')",
+      "value": "\"action_class\" IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate','deliverable_signoff','resume_run')",
       "entityType": "checks"
     },
     {
@@ -11947,6 +12113,48 @@
       "table": "draft_fence_grants",
       "name": "draft_fence_grants_kind_chk",
       "value": "\"kind\" IN ('email','calendar')",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_id_chk",
+      "value": "length(trim(\"approval_id\")) > 0",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_owner_chk",
+      "value": "length(trim(\"owner_id\")) > 0",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_payload_sha_chk",
+      "value": "length(\"payload_sha256\") = 64 AND \"payload_sha256\" NOT GLOB '*[^0-9a-f]*'",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_epoch_chk",
+      "value": "\"policy_epoch\" >= 1",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_status_chk",
+      "value": "\"status\" IN ('pending','approved','denied','consumed','expired','void')",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_exp_chk",
+      "value": "\"expires_at\" > \"created_at\"",
+      "entityType": "checks"
+    },
+    {
+      "table": "owner_install_approvals",
+      "name": "owner_install_approvals_consumed_chk",
+      "value": "(\"status\" = 'consumed') = (\"consumed_at\" IS NOT NULL)",
       "entityType": "checks"
     },
     {

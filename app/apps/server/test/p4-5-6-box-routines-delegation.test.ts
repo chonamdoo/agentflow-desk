@@ -8,6 +8,7 @@ import {
   AfDelegationManager,
   type AfFreshStatusRead,
   type ControlBridgePort,
+  computeAfRunArtifactSha256,
   computeAfRunCompositeSha256,
   computeApprovalPayloadSha256,
   computeDelegationRequestId,
@@ -1930,8 +1931,19 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         expect(verified.receipt.repoId).toBe("repo-app");
         expect(verified.receipt.headCommitSha).toBe("4".repeat(40));
         expect(verified.receipt.scopeExecOutputSha256).toBe("6".repeat(64));
+        const expectedArtifactSha = computeAfRunArtifactSha256({
+          stepId: "step-4",
+          afRunId: "af-run-2",
+          repoId: "repo-app",
+          headCommitSha: "4".repeat(40),
+          runDoneEventSha256: "5".repeat(64),
+          tamperVerdictSha256: "b".repeat(64),
+          scopeExecOutputSha256: "6".repeat(64),
+          compositeArtifactSha256: expectedComposite,
+        });
         expect(verified.receipt.compositeArtifactSha256).toBe(expectedComposite);
-        expect(verified.receipt.artifactSha256).toBe(expectedComposite);
+        expect(verified.receipt.artifactSha256).toBe(expectedArtifactSha);
+        expect(verified.receipt.artifactSha256).not.toBe(expectedComposite);
         expect(toAfRunValidatorPayload(verified.receipt)).toEqual({
           stepId: "step-4",
           afRunId: "af-run-2",

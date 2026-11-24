@@ -74,6 +74,7 @@ export interface BotsPageProps {
   readonly initialWalkthrough?: WalkthroughGraph | null;
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
+  readonly onHumanSteer?: (sessionId: string, message: string) => void;
 }
 
 export function BotsPage({
@@ -85,6 +86,7 @@ export function BotsPage({
   initialWalkthrough = null,
   initialInstallPreview = null,
   onTicketDispatched,
+  onHumanSteer,
 }: BotsPageProps = {}) {
   const [bots, setBots] = useState<BotRosterItem[]>(initialBots);
   const [status, setStatus] = useState<BotsStatusPayload | null>(null);
@@ -163,6 +165,35 @@ export function BotsPage({
     setDispatchError(`Signed action ticket required for "${ticket.action}"`);
   };
 
+  const handleHumanSteer = (message: string) => {
+    const sessionId = initialWorktree?.activeCodingSessionId;
+    const trimmed = message.trim();
+    if (!sessionId || !trimmed) return;
+    setDispatchError(null);
+    void fetch(`${serverOrigin}/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        input: { text: trimmed },
+        whenBusy: "steer",
+      }),
+    })
+      .then(async (res) => {
+        if (res.ok) {
+          onHumanSteer?.(sessionId, trimmed);
+          return;
+        }
+        const err = (await res.json().catch(() => null)) as {
+          error?: { message?: string };
+        } | null;
+        setDispatchError(err?.error?.message ?? `Steer failed (${res.status})`);
+      })
+      .catch(() => {
+        setDispatchError("Failed to reach Desk server");
+      });
+  };
+
   return (
     <div className="flex h-full flex-col gap-4 overflow-y-auto p-4">
       {status ? (
@@ -187,7 +218,9 @@ export function BotsPage({
       />
       {initialLibrary.length > 0 ? <BotLibraryPanel entries={initialLibrary} /> : null}
       {activeBundle ? <BotPagesViewer bundle={activeBundle} /> : null}
-      {initialWorktree ? <WorktreeCockpitPanel snapshot={initialWorktree} /> : null}
+      {initialWorktree ? (
+        <WorktreeCockpitPanel snapshot={initialWorktree} onHumanSteer={handleHumanSteer} />
+      ) : null}
       {initialWalkthrough ? (
         <WalkthroughSvgGraph
           graph={initialWalkthrough}

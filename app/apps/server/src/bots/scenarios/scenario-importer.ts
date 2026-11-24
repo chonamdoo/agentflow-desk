@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type CommitInstallRequest,
@@ -360,6 +361,178 @@ function allocateFreeSlotName(
   return candidate;
 }
 
+export interface OwnerInstallApprovalRecord {
+  readonly approvalId: string;
+  readonly ownerId: string;
+  readonly intentId: string;
+  readonly payloadSha256: string;
+  readonly policyEpoch: number;
+  readonly status: "pending" | "approved" | "denied" | "consumed" | "expired" | "void";
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly approvedAt: number | null;
+  readonly consumedAt: number | null;
+  readonly approvedBy: string | null;
+  readonly channel: string | null;
+}
+
+export function ensureOwnerInstallApprovalsSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS owner_install_approvals (
+      approval_id TEXT PRIMARY KEY CHECK (length(trim(approval_id)) > 0),
+      owner_id TEXT NOT NULL CHECK (length(trim(owner_id)) > 0),
+      intent_id TEXT NOT NULL REFERENCES p45_install_intents(intent_id),
+      payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+      policy_epoch INTEGER NOT NULL DEFAULT 1 CHECK (policy_epoch >= 1),
+      status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+      approved_at INTEGER,
+      consumed_at INTEGER,
+      approved_by TEXT,
+      channel TEXT,
+      CHECK ((status = 'consumed') = (consumed_at IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS owner_install_approvals_owner_status_idx
+      ON owner_install_approvals (owner_id, status);
+  `);
+}
+
+function hasOwnerInstallApprovalsTable(db: DatabaseSync): boolean {
+  return Boolean(
+    db
+      .prepare(
+        "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'owner_install_approvals'",
+      )
+      .get(),
+  );
+}
+
+export function createOwnerInstallApproval(
+  db: DatabaseSync,
+  input: {
+    readonly approvalId?: string;
+    readonly ownerId: string;
+    readonly intentId: string;
+    readonly payloadSha256: string;
+    readonly policyEpoch?: number;
+    readonly ttlMs?: number;
+    readonly nowMs: number;
+  },
+): OwnerInstallApprovalRecord {
+  const approvalId =
+    input.approvalId && input.approvalId.trim().length > 0
+      ? input.approvalId.trim()
+      : `oia_${randomUUID().replace(/-/g, "")}`;
+  const ttlMs = Math.max(1_000, input.ttlMs ?? 300_000);
+  const policyEpoch = input.policyEpoch ?? 1;
+  const expiresAt = input.nowMs + ttlMs;
+  return runInP45SavepointTx(db, () => {
+    if (!hasOwnerInstallApprovalsTable(db)) {
+      ensureOwnerInstallApprovalsSchema(db);
+    }
+    db.prepare(
+      `INSERT INTO owner_install_approvals (
+        approval_id, owner_id, intent_id, payload_sha256, policy_epoch, status,
+        created_at, expires_at, approved_at, consumed_at, approved_by, channel
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL, NULL)`,
+    ).run(
+      approvalId,
+      input.ownerId,
+      input.intentId,
+      input.payloadSha256,
+      policyEpoch,
+      input.nowMs,
+      expiresAt,
+    );
+    return {
+      approvalId,
+      ownerId: input.ownerId,
+      intentId: input.intentId,
+      payloadSha256: input.payloadSha256,
+      policyEpoch,
+      status: "pending",
+      createdAt: input.nowMs,
+      expiresAt,
+      approvedAt: null,
+      consumedAt: null,
+      approvedBy: null,
+      channel: null,
+    };
+  });
+}
+
+export function approveOwnerInstallApproval(
+  db: DatabaseSync,
+  input: {
+    readonly approvalId: string;
+    readonly ownerId: string;
+    readonly approvedBy: string;
+    readonly channel: "desktop";
+    readonly nowMs: number;
+  },
+): boolean {
+  return runInP45SavepointTx(db, () => {
+    if (!hasOwnerInstallApprovalsTable(db)) return false;
+    const res = db
+      .prepare(
+        `UPDATE owner_install_approvals
+            SET status = 'approved', approved_at = ?, approved_by = ?, channel = ?
+          WHERE approval_id = ? AND owner_id = ? AND status = 'pending' AND expires_at > ?`,
+      )
+      .run(
+        input.nowMs,
+        input.approvedBy,
+        input.channel,
+        input.approvalId,
+        input.ownerId,
+        input.nowMs,
+      );
+    return Number(res.changes) === 1;
+  });
+}
+
+export function consumeOwnerInstallApproval(
+  db: DatabaseSync,
+  input: {
+    readonly approvalId: string;
+    readonly ownerId: string;
+    readonly intentId: string;
+    readonly payloadSha256: string;
+    readonly policyEpoch: number;
+    readonly nowMs: number;
+  },
+): { readonly ok: true } | { readonly ok: false; readonly code: string } {
+  return runInP45SavepointTx(db, () => {
+    if (!hasOwnerInstallApprovalsTable(db)) {
+      return { ok: false, code: "owner_install_approvals_missing" };
+    }
+    const upd = db
+      .prepare(
+        `UPDATE owner_install_approvals
+            SET status = 'consumed', consumed_at = ?
+          WHERE approval_id = ?
+            AND owner_id = ?
+            AND intent_id = ?
+            AND payload_sha256 = ?
+            AND policy_epoch = ?
+            AND status = 'approved'
+            AND consumed_at IS NULL
+            AND expires_at > ?`,
+      )
+      .run(
+        input.nowMs,
+        input.approvalId,
+        input.ownerId,
+        input.intentId,
+        input.payloadSha256,
+        input.policyEpoch,
+        input.nowMs,
+      );
+    return Number(upd.changes) === 1 ? { ok: true } : { ok: false, code: "E_APPROVAL_REJECTED" };
+  });
+}
+
 export interface ScenarioImporterOptions {
   readonly db: DatabaseSync;
   readonly store: ScenarioStore;
@@ -610,18 +783,40 @@ export class ScenarioImporter {
       }
 
       if (!hasVitestFault(this, "disableInstallApproval")) {
-        const approvalRes = this.approvals.consume({
-          approvalId: input.approvalId,
-          ownerId,
-          botId: `install:${intent.intentId}`,
-          runId: intent.intentId,
-          actionClass: "write_scoped",
-          payloadSha256: intent.previewSha256,
-          policyEpoch: input.policyEpoch,
-          nowMs,
-        });
-        if (!approvalRes.ok) {
-          return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+        let approvalConsumed = false;
+        if (hasOwnerInstallApprovalsTable(this.db)) {
+          const ownerRow = this.db
+            .prepare("SELECT 1 AS hit FROM owner_install_approvals WHERE approval_id = ?")
+            .get(input.approvalId);
+          if (ownerRow) {
+            const ownerRes = consumeOwnerInstallApproval(this.db, {
+              approvalId: input.approvalId,
+              ownerId,
+              intentId: intent.intentId,
+              payloadSha256: intent.previewSha256,
+              policyEpoch: input.policyEpoch,
+              nowMs,
+            });
+            if (!ownerRes.ok) {
+              return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+            }
+            approvalConsumed = true;
+          }
+        }
+        if (!approvalConsumed) {
+          const approvalRes = this.approvals.consume({
+            approvalId: input.approvalId,
+            ownerId,
+            botId: `install:${intent.intentId}`,
+            runId: intent.intentId,
+            actionClass: "write_scoped",
+            payloadSha256: intent.previewSha256,
+            policyEpoch: input.policyEpoch,
+            nowMs,
+          });
+          if (!approvalRes.ok) {
+            return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+          }
         }
       }
 

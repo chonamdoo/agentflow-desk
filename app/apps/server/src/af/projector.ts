@@ -7,9 +7,9 @@ import {
   SnapshotValidationError,
 } from "./projection-db";
 
+const MAX_WATCH_CURSOR_LEN = 65_536;
 const WATCH_CURSOR_LINE_RE =
-  /^(?:[^\n]*—\s+resume\s+with\s+)?--cursor\s+(v1:\d+:\d+(?:;[^\s]{1,4000})?)\s*$/gm;
-const MAX_WATCH_CURSOR_LEN = 4096;
+  /^(?:[^\n]*—\s+resume\s+with\s+)?--cursor\s+(v1:\d+:\d+(?:;[^\s]{1,65536})?)\s*$/gm;
 
 function parseJsonWatchLine(line: string): Record<string, unknown> | null {
   const trimmed = line.trim();
@@ -25,7 +25,7 @@ function parseJsonWatchLine(line: string): Record<string, unknown> | null {
 }
 
 function extractWatchSeq(record: Record<string, unknown>): number | null {
-  const raw = record.global_seq ?? record.seq;
+  const raw = record.watch_seq ?? record.global_seq ?? record.seq;
   if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) return raw;
   return null;
 }
@@ -811,7 +811,13 @@ export class Projector {
       const madeCursorProgress =
         validJsonLinesReceived >= 1 && (cursorAdvanced || seqAdvanced || legacyLineProgress);
 
-      if (isExitOne && healthyWindowReached) {
+      const idleHealthyExitOne =
+        healthyWindowReached &&
+        prevCursor === null &&
+        resumedCursor === null &&
+        validJsonLinesReceived === 0;
+
+      if (isExitOne && healthyWindowReached && (madeCursorProgress || idleHealthyExitOne)) {
         this.watchFastPages = 0;
         this.exitOneRestarts += 1;
         this.resetWatchHealth(epoch);

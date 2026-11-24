@@ -26,6 +26,7 @@ import {
   Sha256HexSchema,
 } from "@codeden/contracts/bots";
 import {
+  type ApprovalActionClass,
   approveRequestRecord,
   type ConsumeApprovalResult,
   type CreateApprovalInput,
@@ -88,6 +89,7 @@ export interface BotStoreOptions {
   readonly specialistHardCap?: number;
   readonly ephemeralMaxConcurrent?: number;
   readonly allowedEndpointHosts?: readonly string[];
+  readonly skipSchemaInit?: boolean;
   readonly now?: () => number;
 }
 
@@ -100,7 +102,7 @@ export interface CreateBotInput {
   readonly soulSha256: string;
   readonly autonomyLevel?: AutonomyLevel;
   readonly execTier?: ExecTier;
-  readonly bindingId: string;
+  readonly bindingId?: string | null;
   readonly parentBotId?: string | null;
   readonly expiresAt?: number | null;
   readonly capabilities?: readonly CapabilityInput[];
@@ -168,7 +170,22 @@ export class BotStore {
       options.ephemeralMaxConcurrent ?? DEFAULT_EPHEMERAL_MAX_CONCURRENT;
     this.allowedEndpointHosts = options.allowedEndpointHosts ?? [];
     this.now = options.now ?? (() => Date.now());
-    initBotCoreSchema(this.db, this.now());
+    if (!options.skipSchemaInit) {
+      const hasBotsTable = Boolean(
+        this.db
+          .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bots'")
+          .get(),
+      );
+      if (!hasBotsTable) {
+        initBotCoreSchema(this.db, this.now());
+      } else {
+        this.db.exec("PRAGMA foreign_keys = ON;");
+        this.db.exec("PRAGMA busy_timeout = 5000;");
+      }
+    } else {
+      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+    }
   }
 
   close(): void {
@@ -328,14 +345,14 @@ export class BotStore {
 
     return runInImmediateTx(this.db, () => {
       const warnings: CreateBotWarning[] = [];
-      const binding = this.db
-        .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
-        .get(input.bindingId);
-      if (!binding) {
-        throw new BotStoreError(
-          "binding_not_found",
-          `Provider binding '${input.bindingId}' not found`,
-        );
+      const bindingId = input.bindingId ?? null;
+      if (bindingId !== null) {
+        const binding = this.db
+          .prepare("SELECT binding_id FROM provider_bindings WHERE binding_id = ?")
+          .get(bindingId);
+        if (!binding) {
+          throw new BotStoreError("binding_not_found", `Provider binding '${bindingId}' not found`);
+        }
       }
 
       if (kind === "specialist") {
@@ -396,7 +413,7 @@ export class BotStore {
             soulSha256,
             autonomyLevel,
             execTier,
-            input.bindingId,
+            bindingId,
             initialState,
             parentBotId,
             expiresAt,
@@ -757,6 +774,8 @@ export class BotStore {
   consumeApproval(input: {
     readonly approvalId: string;
     readonly botId: string;
+    readonly runId: string;
+    readonly actionClass: ApprovalActionClass | string;
     readonly payloadSha256: string;
     readonly policyEpoch: number;
   }): ConsumeApprovalResult {

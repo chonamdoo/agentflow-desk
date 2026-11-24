@@ -84,7 +84,7 @@ CREATE TABLE `bot_approvals` (
 	`approved_by` text,
 	`channel` text,
 	CONSTRAINT `fk_bot_approvals_bot_id_bots_bot_id_fk` FOREIGN KEY (`bot_id`) REFERENCES `bots`(`bot_id`),
-	CONSTRAINT "bot_approvals_action_class_chk" CHECK("action_class" IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate')),
+	CONSTRAINT "bot_approvals_action_class_chk" CHECK("action_class" IN ('read_local','read_remote_verified','read_remote','draft_local','write_scoped','write_external','send','financial','destructive','bot_contact','credential_fill','af_delegate','deliverable_signoff','resume_run')),
 	CONSTRAINT "bot_approvals_rev_chk" CHECK("reversible" IN (0, 1)),
 	CONSTRAINT "bot_approvals_tainted_chk" CHECK("tainted" IN (0, 1)),
 	CONSTRAINT "bot_approvals_payload_sha_chk" CHECK(length("payload_sha256") = 64 AND "payload_sha256" NOT GLOB '*[^0-9a-f]*'),
@@ -264,7 +264,7 @@ CREATE TABLE `bots` (
 	`soul_sha256` text NOT NULL,
 	`autonomy_level` integer DEFAULT 0 NOT NULL,
 	`exec_tier` integer DEFAULT 1 NOT NULL,
-	`binding_id` text NOT NULL,
+	`binding_id` text,
 	`policy_epoch` integer DEFAULT 1 NOT NULL,
 	`state` text DEFAULT 'active' NOT NULL,
 	`parent_bot_id` text,
@@ -775,6 +775,29 @@ CREATE TABLE `draft_fence_seen_threads` (
 	CONSTRAINT `fk_draft_fence_seen_threads_run_id_bot_runs_run_id_fk` FOREIGN KEY (`run_id`) REFERENCES `bot_runs`(`run_id`)
 );
 --> statement-breakpoint
+CREATE TABLE `owner_install_approvals` (
+	`approval_id` text PRIMARY KEY,
+	`owner_id` text NOT NULL,
+	`intent_id` text NOT NULL,
+	`payload_sha256` text NOT NULL,
+	`policy_epoch` integer DEFAULT 1 NOT NULL,
+	`status` text NOT NULL,
+	`created_at` integer NOT NULL,
+	`expires_at` integer NOT NULL,
+	`approved_at` integer,
+	`consumed_at` integer,
+	`approved_by` text,
+	`channel` text,
+	CONSTRAINT `fk_owner_install_approvals_intent_id_p45_install_intents_intent_id_fk` FOREIGN KEY (`intent_id`) REFERENCES `p45_install_intents`(`intent_id`),
+	CONSTRAINT "owner_install_approvals_id_chk" CHECK(length(trim("approval_id")) > 0),
+	CONSTRAINT "owner_install_approvals_owner_chk" CHECK(length(trim("owner_id")) > 0),
+	CONSTRAINT "owner_install_approvals_payload_sha_chk" CHECK(length("payload_sha256") = 64 AND "payload_sha256" NOT GLOB '*[^0-9a-f]*'),
+	CONSTRAINT "owner_install_approvals_epoch_chk" CHECK("policy_epoch" >= 1),
+	CONSTRAINT "owner_install_approvals_status_chk" CHECK("status" IN ('pending','approved','denied','consumed','expired','void')),
+	CONSTRAINT "owner_install_approvals_exp_chk" CHECK("expires_at" > "created_at"),
+	CONSTRAINT "owner_install_approvals_consumed_chk" CHECK(("status" = 'consumed') = ("consumed_at" IS NOT NULL))
+);
+--> statement-breakpoint
 CREATE TABLE `p45_install_intents` (
 	`intent_id` text PRIMARY KEY,
 	`owner_id` text NOT NULL,
@@ -891,6 +914,7 @@ CREATE INDEX `bot_external_effects_bot_state_idx` ON `bot_external_effects` (`bo
 CREATE INDEX `bot_external_effects_run_idx` ON `bot_external_effects` (`run_id`,`slot_index`);--> statement-breakpoint
 CREATE INDEX `idx_bot_pages_bot_updated` ON `bot_pages` (`bot_id`,`updated_at`);--> statement-breakpoint
 CREATE INDEX `draft_fence_drafts_run_idx` ON `draft_fence_drafts` (`run_id`);--> statement-breakpoint
+CREATE INDEX `owner_install_approvals_owner_status_idx` ON `owner_install_approvals` (`owner_id`,`status`);--> statement-breakpoint
 CREATE UNIQUE INDEX `idx_p45_scenario_packs_builtin_ver` ON `p45_scenario_packs` (`pack_id`,`pack_version`) WHERE "p45_scenario_packs"."origin" = 'builtin';--> statement-breakpoint
 CREATE TRIGGER IF NOT EXISTS `trg_retired_worktree_slugs_no_update`
 BEFORE UPDATE ON `retired_worktree_slugs`

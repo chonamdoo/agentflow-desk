@@ -209,6 +209,8 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
       const consumed = store.consumeApproval({
         approvalId: apr.approvalId,
         botId: bot.botId,
+        runId: "r_sp",
+        actionClass: "send",
         payloadSha256: PAYLOAD_HASH_A,
         policyEpoch: bot.policyEpoch,
       });

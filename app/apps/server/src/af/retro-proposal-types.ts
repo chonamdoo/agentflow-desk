@@ -61,6 +61,7 @@ export const AfRetroRunSummarySchema = z.object({
   run: z.string().trim().min(1).max(128),
   composition: z.string().trim().min(1).max(256).nullable().optional(),
   model_observed: z.string().trim().min(1).max(128).nullable().optional(),
+  models_observed: z.array(z.string().trim().min(1).max(128)).optional(),
   status: z.enum(["done", "aborted", "active"]),
   verify_total: NonNegIntSchema,
   verify_failed: NonNegIntSchema,
@@ -79,6 +80,43 @@ export const AfRetroRunSummarySchema = z.object({
   duplicate_skill_reads: NonNegIntSchema,
   budget_over_renders: NonNegIntSchema,
 });
+
+export const AfRetroComparabilitySchema = z.object({
+  status: z.enum(["withheld", "comparable"]),
+  causal_claim: z.string().trim().min(1).max(64).optional(),
+  reason: z.string().trim().min(1).max(128).optional(),
+});
+
+export type AfRetroComparability = z.infer<typeof AfRetroComparabilitySchema>;
+
+export const AfRetroCohortEnvironmentSchema = z.object({
+  host: z.string().max(128).optional(),
+  provider: z.string().max(128).optional(),
+  models_observed: z.array(z.string().trim().min(1).max(128)).optional(),
+  exec_args_digest: z.string().max(128).nullable().optional(),
+  base_sha: z.string().max(128).optional(),
+  af_build: z.string().max(128).optional(),
+});
+
+export const AfRetroCohortSchema = z.object({
+  treatment_digest: z.string().trim().min(1).max(256),
+  environment: AfRetroCohortEnvironmentSchema.optional(),
+  runs_started: NonNegIntSchema,
+  done: NonNegIntSchema,
+  aborted: NonNegIntSchema,
+  active: NonNegIntSchema,
+});
+
+export type AfRetroCohort = z.infer<typeof AfRetroCohortSchema>;
+
+export const AfRetroObservationsSchema = z.object({
+  confirmed_started_runs: NonNegIntSchema,
+  unreadable_runs: NonNegIntSchema.optional(),
+  comparability: AfRetroComparabilitySchema,
+  cohorts: z.array(AfRetroCohortSchema),
+});
+
+export type AfRetroObservations = z.infer<typeof AfRetroObservationsSchema>;
 
 export const AfRetroReportSchema = z
   .object({
@@ -146,6 +184,7 @@ export const AfRetroReportSchema = z
         }),
       ),
     }),
+    observations: AfRetroObservationsSchema.optional(),
     runs: z.array(AfRetroRunSummarySchema),
     recommendations: z.array(AfRetroRecommendationSchema),
   })
@@ -335,6 +374,9 @@ export interface SubtractLxSkillProposal {
   readonly severity: "low";
   readonly category: string;
   readonly lessonId: string;
+  readonly triggerCondition: string;
+  readonly summarySentence: string;
+  readonly removeWhen: string;
   readonly attachedAtModel: string;
   readonly currentModelObserved: string;
   readonly sustainedDoneRuns: number;
@@ -358,6 +400,14 @@ export type RetroInboxProposal =
   | LxExperienceDraftProposal
   | SubtractLxSkillProposal;
 
+export interface RetroObservationsSummary {
+  readonly confirmedStartedRuns: number;
+  readonly unreadableRuns: number;
+  readonly cohortCount: number;
+  readonly comparabilityStatus: "withheld" | "comparable";
+  readonly comparabilityReason: string | null;
+}
+
 export interface RetroProposalProjection {
   readonly format: "af-retro-proposals/1";
   readonly projectId: string;
@@ -367,6 +417,7 @@ export interface RetroProposalProjection {
   readonly runsAnalyzed: number;
   readonly modelObserved: string | null;
   readonly metricsSummary: RetroMetricsSummary;
+  readonly observationsSummary: RetroObservationsSummary | null;
   readonly judgmentHeld: boolean;
   readonly holdReasons: readonly string[];
   readonly maxAllowedStage: "proposed";

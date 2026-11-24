@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,6 +19,7 @@ import {
   sha256Hex,
   verifyCompiledPageBundle,
 } from "../../src/bots/pages/sandboxed-page-compiler";
+import { openDatabase } from "../../src/db/client";
 
 const tempDirs: string[] = [];
 
@@ -373,35 +374,52 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
       CREATE TABLE bot_deliverables (
         deliverable_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        state TEXT NOT NULL,
-        artifact_sha256 TEXT,
-        vault_path TEXT,
-        byte_length INTEGER,
+        type TEXT NOT NULL,
+        receipt_state TEXT NOT NULL,
+        artifact_sha256 TEXT NOT NULL,
+        vault_ref TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sealed_at INTEGER
+      );
+      CREATE TABLE workflow_runs (
+        workflow_run_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        definition_sha256 TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE TABLE bot_workflows (
-        workflow_id TEXT PRIMARY KEY,
+      CREATE TABLE bot_playbooks (
+        playbook_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
-        title TEXT NOT NULL,
+        name TEXT NOT NULL,
         status TEXT NOT NULL,
-        definition_sha256 TEXT,
+        playbook_sha256 TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
     db.prepare(
-      "INSERT INTO bot_deliverables VALUES ('deliv-1', 'bot-cafe', 'POS CSV', 'SEALED', ?, ?, ?, 3100)",
-    ).run(deliverableHash, deliverableFile, 18);
+      "INSERT INTO bot_deliverables VALUES ('deliv-1', 'bot-cafe', 'csv', 'SEALED', ?, ?, 18, 3100)",
+    ).run(deliverableHash, deliverableFile);
     db.prepare(
-      "INSERT INTO bot_workflows VALUES ('wf-1', 'bot-cafe', 'Daily Rollup', 'owner_approved', ?, 3200)",
+      "INSERT INTO bot_deliverables VALUES ('deliv-signed', 'bot-cafe', 'csv', 'SIGNED_OFF', ?, ?, 18, NULL)",
+    ).run(deliverableHash, deliverableFile);
+    db.prepare(
+      "INSERT INTO workflow_runs VALUES ('wfrun-1', 'daily-rollup', 'bot-cafe', 'SUCCEEDED', ?, 3200)",
     ).run("f".repeat(64));
+    db.prepare(
+      "INSERT INTO bot_playbooks VALUES ('pb-1', 'bot-cafe', 'Daily Close Playbook', 'owner_approved', ?, 3300)",
+    ).run("e".repeat(64));
 
     const index = new BotLibraryIndex(db, home);
     const initial = index.query({ botId: "bot-cafe" });
-    expect(initial).toHaveLength(3);
+    expect(initial).toHaveLength(5);
     expect(initial.find((e) => e.id === "page-lib-1")?.integrity).toBe("DRAFT");
     expect(initial.find((e) => e.id === "deliv-1")?.integrity).toBe("SEALED");
-    expect(initial.find((e) => e.id === "wf-1")?.integrity).toBe("SEALED");
+    expect(initial.find((e) => e.id === "deliv-signed")?.integrity).toBe("DRAFT");
+    expect(initial.find((e) => e.id === "wfrun-1")?.integrity).toBe("SEALED");
+    expect(initial.find((e) => e.id === "pb-1")?.integrity).toBe("SEALED");
+    expect(initial.find((e) => e.id === "pb-1")?.title).toBe("Daily Close Playbook");
 
     const rawBundle = JSON.parse(readFileSync(saved.record.bundlePath, "utf8")) as { html: string };
     rawBundle.html = rawBundle.html.replace("72%", "99%");
@@ -411,6 +429,7 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
     const afterTamper = index.query({ botId: "bot-cafe" });
     expect(afterTamper.find((e) => e.id === "page-lib-1")?.integrity).toBe("TAMPERED");
     expect(afterTamper.find((e) => e.id === "deliv-1")?.integrity).toBe("TAMPERED");
+    expect(afterTamper.find((e) => e.id === "deliv-signed")?.integrity).toBe("TAMPERED");
     expect(
       store.readPageForViewer({
         pageId: "page-lib-1",
@@ -492,17 +511,17 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
       CREATE TABLE bot_deliverables (
         deliverable_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        state TEXT NOT NULL,
-        artifact_sha256 TEXT,
-        vault_path TEXT,
-        byte_length INTEGER,
-        updated_at INTEGER NOT NULL
+        type TEXT NOT NULL,
+        receipt_state TEXT NOT NULL,
+        artifact_sha256 TEXT NOT NULL,
+        vault_ref TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sealed_at INTEGER
       );
     `);
     db.prepare(
-      "INSERT INTO bot_deliverables VALUES ('deliv-escape', 'bot-cafe', 'Escape', 'SEALED', ?, ?, ?, 1600)",
-    ).run(sha256Hex("secret-outside"), outsideSecret, 14);
+      "INSERT INTO bot_deliverables VALUES ('deliv-escape', 'bot-cafe', 'csv', 'SEALED', ?, ?, 14, 1600)",
+    ).run(sha256Hex("secret-outside"), outsideSecret);
 
     const index = new BotLibraryIndex(db, home);
     const indexed = index.query({ botId: "bot-cafe" });
@@ -564,5 +583,105 @@ describe("P4.5-3B SandboxedPageCompiler, W8 Share Approval & BotLibraryIndex", (
         nowMs: 2200,
       }),
     ).toEqual({ status: 409, ok: false, reason: "symlink_segment_forbidden" });
+  });
+
+  it("queries BotLibraryIndex cleanly against real Drizzle openDatabase(':memory:') schema", () => {
+    const home = makeTempHome();
+    const database = openDatabase(":memory:");
+    try {
+      const db = database.client;
+      const nowMs = 5000;
+      const soulSha = sha256Hex("soul-v1");
+      db.prepare(
+        `INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint)
+         VALUES ('bind-drizzle', 'claude-code', 'claude-sonnet-4-6', 'host_cli_login', NULL, NULL)`,
+      ).run();
+      db.prepare(
+        `INSERT INTO bots (
+          bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier,
+          binding_id, policy_epoch, state, parent_bot_id, expires_at, created_at, updated_at
+        ) VALUES ('bot-drizzle', 'bot-drizzle', 'Drizzle Bot', 'specialist', 'ops', ?, 0, 1, 'bind-drizzle', 1, 'active', NULL, NULL, ?, ?)`,
+      ).run(soulSha, nowMs, nowMs);
+      db.prepare(
+        `INSERT INTO bot_runs (
+          run_id, bot_id, domain, parent_run_id, chain_id, routine_id, studio_id,
+          root_principal, taint, authority_ceiling, policy_epoch, state,
+          consecutive_failures, token_budget, tokens_used, last_event_seq, last_event_sha256,
+          created_at, updated_at, finished_at
+        ) VALUES ('run-drizzle-1', 'bot-drizzle', 'custom', NULL, 'chain-1', NULL, NULL, 'owner', 0, 1, 1, 'DONE', 0, 10000, 0, 0, ?, ?, ?, ?)`,
+      ).run("0".repeat(64), nowMs, nowMs, nowMs);
+
+      const vaultDir = join(home, "deliverables", "sha256");
+      mkdirSync(vaultDir, { recursive: true });
+      const payload = "col1,col2\n1,2\n";
+      const payloadSha = sha256Hex(payload);
+      writeFileSync(join(vaultDir, payloadSha), payload, "utf8");
+
+      db.prepare(
+        `INSERT INTO bot_deliverables (
+          deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes,
+          vault_ref, receipt_state, required, validators_json, validators_sha256,
+          signoff_required, signoff_approval_id, external_effect_ref, superseded_by,
+          sealed_sha256, sealed_at
+        ) VALUES ('deliv-sealed', 'run-drizzle-1', 'bot-drizzle', NULL, 'bot', 'csv', ?, ?, ?, 'SEALED', 1, NULL, NULL, 0, NULL, NULL, NULL, ?, ?)`,
+      ).run(
+        payloadSha,
+        Buffer.byteLength(payload, "utf8"),
+        `sha256:${payloadSha}`,
+        "a".repeat(64),
+        nowMs + 10,
+      );
+
+      db.prepare(
+        `INSERT INTO bot_deliverables (
+          deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes,
+          vault_ref, receipt_state, required, validators_json, validators_sha256,
+          signoff_required, signoff_approval_id, external_effect_ref, superseded_by,
+          sealed_sha256, sealed_at
+        ) VALUES ('deliv-signed-only', 'run-drizzle-1', 'bot-drizzle', NULL, 'bot', 'csv', ?, ?, ?, 'SIGNED_OFF', 1, NULL, NULL, 1, 'apr-1', NULL, NULL, NULL, NULL)`,
+      ).run(payloadSha, Buffer.byteLength(payload, "utf8"), `sha256:${payloadSha}`);
+
+      db.prepare(
+        `INSERT INTO workflow_runs (
+          workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id,
+          status, step_count, completed_steps, current_step_index, state_seq,
+          state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at
+        ) VALUES ('wfrun-drizzle-1', 'wf-close', 1, ?, 'bot-drizzle', 'SUCCEEDED', 1, 1, 1, 1, '{}', ?, 0, 1, 1, ?, ?)`,
+      ).run("b".repeat(64), sha256Hex("{}"), nowMs, nowMs + 20);
+
+      db.prepare(
+        `INSERT INTO bot_playbooks (
+          playbook_id, bot_id, name, revision, status, parameters_json, steps_json,
+          playbook_sha256, last_dry_run_status, dry_run_revision, approval_id,
+          supervised_first_run_completed, created_at, updated_at
+        ) VALUES ('pb-drizzle-1', 'bot-drizzle', 'Close Books', 1, 'owner_approved', '[]', '[]', ?, 'passed', 1, 'apr-pb-1', 0, ?, ?)`,
+      ).run("c".repeat(64), nowMs, nowMs + 30);
+
+      const pageStore = new PageStore(db, home);
+      pageStore.saveCompiledPage({
+        ownerId: "owner-1",
+        compileInput: {
+          pageId: "page-drizzle-1",
+          botId: "bot-drizzle",
+          title: "Executive Summary",
+          sourceKind: "html_subset",
+          htmlSource: "<p>All green</p>",
+          assets: [],
+        },
+        nowMs: nowMs + 40,
+      });
+
+      const index = new BotLibraryIndex(db, home);
+      const entries = index.query({ botId: "bot-drizzle" });
+      expect(entries).toHaveLength(5);
+      expect(entries.find((e) => e.id === "deliv-sealed")?.integrity).toBe("SEALED");
+      expect(entries.find((e) => e.id === "deliv-signed-only")?.integrity).toBe("DRAFT");
+      expect(entries.find((e) => e.id === "wfrun-drizzle-1")?.integrity).toBe("SEALED");
+      expect(entries.find((e) => e.id === "pb-drizzle-1")?.integrity).toBe("SEALED");
+      expect(entries.find((e) => e.id === "pb-drizzle-1")?.title).toBe("Close Books");
+      expect(entries.find((e) => e.id === "page-drizzle-1")?.integrity).toBe("DRAFT");
+    } finally {
+      database.close();
+    }
   });
 });

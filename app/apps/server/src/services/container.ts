@@ -23,6 +23,7 @@ import { noSandboxes, type SandboxService } from "../execution/sandboxes";
 import { ToolRegistry } from "../mcp/registry";
 import { McpTokenStore } from "../mcp/tokens";
 import { allTools } from "../mcp/tools";
+import { wrapBrowserToolsWithCommitGate } from "../mcp/tools/browser";
 import {
   type BrowserTargetBinding,
   type ComputerBrowserStep,
@@ -761,7 +762,11 @@ export function createServices(opts: ServicesOptions): AppServices {
         liveTabId,
       ),
   });
-  services.tools = new ToolRegistry([...allTools, computerCommitTool], services, opts.log);
+  services.tools = new ToolRegistry(
+    [...wrapBrowserToolsWithCommitGate(allTools), computerCommitTool],
+    services,
+    opts.log,
+  );
   return services;
 }
 

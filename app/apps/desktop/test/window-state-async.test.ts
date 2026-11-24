@@ -256,7 +256,7 @@ describe("MainWindow async atomic state persistence", () => {
     });
 
     fsSpy.failNextRename = true;
-    await win.flushState();
+    await expect(win.flushState()).rejects.toThrow("simulated rename failure");
     expect(fsSpy.unlinkCount).toBe(1);
     expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
     expect(logs.some((line) => line.includes("simulated rename failure"))).toBe(true);

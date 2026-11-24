@@ -621,3 +621,42 @@ export const botPages = sqliteTable(
     ),
   ],
 );
+
+export const ownerInstallApprovals = sqliteTable(
+  "owner_install_approvals",
+  {
+    approvalId: text("approval_id").primaryKey(),
+    ownerId: text("owner_id").notNull(),
+    intentId: text("intent_id")
+      .notNull()
+      .references(() => p45InstallIntents.intentId),
+    payloadSha256: text("payload_sha256").notNull(),
+    policyEpoch: integer("policy_epoch").notNull().default(1),
+    status: text("status").notNull(),
+    createdAt: integer("created_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    approvedAt: integer("approved_at"),
+    consumedAt: integer("consumed_at"),
+    approvedBy: text("approved_by"),
+    channel: text("channel"),
+  },
+  (t) => [
+    index("owner_install_approvals_owner_status_idx").on(t.ownerId, t.status),
+    check("owner_install_approvals_id_chk", sql`length(trim(${t.approvalId})) > 0`),
+    check("owner_install_approvals_owner_chk", sql`length(trim(${t.ownerId})) > 0`),
+    check(
+      "owner_install_approvals_payload_sha_chk",
+      sql`length(${t.payloadSha256}) = 64 AND ${t.payloadSha256} NOT GLOB '*[^0-9a-f]*'`,
+    ),
+    check("owner_install_approvals_epoch_chk", sql`${t.policyEpoch} >= 1`),
+    check(
+      "owner_install_approvals_status_chk",
+      sql`${t.status} IN ('pending','approved','denied','consumed','expired','void')`,
+    ),
+    check("owner_install_approvals_exp_chk", sql`${t.expiresAt} > ${t.createdAt}`),
+    check(
+      "owner_install_approvals_consumed_chk",
+      sql`(${t.status} = 'consumed') = (${t.consumedAt} IS NOT NULL)`,
+    ),
+  ],
+);

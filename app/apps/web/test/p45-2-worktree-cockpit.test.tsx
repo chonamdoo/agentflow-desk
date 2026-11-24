@@ -3,9 +3,10 @@ import {
   MAX_WALKTHROUGH_VISIBLE_NODES,
   type WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorktreeCockpitPanel } from "../src/components/bots/p45-worktrees/WorktreeCockpitPanel";
+import { BotsPage } from "../src/routes/bots";
 
 function makeSnapshot(nodeCount: number, fileCount: number): WorktreeCockpitSnapshot {
   const nodes = Array.from(
@@ -152,5 +153,51 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
     fireEvent.change(input, { target: { value: "Focus on conflict in file_1" } });
     fireEvent.click(screen.getByText("Steer Active Session"));
     expect(onHumanSteer).toHaveBeenCalledWith("Focus on conflict in file_1");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("wires BotsPage WorktreeCockpitPanel human steer to POST /api/sessions/:id/messages with whenBusy=steer (D-07)", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/sessions/sess_live_1/messages")) {
+        return new Response(JSON.stringify({ status: "steered" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.endsWith("/api/bots/status")) {
+        return new Response(
+          JSON.stringify({ estop: false, runDriverRunning: true, classBEnabled: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ bots: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const onHumanSteer = vi.fn();
+
+    render(<BotsPage initialWorktree={makeSnapshot(3, 2)} onHumanSteer={onHumanSteer} />);
+
+    const input = screen.getByLabelText("Human steer message");
+    fireEvent.change(input, { target: { value: "Check test failure before commit" } });
+    fireEvent.click(screen.getByText("Steer Active Session"));
+
+    await waitFor(() => {
+      expect(onHumanSteer).toHaveBeenCalledWith("sess_live_1", "Check test failure before commit");
+    });
+    const steerCall = fetchSpy.mock.calls.find(([url]) =>
+      String(url).endsWith("/api/sessions/sess_live_1/messages"),
+    );
+    expect(steerCall).toBeDefined();
+    expect(steerCall?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(steerCall?.[1]?.body))).toEqual({
+      input: { text: "Check test failure before commit" },
+      whenBusy: "steer",
+    });
   });
 });

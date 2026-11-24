@@ -1,12 +1,26 @@
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { RunnerCommandResult } from "@codeden/contracts";
-import type {
-  P45ActionClass,
-  P45ArtifactVault,
-  P45ArtifactVaultBlob,
+import {
+  type P45ActionClass,
+  type P45ArtifactVault,
+  type P45ArtifactVaultBlob,
+  type WorkflowDefinition,
+  WorkflowDefinitionSchema,
 } from "@codeden/contracts/bots";
 import { evaluateTestTamperGate } from "../../security/test-tamper-gate";
 import {
@@ -42,14 +56,22 @@ import {
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
 import { BotRunRuntime } from "../runtime/run-fsm";
+import { BUILTIN_SCENARIO_PACKS } from "../scenarios/builtin-packs";
 import {
   type ApprovalsPort,
   defaultP45SecretScanner,
   type EstopPort,
+  type JailSpawnPort,
   type PolicyDecisionRequest,
   type PolicyPort,
   type SecretScanPort,
+  type SkillTreeFsPort,
 } from "../scenarios/scenario-ports";
+import { ScenarioStore } from "../scenarios/scenario-store";
+import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
+import { HandoffDispatch } from "../workflows/handoff-dispatch";
+import { computeWorkflowDefinitionSha256, WorkflowRunner } from "../workflows/workflow-runner";
+import { WorkflowStore } from "../workflows/workflow-store";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
@@ -132,13 +154,14 @@ export function createRealVaultOpaqueFillAdapter(opts: {
   const executor: OpaqueFillExecutorPort = {
     async decryptAndInsert(params) {
       params.assertNotEstopped();
+      if (!opts.insertTextIntoDom) {
+        throw new Error("Opaque fill requires an active insertTextIntoDom executor");
+      }
       const plainBuf = await vault.decrypt(params.credentialId, params.aad, params.aadBinding);
       try {
         params.onPlaintextForRedaction(Buffer.from(plainBuf));
         params.assertNotEstopped();
-        if (opts.insertTextIntoDom) {
-          await opts.insertTextIntoDom(params.backendNodeId, plainBuf);
-        }
+        await opts.insertTextIntoDom(params.backendNodeId, plainBuf);
       } finally {
         plainBuf.fill(0);
       }
@@ -157,6 +180,7 @@ export function createRealVaultOpaqueFillAdapter(opts: {
             params.urlSha256,
             params.elementSha256,
             params.credentialId,
+            params.useId,
           ]),
           "utf8",
         )
@@ -164,6 +188,8 @@ export function createRealVaultOpaqueFillAdapter(opts: {
       const res = consumeApprovalRecord(opts.db, {
         approvalId: params.approvalId,
         botId: params.botId,
+        runId: params.runId,
+        actionClass: "credential_fill",
         payloadSha256,
         policyEpoch: params.policyEpoch,
         nowMs: Date.now(),
@@ -191,6 +217,25 @@ const HEX_40_RE = /^[0-9a-f]{40}$/;
 const ORIGIN_SEG_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_WATCH_EVENT_PAGES = 50;
 
+function parseAfStartRunId(rawOutput: string): string {
+  const extract = (obj: Record<string, unknown> | null): string => {
+    if (!obj) return "";
+    if (typeof obj.run === "string" && obj.run.length > 0) return obj.run;
+    if (typeof obj.run_id === "string" && obj.run_id.length > 0) return obj.run_id;
+    if (typeof obj.runId === "string" && obj.runId.length > 0) return obj.runId;
+    return "";
+  };
+  const whole = extract(parseJsonObjectSafe(rawOutput));
+  if (whole) return whole;
+  for (const line of rawOutput.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    const found = extract(parseJsonObjectSafe(trimmed));
+    if (found) return found;
+  }
+  return "";
+}
+
 function findRawRunDoneEventLine(rawOutput: string): string | null {
   let matchedLine: string | null = null;
   for (const rawLine of rawOutput.split(/\r?\n/)) {
@@ -198,18 +243,53 @@ function findRawRunDoneEventLine(rawOutput: string): string | null {
     const obj = parseJsonObjectSafe(rawLine);
     if (!obj) continue;
     const tag =
-      typeof obj.type === "string"
-        ? obj.type
-        : typeof obj.event === "string"
-          ? obj.event
-          : typeof obj.kind === "string"
-            ? obj.kind
-            : "";
+      typeof obj.name === "string"
+        ? obj.name
+        : typeof obj.type === "string"
+          ? obj.type
+          : typeof obj.event === "string"
+            ? obj.event
+            : typeof obj.kind === "string"
+              ? obj.kind
+              : "";
     if (tag === "run.done") {
       matchedLine = rawLine;
     }
   }
   return matchedLine;
+}
+
+function readGitUnifiedDiff(params: {
+  readonly cwd: string;
+  readonly baseCommit: string;
+  readonly headCommit: string;
+}): string {
+  if (!HEX_40_RE.test(params.baseCommit) || !HEX_40_RE.test(params.headCommit)) {
+    return "";
+  }
+  try {
+    return execFileSync(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        `${params.baseCommit}..${params.headCommit}`,
+      ],
+      {
+        cwd: params.cwd,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 15_000,
+      },
+    );
+  } catch {
+    return "";
+  }
 }
 
 export interface AfCommandBridgeCall {
@@ -235,11 +315,18 @@ export function createRealAfControlBridgeAdapter(opts: {
   readonly invoker: AfCommandBridge;
   readonly resolveRepoPath: (repoId: string) => string;
   readonly resolveRunRepoId?: (afRunId: string) => string | undefined;
+  readonly defaultComposition?: string;
+  readonly readGitDiff?: (params: {
+    readonly cwd: string;
+    readonly baseCommit: string;
+    readonly headCommit: string;
+  }) => string;
 }): {
   readonly controlBridge: ControlBridgePort;
   readonly tamperGate: TamperGatePort;
 } {
   const runRepoByAfRunId = new Map<string, string>();
+  const readDiff = opts.readGitDiff ?? readGitUnifiedDiff;
   const invokeAf = async (
     kind: "read" | "write",
     argv: readonly string[],
@@ -257,36 +344,26 @@ export function createRealAfControlBridgeAdapter(opts: {
         throw new Error(`Invalid or missing stepId for af --origin: "${rawStep}"`);
       }
       const origin = `bot:${rawStep}`;
-      const res = await invokeAf(
-        "write",
-        [
-          "start",
-          "--json",
-          "--project",
-          input.repoId,
-          "--request-id",
-          input.requestId,
-          "--origin",
-          origin,
-          "--task",
-          input.task,
-          "--acceptance",
-          input.acceptance,
-        ],
-        cwd,
-      );
+      const combinedPrompt =
+        input.acceptance.trim().length > 0
+          ? `Task: ${input.task.trim()}\nAcceptance: ${input.acceptance.trim()}`
+          : `Task: ${input.task.trim()}`;
+      const startArgv = [
+        "start",
+        ...(opts.defaultComposition ? ["--composition", opts.defaultComposition] : []),
+        "--request-id",
+        input.requestId,
+        "--origin",
+        origin,
+        combinedPrompt,
+      ];
+      const res = await invokeAf("write", startArgv, cwd);
       if (res.code !== 0) {
         throw new Error(`af start failed (exit=${String(res.code)}): ${res.stderr.trim()}`);
       }
-      const parsed = parseJsonObjectSafe(res.stdout);
-      const afRunId =
-        typeof parsed?.run_id === "string"
-          ? parsed.run_id
-          : typeof parsed?.runId === "string"
-            ? parsed.runId
-            : "";
+      const afRunId = parseAfStartRunId(res.stdout);
       if (!afRunId) {
-        throw new Error("af start did not return a run_id");
+        throw new Error("af start did not return a run id");
       }
       runRepoByAfRunId.set(afRunId, input.repoId);
       return { afRunId };
@@ -299,11 +376,7 @@ export function createRealAfControlBridgeAdapter(opts: {
       }
       const cwd = opts.resolveRepoPath(mappedRepoId);
 
-      const boardRes = await invokeAf(
-        "read",
-        ["status", "--project", mappedRepoId, "--board", "--run", afRunId],
-        cwd,
-      );
+      const boardRes = await invokeAf("read", ["status", "--board", "--run", afRunId], cwd);
       if (boardRes.code !== 0) {
         throw new Error(`af status --board failed (exit=${String(boardRes.code)})`);
       }
@@ -328,18 +401,26 @@ export function createRealAfControlBridgeAdapter(opts: {
       }
       const desiredRaw = typeof primaryRun?.desired === "string" ? primaryRun.desired : "running";
       const state: AfFreshStatusRead["state"] =
-        desiredRaw === "done" ||
-        desiredRaw === "failed" ||
-        desiredRaw === "needs_you" ||
-        desiredRaw === "cancelled"
-          ? desiredRaw
-          : "running";
+        desiredRaw === "done"
+          ? "done"
+          : desiredRaw === "aborted" || desiredRaw === "cancelled"
+            ? "cancelled"
+            : desiredRaw === "failed"
+              ? "failed"
+              : desiredRaw === "needs_you"
+                ? "needs_you"
+                : "running";
 
-      const summaryRes = await invokeAf(
-        "read",
-        ["status", "--project", mappedRepoId, "--run", afRunId, "--summary"],
-        cwd,
-      );
+      if (state !== "done") {
+        return {
+          afRunId,
+          repoId: boardProjectId,
+          fresh: boardMatchesRun,
+          state,
+        };
+      }
+
+      const summaryRes = await invokeAf("read", ["status", "--run", afRunId, "--summary"], cwd);
       if (summaryRes.code !== 0) {
         throw new Error(`af status --summary failed (exit=${String(summaryRes.code)})`);
       }
@@ -350,6 +431,14 @@ export function createRealAfControlBridgeAdapter(opts: {
         !Array.isArray(summaryEnvelope.summary)
           ? (summaryEnvelope.summary as Record<string, unknown>)
           : null;
+      if (summaryObj && (typeof summaryObj.run !== "string" || summaryObj.run !== afRunId)) {
+        throw new Error(
+          `af status --summary run mismatch: expected=${afRunId} got=${String(summaryObj.run)}`,
+        );
+      }
+      const rawBaseOid =
+        typeof summaryObj?.base_oid === "string" ? summaryObj.base_oid.trim().toLowerCase() : "";
+      const baseCommit = HEX_40_RE.test(rawBaseOid) ? rawBaseOid : undefined;
       const rawSha = typeof summaryObj?.sha === "string" ? summaryObj.sha.trim().toLowerCase() : "";
       const headCommitSha = HEX_40_RE.test(rawSha) ? rawSha : undefined;
       const verifyArr = Array.isArray(summaryObj?.verify) ? summaryObj.verify : null;
@@ -365,8 +454,6 @@ export function createRealAfControlBridgeAdapter(opts: {
         for (let page = 0; page < MAX_WATCH_EVENT_PAGES; page += 1) {
           const watchArgv = [
             "status",
-            "--project",
-            mappedRepoId,
             "--run",
             afRunId,
             "--watch",
@@ -402,26 +489,46 @@ export function createRealAfControlBridgeAdapter(opts: {
         }
       }
 
-      const diffSnapshot =
+      const inlineDiffSnapshot =
         typeof summaryObj?.diff_snapshot === "string"
           ? summaryObj.diff_snapshot
           : typeof summaryEnvelope.diff_snapshot === "string"
             ? summaryEnvelope.diff_snapshot
             : "";
+      const diffSnapshot =
+        inlineDiffSnapshot.trim().length > 0
+          ? inlineDiffSnapshot
+          : baseCommit && headCommitSha
+            ? readDiff({ cwd, baseCommit, headCommit: headCommitSha })
+            : "";
+      const changedPathsObj =
+        summaryObj &&
+        typeof summaryObj.changed_paths === "object" &&
+        summaryObj.changed_paths !== null &&
+        !Array.isArray(summaryObj.changed_paths)
+          ? (summaryObj.changed_paths as Record<string, unknown>)
+          : null;
+      const changedCount =
+        typeof changedPathsObj?.n === "number" && Number.isFinite(changedPathsObj.n)
+          ? changedPathsObj.n
+          : null;
       const diffSummary =
         typeof summaryObj?.diff_summary === "string"
           ? summaryObj.diff_summary
           : typeof summaryEnvelope.diff_summary === "string"
             ? summaryEnvelope.diff_summary
-            : verifyArr
-              ? `${verifyArr.length} verify entry(s)`
-              : "";
+            : changedCount !== null
+              ? `${changedCount} file(s) changed`
+              : verifyArr
+                ? `${verifyArr.length} verify entry(s)`
+                : "";
 
       return {
         afRunId,
         repoId: boardProjectId,
         fresh: boardMatchesRun && summaryRes.code === 0 && eventsComplete,
         state,
+        baseCommit,
         headCommitSha,
         runDoneEventSha256,
         diffSnapshot,
@@ -435,6 +542,16 @@ export function createRealAfControlBridgeAdapter(opts: {
 
   const tamperGate: TamperGatePort = {
     async evaluate(input) {
+      if (!input.baseCommit || !HEX_40_RE.test(input.baseCommit)) {
+        return {
+          passed: false,
+          baseCommit: "",
+          headCommit: input.headCommit,
+          ruleVersion: "v1",
+          resultSha256: "",
+          reasons: ["missing_base_commit"],
+        };
+      }
       const verdict = evaluateTestTamperGate({
         unifiedDiff: input.diffSnapshot,
         baseCommit: input.baseCommit,
@@ -442,7 +559,7 @@ export function createRealAfControlBridgeAdapter(opts: {
       });
       return {
         passed: verdict.passed,
-        baseCommit: verdict.baseCommit ?? "0".repeat(40),
+        baseCommit: verdict.baseCommit ?? "",
         headCommit: verdict.headCommit ?? input.headCommit,
         ruleVersion: verdict.ruleVersion,
         resultSha256: verdict.resultSha256,
@@ -454,6 +571,34 @@ export function createRealAfControlBridgeAdapter(opts: {
   return { controlBridge, tamperGate };
 }
 
+export interface ToolGrantsPort {
+  isToolGranted(botId: string, toolName: string): boolean;
+}
+
+export function createDbToolGrantsPort(db: DatabaseSync): ToolGrantsPort {
+  return {
+    isToolGranted(botId: string, toolName: string): boolean {
+      const group = (toolName.includes(".") ? toolName.split(".")[0] : toolName) ?? toolName;
+      try {
+        const cap = db
+          .prepare(
+            "SELECT 1 AS hit FROM bot_capabilities WHERE bot_id = ? AND capability IN (?, ?) LIMIT 1",
+          )
+          .get(botId, toolName, group);
+        if (cap) return true;
+        const conn = db
+          .prepare(
+            "SELECT 1 AS hit FROM bot_connections WHERE bot_id = ? AND connector_id IN (?, ?) LIMIT 1",
+          )
+          .get(botId, toolName, group);
+        return Boolean(conn);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 export function createP45PortAdapters(opts: {
   readonly db: DatabaseSync;
   readonly homeDir: string;
@@ -463,15 +608,21 @@ export function createP45PortAdapters(opts: {
   readonly secrets: SecretScanPort;
   readonly estop: EstopPort;
   readonly vault: ReturnType<typeof createDiskArtifactVault>;
+  readonly skillTreeFs: SkillTreeFsPort;
+  readonly toolGrants: ToolGrantsPort;
 } {
-  const botStore = new BotStore(opts.db);
+  const botStore = new BotStore(opts.db, { skipSchemaInit: true });
   const vault = createDiskArtifactVault(opts.homeDir);
+  const skillTreeFs = createFsSkillTreeReader(join(opts.homeDir, "bots"));
+  const toolGrants = createDbToolGrantsPort(opts.db);
 
   const approvals: ApprovalsPort = {
     consume(req) {
       const res = consumeApprovalRecord(opts.db, {
         approvalId: req.approvalId,
         botId: req.botId,
+        runId: req.runId,
+        actionClass: req.actionClass,
         payloadSha256: req.payloadSha256,
         policyEpoch: req.policyEpoch,
         nowMs: req.nowMs,
@@ -560,7 +711,7 @@ export function createP45PortAdapters(opts: {
     },
   };
 
-  return { approvals, policy, secrets, estop, vault };
+  return { approvals, policy, secrets, estop, vault, skillTreeFs, toolGrants };
 }
 
 export async function scanBotWorkspaceNestedRepos(
@@ -581,8 +732,577 @@ export async function scanBotWorkspaceNestedRepos(
   });
 }
 
+const FORBIDDEN_SCRATCH_SEGMENTS = new Set([".git", ".agent-flow", "agent-flow", ".."]);
+const SAFE_BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_WORKFLOW_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const SAFE_SCRIPT_EXT_RE = /^\.[A-Za-z0-9]{1,8}$/;
+const MAX_WORKFLOW_DEF_BYTES = 512 * 1024;
+
+function escapeSeatbeltString(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function collectSensitiveDarwinReadPaths(homeDir?: string): string[] {
+  const denied = new Set<string>();
+  const addWithReal = (target: string) => {
+    const resolved = resolve(target);
+    denied.add(resolved);
+    try {
+      denied.add(realpathSync(resolved));
+    } catch {}
+  };
+  const osHome = homedir();
+  const osHomes = new Set<string>([resolve(osHome)]);
+  try {
+    osHomes.add(realpathSync(osHome));
+  } catch {}
+  const sensitiveRelPaths = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+    ".codeden",
+    ".env",
+    "Documents",
+    "Desktop",
+    "Downloads",
+    join("Library", "Keychains"),
+    join("Library", "Application Support"),
+    join("Library", "Cookies"),
+    join("Library", "Preferences"),
+    join("Library", "Containers"),
+  ];
+  for (const base of osHomes) {
+    for (const rel of sensitiveRelPaths) {
+      addWithReal(join(base, rel));
+    }
+  }
+  if (homeDir) {
+    addWithReal(homeDir);
+  }
+  return [...denied];
+}
+
+function buildDarwinNetworkDeniedProfile(
+  canonicalCwd: string,
+  canonicalStageDir: string,
+  homeDir?: string,
+): string {
+  const escapedCwd = escapeSeatbeltString(canonicalCwd);
+  const escapedStage = escapeSeatbeltString(canonicalStageDir);
+  const denyRules = collectSensitiveDarwinReadPaths(homeDir)
+    .map((p) => `(deny file-read* (subpath "${escapeSeatbeltString(p)}"))`)
+    .join("");
+  return [
+    "(version 1)",
+    "(deny default)",
+    "(deny network*)",
+    "(allow process-exec)",
+    "(allow process-fork)",
+    "(allow sysctl-read)",
+    "(allow mach-lookup)",
+    "(allow file-read*)",
+    denyRules,
+    `(allow file-read* (subpath "${escapedCwd}") (subpath "${escapedStage}"))`,
+    `(deny file-read* (regex #"/\\.git(/|$)" #"/\\.agent-flow(/|$)" #"/agent-flow(/|$)"))`,
+    `(allow file-write* (subpath "${escapedCwd}") (literal "/dev/null"))`,
+    `(deny file-write* (regex #"/\\.git(/|$)" #"/\\.agent-flow(/|$)" #"/agent-flow(/|$)"))`,
+  ].join("");
+}
+
+function resolveStagedExecCommand(
+  reqFile: string,
+  scriptBytes: Buffer,
+  stagedScriptPath: string,
+  argv: readonly string[],
+): string[] {
+  const hasShebang = scriptBytes.length >= 2 && scriptBytes[0] === 0x23 && scriptBytes[1] === 0x21;
+  if (hasShebang) {
+    return [stagedScriptPath, ...argv];
+  }
+  const ext = extname(basename(reqFile)).toLowerCase();
+  if (ext === ".py") {
+    return ["/usr/bin/env", "python3", stagedScriptPath, ...argv];
+  }
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+    return [process.execPath, stagedScriptPath, ...argv];
+  }
+  return ["/bin/sh", stagedScriptPath, ...argv];
+}
+
+function resolveConfinedScratchPath(homeDir: string, botId: string, relPath: string): string {
+  if (!SAFE_BOT_ID_RE.test(botId)) {
+    throw new Error(`Invalid botId for scratch access: ${botId}`);
+  }
+  if (relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0")) {
+    throw new Error("E_SCRATCH_UNSAFE_PATH");
+  }
+  const segments = relPath.split("/").filter((seg) => seg.length > 0);
+  if (segments.length === 0) {
+    throw new Error("E_SCRATCH_UNSAFE_PATH");
+  }
+  for (const seg of segments) {
+    if (FORBIDDEN_SCRATCH_SEGMENTS.has(seg.toLowerCase())) {
+      throw new Error("E_SCRATCH_FORBIDDEN_SEGMENT");
+    }
+  }
+  const root = resolve(homeDir, "bots", botId, "scratch");
+  mkdirSync(root, { recursive: true });
+  const canonicalRoot = realpathSync(root);
+  const candidate = resolve(canonicalRoot, ...segments);
+  const rel = relative(canonicalRoot, candidate);
+  if (rel.startsWith("..") || rel.includes("..")) {
+    throw new Error("E_SCRATCH_ESCAPE");
+  }
+  return candidate;
+}
+
+export function createProcessJailSpawnPort(opts: {
+  readonly vault: ReturnType<typeof createDiskArtifactVault>;
+  readonly homeDir?: string;
+}): JailSpawnPort {
+  return {
+    async run(req) {
+      if (req.networkAccess !== "none") {
+        return { exitCode: 126, stdoutRef: "", closed: true, timedOut: false };
+      }
+      const expectedSha = req.scriptSha256.toLowerCase();
+      const actualSha = createHash("sha256").update(req.scriptBytes).digest("hex");
+      if (actualSha !== expectedSha) {
+        return { exitCode: 126, stdoutRef: "", closed: true, timedOut: false };
+      }
+      mkdirSync(req.cwd, { recursive: true });
+      const canonicalCwd = realpathSync(req.cwd);
+      const stageDirRaw = mkdtempSync(join(tmpdir(), "af-jail-stage-"));
+      const canonicalStageDir = realpathSync(stageDirRaw);
+      const rawExt = extname(basename(req.file)).toLowerCase();
+      const safeExt = SAFE_SCRIPT_EXT_RE.test(rawExt) ? rawExt : ".sh";
+      const stagedScriptPath = join(canonicalStageDir, `script-${randomUUID()}${safeExt}`);
+
+      try {
+        writeFileSync(stagedScriptPath, req.scriptBytes, { mode: 0o500 });
+        const stagedBytes = readFileSync(stagedScriptPath);
+        const stagedSha = createHash("sha256").update(stagedBytes).digest("hex");
+        if (stagedSha !== expectedSha) {
+          return { exitCode: 126, stdoutRef: "", closed: true, timedOut: false };
+        }
+        const execCmd = resolveStagedExecCommand(req.file, stagedBytes, stagedScriptPath, req.argv);
+
+        let bin: string;
+        let spawnArgs: string[];
+        if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+          bin = "/usr/bin/sandbox-exec";
+          spawnArgs = [
+            "-p",
+            buildDarwinNetworkDeniedProfile(canonicalCwd, canonicalStageDir, opts.homeDir),
+            ...execCmd,
+          ];
+        } else if (process.platform === "linux" && existsSync("/usr/bin/bwrap")) {
+          bin = "/usr/bin/bwrap";
+          spawnArgs = [
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-net",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc",
+            "/etc",
+            "--ro-bind-try",
+            "/opt",
+            "/opt",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/home",
+            "--tmpfs",
+            "/root",
+            "--ro-bind",
+            canonicalStageDir,
+            canonicalStageDir,
+            "--bind",
+            canonicalCwd,
+            canonicalCwd,
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--chdir",
+            canonicalCwd,
+            "--",
+            ...execCmd,
+          ];
+        } else {
+          return { exitCode: 126, stdoutRef: "", closed: true, timedOut: false };
+        }
+
+        const maxBytes = Math.max(1, req.maxOutputBytes);
+        const timeoutMs = Math.max(50, req.timeoutMs);
+
+        return await new Promise((resolveRun) => {
+          const child = spawn(bin, spawnArgs, {
+            cwd: canonicalCwd,
+            env: { ...req.env },
+            shell: false,
+            detached: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          let timedOut = false;
+          let settled = false;
+          let forceResolveTimer: ReturnType<typeof setTimeout> | null = null;
+
+          const killProcessTree = (destroyStreams: boolean) => {
+            if (typeof child.pid === "number" && child.pid > 0) {
+              try {
+                process.kill(-child.pid, "SIGKILL");
+              } catch {}
+            }
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+            if (destroyStreams) {
+              try {
+                child.stdout?.destroy();
+              } catch {}
+              try {
+                child.stderr?.destroy();
+              } catch {}
+            }
+          };
+
+          const appendChunk = (chunk: Buffer) => {
+            if (totalBytes >= maxBytes) return;
+            const remaining = maxBytes - totalBytes;
+            const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+            chunks.push(Buffer.from(slice));
+            totalBytes += slice.length;
+          };
+
+          child.stdout?.on("data", (d: Buffer) => appendChunk(d));
+          child.stderr?.on("data", (d: Buffer) => appendChunk(d));
+          child.stdout?.on("error", () => undefined);
+          child.stderr?.on("error", () => undefined);
+
+          const finish = (exitCode: number | null) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (forceResolveTimer) {
+              clearTimeout(forceResolveTimer);
+              forceResolveTimer = null;
+            }
+            killProcessTree(false);
+            const combined = Buffer.concat(chunks);
+            const stored = opts.vault.put(combined);
+            resolveRun({
+              exitCode,
+              stdoutRef: stored.vaultRef,
+              closed: true,
+              timedOut,
+            });
+          };
+
+          const timer = setTimeout(() => {
+            timedOut = true;
+            killProcessTree(true);
+            forceResolveTimer = setTimeout(() => finish(null), 100);
+            forceResolveTimer.unref();
+          }, timeoutMs);
+
+          child.on("error", () => finish(127));
+          child.on("close", (code) => finish(code));
+        });
+      } finally {
+        rmSync(canonicalStageDir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+function parseVerifiedWorkflowDefinition(
+  candidate: unknown,
+  expectedWorkflowId: string,
+  expectedBotId?: string,
+  expectedSha256?: string,
+): WorkflowDefinition | null {
+  const parsed = WorkflowDefinitionSchema.safeParse(candidate);
+  if (!parsed.success) return null;
+  if (parsed.data.workflowId !== expectedWorkflowId) return null;
+  if (expectedBotId && parsed.data.botId !== expectedBotId) return null;
+  if (expectedSha256 && computeWorkflowDefinitionSha256(parsed.data) !== expectedSha256) {
+    return null;
+  }
+  return parsed.data;
+}
+
+function readConfinedWorkflowFile(
+  rootDir: string,
+  fileName: string,
+  expectedWorkflowId: string,
+  expectedBotId?: string,
+  expectedSha256?: string,
+): WorkflowDefinition | null {
+  if (!existsSync(rootDir)) return null;
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+  const target = resolve(canonicalRoot, fileName);
+  if (!existsSync(target)) return null;
+  try {
+    const lst = lstatSync(target);
+    if (!lst.isFile() || lst.isSymbolicLink() || lst.size > MAX_WORKFLOW_DEF_BYTES) {
+      return null;
+    }
+    const realTarget = realpathSync(target);
+    if (!realTarget.startsWith(`${canonicalRoot}${sep}`)) {
+      return null;
+    }
+    const raw = JSON.parse(readFileSync(realTarget, "utf8")) as unknown;
+    return parseVerifiedWorkflowDefinition(raw, expectedWorkflowId, expectedBotId, expectedSha256);
+  } catch {
+    return null;
+  }
+}
+
+export function createWorkflowDefinitionResolver(opts: {
+  readonly db: DatabaseSync;
+  readonly homeDir: string;
+}): (workflowId: string) => WorkflowDefinition | null {
+  return (workflowId: string): WorkflowDefinition | null => {
+    if (!SAFE_WORKFLOW_ID_RE.test(workflowId)) {
+      return null;
+    }
+    let row:
+      | {
+          readonly bot_id?: string;
+          readonly definition_sha256?: string;
+          readonly definition_version?: number;
+        }
+      | undefined;
+    try {
+      row = opts.db
+        .prepare(
+          `SELECT bot_id, definition_sha256, definition_version
+           FROM workflow_runs
+           WHERE workflow_id = ? AND status = 'PENDING' AND workflow_run_id NOT LIKE '%:exec'
+           ORDER BY created_at ASC
+           LIMIT 1`,
+        )
+        .get(workflowId) as
+        | {
+            readonly bot_id?: string;
+            readonly definition_sha256?: string;
+            readonly definition_version?: number;
+          }
+        | undefined;
+      if (!row) {
+        row = opts.db
+          .prepare(
+            `SELECT bot_id, definition_sha256, definition_version
+             FROM workflow_runs
+             WHERE workflow_id = ?
+             ORDER BY created_at DESC
+             LIMIT 1`,
+          )
+          .get(workflowId) as
+          | {
+              readonly bot_id?: string;
+              readonly definition_sha256?: string;
+              readonly definition_version?: number;
+            }
+          | undefined;
+      }
+    } catch {
+      row = undefined;
+    }
+
+    const expectedBotId =
+      typeof row?.bot_id === "string" && SAFE_BOT_ID_RE.test(row.bot_id) ? row.bot_id : undefined;
+    const expectedSha256 =
+      typeof row?.definition_sha256 === "string" && SHA256_RE.test(row.definition_sha256)
+        ? row.definition_sha256
+        : undefined;
+    const fileName = `${workflowId}.json`;
+
+    if (expectedBotId) {
+      const botScoped = readConfinedWorkflowFile(
+        resolve(opts.homeDir, "bots", expectedBotId, "workflows"),
+        fileName,
+        workflowId,
+        expectedBotId,
+        expectedSha256,
+      );
+      if (botScoped) return botScoped;
+    }
+
+    const deskScoped = readConfinedWorkflowFile(
+      resolve(opts.homeDir, "workflows"),
+      fileName,
+      workflowId,
+      expectedBotId,
+      expectedSha256,
+    );
+    if (deskScoped) return deskScoped;
+
+    if (expectedBotId) {
+      const candidatePacks = [...BUILTIN_SCENARIO_PACKS];
+      try {
+        const storedPacks = new ScenarioStore(opts.db, { skipSchemaInit: true }).listPacks();
+        for (const stored of storedPacks) {
+          candidatePacks.push(stored.pack);
+        }
+      } catch {}
+      for (const pack of candidatePacks) {
+        for (const routine of pack.routines) {
+          const directId = `${pack.packId}:${routine.routineId}`;
+          const builtinId = `builtin:${pack.packId}:${routine.routineId}`;
+          if (workflowId !== directId && workflowId !== builtinId) {
+            continue;
+          }
+          const synthesized = parseVerifiedWorkflowDefinition(
+            {
+              workflowId,
+              version: pack.packVersion,
+              botId: expectedBotId,
+              steps: [
+                {
+                  kind: "check",
+                  stepName: "routine_ready",
+                  predicate: { stateKey: "trigger", op: "non_empty" },
+                  outputKey: "ready",
+                },
+                {
+                  kind: "ai",
+                  stepName: routine.routineId,
+                  goal: routine.promptMd,
+                  inputStateKeys: ["trigger"],
+                  outputKey: "result",
+                  deadlineMs: 300_000,
+                },
+              ],
+            },
+            workflowId,
+            expectedBotId,
+            expectedSha256,
+          );
+          if (synthesized) return synthesized;
+        }
+      }
+    }
+
+    return null;
+  };
+}
+
+export function createProductionWorkflowRunner(opts: {
+  readonly db: DatabaseSync;
+  readonly homeDir: string;
+  readonly policy: PolicyPort;
+  readonly jail: JailSpawnPort;
+  readonly vault: ReturnType<typeof createDiskArtifactVault>;
+}): WorkflowRunner {
+  const store = new WorkflowStore(opts.db);
+  const handoffs = new HandoffDispatch(opts.db);
+  return new WorkflowRunner({
+    store,
+    handoffs,
+    policy: {
+      decide: (req) => {
+        const res = opts.policy.decide({
+          botId: req.botId,
+          runId: req.runId,
+          actionClass: req.actionClass,
+          target: req.target,
+          payloadSha256: req.payloadSha256,
+          taint: req.taint,
+          policyEpoch: req.policyEpoch,
+        });
+        if (res.verdict === "allow") return { kind: "allow", rule: "p45_policy_allow" };
+        if (res.verdict === "ask") return { kind: "ask", rule: res.reason };
+        return { kind: "deny", rule: res.reason };
+      },
+    },
+    files: {
+      readFile: (botId, relPath) => {
+        const target = resolveConfinedScratchPath(opts.homeDir, botId, relPath);
+        return readFileSync(target, "utf8");
+      },
+      writeFile: (botId, relPath, content) => {
+        const target = resolveConfinedScratchPath(opts.homeDir, botId, relPath);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, content, "utf8");
+      },
+    },
+    connectors: {
+      isVerifiedReadOnly: (botId, connectorId) => {
+        try {
+          const row = opts.db
+            .prepare(
+              "SELECT verified_read_only FROM bot_connections WHERE bot_id = ? AND connector_id = ? LIMIT 1",
+            )
+            .get(botId, connectorId) as { verified_read_only?: number } | undefined;
+          return row?.verified_read_only === 1;
+        } catch {
+          return false;
+        }
+      },
+      read: () => {
+        throw new Error("E_CONNECTOR_UNBOUND");
+      },
+    },
+    codeExec: {
+      run: async (input) => {
+        const cwd = resolveConfinedScratchPath(opts.homeDir, input.botId, input.scratchSubdir);
+        mkdirSync(cwd, { recursive: true });
+        const script = Buffer.from('#!/bin/sh\nexec "$@"\n', "utf8");
+        const scriptSha256 = createHash("sha256").update(script).digest("hex");
+        const res = await opts.jail.run({
+          file: "scripts/workflow-exec.sh",
+          scriptBytes: script,
+          scriptSha256,
+          argv: [input.command, ...input.args],
+          env: { PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" },
+          cwd,
+          networkAccess: "none",
+          timeoutMs: 15_000,
+          maxOutputBytes: 64 * 1024,
+        });
+        const blob = res.stdoutRef ? opts.vault.get(res.stdoutRef) : null;
+        return {
+          exitCode: res.exitCode ?? 1,
+          stdout: blob ? blob.bytes.toString("utf8") : "",
+        };
+      },
+    },
+    allowedCodeCommands: new Set(["jq", "python3", "node"]),
+  });
+}
+
 export interface BotPlatformWiring {
   readonly ports: ReturnType<typeof createP45PortAdapters>;
+  readonly jail: JailSpawnPort;
+  readonly workflowRunner: WorkflowRunner;
+  readonly resolveWorkflowDefinition: (workflowId: string) => WorkflowDefinition | null;
   readonly arbiter: InputArbiter;
   readonly takeover: TakeoverController;
   readonly credentialBroker: CredentialBroker;
@@ -605,6 +1325,18 @@ export function createBotPlatformWiring(opts: {
   readonly resolveRepoPath?: (repoId: string) => string;
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
+  const jail = createProcessJailSpawnPort({ vault: ports.vault, homeDir: opts.homeDir });
+  const workflowRunner = createProductionWorkflowRunner({
+    db: opts.db,
+    homeDir: opts.homeDir,
+    policy: ports.policy,
+    jail,
+    vault: ports.vault,
+  });
+  const resolveWorkflowDefinition = createWorkflowDefinitionResolver({
+    db: opts.db,
+    homeDir: opts.homeDir,
+  });
   const arbiter = new InputArbiter();
   const takeover = new TakeoverController({ arbiter });
   const persistedEstop = new SqliteEstopStore(opts.db);
@@ -637,6 +1369,9 @@ export function createBotPlatformWiring(opts: {
 
   return {
     ports,
+    jail,
+    workflowRunner,
+    resolveWorkflowDefinition,
     arbiter,
     takeover,
     credentialBroker,
@@ -691,6 +1426,8 @@ export function recoverBotPlatformOnBoot(opts: {
           const res = consumeApprovalRecord(opts.db, {
             approvalId: req.approvalId,
             botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
             payloadSha256: req.payloadSha256,
             policyEpoch: req.policyEpoch,
             nowMs: req.nowMs,
