@@ -161,7 +161,6 @@ export class DesktopApp {
         return this.toLifecycleWindowHandle(created);
       },
       flushState: async () => {
-        this.recyclingWindow = this.window;
         await this.window.flushState();
       },
       canRecycle: () =>
@@ -182,7 +181,11 @@ export class DesktopApp {
     const liveBrowserWindow = () =>
       this.window && !this.window.isDestroyed() ? this.window.window : null;
     this.badge = new AppBadge(liveBrowserWindow, this.asset("badge.png"));
-    this.browser = new NativeBrowserFeature({ window: liveBrowserWindow, log: this.log });
+    this.browser = new NativeBrowserFeature({
+      window: liveBrowserWindow,
+      reservedPorts: () => this.currentServerReservedPorts(),
+      log: this.log,
+    });
     registerBridge({
       info: () => this.info(),
       origin: () => this.window?.serverOrigin ?? null,
@@ -403,9 +406,29 @@ export class DesktopApp {
         if (!bw.isDestroyed()) bw.restore();
       },
       destroy: () => {
-        if (!bw.isDestroyed()) bw.destroy();
+        if (bw.isDestroyed()) return;
+        this.recyclingWindow = mainWindow;
+        try {
+          bw.destroy();
+        } finally {
+          if (!bw.isDestroyed() && this.recyclingWindow === mainWindow) {
+            this.recyclingWindow = null;
+          }
+        }
       },
     };
+  }
+
+  private currentServerReservedPorts(): readonly number[] {
+    const rawUrl = this.conn?.url ?? this.window?.serverOrigin;
+    if (!rawUrl) return [];
+    try {
+      const parsed = new URL(rawUrl);
+      const p = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+      return Number.isInteger(p) && p >= 1 && p <= 65535 ? [p] : [];
+    } catch {
+      return [];
+    }
   }
 
   private bindWindowLifecycleEvents(mainWindow: MainWindow): void {

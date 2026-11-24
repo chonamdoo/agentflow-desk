@@ -183,7 +183,16 @@ export class AfConflictTracker {
     this.rotationStep += 1;
 
     const result: AfWorktreeOverlap[] = [];
-    for (const [projectId, projectRuns] of liveByProject) {
+    const liveEntries = [...liveByProject.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const projectOffset = liveEntries.length > 0 ? step % liveEntries.length : 0;
+    const orderedEntries =
+      projectOffset === 0
+        ? liveEntries
+        : [...liveEntries.slice(projectOffset), ...liveEntries.slice(0, projectOffset)];
+    for (const trackedProject of this.loggedCapState.keys()) {
+      if (!liveByProject.has(trackedProject)) this.loggedCapState.delete(trackedProject);
+    }
+    for (const [projectId, projectRuns] of orderedEntries) {
       if (projectRuns.length < 2 || remainingTotalRuns < 2 || this.shutdown.signal.aborted) {
         continue;
       }

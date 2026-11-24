@@ -725,7 +725,6 @@ export function createServices(opts: ServicesOptions): AppServices {
     workspaceFs: (session) =>
       workspaceFsFor({ runner: opts.runner, runners, home: opts.paths.home }, session),
   };
-  const activeTabBySession = new Map<string, string>();
   const computerCommitTool = createComputerCommitTool({
     gate: services.computerCommitGate,
     readLiveTarget: async ({
@@ -742,7 +741,6 @@ export function createServices(opts: ServicesOptions): AppServices {
       } catch {
         return undefined;
       }
-      activeTabBySession.set(sessionId, activeTab.tabId);
       const liveBinding = computeBrowserTargetBinding({
         ...step,
         url: parsed.toString(),
@@ -751,19 +749,17 @@ export function createServices(opts: ServicesOptions): AppServices {
         origin: liveBinding.origin,
         url: liveBinding.url,
         targetHash: liveBinding.targetHash,
+        tabId: activeTab.tabId,
       };
     },
-    dispatchStep: async ({ sessionId, step, destination }) => {
-      const pinnedTabId = activeTabBySession.get(sessionId);
-      activeTabBySession.delete(sessionId);
-      return dispatchComputerBrowserStep(
+    dispatchStep: async ({ sessionId, step, destination, liveTabId }) =>
+      dispatchComputerBrowserStep(
         services.browser,
         sessionId,
         step,
         destination.url.toString(),
-        pinnedTabId,
-      );
-    },
+        liveTabId,
+      ),
   });
   services.tools = new ToolRegistry([...allTools, computerCommitTool], services, opts.log);
   return services;

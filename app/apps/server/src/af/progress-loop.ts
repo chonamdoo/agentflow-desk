@@ -122,7 +122,7 @@ export class AfProgressLoop {
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private cachedHostId: string | undefined;
-  private roundRobinOffset = 0;
+  private readonly roundRobinOffsetByProject = new Map<string, number>();
 
   constructor(
     readonly deps: AfProgressLoopDeps,
@@ -240,10 +240,12 @@ export class AfProgressLoop {
     const nowMs = this.now();
     const seenLiveBackoffKeys = new Set<string>();
     const seenLiveControllerKeys = new Set<string>();
+    const seenProjectIds = new Set<string>();
 
     for (const project of this.deps.db.getProjects()) {
       if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
       if (!this.deps.db.canReadProjectSnapshot(project.id)) continue;
+      seenProjectIds.add(project.id);
 
       const cardByRun = new Map<string, ProjectionCardRecord>();
       for (const card of this.deps.db.getCards(project.id)) {
@@ -251,11 +253,14 @@ export class AfProgressLoop {
       }
 
       const runs = this.deps.db.getRuns(project.id);
-      const startIndex = runs.length > 0 ? this.roundRobinOffset % runs.length : 0;
+      const prevOffset = this.roundRobinOffsetByProject.get(project.id) ?? 0;
+      const startIndex = runs.length > 0 ? prevOffset % runs.length : 0;
       const orderedRuns =
         startIndex === 0 ? runs : [...runs.slice(startIndex), ...runs.slice(0, startIndex)];
       if (runs.length > 1) {
-        this.roundRobinOffset = (this.roundRobinOffset + 1) % runs.length;
+        this.roundRobinOffsetByProject.set(project.id, (startIndex + 1) % runs.length);
+      } else {
+        this.roundRobinOffsetByProject.delete(project.id);
       }
 
       for (const runRecord of orderedRuns) {
@@ -368,6 +373,9 @@ export class AfProgressLoop {
     }
     for (const key of this.suppressedControllers.keys()) {
       if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
+    }
+    for (const projectId of this.roundRobinOffsetByProject.keys()) {
+      if (!seenProjectIds.has(projectId)) this.roundRobinOffsetByProject.delete(projectId);
     }
 
     if (this.deps.onDeadlineChanged) {

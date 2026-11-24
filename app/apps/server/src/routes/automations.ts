@@ -94,6 +94,7 @@ export function automationRoutes(s: AppServices) {
     )
     .post("/import", importLimit, jsonBody(ImportAutomationsRequest), (c) => {
       const req = c.req.valid("json");
+      assertNoPlaintextSecrets({ text: JSON.stringify(req) });
       const result = a.definitions.importFrom(req);
       a.refresh();
       const body: ImportAutomationsResponse = {

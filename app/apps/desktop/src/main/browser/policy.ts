@@ -198,10 +198,12 @@ export function isAllowedBrowserEgressUrl(
     return false;
   }
   if (parsed.protocol === "about:") {
-    return parsed.pathname === "blank" || parsed.pathname === "srcdoc";
+    return (
+      isAllowedBrowserUrl(rawUrl) && (parsed.pathname === "blank" || parsed.pathname === "srcdoc")
+    );
   }
   if (parsed.protocol === "data:" || parsed.protocol === "blob:") {
-    return true;
+    return isAllowedBrowserUrl(rawUrl);
   }
   if (
     parsed.protocol !== "http:" &&

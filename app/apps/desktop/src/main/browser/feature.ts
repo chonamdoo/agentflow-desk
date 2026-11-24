@@ -5,6 +5,7 @@ import { NativeBrowsers } from "./native-browsers";
 
 export interface NativeBrowserFeatureOptions {
   window: () => BrowserWindow | null;
+  reservedPorts?: () => readonly number[];
   log: (message: string) => void;
 }
 
@@ -24,6 +25,7 @@ export class NativeBrowserFeature {
         const win = opts.window();
         if (win && !win.isDestroyed()) win.webContents.send(CHANNELS.browserShortcut, shortcut);
       },
+      reservedPorts: opts.reservedPorts,
       log: opts.log,
     });
   }

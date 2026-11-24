@@ -242,9 +242,15 @@ export class Projector {
     this.cwd = options.cwd ?? homedir();
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS;
-    this.reconcileTimeoutS = options.reconcileTimeoutS ?? DEFAULT_RECONCILE_TIMEOUT_S;
-    this.watchTimeoutMs = options.watchTimeoutMs ?? DEFAULT_WATCH_TIMEOUT_MS;
+    this.reconcileIntervalMs = clampPositiveMs(
+      options.reconcileIntervalMs,
+      DEFAULT_RECONCILE_INTERVAL_MS,
+    );
+    this.reconcileTimeoutS = clampPositiveMs(
+      options.reconcileTimeoutS,
+      DEFAULT_RECONCILE_TIMEOUT_S,
+    );
+    this.watchTimeoutMs = clampPositiveMs(options.watchTimeoutMs, DEFAULT_WATCH_TIMEOUT_MS);
     this.watchBackoffBaseMs = clampPositiveMs(
       options.watchBackoffBaseMs,
       DEFAULT_WATCH_BACKOFF_BASE_MS,
@@ -268,7 +274,10 @@ export class Projector {
       options.watchMaxFastPages,
       DEFAULT_WATCH_MAX_FAST_PAGES,
     );
-    this.watchHealthyAfterMs = options.watchHealthyAfterMs ?? DEFAULT_WATCH_HEALTHY_AFTER_MS;
+    this.watchHealthyAfterMs = clampPositiveMs(
+      options.watchHealthyAfterMs,
+      DEFAULT_WATCH_HEALTHY_AFTER_MS,
+    );
     this.onSnapshot = options.onSnapshot;
     this.onWatchError = options.onWatchError;
     this.onWatchRecovered = options.onWatchRecovered;

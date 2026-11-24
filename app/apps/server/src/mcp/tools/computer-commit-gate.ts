@@ -65,6 +65,7 @@ export interface BrowserTargetBinding {
   readonly origin: string;
   readonly url: string;
   readonly targetHash: string;
+  readonly tabId?: string;
 }
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "consumed" | "invalidated";
@@ -474,6 +475,7 @@ export interface ComputerCommitToolDeps {
     egress: SafeEgressGuard;
     binding: BrowserTargetBinding;
     approvalId?: string;
+    liveTabId?: string;
   }) => Promise<string>;
 }
 
@@ -522,6 +524,7 @@ export function createComputerCommitTool(
           egress,
           binding: check.binding,
           approvalId: check.approvalId,
+          liveTabId: liveTarget?.tabId,
         });
         return redactVaultSecrets(output, secrets);
       } catch (error) {

@@ -29,6 +29,7 @@ export interface SessionBrowserHost {
   onShortcut(shortcut: NativeBrowserShortcut): void;
   product: string;
   userAgent: string;
+  reservedPorts?: () => readonly number[];
   log(message: string): void;
 }
 
@@ -54,14 +55,31 @@ export interface NativeTab {
   visible: boolean;
 }
 
+const guardedPartitions = new WeakSet<Session>();
+
+function redactUrlForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === "http:" ||
+      parsed.protocol === "https:" ||
+      parsed.protocol === "ws:" ||
+      parsed.protocol === "wss:"
+    ) {
+      return `${parsed.origin}${parsed.pathname}`.slice(0, 200);
+    }
+    return `${parsed.protocol}//<redacted>`;
+  } catch {
+    return rawUrl.split(/[?#]/)[0]?.slice(0, 200) ?? "<invalid-url>";
+  }
+}
+
 /**
  * One CodeDen session's native browser (§17 Phase 2): its tabs as `WebContentsView`s in the
  * session's own partition, laid over the CodeDen window, and the CDP relay the runner drives
  * them through. Views are hidden, never removed, while they live: a removed view stops
  * answering captures.
  */
-const guardedPartitions = new WeakSet<Session>();
-
 export class SessionBrowser implements RelayHost {
   readonly relay: CdpRelay;
   readonly secret = randomBytes(32).toString("hex");
@@ -77,11 +95,11 @@ export class SessionBrowser implements RelayHost {
     if (!guardedPartitions.has(host.partition) && host.partition.webRequest) {
       guardedPartitions.add(host.partition);
       host.partition.webRequest.onBeforeRequest((details, callback) => {
-        if (isAllowedBrowserEgressUrl(details.url)) {
+        if (isAllowedBrowserEgressUrl(details.url, host.reservedPorts?.())) {
           callback({});
           return;
         }
-        host.log(`browser: blocked subresource egress to ${details.url.slice(0, 200)}`);
+        host.log(`browser: blocked subresource egress to ${redactUrlForLog(details.url)}`);
         callback({ cancel: true });
       });
     }
@@ -178,10 +196,10 @@ export class SessionBrowser implements RelayHost {
     for (const listener of this.added) listener(target);
     this.host.changed();
     if (!opts.popup && opts.url && opts.url !== "about:blank") {
-      if (isAllowedBrowserEgressUrl(opts.url)) {
+      if (isAllowedBrowserEgressUrl(opts.url, this.host.reservedPorts?.())) {
         contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
       } else {
-        this.host.log(`browser: blocked initial navigation to ${opts.url.slice(0, 200)}`);
+        this.host.log(`browser: blocked initial navigation to ${redactUrlForLog(opts.url)}`);
       }
     }
     return tab;
@@ -214,10 +232,10 @@ export class SessionBrowser implements RelayHost {
   private guard(tab: NativeTab): void {
     const contents = tab.view.webContents;
     const refuse = (event: { preventDefault(): void }, url: string) => {
-      if (isAllowedBrowserEgressUrl(url)) return;
+      if (isAllowedBrowserEgressUrl(url, this.host.reservedPorts?.())) return;
       event.preventDefault();
       if (isExternalOnlyUrl(url)) void shell.openExternal(url);
-      else this.host.log(`browser: blocked navigation to ${url.slice(0, 200)}`);
+      else this.host.log(`browser: blocked navigation to ${redactUrlForLog(url)}`);
     };
     contents.on("will-navigate", (event, url) => refuse(event, url));
     contents.on("will-frame-navigate", (event) => refuse(event, event.url));
@@ -228,7 +246,7 @@ export class SessionBrowser implements RelayHost {
         void shell.openExternal(url);
         return { action: "deny" };
       }
-      if (!isAllowedBrowserEgressUrl(url)) return { action: "deny" };
+      if (!isAllowedBrowserEgressUrl(url, this.host.reservedPorts?.())) return { action: "deny" };
       // Popups become tabs of the same session, keeping `window.opener`.
       return {
         action: "allow",
