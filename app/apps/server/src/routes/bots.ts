@@ -49,7 +49,7 @@ const HandbackObservationSchema = z.object({
 const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("control"),
-    action: z.enum(["take_control", "hand_back"]),
+    action: z.enum(["take_control", "hand_back", "recover_autonomous"]),
     site: z.string().trim().min(1).max(255).optional(),
   }),
   z.object({
@@ -531,6 +531,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
               source: "desktop_local",
               site: parsed.data.site,
             });
+          } else if (parsed.data.action === "recover_autonomous") {
+            deps.botPlatform.takeover.recoverToAutonomous({ persistedEstopped: false });
           } else {
             deps.botPlatform.takeover.humanHandback();
           }
@@ -592,10 +594,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         return c.json(result);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Delegation verification failed";
-        if (/not found|unknown delegation/i.test(message)) {
+        if (/not found|unknown(?: or unsubmitted)? delegation/i.test(message)) {
           return c.json({ error: { code: "delegation_not_found", message } }, 404);
         }
-        return c.json({ error: { code: "delegation_verify_failed", message } }, 409);
+        throw err;
       }
     })
     .post("/workspace/scan", async (c) => {

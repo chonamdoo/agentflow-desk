@@ -1018,6 +1018,8 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         const botPlatform = createBotPlatformWiring({
           db: db.client,
           homeDir: platformDir,
+          afInvoker: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+          resolveRepoPath: () => platformDir,
           runners: {
             home: () =>
               ({
@@ -1052,6 +1054,18 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         });
         setRequestMobileSession(mobTakeReq, { id: "mob-owner-1", scope: "mobile:standard" });
         expect((await fullRoutes.request(mobTakeReq)).status).toBe(403);
+
+        const recoverAutoRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ kind: "control", action: "recover_autonomous" }),
+          },
+          loopbackEnv,
+        );
+        expect(recoverAutoRes.status).toBe(200);
+        expect(botPlatform.takeover.getState()).toBe("AUTONOMOUS");
 
         const takeControlRes = await fullRoutes.request(
           "/tickets/dispatch",
@@ -1100,7 +1114,14 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           loopbackEnv,
         );
         expect(verifyHandbackRes.status).toBe(200);
-        expect(botPlatform.takeover.getState()).toBe("BLOCKED_RECOVERY");
+        expect(botPlatform.takeover.getState()).toBe("AUTONOMOUS");
+
+        const unknownDelRes = await fullRoutes.request(
+          "/delegations/nonexistent-delegation-id/verify",
+          { method: "POST" },
+          loopbackEnv,
+        );
+        expect(unknownDelRes.status).toBe(404);
 
         const secondTakeControlRes = await fullRoutes.request(
           "/tickets/dispatch",
