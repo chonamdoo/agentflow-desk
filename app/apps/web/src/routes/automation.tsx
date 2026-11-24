@@ -2,7 +2,7 @@ import type { AutonomyLevel } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronLeft, Save, Workflow } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { AutomationForm } from "@/components/automations/automation-form";
 import { DetailActions, OriginBadges } from "@/components/automations/detail-actions";
@@ -26,6 +26,10 @@ import { automationKeys, useAutomation } from "@/lib/automations";
 import { localTimezone } from "@/lib/cron";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { PageHeader } from "./page-header";
+
+export function serializeAutomationDraft(draft: AutomationDraft): string {
+  return JSON.stringify(draft);
+}
 
 /**
  * Automation detail (§10): the same editor as New automation, always editable for automations
@@ -65,6 +69,16 @@ export function AutomationPage({
     onError: (e) => toast.error("Couldn't save", { description: e.message }),
   });
 
+  const savedAutomation = item?.automation;
+  const savedDraftSnapshot = useMemo(
+    () => (savedAutomation ? serializeAutomationDraft(draftFromAutomation(savedAutomation)) : null),
+    [savedAutomation],
+  );
+  const currentDraftSnapshot = useMemo(
+    () => (draft ? serializeAutomationDraft(draft) : null),
+    [draft],
+  );
+
   if (error) {
     return <div className="p-8 text-sm text-muted-foreground">{error.message}</div>;
   }
@@ -74,7 +88,7 @@ export function AutomationPage({
   const a = item.automation;
   const readOnly = item.readOnly;
   const tz = project.timezone ?? localTimezone();
-  const dirty = JSON.stringify(draftFromAutomation(a)) !== JSON.stringify(draft);
+  const dirty = savedDraftSnapshot !== currentDraftSnapshot;
   const problems = draftProblems(draft, tz);
 
   return (

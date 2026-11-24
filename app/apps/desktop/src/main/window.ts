@@ -1,4 +1,6 @@
-import { writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { BrowserWindow, nativeTheme, type Rectangle, screen, shell } from "electron";
 import { applyContentSecurityPolicy } from "./content-security";
 import { allowPermission, externalUrl, isServerUrl, redactToken } from "./security";
@@ -30,6 +32,9 @@ export class MainWindow {
   private origin: string | null = null;
   private quitting = false;
   private lastRendererExit = -Infinity;
+  private saveTimer: NodeJS.Timeout | undefined;
+  private pendingState: WindowState | null = null;
+  private writeLoop: Promise<void> | null = null;
 
   constructor(private readonly opts: MainWindowOptions) {
     const saved = readWindowState(opts.stateFile);
@@ -61,7 +66,7 @@ export class MainWindow {
     });
     if (bounds.maximized) this.window.maximize();
     this.zoomControl = new WindowZoom(this.window.webContents, saved?.zoomFactor, () =>
-      this.saveState(),
+      this.scheduleSaveState(),
     );
     this.window.once("ready-to-show", () => {
       if (opts.show) this.show();
@@ -130,6 +135,19 @@ export class MainWindow {
   /** Let the next close really close (Quit). */
   allowClose(): void {
     this.quitting = true;
+    void this.flushState();
+  }
+
+  flushState(): Promise<void> {
+    this.clearSaveTimer();
+    const snapshot = this.captureState();
+    if (snapshot !== null) {
+      this.pendingState = snapshot;
+    }
+    if (this.writeLoop === null && this.pendingState !== null) {
+      this.writeLoop = this.drainStateWrites();
+    }
+    return this.writeLoop ?? Promise.resolve();
   }
 
   /** Lock navigation to the server and hand everything else to the OS. */
@@ -171,37 +189,81 @@ export class MainWindow {
   }
 
   private trackBounds(): void {
-    let timer: NodeJS.Timeout | undefined;
-    const save = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => this.saveState(), 400);
-    };
+    const schedule = () => this.scheduleSaveState();
     for (const event of ["resize", "move", "maximize", "unmaximize"] as const) {
-      this.window.on(event as "resize", save);
+      this.window.on(event as "resize", schedule);
     }
     this.window.on("close", (event) => {
-      this.saveState();
+      void this.flushState();
       if (this.quitting) return;
       event.preventDefault();
       // Keep running in the tray, or (with that setting off) closing the window quits.
       if (this.opts.hideOnClose()) this.window.hide();
       else this.opts.quit();
     });
+    this.window.on("closed", () => {
+      this.clearSaveTimer();
+    });
   }
 
-  private saveState(): void {
-    if (this.window.isDestroyed() || this.window.isMinimized()) return;
+  private clearSaveTimer(): void {
+    if (this.saveTimer !== undefined) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+    }
+  }
+
+  private scheduleSaveState(): void {
+    this.clearSaveTimer();
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      void this.flushState();
+    }, 400);
+  }
+
+  private captureState(): WindowState | null {
+    if (this.window.isDestroyed() || this.window.isMinimized()) return null;
     const b: Rectangle = this.window.isMaximized()
       ? this.window.getNormalBounds()
       : this.window.getBounds();
-    const state: WindowState = {
+    return {
       ...b,
       maximized: this.window.isMaximized(),
       zoomFactor: this.zoomControl.factor,
     };
+  }
+
+  private async drainStateWrites(): Promise<void> {
     try {
-      writeFileSync(this.opts.stateFile, JSON.stringify(state));
+      while (this.pendingState !== null) {
+        const next = this.pendingState;
+        this.pendingState = null;
+        await this.writeStateAtomically(next);
+      }
+    } finally {
+      this.writeLoop = null;
+    }
+  }
+
+  private async writeStateAtomically(state: WindowState): Promise<void> {
+    const tmpFile = `${this.opts.stateFile}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      const existing = await lstat(this.opts.stateFile).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (existing?.isSymbolicLink()) {
+        throw new Error(`refusing to overwrite symbolic link at ${this.opts.stateFile}`);
+      }
+      await mkdir(dirname(this.opts.stateFile), { recursive: true });
+      await writeFile(tmpFile, JSON.stringify(state), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      await rename(tmpFile, this.opts.stateFile);
     } catch (error) {
+      await unlink(tmpFile).catch(() => undefined);
       this.opts.log(`window: could not save its state: ${String(error)}`);
     }
   }
