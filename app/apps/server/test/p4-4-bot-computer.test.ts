@@ -1117,6 +1117,15 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     shortRedactor.dispose();
     expect(shortRedactor.getFingerprints().size).toBe(0);
 
+    for (let trial = 0; trial < 64; trial += 1) {
+      const r = new OpaqueLeakRedactor();
+      r.registerSecretFingerprint(Buffer.from(secret, "utf8"));
+      const out = r.redactText(`prefix-${trial}-offset ${jsonStr} | ${lowerHexUrl}`);
+      expect(out).not.toContain(JSON.stringify(secret).slice(1, -1));
+      expect(out).not.toContain("S3cr3t!Pass%2f");
+      r.dispose();
+    }
+
     const unsaltedSha = createHash("sha256").update(secret).digest("hex");
     expect(h.redactor.getFingerprints().has(unsaltedSha)).toBe(false);
     expect(h.redactor.getFingerprints().size).toBe(1);

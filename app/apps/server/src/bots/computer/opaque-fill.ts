@@ -334,7 +334,7 @@ export class OpaqueLeakRedactor {
 
   constructor() {
     this.hmacKey = randomBytes(32);
-    this.rollingBase = ((this.hmacKey.readUInt32BE(0) | 1) % 65_521) + 257;
+    this.rollingBase = (this.hmacKey.readUInt32BE(0) % 65_521) + 257;
     this.rollingSalt = this.hmacKey.readUInt32BE(4);
   }
 
