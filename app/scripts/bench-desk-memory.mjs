@@ -154,6 +154,7 @@ export function parseArgs(argv) {
     help: out.help,
     json: out.json,
     ciSmoke: out.ciSmoke,
+    scenario: out.scenario,
     skipElectron: out.skipElectron || (out.ciSmoke && !out.withElectron),
     sessions: out.sessions ?? (out.ciSmoke ? 4 : 50),
     events: out.events ?? (out.ciSmoke ? 400 : 60000),
