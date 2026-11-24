@@ -148,32 +148,7 @@ export class DesktopApp {
         quit: () => this.quit("tray"),
       },
     );
-    this.rendererLifecycle = new RendererLifecycleController({
-      createWindow: async (snapshot) => {
-        const created = this.createMainWindow(false);
-        this.window = created;
-        this.loaded = false;
-        if (snapshot?.route) this.pendingPath = snapshot.route;
-        this.bindWindowLifecycleEvents(created);
-        if (this.conn && !this.quitting) {
-          void this.loadUi();
-        }
-        return this.toLifecycleWindowHandle(created);
-      },
-      flushState: async () => {
-        await this.window.flushState();
-      },
-      canRecycle: () =>
-        this.loaded &&
-        !this.connecting &&
-        this.uiLoad === undefined &&
-        Boolean(this.browser) &&
-        this.browser.browsers.views().length === 0,
-      onRecycled: () => {
-        this.loaded = false;
-      },
-      log: this.log,
-    });
+    this.rendererLifecycle = this.createRendererLifecycle();
     this.window = this.createMainWindow(!this.args.hidden && !openedAtLogin());
     this.rendererLifecycle.attachWindow(this.toLifecycleWindowHandle(this.window));
     this.bindWindowLifecycleEvents(this.window);
@@ -380,6 +355,35 @@ export class DesktopApp {
         this.loaded = false;
         if (retry) void this.loadUi();
         else void this.window.showRecovery();
+      },
+      log: this.log,
+    });
+  }
+
+  private createRendererLifecycle(): RendererLifecycleController {
+    return new RendererLifecycleController({
+      createWindow: async (snapshot) => {
+        const created = this.createMainWindow(false);
+        this.window = created;
+        this.loaded = false;
+        if (snapshot?.route) this.pendingPath = snapshot.route;
+        this.bindWindowLifecycleEvents(created);
+        if (this.conn && !this.quitting) {
+          void this.loadUi();
+        }
+        return this.toLifecycleWindowHandle(created);
+      },
+      flushState: async () => {
+        await this.window.flushState();
+      },
+      canRecycle: () =>
+        this.loaded &&
+        !this.connecting &&
+        this.uiLoad === undefined &&
+        Boolean(this.browser) &&
+        this.browser.browsers.views().length === 0,
+      onRecycled: () => {
+        this.loaded = false;
       },
       log: this.log,
     });

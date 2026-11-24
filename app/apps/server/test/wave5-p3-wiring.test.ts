@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { afActionChoiceKey, afActionKey } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfConflictTracker } from "../src/af/conflict";
@@ -13,12 +14,15 @@ import {
   type ProjectorResult,
   type WatchProcess,
 } from "../src/af/projector";
+import { DEFAULT_AFDESK_FLAGS } from "../src/afdesk-flags";
+import { ChannelPairingStore } from "../src/channels/pairing-store";
 import { SignedWebhookIngress, signWebhookPayload } from "../src/channels/webhook-ingress";
 import {
   ComputerCommitGate,
   computeBrowserTargetBinding,
   createComputerCommitTool,
 } from "../src/mcp/tools/computer-commit-gate";
+import { channelGatewayRoutes } from "../src/routes/channels";
 import { remoteImageRoutes } from "../src/routes/remote-image";
 import { errorResponse } from "../src/routes/validate";
 import { startServer } from "../src/server";
@@ -857,7 +861,232 @@ describe("Wave 5.1–5.3 production wiring", () => {
     expect(startedOrder[1]?.startsWith("proj-b:")).toBe(true);
     expect(startedOrder[2]?.startsWith("proj-a:")).toBe(true);
     expect(startedOrder[3]?.startsWith("proj-b:")).toBe(true);
+
+    const canReadSpy = vi
+      .spyOn(db, "canReadProjectSnapshot")
+      .mockImplementation((id) => id !== "proj-a");
+    await loop.tick();
+    await loop.waitForInFlight();
+    canReadSpy.mockRestore();
+
+    const offsets = (loop as unknown as { roundRobinOffsetByProject: Map<string, number> })
+      .roundRobinOffsetByProject;
+    expect(offsets.has("proj-a")).toBe(true);
+    expect(offsets.has("proj-b")).toBe(true);
+
+    db.applySnapshot({
+      schema: "af-board/1",
+      projects: [{ ...projA, id: "proj-a" }],
+    });
+    const unreadableA = vi
+      .spyOn(db, "canReadProjectSnapshot")
+      .mockImplementation((id) => id !== "proj-a");
+    await loop.tick();
+    await loop.waitForInFlight();
+    unreadableA.mockRestore();
+    expect(offsets.has("proj-a")).toBe(true);
+    expect(offsets.has("proj-b")).toBe(false);
+
     await loop.stop();
     db.close();
+  });
+
+  it("executes channel approve and decide actions strictly via projected board argv and rejects unready/mismatched actions with 409", async () => {
+    const dir = makeTempDir("wave5-chan-act-");
+    const wtPath = join(dir, "wt-1");
+    mkdirSync(wtPath, { recursive: true });
+    const db = new ProjectionDb(projectionDbPath(dir));
+    let activeDb: ProjectionDb | null = null;
+    const afCalls: Array<{ argv: string[]; kind: string; human?: boolean }> = [];
+    const deliveredCodes: string[] = [];
+
+    const approveAction = {
+      op: "approve" as const,
+      approval_id: "appr-1",
+      argv: ["approve", "--run", "run-1", "--id", "appr-1"],
+    };
+    const decideChoice = {
+      label: "Proceed",
+      value: "1",
+      argv: [
+        "decision",
+        "answer",
+        "--worktree",
+        wtPath,
+        "--run",
+        "run-1",
+        "--option",
+        "1",
+        "--if-unanswered",
+        "--",
+        "dec-1",
+      ],
+    };
+    const decideAction = {
+      op: "decide" as const,
+      decision: "dec-1",
+      choices: [decideChoice],
+    };
+
+    const app = new Hono()
+      .onError((error, c) => errorResponse(error, c))
+      .route(
+        "/",
+        channelGatewayRoutes({
+          pairingStore: new ChannelPairingStore(),
+          flags: DEFAULT_AFDESK_FLAGS,
+          getProjectionDb: () => activeDb,
+          resolveProjectPath: async (projectId) => (projectId === "proj-wave5" ? dir : undefined),
+          af: async (call) => {
+            afCalls.push({ argv: [...call.argv], kind: call.kind, human: call.human });
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          deliverPairingCode: (delivery) => {
+            deliveredCodes.push(delivery.confirmationCode);
+          },
+        }),
+      );
+
+    try {
+      const pairReq = await app.request("/pairings/request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: "telegram",
+          senderId: "op-1",
+          displayName: "Operator",
+          requestedScopes: ["board:read", "action:approve"],
+        }),
+      });
+      expect(pairReq.status).toBe(201);
+      const pairingId = ((await pairReq.json()) as { pending: { pairingId: string } }).pending
+        .pairingId;
+
+      const localEnv = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+      const confirmReq = await app.request(
+        "/pairings/confirm",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pairingId,
+            confirmationCode: deliveredCodes[0],
+            confirmedHuman: true,
+          }),
+        },
+        localEnv,
+      );
+      expect(confirmReq.status).toBe(201);
+      const confirmed = (await confirmReq.json()) as { token: string; record: { id: string } };
+
+      const issueTicket = async (payload: Record<string, unknown>) => {
+        const res = await app.request(
+          "/tickets",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              project: "proj-wave5",
+              run: "run-1",
+              recordId: confirmed.record.id,
+              provider: "telegram",
+              channelId: "chat-1",
+              ...payload,
+            }),
+          },
+          localEnv,
+        );
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { ticket: { actionId: string } }).ticket.actionId;
+      };
+
+      const sendApprove = async (messageId: string, actionId: string) =>
+        app.request("/inbound", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "127.0.0.1:4310",
+            "x-channel-token": confirmed.token,
+          },
+          body: JSON.stringify({
+            provider: "telegram",
+            channelId: "chat-1",
+            senderId: "op-1",
+            messageId,
+            text: `/approve ${actionId}`,
+          }),
+        });
+
+      const unreadyId = await issueTicket({
+        op: "approve",
+        actionKey: afActionKey(approveAction),
+      });
+      const unreadyRes = await sendApprove("msg-unready", unreadyId);
+      expect(unreadyRes.status).toBe(409);
+      expect(await unreadyRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
+      expect(afCalls).toHaveLength(0);
+
+      const snapshot = makeBoardSnapshot(dir, 1);
+      const firstProj = snapshot.projects[0];
+      const firstRun = firstProj?.board.runs[0];
+      if (!firstProj || !firstRun) throw new Error("expected snapshot run");
+      db.applySnapshot({
+        ...snapshot,
+        projects: [
+          {
+            ...firstProj,
+            board: {
+              ...firstProj.board,
+              runs: [
+                {
+                  ...firstRun,
+                  actions: [approveAction, decideAction],
+                },
+              ],
+            },
+          },
+        ],
+      });
+      activeDb = db;
+
+      const mismatchId = await issueTicket({
+        op: "approve",
+        actionKey: "approve:wrong-key",
+      });
+      const mismatchRes = await sendApprove("msg-mismatch", mismatchId);
+      expect(mismatchRes.status).toBe(409);
+      expect(await mismatchRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
+      expect(afCalls).toHaveLength(0);
+
+      const validApproveId = await issueTicket({
+        op: "approve",
+        actionKey: afActionKey(approveAction),
+      });
+      const approveRes = await sendApprove("msg-approve", validApproveId);
+      expect(approveRes.status).toBe(200);
+      expect(afCalls).toHaveLength(1);
+      expect(afCalls[0]).toEqual({
+        argv: ["approve", "--run", "run-1", "--id", "appr-1"],
+        kind: "write",
+        human: false,
+      });
+
+      const validDecideId = await issueTicket({
+        op: "decide",
+        actionKey: afActionKey(decideAction),
+        choiceIndex: 0,
+        choiceKey: afActionChoiceKey(decideChoice),
+      });
+      const decideRes = await sendApprove("msg-decide", validDecideId);
+      expect(decideRes.status).toBe(200);
+      expect(afCalls).toHaveLength(2);
+      expect(afCalls[1]).toEqual({
+        argv: decideChoice.argv,
+        kind: "write",
+        human: false,
+      });
+    } finally {
+      db.close();
+    }
   });
 });

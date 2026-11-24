@@ -80,13 +80,13 @@ const IssueTicketBody = z
   .object({
     project: z.string().min(1).max(128),
     run: z.string().min(1).max(128),
-    actionKey: z.string().min(1).max(160),
+    actionKey: z.string().min(1).max(4_096),
     op: z.enum(["approve", "decide"]),
     recordId: z.string().min(1).max(160),
     provider: ChannelProviderSchema,
     channelId: z.string().min(1).max(160),
     choiceIndex: z.number().int().min(0).max(64).optional(),
-    choiceKey: z.string().min(1).max(128).optional(),
+    choiceKey: z.string().min(1).max(4_096).optional(),
     ttlMs: z
       .number()
       .int()

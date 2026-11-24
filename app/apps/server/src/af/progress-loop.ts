@@ -242,6 +242,7 @@ export class AfProgressLoop {
     const seenLiveBackoffKeys = new Set<string>();
     const seenLiveControllerKeys = new Set<string>();
     const seenProjectIds = new Set<string>();
+    const unreadableProjectIds = new Set<string>();
     let completedFullScan = true;
 
     const projects = this.deps.db.getProjects();
@@ -263,7 +264,7 @@ export class AfProgressLoop {
         break;
       }
       if (!this.deps.db.canReadProjectSnapshot(project.id)) {
-        completedFullScan = false;
+        unreadableProjectIds.add(project.id);
         continue;
       }
       seenProjectIds.add(project.id);
@@ -398,14 +399,24 @@ export class AfProgressLoop {
     }
 
     if (completedFullScan) {
+      const isUnreadableKey = (compositeKey: string): boolean => {
+        const sep = compositeKey.indexOf(":");
+        return sep >= 0 && unreadableProjectIds.has(compositeKey.slice(0, sep));
+      };
       for (const key of this.attemptedRetries.keys()) {
-        if (!seenLiveBackoffKeys.has(key)) this.attemptedRetries.delete(key);
+        if (!seenLiveBackoffKeys.has(key) && !isUnreadableKey(key)) {
+          this.attemptedRetries.delete(key);
+        }
       }
       for (const key of this.suppressedControllers.keys()) {
-        if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
+        if (!seenLiveControllerKeys.has(key) && !isUnreadableKey(key)) {
+          this.suppressedControllers.delete(key);
+        }
       }
       for (const projectId of this.roundRobinOffsetByProject.keys()) {
-        if (!seenProjectIds.has(projectId)) this.roundRobinOffsetByProject.delete(projectId);
+        if (!seenProjectIds.has(projectId) && !unreadableProjectIds.has(projectId)) {
+          this.roundRobinOffsetByProject.delete(projectId);
+        }
       }
     }
 

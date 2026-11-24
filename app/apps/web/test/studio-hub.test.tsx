@@ -193,7 +193,7 @@ const SAMPLE_DELIVERABLES: readonly StudioDeliverableItem[] = [
     studioId: "tpl-shorts-sketch",
     sessionId: "sess-shorts-1",
     filename: "기준표.md",
-    kind: "spec",
+    kind: "criteria",
     mimeType: "text/markdown",
     sizeBytes: 4200,
     sha256: "1".repeat(64),

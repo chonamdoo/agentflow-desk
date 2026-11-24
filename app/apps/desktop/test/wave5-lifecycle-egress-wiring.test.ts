@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAllowedBrowserEgressUrl } from "../src/main/browser/policy";
 import type { Connection } from "../src/main/connection";
 import { DesktopApp } from "../src/main/desktop-app";
-import {
+import type {
   RendererLifecycleController,
-  type RendererWindowHandle,
+  RendererWindowHandle,
 } from "../src/main/renderer-lifecycle";
 import type { MainWindow } from "../src/main/window";
 
@@ -21,7 +21,9 @@ type DesktopAppWiringInternals = {
   conn: Connection | undefined;
   window: MainWindow;
   loaded: boolean;
+  browser: { browsers: { views: () => unknown[] } };
   rendererLifecycle: RendererLifecycleController | undefined;
+  createRendererLifecycle(): RendererLifecycleController;
   currentServerReservedPorts(): readonly number[];
   toLifecycleWindowHandle(mainWindow: MainWindow): RendererWindowHandle;
   bindWindowLifecycleEvents(mainWindow: MainWindow): void;
@@ -35,7 +37,9 @@ function makeDesktopApp(): DesktopAppWiringInternals {
     fake: true,
     deepLink: null,
   });
-  return instance as unknown as DesktopAppWiringInternals;
+  const internals = instance as unknown as DesktopAppWiringInternals;
+  internals.browser = { browsers: { views: () => [] } };
+  return internals;
 }
 
 function makeFakeMainWindow(opts: {
@@ -200,22 +204,14 @@ describe("Wave 5 desktop browser egress policy (F-19 & B2)", () => {
 });
 
 describe("Wave 5 desktop E3+H1 DesktopApp lifecycle wiring (F-20 & B4)", () => {
-  it("awaits MainWindow.flushState() strictly before destroy and suppresses async closed on intentional recycle via real DesktopApp handlers", async () => {
+  it("runs DesktopApp.createRendererLifecycle() flushState/canRecycle/onRecycled and suppresses async closed on intentional recycle", async () => {
     const events: string[] = [];
     const app = makeDesktopApp();
     const { mainWindow } = makeFakeMainWindow({ events, asyncClosed: true });
     app.window = mainWindow;
-    app.loaded = true;
+    app.loaded = false;
 
-    const controller = new RendererLifecycleController({
-      createWindow: () => app.toLifecycleWindowHandle(mainWindow),
-      flushState: async () => {
-        await app.window.flushState();
-      },
-      onRecycled: () => {
-        app.loaded = false;
-      },
-    });
+    const controller = app.createRendererLifecycle();
     app.rendererLifecycle = controller;
     const externalSpy = vi.spyOn(controller, "onWindowClosedExternally");
 
@@ -223,6 +219,10 @@ describe("Wave 5 desktop E3+H1 DesktopApp lifecycle wiring (F-20 & B4)", () => {
     app.bindWindowLifecycleEvents(mainWindow);
 
     controller.onWindowHidden();
+    const blocked = await controller.forceRecycleIfHidden();
+    expect(blocked).toEqual({ recycled: false, blockedBy: "external_guard_active" });
+
+    app.loaded = true;
     const res = await controller.forceRecycleIfHidden();
     await Promise.resolve();
     await Promise.resolve();
@@ -246,12 +246,7 @@ describe("Wave 5 desktop E3+H1 DesktopApp lifecycle wiring (F-20 & B4)", () => {
     app.window = mainWindow;
     app.loaded = true;
 
-    const controller = new RendererLifecycleController({
-      createWindow: () => app.toLifecycleWindowHandle(mainWindow),
-      flushState: async () => {
-        await app.window.flushState();
-      },
-    });
+    const controller = app.createRendererLifecycle();
     app.rendererLifecycle = controller;
     const externalSpy = vi.spyOn(controller, "onWindowClosedExternally");
 
@@ -272,15 +267,14 @@ describe("Wave 5 desktop E3+H1 DesktopApp lifecycle wiring (F-20 & B4)", () => {
     controller.dispose();
   });
 
-  it("notifies controller on normal external window closed without recycle", () => {
+  it("notifies controller on normal external window closed without recycle via DesktopApp.createRendererLifecycle()", () => {
     const events: string[] = [];
     const app = makeDesktopApp();
     const { mainWindow, emitter } = makeFakeMainWindow({ events });
     app.window = mainWindow;
+    app.loaded = true;
 
-    const controller = new RendererLifecycleController({
-      createWindow: () => app.toLifecycleWindowHandle(mainWindow),
-    });
+    const controller = app.createRendererLifecycle();
     app.rendererLifecycle = controller;
     const externalSpy = vi.spyOn(controller, "onWindowClosedExternally");
 
