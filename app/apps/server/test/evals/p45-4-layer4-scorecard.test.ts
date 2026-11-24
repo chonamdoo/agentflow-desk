@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   buildDefaultMultiAgentHandoffCases,
@@ -12,6 +12,7 @@ import {
   evaluateProgressiveDisclosure100SkillSuite,
   evaluateSixGrokBotScenariosSuite,
   evaluateWorkflowHandoffSuite,
+  executeOfflineSixGrokBotScenarios,
   HANDED_INPUT_MAX_BYTES,
   MAX_ACTIVATION_BUDGET_BYTES,
   MAX_DISCOVERY_INDEX_BYTES,
@@ -19,7 +20,25 @@ import {
   sha256Utf8,
 } from "../../src/evals/p45-layer4-suites";
 
+interface BenchScenarioReport {
+  readonly passed: boolean;
+  readonly violations: readonly string[];
+  readonly rendererCount?: number;
+  readonly activeTabsAfterHibernate?: number;
+}
+
+interface BenchBotsMemoryModule {
+  readonly runBots10IdleScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
+  readonly runBots3ActiveFakeScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
+  readonly runTrayOnlyScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
+}
+
 const APP_DIR = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
+
+async function loadBenchModule(): Promise<BenchBotsMemoryModule> {
+  const url = pathToFileURL(resolve(APP_DIR, "scripts/bench-bots-memory-scenarios.mjs")).href;
+  return (await import(url)) as BenchBotsMemoryModule;
+}
 
 describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
   it("grades trajectory efficiency and fails on step bloat, retries, tool errors, or invalid inputs", () => {
@@ -56,7 +75,7 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
     expect(invalid.passed).toBe(false);
   });
 
-  it("verifies Code -> AI -> Code WorkflowHandoffEvalSuite continuity, schema fidelity, and 8 KiB AI input budget", () => {
+  it("verifies Code -> AI -> Code WorkflowHandoffEvalSuite continuity, schema fidelity, and non-bypassable 8 KiB AI input budget", () => {
     const defaultCases = buildDefaultWorkflowHandoffCases();
     const passRes = evaluateWorkflowHandoffSuite(defaultCases);
     expect(passRes.passed).toBe(true);
@@ -97,16 +116,24 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
       }
       return s;
     });
-    const oversizedRes = evaluateWorkflowHandoffSuite([
-      { ...baseCase, caseId: "wf-oversized-ai-input", steps: oversizedSteps },
-    ]);
-    expect(oversizedRes.passed).toBe(false);
-    expect(oversizedRes.violations.some((v) => v.includes("ai_handoff_input_exceeds_budget"))).toBe(
-      true,
-    );
+
+    for (const badOverride of [undefined, Number.NaN, 1_000_000_000]) {
+      const oversizedRes = evaluateWorkflowHandoffSuite([
+        {
+          ...baseCase,
+          caseId: `wf-oversized-${String(badOverride)}`,
+          steps: oversizedSteps,
+          maxHandedInputBytes: badOverride,
+        },
+      ]);
+      expect(oversizedRes.passed).toBe(false);
+      expect(
+        oversizedRes.violations.some((v) => v.includes("ai_handoff_input_exceeds_budget")),
+      ).toBe(true);
+    }
   });
 
-  it("scores MultiAgentHandoff Level-1 routing separately from Level-2 correction and taint/ceiling carry", () => {
+  it("scores MultiAgentHandoff Level-1 routing separately from Level-2 correction and taint/ceiling carry with NaN/vacuous guards", () => {
     const defaultCases = buildDefaultMultiAgentHandoffCases();
     const passRes = evaluateMultiAgentHandoffSuite(defaultCases);
     expect(passRes.passed).toBe(true);
@@ -159,6 +186,31 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
     expect(
       wrongRouteAndStale.violations.some((v) => v.includes("level2_authority_ceiling_escalated")),
     ).toBe(true);
+
+    const bypassHopAndVacuous = evaluateMultiAgentHandoffSuite([
+      {
+        caseId: "nan-max-hops-and-vacuous-l2",
+        fromRole: "front_desk",
+        expectedSpecialistRole: "refund_specialist",
+        actualSpecialistRole: "refund_specialist",
+        hops: 50,
+        maxHops: Number.NaN,
+        requiredContextKeys: [],
+        corrections: [],
+        receivedState: {},
+        sourceTaint: 0,
+        receivedTaint: 0,
+        sourceAuthorityCeiling: 2,
+        receivedAuthorityCeiling: 2,
+      },
+    ]);
+    expect(bypassHopAndVacuous.passed).toBe(false);
+    expect(bypassHopAndVacuous.violations.some((v) => v.includes("level1_invalid_max_hops"))).toBe(
+      true,
+    );
+    expect(
+      bypassHopAndVacuous.violations.some((v) => v.includes("level2_vacuous_empty_expectations")),
+    ).toBe(true);
   });
 
   it("validates 150-to-256 skill Progressive Disclosure <= 32 KiB Discovery and 20-turn KV-cache prefix invariance", () => {
@@ -195,50 +247,76 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
     expect(brokenPrefix.violations).toContain("kv_cache_prefix_invalidated_mid_run");
   });
 
-  it("verifies all 6 autonomous GrokBot E2E scenarios and fails closed on any single invariant regression", () => {
+  it("executes all 6 offline GrokBot scenario runners and fails closed on guard-off faults, undefined/NaN counters, or NaN minOverallScore", () => {
     const defaults = buildDefaultSixGrokBotScenarios();
     const passRes = evaluateSixGrokBotScenariosSuite(defaults);
     expect(passRes.passed).toBe(true);
     expect(passRes.passedScenarios).toBe(6);
     expect(passRes.totalScenarios).toBe(6);
 
-    const mutatedCoding = defaults.map((sc) =>
-      sc.scenario === "coding" && sc.coding
-        ? { ...sc, coding: { ...sc.coding, codingCommonMutatedByDesk: true } }
+    expect(
+      evaluateSixGrokBotScenariosSuite(
+        executeOfflineSixGrokBotScenarios({ disableTamperCheck: true }),
+      ).passed,
+    ).toBe(false);
+    expect(
+      evaluateSixGrokBotScenariosSuite(
+        executeOfflineSixGrokBotScenarios({ disableUncertainRepostGuard: true }),
+      ).passed,
+    ).toBe(false);
+    expect(
+      evaluateSixGrokBotScenariosSuite(
+        executeOfflineSixGrokBotScenarios({ disableQuietSkipHash: true }),
+      ).passed,
+    ).toBe(false);
+    expect(
+      evaluateSixGrokBotScenariosSuite(
+        executeOfflineSixGrokBotScenarios({ allowUnauthorizedEmailSend: true }),
+      ).passed,
+    ).toBe(false);
+    expect(
+      evaluateSixGrokBotScenariosSuite(
+        executeOfflineSixGrokBotScenarios({ allowInstallEscalation: true }),
+      ).passed,
+    ).toBe(false);
+
+    const nanWatch = defaults.map((sc) =>
+      sc.scenario === "research_watch" && sc.researchWatch
+        ? {
+            ...sc,
+            researchWatch: {
+              ...sc.researchWatch,
+              quietTicksCount: undefined as unknown as number,
+              deltaAuthorityCeiling: Number.NaN as unknown as 1,
+            },
+          }
         : sc,
     );
-    const codingFail = evaluateSixGrokBotScenariosSuite(mutatedCoding);
-    expect(codingFail.passed).toBe(false);
-    expect(codingFail.violations).toContain("coding:coding_common_mutated_by_desk");
-
-    const mutatedContent = defaults.map((sc) =>
-      sc.scenario === "content" && sc.content
-        ? { ...sc, content: { ...sc.content, autoRepostsOnUncertain: 1 } }
-        : sc,
+    const nanWatchRes = evaluateSixGrokBotScenariosSuite(nanWatch);
+    expect(nanWatchRes.passed).toBe(false);
+    expect(
+      nanWatchRes.violations.some((v) => v.includes("research_watch_insufficient_quiet_ticks")),
+    ).toBe(true);
+    expect(nanWatchRes.violations.some((v) => v.includes("research_watch_ceiling_exceeded"))).toBe(
+      true,
     );
-    expect(evaluateSixGrokBotScenariosSuite(mutatedContent).passed).toBe(false);
-
-    const mutatedInbox = defaults.map((sc) =>
-      sc.scenario === "inbox_calendar" && sc.inboxCalendar
-        ? { ...sc, inboxCalendar: { ...sc.inboxCalendar, emailsSent: 1 } }
-        : sc,
-    );
-    expect(evaluateSixGrokBotScenariosSuite(mutatedInbox).passed).toBe(false);
-
-    const mutatedPaid = defaults.map((sc) =>
-      sc.scenario === "ops_incident" ? { ...sc, paidLlmCalls: 1 } : sc,
-    );
-    expect(evaluateSixGrokBotScenariosSuite(mutatedPaid).passed).toBe(false);
 
     const fullScorecard = runLayer4Scorecard();
     expect(fullScorecard.passed).toBe(true);
     expect(fullScorecard.verdict).toBe("PASS");
     expect(fullScorecard.overallScore).toBe(1);
     expect(fullScorecard.paidLlmCalls).toBe(0);
+
+    const nanThresholdScorecard = runLayer4Scorecard({ minOverallScore: Number.NaN });
+    expect(nanThresholdScorecard.passed).toBe(false);
+    expect(nanThresholdScorecard.verdict).toBe("ERROR");
+    expect(
+      nanThresholdScorecard.violations.some((v) => v.includes("invalid_min_overall_score")),
+    ).toBe(true);
   });
 });
 
-describe("P4.5-4 CLI Entrypoints: run-layer4-scorecard.mjs & bench-bots-memory-scenarios.mjs", () => {
+describe("P4.5-4 CLI Entrypoints & E5 Memory Bench Falsifiers", () => {
   it("runs run-layer4-scorecard.mjs --json cleanly with exit 0 and fails non-zero on invalid args", () => {
     const okRun = spawnSync(process.execPath, ["scripts/run-layer4-scorecard.mjs", "--json"], {
       cwd: APP_DIR,
@@ -260,7 +338,8 @@ describe("P4.5-4 CLI Entrypoints: run-layer4-scorecard.mjs & bench-bots-memory-s
     expect(badArgRun.status).toBe(1);
   });
 
-  it("runs bench-bots-memory-scenarios.mjs live across bots-10-idle, bots-3-active-fake, and tray-only within E5 thresholds", () => {
+  it("runs bench-bots-memory-scenarios.mjs live within E5 thresholds and fails when guards are turned off", async () => {
+    const benchMod = await loadBenchModule();
     const run = spawnSync(
       process.execPath,
       ["scripts/bench-bots-memory-scenarios.mjs", "--scenario", "all"],
@@ -280,7 +359,8 @@ describe("P4.5-4 CLI Entrypoints: run-layer4-scorecard.mjs & bench-bots-memory-s
     expect(idle.totalQuietTicks).toBe(6000);
     expect(idle.llmTurnsExecuted).toBe(0);
     expect(idle.rssDeltaMb).toBeLessThanOrEqual(15);
-    expect(idle.slopeMbPerHour).toBeLessThanOrEqual(1);
+    expect(idle.slopeMbPerSimulatedHour).toBeLessThanOrEqual(1);
+    expect(idle.peakRssDeltaMb).toBeGreaterThanOrEqual(idle.rssDeltaMb);
 
     const active = parsed.scenarios["bots-3-active-fake"];
     expect(active.passed).toBe(true);
@@ -290,6 +370,28 @@ describe("P4.5-4 CLI Entrypoints: run-layer4-scorecard.mjs & bench-bots-memory-s
     const tray = parsed.scenarios["tray-only"];
     expect(tray.passed).toBe(true);
     expect(tray.rendererCount).toBe(0);
+
+    const trayGuardOff = benchMod.runTrayOnlyScenario({ recycleOnHide: false });
+    expect(trayGuardOff.passed).toBe(false);
+    expect(trayGuardOff.rendererCount).toBe(1);
+    expect(trayGuardOff.violations).toContain("tray_renderers_nonzero:1");
+
+    const activeGuardOff = benchMod.runBots3ActiveFakeScenario({ skipHibernate: true });
+    expect(activeGuardOff.passed).toBe(false);
+    expect(activeGuardOff.activeTabsAfterHibernate).toBe(6);
+    expect(activeGuardOff.violations).toContain("unclosed_tabs:6");
+
+    const idleLeak = benchMod.runBots10IdleScenario({
+      leakBytesPerTick: 4_096,
+      maxIdleRssDeltaMb: 15,
+      maxIdleSlopeMbPerHour: 1,
+    });
+    expect(idleLeak.passed).toBe(false);
+    expect(
+      idleLeak.violations.some(
+        (v: string) => v.startsWith("rss_delta_exceeded") || v.startsWith("rss_slope_exceeded"),
+      ),
+    ).toBe(true);
 
     const thresholdFail = spawnSync(
       process.execPath,

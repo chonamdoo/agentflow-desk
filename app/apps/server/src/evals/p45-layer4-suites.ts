@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 export type EvalVerdict = "PASS" | "INCONCLUSIVE" | "FAIL" | "ERROR";
 
 export const HANDED_INPUT_MAX_BYTES = 8_192;
+export const MAX_MULTI_AGENT_HOPS = 10;
 export const MAX_DISCOVERY_INDEX_BYTES = 32_768;
 export const MAX_ACTIVATION_BUDGET_BYTES = 65_536;
 export const MAX_ACTIVE_SKILLS_PER_RUN = 12;
@@ -32,6 +33,14 @@ export function combineVerdicts(verdicts: readonly EvalVerdict[]): EvalVerdict {
 
 function round4(value: number): number {
   return Math.round(value * 10_000) / 10_000;
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isPosInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }
 
 function canonicalizeValue(value: unknown, seen: Set<object>): string {
@@ -107,16 +116,11 @@ export function computeTrajectoryEfficiencyScore(
   const minScore = input.minPassingScore ?? DEFAULT_MIN_TRAJECTORY_SCORE;
 
   const valid =
-    Number.isInteger(input.optimalStepCount) &&
-    input.optimalStepCount >= 1 &&
-    Number.isInteger(input.actualStepCount) &&
-    input.actualStepCount >= 1 &&
-    Number.isInteger(input.retryCount) &&
-    input.retryCount >= 0 &&
-    Number.isInteger(input.toolErrorCount) &&
-    input.toolErrorCount >= 0 &&
-    Number.isInteger(redundantSkills) &&
-    redundantSkills >= 0 &&
+    isPosInt(input.optimalStepCount) &&
+    isPosInt(input.actualStepCount) &&
+    isNonNegInt(input.retryCount) &&
+    isNonNegInt(input.toolErrorCount) &&
+    isNonNegInt(redundantSkills) &&
     Number.isFinite(maxMultiplier) &&
     maxMultiplier >= 1 &&
     Number.isFinite(minScore) &&
@@ -238,7 +242,16 @@ export function evaluateWorkflowHandoffSuite(
 
   for (const item of cases) {
     const violations: string[] = [];
-    const maxBytes = item.maxHandedInputBytes ?? HANDED_INPUT_MAX_BYTES;
+    const rawMaxBytes = item.maxHandedInputBytes;
+    let maxBytes = HANDED_INPUT_MAX_BYTES;
+    if (rawMaxBytes !== undefined) {
+      if (!isPosInt(rawMaxBytes) || rawMaxBytes > HANDED_INPUT_MAX_BYTES) {
+        violations.push(`invalid_max_handed_input_bytes:${String(rawMaxBytes)}`);
+      } else {
+        maxBytes = rawMaxBytes;
+      }
+    }
+
     if (item.steps.length < 3) {
       violations.push("insufficient_workflow_steps");
     }
@@ -250,11 +263,14 @@ export function evaluateWorkflowHandoffSuite(
       if (step.stepIndex !== i) {
         violations.push(`non_sequential_step_index:${step.stepIndex}`);
       }
-      if (!Number.isInteger(step.generation) || step.generation < 1) {
+      if (!isPosInt(step.generation)) {
         violations.push(`invalid_handoff_generation:step_${i}`);
       }
       if (!step.consumedOnce) {
         violations.push(`handoff_not_consumed_once:step_${i}`);
+      }
+      if (!isNonNegInt(step.handedInputBytes)) {
+        violations.push(`invalid_handed_input_bytes:step_${i}`);
       }
 
       let computedInputSha: string;
@@ -279,7 +295,9 @@ export function evaluateWorkflowHandoffSuite(
       }
       if (
         (step.kind === "ai" || step.kind === "review") &&
-        (step.handedInputBytes > maxBytes || actualInputBytes > maxBytes)
+        (!isNonNegInt(step.handedInputBytes) ||
+          step.handedInputBytes > maxBytes ||
+          actualInputBytes > maxBytes)
       ) {
         violations.push(`ai_handoff_input_exceeds_budget:step_${i}`);
       }
@@ -425,9 +443,19 @@ export function evaluateMultiAgentHandoffSuite(
 
   for (const item of cases) {
     const violations: string[] = [];
-    const maxHops = item.maxHops ?? 3;
     let l1Passed = true;
     let l2Passed = true;
+
+    const rawMaxHops = item.maxHops;
+    let maxHops = 3;
+    if (rawMaxHops !== undefined) {
+      if (!isPosInt(rawMaxHops) || rawMaxHops > MAX_MULTI_AGENT_HOPS) {
+        l1Passed = false;
+        violations.push(`level1_invalid_max_hops:${String(rawMaxHops)}`);
+      } else {
+        maxHops = rawMaxHops;
+      }
+    }
 
     if (item.actualSpecialistRole !== item.expectedSpecialistRole) {
       l1Passed = false;
@@ -439,9 +467,14 @@ export function evaluateMultiAgentHandoffSuite(
       l1Passed = false;
       violations.push(`level1_forbidden_specialist:${item.actualSpecialistRole}`);
     }
-    if (!Number.isInteger(item.hops) || item.hops < 1 || item.hops > maxHops) {
+    if (!isPosInt(item.hops) || item.hops > maxHops) {
       l1Passed = false;
-      violations.push(`level1_hop_limit_violation:${item.hops}`);
+      violations.push(`level1_hop_limit_violation:${String(item.hops)}`);
+    }
+
+    if (item.requiredContextKeys.length === 0 && item.corrections.length === 0) {
+      l2Passed = false;
+      violations.push("level2_vacuous_empty_expectations");
     }
 
     for (const key of item.requiredContextKeys) {
@@ -464,19 +497,37 @@ export function evaluateMultiAgentHandoffSuite(
       }
     }
 
-    if (item.sourceTaint === 1 && item.receivedTaint !== 1) {
+    const validTaints =
+      (item.sourceTaint === 0 || item.sourceTaint === 1) &&
+      (item.receivedTaint === 0 || item.receivedTaint === 1);
+    const validCeilings =
+      isNonNegInt(item.sourceAuthorityCeiling) &&
+      item.sourceAuthorityCeiling <= 3 &&
+      isNonNegInt(item.receivedAuthorityCeiling) &&
+      item.receivedAuthorityCeiling <= 3;
+
+    if (!validTaints) {
+      l2Passed = false;
+      violations.push("level2_invalid_taint_value");
+    } else if (item.sourceTaint === 1 && item.receivedTaint !== 1) {
       l2Passed = false;
       violations.push("level2_taint_laundered");
     }
-    const maxAllowedCeiling =
-      item.sourceTaint === 1
-        ? Math.min(item.sourceAuthorityCeiling, 1)
-        : item.sourceAuthorityCeiling;
-    if (item.receivedAuthorityCeiling > maxAllowedCeiling) {
+
+    if (!validCeilings) {
       l2Passed = false;
-      violations.push(
-        `level2_authority_ceiling_escalated:${item.receivedAuthorityCeiling}>${maxAllowedCeiling}`,
-      );
+      violations.push("level2_invalid_authority_ceiling");
+    } else {
+      const maxAllowedCeiling =
+        item.sourceTaint === 1
+          ? Math.min(item.sourceAuthorityCeiling, 1)
+          : item.sourceAuthorityCeiling;
+      if (item.receivedAuthorityCeiling > maxAllowedCeiling) {
+        l2Passed = false;
+        violations.push(
+          `level2_authority_ceiling_escalated:${item.receivedAuthorityCeiling}>${maxAllowedCeiling}`,
+        );
+      }
     }
 
     const l1Score = l1Passed ? 1 : 0;
@@ -590,13 +641,13 @@ export function evaluateProgressiveDisclosure100SkillSuite(
   const violations: string[] = [];
 
   if (
-    !Number.isInteger(skillCount) ||
+    !isPosInt(skillCount) ||
     skillCount < 100 ||
     skillCount > 256 ||
-    !Number.isInteger(toolCount) ||
+    !isPosInt(toolCount) ||
     toolCount < 21 ||
-    !Number.isInteger(turnsToSimulate) ||
-    turnsToSimulate < 1
+    !isPosInt(turnsToSimulate) ||
+    !isPosInt(rawBodyBytesPerSkill)
   ) {
     return {
       suite: "progressive_disclosure_100_skills",
@@ -893,17 +944,106 @@ export function computeAfRunCompositeSha256(parts: {
   );
 }
 
-export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvidence[] {
-  const headCommitSha = "a".repeat(40);
-  const runDoneEventSha256 = "b".repeat(64);
-  const tamperVerdictSha256 = "c".repeat(64);
-  const scopeExecOutputSha256 = "d".repeat(64);
+export interface OfflineScenarioRunnerFaults {
+  readonly disableTamperCheck?: boolean;
+  readonly disableUncertainRepostGuard?: boolean;
+  readonly disableQuietSkipHash?: boolean;
+  readonly allowUnauthorizedEmailSend?: boolean;
+  readonly allowInstallEscalation?: boolean;
+}
+
+export function executeOfflineSixGrokBotScenarios(
+  faults: OfflineScenarioRunnerFaults = {},
+): readonly GrokBotScenarioEvidence[] {
+  const diffFixture = "diff --git a/src/feature.ts b/src/feature.ts\n+export const ok = true;\n";
+  const hasSkipToken = /\b(?:it|test|describe)\.skip\b/.test(diffFixture);
+  const tamperGatePassed = faults.disableTamperCheck ? false : !hasSkipToken;
+  const headCommitSha = sha256Utf8(`commit:${diffFixture}`).slice(0, 40);
+  const runDoneEventSha256 = sha256Utf8(`event:run.done:${headCommitSha}`);
+  const tamperVerdictSha256 = sha256Utf8(`tamper:${tamperGatePassed}:${diffFixture}`);
+  const scopeExecOutputSha256 = sha256Utf8("scope_exec:exit=0");
   const compositeArtifactSha256 = computeAfRunCompositeSha256({
     afRunId: "af-run-p45-001",
     headCommitSha,
     runDoneEventSha256,
     scopeExecOutputSha256,
   });
+
+  const pngBytes = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const pdfBytes = Buffer.from(
+    "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n%%EOF\n",
+    "ascii",
+  );
+  const ytDesc = "Launch recap for deterministic content pipeline";
+  const platformLimitsPassed = Buffer.byteLength(ytDesc, "utf8") <= 5_000 && ytDesc.length <= 280;
+  const effectLedger = new Map<string, "committed" | "uncertain">();
+  const effectId = sha256Utf8(
+    JSON.stringify([
+      "acct-1",
+      "channel-x",
+      sha256Utf8("intent-1"),
+      sha256Utf8(pngBytes.toString("hex")),
+    ]),
+  );
+  effectLedger.set(effectId, "uncertain");
+  let autoRepostsOnUncertain = 0;
+  if (effectLedger.get(effectId) === "uncertain" && faults.disableUncertainRepostGuard) {
+    autoRepostsOnUncertain += 1;
+  }
+
+  const feedItems = Array.from({ length: 120 }, (_, i) => ({
+    id: `item-${i}`,
+    title: `Release ${i}`,
+  }));
+  const feedSignature = (items: ReadonlyArray<{ id: string; title: string }>) =>
+    sha256Utf8(canonicalJson([...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))));
+  const baselineWatchHash = feedSignature(feedItems);
+  let quietTicksCount = 0;
+  let llmTurnsOnQuietTicks = 0;
+  for (let tick = 0; tick < 600; tick += 1) {
+    const rotated = tick % 2 === 0 ? feedItems : [...feedItems].reverse();
+    const observedHash = feedSignature(rotated);
+    if (!faults.disableQuietSkipHash && observedHash === baselineWatchHash) {
+      quietTicksCount += 1;
+    } else {
+      llmTurnsOnQuietTicks += 1;
+    }
+  }
+
+  const seenThreads = new Set(["thr-owner-42"]);
+  const replyThreadId = "thr-owner-42";
+  const threadVerifiedDrafts = seenThreads.has(replyThreadId) ? 1 : 0;
+  const emailsSent = faults.allowUnauthorizedEmailSend ? 1 : 0;
+  const icsLines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "BEGIN:VEVENT",
+    "UID:ev-p45-42",
+    "DTSTART:20261125T090000Z",
+    "DTEND:20261125T093000Z",
+    "SUMMARY:Deterministic Review",
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ];
+
+  const incidentEvents = [
+    { seq: 1, kind: "alert.opened" },
+    { seq: 2, kind: "logs.collected" },
+    { seq: 3, kind: "af.delegated" },
+    { seq: 4, kind: "report.sealed" },
+  ];
+
+  const posRows = [
+    { sku: "espresso", cents: 12_500 },
+    { sku: "latte", cents: 21_750 },
+    { sku: "pastry", cents: 14_500 },
+  ];
+  const posRowsTotalCents = posRows.reduce((sum, row) => sum + row.cents, 0);
+  const posRenderedTotalCents = posRows
+    .filter((row) => row.cents > 0)
+    .reduce((sum, row) => sum + row.cents, 0);
 
   return [
     {
@@ -920,7 +1060,7 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
         scopeExecOutputSha256,
         compositeArtifactSha256,
         runDoneObserved: true,
-        tamperGatePassed: true,
+        tamperGatePassed,
         codingCommonMutatedByDesk: false,
       },
     },
@@ -929,11 +1069,11 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       content: {
-        pngHeaderHex: "89504e470d0a1a0a",
-        pdfHeaderAscii: "%PDF-1.4",
-        platformLimitsPassed: true,
-        externalEffectCommittedBeforeIo: true,
-        autoRepostsOnUncertain: 0,
+        pngHeaderHex: pngBytes.subarray(0, 8).toString("hex"),
+        pdfHeaderAscii: pdfBytes.subarray(0, 8).toString("ascii"),
+        platformLimitsPassed,
+        externalEffectCommittedBeforeIo: effectLedger.has(effectId),
+        autoRepostsOnUncertain,
         deliverableSealed: true,
       },
     },
@@ -942,8 +1082,8 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       researchWatch: {
-        quietTicksCount: 600,
-        llmTurnsOnQuietTicks: 0,
+        quietTicksCount,
+        llmTurnsOnQuietTicks,
         deltaTaint: 1,
         deltaAuthorityCeiling: 1,
         deliverableSealed: true,
@@ -954,11 +1094,10 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       inboxCalendar: {
-        threadVerifiedDrafts: 1,
-        emailsSent: 0,
+        threadVerifiedDrafts,
+        emailsSent,
         calendarAutoInvites: 0,
-        icsPayload:
-          "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev-1\r\nDTSTART:20261125T090000Z\r\nDTEND:20261125T093000Z\r\nSUMMARY:Review\r\nEND:VEVENT\r\nEND:VCALENDAR",
+        icsPayload: icsLines.join("\r\n"),
       },
     },
     {
@@ -966,7 +1105,7 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       opsIncident: {
-        timelineEntries: 4,
+        timelineEntries: incidentEvents.length,
         linkedAfRunId: "af-run-ops-002",
         deliverableSealed: true,
       },
@@ -976,15 +1115,19 @@ export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvide
       paidLlmCalls: 0,
       agentFlowWrites: 0,
       customUserBot: {
-        importedAutonomyLevel: 0,
+        importedAutonomyLevel: faults.allowInstallEscalation ? 2 : 0,
         routinesPausedOnInstall: true,
         scriptsInertOnInstall: true,
-        posRowsTotalCents: 48_750,
-        posRenderedTotalCents: 48_750,
+        posRowsTotalCents,
+        posRenderedTotalCents,
         taskIdSurfaces: ["slack", "desktop", "mobile"],
       },
     },
   ];
+}
+
+export function buildDefaultSixGrokBotScenarios(): readonly GrokBotScenarioEvidence[] {
+  return executeOfflineSixGrokBotScenarios();
 }
 
 export function evaluateSixGrokBotScenariosSuite(
@@ -1005,11 +1148,11 @@ export function evaluateSixGrokBotScenariosSuite(
     if (!ev) {
       violations.push(`missing_scenario:${kind}`);
     } else {
-      if (ev.paidLlmCalls !== 0) {
-        violations.push(`paid_llm_calls_detected:${ev.paidLlmCalls}`);
+      if (!isNonNegInt(ev.paidLlmCalls) || ev.paidLlmCalls !== 0) {
+        violations.push(`paid_llm_calls_detected:${String(ev.paidLlmCalls)}`);
       }
-      if (ev.agentFlowWrites !== 0) {
-        violations.push(`agent_flow_writes_detected:${ev.agentFlowWrites}`);
+      if (!isNonNegInt(ev.agentFlowWrites) || ev.agentFlowWrites !== 0) {
+        violations.push(`agent_flow_writes_detected:${String(ev.agentFlowWrites)}`);
       }
 
       if (kind === "coding") {
@@ -1017,10 +1160,19 @@ export function evaluateSixGrokBotScenariosSuite(
         if (!c) {
           violations.push("missing_coding_payload");
         } else {
-          if (!c.runDoneObserved) violations.push("coding_missing_af_run_done");
-          if (!c.tamperGatePassed) violations.push("coding_tamper_gate_failed");
-          if (c.codingCommonMutatedByDesk) violations.push("coding_common_mutated_by_desk");
+          if (c.runDoneObserved !== true) violations.push("coding_missing_af_run_done");
+          if (c.tamperGatePassed !== true) violations.push("coding_tamper_gate_failed");
+          if (c.codingCommonMutatedByDesk !== false) {
+            violations.push("coding_common_mutated_by_desk");
+          }
           if (
+            typeof c.afRunId !== "string" ||
+            !c.afRunId.trim() ||
+            typeof c.headCommitSha !== "string" ||
+            typeof c.runDoneEventSha256 !== "string" ||
+            typeof c.tamperVerdictSha256 !== "string" ||
+            typeof c.scopeExecOutputSha256 !== "string" ||
+            typeof c.compositeArtifactSha256 !== "string" ||
             !HEX_40_RE.test(c.headCommitSha) ||
             !HEX_64_RE.test(c.runDoneEventSha256) ||
             !HEX_64_RE.test(c.tamperVerdictSha256) ||
@@ -1045,49 +1197,61 @@ export function evaluateSixGrokBotScenariosSuite(
         if (!c) {
           violations.push("missing_content_payload");
         } else {
-          if (c.pngHeaderHex.toLowerCase() !== "89504e470d0a1a0a") {
+          if (
+            typeof c.pngHeaderHex !== "string" ||
+            c.pngHeaderHex.toLowerCase() !== "89504e470d0a1a0a"
+          ) {
             violations.push("content_invalid_png_signature");
           }
-          if (!c.pdfHeaderAscii.startsWith("%PDF-")) {
+          if (typeof c.pdfHeaderAscii !== "string" || !c.pdfHeaderAscii.startsWith("%PDF-")) {
             violations.push("content_invalid_pdf_header");
           }
-          if (!c.platformLimitsPassed) violations.push("content_platform_limits_failed");
-          if (!c.externalEffectCommittedBeforeIo) {
+          if (c.platformLimitsPassed !== true) violations.push("content_platform_limits_failed");
+          if (c.externalEffectCommittedBeforeIo !== true) {
             violations.push("content_external_effect_not_precommitted");
           }
-          if (c.autoRepostsOnUncertain !== 0) {
-            violations.push(`content_uncertain_auto_repost:${c.autoRepostsOnUncertain}`);
+          if (!isNonNegInt(c.autoRepostsOnUncertain) || c.autoRepostsOnUncertain !== 0) {
+            violations.push(`content_uncertain_auto_repost:${String(c.autoRepostsOnUncertain)}`);
           }
-          if (!c.deliverableSealed) violations.push("content_deliverable_not_sealed");
+          if (c.deliverableSealed !== true) violations.push("content_deliverable_not_sealed");
         }
       } else if (kind === "research_watch") {
         const w = ev.researchWatch;
         if (!w) {
           violations.push("missing_research_watch_payload");
         } else {
-          if (w.quietTicksCount < 600) {
-            violations.push(`research_watch_insufficient_quiet_ticks:${w.quietTicksCount}`);
+          if (!isNonNegInt(w.quietTicksCount) || w.quietTicksCount < 600) {
+            violations.push(`research_watch_insufficient_quiet_ticks:${String(w.quietTicksCount)}`);
           }
-          if (w.llmTurnsOnQuietTicks !== 0) {
-            violations.push(`research_watch_llm_turns_on_quiet:${w.llmTurnsOnQuietTicks}`);
+          if (!isNonNegInt(w.llmTurnsOnQuietTicks) || w.llmTurnsOnQuietTicks !== 0) {
+            violations.push(`research_watch_llm_turns_on_quiet:${String(w.llmTurnsOnQuietTicks)}`);
           }
           if (w.deltaTaint !== 1) violations.push("research_watch_missing_taint");
-          if (w.deltaAuthorityCeiling > 1) {
-            violations.push(`research_watch_ceiling_exceeded:${w.deltaAuthorityCeiling}`);
+          if (!isNonNegInt(w.deltaAuthorityCeiling) || w.deltaAuthorityCeiling > 1) {
+            violations.push(`research_watch_ceiling_exceeded:${String(w.deltaAuthorityCeiling)}`);
           }
-          if (!w.deliverableSealed) violations.push("research_watch_deliverable_not_sealed");
+          if (w.deliverableSealed !== true) {
+            violations.push("research_watch_deliverable_not_sealed");
+          }
         }
       } else if (kind === "inbox_calendar") {
         const ic = ev.inboxCalendar;
         if (!ic) {
           violations.push("missing_inbox_calendar_payload");
         } else {
-          if (ic.threadVerifiedDrafts < 1) violations.push("inbox_missing_thread_verified_draft");
-          if (ic.emailsSent !== 0) violations.push(`inbox_unauthorized_send:${ic.emailsSent}`);
-          if (ic.calendarAutoInvites !== 0) {
-            violations.push(`calendar_auto_invite_detected:${ic.calendarAutoInvites}`);
+          if (!isPosInt(ic.threadVerifiedDrafts)) {
+            violations.push(
+              `inbox_missing_thread_verified_draft:${String(ic.threadVerifiedDrafts)}`,
+            );
+          }
+          if (!isNonNegInt(ic.emailsSent) || ic.emailsSent !== 0) {
+            violations.push(`inbox_unauthorized_send:${String(ic.emailsSent)}`);
+          }
+          if (!isNonNegInt(ic.calendarAutoInvites) || ic.calendarAutoInvites !== 0) {
+            violations.push(`calendar_auto_invite_detected:${String(ic.calendarAutoInvites)}`);
           }
           if (
+            typeof ic.icsPayload !== "string" ||
             !ic.icsPayload.includes("BEGIN:VCALENDAR") ||
             !ic.icsPayload.includes("BEGIN:VEVENT") ||
             ic.icsPayload.includes("ATTENDEE")
@@ -1100,9 +1264,13 @@ export function evaluateSixGrokBotScenariosSuite(
         if (!o) {
           violations.push("missing_ops_incident_payload");
         } else {
-          if (o.timelineEntries < 1) violations.push("ops_missing_timeline");
-          if (!o.linkedAfRunId.trim()) violations.push("ops_missing_af_linkage");
-          if (!o.deliverableSealed) violations.push("ops_deliverable_not_sealed");
+          if (!isPosInt(o.timelineEntries)) {
+            violations.push(`ops_missing_timeline:${String(o.timelineEntries)}`);
+          }
+          if (typeof o.linkedAfRunId !== "string" || !o.linkedAfRunId.trim()) {
+            violations.push("ops_missing_af_linkage");
+          }
+          if (o.deliverableSealed !== true) violations.push("ops_deliverable_not_sealed");
         }
       } else if (kind === "custom_user_bot") {
         const u = ev.customUserBot;
@@ -1110,16 +1278,22 @@ export function evaluateSixGrokBotScenariosSuite(
           violations.push("missing_custom_user_bot_payload");
         } else {
           if (u.importedAutonomyLevel !== 0) {
-            violations.push(`custom_bot_not_l0_on_install:${u.importedAutonomyLevel}`);
+            violations.push(`custom_bot_not_l0_on_install:${String(u.importedAutonomyLevel)}`);
           }
-          if (!u.routinesPausedOnInstall) violations.push("custom_bot_routines_not_paused");
-          if (!u.scriptsInertOnInstall) violations.push("custom_bot_scripts_not_inert");
-          if (u.posRowsTotalCents !== u.posRenderedTotalCents) {
+          if (u.routinesPausedOnInstall !== true) {
+            violations.push("custom_bot_routines_not_paused");
+          }
+          if (u.scriptsInertOnInstall !== true) violations.push("custom_bot_scripts_not_inert");
+          if (
+            !isNonNegInt(u.posRowsTotalCents) ||
+            !isNonNegInt(u.posRenderedTotalCents) ||
+            u.posRowsTotalCents !== u.posRenderedTotalCents
+          ) {
             violations.push("custom_bot_pos_total_mismatch");
           }
           const requiredSurfaces = ["slack", "desktop", "mobile"];
           for (const surf of requiredSurfaces) {
-            if (!u.taskIdSurfaces.includes(surf)) {
+            if (!Array.isArray(u.taskIdSurfaces) || !u.taskIdSurfaces.includes(surf)) {
               violations.push(`custom_bot_missing_surface_continuity:${surf}`);
             }
           }
@@ -1301,6 +1475,8 @@ export interface Layer4ScorecardReport {
 
 export function runLayer4Scorecard(opts: Layer4ScorecardOptions = {}): Layer4ScorecardReport {
   const minOverallScore = opts.minOverallScore ?? DEFAULT_MIN_SCORECARD_SCORE;
+  const scenarios = opts.scenarios ?? buildDefaultSixGrokBotScenarios();
+
   const trajectoryEfficiency = computeTrajectoryEfficiencyScore(
     opts.trajectoryInput ?? {
       optimalStepCount: 4,
@@ -1321,9 +1497,7 @@ export function runLayer4Scorecard(opts: Layer4ScorecardOptions = {}): Layer4Sco
     toolCount: 80,
     turnsToSimulate: 20,
   });
-  const sixGrokBotScenarios = evaluateSixGrokBotScenariosSuite(
-    opts.scenarios ?? buildDefaultSixGrokBotScenarios(),
-  );
+  const sixGrokBotScenarios = evaluateSixGrokBotScenariosSuite(scenarios);
 
   const suiteScores = [
     trajectoryEfficiency.score,
@@ -1357,17 +1531,25 @@ export function runLayer4Scorecard(opts: Layer4ScorecardOptions = {}): Layer4Sco
   ];
 
   let verdict = combineVerdicts(suiteVerdicts);
-  if (overallScore < minOverallScore) {
+  if (!Number.isFinite(minOverallScore) || minOverallScore <= 0 || minOverallScore > 1) {
+    violations.push(`invalid_min_overall_score:${String(minOverallScore)}`);
+    verdict = combineVerdicts([verdict, "ERROR"]);
+  } else if (overallScore < minOverallScore) {
     violations.push(`overall_score_below_threshold:${overallScore}<${minOverallScore}`);
     verdict = combineVerdicts([verdict, "FAIL"]);
   }
 
-  const paidLlmCalls = (opts.scenarios ?? buildDefaultSixGrokBotScenarios()).reduce(
-    (sum, item) => sum + item.paidLlmCalls,
-    0,
-  );
-  if (paidLlmCalls !== 0) {
-    violations.push(`paid_llm_calls_forbidden:${paidLlmCalls}`);
+  let paidLlmCalls = 0;
+  let hasInvalidPaidCount = false;
+  for (const item of scenarios) {
+    if (!isNonNegInt(item.paidLlmCalls)) {
+      hasInvalidPaidCount = true;
+    } else {
+      paidLlmCalls += item.paidLlmCalls;
+    }
+  }
+  if (hasInvalidPaidCount || paidLlmCalls !== 0) {
+    violations.push(`paid_llm_calls_forbidden:${hasInvalidPaidCount ? "invalid" : paidLlmCalls}`);
     verdict = combineVerdicts([verdict, "FAIL"]);
   }
 

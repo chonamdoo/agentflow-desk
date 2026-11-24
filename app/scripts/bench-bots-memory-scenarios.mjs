@@ -58,7 +58,7 @@ export function usageText() {
     "  --scenario <name>                 bots-10-idle | bots-3-active-fake | tray-only | all (default: all)",
     "  --json                            Output JSON report (default output is JSON)",
     "  --max-idle-rss-delta-mb <num>     Max RSS delta for bots-10-idle in MiB (default: 15)",
-    "  --max-idle-slope-mb-per-hour <n>  Max RSS slope for bots-10-idle in MiB/h (default: 1)",
+    "  --max-idle-slope-mb-per-hour <n>  Max simulated-schedule RSS slope in MiB/h (default: 1)",
     "  --max-active-rss-delta-mb <num>   Max post-idle RSS delta for bots-3-active-fake in MiB (default: 20)",
     "  --help                            Show this help message",
   ].join("\n");
@@ -110,10 +110,90 @@ function sha256Text(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+export class ActiveBotTabPool {
+  constructor(opts = {}) {
+    this.maxPreviewEntries = opts.maxPreviewEntries ?? MAX_PREVIEW_LRU_ENTRIES;
+    this.tabs = new Map();
+    this.previewLru = new Map();
+    this.revokedPreviewUrls = 0;
+  }
+
+  openTab(tabId, seedByte) {
+    this.tabs.set(tabId, {
+      tabId,
+      domNodes: Array.from({ length: 100 }, (_, n) => `node-${tabId}-${n}`),
+      snapshotBuf: Buffer.alloc(131_072, seedByte & 0xff),
+    });
+  }
+
+  recordPreviewBlob(key, bytes = 32_768) {
+    this.previewLru.delete(key);
+    this.previewLru.set(key, Buffer.alloc(bytes, 0x42));
+    while (this.previewLru.size > this.maxPreviewEntries) {
+      const oldest = this.previewLru.keys().next().value;
+      if (oldest === undefined) break;
+      this.previewLru.delete(oldest);
+      this.revokedPreviewUrls += 1;
+    }
+  }
+
+  hibernateAll() {
+    this.tabs.clear();
+    for (const key of [...this.previewLru.keys()]) {
+      this.previewLru.delete(key);
+      this.revokedPreviewUrls += 1;
+    }
+  }
+
+  activeTabCount() {
+    return this.tabs.size;
+  }
+
+  activePreviewCount() {
+    return this.previewLru.size;
+  }
+}
+
+export class TrayAmbientControllerHarness {
+  constructor(opts = {}) {
+    this.recycleOnHide = opts.recycleOnHide !== false;
+    this.liveRenderers = new Set();
+    this.polledTicks = 0;
+    this.lastSnapshot = null;
+  }
+
+  openWindow(id) {
+    this.liveRenderers.add(id);
+  }
+
+  hideToTray(id) {
+    if (this.recycleOnHide) {
+      this.liveRenderers.delete(id);
+    }
+  }
+
+  pollTick(tick) {
+    this.polledTicks += 1;
+    this.lastSnapshot = {
+      tick,
+      runningBots: 0,
+      needsYouCount: 0,
+      estopped: false,
+      rendererCount: this.liveRenderers.size,
+    };
+    return this.lastSnapshot;
+  }
+
+  activeRendererCount() {
+    return this.liveRenderers.size;
+  }
+}
+
 export function runBots10IdleScenario(thresholds = {}) {
   const maxRssDeltaMb = thresholds.maxIdleRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxIdleRssDeltaMb;
   const maxSlopeMbPerHour =
     thresholds.maxIdleSlopeMbPerHour ?? DEFAULT_E5_THRESHOLDS.maxIdleSlopeMbPerHour;
+  const leakBytesPerTick = thresholds.leakBytesPerTick ?? 0;
 
   const botCount = 10;
   const ticksPerBot = 600;
@@ -121,10 +201,12 @@ export function runBots10IdleScenario(thresholds = {}) {
   const ticksPerEpoch = ticksPerBot / epochs;
   const tempDir = mkdtempSync(join(tmpdir(), "af-e5-bots10-"));
   const dbPath = join(tempDir, "bots-idle.sqlite");
-  const db = new DatabaseSync(dbPath);
+  let db = null;
   const startedAtMs = Date.now();
+  const retainedLeak = [];
 
   try {
+    db = new DatabaseSync(dbPath);
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -197,6 +279,9 @@ export function runBots10IdleScenario(thresholds = {}) {
             } else {
               bot.quietSkips += 1;
               totalQuietTicks += 1;
+              if (leakBytesPerTick > 0) {
+                retainedLeak.push(Buffer.alloc(leakBytesPerTick, 0x55));
+              }
               bot.dedupSeen.set(`k:${tickIndex}`, simAt + 86_400_000);
               if (bot.dedupSeen.size > MAX_DEDUP_ENTRIES) {
                 const oldest = bot.dedupSeen.keys().next().value;
@@ -232,7 +317,10 @@ export function runBots10IdleScenario(thresholds = {}) {
     const rssDeltaMb = round4(finalRssMb - baselineRssMb);
     const peakRssDeltaMb = round4(toMb(peakRssBytes) - baselineRssMb);
     const heapDeltaMb = round4(finalHeapMb - baselineHeapMb);
-    const slopeMbPerHour = computeOlsSlope(samples.map((s) => ({ x: s.hour, y: s.rssMb })));
+    const slopeMbPerSimulatedHour = computeOlsSlope(
+      samples.map((s) => ({ x: s.hour, y: s.rssMb })),
+    );
+    const rssDeltaMbPer1kTicks = round4((rssDeltaMb / Math.max(1, totalQuietTicks)) * 1000);
 
     const violations = [];
     if (totalQuietTicks !== botCount * ticksPerBot) {
@@ -241,14 +329,14 @@ export function runBots10IdleScenario(thresholds = {}) {
     if (llmTurnsExecuted !== 0) {
       violations.push(`unexpected_llm_turns:${llmTurnsExecuted}`);
     }
-    if (rssDeltaMb > maxRssDeltaMb) {
+    if (!Number.isFinite(maxRssDeltaMb) || rssDeltaMb > maxRssDeltaMb) {
       violations.push(`rss_delta_exceeded:${rssDeltaMb}>${maxRssDeltaMb}`);
     }
-    if (peakRssDeltaMb > maxRssDeltaMb) {
+    if (!Number.isFinite(maxRssDeltaMb) || peakRssDeltaMb > maxRssDeltaMb) {
       violations.push(`peak_rss_delta_exceeded:${peakRssDeltaMb}>${maxRssDeltaMb}`);
     }
-    if (slopeMbPerHour > maxSlopeMbPerHour) {
-      violations.push(`rss_slope_exceeded:${slopeMbPerHour}>${maxSlopeMbPerHour}`);
+    if (!Number.isFinite(maxSlopeMbPerHour) || slopeMbPerSimulatedHour > maxSlopeMbPerHour) {
+      violations.push(`rss_slope_exceeded:${slopeMbPerSimulatedHour}>${maxSlopeMbPerHour}`);
     }
 
     return {
@@ -265,7 +353,10 @@ export function runBots10IdleScenario(thresholds = {}) {
       baselineHeapMb,
       finalHeapMb,
       heapDeltaMb,
-      slopeMbPerHour,
+      slopeMbPerHour: slopeMbPerSimulatedHour,
+      slopeMbPerSimulatedHour,
+      slopeUnit: "MiB_per_simulated_hour_at_1_tick_per_min",
+      rssDeltaMbPer1kTicks,
       simulatedHours: epochs,
       wallClockMs: Date.now() - startedAtMs,
       thresholds: {
@@ -275,7 +366,10 @@ export function runBots10IdleScenario(thresholds = {}) {
       violations,
     };
   } finally {
-    db.close();
+    retainedLeak.length = 0;
+    try {
+      db?.close();
+    } catch {}
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
@@ -283,6 +377,8 @@ export function runBots10IdleScenario(thresholds = {}) {
 export function runBots3ActiveFakeScenario(thresholds = {}) {
   const maxActiveRssDeltaMb =
     thresholds.maxActiveRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxActiveRssDeltaMb;
+  const skipHibernate = thresholds.skipHibernate === true;
+  const pool = thresholds.tabPool ?? new ActiveBotTabPool();
   const startedAtMs = Date.now();
   const botCount = 3;
   const tabsPerBot = 2;
@@ -296,37 +392,20 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
   const baselineRssMb = toMb(baselineMem.rss);
   const baselineHeapMb = toMb(baselineMem.heapUsed);
 
-  const previewLru = new Map();
-  let revokedUrls = 0;
-  let tabs = [];
-
   for (let b = 0; b < botCount; b += 1) {
     for (let t = 0; t < tabsPerBot; t += 1) {
-      tabs.push({
-        tabId: `bot-${b + 1}-tab-${t + 1}`,
-        domNodes: Array.from({ length: 100 }, (_, n) => `node-${b}-${t}-${n}`),
-        snapshotBuf: Buffer.alloc(131_072, (b + t + 1) & 0xff),
-      });
+      pool.openTab(`bot-${b + 1}-tab-${t + 1}`, b + t + 1);
     }
     for (let turn = 0; turn < turnsPerBot; turn += 1) {
-      const key = `blob:${b}:${turn}`;
-      previewLru.set(key, Buffer.alloc(32_768, 0x42));
-      while (previewLru.size > MAX_PREVIEW_LRU_ENTRIES) {
-        const oldest = previewLru.keys().next().value;
-        if (oldest === undefined) break;
-        previewLru.delete(oldest);
-        revokedUrls += 1;
-      }
+      pool.recordPreviewBlob(`blob:${b}:${turn}`, 32_768);
     }
   }
 
   const peakMem = process.memoryUsage();
   const peakRssDeltaMb = round4(toMb(peakMem.rss) - baselineRssMb);
 
-  tabs = [];
-  for (const key of [...previewLru.keys()]) {
-    previewLru.delete(key);
-    revokedUrls += 1;
+  if (!skipHibernate) {
+    pool.hibernateAll();
   }
   maybeRunGc();
 
@@ -335,10 +414,12 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
   const postIdleHeapMb = toMb(postIdleMem.heapUsed);
   const postIdleRssDeltaMb = round4(postIdleRssMb - baselineRssMb);
 
+  const activeTabs = pool.activeTabCount();
+  const activePreviews = pool.activePreviewCount();
   const violations = [];
-  if (tabs.length !== 0) violations.push(`unclosed_tabs:${tabs.length}`);
-  if (previewLru.size !== 0) violations.push(`unreleased_preview_blobs:${previewLru.size}`);
-  if (postIdleRssDeltaMb > maxActiveRssDeltaMb) {
+  if (activeTabs !== 0) violations.push(`unclosed_tabs:${activeTabs}`);
+  if (activePreviews !== 0) violations.push(`unreleased_preview_blobs:${activePreviews}`);
+  if (!Number.isFinite(maxActiveRssDeltaMb) || postIdleRssDeltaMb > maxActiveRssDeltaMb) {
     violations.push(`post_idle_rss_delta_exceeded:${postIdleRssDeltaMb}>${maxActiveRssDeltaMb}`);
   }
 
@@ -348,8 +429,9 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
     botCount,
     tabsPerBot,
     turnsPerBot,
-    activeTabsAfterHibernate: tabs.length,
-    revokedPreviewUrls: revokedUrls,
+    activeTabsAfterHibernate: activeTabs,
+    activePreviewsAfterHibernate: activePreviews,
+    revokedPreviewUrls: pool.revokedPreviewUrls,
     baselineRssMb,
     postIdleRssMb,
     postIdleRssDeltaMb,
@@ -364,30 +446,29 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
 
 export function runTrayOnlyScenario(thresholds = {}) {
   const maxTrayRssDeltaMb = thresholds.maxTrayRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxTrayRssDeltaMb;
+  const controller =
+    thresholds.controller ??
+    new TrayAmbientControllerHarness({ recycleOnHide: thresholds.recycleOnHide !== false });
   const startedAtMs = Date.now();
   maybeRunGc();
   const baselineRssMb = toMb(process.memoryUsage().rss);
 
-  const rendererCount = 0;
-  let lastSnapshot = null;
+  controller.openWindow("main-window");
+  controller.hideToTray("main-window");
+
   for (let tick = 0; tick < 120; tick += 1) {
-    lastSnapshot = {
-      tick,
-      runningBots: 0,
-      needsYouCount: 0,
-      estopped: false,
-      rendererCount,
-    };
+    controller.pollTick(tick);
   }
   maybeRunGc();
 
+  const rendererCount = controller.activeRendererCount();
   const finalRssMb = toMb(process.memoryUsage().rss);
   const rssDeltaMb = round4(finalRssMb - baselineRssMb);
   const violations = [];
   if (rendererCount !== DEFAULT_E5_THRESHOLDS.maxTrayRenderers) {
     violations.push(`tray_renderers_nonzero:${rendererCount}`);
   }
-  if (rssDeltaMb > maxTrayRssDeltaMb) {
+  if (!Number.isFinite(maxTrayRssDeltaMb) || rssDeltaMb > maxTrayRssDeltaMb) {
     violations.push(`tray_rss_delta_exceeded:${rssDeltaMb}>${maxTrayRssDeltaMb}`);
   }
 
@@ -395,7 +476,7 @@ export function runTrayOnlyScenario(thresholds = {}) {
     scenario: "tray-only",
     passed: violations.length === 0,
     rendererCount,
-    polledTicks: lastSnapshot ? lastSnapshot.tick + 1 : 0,
+    polledTicks: controller.polledTicks,
     baselineRssMb,
     finalRssMb,
     rssDeltaMb,
