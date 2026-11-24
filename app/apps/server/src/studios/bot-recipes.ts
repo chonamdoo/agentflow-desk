@@ -429,7 +429,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 기준표\n\n- 해상도: 1080x1920 30fps\n- 육안 검수 통과 전 게시 금지\n",
         unverifiedReason: "채널별 최신 안전 영역·오디오 기준 확인 필요",
@@ -477,7 +477,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 애니메이션 다국어 기준표\n\n- 기본 로캘: ko, ja, en\n",
         unverifiedReason: "다국어 용어집 및 캐릭터 시트 일치 여부 확인 필요",
@@ -525,7 +525,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 카드뉴스 4x2 기준표\n\n- 1080x1350 8슬라이드 구성\n",
         unverifiedReason: "외부 사진 라이선스 및 브랜드 톤 최종 확인 필요",
@@ -577,7 +577,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 에디토리얼 브리핑 기준표\n\n- 공식 출처 스크린샷 1건 이상 첨부 필수\n",
         unverifiedReason: "공식가 및 스펙 원문 스크린샷 대조 필요",
@@ -631,7 +631,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 롱폼 해설 기준표\n\n- 16:9 본편 + 9:16 파생 쇼츠 2편\n",
         unverifiedReason: "건축/공학 수치 및 1차 문헌 검증 필요",
@@ -679,7 +679,7 @@ export const BUILTIN_BOT_RECIPES: readonly BotRecipe[] = [
     artifactTemplates: [
       {
         filename: "기준표.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         initialContent: "# 리서치·운영 기준표\n\n- 사실과 추정 분리 표기 원칙\n",
         unverifiedReason: "조사 기준 및 KPI 정의 확인 필요",

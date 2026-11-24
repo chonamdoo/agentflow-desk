@@ -380,7 +380,7 @@ export function dispatchBotCommand(
         {
           id: `art-criteria-${runSuffix}`,
           filename: "기준표.md",
-          kind: "spec",
+          kind: "criteria",
           mimeType: "text/markdown",
           contentBase64: Buffer.from(criteriaBody, "utf8").toString("base64"),
           unverifiedReason: "봇이 생성한 기준표: 게시 기준·라이선스를 사람이 직접 확인해야 합니다.",

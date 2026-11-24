@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { afActionKey } from "@codeden/contracts";
 import { Hono } from "hono";
 import { z } from "zod";
 import type { ProjectionDb } from "../af/projection-db";
-import type { AfInvokeFn } from "../af/routes-table";
+import { type AfInvokeFn, extractRunActions, resolveActionCall } from "../af/routes-table";
 import type { AfdeskFlags } from "../afdesk-flags";
 import {
   type ChannelBoardCardView,
@@ -24,7 +25,7 @@ import {
 } from "../channels/webhook-ingress";
 import { isRemoteRequest } from "../security";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
-import { badRequest, notFound, ServiceError } from "../services/errors";
+import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import { jsonBody } from "./validate";
 
 export interface ChannelRoutesDeps {
@@ -149,18 +150,33 @@ function createAfChannelBridge(deps: {
       if (!projectPath) {
         throw notFound(`Project not found: ${req.project}`, "project_not_found");
       }
-      const argv =
-        req.op === "approve"
-          ? ["continue", "--run", req.run, "--approve", req.actionKey]
-          : [
-              "continue",
-              "--run",
-              req.run,
-              "--answer",
-              req.choiceKey ?? String(req.choiceIndex ?? 0),
-            ];
+      const pdb = deps.getProjectionDb();
+      if (!pdb?.isInitialized() || !pdb.canReadProjectSnapshot(req.project)) {
+        throw conflict("Action projection is not ready", "action_unavailable");
+      }
+      const runRecord = pdb.getRun(req.project, req.run);
+      const actions = extractRunActions(runRecord);
+      const index = actions.findIndex(
+        (action) => action.op === req.op && afActionKey(action) === req.actionKey,
+      );
+      if (index < 0) {
+        throw conflict("Action is not available in projection", "action_unavailable");
+      }
+      const resolvedCall = resolveActionCall(
+        {
+          project: req.project,
+          run: req.run,
+          index,
+          op: req.op,
+          action_key: req.actionKey,
+          ...(req.choiceIndex !== undefined ? { choice: req.choiceIndex } : {}),
+          ...(req.choiceKey !== undefined ? { choice_key: req.choiceKey } : {}),
+        },
+        actions,
+      );
       const res = await deps.af({
-        argv,
+        argv: resolvedCall.argv,
+        ...(resolvedCall.stdin !== undefined ? { stdin: resolvedCall.stdin } : {}),
         cwd: projectPath,
         kind: "write",
         human: false,

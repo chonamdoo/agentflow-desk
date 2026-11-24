@@ -244,7 +244,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
         artifactTemplates: [
           {
             filename: "기준표.md",
-            kind: "spec",
+            kind: "criteria",
             mimeType: "text/markdown",
             initialContent: "# 기준표",
             unverifiedReason: "확인 필요",
@@ -279,7 +279,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
         artifactTemplates: [
           {
             filename: "기준표.md",
-            kind: "spec",
+            kind: "criteria",
             mimeType: "text/markdown",
             initialContent: "# 기준표",
             unverifiedReason: "편집 기준 확인 필요",
@@ -530,7 +530,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           filename,
-          kind: "spec",
+          kind: "criteria",
           mimeType: "text/markdown",
           contentBase64: Buffer.from("hello", "utf8").toString("base64"),
         }),
@@ -565,7 +565,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       body: JSON.stringify({
         id: "art-safe-1",
         filename: nfdFilename,
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         contentBase64: Buffer.from("# 쇼츠 기준서\n", "utf8").toString("base64"),
       }),
@@ -602,7 +602,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       body: JSON.stringify({
         id: "art-escape-dir",
         filename: "escape.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         contentBase64: Buffer.from("nope").toString("base64"),
       }),
@@ -777,7 +777,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
         method: "POST",
         body: {
           filename: "blocked.md",
-          kind: "spec",
+          kind: "criteria",
           mimeType: "text/markdown",
           contentBase64: Buffer.from("x").toString("base64"),
         },
@@ -851,7 +851,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       store.registerDeliverable("tpl-shorts-sketch", {
         id: "art-rollback",
         filename: "rollback.md",
-        kind: "spec",
+        kind: "criteria",
         mimeType: "text/markdown",
         contentBase64: Buffer.from("should not persist").toString("base64"),
       }),
@@ -879,7 +879,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
           {
             id: "art-atomic-1",
             filename: "기준표.md",
-            kind: "spec",
+            kind: "criteria",
             mimeType: "text/markdown",
             contentBase64: Buffer.from("criteria").toString("base64"),
           },
@@ -1141,7 +1141,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       artifactTemplates: [
         {
           filename: "acme-internal-hub-기준표.md",
-          kind: "spec",
+          kind: "criteria",
           mimeType: "text/markdown",
           initialContent: `기준서: C:\\Studio\\assets\\lut.cube 및 ${localEndpoint}`,
           unverifiedReason: "스튜디오 tpl-shorts-sketch 경로 /Users/alice/raw 미검증",
@@ -1411,7 +1411,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => 
       id: "art-backup-1",
       sessionId: session.id,
       filename: "기준표.md",
-      kind: "spec",
+      kind: "criteria",
       mimeType: "text/markdown",
       contentBase64: Buffer.from("# backup test content\n", "utf8").toString("base64"),
       unverifiedReason: "검수 대기",

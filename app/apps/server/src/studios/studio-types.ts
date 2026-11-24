@@ -53,7 +53,7 @@ export type VisualEvidenceMime = (typeof VISUAL_EVIDENCE_ALLOWED_MIMES)[number];
 export const VisualEvidenceMimeSchema = z.enum(VISUAL_EVIDENCE_ALLOWED_MIMES);
 
 export const DELIVERABLE_KINDS = [
-  "spec",
+  "criteria",
   "receipt",
   "history",
   "script",

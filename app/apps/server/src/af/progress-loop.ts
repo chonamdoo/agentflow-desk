@@ -122,6 +122,7 @@ export class AfProgressLoop {
   private inFlightTick: Promise<AfProgressTickResult> | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private cachedHostId: string | undefined;
+  private projectRoundRobinOffset = 0;
   private readonly roundRobinOffsetByProject = new Map<string, number>();
 
   constructor(
@@ -243,12 +244,28 @@ export class AfProgressLoop {
     const seenProjectIds = new Set<string>();
     let completedFullScan = true;
 
-    for (const project of this.deps.db.getProjects()) {
+    const projects = this.deps.db.getProjects();
+    const projectStartIndex =
+      projects.length > 0 ? this.projectRoundRobinOffset % projects.length : 0;
+    const orderedProjects =
+      projectStartIndex === 0
+        ? projects
+        : [...projects.slice(projectStartIndex), ...projects.slice(0, projectStartIndex)];
+    if (projects.length > 1) {
+      this.projectRoundRobinOffset = (projectStartIndex + 1) % projects.length;
+    } else {
+      this.projectRoundRobinOffset = 0;
+    }
+
+    for (const project of orderedProjects) {
       if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
         completedFullScan = false;
         break;
       }
-      if (!this.deps.db.canReadProjectSnapshot(project.id)) continue;
+      if (!this.deps.db.canReadProjectSnapshot(project.id)) {
+        completedFullScan = false;
+        continue;
+      }
       seenProjectIds.add(project.id);
 
       const cardByRun = new Map<string, ProjectionCardRecord>();
@@ -259,15 +276,12 @@ export class AfProgressLoop {
       const runs = this.deps.db.getRuns(project.id);
       const prevOffset = this.roundRobinOffsetByProject.get(project.id) ?? 0;
       const startIndex = runs.length > 0 ? prevOffset % runs.length : 0;
-      const orderedRuns =
-        startIndex === 0 ? runs : [...runs.slice(startIndex), ...runs.slice(0, startIndex)];
-      if (runs.length > 1) {
-        this.roundRobinOffsetByProject.set(project.id, (startIndex + 1) % runs.length);
-      } else {
-        this.roundRobinOffsetByProject.delete(project.id);
-      }
+      let lastLaunchedRunIndex = -1;
 
-      for (const runRecord of orderedRuns) {
+      for (let idx = 0; idx < runs.length; idx += 1) {
+        const originalIndex = (startIndex + idx) % runs.length;
+        const runRecord = runs[originalIndex];
+        if (!runRecord) continue;
         if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
           completedFullScan = false;
           break;
@@ -319,6 +333,7 @@ export class AfProgressLoop {
           }
           this.launchAfCall(compositeKey, project.path, argv, { controllerToken });
           startedControllerRuns.push(compositeKey);
+          lastLaunchedRunIndex = originalIndex;
           continue;
         }
 
@@ -368,10 +383,17 @@ export class AfProgressLoop {
           this.attemptedRetries.set(compositeKey, retryToken);
           this.launchAfCall(compositeKey, project.path, argv, { retryToken });
           startedRetryRuns.push(compositeKey);
+          lastLaunchedRunIndex = originalIndex;
           continue;
         }
 
         this.attemptedRetries.delete(compositeKey);
+      }
+
+      if (runs.length <= 1) {
+        this.roundRobinOffsetByProject.delete(project.id);
+      } else if (lastLaunchedRunIndex >= 0) {
+        this.roundRobinOffsetByProject.set(project.id, (lastLaunchedRunIndex + 1) % runs.length);
       }
     }
 

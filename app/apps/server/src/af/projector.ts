@@ -241,7 +241,7 @@ export class Projector {
     this.watchSpawner = options.watch;
     this.cwd = options.cwd ?? homedir();
     this.monoNow = options.monoNow ?? (() => performance.now());
-    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.pollIntervalMs = clampPositiveInt(options.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS);
     this.reconcileIntervalMs = clampPositiveInt(
       options.reconcileIntervalMs,
       DEFAULT_RECONCILE_INTERVAL_MS,

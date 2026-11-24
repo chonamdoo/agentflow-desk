@@ -804,15 +804,15 @@ describe("Wave 5.1–5.3 production wiring", () => {
     };
     const pA = tool.handler({ step: stepA, approvalToken: tokA }, ctx);
     const pB = tool.handler({ step: stepB, approvalToken: tokB }, ctx);
+    await pB;
     releaseA();
-    await Promise.all([pA, pB]);
+    await pA;
 
-    expect(dispatched).toEqual(
-      expect.arrayContaining([
-        { url: "https://example.com/a", liveTabId: "tab-A" },
-        { url: "https://example.com/b", liveTabId: "tab-B" },
-      ]),
-    );
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched).toEqual([
+      { url: "https://example.com/b", liveTabId: "tab-B" },
+      { url: "https://example.com/a", liveTabId: "tab-A" },
+    ]);
   });
 
   it("rotates AfProgressLoop round-robin independently across multiple projects without starvation (B3)", async () => {
@@ -831,7 +831,7 @@ describe("Wave 5.1–5.3 production wiring", () => {
       ],
     });
 
-    const started = new Set<string>();
+    const startedOrder: string[] = [];
     const loop = new AfProgressLoop(
       {
         db,
@@ -845,13 +845,18 @@ describe("Wave 5.1–5.3 production wiring", () => {
 
     for (let i = 0; i < 6; i += 1) {
       const res = await loop.tick();
-      for (const r of res.startedControllerRuns) started.add(r);
+      startedOrder.push(...res.startedControllerRuns);
       await loop.waitForInFlight();
     }
 
-    expect(started.has("proj-a:run-1")).toBe(true);
-    expect(started.has("proj-a:run-2")).toBe(true);
-    expect(started.size).toBeGreaterThanOrEqual(2);
+    expect(startedOrder).toHaveLength(6);
+    expect(new Set(startedOrder)).toEqual(
+      new Set(["proj-a:run-1", "proj-a:run-2", "proj-b:run-1", "proj-b:run-2", "proj-b:run-3"]),
+    );
+    expect(startedOrder[0]?.startsWith("proj-a:")).toBe(true);
+    expect(startedOrder[1]?.startsWith("proj-b:")).toBe(true);
+    expect(startedOrder[2]?.startsWith("proj-a:")).toBe(true);
+    expect(startedOrder[3]?.startsWith("proj-b:")).toBe(true);
     await loop.stop();
     db.close();
   });

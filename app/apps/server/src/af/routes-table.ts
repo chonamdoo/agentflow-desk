@@ -205,7 +205,7 @@ function resolveActionChoice(
   }
 }
 
-function resolveActionCall(
+export function resolveActionCall(
   input: ActInput,
   actions: readonly BoardAction[],
 ): Pick<AfCall, "argv" | "stdin"> {

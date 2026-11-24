@@ -66,7 +66,7 @@ export class DesktopApp {
   private readonly dist = import.meta.dirname;
   private window!: MainWindow;
   private rendererLifecycle: RendererLifecycleController | undefined;
-  private recyclingWindow: MainWindow | null = null;
+  private readonly recycledWindows = new WeakSet<MainWindow>();
   private tray!: AppTray;
   private badge!: AppBadge;
   private readonly keepAwake = new KeepAwake();
@@ -170,7 +170,6 @@ export class DesktopApp {
         Boolean(this.browser) &&
         this.browser.browsers.views().length === 0,
       onRecycled: () => {
-        this.recyclingWindow = null;
         this.loaded = false;
       },
       log: this.log,
@@ -407,13 +406,11 @@ export class DesktopApp {
       },
       destroy: () => {
         if (bw.isDestroyed()) return;
-        this.recyclingWindow = mainWindow;
+        this.recycledWindows.add(mainWindow);
         try {
           bw.destroy();
         } catch (error) {
-          if (this.recyclingWindow === mainWindow) {
-            this.recyclingWindow = null;
-          }
+          this.recycledWindows.delete(mainWindow);
           throw error;
         }
       },
@@ -425,7 +422,10 @@ export class DesktopApp {
     if (!rawUrl) return [];
     try {
       const parsed = new URL(rawUrl);
-      const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const host = parsed.hostname
+        .replace(/^\[|\]$/g, "")
+        .replace(/\.+$/, "")
+        .toLowerCase();
       if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
         return [];
       }
@@ -451,8 +451,8 @@ export class DesktopApp {
       if (this.window === mainWindow) lifecycle.onWindowFocused();
     });
     bw.on("closed", () => {
-      if (this.recyclingWindow === mainWindow) {
-        this.recyclingWindow = null;
+      if (this.recycledWindows.has(mainWindow)) {
+        this.recycledWindows.delete(mainWindow);
         return;
       }
       if (this.window === mainWindow) lifecycle.onWindowClosedExternally();
