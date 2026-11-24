@@ -252,7 +252,7 @@ export class ArtifactService {
         let normalizedBytes = bytes;
         if (isTextAttachment(name, mediaType)) {
           const checked = validateOrDecodeTextBytes(bytes, name);
-          if (checked.ok && checked.encoding !== "utf-8") {
+          if (checked.ok && (checked.encoding !== "utf-8" || checked.sanitized)) {
             normalizedBytes = checked.bytes;
           }
         }

@@ -28,7 +28,20 @@ const TEXT_EXTENSIONS = new Set([
   ".py",
   ".rs",
   ".sh",
+  ".env",
+  ".conf",
+  ".cfg",
+  ".properties",
+  ".diff",
+  ".patch",
+  ".svg",
 ]);
+
+const HIDDEN_TEXT_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u{E0000}-\u{E007F}]/gu;
+
+export function stripHiddenDocumentText(text: string): string {
+  return text.replace(HIDDEN_TEXT_CONTROL_RE, "");
+}
 
 const TEXT_MEDIA_TYPES = new Set([
   "application/json",
@@ -53,27 +66,55 @@ export function validateOrDecodeTextBytes(
   bytes: Uint8Array,
   name: string,
 ):
-  | { ok: true; encoding: "utf-8" | "utf-16le" | "utf-16be"; bytes: Buffer }
+  | { ok: true; encoding: "utf-8" | "utf-16le" | "utf-16be"; bytes: Buffer; sanitized: boolean }
   | { ok: false; reason: string } {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     try {
-      const text = new TextDecoder("utf-16le", { fatal: true }).decode(bytes.subarray(2));
-      return { ok: true, encoding: "utf-16le", bytes: Buffer.from(text, "utf8") };
+      const rawText = new TextDecoder("utf-16le", { fatal: true }).decode(bytes.subarray(2));
+      if (rawText.includes("\0")) {
+        return { ok: false, reason: `Attachment '${name}' contains NUL bytes` };
+      }
+      const text = stripHiddenDocumentText(rawText);
+      return {
+        ok: true,
+        encoding: "utf-16le",
+        bytes: Buffer.from(text, "utf8"),
+        sanitized: text !== rawText,
+      };
     } catch {
       return { ok: false, reason: `Attachment '${name}' has an invalid UTF-16LE byte sequence` };
     }
   }
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     try {
-      const text = new TextDecoder("utf-16be", { fatal: true }).decode(bytes.subarray(2));
-      return { ok: true, encoding: "utf-16be", bytes: Buffer.from(text, "utf8") };
+      const rawText = new TextDecoder("utf-16be", { fatal: true }).decode(bytes.subarray(2));
+      if (rawText.includes("\0")) {
+        return { ok: false, reason: `Attachment '${name}' contains NUL bytes` };
+      }
+      const text = stripHiddenDocumentText(rawText);
+      return {
+        ok: true,
+        encoding: "utf-16be",
+        bytes: Buffer.from(text, "utf8"),
+        sanitized: text !== rawText,
+      };
     } catch {
       return { ok: false, reason: `Attachment '${name}' has an invalid UTF-16BE byte sequence` };
     }
   }
+  if (bytes.includes(0)) {
+    return { ok: false, reason: `Attachment '${name}' contains binary NUL bytes` };
+  }
   try {
-    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return { ok: true, encoding: "utf-8", bytes: Buffer.from(bytes) };
+    const rawText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const text = stripHiddenDocumentText(rawText);
+    const sanitized = text !== rawText;
+    return {
+      ok: true,
+      encoding: "utf-8",
+      bytes: sanitized ? Buffer.from(text, "utf8") : Buffer.from(bytes),
+      sanitized,
+    };
   } catch {
     return { ok: false, reason: `Attachment '${name}' is not valid UTF-8 text` };
   }
@@ -89,6 +130,7 @@ export function isUtf8File(filePath: string): boolean {
   } catch {
     return true;
   }
+  if (raw.includes(0)) return false;
   try {
     new TextDecoder("utf-8", { fatal: true }).decode(raw);
     return true;

@@ -36,6 +36,8 @@ import type { CodexRpc } from "./rpc";
 import { openCodexThread, startTurn } from "./thread-open";
 import { TurnStartWatch } from "./turn-start-watch";
 
+export const DEFAULT_CODEX_IDLE_EVICT_MS = 2 * 60 * 1000;
+
 export interface CodexSessionConfig {
   executable: ResolvedCommand;
   onWorkerStarted?: WorkerStarted;
@@ -47,6 +49,7 @@ export interface CodexSessionConfig {
   archiveTimeoutMs?: number;
   /** How long `compact` waits for Codex to start its compaction turn (default 10 s). */
   turnStartTimeoutMs?: number;
+  idleEvictTimeoutMs?: number;
 }
 
 /** Re-exported for callers that know it from here. */
@@ -73,6 +76,9 @@ export class CodexSession implements ProviderSession {
   private rpc: CodexRpc | undefined;
   private starting: Promise<CodexRpc> | undefined;
   private turnPending = false;
+  private compacting = false;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private evictingRpc: CodexRpc | undefined;
   /** Model/effort changes from `configure`, applied on every following turn. */
   private nextTurn: SessionConfigChange = {};
   private autonomy: AutonomyLevel;
@@ -98,9 +104,16 @@ export class CodexSession implements ProviderSession {
           event.type === "turn.failed" ||
           event.type === "turn.interrupted") &&
         event.threadId === this.mapper.rootThreadId;
-      if (rootTurnEnded) this.turnPending = false;
+      if (rootTurnEnded) {
+        this.turnPending = false;
+        this.compacting = false;
+        this.filePaths.clear();
+      }
       this.events.push(event);
-      if (rootTurnEnded) this.park();
+      if (rootTurnEnded) {
+        this.park();
+        this.scheduleIdleEvict();
+      }
     };
     this.mapper = new CodexEventMapper(opts.sessionId, emit, {
       // An agent Stop cancelled before it ran started a turn after all: stop that too.
@@ -139,6 +152,14 @@ export class CodexSession implements ProviderSession {
     return this.liveWorkerRpc() !== undefined;
   }
 
+  get internalCounts(): { filePaths: number; openItems: number; hasRpc: boolean } {
+    return {
+      filePaths: this.filePaths.size,
+      openItems: this.mapper.openItemCount,
+      hasRpc: Boolean(this.rpc && !this.rpc.isClosed),
+    };
+  }
+
   async send(input: UserInput, options?: { requireLiveWorker: boolean }): Promise<void> {
     const liveRpc = options?.requireLiveWorker ? this.liveWorkerRpc() : undefined;
     if (options?.requireLiveWorker && !liveRpc) {
@@ -151,6 +172,7 @@ export class CodexSession implements ProviderSession {
     if (this.turnPending || this.mapper.currentTurnId) {
       throw new ProviderSessionError("turn_running", "A turn is already running");
     }
+    this.clearIdleTimer();
     this.turnPending = true;
     try {
       const rpc = liveRpc ?? (await this.ensureServer());
@@ -178,7 +200,10 @@ export class CodexSession implements ProviderSession {
     } catch (error) {
       this.turnPending = false;
       // No turn started (a failed start): the thread may be open again, so archive it.
-      if (!this.mapper.currentTurnId) this.park();
+      if (!this.mapper.currentTurnId) {
+        this.park();
+        this.scheduleIdleEvict();
+      }
       throw error;
     }
   }
@@ -194,7 +219,9 @@ export class CodexSession implements ProviderSession {
     if (this.turnPending || this.mapper.currentTurnId) {
       throw new ProviderSessionError("turn_running", "A turn is already running");
     }
+    this.clearIdleTimer();
     this.turnPending = true;
+    this.compacting = true;
     try {
       const rpc = await this.ensureServer();
       await this.unpark(rpc);
@@ -210,7 +237,9 @@ export class CodexSession implements ProviderSession {
     } catch (error) {
       if (!this.mapper.currentTurnId) {
         this.turnPending = false;
+        this.compacting = false;
         this.park();
+        this.scheduleIdleEvict();
       }
       throw error;
     }
@@ -219,6 +248,7 @@ export class CodexSession implements ProviderSession {
   async steer(input: UserInput): Promise<void> {
     const turnId = this.mapper.currentTurnId;
     if (!turnId || !this.rpc) throw new ProviderSessionError("no_turn", "No turn is running");
+    this.clearIdleTimer();
     const clientUserMessageId = this.mapper.clientMessageId(input);
     await this.rpc.request("turn/steer", {
       threadId: this.threadId(),
@@ -245,16 +275,20 @@ export class CodexSession implements ProviderSession {
     this.broker.cancelAll();
     const stops = children.map((c) => this.stopSubagentTurn(c.codexThreadId, c.turnId));
     if (turnId) {
-      stops.push(
-        interruptWithDeadline(
-          () => rpc.request("turn/interrupt", { threadId: this.threadId(), turnId }),
-          this.interruptTimeoutMs(),
-          () => {
-            if (this.mapper.currentTurnId === turnId)
-              this.mapper.endTurn({ type: "interrupted" }, turnId);
-          },
-        ),
-      );
+      if (this.mapper.isRetrying) {
+        this.mapper.endTurn({ type: "interrupted" }, turnId);
+      } else {
+        stops.push(
+          interruptWithDeadline(
+            () => rpc.request("turn/interrupt", { threadId: this.threadId(), turnId }),
+            this.interruptTimeoutMs(),
+            () => {
+              if (this.mapper.currentTurnId === turnId)
+                this.mapper.endTurn({ type: "interrupted" }, turnId);
+            },
+          ),
+        );
+      }
     }
     await Promise.all(stops);
   }
@@ -276,11 +310,15 @@ export class CodexSession implements ProviderSession {
 
   async respond(requestId: string, response: RuntimeResponse): Promise<void> {
     this.broker.respond(requestId, response);
+    if (this.canIdleEvict()) this.scheduleIdleEvict();
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearIdleTimer();
+    this.compacting = false;
+    this.filePaths.clear();
     this.broker.cancelAll();
     this.mapper.endAll({ type: "interrupted" });
     this.events.close();
@@ -492,12 +530,60 @@ export class CodexSession implements ProviderSession {
     }
   }
 
+  private clearIdleTimer(): void {
+    if (!this.idleTimer) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private canIdleEvict(): boolean {
+    return (
+      !this.closed &&
+      !this.opts.afScope &&
+      Boolean(this.rpc && !this.rpc.isClosed) &&
+      Boolean(this.mapper.codexThreadId) &&
+      !this.turnPending &&
+      !this.mapper.currentTurnId &&
+      !this.compacting &&
+      this.broker.size === 0 &&
+      !this.mapper.hasSubagents()
+    );
+  }
+
+  private scheduleIdleEvict(): void {
+    this.clearIdleTimer();
+    if (!this.canIdleEvict()) return;
+    const delay = this.config.idleEvictTimeoutMs ?? DEFAULT_CODEX_IDLE_EVICT_MS;
+    if (!Number.isFinite(delay) || delay <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      void this.evictIdleWorker();
+    }, delay);
+    this.idleTimer.unref();
+  }
+
+  private async evictIdleWorker(): Promise<void> {
+    if (!this.canIdleEvict()) return;
+    const rpc = this.rpc;
+    if (!rpc) return;
+    if (this.parked) await this.parked.archived;
+    if (!this.canIdleEvict() || this.rpc !== rpc) return;
+    this.evictingRpc = rpc;
+    this.rpc = undefined;
+    this.openedOn = undefined;
+    this.parked = undefined;
+    await rpc.close();
+  }
+
   private onNotification(n: ServerNotification): void {
     if (n.method === "item/started" && n.params.item.type === "fileChange") {
       this.filePaths.set(
         n.params.item.id,
         n.params.item.changes.map((c) => c.path),
       );
+    }
+    if (n.method === "item/completed" && n.params.item.type === "fileChange") {
+      this.filePaths.delete(n.params.item.id);
     }
     if (
       n.method === "thread/settings/updated" &&
@@ -527,7 +613,14 @@ export class CodexSession implements ProviderSession {
   }
 
   private onExit(code: number | null, stderr: string, exited?: CodexRpc): void {
+    if (exited && this.evictingRpc === exited) {
+      this.evictingRpc = undefined;
+      return;
+    }
     if (this.closed) return;
+    this.clearIdleTimer();
+    this.compacting = false;
+    this.filePaths.clear();
     this.broker.cancelAll();
     const scopeStatus = this.opts.afScope ? readScopeStatus(this.opts.afScope.statusFile) : null;
     if (scopeStatus?.scope === "refused") {

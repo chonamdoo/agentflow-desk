@@ -13,6 +13,7 @@ import type {
   AgentEvent,
   AutonomyLevel,
   ItemOf,
+  ReasoningEffort,
   RuntimeResponse,
   SessionOptions,
   UserInput,
@@ -58,6 +59,7 @@ type InterruptibleQuery = {
 
 /** Claude Code's built-in command that compacts the conversation. */
 const COMPACT_COMMAND = "/compact";
+export const DEFAULT_CLAUDE_IDLE_EVICT_MS = 2 * 60 * 1000;
 
 export interface ClaudeSessionConfig {
   executable: ResolvedCommand;
@@ -72,6 +74,7 @@ export interface ClaudeSessionConfig {
   interruptTimeoutMs?: number;
   /** Claude's notes folders (plans, auto-memory); found from the user's settings by default. */
   notesRoots?: readonly string[];
+  idleEvictTimeoutMs?: number;
 }
 
 /** Home and Claude config folder for a session (`CLAUDE_CONFIG_DIR` moves the latter). */
@@ -98,6 +101,10 @@ export class ClaudeSession implements ProviderSession {
   private prompts: AsyncQueue<SDKUserMessage> | undefined;
   private child: ChildProcess | undefined;
   private abort: AbortController | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private evictingQuery: Query | undefined;
+  private configuredModel: string | null | undefined;
+  private configuredEffort: ReasoningEffort | null | undefined;
   private stderrTail = "";
   private closed = false;
   private readonly wrapperDirs = new Set<string>();
@@ -125,7 +132,15 @@ export class ClaudeSession implements ProviderSession {
     private readonly opts: SessionOptions,
     private readonly config: ClaudeSessionConfig,
   ) {
-    const emit = (event: AgentEvent) => this.events.push(event);
+    const emit = (event: AgentEvent) => {
+      const rootTurnEnded =
+        (event.type === "turn.completed" ||
+          event.type === "turn.failed" ||
+          event.type === "turn.interrupted") &&
+        event.threadId === this.mapper.rootThreadId;
+      this.events.push(event);
+      if (rootTurnEnded) this.scheduleIdleEvict();
+    };
     this.mapper = new ClaudeEventMapper({
       sessionId: opts.sessionId,
       cwd: opts.cwd,
@@ -205,12 +220,18 @@ export class ClaudeSession implements ProviderSession {
 
   /** Model/effort for the following turns, applied live through the SDK's streaming query. */
   async configure(change: SessionConfigChange): Promise<void> {
+    if (change.model !== undefined) this.configuredModel = change.model;
+    if (change.effort !== undefined) this.configuredEffort = change.effort;
     const q = this.q;
     if (!q) return;
     if (change.model !== undefined) await q.setModel(explicitModel(change.model));
     if (change.effort !== undefined) {
       await q.applyFlagSettings({ effortLevel: claudeEffort(change.effort ?? undefined) ?? null });
     }
+  }
+
+  get internalCounts(): { tools: number; todos: number; hasQuery: boolean } {
+    return { ...this.mapper.trackerCounts, hasQuery: this.q !== undefined };
   }
 
   hasLiveWorker(): boolean {
@@ -232,6 +253,7 @@ export class ClaudeSession implements ProviderSession {
     }
     if (this.mapper.turnId)
       throw new ProviderSessionError("turn_running", "A turn is already running");
+    this.clearIdleTimer();
     const message = toSdkUserMessage(input);
     const prompts = options?.requireLiveWorker
       ? this.hasLiveWorker()
@@ -259,6 +281,7 @@ export class ClaudeSession implements ProviderSession {
     if (this.closed) throw new ProviderSessionError("closed", "Session is closed");
     if (this.mapper.turnId)
       throw new ProviderSessionError("turn_running", "A turn is already running");
+    this.clearIdleTimer();
     const prompts = this.ensureQuery();
     this.steered.clear();
     this.mapper.beginCompaction();
@@ -269,6 +292,7 @@ export class ClaudeSession implements ProviderSession {
   async steer(input: UserInput): Promise<void> {
     const turnId = this.mapper.turnId;
     if (!turnId || !this.prompts) throw new ProviderSessionError("no_turn", "No turn is running");
+    this.clearIdleTimer();
     const message = toSdkUserMessage(input);
     // A uuid lets a Stop cancel it while it still waits in the CLI's queue.
     const uuid = randomUUID();
@@ -303,11 +327,13 @@ export class ClaudeSession implements ProviderSession {
 
   async respond(requestId: string, response: RuntimeResponse): Promise<void> {
     this.broker.respond(requestId, response);
+    if (this.canIdleEvict()) this.scheduleIdleEvict();
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearIdleTimer();
     this.mcpStatus.stop();
     this.broker.cancelAll();
     this.mapper.closeAll();
@@ -391,8 +417,58 @@ export class ClaudeSession implements ProviderSession {
     });
   }
 
+  private clearIdleTimer(): void {
+    if (!this.idleTimer) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private canIdleEvict(): boolean {
+    return (
+      !this.closed &&
+      !this.opts.afScope &&
+      this.q !== undefined &&
+      Boolean(this.resumeToken()) &&
+      !this.mapper.turnId &&
+      this.broker.size === 0 &&
+      !this.mapper.isCompacting &&
+      !this.mapper.hasActiveSubagents
+    );
+  }
+
+  private scheduleIdleEvict(): void {
+    this.clearIdleTimer();
+    if (!this.canIdleEvict()) return;
+    const delay = this.config.idleEvictTimeoutMs ?? DEFAULT_CLAUDE_IDLE_EVICT_MS;
+    if (!Number.isFinite(delay) || delay <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.evictIdleWorker();
+    }, delay);
+    this.idleTimer.unref();
+  }
+
+  private evictIdleWorker(): void {
+    if (!this.canIdleEvict()) return;
+    const q = this.q;
+    const prompts = this.prompts;
+    const abort = this.abort;
+    this.evictingQuery = q;
+    this.q = undefined;
+    this.prompts = undefined;
+    this.child = undefined;
+    this.abort = undefined;
+    prompts?.close();
+    try {
+      q?.close();
+    } catch {
+      abort?.abort();
+    }
+  }
+
   private ensureQuery(): AsyncQueue<SDKUserMessage> {
     if (this.q && this.prompts) return this.prompts;
+    this.clearIdleTimer();
     const prompts = new AsyncQueue<SDKUserMessage>();
     const abort = new AbortController();
     const preToolUse = policyHook(this.policy, this.shell);
@@ -403,7 +479,17 @@ export class ClaudeSession implements ProviderSession {
     let q: Query;
     try {
       const options = buildQueryOptions({
-        session: { ...this.opts, autonomy: this.autonomy, planMode: this.planMode },
+        session: {
+          ...this.opts,
+          ...(this.configuredModel !== undefined
+            ? { model: this.configuredModel ?? undefined }
+            : {}),
+          ...(this.configuredEffort !== undefined
+            ? { effort: this.configuredEffort ?? undefined }
+            : {}),
+          autonomy: this.autonomy,
+          planMode: this.planMode,
+        },
         executable: this.config.executable,
         canUseTool: this.canUseTool,
         hooks: { PreToolUse: [{ hooks: [preToolUse] }] },
@@ -483,6 +569,10 @@ export class ClaudeSession implements ProviderSession {
       this.q = undefined;
       this.prompts = undefined;
       this.child = undefined;
+    }
+    if (this.evictingQuery === q) {
+      this.evictingQuery = undefined;
+      return;
     }
     if (this.closed) return;
     this.broker.cancelAll();

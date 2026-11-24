@@ -80,6 +80,9 @@ export class CodexThreadMapper {
   private closedHere: string | undefined;
   private readonly open = new Map<string, Item>();
   private plan: { id: string; todos: Todo[] } | undefined;
+  private retryingTurnId: string | undefined;
+  private failureSeq = 0;
+  private noticeSeq = 0;
   private readonly turnUsage = new CodexTurnUsage();
   private readonly hookRuns: CodexHookRuns;
 
@@ -98,6 +101,14 @@ export class CodexThreadMapper {
   /** The running turn, if any. */
   get turnId(): string | undefined {
     return this.current;
+  }
+
+  get openItemCount(): number {
+    return this.open.size;
+  }
+
+  get isRetrying(): boolean {
+    return this.retryingTurnId !== undefined && this.retryingTurnId === this.current;
   }
 
   /** Start a turn by id. Idempotent; a different running turn ends as interrupted first. */
@@ -127,6 +138,7 @@ export class CodexThreadMapper {
         const item = startedItem(raw, this.o.links.names);
         if (!item || item.kind === "user_message") return;
         this.beginTurn(n.params.turnId);
+        if (this.retryingTurnId === n.params.turnId) this.retryingTurnId = undefined;
         this.open.set(item.id, item);
         this.o.onItemStarted?.(item);
         this.o.emit({ type: "item.started", ...this.ctx(n.params.turnId), item });
@@ -146,6 +158,7 @@ export class CodexThreadMapper {
             ? this.o.userMessage(mapped, raw.clientId)
             : mapped;
         this.beginTurn(n.params.turnId);
+        if (this.retryingTurnId === n.params.turnId) this.retryingTurnId = undefined;
         this.open.delete(item.id);
         this.o.onItemCompleted?.(item);
         this.o.emit({ type: "item.completed", ...this.ctx(n.params.turnId), item });
@@ -183,15 +196,28 @@ export class CodexThreadMapper {
       case "model/rerouted":
         if (this.o.root) this.o.emit({ type: "session.updated", model: n.params.toModel });
         return;
-      case "error":
-        this.notice(
-          n.params.turnId,
-          "warning",
-          n.params.error.message,
-          n.params.willRetry ? "retrying" : "provider_error",
-          !n.params.willRetry,
-        );
+      case "error": {
+        this.beginTurn(n.params.turnId);
+        if (n.params.willRetry) {
+          this.retryingTurnId = n.params.turnId;
+          this.notice(n.params.turnId, "warning", n.params.error.message, "retrying", false);
+          return;
+        }
+        this.retryingTurnId = undefined;
+        this.failureSeq += 1;
+        const code = codexErrorCode(n.params.error.codexErrorInfo) ?? "provider_error";
+        this.o.emit({
+          type: "item.completed",
+          ...this.ctx(n.params.turnId),
+          item: {
+            id: `terminal-failure:${n.params.turnId}:${this.failureSeq}`,
+            kind: "error",
+            status: "completed",
+            error: { code, message: n.params.error.message },
+          },
+        });
         return;
+      }
       case "warning":
         if (this.current)
           this.notice(this.current, "warning", n.params.message, "provider_warning", false);
@@ -224,6 +250,7 @@ export class CodexThreadMapper {
   ): void {
     if (!delta.text) return;
     this.beginTurn(turnId);
+    if (this.retryingTurnId === turnId) this.retryingTurnId = undefined;
     this.o.emit({ type: "item.delta", ...this.ctx(turnId), itemId, delta });
   }
 
@@ -234,7 +261,8 @@ export class CodexThreadMapper {
     code: string,
     asError: boolean,
   ): void {
-    const id = `${code}-${turnId}-${Date.now().toString(36)}`;
+    this.noticeSeq += 1;
+    const id = `${code}-${turnId}-${this.noticeSeq}`;
     const item: Item = asError
       ? { id, kind: "error", status: "completed", error: { code, message } }
       : { id, kind: "notice", status: "completed", level, code, message };
@@ -338,6 +366,7 @@ export class CodexThreadMapper {
       this.plan = undefined;
     }
     this.hookRuns.turnEnded(turnId, ok);
+    this.retryingTurnId = undefined;
     this.current = undefined;
     if (outcome.type === "completed")
       this.o.emit({ type: "turn.completed", ...end, stopReason: "end_turn" });
