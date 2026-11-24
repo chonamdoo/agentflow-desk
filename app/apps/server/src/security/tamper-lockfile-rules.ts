@@ -59,7 +59,7 @@ const LOCKFILE_YAML_DISALLOWED_VALUE_SCHEME_RE =
 const LOCKFILE_YAML_FLOW_HEADER_RE = /^\s{0,4}['"]?[^:'"\n]+@[^:'"\n]+['"]?\s*:\s*\{/;
 const LOCKFILE_PNPM_FLOW_VER_RE = /\{[^}]*\b(?:version|specifier)\s*:/i;
 const LOCKFILE_PNPM_SNAPSHOT_ALIAS_RE =
-  /^\s*['"]?(?!resolution['"]?\s*:)([^:'"\s]+)['"]?\s*:\s*['"]?(?:npm:)?(\/?@?[A-Za-z][A-Za-z0-9_./-]*)@[^\s'",}]+/;
+  /^\s*['"]?(?!resolution['"]?\s*:)([^:'"\s]+)['"]?\s*:\s*['"]?(?:(?:npm:)?(\/?@?[A-Za-z][A-Za-z0-9_./-]*)@[^\s'",}]+|\/(@?[A-Za-z][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_.-]+)?)\/\d+[^\s'",}]*)/;
 const LOCKFILE_SPLIT_KEY_RE =
   /^\s*["']?(?:resolved|resolution|tarball|url|download|source|version|specifier|link|repo|type|directory|path|editable|virtual)["']?\s*[:=]\s*$/i;
 const LOCKFILE_BARE_SCHEME_LINE_RE =
@@ -214,6 +214,40 @@ function stripPkgVersionSuffix(spec: string): string | null {
   return cleaned.slice(0, atIdx);
 }
 
+function parseYarnHeaderDescriptors(line: string): {
+  readonly pkg: string | null;
+  readonly mixedOrAliased: boolean;
+} {
+  const withoutColon = line
+    .trim()
+    .replace(/:$/, "")
+    .replace(/^['"]|['"]$/g, "");
+  const parts = withoutColon
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return { pkg: null, mixedOrAliased: false };
+  let firstPkg: string | null = null;
+  for (const part of parts) {
+    const cleaned = part.replace(/^['"]|['"]$/g, "");
+    const pkg = stripPkgVersionSuffix(cleaned);
+    if (pkg === null) return { pkg: null, mixedOrAliased: true };
+    const afterPkg = cleaned.slice(pkg.length + 1);
+    if (/^npm:[^@\s]+@/i.test(afterPkg)) return { pkg: null, mixedOrAliased: true };
+    if (firstPkg === null) firstPkg = pkg;
+    else if (pkg !== firstPkg) return { pkg: null, mixedOrAliased: true };
+  }
+  return { pkg: firstPkg, mixedOrAliased: false };
+}
+
+function extractBunExpectedPkg(key: string): string {
+  const scopedIdx = key.lastIndexOf("/@");
+  if (scopedIdx >= 0) return key.slice(scopedIdx + 1);
+  if (key.startsWith("@")) return key;
+  const slashIdx = key.lastIndexOf("/");
+  return slashIdx >= 0 ? key.slice(slashIdx + 1) : key;
+}
+
 function extractNpmTarballPackage(parsedUrl: URL): string | null {
   const host = parsedUrl.hostname.toLowerCase();
   if (host !== "registry.npmjs.org" && host !== "registry.yarnpkg.com") return null;
@@ -321,7 +355,16 @@ export function inspectLockfileFile(
       }
     } else if (isYarnLock) {
       if (/^[^\s#]/.test(raw) && raw.trimEnd().endsWith(":")) {
-        activeEntryPkg = stripPkgVersionSuffix(raw.split(",", 1)[0] ?? "");
+        const parsedHeader = parseYarnHeaderDescriptors(raw);
+        activeEntryPkg = parsedHeader.pkg;
+        if (parsedHeader.mixedOrAliased && ev.kind === "added") {
+          out.push({
+            line: ev.line,
+            reason: `Yarn lockfile header mixes distinct package names or embeds an npm alias in '${file.path}'`,
+            content: raw,
+          });
+          continue;
+        }
       }
     } else if (isPnpmLock) {
       const m = PNPM_PKG_HEADER_RE.exec(raw);
@@ -332,7 +375,7 @@ export function inspectLockfileFile(
       if (isBunLock) {
         const open = BUN_ARRAY_OPEN_RE.exec(raw);
         if (open?.[1]) {
-          bunEntryPkg = open[1];
+          bunEntryPkg = extractBunExpectedPkg(open[1]);
           bunExpectFirstItem = !BUN_FIRST_STRING_RE.test(open[2] ?? "");
         } else if (bunExpectFirstItem && BUN_FIRST_STRING_RE.test(raw)) {
           bunExpectFirstItem = false;
@@ -469,7 +512,7 @@ export function inspectLockfileFile(
     if (isBunLock) {
       const open = BUN_ARRAY_OPEN_RE.exec(scrubbed);
       if (open?.[1]) {
-        bunEntryPkg = open[1];
+        bunEntryPkg = extractBunExpectedPkg(open[1]);
         const inlineFirst = BUN_FIRST_STRING_RE.exec(open[2] ?? "");
         if (inlineFirst?.[1]) {
           bunExpectFirstItem = false;

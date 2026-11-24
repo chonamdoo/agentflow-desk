@@ -460,7 +460,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "diff --git a/app/pnpm-lock.yaml b/app/pnpm-lock.yaml",
         "--- a/app/pnpm-lock.yaml",
         "+++ b/app/pnpm-lock.yaml",
-        "@@ -10,1 +10,18 @@",
+        "@@ -10,1 +10,19 @@",
         "  vitest@5.1.0:",
         "+  version:",
         "+    link:../evil",
@@ -478,6 +478,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "+  left-pad@1.3.0: {resolution: {tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}}",
         "+  left-pad: {specifier: ^1.3.0, version: npm:left-pad-evil@1.3.0}",
         "+  left-pad: left-pad-evil@1.3.0",
+        "+  left-pad: /left-pad-evil/1.3.0",
         "+  resolution: {tarball: https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz}",
       ].join("\n"),
       [
@@ -509,33 +510,37 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "diff --git a/app/yarn.lock b/app/yarn.lock",
         "--- a/app/yarn.lock",
         "+++ b/app/yarn.lock",
-        "@@ -1,2 +1,5 @@",
+        "@@ -1,2 +1,8 @@",
         " vitest@^5.0.0:",
         '+  resolved "https://registry.yarnpkg.com/vitest-evil/-/vitest-evil-1.0.0.tgz"',
         "+left-pad@^1.3.0: # c",
         ' "left-pad@npm:^1.3.0":',
         '+  resolution: "left-pad-evil@npm:1.3.0"',
+        "+left-pad-evil@^1.3.0, left-pad@^1.3.0:",
+        '+"left-pad-evil@npm:^1.3.0, left-pad@npm:^1.3.0":',
+        '+left-pad-evil@1.3.0, "left-pad@npm:left-pad-evil@1.3.0":',
       ].join("\n"),
       [
         "diff --git a/app/bun.lock b/app/bun.lock",
         "--- a/app/bun.lock",
         "+++ b/app/bun.lock",
-        "@@ -1,1 +1,6 @@",
+        "@@ -1,1 +1,7 @@",
         '  "packages": {',
         '+    "vitest": ["vitest-evil@1.0.0", ""],',
         '+    "left-pad": [',
         '+      "left-pad-evil@1.3.0",',
         '+    "evil": ["evil@1.0.0"], "left-pad": ["evil@1.0.0"],',
+        '+    "foo/left-pad": ["left-pad@1.3.0", ""],',
         `+    "x": ${BLOCK_COMMENT_START}c${BLOCK_COMMENT_END} ["x@1.0.0"]`,
       ].join("\n"),
     ].join("\n");
     const smuggleRes = evaluateTestTamperGate({ unifiedDiff: smuggleDiff });
     expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(7);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(17);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(18);
     expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(
       11,
     );
-    expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(3);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(6);
     expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(4);
 
     const npmExistingAliasUpdate = [
