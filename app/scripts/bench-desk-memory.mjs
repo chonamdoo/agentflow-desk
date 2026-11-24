@@ -7,6 +7,7 @@ import { arch, cpus, platform, tmpdir, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runBotsMemoryBench } from "./bench-bots-memory-scenarios.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(SCRIPT_DIR, "..");
@@ -119,12 +120,19 @@ export function parseArgs(argv) {
     soakRounds: undefined,
     maxBoundedHeapMb: 256,
     maxServerHeapMb: 512,
+    scenario: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") out.help = true;
     else if (arg === "--json") out.json = true;
-    else if (arg === "--ci-smoke") out.ciSmoke = true;
+    else if (arg === "--scenario") {
+      const value = argv[++i];
+      if (!["bots-10-idle", "bots-3-active-fake", "tray-only", "bots-all"].includes(value)) {
+        throw new Error(`Invalid --scenario: ${String(value)}`);
+      }
+      out.scenario = value === "bots-all" ? "all" : value;
+    } else if (arg === "--ci-smoke") out.ciSmoke = true;
     else if (arg === "--skip-electron") out.skipElectron = true;
     else if (arg === "--with-electron") out.withElectron = true;
     else if (arg === "--sessions") out.sessions = parsePositiveInt(argv[++i], "--sessions");
@@ -1273,6 +1281,14 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     process.stdout.write(`${usageText()}\n`);
+    return;
+  }
+  if (args.scenario) {
+    const botReport = runBotsMemoryBench({ scenario: args.scenario });
+    process.stdout.write(`${JSON.stringify(botReport, null, 2)}\n`);
+    if (!botReport.passed) {
+      process.exitCode = 1;
+    }
     return;
   }
   const report = await runMemoryBenchmark(args);

@@ -246,6 +246,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     });
   const api = createApi({
     services,
+    botDb: database.client,
+    botRunDriver,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,

@@ -21,8 +21,8 @@ import {
   type PageVisibility,
   SafeEntityIdSchema,
 } from "@codeden/contracts/bots";
-import { authorizePageShare, type PageApprovalConsumePort } from "./page-approval-gate";
 import { runInSavepointTx } from "../runtime/run-fsm";
+import { authorizePageShare, type PageApprovalConsumePort } from "./page-approval-gate";
 import { compileSandboxedPage, verifyCompiledPageBundle } from "./sandboxed-page-compiler";
 
 export const BOT_PAGES_DDL = `

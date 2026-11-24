@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import {
   type ActivitySummary,
   CODEDEN_VERSION,
@@ -24,6 +25,7 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
+import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import type { ChannelGateway } from "../channels/gateway";
 import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/pairing-store";
 import type { SignedWebhookIngress } from "../channels/webhook-ingress";
@@ -45,6 +47,7 @@ import { afRetroRoutes } from "./af-retro";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
+import { createBotsRoutes } from "./bots";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
@@ -87,6 +90,8 @@ export interface ApiContext {
   getContainment?: ReturnType<typeof createContainmentReader>["cached"];
   getDoctorScope?: ReturnType<typeof createContainmentReader>["diagnostics"];
   afInvoker?: AfInvokerLike;
+  botDb?: DatabaseSync;
+  botRunDriver?: P45RunDriver;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
@@ -343,6 +348,23 @@ export function createApi(ctx: ApiContext) {
             return { kind: "human", id: "local-human" };
           },
           log: ctx.log,
+        }),
+      )
+      .route(
+        "/bots",
+        createBotsRoutes({
+          db: ctx.botDb,
+          runDriver: ctx.botRunDriver,
+          resolveActor: (c) => {
+            const mobile = getRequestMobileSession(c.req.raw);
+            if (mobile) {
+              return mobile.scope === "mobile:readonly"
+                ? undefined
+                : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+            }
+            if (isRemoteRequest(c)) return undefined;
+            return { kind: "desktop_owner", id: "local-human" };
+          },
         }),
       )
       .route(
