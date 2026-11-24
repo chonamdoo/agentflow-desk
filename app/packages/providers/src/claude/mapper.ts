@@ -125,6 +125,18 @@ export class ClaudeEventMapper {
     return this.claudeSessionId;
   }
 
+  get isCompacting(): boolean {
+    return this.compactNoticeId !== undefined;
+  }
+
+  get hasActiveSubagents(): boolean {
+    return this.subagents.hasActive;
+  }
+
+  get trackerCounts(): { tools: number; todos: number } {
+    return this.tools.counts;
+  }
+
   /**
    * Report the session's `/` commands (from `supportedCommands()` or a `commands_changed`
    * push) as `session.updated { commands }`, when they differ from the last list reported.
@@ -463,6 +475,8 @@ export class ClaudeEventMapper {
     this.hookRuns.turnEnded(turnId, outcome.type === "completed");
     this.rootTurnId = undefined;
     this.interruptRequested = false;
+    this.compactNoticeId = undefined;
+    this.retryNoticeId = undefined;
     const end = { ...ctx, ...(this.lastChainUuid ? { forkPoint: this.lastChainUuid } : {}) };
     this.lastChainUuid = undefined;
     if (outcome.type === "completed") {
@@ -478,6 +492,7 @@ export class ClaudeEventMapper {
   closeAll(): void {
     if (this.rootTurnId) this.endTurn({ type: "interrupted", reason: "user" });
     this.subagents.interruptAll();
+    this.tools.clearAll();
     this.hookRuns.closeAll();
   }
 }

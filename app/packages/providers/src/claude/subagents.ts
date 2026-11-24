@@ -47,6 +47,13 @@ export class SubagentTracker {
     private readonly onFinished: (toolUseId: string, agentId: string) => void = () => {},
   ) {}
 
+  get hasActive(): boolean {
+    for (const run of this.runs.values()) {
+      if (!run.done) return true;
+    }
+    return false;
+  }
+
   ctx(toolUseId: string): ThreadCtx | undefined {
     return this.runs.get(toolUseId)?.child;
   }

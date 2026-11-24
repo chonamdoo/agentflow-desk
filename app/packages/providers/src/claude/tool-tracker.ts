@@ -42,6 +42,10 @@ export class ToolTracker {
     private readonly newId: () => string,
   ) {}
 
+  get counts(): { tools: number; todos: number } {
+    return { tools: this.tools.size, todos: this.todos.size };
+  }
+
   /** Thread/turn a tool call runs in. */
   ctx(toolUseId: string): ThreadCtx | undefined {
     return this.tools.get(toolUseId)?.ctx;
@@ -119,7 +123,7 @@ export class ToolTracker {
     for (const [id, state] of this.tools) {
       if (state.ctx.turnId !== ctx.turnId) continue;
       if (state.item) this.emitItem(ctx, "item.completed", { ...state.item, status: "cancelled" });
-      if (state.special !== "subagent") this.tools.delete(id);
+      if (state.special !== "subagent" || !ok) this.tools.delete(id);
     }
     const todo = this.todos.get(ctx.threadId);
     if (todo && todo.turnId === ctx.turnId) {
@@ -131,6 +135,11 @@ export class ToolTracker {
         todos: todo.todos,
       });
     }
+  }
+
+  clearAll(): void {
+    this.tools.clear();
+    this.todos.clear();
   }
 
   private updateTodos(ctx: ThreadCtx, raw: unknown): void {

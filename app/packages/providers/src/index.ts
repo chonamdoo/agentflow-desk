@@ -30,6 +30,7 @@ export {
   isTextAttachment,
   isUtf8File,
   omittedNonUtf8Placeholder,
+  stripHiddenDocumentText,
   validateOrDecodeTextBytes,
 } from "./util/attachment-encoding";
 export { brokenInstallMessage } from "./util/detect-exe";

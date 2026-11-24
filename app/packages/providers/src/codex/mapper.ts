@@ -72,6 +72,14 @@ export class CodexEventMapper {
     return this.root.turnId;
   }
 
+  get openItemCount(): number {
+    return this.root.openItemCount;
+  }
+
+  get isRetrying(): boolean {
+    return this.root.isRetrying;
+  }
+
   /** Start a turn by id (from the `turn/start` response or `turn/started`). Idempotent. */
   beginTurn(turnId: string): void {
     this.root.beginTurn(turnId);
@@ -176,5 +184,6 @@ export class CodexEventMapper {
   endAll(outcome: TurnOutcome): void {
     this.root.endTurn(outcome);
     this.subagents.endAll(outcome);
+    this.senders.clear();
   }
 }
