@@ -167,6 +167,7 @@ export function buildDeterministicMemoryPack(
   const renderedBytes = new Uint8Array(Buffer.from(renderedText, "utf8"));
   const packSeed = included.map((entry) => `${entry.noteId}:${entry.bodySha256}`).join("\n");
   const memoryPackSha256 = sha256Hex(packSeed);
+  const renderedSha256 = sha256Hex(renderedText);
   const estimatedTokens = Math.ceil(totalBytes / 3);
 
   return Object.freeze({
@@ -178,6 +179,7 @@ export function buildDeterministicMemoryPack(
     totalBytes,
     estimatedTokens,
     memoryPackSha256,
+    renderedSha256,
     skippedNoteIds: Object.freeze(skippedNoteIds),
   });
 }

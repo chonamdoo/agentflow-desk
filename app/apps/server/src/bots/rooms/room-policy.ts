@@ -7,6 +7,7 @@ import {
   assertSha256Hex,
   type BotProfile,
   type OriginClass,
+  type OwnerApprovalRecord,
   type RoomActionDecision,
   type RoomChainRecord,
   RoomRouterError,
@@ -115,7 +116,7 @@ export function propagateChainTaint(
   return { taint: nextTaint, authorityCeiling: nextCeiling };
 }
 
-function constantTimeHexEqual(a: string, b: string): boolean {
+export function constantTimeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) {
@@ -181,14 +182,25 @@ function evaluateLevelMatrix(
   }
 }
 
+export interface ConsumeApprovalResult {
+  readonly consumed: boolean;
+  readonly reason: string;
+}
+
 export interface EvaluateRoomActionParams {
   readonly roomState: RoomState;
+  readonly isActiveChain: boolean;
+  readonly isActiveTurnOwner: boolean;
+  readonly leaseExpired: boolean;
   readonly bot: BotProfile;
   readonly chain: RoomChainRecord;
   readonly actionClass: ActionClass;
   readonly payloadSha256: string;
   readonly targetIsRoomMember: boolean;
-  readonly approvedPayloadSha256?: string;
+  readonly consumeApproval?: (
+    actionClass: ActionClass,
+    payloadSha256: string,
+  ) => ConsumeApprovalResult;
   readonly scopeGranted?: boolean;
   readonly guardDecision?: "allow" | "ask" | "deny";
   readonly disableTaintPropagation: boolean;
@@ -197,9 +209,6 @@ export interface EvaluateRoomActionParams {
 export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): RoomActionDecision {
   const actionClass = assertActionClass(params.actionClass);
   const payloadSha256 = assertSha256Hex(params.payloadSha256, "payloadSha256");
-  if (params.approvedPayloadSha256 !== undefined) {
-    assertSha256Hex(params.approvedPayloadSha256, "approvedPayloadSha256");
-  }
   if (
     params.guardDecision !== undefined &&
     params.guardDecision !== "allow" &&
@@ -215,24 +224,28 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
       : params.chain.authorityCeiling;
   const effectiveAutonomy = Math.min(params.bot.autonomyLevel, effectiveCeiling) as AutonomyLevel;
 
-  if (params.roomState === "ESTOPPED") {
-    return {
-      kind: "deny",
-      rule: "estop",
-      effectiveAutonomy,
-      chainTaint: params.chain.taint,
-      authorityCeiling: effectiveCeiling,
-    };
-  }
+  const denyWith = (rule: string): RoomActionDecision => ({
+    kind: "deny",
+    rule,
+    effectiveAutonomy,
+    chainTaint: params.chain.taint,
+    authorityCeiling: effectiveCeiling,
+  });
 
+  if (params.roomState === "ESTOPPED") {
+    return denyWith("estop");
+  }
   if (params.chain.status !== "open") {
-    return {
-      kind: "deny",
-      rule: "chain.not_open",
-      effectiveAutonomy,
-      chainTaint: params.chain.taint,
-      authorityCeiling: effectiveCeiling,
-    };
+    return denyWith("chain.not_open");
+  }
+  if (!params.isActiveChain) {
+    return denyWith("chain.not_active");
+  }
+  if (!params.isActiveTurnOwner) {
+    return denyWith("turn.not_owner");
+  }
+  if (params.leaseExpired) {
+    return denyWith("turn.lease_expired");
   }
 
   let decision = evaluateLevelMatrix(
@@ -260,11 +273,12 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
     }
   }
 
-  if (decision.kind === "ask" && params.approvedPayloadSha256 !== undefined) {
-    if (constantTimeHexEqual(params.approvedPayloadSha256, payloadSha256)) {
+  if (decision.kind === "ask" && params.consumeApproval !== undefined) {
+    const result = params.consumeApproval(actionClass, payloadSha256);
+    if (result.consumed) {
       return {
         kind: "allow",
-        rule: "owner_approval.payload_bound",
+        rule: "owner_approval.cas_consumed",
         effectiveAutonomy,
         chainTaint: params.chain.taint,
         authorityCeiling: effectiveCeiling,
@@ -272,7 +286,7 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
     }
     return {
       kind: "ask",
-      rule: "owner_approval.payload_mismatch",
+      rule: result.reason,
       effectiveAutonomy,
       chainTaint: params.chain.taint,
       authorityCeiling: effectiveCeiling,
@@ -286,4 +300,42 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
     chainTaint: params.chain.taint,
     authorityCeiling: effectiveCeiling,
   };
+}
+
+export function validateApprovalForConsumption(
+  approval: OwnerApprovalRecord | undefined,
+  expected: {
+    readonly roomId: string;
+    readonly chainId: string;
+    readonly botId: string;
+    readonly actionClass: ActionClass;
+    readonly payloadSha256: string;
+    readonly policyEpoch: number;
+    readonly now: number;
+  },
+): ConsumeApprovalResult {
+  if (approval === undefined) {
+    return { consumed: false, reason: "owner_approval.not_found" };
+  }
+  if (approval.status !== "approved" || approval.consumedAt !== null) {
+    return { consumed: false, reason: `owner_approval.${approval.status}` };
+  }
+  if (
+    approval.roomId !== expected.roomId ||
+    approval.chainId !== expected.chainId ||
+    approval.botId !== expected.botId ||
+    approval.actionClass !== expected.actionClass
+  ) {
+    return { consumed: false, reason: "owner_approval.scope_mismatch" };
+  }
+  if (approval.policyEpoch !== expected.policyEpoch) {
+    return { consumed: false, reason: "owner_approval.epoch_mismatch" };
+  }
+  if (approval.expiresAt <= expected.now) {
+    return { consumed: false, reason: "owner_approval.expired" };
+  }
+  if (!constantTimeHexEqual(approval.payloadSha256, expected.payloadSha256)) {
+    return { consumed: false, reason: "owner_approval.payload_mismatch" };
+  }
+  return { consumed: true, reason: "owner_approval.cas_consumed" };
 }

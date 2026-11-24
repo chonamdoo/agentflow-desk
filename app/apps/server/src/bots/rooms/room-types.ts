@@ -59,6 +59,7 @@ export const DEFAULT_ROUTES_PER_MINUTE = 12;
 export const DEFAULT_RATE_WINDOW_MS = 60_000;
 export const DEFAULT_MAX_VISITS_PER_BOT = 2;
 export const DEFAULT_ROOM_QUEUE_CAP = 32;
+export const DEFAULT_APPROVAL_TTL_MS = 600_000;
 export const MAX_LEASE_RETRIES_PER_BOT = 1;
 
 export interface BotProfile {
@@ -93,6 +94,7 @@ export interface RoomSnapshot {
   readonly turnOwner: string | null;
   readonly turnSeq: number;
   readonly turnDeadline: number | null;
+  readonly policyEpoch: number;
   readonly maxHops: number;
   readonly chainTokenBudget: number;
   readonly activeChainId: string | null;
@@ -150,6 +152,29 @@ export interface RoomOwnerCard {
   readonly createdAt: number;
 }
 
+export interface OwnerApprovalRecord {
+  readonly approvalId: string;
+  readonly roomId: string;
+  readonly chainId: string;
+  readonly botId: string;
+  readonly actionClass: ActionClass;
+  readonly payloadSha256: string;
+  readonly policyEpoch: number;
+  readonly status: "approved" | "consumed" | "void";
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly consumedAt: number | null;
+}
+
+export interface IssueOwnerApprovalInput {
+  readonly roomId: string;
+  readonly chainId: string;
+  readonly botId: string;
+  readonly actionClass: ActionClass;
+  readonly payloadSha256: string;
+  readonly ttlMs?: number;
+}
+
 export interface IngestMessageInput {
   readonly roomId: string;
   readonly msgId?: string;
@@ -193,9 +218,10 @@ export interface HandoffInput {
 }
 
 export interface HandoffResult {
+  readonly outcome: "routing" | "interrupted";
   readonly room: RoomSnapshot;
   readonly chain: RoomChainRecord;
-  readonly handoff: RoomHandoffRecord;
+  readonly handoff: RoomHandoffRecord | null;
 }
 
 export interface CompleteTurnInput {
@@ -208,10 +234,12 @@ export interface CompleteTurnInput {
 }
 
 export interface CompleteTurnResult {
+  readonly outcome: "closed" | "routing" | "interrupted" | "halted_budget";
   readonly room: RoomSnapshot;
   readonly chain: RoomChainRecord;
   readonly nextBotId: string | null;
   readonly handoff: RoomHandoffRecord | null;
+  readonly card: RoomOwnerCard | null;
 }
 
 export interface AskOwnerInput {
@@ -237,7 +265,7 @@ export interface RoomActionRequest {
   readonly actionClass: ActionClass;
   readonly payloadSha256: string;
   readonly targetBotId?: string;
-  readonly approvedPayloadSha256?: string;
+  readonly approvalId?: string;
   readonly scopeGranted?: boolean;
   readonly guardDecision?: "allow" | "ask" | "deny";
 }
@@ -248,6 +276,14 @@ export interface RoomActionDecision {
   readonly effectiveAutonomy: AutonomyLevel;
   readonly chainTaint: TaintFlag;
   readonly authorityCeiling: AutonomyLevel;
+}
+
+export interface ActiveTurnContext {
+  readonly roomId: string;
+  readonly chainId: string;
+  readonly botId: string;
+  readonly turnSeq: number;
+  readonly taint: TaintFlag;
 }
 
 export type RoomRouterErrorCode =
@@ -280,11 +316,6 @@ export class RoomRouterError extends Error {
 
 export type RoomRouterClock = () => number;
 
-export interface RoomRouterGuardFlags {
-  readonly disableTaintPropagation?: boolean;
-  readonly disableTurnCas?: boolean;
-}
-
 export interface RoomRouterOptions {
   readonly now?: RoomRouterClock;
   readonly turnLeaseMs?: number;
@@ -293,7 +324,11 @@ export interface RoomRouterOptions {
   readonly rateWindowMs?: number;
   readonly maxVisitsPerBot?: number;
   readonly queueCap?: number;
-  readonly guardFlags?: RoomRouterGuardFlags;
+}
+
+export interface RoomRouterGuardProbeFlags {
+  readonly disableTaintPropagation?: boolean;
+  readonly disableTurnCas?: boolean;
 }
 
 export interface RoomToolDescriptor {
@@ -321,6 +356,13 @@ export function hasControlChars(value: string): boolean {
 
 export function assertNonEmptyIdentifier(value: string, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0 || hasControlChars(value)) {
+    throw new RoomRouterError("invalid_input", `Invalid ${field}`);
+  }
+  return value;
+}
+
+export function assertNonEmptyText(value: string, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0")) {
     throw new RoomRouterError("invalid_input", `Invalid ${field}`);
   }
   return value;

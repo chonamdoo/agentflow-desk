@@ -29,6 +29,8 @@ export interface BotMemoryToolDescriptor {
   readonly canWriteActive: false;
   readonly canUpdateExisting: false;
   readonly canDelete: false;
+  readonly canSetPinned: false;
+  readonly canSetPriority: false;
 }
 
 export const BOT_MEMORY_TOOL_SURFACE: readonly BotMemoryToolDescriptor[] = Object.freeze([
@@ -38,6 +40,8 @@ export const BOT_MEMORY_TOOL_SURFACE: readonly BotMemoryToolDescriptor[] = Objec
     canWriteActive: false,
     canUpdateExisting: false,
     canDelete: false,
+    canSetPinned: false,
+    canSetPriority: false,
   }),
 ]);
 
@@ -84,8 +88,19 @@ export interface ProposeNoteInput {
   readonly body: string;
   readonly sourceTaint: 0 | 1;
   readonly sourceRef?: string | null;
-  readonly pinned?: boolean;
-  readonly priority?: number;
+}
+
+export interface ProposeFromTurnInput {
+  readonly noteId?: string;
+  readonly turnContext: {
+    readonly botId: string;
+    readonly taint: 0 | 1;
+    readonly chainId: string;
+  };
+  readonly sourceRunId: string;
+  readonly title: string;
+  readonly body: string;
+  readonly sourceRef?: string | null;
 }
 
 export interface ApproveProposalInput {
@@ -119,6 +134,7 @@ export interface MemoryPackResult {
   readonly totalBytes: number;
   readonly estimatedTokens: number;
   readonly memoryPackSha256: string;
+  readonly renderedSha256: string;
   readonly skippedNoteIds: readonly string[];
 }
 
@@ -170,14 +186,13 @@ export class MemoryNoteError extends Error {
 
 export type MemoryStoreClock = () => number;
 
-export interface MemoryStoreGuardFlags {
-  readonly disableBotProposedActiveInvariant?: boolean;
-  readonly disableApprovalHashBinding?: boolean;
-}
-
 export interface BotMemoryStoreOptions {
   readonly now?: MemoryStoreClock;
-  readonly guardFlags?: MemoryStoreGuardFlags;
+}
+
+export interface MemoryStoreGuardProbeFlags {
+  readonly disableBotProposedActiveInvariant?: boolean;
+  readonly disableApprovalHashBinding?: boolean;
 }
 
 const VALID_PROVENANCES: ReadonlySet<string> = new Set(MEMORY_PROVENANCES);
@@ -310,9 +325,24 @@ export function normalizeTitleFamily(title: string): string {
   return stripped.length > 0 ? stripped : collapsed;
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function escapeXmlText(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 export function formatMemoryPackEntry(note: {
+  readonly noteId: string;
+  readonly provenance: string;
   readonly title: string;
   readonly body: string;
 }): string {
-  return `## ${note.title}\n${note.body}\n`;
+  return `<memory_note id="${escapeXmlAttr(note.noteId)}" provenance="${escapeXmlAttr(note.provenance)}" title="${escapeXmlAttr(note.title)}">${escapeXmlText(note.body)}</memory_note>\n`;
 }

@@ -33,10 +33,12 @@ export interface InternalRoomState {
   turnOwner: string | null;
   turnSeq: number;
   turnDeadline: number | null;
+  policyEpoch: number;
   readonly maxHops: number;
   readonly chainTokenBudget: number;
   readonly members: RoomMember[];
   activeChainId: string | null;
+  activeTurnEnvelopeXml: string | null;
   pendingBotId: string | null;
   pendingFromBotId: string | null;
   pendingDeliveryEnvelopeXml: string | null;
@@ -126,7 +128,7 @@ export function resolveInitialTarget(
     const matchedBots: string[] = [];
     for (const slug of mentionedSlugs) {
       const botId = slugToBotId.get(slug.toLowerCase());
-      if (botId !== undefined) {
+      if (botId !== undefined && matchedBots[matchedBots.length - 1] !== botId) {
         matchedBots.push(botId);
       }
     }
@@ -234,6 +236,7 @@ export function snapshotRoomState(room: InternalRoomState): RoomSnapshot {
     turnOwner: room.turnOwner,
     turnSeq: room.turnSeq,
     turnDeadline: room.turnDeadline,
+    policyEpoch: room.policyEpoch,
     maxHops: room.maxHops,
     chainTokenBudget: room.chainTokenBudget,
     activeChainId: room.activeChainId,
