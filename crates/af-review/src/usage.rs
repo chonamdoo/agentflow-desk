@@ -23,6 +23,7 @@ pub struct ClaudeResult {
     pub output_tokens: Option<u64>,
     /// The one model of `modelUsage`, when exactly one is reported.
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub subtype: Option<String>,
     pub is_error: bool,
 }
@@ -35,6 +36,13 @@ impl ClaudeResult {
             _ => None,
         }
     }
+}
+
+pub fn is_effort_token(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
 }
 
 /// The envelope of `claude -p --output-format json`, or `None` when stdout
@@ -61,6 +69,11 @@ pub fn claude_json(stdout: &[u8]) -> Option<ClaudeResult> {
         cache_read_input_tokens: tokens("cache_read_input_tokens"),
         output_tokens: tokens("output_tokens"),
         model: (models.len() == 1).then(|| models[0].clone()),
+        effort: object
+            .get("effort")
+            .and_then(Value::as_str)
+            .filter(|s| is_effort_token(s))
+            .map(str::to_owned),
         subtype: object
             .get("subtype")
             .and_then(Value::as_str)
@@ -102,6 +115,26 @@ mod tests {
         assert_eq!(got.usd, Some(0.0412));
         assert_eq!((got.input_tokens, got.output_tokens), (Some(12), Some(400)));
         assert_eq!(got.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(got.effort, None);
+        let with_effort = claude_json(
+            br#"{"type":"result","result":"ok","effort":"high","modelUsage":{"claude-opus-5-5":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_effort.effort.as_deref(), Some("high"));
+        for rejected in [
+            br#"{"type":"result","effort":""}"#.as_slice(),
+            br#"{"type":"result","effort":"HIGH"}"#,
+            br#"{"type":"result","effort":"high mode"}"#,
+            br#"{"type":"result","effort":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            br#"{"type":"result","effort":"sk-ant-api03-abcdefghijkl"}"#,
+        ] {
+            assert_eq!(
+                claude_json(rejected).unwrap().effort,
+                None,
+                "{}",
+                String::from_utf8_lossy(rejected)
+            );
+        }
         // Text output, a JSON array and invalid UTF-8 are not envelopes.
         for bad in [&b"verdict: approve\n"[..], b"[]", b"\xff"] {
             assert_eq!(claude_json(bad), None);

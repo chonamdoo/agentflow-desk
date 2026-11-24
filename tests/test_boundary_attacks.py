@@ -475,13 +475,13 @@ CONTROLLED = {
     ("AttachedTo", "path"), ("AttemptCancelled", "task"), ("AttemptReserved", "nonce"),
     ("AttemptReserved", "principal"), ("AttemptReserved", "task"), ("AuthorizedBy", "session_id"),
     ("AuthorizedBy", "turn_ref"), ("CommandActor", "agent_id"), ("CommandActor", "session"),
-    ("CostCall", "call_id"), ("CostCall", "effort"), ("CostCall", "ended"), ("CostCall", "kit_version"),
+    ("CostCall", "call_id"), ("CostCall", "effort"), ("CostCall", "effort_observed"), ("CostCall", "ended"), ("CostCall", "kit_version"),
     ("CostCall", "model_observed"), ("CostCall", "model_requested"), ("CostCall", "node_invocation"),
     ("CostCall", "started"), ("CostCoverage", "coverage"), ("DiffRange", "base_oid"),
     ("DiffRange", "target_oid"), ("EdgeTaken", "collector"), ("EdgeTaken", "from_invocation"),
     ("EdgeTaken", "key"), ("EdgeTaken", "kit_version"), ("EdgeTaken", "to_invocation"),
-    ("EdgeTaken", "to_path"), ("Empty", "base_oid"), ("Empty", "branch"),
-    ("Empty", "path"), ("Empty", "ws"), ("Envelope", "hash"), ("Envelope", "kind"), ("Envelope", "prev_hash"),
+    ("EdgeTaken", "to_path"), ("WsAllocated", "base_oid"), ("WsAllocated", "branch"),
+    ("WsAllocated", "path"), ("WsAllocated", "ws"), ("Envelope", "hash"), ("Envelope", "kind"), ("Envelope", "prev_hash"),
     ("Envelope", "run"), ("Envelope", "task"), ("Envelope", "ts"), ("EvidenceCi", "check_id"),
     ("EvidenceCi", "conclusion"), ("EvidenceCi", "observed_by"), ("EvidenceCi", "repo"),
     ("EvidenceCi", "sha"), ("EvidenceCommand", "argv_sha256"), ("EvidenceCommand", "cwd"),
@@ -525,7 +525,7 @@ CONTROLLED = {
     ("ProfilePin", "detect_rules_digest"), ("ProfilePin", "effective_digest"),
     ("ProfilePin", "stacks_declaration_digest"), ("PromptRef", "reference"), ("PromptRef", "sha256"),
     ("ProviderError", "call_id"), ("ProviderError", "observed_at"), ("ProviderError", "request_id"),
-    ("ProviderPin", "model"), ("ProviderPin", "role"), ("RecordedBy", "host"), ("RecordedBy", "session_id"),
+    ("ProviderPin", "effort"), ("ProviderPin", "model"), ("ProviderPin", "role"), ("RecordedBy", "host"), ("RecordedBy", "session_id"),
     ("RenderEmitted", "invocation"), ("RenderEmitted", "kit_version"), ("RenderEmitted", "prefix_digest"),
     # §33.1: a controller invocation id (matched against `render.emitted`) and a hex digest.
     ("RenderSubmitted", "invocation"), ("RenderSubmitted", "sha256"),
@@ -594,12 +594,15 @@ CONTROLLED = {
     # controller's sha256 of the request and the derived closed principal (human|harness|ci).
     ("ActionRef", "run"), ("ActionRef", "head"), ("ActionRef", "invocation"), ("ActionRef", "input_digest"),
     ("CommandApplied", "command_id"), ("CommandApplied", "payload_digest"), ("CommandApplied", "principal"),
+    ("EvidenceReview", "angles"), ("EvidenceReview", "review_limit_reason"),
+    ("RenderEmitted", "rule_config_sha256"),
+    ("SkippedSkill", "name"), ("SkippedSkill", "reason"),
 }
 
 
 def _string_fields(source: str) -> set[tuple[str, str]]:
     out = set()
-    for struct, body in re.findall(r"pub struct (\w+) \{(.*?)\n\}", source, re.S):
+    for struct, body in re.findall(r"pub struct (\w+) \{\n(.*?)\n\}", source, re.S):
         for name, ty in re.findall(r"pub (\w+): ([^,\n]+),", body):
             if re.search(r"\bString\b", ty):
                 out.add((struct, name))

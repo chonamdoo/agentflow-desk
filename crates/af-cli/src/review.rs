@@ -1017,18 +1017,22 @@ pub fn orphaned_calls(common: &Path, records: &[Record], run: &str) -> Vec<Map<S
     pending
         .into_iter()
         .map(|c| {
-            verify::rec(
-                "cost.call",
-                json!({
-                    "call_id": c.call_id, "kind": "reviewer",
-                    "model_requested": c.model_requested, "model_observed": null, "fallback": null,
-                    "kit_version": VERSION, "effort": c.effort,
-                    "input_tokens": null, "cache_creation_input_tokens": null,
-                    "cache_read_input_tokens": null, "output_tokens": null, "usd": null,
-                    "status": "unobserved", "node_invocation": c.node_invocation,
-                    "started": null, "ended": null,
-                }),
-            )
+            let mut payload = json!({
+                "call_id": c.call_id, "kind": "reviewer",
+                "model_requested": c.model_requested, "model_observed": null, "fallback": null,
+                "kit_version": VERSION, "effort": c.effort,
+                "input_tokens": null, "cache_creation_input_tokens": null,
+                "cache_read_input_tokens": null, "output_tokens": null, "usd": null,
+                "status": "unobserved", "node_invocation": c.node_invocation,
+                "started": null, "ended": null,
+            });
+            crate::cost::stamp_v2(
+                &mut payload,
+                c.model_requested.as_deref(),
+                c.effort.as_deref(),
+                None,
+            );
+            verify::rec("cost.call", payload)
         })
         .collect()
 }
@@ -1836,6 +1840,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "effort": slot.reviewer.effort, "status": "incomplete",
             "node_invocation": invocation,
         });
+        crate::cost::stamp_v2(
+            &mut call,
+            slot.reviewer.model.as_deref(),
+            slot.reviewer.effort.as_deref(),
+            None,
+        );
         if let Some(reserved) = reserved_usd {
             call["reserved_usd"] = json!(reserved);
         }
@@ -2244,13 +2254,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
             .flatten()
             .filter(|c| budget.is_some() || c.text.is_some());
-        let claude = claude.map(|mut c| {
-            if leaked {
-                c.model = None;
-                c.text = None;
-            }
-            c
-        });
+        let claude = claude.map(|c| redact_leaked_claude(c, leaked));
         let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
             "claude" => claude
                 .as_ref()
@@ -2380,6 +2384,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "status": if observed { "observed" } else { "unobserved" },
             "node_invocation": invocation, "started": crate::seams::record_ts_or(&wall_started), "ended": crate::seams::record_ts_or(&wall_ended),
         });
+        crate::cost::stamp_v2(
+            &mut call,
+            slot.reviewer.model.as_deref(),
+            slot.reviewer.effort.as_deref(),
+            claude.as_ref().and_then(|c| c.effort.as_deref()),
+        );
         if let Some(total) = codex_tokens {
             call["total_tokens"] = json!(total);
         }
@@ -2791,6 +2801,15 @@ mod tests {
     }
 }
 
+fn redact_leaked_claude(mut c: usage::ClaudeResult, leaked: bool) -> usage::ClaudeResult {
+    if leaked {
+        c.model = None;
+        c.text = None;
+        c.effort = None;
+    }
+    c
+}
+
 #[cfg(test)]
 mod k4_review_post_r3_tests {
     use super::*;
@@ -3127,5 +3146,23 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
             apply_review_limit_gate("approve", Some("max_budget_usd")),
             "request-changes"
         );
+    }
+
+    #[test]
+    fn leaked_claude_envelope_withholds_model_text_and_effort_observed() {
+        let env = usage::claude_json(
+            br#"{"type":"result","result":"verdict: approve","effort":"high","total_cost_usd":0.05,"modelUsage":{"claude-opus-5-5":{}}}"#,
+        )
+        .unwrap();
+        let kept = redact_leaked_claude(env.clone(), false);
+        assert_eq!(kept.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(kept.text.as_deref(), Some("verdict: approve"));
+        assert_eq!(kept.effort.as_deref(), Some("high"));
+
+        let stripped = redact_leaked_claude(env, true);
+        assert_eq!(stripped.model, None);
+        assert_eq!(stripped.text, None);
+        assert_eq!(stripped.effort, None);
+        assert_eq!(stripped.usd, Some(0.05));
     }
 }

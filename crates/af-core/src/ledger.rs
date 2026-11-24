@@ -17,7 +17,9 @@ use alloc::vec::Vec;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::record::{Actor, Envelope, Payload, SCHEMA, Seq, parse_payload};
+use crate::record::{
+    Actor, CostCallError, Envelope, Payload, SCHEMA, Seq, parse_cost_call, parse_payload,
+};
 
 /// `prev_hash` of the first record.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -180,7 +182,16 @@ fn read_line(
             "run.created must be the first record and only the first",
         ));
     }
-    let payload = parse_payload(&envelope.kind, envelope.payload).map_err(|e| corrupt(line, e))?;
+    let payload = if envelope.kind == "cost.call" {
+        parse_cost_call(envelope.payload)
+            .map(Payload::CostCall)
+            .map_err(|e| match e {
+                CostCallError::Corrupt(detail) => corrupt(line, detail),
+                CostCallError::SchemaAhead(schema) => ReadError::SchemaAhead { line, schema },
+            })?
+    } else {
+        parse_payload(&envelope.kind, envelope.payload).map_err(|e| corrupt(line, e))?
+    };
     // A render describes an invocation the run entered (`node.entered` or the
     // `to_invocation` of an `edge.taken`) earlier in the ledger; one naming
     // an invocation nothing entered points at nothing.

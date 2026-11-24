@@ -43,7 +43,7 @@ use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--route <file>] | \
                          --flow <id>@<version> --reason <text>) [--spec <file>] \
-                         [--profile <id>[:<root>]] [--model worker=<name>] [--allow-dirty] \
+                         [--profile <id>[:<root>]] [--model worker=<name>] [--effort worker=<level>] [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
                          [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex] \
                          [--exec-arg <arg>]… [<task>]";
@@ -70,6 +70,7 @@ pub struct Options {
     spec: Option<String>,
     pub(crate) profile: Option<String>,
     models: Vec<String>,
+    efforts: Vec<String>,
     budget: Option<f64>,
     allow_dirty: bool,
     reuse: bool,
@@ -102,6 +103,7 @@ pub fn takes_value(arg: &str) -> bool {
             | "--spec"
             | "--profile"
             | "--model"
+            | "--effort"
             | "--budget"
             | "--request-id"
             | "--origin"
@@ -132,6 +134,7 @@ fn parse_with_start_args(args: &[String]) -> Result<(Options, Vec<String>), Stri
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
+            "--effort" => o.efforts.push(value(arg)?),
             "--budget" if o.budget.is_none() => {
                 let raw = value(arg)?;
                 o.budget =
@@ -280,6 +283,17 @@ fn validate_start_fields(opts: &mut Options, check_reason_and_models: bool) -> R
             "--model is secret-shaped — nothing was recorded",
         ));
     }
+    if check_reason_and_models
+        && opts
+            .efforts
+            .iter()
+            .any(|effort| af_core::secret::secret_shaped(effort).is_some())
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--effort is secret-shaped — nothing was recorded",
+        ));
+    }
     Ok(())
 }
 
@@ -417,6 +431,9 @@ fn start_command(opts: &Options, flow: Option<Value>) -> Option<Vec<Value>> {
     }
     for model in &opts.models {
         pair("--model", model);
+    }
+    for effort in &opts.efforts {
+        pair("--effort", effort);
     }
     for exec_arg in &opts.exec_args {
         pair("--exec-arg", exec_arg);
@@ -2098,6 +2115,49 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
             ));
         };
         out.push(json!({"role": role, "model": full}));
+    }
+    let mut effort_by_role: BTreeMap<&str, &str> = BTreeMap::new();
+    for spec in &opts.efforts {
+        let Some((role, level)) = spec.split_once('=') else {
+            return Err(refuse(
+                "unknown_effort",
+                format!("--effort takes <role>=<level>, got {spec:?}"),
+            ));
+        };
+        if role == "reviewer" {
+            return Err(refuse(
+                "unknown_effort",
+                "--effort reviewer=<level> is not supported: configure reviewer effort via execution.reviewers in the project profile",
+            ));
+        }
+        if role != "worker" {
+            return Err(refuse(
+                "unknown_effort",
+                format!("--effort role must be worker, got {role:?}"),
+            ));
+        }
+        if effort_by_role.contains_key(role) {
+            return Err(refuse(
+                "unknown_effort",
+                format!("--effort {role} given twice"),
+            ));
+        }
+        if !matches!(level, "low" | "medium" | "high" | "xhigh") {
+            return Err(refuse(
+                "unknown_effort",
+                format!("unknown effort {level:?} (expected one of: low, medium, high, xhigh)"),
+            ));
+        }
+        effort_by_role.insert(role, level);
+    }
+    for (role, level) in effort_by_role {
+        let Some(entry) = out.iter_mut().find(|p| p["role"] == role) else {
+            return Err(refuse(
+                "unknown_effort",
+                format!("--effort {role}={level} requires --model {role}=<model>"),
+            ));
+        };
+        entry["effort"] = json!(level);
     }
     af_core::sort::by(&mut out, &mut |a, b| {
         a["role"].as_str().cmp(&b["role"].as_str())
@@ -4343,12 +4403,14 @@ fn plan(
         host_compat["degraded_delta"] = json!({"subagents_policy": "advisory"});
     }
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
+    let execution_models = declared_execution_models(&providers, profile);
     let treatment = treatment_digest(
         &digest_source,
         &prompts,
         &overlay.placements,
         &decls,
         overlay.index.as_ref(),
+        execution_models.as_ref(),
     );
     let eval_status: Value = af_install::asset_bytes("compositions/eval_status.json")
         .and_then(|b| serde_json::from_slice::<Value>(b).ok())
@@ -4787,6 +4849,45 @@ fn plan(
     })
 }
 
+fn declared_execution_models(providers: &[Value], profile: &Value) -> Option<Value> {
+    let mut reviewers: Vec<Value> = Vec::new();
+    for rule in profile["execution"]["reviewers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let phase = rule
+            .get("match")
+            .and_then(|m| m.get("phase"))
+            .and_then(Value::as_str);
+        let angle = rule
+            .get("match")
+            .and_then(|m| m.get("angle"))
+            .and_then(Value::as_str);
+        for cand in rule["candidates"].as_array().into_iter().flatten() {
+            let model = cand.get("model").and_then(Value::as_str);
+            let effort = cand.get("effort").and_then(Value::as_str);
+            if model.is_none() && effort.is_none() {
+                continue;
+            }
+            let Some(provider) = cand.get("provider").and_then(Value::as_str) else {
+                continue;
+            };
+            reviewers.push(json!({
+                "phase": phase,
+                "angle": angle,
+                "provider": provider,
+                "model": model,
+                "effort": effort,
+            }));
+        }
+    }
+    if providers.is_empty() && reviewers.is_empty() {
+        return None;
+    }
+    Some(json!({"providers": providers, "reviewers": reviewers}))
+}
+
 /// The treatment digest T (§10.6, R14 K-S6: placements are its skills input).
 pub(crate) fn treatment_digest(
     digest_source: &str,
@@ -4794,6 +4895,7 @@ pub(crate) fn treatment_digest(
     placements: &Map<String, Value>,
     decls: &Decls,
     index: Option<&Value>,
+    execution_models: Option<&Value>,
 ) -> String {
     let mut input = json!({
         "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": prompts,
@@ -4806,6 +4908,9 @@ pub(crate) fn treatment_digest(
         for (k, v) in extra {
             input[k] = v.clone();
         }
+    }
+    if let Some(models) = execution_models {
+        input["execution_models"] = models.clone();
     }
     af_core::ledger::sha256_hex(&af_core::ledger::canonical(&input))
 }
@@ -4835,14 +4940,16 @@ fn nonce_secret() -> R<String> {
 /// The pre-record of a host-session attempt (`cost.call{kind: host,
 /// incomplete}`, §16.2: the usage is observed from the transcript later).
 pub fn host_cost_call(attempt: u64) -> io::Result<Value> {
-    Ok(json!({
+    let mut call = json!({
         "call_id": nonce()?,
         "kind": "host",
         "model_requested": null,
         "kit_version": VERSION,
         "status": "incomplete",
         "attempt": attempt,
-    }))
+    });
+    crate::cost::stamp_v2(&mut call, None, None, None);
+    Ok(call)
 }
 
 /// The fault seam of the write phase (design §19 T3 kill-injection seam):
@@ -5305,6 +5412,14 @@ fn validate_deferred_secrets(opts: &Options, route: Option<&Value>) -> R<()> {
             ));
         }
     }
+    for effort in &opts.efforts {
+        if af_core::secret::secret_shaped(effort).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                "--effort is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -5480,6 +5595,12 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> Result<(), StartInputError> {
         .any(|model| af_core::secret::secret_shaped(model).is_some())
     {
         Some("--model")
+    } else if opts
+        .efforts
+        .iter()
+        .any(|effort| af_core::secret::secret_shaped(effort).is_some())
+    {
+        Some("--effort")
     } else {
         None
     };
@@ -9279,6 +9400,130 @@ mod tests {
         assert_eq!(
             providers(&full).unwrap(),
             vec![json!({"role": "worker", "model": "claude-sonnet-5-5"})]
+        );
+
+        let with_effort = parse(&args(&[
+            "--model",
+            "worker=claude-sonnet-5-5",
+            "--effort",
+            "worker=high",
+        ]))
+        .unwrap();
+        assert_eq!(
+            providers(&with_effort).unwrap(),
+            vec![json!({"role": "worker", "model": "claude-sonnet-5-5", "effort": "high"})]
+        );
+
+        for bad_effort in [
+            vec!["--effort", "worker=high"],
+            vec![
+                "--model",
+                "worker=claude-sonnet-5-5",
+                "--effort",
+                "reviewer=high",
+            ],
+            vec![
+                "--model",
+                "worker=claude-sonnet-5-5",
+                "--effort",
+                "other=high",
+            ],
+            vec![
+                "--model",
+                "worker=claude-sonnet-5-5",
+                "--effort",
+                "worker=max",
+            ],
+            vec!["--model", "worker=claude-sonnet-5-5", "--effort", "high"],
+            vec![
+                "--model",
+                "worker=claude-sonnet-5-5",
+                "--effort",
+                "worker=high",
+                "--effort",
+                "worker=low",
+            ],
+        ] {
+            let parsed = parse(&args(&bad_effort)).unwrap();
+            let err = providers(&parsed).unwrap_err();
+            assert_eq!(err.rc, 2, "{bad_effort:?}");
+            assert_eq!(err.code, "unknown_effort", "{bad_effort:?}");
+            if bad_effort.contains(&"reviewer=high") {
+                assert!(err.message.contains("execution.reviewers"), "{err:?}");
+            }
+        }
+
+        let empty_profile = json!({});
+        assert_eq!(declared_execution_models(&[], &empty_profile), None);
+
+        let decls = Decls {
+            team: None,
+            team_bytes: None,
+            local: None,
+            staging: Vec::new(),
+            skills_local: None,
+            skills_local_bytes: None,
+            skills_staging: Vec::new(),
+            user_root: None,
+            user_unavailable: None,
+            team_trees: BTreeMap::new(),
+            ignore_env: false,
+            cx: Cx::new(),
+        };
+        let empty_map = Map::new();
+        let base_t = treatment_digest("src", &empty_map, &empty_map, &decls, None, None);
+        let worker_low = declared_execution_models(
+            &[json!({"role": "worker", "model": "claude-sonnet-5-5", "effort": "low"})],
+            &empty_profile,
+        );
+        let worker_high = declared_execution_models(
+            &[json!({"role": "worker", "model": "claude-sonnet-5-5", "effort": "high"})],
+            &empty_profile,
+        );
+        let t_low = treatment_digest(
+            "src",
+            &empty_map,
+            &empty_map,
+            &decls,
+            None,
+            worker_low.as_ref(),
+        );
+        let t_high = treatment_digest(
+            "src",
+            &empty_map,
+            &empty_map,
+            &decls,
+            None,
+            worker_high.as_ref(),
+        );
+        assert_ne!(base_t, t_low);
+        assert_ne!(t_low, t_high);
+
+        let rev_low_profile = json!({
+            "execution": {"reviewers": [{"match": {"angle": "correctness"}, "candidates": [{"provider": "claude", "effort": "low"}]}]}
+        });
+        let rev_high_profile = json!({
+            "execution": {"reviewers": [{"match": {"angle": "correctness"}, "candidates": [{"provider": "claude", "effort": "high"}]}]}
+        });
+        let rev_low = declared_execution_models(&[], &rev_low_profile);
+        let rev_high = declared_execution_models(&[], &rev_high_profile);
+        assert_ne!(
+            treatment_digest(
+                "src",
+                &empty_map,
+                &empty_map,
+                &decls,
+                None,
+                rev_low.as_ref()
+            ),
+            treatment_digest(
+                "src",
+                &empty_map,
+                &empty_map,
+                &decls,
+                None,
+                rev_high.as_ref()
+            ),
         );
     }
 
