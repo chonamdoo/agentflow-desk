@@ -470,6 +470,50 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(malformedHash.shouldRun).toBe(true);
     expect(malformedHash.reason).toBeUndefined();
     expect(malformedHash.outputSha256).toBe(expectedHash);
+
+    const grandchildForcedDrain = await runPrecheck({
+      command: process.execPath,
+      args: [
+        "-e",
+        "const cp = require('node:child_process'); cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); process.stdout.write('x'); process.exit(0);",
+      ],
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      previousOutputSha256: computePrecheckOutputSha256("x"),
+      unchangedSkip: true,
+    });
+    expect(grandchildForcedDrain.shouldRun).toBe(true);
+    expect(grandchildForcedDrain.reason).toBeUndefined();
+    expect(grandchildForcedDrain.outputSha256).toBeUndefined();
+
+    const sigKilledWithHash = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.kill(process.pid, 'SIGTERM')"],
+      cwd: process.cwd(),
+      previousOutputSha256: emptyHash,
+      unchangedSkip: true,
+    });
+    expect(sigKilledWithHash.shouldRun).toBe(false);
+    expect(sigKilledWithHash.signal).toBe("SIGTERM");
+    expect(sigKilledWithHash.reason).toBeUndefined();
+    expect(sigKilledWithHash.outputSha256).toBeUndefined();
+
+    const abortCtrl = new AbortController();
+    const abortedWithHashPromise = runPrecheck({
+      command: process.execPath,
+      args: ["-e", "setTimeout(() => {}, 10000)"],
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      signal: abortCtrl.signal,
+      previousOutputSha256: emptyHash,
+      unchangedSkip: true,
+    });
+    setTimeout(() => abortCtrl.abort(), 50);
+    const abortedWithHash = await abortedWithHashPromise;
+    expect(abortedWithHash.shouldRun).toBe(false);
+    expect(abortedWithHash.aborted).toBe(true);
+    expect(abortedWithHash.reason).toBeUndefined();
+    expect(abortedWithHash.outputSha256).toBeUndefined();
   });
 });
 
