@@ -369,14 +369,14 @@ describe("lint-renderer-memory AST static guard", () => {
     expect(matchGlob("features/*.tsx", "features/a/b.tsx")).toBe(false);
   });
 
-  it("audits existing apps/web/src non-mutatingly with deterministic findings", () => {
+  it("audits existing apps/web/src non-mutatingly with zero violations after H1", () => {
     const appRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
     const first = scanRendererMemory(appRoot);
     const second = scanRendererMemory(appRoot);
     expect(first.schema).toBe("afdesk-renderer-memory-lint/1");
     expect(first.scannedFiles).toBeGreaterThan(500);
-    expect(first.violationCount).toBeGreaterThanOrEqual(3);
-    expect(first.summaryByRule["render-heavy-json"]).toBeGreaterThanOrEqual(3);
+    expect(first.violationCount).toBe(0);
+    expect(first.summaryByRule["render-heavy-json"] ?? 0).toBe(0);
     expect(JSON.stringify(first)).toBe(JSON.stringify(second));
   });
 });
