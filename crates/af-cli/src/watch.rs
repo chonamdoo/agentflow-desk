@@ -45,6 +45,7 @@ pub struct GlobalWatchCursor {
     pub stream_seq: u64,
     pub global_seq: u64,
     pub runs: BTreeMap<(String, String), u64>,
+    pub awaiting_pin: BTreeSet<String>,
 }
 
 fn parse_u64_digits(raw: &str) -> Option<u64> {
@@ -67,10 +68,13 @@ pub fn parse_cursor(raw: &str) -> Option<GlobalWatchCursor> {
         return None;
     }
     let body = raw.strip_prefix("v1:")?;
-    let (head, runs_part) = match body.split_once(';') {
-        Some((h, r)) => (h, Some(r)),
-        None => (body, None),
-    };
+    let mut parts = body.split(';');
+    let head = parts.next()?;
+    let runs_part = parts.next();
+    let pin_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
     let (stream_str, global_str) = head.split_once(':')?;
     let stream_seq = parse_u64_digits(stream_str)?;
     let global_seq = parse_u64_digits(global_str)?;
@@ -91,10 +95,24 @@ pub fn parse_cursor(raw: &str) -> Option<GlobalWatchCursor> {
                 .or_insert(seq);
         }
     }
+    let mut awaiting_pin = BTreeSet::new();
+    if let Some(raw_pin) = pin_part {
+        let pin_list = raw_pin.strip_prefix("pin=")?;
+        if pin_list.is_empty() {
+            return None;
+        }
+        for project_id in pin_list.split(',') {
+            if !valid_cursor_project_id(project_id) {
+                return None;
+            }
+            awaiting_pin.insert(project_id.to_owned());
+        }
+    }
     Some(GlobalWatchCursor {
         stream_seq,
         global_seq,
         runs,
+        awaiting_pin,
     })
 }
 
@@ -103,13 +121,22 @@ impl GlobalWatchCursor {
         use std::fmt::Write as _;
 
         let mut out = format!("v1:{}:{}", self.stream_seq, self.global_seq);
-        if !self.runs.is_empty() {
+        if !self.runs.is_empty() || !self.awaiting_pin.is_empty() {
             out.push(';');
             for (idx, ((project_id, run_id), seq)) in self.runs.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
                 let _ = write!(out, "{project_id}/{run_id}={seq}");
+            }
+        }
+        if !self.awaiting_pin.is_empty() {
+            out.push_str(";pin=");
+            for (idx, project_id) in self.awaiting_pin.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(project_id);
             }
         }
         out
@@ -346,6 +373,23 @@ struct GlobalWatchState {
     emitted_global_seq: u64,
 }
 
+fn pending_added_path_at(
+    ledger: &crate::registry::GlobalLedgerValidation,
+    id: &str,
+    at_seq: u64,
+) -> Option<PathBuf> {
+    let last = ledger
+        .changes
+        .iter()
+        .rev()
+        .find(|change| change.id == id && change.seq <= at_seq)?;
+    if last.event == "project.added" {
+        last.path.clone()
+    } else {
+        None
+    }
+}
+
 impl GlobalWatchState {
     #[cfg(test)]
     fn new(sr: &Path) -> Result<Self, Fail> {
@@ -369,6 +413,13 @@ impl GlobalWatchState {
             for (id, registration) in crate::registry::resolve_registrations(sr, &ledger.projects) {
                 if registration?.is_none() {
                     awaiting_pin.insert(id.clone(), ledger.projects[&id].path.clone());
+                }
+            }
+            if let Some(c) = cursor {
+                for id in &c.awaiting_pin {
+                    if let Some(path) = pending_added_path_at(&ledger, id, c.global_seq) {
+                        awaiting_pin.insert(id.clone(), path);
+                    }
                 }
             }
         }
@@ -428,8 +479,9 @@ impl GlobalWatchState {
                     self.awaiting_pin.insert(id.clone(), path.clone());
                 }
             } else {
-                if let Some(path) = self.awaiting_pin.remove(id) {
+                if let Some(path) = self.awaiting_pin.get(id).cloned() {
                     emit_counted(&registry_event(id, "project.added", Some(&path)))?;
+                    self.awaiting_pin.remove(id);
                 }
                 self.seen_records.retain(|(pid, _), _| pid != id);
                 emit_counted(&registry_event(id, change.event, change.path.as_deref()))?;
@@ -447,8 +499,9 @@ impl GlobalWatchState {
             let Some(common) = registration? else {
                 continue;
             };
-            if let Some(path) = self.awaiting_pin.remove(&project_id) {
+            if let Some(path) = self.awaiting_pin.get(&project_id).cloned() {
                 emit_counted(&registry_event(&project_id, "project.added", Some(&path)))?;
+                self.awaiting_pin.remove(&project_id);
             }
             let project = &ledger.projects[&project_id];
             let run_ids = runsel::directory_ids(&common).map_err(|e| {
@@ -647,6 +700,7 @@ fn run_all_with_sink(
         stream_seq: 0,
         global_seq: state.emitted_global_seq,
         runs: BTreeMap::new(),
+        awaiting_pin: state.awaiting_pin.keys().cloned().collect(),
     });
     let mut stream_seq = cursor.stream_seq;
 
@@ -676,6 +730,7 @@ fn run_all_with_sink(
             Ok(())
         });
         cursor.global_seq = cursor.global_seq.max(state.emitted_global_seq);
+        cursor.awaiting_pin = state.awaiting_pin.keys().cloned().collect();
         if max_reached {
             return Err(format_max_events_error(&cursor));
         }
@@ -1211,7 +1266,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(err1.1, 1);
+        assert_eq!(err1.1, 1, "{err1:?}");
         assert_eq!(page1.len(), 1000);
         assert_eq!(page1.first().unwrap()["watch_seq"], 1);
         assert_eq!(page1.last().unwrap()["watch_seq"], 1000);
@@ -1407,6 +1462,252 @@ mod tests {
         assert_eq!(reg_err2.1, 1);
         assert_eq!(reg_page2.len(), 1);
         assert_eq!(reg_page2[0]["event"], "project.removed");
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn global_watch_cursor_preserves_deferred_project_added_across_max_events_until_pin_arrives() {
+        let with_pin = parse_cursor("v1:1:3;;pin=abcdef012345").unwrap();
+        assert_eq!(with_pin.stream_seq, 1);
+        assert_eq!(with_pin.global_seq, 3);
+        assert!(with_pin.runs.is_empty());
+        assert_eq!(
+            with_pin.awaiting_pin,
+            BTreeSet::from(["abcdef012345".to_owned()])
+        );
+        assert_eq!(with_pin.encode(), "v1:1:3;;pin=abcdef012345");
+        assert!(parse_cursor("v1:1:3;;pin=").is_none());
+        assert!(parse_cursor("v1:1:3;;bad=abc").is_none());
+        assert!(parse_cursor("v1:1:3;;pin=abc;extra").is_none());
+
+        let base_raw = std::env::temp_dir().join(format!(
+            "af-watch-awaiting-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base_raw);
+        std::fs::create_dir_all(base_raw.join("repo1/.git/objects")).unwrap();
+        std::fs::write(base_raw.join("repo1/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(base_raw.join("repo2/.git/objects")).unwrap();
+        std::fs::write(base_raw.join("repo2/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(base_raw.join("sr")).unwrap();
+        std::fs::create_dir_all(base_raw.join("other-sr")).unwrap();
+        let base = std::fs::canonicalize(&base_raw).unwrap();
+        let leader1 = base.join("repo1");
+        let common1 = leader1.join(".git");
+        let leader2 = base.join("repo2");
+        let common2 = leader2.join(".git");
+        let sr = base.join("sr");
+        let other_sr = base.join("other-sr");
+        let id1 = crate::registry::project_id(&common1).unwrap();
+        let id2 = crate::registry::project_id(&common2).unwrap();
+
+        std::fs::create_dir_all(common1.join("agent-flow/runs")).unwrap();
+        std::fs::write(
+            common1.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id1, "state_root": sr}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(common2.join("agent-flow/runs")).unwrap();
+        std::fs::write(
+            common2.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id2, "state_root": other_sr}).to_string(),
+        )
+        .unwrap();
+
+        let digest = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let run1 = "0192f3a4-5b6c-7000-8000-000000000091";
+        let run1_dir = common1.join("agent-flow/runs").join(run1);
+        std::fs::create_dir_all(&run1_dir).unwrap();
+        let mk = |kind: &str, payload: Value| {
+            json!({
+                "ts": "2026-11-24T00:00:00Z",
+                "type": kind,
+                "run": run1,
+                "schema": 1,
+                "actor": {"kind": "controller"},
+                "payload": payload,
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let mut run1_bytes = af_core::ledger::seal_genesis(
+            run1,
+            mk(
+                "run.created",
+                json!({
+                    "kit_version": crate::VERSION,
+                    "render_format": "1",
+                    "pricing_digest": digest,
+                    "prompt_protocol_digest": digest,
+                    "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+                    "enforcement": "none",
+                    "integration_base_oid": sha,
+                    "cost": {"coverage": "none"}
+                }),
+            ),
+        )
+        .unwrap();
+        run1_bytes.extend_from_slice(
+            &af_core::ledger::seal_next(
+                &run1_bytes,
+                run1,
+                mk(
+                    "evidence.verify",
+                    json!({
+                        "sha": sha,
+                        "tree_hash": sha,
+                        "result": "green",
+                        "reason": null,
+                        "stack_id": "rust",
+                        "flaky": false,
+                        "rerun_seq": null
+                    }),
+                ),
+            )
+            .unwrap(),
+        );
+        run1_bytes.extend_from_slice(
+            &af_core::ledger::seal_next(&run1_bytes, run1, mk("run.done", json!({"sha": sha})))
+                .unwrap(),
+        );
+        std::fs::write(run1_dir.join("ledger.jsonl"), &run1_bytes).unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let g = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": af_core::ledger::GENESIS,
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let add1 = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "project.added",
+            "prev_hash": g["hash"],
+            "payload": {"id": id1, "path": leader1, "by": "ci"}
+        }));
+        let add2 = seal(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "project.added",
+            "prev_hash": add1["hash"],
+            "payload": {"id": id2, "path": leader2, "by": "ci"}
+        }));
+        let other_g = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": af_core::ledger::GENESIS,
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let other_add2 = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "project.added",
+            "prev_hash": other_g["hash"],
+            "payload": {"id": id2, "path": leader2, "by": "ci"}
+        }));
+        std::fs::write(
+            other_sr.join("control.jsonl"),
+            format!("{other_g}\n{other_add2}\n"),
+        )
+        .unwrap();
+        std::fs::write(sr.join("control.jsonl"), format!("{g}\n{add1}\n{add2}\n")).unwrap();
+
+        let mut page1 = Vec::new();
+        let err1 = run_all_with_sink(
+            &sr,
+            &WatchOpts {
+                events: true,
+                after_seq: 0,
+                since_seq: 0,
+                max_events: 1,
+                timeout_s: 10,
+                cursor: Some("v1:0:2".to_owned()),
+            },
+            |ev| {
+                page1.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err1.1, 1, "{err1:?}");
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0]["project"], id1);
+        assert!(page1[0].get("event").is_none());
+        let cursor_token = err1
+            .0
+            .split("--cursor ")
+            .nth(1)
+            .expect("resume cursor in stderr")
+            .trim()
+            .to_owned();
+        let parsed_cursor = parse_cursor(&cursor_token).unwrap();
+        assert_eq!(parsed_cursor.global_seq, 3);
+        assert!(parsed_cursor.awaiting_pin.contains(&id2));
+
+        std::fs::create_dir_all(common2.join("agent-flow/runs")).unwrap();
+        std::fs::write(
+            common2.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id2, "state_root": sr}).to_string(),
+        )
+        .unwrap();
+
+        let mut page2 = Vec::new();
+        let res2 = run_all_with_sink(
+            &sr,
+            &WatchOpts {
+                events: true,
+                after_seq: 0,
+                since_seq: 0,
+                max_events: 10,
+                timeout_s: 10,
+                cursor: Some(cursor_token),
+            },
+            |ev| {
+                page2.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(res2.1, 0);
+        let added_for_id2: Vec<&Value> = page2
+            .iter()
+            .filter(|ev| {
+                ev.get("project").and_then(Value::as_str) == Some(id2.as_str())
+                    && ev.get("event").and_then(Value::as_str) == Some("project.added")
+            })
+            .collect();
+        assert_eq!(added_for_id2.len(), 1, "{page2:?}");
+        assert_eq!(added_for_id2[0]["path"], json!(leader2));
+        let first_run1_seq = page1[0]["attributes"]["agent_flow.seq"].as_u64().unwrap();
+        assert!(
+            !page2.iter().any(|ev| {
+                ev.get("attributes")
+                    .and_then(|a| a.get("agent_flow.run_id"))
+                    .and_then(Value::as_str)
+                    == Some(run1)
+                    && ev
+                        .get("attributes")
+                        .and_then(|a| a.get("agent_flow.seq"))
+                        .and_then(Value::as_u64)
+                        == Some(first_run1_seq)
+            }),
+            "duplicate run event after resume: {page2:?}"
+        );
 
         std::fs::remove_dir_all(&base).unwrap();
     }
