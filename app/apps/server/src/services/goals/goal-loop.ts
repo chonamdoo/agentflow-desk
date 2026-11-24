@@ -9,8 +9,14 @@ import {
   CostCallV2SampleSchema,
   type GoalActionEvaluation,
   type GoalDefinition,
+  type GoalDefinitionInput,
   GoalDefinitionSchema,
   type GoalEscalationRecord,
+  type GoalFailureOutcome,
+  type GoalGateFailureEvidence,
+  type GoalGateFailureEvidenceInput,
+  GoalGateFailureEvidenceSchema,
+  type GoalKpiSpec,
   type GoalLedgerCompletionEvidence,
   GoalLedgerCompletionEvidenceSchema,
   type GoalLoopStatus,
@@ -20,6 +26,7 @@ import {
   GoalProposedActionSchema,
   type GoalStatusReport,
   type HighRiskGoalCategory,
+  MAX_FAILURE_EVIDENCE_BYTES,
 } from "./goal-types";
 
 export { classifyActionRisk, computeKpiProgressRatio, isKpiTargetMet };
@@ -31,6 +38,53 @@ const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
   "MERGED",
 ]);
 const NANODOLLARS_PER_USD = 1_000_000_000;
+const MAX_RAW_EXCERPT_SCAN_CHARS = 65_536;
+const MAX_SCAN_BOUNDARY_BACKTRACK_CHARS = 512;
+const FAILURE_TRUNCATION_SUFFIX = "...[truncated]";
+const EMPTY_FAILURE_EXCERPT_PLACEHOLDER = "(no output captured)";
+const DEFAULT_FAILURE_GATE_ID = "unknown_gate";
+const MAX_GATE_ID_BYTES = 128;
+const MAX_RULE_ID_BYTES = 128;
+const MAX_FILE_PATH_BYTES = 384;
+const MAX_RUN_ID_BYTES = 128;
+const MAX_RECORDED_AT_BYTES = 64;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+const SECRET_KEY_NAMES =
+  "(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|pwd|token|secret|authorization|x-api-key|cookie)";
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/gi;
+const GITHUB_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,256}(?![A-Za-z0-9_-])/g;
+const GITHUB_FINE_PAT_RE = /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,256}(?![A-Za-z0-9_-])/g;
+const GITLAB_PAT_RE = /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const NPM_TOKEN_RE = /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{20,256}(?![A-Za-z0-9_-])/g;
+const SK_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])(?:sk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const XAI_TOKEN_RE = /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const SLACK_TOKEN_RE = /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,256}(?![A-Za-z0-9_-])/g;
+const AWS_KEY_ID_RE =
+  /(?<![A-Za-z0-9_-])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/g;
+const CHANNEL_TOKEN_RE = /(?<![A-Za-z0-9_-])cdc_[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const GOOGLE_API_KEY_RE = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g;
+const WEBHOOK_SECRET_RE = /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const JWT_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,512}(?![A-Za-z0-9_-])/g;
+const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,512}/gi;
+const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@]{1,128}):([^/\s@]{1,256})@/gi;
+const QUOTED_SECRET_KV_RE = new RegExp(
+  `((?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}(?:["']?)\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n]){1,512}\\2`,
+  "gi",
+);
+const UNQUOTED_SECRET_KV_RE = new RegExp(
+  `((?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}(?:["']?)\\s*[:=]\\s*)(?!\\[REDACTED\\])([^\\s"',;&}\\]\\)]{1,512})`,
+  "gi",
+);
+const CLI_SECRET_FLAG_RE = new RegExp(
+  `((?<![A-Za-z0-9_-])--?[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}\\s+)(?!\\[REDACTED\\])(?:"(?:\\\\.|[^"\\\\\\r\\n]){1,512}"|'(?:\\\\.|[^'\\\\\\r\\n]){1,512}'|[^\\s"',;&}\\]\\)]{1,512})`,
+  "gi",
+);
+const UNICODE_FORMAT_RE = /\p{Cf}/gu;
 
 interface ActiveReservation {
   remainingNanos: number;
@@ -47,6 +101,297 @@ function toNanodollars(usd: number): number {
 
 function fromNanodollars(nanos: number): number {
   return roundUsd(nanos / NANODOLLARS_PER_USD);
+}
+
+function isStrictlyBetterKpiValue(kpi: GoalKpiSpec, candidate: number, bestValue: number): boolean {
+  if (!Number.isFinite(candidate) || !Number.isFinite(bestValue)) return false;
+  const delta = kpi.direction === "minimize" ? bestValue - candidate : candidate - bestValue;
+  const span = Math.abs(kpi.targetValue - kpi.baselineValue);
+  const minDelta = Math.max(kpi.tolerance, span > 0 ? span * 1e-6 : 1e-9, 1e-9);
+  return delta > minDelta;
+}
+
+function sliceScanWindow(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let cut = maxChars;
+  const minCut = Math.max(0, cut - MAX_SCAN_BOUNDARY_BACKTRACK_CHARS);
+  let foundBoundary = false;
+  for (let i = cut - 1; i >= minCut; i -= 1) {
+    if (text.charCodeAt(i) <= 0x20) {
+      cut = i;
+      foundBoundary = true;
+      break;
+    }
+  }
+  if (!foundBoundary) {
+    cut = minCut;
+  }
+  if (cut > 0) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return text.slice(0, cut);
+}
+
+function replaceAnsiWithSentinel(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 0x1b && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        let j = i + 2;
+        while (j < text.length) {
+          const ch = text.charCodeAt(j);
+          if ((ch >= 0x30 && ch <= 0x3f) || (ch >= 0x20 && ch <= 0x2f)) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        if (j < text.length) {
+          const finalCh = text.charCodeAt(j);
+          if (finalCh >= 0x40 && finalCh <= 0x7e) {
+            out += "\u0007";
+            i = j + 1;
+            continue;
+          }
+        }
+        out += "\u0007";
+        i += 1;
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < text.length) {
+          const ch = text.charCodeAt(i);
+          if (ch === 0x07) {
+            i += 1;
+            break;
+          }
+          if (ch === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5c) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        out += "\u0007";
+        continue;
+      }
+      out += "\u0007";
+      i += 1;
+      continue;
+    }
+    out += text.charAt(i);
+    i += 1;
+  }
+  return out;
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  return ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function stripControlAndAnsiChars(text: string, preserveMultiline: boolean): string {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  let out = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const code = normalized.charCodeAt(i);
+    if (code === 0x1b && i + 1 < normalized.length) {
+      const next = normalized.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        let j = i + 2;
+        while (j < normalized.length) {
+          const ch = normalized.charCodeAt(j);
+          if ((ch >= 0x30 && ch <= 0x3f) || (ch >= 0x20 && ch <= 0x2f)) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        if (j < normalized.length) {
+          const finalCh = normalized.charCodeAt(j);
+          if (finalCh >= 0x40 && finalCh <= 0x7e) {
+            i = j + 1;
+            continue;
+          }
+        }
+        i += 1;
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < normalized.length) {
+          const ch = normalized.charCodeAt(i);
+          if (ch === 0x07) {
+            i += 1;
+            break;
+          }
+          if (ch === 0x1b && i + 1 < normalized.length && normalized.charCodeAt(i + 1) === 0x5c) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (code === 0x09 || code === 0x0a) {
+      out += preserveMultiline ? normalized.charAt(i) : " ";
+      i += 1;
+      continue;
+    }
+    if (
+      (code >= 0x00 && code <= 0x1f) ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      i += 1;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < normalized.length) {
+        const low = normalized.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          out += normalized.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      i += 1;
+      continue;
+    }
+    out += normalized.charAt(i);
+    i += 1;
+  }
+  return out.replace(UNICODE_FORMAT_RE, "");
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(PEM_PRIVATE_KEY_RE, "[REDACTED]")
+    .replace(GITHUB_TOKEN_RE, "[REDACTED]")
+    .replace(GITHUB_FINE_PAT_RE, "[REDACTED]")
+    .replace(GITLAB_PAT_RE, "[REDACTED]")
+    .replace(NPM_TOKEN_RE, "[REDACTED]")
+    .replace(SK_TOKEN_RE, "[REDACTED]")
+    .replace(XAI_TOKEN_RE, "[REDACTED]")
+    .replace(SLACK_TOKEN_RE, "[REDACTED]")
+    .replace(AWS_KEY_ID_RE, "[REDACTED]")
+    .replace(CHANNEL_TOKEN_RE, "[REDACTED]")
+    .replace(GOOGLE_API_KEY_RE, "[REDACTED]")
+    .replace(WEBHOOK_SECRET_RE, "[REDACTED]")
+    .replace(JWT_TOKEN_RE, "[REDACTED]")
+    .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
+    .replace(URL_CREDENTIALS_RE, "$1$2:[REDACTED]@")
+    .replace(QUOTED_SECRET_KV_RE, "$1$2[REDACTED]$2")
+    .replace(UNQUOTED_SECRET_KV_RE, "$1[REDACTED]")
+    .replace(CLI_SECRET_FLAG_RE, "$1[REDACTED]");
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const codePoints = Array.from(text);
+  let lo = 0;
+  let hi = codePoints.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = codePoints.slice(0, mid).join("");
+    if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return codePoints.slice(0, lo).join("");
+}
+
+function redactAndStrip(raw: string, maxScanChars: number, preserveMultiline: boolean): string {
+  const windowed = sliceScanWindow(raw, maxScanChars);
+  const passRaw = redactSecrets(windowed);
+  const passAnsiSeparated = redactSecrets(replaceAnsiWithSentinel(passRaw));
+  const stripped = stripControlAndAnsiChars(passAnsiSeparated, preserveMultiline);
+  return redactSecrets(stripped);
+}
+
+function sanitizeSingleLineField(raw: string, maxBytes: number): string {
+  const cleaned = redactAndStrip(raw, 4096, false).replace(/\s+/g, " ").trim();
+  return truncateUtf8Bytes(cleaned, maxBytes).trim();
+}
+
+function fitEvidenceToByteBudget(
+  evidence: GoalGateFailureEvidence,
+  maxBytes: number,
+): GoalGateFailureEvidence {
+  if (Buffer.byteLength(JSON.stringify(evidence), "utf8") <= maxBytes) {
+    return Object.freeze(evidence);
+  }
+  const codePoints = Array.from(evidence.excerpt);
+  let lo = 0;
+  let hi = codePoints.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate: GoalGateFailureEvidence = {
+      ...evidence,
+      excerpt: `${codePoints.slice(0, mid).join("")}${FAILURE_TRUNCATION_SUFFIX}`,
+    };
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const truncatedExcerpt = `${codePoints.slice(0, lo).join("")}${FAILURE_TRUNCATION_SUFFIX}`;
+  return Object.freeze({
+    ...evidence,
+    excerpt: truncatedExcerpt,
+  });
+}
+
+export function sanitizeGateFailureEvidence(
+  rawInput: GoalGateFailureEvidenceInput,
+  nowIso: string = new Date().toISOString(),
+): GoalGateFailureEvidence {
+  const parsed = GoalGateFailureEvidenceSchema.parse(rawInput);
+  const cleanedGateId = sanitizeSingleLineField(parsed.gateId, MAX_GATE_ID_BYTES);
+  const gateId = cleanedGateId.length > 0 ? cleanedGateId : DEFAULT_FAILURE_GATE_ID;
+  const ruleId = parsed.ruleId ? sanitizeSingleLineField(parsed.ruleId, MAX_RULE_ID_BYTES) : "";
+  const filePath = parsed.filePath
+    ? sanitizeSingleLineField(parsed.filePath, MAX_FILE_PATH_BYTES)
+    : "";
+  const runId = parsed.runId ? sanitizeSingleLineField(parsed.runId, MAX_RUN_ID_BYTES) : "";
+  const recordedAtCandidate = parsed.recordedAt
+    ? sanitizeSingleLineField(parsed.recordedAt, MAX_RECORDED_AT_BYTES)
+    : "";
+  const fallbackNowIso = sanitizeSingleLineField(nowIso, MAX_RECORDED_AT_BYTES);
+  const recordedAt = isValidIsoTimestamp(recordedAtCandidate)
+    ? recordedAtCandidate
+    : fallbackNowIso;
+
+  const cleanedExcerpt = redactAndStrip(parsed.excerpt, MAX_RAW_EXCERPT_SCAN_CHARS, true).trim();
+  const excerpt = cleanedExcerpt.length > 0 ? cleanedExcerpt : EMPTY_FAILURE_EXCERPT_PLACEHOLDER;
+
+  const assembled: GoalGateFailureEvidence = {
+    gateId,
+    ...(ruleId.length > 0 ? { ruleId } : {}),
+    ...(filePath.length > 0 ? { filePath } : {}),
+    ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+    excerpt,
+    ...(runId.length > 0 ? { runId } : {}),
+    recordedAt,
+  };
+  return fitEvidenceToByteBudget(assembled, MAX_FAILURE_EVIDENCE_BYTES);
 }
 
 export interface GoalAfDispatcher {
@@ -66,27 +411,43 @@ export class GoalLoopEngine {
   private readonly maxCostNanos: number;
   private status: GoalLoopStatus = "running";
   private currentValue: number;
+  private bestVerifiedValue: number;
   private iterationsCompleted = 0;
   private dispatchesCount = 0;
+  private consecutiveFailures = 0;
+  private circuitBreakerTripSeq = 0;
+  private lastFailureEvidence: GoalGateFailureEvidence | null = null;
   private spentCostNanos = 0;
   private nextReservationSeq = 1;
   private readonly recordedCallIds = new Set<string>();
   private readonly dispatchedRunIds = new Set<string>();
+  private readonly consumedVerifiedRunIds = new Set<string>();
+  private readonly failedRunIds = new Set<string>();
   private readonly activeReservations = new Map<string, ActiveReservation>();
   private readonly measurements: GoalMeasurement[] = [];
   private readonly pendingEscalations = new Map<string, GoalEscalationRecord>();
   private readonly pendingEscalationFingerprints = new Map<string, string>();
   private readonly approvedActionFingerprints = new Map<string, string>();
+  private readonly circuitBreakerEscalationIds = new Set<string>();
 
-  constructor(definition: GoalDefinition, opts: GoalLoopEngineOptions = {}) {
+  constructor(definition: GoalDefinitionInput, opts: GoalLoopEngineOptions = {}) {
     this.definition = Object.freeze(GoalDefinitionSchema.parse(definition));
     this.now = opts.now ?? Date.now;
     this.maxCostNanos = toNanodollars(this.definition.budget.maxCostUsd);
     this.currentValue = this.definition.kpi.baselineValue;
+    this.bestVerifiedValue = this.definition.kpi.baselineValue;
   }
 
   getStatus(): GoalLoopStatus {
     return this.status;
+  }
+
+  getConsecutiveFailures(): number {
+    return this.consecutiveFailures;
+  }
+
+  getLastFailureEvidence(): GoalGateFailureEvidence | null {
+    return this.lastFailureEvidence;
   }
 
   getSpentCostUsd(): number {
@@ -147,6 +508,107 @@ export class GoalLoopEngine {
     };
   }
 
+  recordFailure(input: GoalGateFailureEvidenceInput): GoalFailureOutcome {
+    const nowIso = new Date(this.now()).toISOString();
+    const parsedInput = GoalGateFailureEvidenceSchema.parse(input);
+    const rawRunId = parsedInput.runId?.trim();
+    const sanitized = sanitizeGateFailureEvidence(parsedInput, nowIso);
+    const maxConsecutiveFailures = this.definition.budget.maxConsecutiveFailures;
+
+    if (this.status === "achieved") {
+      return {
+        status: this.status,
+        circuitBreakerTripped: false,
+        consecutiveFailures: this.consecutiveFailures,
+        maxConsecutiveFailures,
+        reasonCode: "goal_already_achieved",
+        lastFailureEvidence: this.lastFailureEvidence,
+      };
+    }
+
+    if (this.status === "stopped") {
+      return {
+        status: this.status,
+        circuitBreakerTripped: false,
+        consecutiveFailures: this.consecutiveFailures,
+        maxConsecutiveFailures,
+        reasonCode: "goal_stopped",
+        lastFailureEvidence: this.lastFailureEvidence,
+      };
+    }
+
+    if (this.status === "budget_exhausted") {
+      if (rawRunId) {
+        this.releaseRunReservation(rawRunId);
+      }
+      return {
+        status: this.status,
+        circuitBreakerTripped: false,
+        consecutiveFailures: this.consecutiveFailures,
+        maxConsecutiveFailures,
+        reasonCode: "budget_cap_exceeded",
+        lastFailureEvidence: this.lastFailureEvidence,
+      };
+    }
+
+    if (rawRunId) {
+      this.releaseRunReservation(rawRunId);
+      this.failedRunIds.add(rawRunId);
+    }
+
+    const existingCb = this.getActiveCircuitBreakerEscalation();
+    if (existingCb !== undefined) {
+      return {
+        status: this.status,
+        circuitBreakerTripped: true,
+        consecutiveFailures: this.consecutiveFailures,
+        maxConsecutiveFailures,
+        reasonCode: "consecutive_failure_cap",
+        lastFailureEvidence: this.lastFailureEvidence,
+        escalation: existingCb,
+      };
+    }
+
+    this.lastFailureEvidence = sanitized;
+    this.consecutiveFailures += 1;
+
+    if (this.consecutiveFailures >= maxConsecutiveFailures) {
+      this.status = "needs_you";
+      this.circuitBreakerTripSeq += 1;
+      const actionId = `circuit_breaker_${this.circuitBreakerTripSeq}`;
+      const escalation: GoalEscalationRecord = Object.freeze({
+        actionId,
+        summary: `Circuit breaker tripped after ${this.consecutiveFailures} consecutive gate failures (last gate: ${sanitized.gateId})`,
+        riskCategory: "consecutive_failure_cap",
+        reasonCode: "consecutive_failure_cap",
+        triggeredByPaths: Object.freeze(sanitized.filePath ? [sanitized.filePath] : []),
+        cardState: "NEEDS_YOU",
+        escalatedAt: nowIso,
+        failureEvidence: sanitized,
+      });
+      this.pendingEscalations.set(actionId, escalation);
+      this.circuitBreakerEscalationIds.add(actionId);
+      return {
+        status: this.status,
+        circuitBreakerTripped: true,
+        consecutiveFailures: this.consecutiveFailures,
+        maxConsecutiveFailures,
+        reasonCode: "consecutive_failure_cap",
+        lastFailureEvidence: this.lastFailureEvidence,
+        escalation,
+      };
+    }
+
+    return {
+      status: this.status,
+      circuitBreakerTripped: false,
+      consecutiveFailures: this.consecutiveFailures,
+      maxConsecutiveFailures,
+      reasonCode: "failure_recorded",
+      lastFailureEvidence: this.lastFailureEvidence,
+    };
+  }
+
   recordMeasurement(input: {
     readonly value: number;
     readonly measuredAt?: string;
@@ -165,7 +627,9 @@ export class GoalLoopEngine {
       evidence !== undefined &&
       evidence.hasRunDoneEvent === true &&
       COMPLETED_CARD_STATES.has(evidence.cardState) &&
-      this.dispatchedRunIds.has(evidence.runId);
+      this.dispatchedRunIds.has(evidence.runId) &&
+      !this.consumedVerifiedRunIds.has(evidence.runId) &&
+      !this.failedRunIds.has(evidence.runId);
 
     if (completionVerified && evidence) {
       this.releaseRunReservation(evidence.runId);
@@ -219,8 +683,22 @@ export class GoalLoopEngine {
         kpiMet,
         progressRatio,
         completionVerified,
-        reasonCode: "pending_escalation_unresolved",
+        reasonCode:
+          this.getActiveCircuitBreakerEscalation() !== undefined
+            ? "consecutive_failure_cap"
+            : "pending_escalation_unresolved",
       };
+    }
+
+    if (completionVerified && evidence) {
+      this.consumedVerifiedRunIds.add(evidence.runId);
+      const madeProgress =
+        kpiMet ||
+        isStrictlyBetterKpiValue(this.definition.kpi, input.value, this.bestVerifiedValue);
+      if (madeProgress) {
+        this.consecutiveFailures = 0;
+        this.bestVerifiedValue = input.value;
+      }
     }
 
     if (kpiMet) {
@@ -233,6 +711,7 @@ export class GoalLoopEngine {
           reasonCode: "unverified_run_completion",
         };
       }
+      this.consecutiveFailures = 0;
       this.status = "achieved";
       return {
         status: this.status,
@@ -296,10 +775,15 @@ export class GoalLoopEngine {
     }
 
     if (this.status === "needs_you" || this.pendingEscalations.size > 0) {
+      const circuitBreakerActive = this.getActiveCircuitBreakerEscalation() !== undefined;
       return {
         decision: "needs_you",
-        reasonCode: "pending_escalation_unresolved",
-        reason: "Resolve pending NEEDS_YOU escalations before continuing automated steps",
+        reasonCode: circuitBreakerActive
+          ? "consecutive_failure_cap"
+          : "pending_escalation_unresolved",
+        reason: circuitBreakerActive
+          ? `Circuit breaker tripped after ${this.consecutiveFailures} consecutive failures (cap ${this.definition.budget.maxConsecutiveFailures}); resolve NEEDS_YOU escalation before continuing`
+          : "Resolve pending NEEDS_YOU escalations before continuing automated steps",
         escalationState: "NEEDS_YOU",
         effectiveRiskCategory: action.riskCategory,
         spentCostUsd: spentUsd,
@@ -420,13 +904,17 @@ export class GoalLoopEngine {
       return { evaluation, dispatched: false };
     }
     if (evaluation.decision === "needs_you") {
-      if (evaluation.reasonCode !== "pending_escalation_unresolved") {
+      if (
+        evaluation.reasonCode !== "pending_escalation_unresolved" &&
+        evaluation.reasonCode !== "consecutive_failure_cap"
+      ) {
         const risk = classifyActionRisk(effectiveAction);
         this.status = "needs_you";
         const escalation: GoalEscalationRecord = Object.freeze({
           actionId: effectiveAction.id,
           summary: effectiveAction.summary,
           riskCategory: evaluation.effectiveRiskCategory as HighRiskGoalCategory,
+          reasonCode: evaluation.reasonCode,
           triggeredByPaths: risk.triggeredPaths,
           cardState: "NEEDS_YOU",
           escalatedAt: new Date(this.now()).toISOString(),
@@ -497,6 +985,7 @@ export class GoalLoopEngine {
 
   resolveEscalation(actionId: string, resolution: "approved" | "rejected"): boolean {
     if (!this.pendingEscalations.delete(actionId)) return false;
+    const isCircuitBreaker = this.circuitBreakerEscalationIds.delete(actionId);
     const fingerprint = this.pendingEscalationFingerprints.get(actionId);
     this.pendingEscalationFingerprints.delete(actionId);
     if (resolution === "rejected") {
@@ -505,6 +994,9 @@ export class GoalLoopEngine {
         this.status = "stopped";
       }
       return true;
+    }
+    if (isCircuitBreaker) {
+      this.consecutiveFailures = 0;
     }
     if (fingerprint) {
       this.approvedActionFingerprints.set(actionId, fingerprint);
@@ -540,8 +1032,24 @@ export class GoalLoopEngine {
       `KPI (${this.definition.kpi.name}): ${this.currentValue} ${this.definition.kpi.unit} (baseline ${this.definition.kpi.baselineValue}, target ${this.definition.kpi.direction} ${this.definition.kpi.targetValue}, progress ${Math.round(progressRatio * 100)}%)`,
       `Budget: $${spentCostUsd.toFixed(4)} / $${this.definition.budget.maxCostUsd.toFixed(4)} (${Math.round(ratioUsed * 100)}% used, ${this.recordedCallIds.size} cost.call v2 records)`,
       `Iterations: ${this.iterationsCompleted} / ${this.definition.budget.maxIterations}`,
+      `Consecutive failures: ${this.consecutiveFailures} / ${this.definition.budget.maxConsecutiveFailures}`,
       `Pending NEEDS_YOU escalations: ${pendingEscalations.length}`,
     ];
+    if (this.lastFailureEvidence) {
+      const locParts = [
+        this.lastFailureEvidence.gateId,
+        ...(this.lastFailureEvidence.ruleId ? [this.lastFailureEvidence.ruleId] : []),
+        ...(this.lastFailureEvidence.filePath
+          ? [
+              this.lastFailureEvidence.line !== undefined
+                ? `${this.lastFailureEvidence.filePath}:${this.lastFailureEvidence.line}`
+                : this.lastFailureEvidence.filePath,
+            ]
+          : []),
+      ];
+      const compactExcerpt = this.lastFailureEvidence.excerpt.replace(/\s+/g, " ").trim();
+      lines.push(`Last failure (${locParts.join(" | ")}): ${compactExcerpt}`);
+    }
 
     return Object.freeze({
       goalId: this.definition.id,
@@ -572,10 +1080,21 @@ export class GoalLoopEngine {
       iterationsCompleted: this.iterationsCompleted,
       dispatchesCount: this.dispatchesCount,
       maxIterations: this.definition.budget.maxIterations,
+      consecutiveFailures: this.consecutiveFailures,
+      maxConsecutiveFailures: this.definition.budget.maxConsecutiveFailures,
+      lastFailureEvidence: this.lastFailureEvidence,
       pendingEscalations,
       recentMeasurements,
       markdownSummary: lines.join("\n"),
     });
+  }
+
+  private getActiveCircuitBreakerEscalation(): GoalEscalationRecord | undefined {
+    for (const actionId of this.circuitBreakerEscalationIds) {
+      const record = this.pendingEscalations.get(actionId);
+      if (record) return record;
+    }
+    return undefined;
   }
 
   private getReservedCostNanos(): number {

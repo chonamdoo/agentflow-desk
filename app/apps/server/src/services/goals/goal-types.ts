@@ -44,10 +44,21 @@ export const GoalKpiSpecSchema = z.object({
 
 export type GoalKpiSpec = z.infer<typeof GoalKpiSpecSchema>;
 
+export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
+export const MIN_CONSECUTIVE_FAILURES = 1;
+export const MAX_CONSECUTIVE_FAILURES = 10;
+export const MAX_FAILURE_EVIDENCE_BYTES = 2048;
+
 export const GoalBudgetCapSchema = z.object({
   maxCostUsd: z.number().finite().positive(),
   warnAtRatio: z.number().finite().gt(0).lte(1).default(0.8),
   maxIterations: z.number().int().positive().max(10_000).default(100),
+  maxConsecutiveFailures: z
+    .number()
+    .int()
+    .min(MIN_CONSECUTIVE_FAILURES)
+    .max(MAX_CONSECUTIVE_FAILURES)
+    .default(DEFAULT_MAX_CONSECUTIVE_FAILURES),
 });
 
 export type GoalBudgetCap = z.infer<typeof GoalBudgetCapSchema>;
@@ -61,6 +72,7 @@ export const GoalDefinitionSchema = z.object({
   reportIntervalMinutes: z.number().int().positive().max(10_080).default(60),
 });
 
+export type GoalDefinitionInput = z.input<typeof GoalDefinitionSchema>;
 export type GoalDefinition = z.infer<typeof GoalDefinitionSchema>;
 
 export const CostCallV2SampleSchema = z.object({
@@ -77,7 +89,14 @@ export type CostCallV2Sample = z.infer<typeof CostCallV2SampleSchema>;
 
 export const GoalProposedActionSchema = z
   .object({
-    id: z.string().trim().min(1).max(128),
+    id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((id) => !id.startsWith("circuit_breaker_"), {
+        message: "Action id must not use reserved circuit_breaker_ prefix",
+      }),
     summary: z.string().trim().min(1).max(500),
     riskCategory: z.enum(GOAL_RISK_CATEGORIES),
     touchesPaths: z.array(z.string().trim().min(1)).default([]),
@@ -107,13 +126,49 @@ export interface GoalMeasurement {
   readonly completionEvidence?: GoalLedgerCompletionEvidence;
 }
 
+export const GoalGateFailureEvidenceSchema = z.object({
+  gateId: z.string().default(""),
+  ruleId: z.string().optional(),
+  filePath: z.string().optional(),
+  line: z.number().int().positive().max(10_000_000).optional(),
+  excerpt: z.string().default(""),
+  runId: z.string().optional(),
+  recordedAt: z.string().optional(),
+});
+
+export type GoalGateFailureEvidenceInput = z.input<typeof GoalGateFailureEvidenceSchema>;
+
+export interface GoalGateFailureEvidence {
+  readonly gateId: string;
+  readonly ruleId?: string;
+  readonly filePath?: string;
+  readonly line?: number;
+  readonly excerpt: string;
+  readonly runId?: string;
+  readonly recordedAt: string;
+}
+
+export type GoalEscalationCategory = HighRiskGoalCategory | "consecutive_failure_cap";
+
 export interface GoalEscalationRecord {
   readonly actionId: string;
   readonly summary: string;
-  readonly riskCategory: HighRiskGoalCategory;
+  readonly riskCategory: GoalEscalationCategory;
+  readonly reasonCode?: string;
   readonly triggeredByPaths: readonly string[];
   readonly cardState: "NEEDS_YOU";
   readonly escalatedAt: string;
+  readonly failureEvidence?: GoalGateFailureEvidence;
+}
+
+export interface GoalFailureOutcome {
+  readonly status: GoalLoopStatus;
+  readonly circuitBreakerTripped: boolean;
+  readonly consecutiveFailures: number;
+  readonly maxConsecutiveFailures: number;
+  readonly reasonCode: string;
+  readonly lastFailureEvidence: GoalGateFailureEvidence | null;
+  readonly escalation?: GoalEscalationRecord;
 }
 
 export interface GoalActionEvaluation {
@@ -164,6 +219,9 @@ export interface GoalStatusReport {
   readonly iterationsCompleted: number;
   readonly dispatchesCount: number;
   readonly maxIterations: number;
+  readonly consecutiveFailures: number;
+  readonly maxConsecutiveFailures: number;
+  readonly lastFailureEvidence: GoalGateFailureEvidence | null;
   readonly pendingEscalations: readonly GoalEscalationRecord[];
   readonly recentMeasurements: readonly GoalMeasurement[];
   readonly markdownSummary: string;
