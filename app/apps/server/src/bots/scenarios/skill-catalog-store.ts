@@ -5,7 +5,8 @@ import {
   SkillManifestEntrySchema,
   type SkillOrigin,
 } from "../../../../../packages/contracts/src/p45-skills";
-import { canonicalJson, runInP45SavepointTx } from "./scenario-ports";
+import { canonicalJson, defaultP45SecretScanner, runInP45SavepointTx } from "./scenario-ports";
+import { stripHiddenUnicode } from "./skill-frontmatter";
 
 export interface BotSkillCatalogRecord {
   readonly botId: string;
@@ -37,6 +38,7 @@ export interface BotSkillScriptApprovalRecord {
 
 export interface BotRunSkillActivationRecord {
   readonly runId: string;
+  readonly botId: string;
   readonly seq: number;
   readonly skillId: string;
   readonly treeSha256: string;
@@ -80,23 +82,25 @@ export function ensureP45SkillCatalogSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS bot_run_skill_activations (
       run_id TEXT NOT NULL CHECK (length(trim(run_id)) > 0),
+      bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       seq INTEGER NOT NULL CHECK (seq >= 1),
       skill_id TEXT NOT NULL CHECK (length(trim(skill_id)) > 0),
       tree_sha256 TEXT NOT NULL CHECK (length(tree_sha256) = 64 AND tree_sha256 NOT GLOB '*[^0-9a-f]*'),
       instructions_bytes INTEGER NOT NULL CHECK (instructions_bytes BETWEEN 1 AND 32768),
       activated_at INTEGER NOT NULL CHECK (activated_at >= 0),
-      PRIMARY KEY (run_id, seq),
-      UNIQUE (run_id, skill_id)
+      PRIMARY KEY (run_id, bot_id, seq),
+      UNIQUE (run_id, bot_id, skill_id)
     );
 
     CREATE TABLE IF NOT EXISTS bot_run_skill_ref_reads (
       run_id TEXT NOT NULL CHECK (length(trim(run_id)) > 0),
+      bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       seq INTEGER NOT NULL CHECK (seq >= 1),
       skill_id TEXT NOT NULL CHECK (length(trim(skill_id)) > 0),
       rel_path TEXT NOT NULL CHECK (substr(rel_path, 1, 11) = 'references/'),
       sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
       read_at INTEGER NOT NULL CHECK (read_at >= 0),
-      PRIMARY KEY (run_id, seq)
+      PRIMARY KEY (run_id, bot_id, seq)
     );
   `);
 }
@@ -131,6 +135,7 @@ interface RawScriptApprovalRow {
 
 interface RawActivationRow {
   readonly run_id: string;
+  readonly bot_id: string;
   readonly seq: number;
   readonly skill_id: string;
   readonly tree_sha256: string;
@@ -175,6 +180,7 @@ function mapScriptApprovalRow(row: RawScriptApprovalRow): BotSkillScriptApproval
 function mapActivationRow(row: RawActivationRow): BotRunSkillActivationRecord {
   return Object.freeze({
     runId: row.run_id,
+    botId: row.bot_id,
     seq: row.seq,
     skillId: row.skill_id,
     treeSha256: row.tree_sha256,
@@ -209,6 +215,24 @@ export class SkillCatalogStore {
     readonly origin: SkillOrigin;
     readonly pinnedAt: number;
   }): BotSkillCatalogRecord {
+    const cleanName = stripHiddenUnicode(input.name)
+      .cleaned.replace(/[\r\n\t]+/g, " ")
+      .trim();
+    const cleanDesc = stripHiddenUnicode(input.description)
+      .cleaned.replace(/[\r\n\t]+/g, " ")
+      .trim();
+    const cleanTriggers = (input.triggers ?? []).map((t) =>
+      stripHiddenUnicode(t)
+        .cleaned.replace(/[\r\n\t]+/g, " ")
+        .trim(),
+    );
+    const metaCheck = defaultP45SecretScanner.scan(
+      `${cleanName}\n${cleanDesc}\n${cleanTriggers.join(" ")}`,
+    );
+    if (!metaCheck.clean) {
+      throw new Error(`Skill metadata for '${input.skillId}' contains secret material`);
+    }
+
     return runInP45SavepointTx(this.db, () => {
       const existing = this.getSkill(input.botId, input.skillId);
       if (!existing) {
@@ -248,9 +272,9 @@ export class SkillCatalogStore {
           input.skillId,
           input.gitCommit,
           input.treeSha256,
-          input.name,
-          input.description,
-          canonicalJson(input.triggers ?? []),
+          cleanName,
+          cleanDesc,
+          canonicalJson(cleanTriggers),
           canonicalJson(input.allowedTools ?? []),
           input.version ?? null,
           canonicalJson(input.manifest),
@@ -347,63 +371,74 @@ export class SkillCatalogStore {
     return Object.freeze(rows.map(mapScriptApprovalRow));
   }
 
-  listActivations(runId: string): readonly BotRunSkillActivationRecord[] {
+  listActivations(runId: string, botId: string): readonly BotRunSkillActivationRecord[] {
     const rows = this.db
-      .prepare("SELECT * FROM bot_run_skill_activations WHERE run_id = ? ORDER BY seq ASC")
-      .all(runId) as unknown as RawActivationRow[];
+      .prepare(
+        "SELECT * FROM bot_run_skill_activations WHERE run_id = ? AND bot_id = ? ORDER BY seq ASC",
+      )
+      .all(runId, botId) as unknown as RawActivationRow[];
     return Object.freeze(rows.map(mapActivationRow));
   }
 
-  getActivation(runId: string, skillId: string): BotRunSkillActivationRecord | null {
+  getActivation(runId: string, botId: string, skillId: string): BotRunSkillActivationRecord | null {
     const row = this.db
-      .prepare("SELECT * FROM bot_run_skill_activations WHERE run_id = ? AND skill_id = ?")
-      .get(runId, skillId) as RawActivationRow | undefined;
+      .prepare(
+        "SELECT * FROM bot_run_skill_activations WHERE run_id = ? AND bot_id = ? AND skill_id = ?",
+      )
+      .get(runId, botId, skillId) as RawActivationRow | undefined;
     return row ? mapActivationRow(row) : null;
   }
 
   appendActivation(input: {
     readonly runId: string;
+    readonly botId: string;
     readonly skillId: string;
     readonly treeSha256: string;
     readonly instructionsBytes: number;
     readonly activatedAt: number;
   }): BotRunSkillActivationRecord {
     return runInP45SavepointTx(this.db, () => {
-      const existing = this.getActivation(input.runId, input.skillId);
+      const existing = this.getActivation(input.runId, input.botId, input.skillId);
       if (existing) return existing;
       const maxRow = this.db
-        .prepare("SELECT MAX(seq) AS max_seq FROM bot_run_skill_activations WHERE run_id = ?")
-        .get(input.runId) as { readonly max_seq: number | null } | undefined;
+        .prepare(
+          "SELECT MAX(seq) AS max_seq FROM bot_run_skill_activations WHERE run_id = ? AND bot_id = ?",
+        )
+        .get(input.runId, input.botId) as { readonly max_seq: number | null } | undefined;
       const seq = (maxRow?.max_seq ?? 0) + 1;
       this.db
         .prepare(
           `INSERT INTO bot_run_skill_activations (
-            run_id, seq, skill_id, tree_sha256, instructions_bytes, activated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
+            run_id, bot_id, seq, skill_id, tree_sha256, instructions_bytes, activated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.runId,
+          input.botId,
           seq,
           input.skillId,
           input.treeSha256,
           input.instructionsBytes,
           input.activatedAt,
         );
-      const created = this.getActivation(input.runId, input.skillId);
+      const created = this.getActivation(input.runId, input.botId, input.skillId);
       if (!created) throw new Error("Failed to reload skill activation");
       return created;
     });
   }
 
-  countReferenceReads(runId: string): number {
+  countReferenceReads(runId: string, botId: string): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM bot_run_skill_ref_reads WHERE run_id = ?")
-      .get(runId) as { readonly cnt: number };
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM bot_run_skill_ref_reads WHERE run_id = ? AND bot_id = ?",
+      )
+      .get(runId, botId) as { readonly cnt: number };
     return row.cnt;
   }
 
   recordReferenceRead(input: {
     readonly runId: string;
+    readonly botId: string;
     readonly skillId: string;
     readonly relPath: string;
     readonly sha256: string;
@@ -411,15 +446,25 @@ export class SkillCatalogStore {
   }): number {
     return runInP45SavepointTx(this.db, () => {
       const maxRow = this.db
-        .prepare("SELECT MAX(seq) AS max_seq FROM bot_run_skill_ref_reads WHERE run_id = ?")
-        .get(input.runId) as { readonly max_seq: number | null } | undefined;
+        .prepare(
+          "SELECT MAX(seq) AS max_seq FROM bot_run_skill_ref_reads WHERE run_id = ? AND bot_id = ?",
+        )
+        .get(input.runId, input.botId) as { readonly max_seq: number | null } | undefined;
       const seq = (maxRow?.max_seq ?? 0) + 1;
       this.db
         .prepare(
-          `INSERT INTO bot_run_skill_ref_reads (run_id, seq, skill_id, rel_path, sha256, read_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO bot_run_skill_ref_reads (run_id, bot_id, seq, skill_id, rel_path, sha256, read_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(input.runId, seq, input.skillId, input.relPath, input.sha256, input.readAt);
+        .run(
+          input.runId,
+          input.botId,
+          seq,
+          input.skillId,
+          input.relPath,
+          input.sha256,
+          input.readAt,
+        );
       return seq;
     });
   }

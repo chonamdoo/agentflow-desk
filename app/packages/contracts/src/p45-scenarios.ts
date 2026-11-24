@@ -16,6 +16,7 @@ export const P45_SCENARIO_LIMITS = {
   maxImportSkillFiles: 64,
   maxImportSkillBytes: 8 * 1024 * 1024,
   maxImportManifestBytes: 524_288,
+  defaultInstallIntentTtlMs: 900_000,
 } as const;
 
 export function utf8ByteLength(value: string): number {
@@ -94,8 +95,117 @@ export const ScenarioExecutionProfileSchema = z.enum([
 ]);
 export type ScenarioExecutionProfile = z.infer<typeof ScenarioExecutionProfileSchema>;
 
-const PRIVATE_HOST_RE =
-  /^(?:localhost|127(?:\.\d{1,3}){3}|0(?:\.\d{1,3}){3}|\[::\]|\[::[^\]]+\]|\[f[cd][0-9a-f]{2}:[^\]]+\]|\[fe[89ab][0-9a-f]:[^\]]+\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|198\.1[89](?:\.\d{1,3}){2}|(?:22[4-9]|23\d|24\d|25[0-5])(?:\.\d{1,3}){3}|0x[0-9a-f]{6,8}|\d{8,10}|[a-zA-Z0-9.-]+\.(?:local|internal|lan|home\.arpa|localhost))$/i;
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4_RE = new RegExp(`^${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}$`);
+const NON_PUBLIC_DOMAIN_RE =
+  /^(?:localhost|0x[0-9a-f]+|\d+|[a-z0-9.-]+\.(?:local|internal|lan|home\.arpa|localhost|nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me)|nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|vcap\.me)$/i;
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  if (!IPV4_RE.test(ip)) return null;
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return [parts[0] as number, parts[1] as number, parts[2] as number, parts[3] as number];
+}
+
+function isRfc1918Ipv4(o: [number, number, number, number]): boolean {
+  if (o[0] === 10) return true;
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+  if (o[0] === 192 && o[1] === 168) return true;
+  return false;
+}
+
+function isNonPublicIpv4(o: [number, number, number, number]): boolean {
+  if (o[0] === 0 || o[0] === 10 || o[0] === 127) return true;
+  if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true;
+  if (o[0] === 169 && o[1] === 254) return true;
+  if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
+  if (o[0] === 192 && o[1] === 0 && (o[2] === 0 || o[2] === 2)) return true;
+  if (o[0] === 192 && o[1] === 168) return true;
+  if (o[0] === 198 && (o[1] === 18 || o[1] === 19)) return true;
+  if (o[0] === 198 && o[1] === 51 && o[2] === 100) return true;
+  if (o[0] === 203 && o[1] === 0 && o[2] === 113) return true;
+  if (o[0] >= 224) return true;
+  return false;
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const input = raw.toLowerCase();
+  if (!input || input.length > 45 || !/^[0-9a-f:.]+$/.test(input)) return null;
+  const doubleColonParts = input.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegmentList = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? "";
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4Octets(tok);
+        if (!v4) return null;
+        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        groups.push(Number.parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSegmentList(doubleColonParts[0] ?? "");
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSegmentList(doubleColonParts[0] ?? "");
+  const right = parseSegmentList(doubleColonParts[1] ?? "");
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isIpv6AllZero(g: readonly number[]): boolean {
+  return g.every((n) => n === 0);
+}
+
+function isIpv6Loopback(g: readonly number[]): boolean {
+  return (
+    g[0] === 0 &&
+    g[1] === 0 &&
+    g[2] === 0 &&
+    g[3] === 0 &&
+    g[4] === 0 &&
+    g[5] === 0 &&
+    g[6] === 0 &&
+    g[7] === 1
+  );
+}
+
+function isIpv6Ipv4MappedOrCompat(g: readonly number[]): boolean {
+  const zeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  return zeroPrefix && (g[5] === 0xffff || g[5] === 0);
+}
+
+function isIpv6Ula(g: readonly number[]): boolean {
+  return ((g[0] ?? 0) & 0xfe00) === 0xfc00;
+}
+
+function isIpv6LinkLocalOrSiteLocal(g: readonly number[]): boolean {
+  const first = g[0] ?? 0;
+  return (first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0;
+}
+
+function isIpv6Multicast(g: readonly number[]): boolean {
+  return ((g[0] ?? 0) & 0xff00) === 0xff00;
+}
+
+function isIpv6Documentation(g: readonly number[]): boolean {
+  return g[0] === 0x2001 && g[1] === 0x0db8;
+}
 
 export function isPublicHttpsUrl(rawUrl: string): boolean {
   let parsed: URL;
@@ -106,21 +216,39 @@ export function isPublicHttpsUrl(rawUrl: string): boolean {
   }
   if (parsed.protocol !== "https:") return false;
   if (parsed.username !== "" || parsed.password !== "") return false;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || PRIVATE_HOST_RE.test(host)) return false;
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost || rawHost.startsWith(".") || rawHost.includes("..")) return false;
+  if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+    const groups = parseIpv6Groups(rawHost.slice(1, -1));
+    if (!groups) return false;
+    if (
+      isIpv6AllZero(groups) ||
+      isIpv6Loopback(groups) ||
+      isIpv6Ipv4MappedOrCompat(groups) ||
+      isIpv6Ula(groups) ||
+      isIpv6LinkLocalOrSiteLocal(groups) ||
+      isIpv6Multicast(groups) ||
+      isIpv6Documentation(groups)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  const host = rawHost.replace(/\.+$/, "");
+  if (!host || NON_PUBLIC_DOMAIN_RE.test(host)) return false;
+  const v4 = parseIpv4Octets(host);
+  if (v4) {
+    return !isNonPublicIpv4(v4);
+  }
   return true;
 }
 
-const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-const IPV4_RE = new RegExp(`^${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}$`);
-const PRIVATE_LAN_IPV4_RE =
-  /^(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})$/;
-const ULA_IPV6_RE = /^f[cd][0-9a-f]{2}:[0-9a-f:]{2,39}$/i;
-const PUBLIC_OR_LAN_IPV6_RE = /^[0-9a-f:]{2,45}$/i;
-
 export function isValidLanIp(ip: string): boolean {
-  if (IPV4_RE.test(ip)) return PRIVATE_LAN_IPV4_RE.test(ip);
-  return ULA_IPV6_RE.test(ip);
+  const v4 = parseIpv4Octets(ip);
+  if (v4) return isRfc1918Ipv4(v4);
+  const v6 = parseIpv6Groups(ip);
+  if (v6) return isIpv6Ula(v6);
+  return false;
 }
 
 export function isValidPinnedEndpointIp(
@@ -130,13 +258,24 @@ export function isValidPinnedEndpointIp(
   if (protocol === "http_pinned_lan") {
     return isValidLanIp(ip);
   }
-  if (IPV4_RE.test(ip)) {
-    if (ip.startsWith("127.") || ip.startsWith("169.254.") || ip.startsWith("0.")) return false;
+  const v4 = parseIpv4Octets(ip);
+  if (v4) {
+    if (v4[0] === 0 || v4[0] === 127 || (v4[0] === 169 && v4[1] === 254) || v4[0] >= 224) {
+      return false;
+    }
     return true;
   }
-  if (PUBLIC_OR_LAN_IPV6_RE.test(ip)) {
-    const low = ip.toLowerCase();
-    if (low === "::1" || low === "::" || low.startsWith("fe80:")) return false;
+  const v6 = parseIpv6Groups(ip);
+  if (v6) {
+    if (
+      isIpv6AllZero(v6) ||
+      isIpv6Loopback(v6) ||
+      isIpv6Ipv4MappedOrCompat(v6) ||
+      isIpv6LinkLocalOrSiteLocal(v6) ||
+      isIpv6Multicast(v6)
+    ) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -194,22 +333,32 @@ export const ScenarioRoutineSpecSchema = z.strictObject({
 });
 export type ScenarioRoutineSpec = z.infer<typeof ScenarioRoutineSpecSchema>;
 
-export const ScenarioSkillPinSchema = z.strictObject({
-  skillId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/),
-  name: utf8Max(64).refine((v) => v.trim().length > 0, "Skill name must be non-empty"),
-  description: utf8Max(240).refine((v) => v.trim().length > 0, "Skill description required"),
-  triggers: z.array(utf8Max(48)).max(8).default([]),
-  gitCommit: P45GitCommitHexSchema,
-  treeSha256: P45Sha256HexSchema,
-  instructionsBytes: z.number().int().min(1).max(32_768),
-  files: z.array(SkillManifestEntrySchema).max(128),
-  scriptsInert: z.literal(true),
-  sourceUrl: z
-    .string()
-    .url()
-    .refine((u) => isPublicHttpsUrl(u), "Skill source URL must be a public HTTPS URL")
-    .optional(),
-});
+export const ScenarioSkillPinSchema = z
+  .strictObject({
+    skillId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/),
+    name: utf8Max(64).refine((v) => v.trim().length > 0, "Skill name must be non-empty"),
+    description: utf8Max(240).refine((v) => v.trim().length > 0, "Skill description required"),
+    triggers: z.array(utf8Max(48)).max(8).default([]),
+    gitCommit: P45GitCommitHexSchema,
+    treeSha256: P45Sha256HexSchema.nullable(),
+    instructionsBytes: z.number().int().min(1).max(32_768),
+    files: z.array(SkillManifestEntrySchema).max(128),
+    scriptsInert: z.literal(true),
+    sourceUrl: z
+      .string()
+      .url()
+      .refine((u) => isPublicHttpsUrl(u), "Skill source URL must be a public HTTPS URL")
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.files.length > 0 && val.treeSha256 === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["treeSha256"],
+        message: "Skill pin with files must carry a verified treeSha256",
+      });
+    }
+  });
 export type ScenarioSkillPin = z.infer<typeof ScenarioSkillPinSchema>;
 
 export const ScenarioDeliverableSpecSchema = z.strictObject({
@@ -378,6 +527,9 @@ export const ImportFindingSchema = z.strictObject({
     "oversize_rejected",
     "parse_rejected",
     "multi_agent_topology_dropped",
+    "unpinned_skill_ref",
+    "unpinned_mcp_manifest",
+    "missing_git_commit_blocked",
   ]),
   severity: z.enum(["blocker", "removed", "forced", "info"]),
   locator: z.string().max(256),
@@ -412,6 +564,7 @@ export const InstallIntentPreviewSchema = z.strictObject({
   hasBlockers: z.boolean(),
   findings: z.array(ImportFindingSchema),
   lossReport: InstallLossReportSchema,
+  expiresAt: z.number().int().min(0),
   forced: z.strictObject({
     autonomyLevel: z.literal(0),
     providerBinding: z.null(),
@@ -449,6 +602,7 @@ export const CommitInstallResultSchema = z.discriminatedUnion("status", [
     status: z.literal("rejected"),
     code: z.enum([
       "E_INTENT_NOT_FOUND",
+      "E_INTENT_EXPIRED",
       "E_OWNER_MISMATCH",
       "E_BUNDLE_SHA_MISMATCH",
       "E_PREVIEW_SHA_MISMATCH",

@@ -471,8 +471,10 @@ export function analyzeRoutineOptimizations(
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 28);
-    const idStem = cleanId.length >= 2 ? cleanId : "rt";
+      .slice(0, 24)
+      .replace(/[-_]+$/g, "");
+    const hashSuffix = sha256Hex(snap.routineId).slice(0, 8);
+    const idStem = cleanId.length >= 2 ? `${cleanId}-${hashSuffix}` : `rt-${hashSuffix}`;
 
     if (
       snap.intervalMinutes !== null &&

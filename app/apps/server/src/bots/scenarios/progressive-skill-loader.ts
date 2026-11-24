@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import type { P45ActionClass } from "../../../../../packages/contracts/src/p45-scenarios";
 import {
   P45_SKILL_LIMITS,
@@ -19,13 +18,14 @@ import {
   hasVitestFault,
   type JailSpawnPort,
   type PolicyPort,
+  redactP45Secrets,
   type SecretScanPort,
   type SkillTreeFsPort,
   sha256Hex,
   truncateUtf8Safe,
 } from "./scenario-ports";
 import type { BotSkillCatalogRecord, SkillCatalogStore } from "./skill-catalog-store";
-import { assertPlainUtf8Text, parseSkillMarkdown } from "./skill-frontmatter";
+import { assertPlainUtf8Text, parseSkillMarkdown, stripHiddenUnicode } from "./skill-frontmatter";
 import { assertNonRepoScratchCwd, normalizeSkillRelPath } from "./skill-tree-verify";
 
 export interface StaticSkillMetaToolDescriptor {
@@ -34,11 +34,21 @@ export interface StaticSkillMetaToolDescriptor {
   readonly parameters: Readonly<Record<string, unknown>>;
 }
 
-const STATIC_META_TOOLS: readonly StaticSkillMetaToolDescriptor[] = Object.freeze([
-  Object.freeze({
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    Object.freeze(value);
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
+
+const STATIC_META_TOOLS: readonly StaticSkillMetaToolDescriptor[] = deepFreeze([
+  {
     name: "skill_search" as const,
     description: "Search owner-pinned skill catalog metadata without loading instructions",
-    parameters: Object.freeze({
+    parameters: {
       type: "object",
       properties: {
         query: { type: "string", maxLength: 128 },
@@ -46,22 +56,22 @@ const STATIC_META_TOOLS: readonly StaticSkillMetaToolDescriptor[] = Object.freez
       },
       required: ["query"],
       additionalProperties: false,
-    }),
-  }),
-  Object.freeze({
+    },
+  },
+  {
     name: "skill_activate" as const,
     description: "Load verified SKILL.md instructions for one pinned skill as a tool output",
-    parameters: Object.freeze({
+    parameters: {
       type: "object",
       properties: { skillId: { type: "string", maxLength: 64 } },
       required: ["skillId"],
       additionalProperties: false,
-    }),
-  }),
-  Object.freeze({
+    },
+  },
+  {
     name: "skill_read_reference" as const,
     description: "Lazily read a pinned references document for an already-activated skill",
-    parameters: Object.freeze({
+    parameters: {
       type: "object",
       properties: {
         skillId: { type: "string", maxLength: 64 },
@@ -69,13 +79,13 @@ const STATIC_META_TOOLS: readonly StaticSkillMetaToolDescriptor[] = Object.freez
       },
       required: ["skillId", "relPath"],
       additionalProperties: false,
-    }),
-  }),
-  Object.freeze({
+    },
+  },
+  {
     name: "skill_run_script" as const,
     description:
       "Execute an owner-approved pinned scripts file inside the jailed non-repo scratch directory",
-    parameters: Object.freeze({
+    parameters: {
       type: "object",
       properties: {
         skillId: { type: "string", maxLength: 64 },
@@ -84,8 +94,8 @@ const STATIC_META_TOOLS: readonly StaticSkillMetaToolDescriptor[] = Object.freez
       },
       required: ["skillId", "relPath"],
       additionalProperties: false,
-    }),
-  }),
+    },
+  },
 ]);
 
 export interface SkillSearchMatch {
@@ -104,17 +114,50 @@ export interface ProgressiveSkillLoaderOptions {
   readonly approvals: ApprovalsPort;
   readonly jail: JailSpawnPort;
   readonly clock: ClockPort;
+  readonly scratchRoot?: string;
   readonly secretScanner?: SecretScanPort;
   readonly blobSpill?: BlobSpillPort;
   readonly activationBudgetBytes?: number;
 }
 
 const SCRIPT_ARG_KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
+const ALLOWED_SCRIPT_ACTION_CLASSES = new Set<P45ActionClass>([
+  "write_scoped",
+  "write_external",
+  "destructive",
+]);
 
-function formatDiscoveryEntryLine(record: BotSkillCatalogRecord): string {
-  const triggerPart =
-    record.triggers.length > 0 ? ` [triggers: ${record.triggers.join(", ")}]` : "";
-  return `- ${record.skillId} (${record.name}): ${record.description}${triggerPart}`;
+function sanitizeDiscoveryField(raw: string, scanner: SecretScanPort): string {
+  const stripped = stripHiddenUnicode(raw)
+    .cleaned.replace(/[\r\n\t]+/g, " ")
+    .trim();
+  const scan = scanner.scan(stripped);
+  if (scan.clean) return stripped;
+  const redacted = scanner.redact
+    ? scanner.redact(stripped).redacted
+    : redactP45Secrets(stripped).redacted;
+  return scanner.scan(redacted).clean ? redacted : "[REDACTED_SECRET]";
+}
+
+function formatDiscoveryEntryLine(
+  record: BotSkillCatalogRecord,
+  scanner: SecretScanPort,
+): {
+  readonly line: string;
+  readonly name: string;
+  readonly description: string;
+  readonly triggers: string[];
+} {
+  const name = sanitizeDiscoveryField(record.name, scanner);
+  const description = sanitizeDiscoveryField(record.description, scanner);
+  const triggers = record.triggers.map((t) => sanitizeDiscoveryField(t, scanner));
+  const triggerPart = triggers.length > 0 ? ` [triggers: ${triggers.join(", ")}]` : "";
+  return {
+    line: `- ${record.skillId} (${name}): ${description}${triggerPart}`,
+    name,
+    description,
+    triggers,
+  };
 }
 
 export function computeScriptApprovalPayloadSha256(input: {
@@ -144,6 +187,7 @@ export class ProgressiveSkillLoader {
   private readonly approvals: ApprovalsPort;
   private readonly jail: JailSpawnPort;
   private readonly clock: ClockPort;
+  private readonly scratchRoot?: string;
   private readonly secretScanner: SecretScanPort;
   private readonly blobSpill?: BlobSpillPort;
   private readonly activationBudgetBytes: number;
@@ -166,6 +210,7 @@ export class ProgressiveSkillLoader {
     this.approvals = opts.approvals;
     this.jail = opts.jail;
     this.clock = opts.clock;
+    this.scratchRoot = opts.scratchRoot;
     this.secretScanner = opts.secretScanner ?? defaultP45SecretScanner;
     this.blobSpill = opts.blobSpill;
     this.activationBudgetBytes = budget;
@@ -184,7 +229,8 @@ export class ProgressiveSkillLoader {
     const disableTrim = hasVitestFault(this, "disableDiscoveryTrim");
     const header = "<skill_catalog_index>\n";
     const footer = "\n</skill_catalog_index>";
-    const overheadBytes = Buffer.byteLength(header + footer, "utf8");
+    const truncReserve = "\n[truncated: call skill_search for remaining skills]";
+    const overheadBytes = Buffer.byteLength(header + footer + truncReserve, "utf8");
     const maxBytes = P45_SKILL_LIMITS.maxDiscoveryIndexBytes;
 
     const lines: string[] = [];
@@ -198,23 +244,24 @@ export class ProgressiveSkillLoader {
     let truncated = false;
 
     for (const skill of allSkills) {
-      const line = formatDiscoveryEntryLine(skill);
-      const lineBytes = Buffer.byteLength(line, "utf8") + (lines.length > 0 ? 1 : 0);
+      const formatted = formatDiscoveryEntryLine(skill, this.secretScanner);
+      const lineBytes = Buffer.byteLength(formatted.line, "utf8") + (lines.length > 0 ? 1 : 0);
       if (!disableTrim && currentBytes + lineBytes > maxBytes) {
         truncated = true;
         break;
       }
-      lines.push(line);
+      lines.push(formatted.line);
       currentBytes += lineBytes;
       entries.push({
         skillId: skill.skillId,
-        name: skill.name,
-        description: skill.description,
-        triggers: [...skill.triggers],
+        name: formatted.name,
+        description: formatted.description,
+        triggers: formatted.triggers,
       });
     }
 
-    const formattedIndex = `${header}${lines.join("\n")}${footer}`;
+    const body = truncated ? `${lines.join("\n")}${truncReserve}` : lines.join("\n");
+    const formattedIndex = `${header}${body}${footer}`;
     const indexBytes = Buffer.byteLength(formattedIndex, "utf8");
     const indexSha256 = sha256Hex(formattedIndex);
 
@@ -357,6 +404,13 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
     }
 
+    const skillMdManifestEntry = catalog.manifest.find(
+      (e) => e.relPath === "SKILL.md" && e.role === "skill_md",
+    );
+    if (!skillMdManifestEntry) {
+      return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
+    }
+
     if (!hasVitestFault(this, "disableTreePinVerify")) {
       const treeCheck = this.fs.verifyTree(skillRoot, catalog.treeSha256, catalog.manifest);
       if (!treeCheck.ok) {
@@ -372,6 +426,12 @@ export class ProgressiveSkillLoader {
     if (!skillMdRes.ok) {
       return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
     }
+    if (
+      !hasVitestFault(this, "disableTreePinVerify") &&
+      skillMdRes.sha256 !== skillMdManifestEntry.sha256
+    ) {
+      return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
+    }
 
     let parsed: ReturnType<typeof parseSkillMarkdown>;
     try {
@@ -380,12 +440,15 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_SKILL_ENCODING" };
     }
 
-    const secretCheck = this.secretScanner.scan(parsed.instructionsMd);
-    if (!secretCheck.clean) {
+    const metaSecretCheck = this.secretScanner.scan(
+      `${parsed.metadata.name}\n${parsed.metadata.description}\n${parsed.metadata.triggers.join(" ")}`,
+    );
+    const bodySecretCheck = this.secretScanner.scan(parsed.instructionsMd);
+    if (!metaSecretCheck.clean || !bodySecretCheck.clean) {
       return { status: "refused", code: "E_SKILL_SECRET_DETECTED" };
     }
 
-    const existingActivations = this.store.listActivations(runId);
+    const existingActivations = this.store.listActivations(runId, botId);
     const already = existingActivations.find((a) => a.skillId === skillId);
     const usedBytes = existingActivations.reduce((sum, a) => sum + a.instructionsBytes, 0);
 
@@ -410,6 +473,12 @@ export class ProgressiveSkillLoader {
       });
 
     if (already) {
+      if (
+        !hasVitestFault(this, "disableTreePinVerify") &&
+        already.treeSha256 !== catalog.treeSha256
+      ) {
+        return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
+      }
       return {
         status: "activated",
         skillId,
@@ -436,6 +505,7 @@ export class ProgressiveSkillLoader {
 
     const saved = this.store.appendActivation({
       runId,
+      botId,
       skillId,
       treeSha256: catalog.treeSha256,
       instructionsBytes: parsed.instructionsBytes,
@@ -468,10 +538,20 @@ export class ProgressiveSkillLoader {
     if (this.estop.isEstopped()) {
       return { status: "refused", code: "E_ESTOP" };
     }
+    const catalog = this.store.getSkill(botId, skillId);
+    if (!catalog) {
+      return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
+    }
     if (!hasVitestFault(this, "disableActivationGate")) {
-      const activation = this.store.getActivation(runId, skillId);
+      const activation = this.store.getActivation(runId, botId, skillId);
       if (!activation) {
         return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
+      }
+      if (
+        !hasVitestFault(this, "disableTreePinVerify") &&
+        activation.treeSha256 !== catalog.treeSha256
+      ) {
+        return { status: "refused", code: "E_SKILL_PIN_MISMATCH" };
       }
     }
     let cleanRel: string;
@@ -484,10 +564,6 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_REF_OUTSIDE_REFERENCES_DIR" };
     }
 
-    const catalog = this.store.getSkill(botId, skillId);
-    if (!catalog) {
-      return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
-    }
     const manifestEntry = catalog.manifest.find(
       (e) => e.relPath === cleanRel && e.role === "reference",
     );
@@ -495,7 +571,7 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_REF_NOT_IN_MANIFEST" };
     }
 
-    const priorReads = this.store.countReferenceReads(runId);
+    const priorReads = this.store.countReferenceReads(runId, botId);
     if (priorReads >= P45_SKILL_LIMITS.maxReferenceReadsPerRun) {
       return { status: "refused", code: "E_REF_READ_LIMIT" };
     }
@@ -531,6 +607,7 @@ export class ProgressiveSkillLoader {
 
     this.store.recordReferenceRead({
       runId,
+      botId,
       skillId,
       relPath: cleanRel,
       sha256: readRes.sha256,
@@ -539,11 +616,7 @@ export class ProgressiveSkillLoader {
 
     const totalBytes = Buffer.byteLength(text, "utf8");
     const truncated = totalBytes > P45_SKILL_LIMITS.maxReferenceReadBytes;
-    const outputRef = truncated
-      ? this.blobSpill
-        ? this.blobSpill.put(text)
-        : `sha256:${readRes.sha256}`
-      : null;
+    const outputRef = truncated && this.blobSpill ? this.blobSpill.put(text) : null;
     const content = truncated
       ? truncateUtf8Safe(text, P45_SKILL_LIMITS.maxReferenceReadBytes)
       : text;
@@ -566,9 +639,9 @@ export class ProgressiveSkillLoader {
     readonly botId: string;
     readonly skillId: string;
     readonly relPath: string;
-    readonly scratchRoot: string;
+    readonly scratchRoot?: string;
     readonly cwd: string;
-    readonly actionClass?: P45ActionClass;
+    readonly actionClass?: "write_scoped" | "write_external" | "destructive";
     readonly taint: 0 | 1;
     readonly policyEpoch: number;
     readonly args?: Readonly<Record<string, string>>;
@@ -579,10 +652,21 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_ESTOP" };
     }
 
+    const catalog = this.store.getSkill(input.botId, input.skillId);
+    if (!catalog) {
+      return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
+    }
+
     if (!hasVitestFault(this, "disableActivationGate")) {
-      const activation = this.store.getActivation(input.runId, input.skillId);
+      const activation = this.store.getActivation(input.runId, input.botId, input.skillId);
       if (!activation) {
         return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
+      }
+      if (
+        !hasVitestFault(this, "disableTreePinVerify") &&
+        activation.treeSha256 !== catalog.treeSha256
+      ) {
+        return { status: "refused", code: "E_SKILL_SCRIPT_CHANGED" };
       }
     }
 
@@ -596,10 +680,6 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_SCRIPT_OUTSIDE_SCRIPTS_DIR" };
     }
 
-    const catalog = this.store.getSkill(input.botId, input.skillId);
-    if (!catalog) {
-      return { status: "refused", code: "E_SKILL_NOT_ACTIVATED" };
-    }
     const manifestEntry = catalog.manifest.find(
       (e) => e.relPath === cleanRel && e.role === "script",
     );
@@ -634,17 +714,31 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_SKILL_SCRIPT_CHANGED" };
     }
 
+    const effectiveScratchRoot = this.scratchRoot ?? input.scratchRoot;
+    if (!effectiveScratchRoot) {
+      return { status: "refused", code: "E_WF_CODE_IN_REPO" };
+    }
+    if (this.scratchRoot && input.scratchRoot && input.scratchRoot !== this.scratchRoot) {
+      return { status: "refused", code: "E_WF_CODE_IN_REPO" };
+    }
+
     const env: Record<string, string> = {
       PATH: "/usr/bin:/bin",
-      HOME: input.scratchRoot,
+      HOME: effectiveScratchRoot,
       LANG: "C.UTF-8",
     };
+    const seenEnvKeys = new Set<string>();
     let totalArgBytes = 0;
     const rawArgs = input.args ?? {};
     for (const [k, v] of Object.entries(rawArgs)) {
       if (!SCRIPT_ARG_KEY_RE.test(k) || typeof v !== "string" || v.includes("\0")) {
         return { status: "refused", code: "E_SCRIPT_ARG_INVALID" };
       }
+      const envKey = `AF_SKILL_ARG_${k.toUpperCase()}`;
+      if (seenEnvKeys.has(envKey)) {
+        return { status: "refused", code: "E_SCRIPT_ARG_INVALID" };
+      }
+      seenEnvKeys.add(envKey);
       const bLen = Buffer.byteLength(v, "utf8");
       if (bLen > P45_SKILL_LIMITS.maxScriptArgBytes) {
         return { status: "refused", code: "E_SCRIPT_ARG_INVALID" };
@@ -653,15 +747,18 @@ export class ProgressiveSkillLoader {
       if (totalArgBytes > P45_SKILL_LIMITS.maxScriptTotalArgBytes) {
         return { status: "refused", code: "E_SCRIPT_ARG_INVALID" };
       }
-      env[`AF_SKILL_ARG_${k.toUpperCase()}`] = v;
+      env[envKey] = v;
     }
 
-    const cwdCheck = assertNonRepoScratchCwd(input.cwd, input.scratchRoot);
+    const cwdCheck = assertNonRepoScratchCwd(input.cwd, effectiveScratchRoot);
     if (!cwdCheck.ok) {
       return { status: "refused", code: "E_WF_CODE_IN_REPO" };
     }
 
-    const actionClass: P45ActionClass = input.actionClass ?? "write_scoped";
+    const actionClass: P45ActionClass =
+      input.actionClass && ALLOWED_SCRIPT_ACTION_CLASSES.has(input.actionClass)
+        ? input.actionClass
+        : "write_scoped";
     const execPayloadSha256 = sha256Hex(
       canonicalJson([
         "skill_run_script",
@@ -704,16 +801,19 @@ export class ProgressiveSkillLoader {
       }
     }
 
-    const timeoutMs = Math.max(
-      100,
-      Math.min(input.timeoutMs ?? 30_000, P45_SKILL_LIMITS.maxScriptTimeoutMs),
-    );
-    const scriptAbsPath = join(skillRoot, cleanRel);
+    const safeTimeout =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.floor(input.timeoutMs)
+        : 30_000;
+    const timeoutMs = Math.max(100, Math.min(safeTimeout, P45_SKILL_LIMITS.maxScriptTimeoutMs));
     const spawnRes = await this.jail.run({
-      file: scriptAbsPath,
+      file: cleanRel,
+      scriptBytes: liveRead.bytes,
+      scriptSha256: liveRead.sha256,
       argv: [],
       env,
       cwd: cwdCheck.realCwd,
+      networkAccess: "none",
       timeoutMs,
       maxOutputBytes: P45_SKILL_LIMITS.maxScriptOutputBytes,
     });

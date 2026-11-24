@@ -87,6 +87,34 @@ export interface SecretScanHit {
 
 export interface SecretScanPort {
   scan(text: string): { readonly clean: boolean; readonly hits: readonly SecretScanHit[] };
+  redact?(text: string): { readonly redacted: string; readonly hitCount: number };
+}
+
+export function redactP45Secrets(text: string): {
+  readonly redacted: string;
+  readonly hitCount: number;
+} {
+  let out = text;
+  let hitCount = 0;
+  for (const { kind, re } of P45_SECRET_PATTERNS) {
+    const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+    const globalRe = new RegExp(re.source, flags);
+    if (kind === "pem_private_key") {
+      out = out.replace(
+        /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/gi,
+        () => {
+          hitCount += 1;
+          return "[REDACTED_SECRET]";
+        },
+      );
+      continue;
+    }
+    out = out.replace(globalRe, () => {
+      hitCount += 1;
+      return "[REDACTED_SECRET]";
+    });
+  }
+  return { redacted: out, hitCount };
 }
 
 export const defaultP45SecretScanner: SecretScanPort = {
@@ -99,6 +127,9 @@ export const defaultP45SecretScanner: SecretScanPort = {
       }
     }
     return { clean: hits.length === 0, hits };
+  },
+  redact(text: string) {
+    return redactP45Secrets(text);
   },
 };
 
@@ -136,9 +167,12 @@ export interface PolicyPort {
 
 export interface JailSpawnRequest {
   readonly file: string;
+  readonly scriptBytes: Buffer;
+  readonly scriptSha256: string;
   readonly argv: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly cwd: string;
+  readonly networkAccess: "none";
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
 }
@@ -260,25 +294,38 @@ export type P45VitestFaultKind =
   | "disableStdioMcpReject"
   | "disableInstallApproval";
 
-const VITEST_FAULTS = new WeakMap<object, Set<P45VitestFaultKind>>();
+const P45_VITEST_FAULT_SYM = Symbol("afdesk.p45.vitestFaults");
+
+interface P45FaultCarrier {
+  [P45_VITEST_FAULT_SYM]?: Set<P45VitestFaultKind>;
+}
 
 export function attachVitestFault(target: object, fault: P45VitestFaultKind): void {
   if (process.env.VITEST !== "true") {
-    throw new Error("Fault probes are permitted only under VITEST");
+    throw new Error("E_FAULT_HARNESS_OUTSIDE_VITEST");
   }
-  let set = VITEST_FAULTS.get(target);
+  const carrier = target as P45FaultCarrier;
+  let set = carrier[P45_VITEST_FAULT_SYM];
   if (!set) {
     set = new Set<P45VitestFaultKind>();
-    VITEST_FAULTS.set(target, set);
+    Object.defineProperty(carrier, P45_VITEST_FAULT_SYM, {
+      value: set,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
   }
   set.add(fault);
 }
 
 export function clearVitestFaults(target: object): void {
-  VITEST_FAULTS.delete(target);
+  const carrier = target as P45FaultCarrier;
+  if (P45_VITEST_FAULT_SYM in carrier) {
+    delete carrier[P45_VITEST_FAULT_SYM];
+  }
 }
 
 export function hasVitestFault(target: object, fault: P45VitestFaultKind): boolean {
   if (process.env.VITEST !== "true") return false;
-  return VITEST_FAULTS.get(target)?.has(fault) === true;
+  return (target as P45FaultCarrier)[P45_VITEST_FAULT_SYM]?.has(fault) === true;
 }

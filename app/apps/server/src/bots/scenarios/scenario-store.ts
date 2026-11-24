@@ -34,6 +34,7 @@ export interface StoredInstallIntentRecord {
   readonly state: "previewed" | "committed" | "rejected";
   readonly provisionedBotId: string | null;
   readonly approvalId: string | null;
+  readonly expiresAt: number;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -55,9 +56,12 @@ export function ensureP45ScenarioSchema(db: DatabaseSync): void {
       )),
       origin TEXT NOT NULL CHECK (origin IN ('builtin','imported','owner_built')),
       pack_json TEXT NOT NULL CHECK (json_valid(pack_json) AND length(CAST(pack_json AS BLOB)) <= 524288),
-      created_at INTEGER NOT NULL CHECK (created_at >= 0),
-      UNIQUE (pack_id, pack_version, origin)
+      created_at INTEGER NOT NULL CHECK (created_at >= 0)
     );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_p45_scenario_packs_builtin_ver
+      ON p45_scenario_packs (pack_id, pack_version)
+      WHERE origin = 'builtin';
 
     CREATE TABLE IF NOT EXISTS p45_install_intents (
       intent_id TEXT PRIMARY KEY CHECK (length(trim(intent_id)) > 0),
@@ -77,6 +81,7 @@ export function ensureP45ScenarioSchema(db: DatabaseSync): void {
       state TEXT NOT NULL CHECK (state IN ('previewed','committed','rejected')),
       provisioned_bot_id TEXT,
       approval_id TEXT,
+      expires_at INTEGER NOT NULL CHECK (expires_at >= created_at),
       created_at INTEGER NOT NULL CHECK (created_at >= 0),
       updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
       CHECK ((state = 'committed') = (provisioned_bot_id IS NOT NULL AND approval_id IS NOT NULL AND pack_sha256 IS NOT NULL)),
@@ -112,6 +117,7 @@ interface RawIntentRow {
   readonly state: "previewed" | "committed" | "rejected";
   readonly provisioned_bot_id: string | null;
   readonly approval_id: string | null;
+  readonly expires_at: number;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -145,6 +151,7 @@ function mapIntentRow(row: RawIntentRow): StoredInstallIntentRecord {
     state: row.state,
     provisionedBotId: row.provisioned_bot_id,
     approvalId: row.approval_id,
+    expiresAt: row.expires_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
@@ -225,6 +232,7 @@ export class ScenarioStore {
     readonly lossReport: InstallLossReport;
     readonly findings: readonly ImportFinding[];
     readonly hasBlockers: boolean;
+    readonly expiresAt: number;
     readonly nowMs: number;
   }): StoredInstallIntentRecord {
     return runInP45SavepointTx(this.db, () => {
@@ -235,6 +243,17 @@ export class ScenarioStore {
         )
         .get(input.ownerId, input.bundleSha256, input.previewSha256) as RawIntentRow | undefined;
       if (existing) {
+        if (existing.state === "previewed" && existing.expires_at < input.expiresAt) {
+          this.db
+            .prepare(
+              `UPDATE p45_install_intents
+                  SET expires_at = ?, updated_at = ?
+                WHERE intent_id = ? AND state = 'previewed'`,
+            )
+            .run(input.expiresAt, input.nowMs, existing.intent_id);
+          const refreshed = this.getInstallIntent(existing.intent_id);
+          if (refreshed) return refreshed;
+        }
         return mapIntentRow(existing);
       }
 
@@ -244,8 +263,8 @@ export class ScenarioStore {
           `INSERT INTO p45_install_intents (
             intent_id, owner_id, format, importer_version, bundle_sha256, preview_sha256,
             pack_sha256, pack_json, loss_report_json, findings_json, has_blockers,
-            state, provisioned_bot_id, approval_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'previewed', NULL, NULL, ?, ?)`,
+            state, provisioned_bot_id, approval_id, expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'previewed', NULL, NULL, ?, ?, ?)`,
         )
         .run(
           input.intentId,
@@ -259,6 +278,7 @@ export class ScenarioStore {
           canonicalJson(input.lossReport),
           canonicalJson(input.findings),
           input.hasBlockers ? 1 : 0,
+          input.expiresAt,
           input.nowMs,
           input.nowMs,
         );

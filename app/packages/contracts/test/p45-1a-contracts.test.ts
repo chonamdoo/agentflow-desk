@@ -6,12 +6,14 @@ import {
   CommitInstallRequestSchema,
   ImportFormatSchema,
   isPublicHttpsUrl,
+  isValidPinnedEndpointIp,
   P45_SCENARIO_LIMITS,
   P45ActionClassSchema,
   P45BotRunDomainSchema,
   PinnedLanEndpointSchema,
   ProposedHttpToolSpecV1Schema,
   ScenarioPackV1Schema,
+  ScenarioSkillPinSchema,
 } from "../src/p45-scenarios";
 import {
   P45_SKILL_LIMITS,
@@ -121,7 +123,57 @@ describe("P4.5-1A Contracts (Scenarios, 12 ActionClass, PinnedLanEndpoint & Prog
     expect(isPublicHttpsUrl("https://api.example.com/v1")).toBe(true);
     expect(isPublicHttpsUrl("http://api.example.com/v1")).toBe(false);
     expect(isPublicHttpsUrl("https://127.0.0.1/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://localhost./v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://foo.local./v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://127.0.0.1.nip.io/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://10.0.0.1.sslip.io/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://[::ffff:7f00:1]/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://[ff02::1]/v1")).toBe(false);
     expect(isPublicHttpsUrl("https://user:pass@api.example.com/v1")).toBe(false);
+
+    expect(isValidPinnedEndpointIp("192.168.1.10", "http_pinned_lan")).toBe(true);
+    expect(isValidPinnedEndpointIp("fd12:3456:789a::1", "http_pinned_lan")).toBe(true);
+    expect(isValidPinnedEndpointIp("::ffff:7f00:1", "https")).toBe(false);
+    expect(isValidPinnedEndpointIp("::ffff:127.0.0.1", "https")).toBe(false);
+    expect(isValidPinnedEndpointIp("ff02::1", "https")).toBe(false);
+    expect(isValidPinnedEndpointIp("224.0.0.1", "https")).toBe(false);
+    expect(isValidPinnedEndpointIp("203.0.113.10", "https")).toBe(true);
+    expect(isValidPinnedEndpointIp("2606:4700:4700::1111", "https")).toBe(true);
+
+    expect(
+      ScenarioSkillPinSchema.safeParse({
+        skillId: "unpinned-meta",
+        name: "Unpinned",
+        description: "Metadata only reference",
+        triggers: [],
+        gitCommit: "a".repeat(40),
+        treeSha256: null,
+        instructionsBytes: 1,
+        files: [],
+        scriptsInert: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      ScenarioSkillPinSchema.safeParse({
+        skillId: "bad-unpinned",
+        name: "Bad",
+        description: "Has files without tree hash",
+        triggers: [],
+        gitCommit: "a".repeat(40),
+        treeSha256: null,
+        instructionsBytes: 10,
+        files: [
+          {
+            relPath: "SKILL.md",
+            role: "skill_md",
+            sha256: "b".repeat(64),
+            bytes: 10,
+            inert: false,
+          },
+        ],
+        scriptsInert: true,
+      }).success,
+    ).toBe(false);
 
     expect(
       ProposedHttpToolSpecV1Schema.safeParse({

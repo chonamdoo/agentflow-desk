@@ -161,14 +161,25 @@ export function readSkillFileNoFollow(
   }
 
   let rootReal: string;
+  let rootLstat: ReturnType<typeof lstatSync>;
   try {
+    rootLstat = lstatSync(skillRoot);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      return { ok: false, code: "outside_root" };
+    }
     rootReal = realpathSync(skillRoot);
   } catch {
     return { ok: false, code: "not_found" };
   }
 
   const segments = cleanRel.split("/");
+  const traversedDirs: Array<{
+    readonly path: string;
+    readonly dev: number;
+    readonly ino: number;
+  }> = [];
   let current = rootReal;
+  let leafLstat: ReturnType<typeof lstatSync> | null = null;
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i];
     if (!seg) return { ok: false, code: "outside_root" };
@@ -182,9 +193,18 @@ export function readSkillFileNoFollow(
     if (lst.isSymbolicLink()) {
       return { ok: false, code: "symlink" };
     }
-    if (i < segments.length - 1 && !lst.isDirectory()) {
-      return { ok: false, code: "not_file" };
+    if (i < segments.length - 1) {
+      if (!lst.isDirectory()) {
+        return { ok: false, code: "not_file" };
+      }
+      traversedDirs.push({ path: current, dev: lst.dev, ino: lst.ino });
+    } else {
+      leafLstat = lst;
     }
+  }
+
+  if (!leafLstat?.isFile()) {
+    return { ok: false, code: "not_file" };
   }
 
   let targetReal: string;
@@ -207,8 +227,26 @@ export function readSkillFileNoFollow(
     if (!stat.isFile()) {
       return { ok: false, code: "not_file" };
     }
+    if (stat.dev !== leafLstat.dev || stat.ino !== leafLstat.ino) {
+      return { ok: false, code: "symlink" };
+    }
     if (stat.size > maxBytes) {
       return { ok: false, code: "io_error" };
+    }
+    for (const dirEntry of traversedDirs) {
+      const recheck = lstatSync(dirEntry.path);
+      if (
+        recheck.isSymbolicLink() ||
+        !recheck.isDirectory() ||
+        recheck.dev !== dirEntry.dev ||
+        recheck.ino !== dirEntry.ino
+      ) {
+        return { ok: false, code: "symlink" };
+      }
+    }
+    const postReal = realpathSync(current);
+    if (postReal !== targetReal || !isWithinRoot(rootReal, postReal)) {
+      return { ok: false, code: "outside_root" };
     }
     const bytes = readFileSync(fd);
     return { ok: true, bytes, sha256: sha256Hex(bytes) };

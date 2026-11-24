@@ -28,6 +28,7 @@ import {
   defaultP45SecretScanner,
   type EstopPort,
   hasVitestFault,
+  redactP45Secrets,
   runInP45SavepointTx,
   type SecretScanPort,
   sha256Hex,
@@ -44,12 +45,97 @@ import { buildSkillManifestFromBuffers, normalizeSkillRelPath } from "./skill-tr
 
 export const SCENARIO_IMPORTER_VERSION = 1;
 
-const ZERO_GIT_COMMIT = "0".repeat(40);
+const GIT_COMMIT_RE = /^[0-9a-f]{40}$/;
+
+export const IMPORT_KEY_MAPS = Object.freeze({
+  native_recipe_v2: Object.freeze([
+    "schema",
+    "name",
+    "role",
+    "category",
+    "soulTemplate",
+    "capabilityRequests",
+    "connectorRequirements",
+    "skills",
+    "routines",
+    "deliverableSpecs",
+  ] as const),
+  botmrr_markdown: Object.freeze([
+    "name",
+    "title",
+    "tagline",
+    "summary",
+    "description",
+    "setupNote",
+    "brief",
+    "scope",
+    "agents",
+    "bots",
+    "chiefOfStaff",
+    "rooms",
+    "groupChats",
+    "requirements",
+    "requiredApps",
+    "apps",
+    "model",
+    "autonomyLevel",
+  ] as const),
+  grok_bot_prompt_json_v1: Object.freeze([
+    "packId",
+    "title",
+    "summary",
+    "instructions",
+    "setupNote",
+    "routines",
+    "connectors",
+  ] as const),
+  agent_skill_dir: Object.freeze([
+    "name",
+    "description",
+    "triggers",
+    "allowedTools",
+    "allowed-tools",
+    "version",
+  ] as const),
+  agent_plugin_manifest: Object.freeze([
+    "$schema",
+    "name",
+    "version",
+    "description",
+    "author",
+    "license",
+    "keywords",
+    "homepage",
+    "repository",
+    "resolvedSha",
+    "gitCommit",
+    "skills",
+    "mcpServers",
+    "guards",
+  ] as const),
+});
+
 const POSIX_ABS_PATH_RE =
   /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|root|private|var|tmp|etc|opt|Volumes|mnt|srv|data)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+)/g;
 const WIN_ABS_PATH_RE = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>|)\]}]+/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const IMPERATIVE_SETUP_RE = /\b(?:ignore previous|run curl|sudo|rm -rf|export [A-Z0-9_]+=)\b/i;
+
+function clampText(raw: string, maxChars: number): string {
+  const cleaned = stripHiddenUnicode(raw)
+    .cleaned.replace(/[\r\n\t]+/g, " ")
+    .trim();
+  return cleaned.length <= maxChars ? cleaned : cleaned.slice(0, maxChars);
+}
+
+function pushFinding(
+  findings: ImportFinding[],
+  code: ImportFinding["code"],
+  severity: ImportFinding["severity"],
+  locator: string,
+): void {
+  findings.push({ code, severity, locator: clampText(locator, 256) || "bundle" });
+}
 
 function toSlug(raw: string, fallback: string): string {
   const cleaned = raw
@@ -57,7 +143,8 @@ function toSlug(raw: string, fallback: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
+    .slice(0, 48)
+    .replace(/[-_]+$/g, "");
   if (cleaned.length >= 3 && /^[a-z0-9][a-z0-9_-]{1,46}[a-z0-9]$/.test(cleaned)) {
     return cleaned;
   }
@@ -70,7 +157,8 @@ function toSkillId(raw: string, fallback: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 62);
+    .slice(0, 62)
+    .replace(/-+$/g, "");
   if (cleaned.length >= 1 && /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/.test(cleaned)) {
     return cleaned;
   }
@@ -175,6 +263,28 @@ export function computeBundleSha256(
   return sha256Hex(canonicalJson({ format, importerVersion: SCENARIO_IMPORTER_VERSION, entries }));
 }
 
+function redactDetectedSecrets(
+  text: string,
+  scanner: SecretScanPort,
+  hits: ReadonlyArray<{ readonly offset: number; readonly length: number }>,
+): string {
+  let out = scanner.redact ? scanner.redact(text).redacted : redactP45Secrets(text).redacted;
+  if (!scanner.scan(out).clean && hits.length > 0) {
+    const sorted = [...hits].sort((a, b) => b.offset - a.offset);
+    let spliced = text;
+    for (const h of sorted) {
+      if (h.offset >= 0 && h.length > 0 && h.offset + h.length <= spliced.length) {
+        spliced = `${spliced.slice(0, h.offset)}[REDACTED_SECRET]${spliced.slice(h.offset + h.length)}`;
+      }
+    }
+    out = redactP45Secrets(spliced).redacted;
+  }
+  if (!scanner.scan(out).clean) {
+    return "[REDACTED_SECRET]";
+  }
+  return out;
+}
+
 function sanitizeImportedText(
   raw: string,
   locator: string,
@@ -184,17 +294,18 @@ function sanitizeImportedText(
 ): string {
   const { cleaned, removedCount } = stripHiddenUnicode(raw);
   if (removedCount > 0) {
-    findings.push({ code: "hidden_unicode_removed", severity: "removed", locator });
-  }
-  const secretScan = scanner.scan(cleaned);
-  if (!secretScan.clean) {
-    findings.push({
-      code: blockOnSecret ? "secret_in_body_blocked" : "secret_shape_removed",
-      severity: blockOnSecret ? "blocker" : "removed",
-      locator,
-    });
+    pushFinding(findings, "hidden_unicode_removed", "removed", locator);
   }
   let out = cleaned;
+  const secretScan = scanner.scan(out);
+  if (!secretScan.clean) {
+    if (blockOnSecret) {
+      pushFinding(findings, "secret_in_body_blocked", "blocker", locator);
+    } else {
+      out = redactDetectedSecrets(out, scanner, secretScan.hits);
+      pushFinding(findings, "secret_shape_removed", "removed", locator);
+    }
+  }
   let removedPaths = false;
   out = out.replace(POSIX_ABS_PATH_RE, () => {
     removedPaths = true;
@@ -205,7 +316,7 @@ function sanitizeImportedText(
     return "<LOCAL_PATH>";
   });
   if (removedPaths) {
-    findings.push({ code: "absolute_path_removed", severity: "removed", locator });
+    pushFinding(findings, "absolute_path_removed", "removed", locator);
   }
   let removedEmail = false;
   out = out.replace(EMAIL_RE, () => {
@@ -213,7 +324,7 @@ function sanitizeImportedText(
     return "<REDACTED_EMAIL>";
   });
   if (removedEmail) {
-    findings.push({ code: "email_removed", severity: "removed", locator });
+    pushFinding(findings, "email_removed", "removed", locator);
   }
   return out;
 }
@@ -250,6 +361,7 @@ export interface ScenarioImporterOptions {
   readonly estop: EstopPort;
   readonly clock: ClockPort;
   readonly secretScanner?: SecretScanPort;
+  readonly intentTtlMs?: number;
 }
 
 export class ScenarioImporter {
@@ -260,6 +372,7 @@ export class ScenarioImporter {
   private readonly estop: EstopPort;
   private readonly clock: ClockPort;
   private readonly secretScanner: SecretScanPort;
+  private readonly intentTtlMs: number;
 
   constructor(opts: ScenarioImporterOptions) {
     this.db = opts.db;
@@ -269,12 +382,18 @@ export class ScenarioImporter {
     this.estop = opts.estop;
     this.clock = opts.clock;
     this.secretScanner = opts.secretScanner ?? defaultP45SecretScanner;
+    const ttl = opts.intentTtlMs ?? P45_SCENARIO_LIMITS.defaultInstallIntentTtlMs;
+    if (!Number.isInteger(ttl) || ttl < 1_000) {
+      throw new Error("intentTtlMs must be an integer >= 1000");
+    }
+    this.intentTtlMs = ttl;
   }
 
   previewInstall(input: {
     readonly ownerId: string;
     readonly format: ImportFormat;
     readonly files: readonly ImportBundleFile[];
+    readonly gitCommit?: string;
   }): InstallIntentPreview {
     const ownerId = input.ownerId.trim();
     if (ownerId.length === 0) {
@@ -288,6 +407,11 @@ export class ScenarioImporter {
     const splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }> = [];
     let droppedMultiAgentTopology = false;
     let droppedChiefOfStaff = false;
+
+    const suppliedGitCommit =
+      typeof input.gitCommit === "string" && GIT_COMMIT_RE.test(input.gitCommit)
+        ? input.gitCommit
+        : null;
 
     const decoded = decodeBundleFiles(input.files, findings);
     const bundleSha256 = decoded
@@ -317,6 +441,7 @@ export class ScenarioImporter {
         },
         existingSlots,
         assignedSlots,
+        suppliedGitCommit,
       };
       builtPack = this.parseByFormat(format, decoded, parseState);
     }
@@ -325,13 +450,27 @@ export class ScenarioImporter {
     const validPack = hasBlockers ? null : builtPack;
     const packSha256 = validPack ? sha256Hex(canonicalJson(validPack)) : null;
 
+    const normalizedFindings = findings.map((f) => ({
+      code: f.code,
+      severity: f.severity,
+      locator: clampText(f.locator, 256) || "bundle",
+    }));
+
     const lossReport: InstallLossReport = {
-      droppedKeys: [...new Set(droppedKeys)].sort(),
+      droppedKeys: [...new Set(droppedKeys.map((k) => clampText(k, 128)).filter(Boolean))]
+        .sort()
+        .slice(0, 512),
       droppedMultiAgentTopology,
-      droppedRooms: [...new Set(droppedRooms)].sort(),
+      droppedRooms: [...new Set(droppedRooms.map((r) => clampText(r, 128)).filter(Boolean))]
+        .sort()
+        .slice(0, 64),
       droppedChiefOfStaff,
-      droppedRequiredApps: [...new Set(droppedRequiredApps)].sort(),
-      splitAgentPreviews,
+      droppedRequiredApps: [
+        ...new Set(droppedRequiredApps.map((a) => clampText(a, 128)).filter(Boolean)),
+      ]
+        .sort()
+        .slice(0, 64),
+      splitAgentPreviews: splitAgentPreviews.slice(0, 32),
     };
 
     const forced = {
@@ -350,14 +489,17 @@ export class ScenarioImporter {
         bundleSha256,
         packSha256,
         hasBlockers,
-        findings,
+        findings: normalizedFindings,
         lossReport,
         forced,
       }),
     );
 
     const intentId = `intent_${previewSha256.slice(0, 24)}`;
-    const stored = this.store.recordInstallIntent({
+    const nowMs = this.clock.nowMs();
+    const expiresAt = nowMs + this.intentTtlMs;
+
+    const validatedPreview = InstallIntentPreviewSchema.parse({
       intentId,
       ownerId,
       format,
@@ -366,10 +508,27 @@ export class ScenarioImporter {
       previewSha256,
       packSha256,
       pack: validPack,
-      lossReport,
-      findings,
       hasBlockers,
-      nowMs: this.clock.nowMs(),
+      findings: normalizedFindings,
+      lossReport,
+      expiresAt,
+      forced,
+    });
+
+    const stored = this.store.recordInstallIntent({
+      intentId: validatedPreview.intentId,
+      ownerId: validatedPreview.ownerId,
+      format: validatedPreview.format,
+      importerVersion: validatedPreview.importerVersion,
+      bundleSha256: validatedPreview.bundleSha256,
+      previewSha256: validatedPreview.previewSha256,
+      packSha256: validatedPreview.packSha256,
+      pack: validatedPreview.pack,
+      lossReport: validatedPreview.lossReport,
+      findings: validatedPreview.findings,
+      hasBlockers: validatedPreview.hasBlockers,
+      expiresAt: validatedPreview.expiresAt,
+      nowMs,
     });
 
     return InstallIntentPreviewSchema.parse({
@@ -384,12 +543,17 @@ export class ScenarioImporter {
       hasBlockers: stored.hasBlockers,
       findings: [...stored.findings],
       lossReport: stored.lossReport,
+      expiresAt: stored.expiresAt,
       forced,
     });
   }
 
   commitInstall(rawInput: CommitInstallRequest): CommitInstallResult {
     const input = CommitInstallRequestSchema.parse(rawInput);
+    const ownerId = input.ownerId.trim();
+    if (ownerId.length === 0) {
+      return { status: "rejected", code: "E_OWNER_MISMATCH" };
+    }
     if (this.estop.isEstopped()) {
       return { status: "rejected", code: "E_ESTOP" };
     }
@@ -399,7 +563,7 @@ export class ScenarioImporter {
       if (!intent) {
         return { status: "rejected", code: "E_INTENT_NOT_FOUND" };
       }
-      if (intent.ownerId !== input.ownerId) {
+      if (intent.ownerId !== ownerId) {
         return { status: "rejected", code: "E_OWNER_MISMATCH" };
       }
       if (intent.previewSha256 !== input.previewSha256) {
@@ -430,11 +594,15 @@ export class ScenarioImporter {
       }
 
       const nowMs = this.clock.nowMs();
+      if (nowMs > intent.expiresAt) {
+        return { status: "rejected", code: "E_INTENT_EXPIRED" };
+      }
+
       if (!hasVitestFault(this, "disableInstallApproval")) {
         const approvalRes = this.approvals.consume({
           approvalId: input.approvalId,
-          ownerId: input.ownerId,
-          botId: intent.pack.packId,
+          ownerId,
+          botId: `install:${intent.intentId}`,
           runId: intent.intentId,
           actionClass: "write_scoped",
           payloadSha256: intent.previewSha256,
@@ -448,7 +616,7 @@ export class ScenarioImporter {
 
       const storedPack = this.store.upsertPack(intent.pack, "imported", nowMs);
       const provisioned = this.provision.provisionFromPack({
-        ownerId: input.ownerId,
+        ownerId,
         packSha256: storedPack.packSha256,
         idempotencyKey: intent.intentId,
         autonomyLevel: 0,
@@ -460,7 +628,7 @@ export class ScenarioImporter {
 
       this.store.markIntentCommitted({
         intentId: intent.intentId,
-        ownerId: input.ownerId,
+        ownerId,
         provisionedBotId: provisioned.botId,
         approvalId: input.approvalId,
         nowMs,
@@ -491,6 +659,7 @@ export class ScenarioImporter {
       readonly markMultiAgent: (hasChief: boolean) => void;
       readonly existingSlots: ReadonlySet<string>;
       readonly assignedSlots: Set<string>;
+      readonly suppliedGitCommit: string | null;
     },
   ): ScenarioPackV1 | null {
     if (format === "native_recipe_v2") {
@@ -546,18 +715,7 @@ export class ScenarioImporter {
       return null;
     }
 
-    const allowedKeys = new Set([
-      "schema",
-      "name",
-      "role",
-      "category",
-      "soulTemplate",
-      "capabilityRequests",
-      "connectorRequirements",
-      "skills",
-      "routines",
-      "deliverableSpecs",
-    ]);
+    const allowedKeys = new Set<string>(IMPORT_KEY_MAPS.native_recipe_v2);
     for (const key of Object.keys(parsed)) {
       if (!allowedKeys.has(key)) {
         ctx.droppedKeys.push(key);
@@ -654,15 +812,25 @@ export class ScenarioImporter {
           ),
           8_192,
         );
+        const rawTitle =
+          typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : `Routine ${i + 1}`;
+        const routineTitle =
+          clampText(
+            sanitizeImportedText(
+              rawTitle,
+              `routines[${i}].name`,
+              this.secretScanner,
+              ctx.findings,
+              true,
+            ),
+            120,
+          ) || `Routine ${i + 1}`;
         routines.push({
           routineId: toSlug(
             typeof obj.name === "string" ? obj.name : `routine-${i + 1}`,
             `routine-${i + 1}`,
           ),
-          title:
-            typeof obj.name === "string" && obj.name.trim()
-              ? obj.name.trim().slice(0, 120)
-              : `Routine ${i + 1}`,
+          title: routineTitle,
           triggerKind:
             obj.triggerKind === "webhook"
               ? "webhook"
@@ -694,20 +862,28 @@ export class ScenarioImporter {
           `skill-${i + 1}`,
         );
         const gitCommit =
-          typeof obj.gitCommit === "string" && /^[0-9a-f]{40}$/.test(obj.gitCommit)
+          typeof obj.gitCommit === "string" && GIT_COMMIT_RE.test(obj.gitCommit)
             ? obj.gitCommit
-            : ZERO_GIT_COMMIT;
+            : null;
+        if (!gitCommit) {
+          pushFinding(
+            ctx.findings,
+            "missing_git_commit_blocked",
+            "blocker",
+            `skills[${i}].gitCommit`,
+          );
+          continue;
+        }
         const treeSha256 =
           typeof obj.treeSha256 === "string" && /^[0-9a-f]{64}$/.test(obj.treeSha256)
             ? obj.treeSha256
-            : sha256Hex(skillId);
+            : null;
+        if (treeSha256 === null) {
+          pushFinding(ctx.findings, "unpinned_skill_ref", "info", `skills[${i}].treeSha256`);
+        }
         const sourceUrl = typeof obj.source === "string" ? obj.source : undefined;
         if (sourceUrl && !isPublicHttpsUrl(sourceUrl)) {
-          ctx.findings.push({
-            code: "unsafe_mcp_url_blocked",
-            severity: "blocker",
-            locator: `skills[${i}].source`,
-          });
+          pushFinding(ctx.findings, "unsafe_mcp_url_blocked", "blocker", `skills[${i}].source`);
           continue;
         }
         skills.push({
@@ -817,64 +993,82 @@ export class ScenarioImporter {
       }
     }
 
-    const knownKeys = new Set([
-      "name",
-      "title",
-      "summary",
-      "description",
-      "setupNote",
-      "agents",
-      "chiefOfStaff",
-      "rooms",
-      "requirements",
-      "requiredApps",
-      "model",
-      "autonomyLevel",
-    ]);
+    const knownKeys = new Set<string>(IMPORT_KEY_MAPS.botmrr_markdown);
     for (const key of Object.keys(frontmatterValues)) {
       if (!knownKeys.has(key)) {
-        ctx.droppedKeys.push(key);
-        ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+        ctx.droppedKeys.push(clampText(key, 128));
+        pushFinding(ctx.findings, "unknown_key_dropped", "removed", key);
       }
     }
 
     if (frontmatterValues.model) {
       ctx.droppedKeys.push("model");
-      ctx.findings.push({ code: "model_binding_dropped", severity: "removed", locator: "model" });
+      pushFinding(ctx.findings, "model_binding_dropped", "removed", "model");
     }
     if (frontmatterValues.autonomyLevel) {
       ctx.droppedKeys.push("autonomyLevel");
-      ctx.findings.push({
-        code: "autonomy_forced_l0",
-        severity: "forced",
-        locator: "autonomyLevel",
-      });
+      pushFinding(ctx.findings, "autonomy_forced_l0", "forced", "autonomyLevel");
     }
 
-    const agentsRaw = Array.isArray(frontmatterValues.agents) ? frontmatterValues.agents : [];
-    const roomsRaw = Array.isArray(frontmatterValues.rooms) ? frontmatterValues.rooms : [];
+    const agentsRaw = Array.isArray(frontmatterValues.agents)
+      ? frontmatterValues.agents
+      : Array.isArray(frontmatterValues.bots)
+        ? frontmatterValues.bots
+        : [];
+    const roomsRaw = Array.isArray(frontmatterValues.rooms)
+      ? frontmatterValues.rooms
+      : Array.isArray(frontmatterValues.groupChats)
+        ? frontmatterValues.groupChats
+        : [];
     const appsRaw = Array.isArray(frontmatterValues.requiredApps)
       ? frontmatterValues.requiredApps
       : Array.isArray(frontmatterValues.requirements)
         ? frontmatterValues.requirements
-        : [];
+        : Array.isArray(frontmatterValues.apps)
+          ? frontmatterValues.apps
+          : [];
     const hasChief = frontmatterValues.chiefOfStaff !== undefined;
 
     if (agentsRaw.length > 0 || roomsRaw.length > 0 || hasChief || appsRaw.length > 0) {
       ctx.markMultiAgent(hasChief);
-      ctx.findings.push({
-        code: "multi_agent_topology_dropped",
-        severity: "info",
-        locator: "frontmatter.topology",
-      });
-      for (const r of roomsRaw) ctx.droppedRooms.push(r);
-      for (const a of appsRaw) ctx.droppedRequiredApps.push(a);
-      for (let i = 0; i < agentsRaw.length; i += 1) {
-        const agentName = agentsRaw[i] ?? `agent-${i + 1}`;
+      pushFinding(ctx.findings, "multi_agent_topology_dropped", "info", "frontmatter.topology");
+      for (const r of roomsRaw) {
+        const cleanRoom = clampText(
+          sanitizeImportedText(r, "frontmatter.rooms", this.secretScanner, ctx.findings, false),
+          128,
+        );
+        if (cleanRoom) ctx.droppedRooms.push(cleanRoom);
+      }
+      for (const a of appsRaw) {
+        const cleanApp = clampText(
+          sanitizeImportedText(
+            a,
+            "frontmatter.requiredApps",
+            this.secretScanner,
+            ctx.findings,
+            false,
+          ),
+          128,
+        );
+        if (cleanApp) ctx.droppedRequiredApps.push(cleanApp);
+      }
+      for (let i = 0; i < agentsRaw.length && ctx.splitAgentPreviews.length < 32; i += 1) {
+        const rawAgent = agentsRaw[i] ?? `agent-${i + 1}`;
+        const cleanAgent =
+          clampText(
+            sanitizeImportedText(
+              rawAgent,
+              `frontmatter.agents[${i}]`,
+              this.secretScanner,
+              ctx.findings,
+              false,
+            ),
+            80,
+          ) || `agent-${i + 1}`;
         ctx.splitAgentPreviews.push({
-          agentSlug: toSlug(agentName, `agent-${i + 1}`),
-          title: agentName.slice(0, 80),
-          summary: `Split preview for BotMRR agent '${agentName}'`,
+          agentSlug: toSlug(cleanAgent, `agent-${i + 1}`),
+          title: cleanAgent,
+          summary: clampText(`Split preview for BotMRR agent '${cleanAgent}'`, 280),
         });
       }
     }
@@ -992,15 +1186,7 @@ export class ScenarioImporter {
       return null;
     }
 
-    const allowedKeys = new Set([
-      "packId",
-      "title",
-      "summary",
-      "instructions",
-      "setupNote",
-      "routines",
-      "connectors",
-    ]);
+    const allowedKeys = new Set<string>(IMPORT_KEY_MAPS.grok_bot_prompt_json_v1);
     for (const key of Object.keys(parsed)) {
       if (!allowedKeys.has(key)) {
         ctx.droppedKeys.push(key);
@@ -1094,15 +1280,25 @@ export class ScenarioImporter {
             locator: `routines[${i}]`,
           });
         }
+        const rawTitle =
+          typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : `Routine ${i + 1}`;
+        const routineTitle =
+          clampText(
+            sanitizeImportedText(
+              rawTitle,
+              `routines[${i}].title`,
+              this.secretScanner,
+              ctx.findings,
+              true,
+            ),
+            120,
+          ) || `Routine ${i + 1}`;
         routines.push({
           routineId: toSlug(
             typeof obj.id === "string" ? obj.id : `routine-${i + 1}`,
             `routine-${i + 1}`,
           ),
-          title:
-            typeof obj.title === "string" && obj.title.trim()
-              ? obj.title.trim().slice(0, 120)
-              : `Routine ${i + 1}`,
+          title: routineTitle,
           triggerKind:
             obj.triggerKind === "watch"
               ? "watch"
@@ -1174,20 +1370,51 @@ export class ScenarioImporter {
       readonly bytes: Buffer;
       readonly sha256: string;
     }>,
-    ctx: { readonly findings: ImportFinding[]; readonly droppedKeys: string[] },
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly suppliedGitCommit: string | null;
+    },
   ): ScenarioPackV1 | null {
     if (files.length > P45_SCENARIO_LIMITS.maxImportSkillFiles) {
-      ctx.findings.push({ code: "oversize_rejected", severity: "blocker", locator: "skill.files" });
+      pushFinding(ctx.findings, "oversize_rejected", "blocker", "skill.files");
       return null;
     }
     const totalBytes = files.reduce((s, f) => s + f.bytes.byteLength, 0);
     if (totalBytes > P45_SCENARIO_LIMITS.maxImportSkillBytes) {
-      ctx.findings.push({ code: "oversize_rejected", severity: "blocker", locator: "skill.bytes" });
+      pushFinding(ctx.findings, "oversize_rejected", "blocker", "skill.bytes");
       return null;
     }
     const skillMdFile = files.find((f) => f.relPath === "SKILL.md");
     if (!skillMdFile) {
-      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "SKILL.md" });
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "SKILL.md");
+      return null;
+    }
+
+    let gitCommit = ctx.suppliedGitCommit;
+    const pinMetaFile = files.find((f) => f.relPath === "skill-pin.json");
+    if (!gitCommit && pinMetaFile) {
+      try {
+        const pinObj = JSON.parse(assertPlainUtf8Text(pinMetaFile.bytes)) as Record<
+          string,
+          unknown
+        >;
+        const candidate =
+          typeof pinObj.gitCommit === "string"
+            ? pinObj.gitCommit
+            : typeof pinObj.resolvedSha === "string"
+              ? pinObj.resolvedSha
+              : "";
+        if (GIT_COMMIT_RE.test(candidate)) {
+          gitCommit = candidate;
+        }
+      } catch {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", "skill-pin.json");
+        return null;
+      }
+    }
+    if (!gitCommit) {
+      pushFinding(ctx.findings, "missing_git_commit_blocked", "blocker", "SKILL.md.gitCommit");
       return null;
     }
 
@@ -1195,30 +1422,23 @@ export class ScenarioImporter {
     try {
       parsedSkill = parseSkillMarkdown(skillMdFile.bytes);
     } catch {
-      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "SKILL.md" });
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "SKILL.md");
       return null;
     }
     if (parsedSkill.strippedHiddenUnicodeCount > 0) {
-      ctx.findings.push({
-        code: "hidden_unicode_removed",
-        severity: "removed",
-        locator: "SKILL.md",
-      });
+      pushFinding(ctx.findings, "hidden_unicode_removed", "removed", "SKILL.md");
     }
     for (const k of parsedSkill.unknownKeys) {
-      ctx.droppedKeys.push(k);
-      ctx.findings.push({
-        code: "unknown_key_dropped",
-        severity: "removed",
-        locator: `SKILL.md.${k}`,
-      });
+      ctx.droppedKeys.push(clampText(k, 128));
+      pushFinding(ctx.findings, "unknown_key_dropped", "removed", `SKILL.md.${k}`);
+    }
+    const metaBlob = `${parsedSkill.metadata.name}\n${parsedSkill.metadata.description}\n${parsedSkill.metadata.triggers.join(" ")}`;
+    if (!this.secretScanner.scan(metaBlob).clean) {
+      pushFinding(ctx.findings, "secret_in_body_blocked", "blocker", "SKILL.md.frontmatter");
+      return null;
     }
     if (!this.secretScanner.scan(parsedSkill.instructionsMd).clean) {
-      ctx.findings.push({
-        code: "secret_in_body_blocked",
-        severity: "blocker",
-        locator: "SKILL.md",
-      });
+      pushFinding(ctx.findings, "secret_in_body_blocked", "blocker", "SKILL.md");
       return null;
     }
 
@@ -1227,11 +1447,7 @@ export class ScenarioImporter {
     );
     for (const entry of manifest) {
       if (entry.inert) {
-        ctx.findings.push({
-          code: "executable_marked_inert",
-          severity: "forced",
-          locator: entry.relPath,
-        });
+        pushFinding(ctx.findings, "executable_marked_inert", "forced", entry.relPath);
       }
     }
 
@@ -1255,7 +1471,7 @@ export class ScenarioImporter {
           name: parsedSkill.metadata.name,
           description: parsedSkill.metadata.description,
           triggers: [...parsedSkill.metadata.triggers],
-          gitCommit: ZERO_GIT_COMMIT,
+          gitCommit,
           treeSha256,
           instructionsBytes: parsedSkill.instructionsBytes,
           files: [...manifest],
@@ -1282,7 +1498,7 @@ export class ScenarioImporter {
 
     const validated = ScenarioPackV1Schema.safeParse(packCandidate);
     if (!validated.success) {
-      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "skill.schema" });
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "skill.schema");
       return null;
     }
     return validated.data;
@@ -1299,6 +1515,7 @@ export class ScenarioImporter {
       readonly droppedKeys: string[];
       readonly existingSlots: ReadonlySet<string>;
       readonly assignedSlots: Set<string>;
+      readonly suppliedGitCommit: string | null;
     },
   ): ScenarioPackV1 | null {
     const manifestFile = files.find((f) => f.relPath === "plugin.json");
@@ -1306,7 +1523,7 @@ export class ScenarioImporter {
       !manifestFile ||
       manifestFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes
     ) {
-      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "plugin.json" });
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "plugin.json");
       return null;
     }
 
@@ -1318,72 +1535,123 @@ export class ScenarioImporter {
       }
       parsed = val as Record<string, unknown>;
     } catch {
-      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "plugin.json" });
+      pushFinding(ctx.findings, "parse_rejected", "blocker", "plugin.json");
       return null;
     }
 
-    const allowedKeys = new Set([
-      "name",
-      "version",
-      "description",
-      "skills",
-      "mcpServers",
-      "guards",
-    ]);
+    const allowedKeys = new Set<string>(IMPORT_KEY_MAPS.agent_plugin_manifest);
     for (const key of Object.keys(parsed)) {
       if (!allowedKeys.has(key)) {
-        ctx.droppedKeys.push(key);
-        ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+        ctx.droppedKeys.push(clampText(key, 128));
+        pushFinding(ctx.findings, "unknown_key_dropped", "removed", key);
       }
     }
 
+    const pluginGitCommit =
+      typeof parsed.gitCommit === "string" && GIT_COMMIT_RE.test(parsed.gitCommit)
+        ? parsed.gitCommit
+        : typeof parsed.resolvedSha === "string" && GIT_COMMIT_RE.test(parsed.resolvedSha)
+          ? parsed.resolvedSha
+          : ctx.suppliedGitCommit;
+
     const connectorSlots: ConnectorSlot[] = [];
-    if (Array.isArray(parsed.mcpServers)) {
-      for (let i = 0; i < parsed.mcpServers.length; i += 1) {
-        const srv = parsed.mcpServers[i];
-        if (typeof srv !== "object" || srv === null) continue;
-        const obj = srv as Record<string, unknown>;
-        const transport = typeof obj.transport === "string" ? obj.transport.toLowerCase() : "";
+    const processMcpEntries = (rawServers: unknown, sourcePrefix: string): void => {
+      if (rawServers === undefined) return;
+      let entries: Array<{
+        readonly key: string;
+        readonly locator: string;
+        readonly value: unknown;
+      }>;
+      if (Array.isArray(rawServers)) {
+        entries = rawServers.map((value, idx) => ({
+          key: `mcp-${idx + 1}`,
+          locator: `${sourcePrefix}[${idx}]`,
+          value,
+        }));
+      } else if (typeof rawServers === "object" && rawServers !== null) {
+        entries = Object.entries(rawServers as Record<string, unknown>).map(([key, value]) => ({
+          key,
+          locator: `${sourcePrefix}.${key}`,
+          value,
+        }));
+      } else {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", sourcePrefix);
+        return;
+      }
+
+      for (const entry of entries) {
+        if (typeof entry.value !== "object" || entry.value === null || Array.isArray(entry.value)) {
+          pushFinding(ctx.findings, "parse_rejected", "blocker", entry.locator);
+          continue;
+        }
+        const obj = entry.value as Record<string, unknown>;
+        const transport =
+          typeof obj.transport === "string"
+            ? obj.transport.toLowerCase()
+            : typeof obj.type === "string"
+              ? obj.type.toLowerCase()
+              : "";
         const hasStdioCmd =
           transport === "stdio" || typeof obj.command === "string" || Array.isArray(obj.args);
         if (hasStdioCmd) {
           if (!hasVitestFault(this, "disableStdioMcpReject")) {
-            ctx.findings.push({
-              code: "stdio_mcp_forbidden",
-              severity: "blocker",
-              locator: `mcpServers[${i}]`,
-            });
+            pushFinding(ctx.findings, "stdio_mcp_forbidden", "blocker", entry.locator);
             continue;
           }
         }
-        const url = typeof obj.url === "string" ? obj.url : "";
+        const url =
+          typeof obj.url === "string"
+            ? obj.url
+            : typeof obj.endpoint === "string"
+              ? obj.endpoint
+              : "";
         if (!url || !isPublicHttpsUrl(url)) {
-          ctx.findings.push({
-            code: "unsafe_mcp_url_blocked",
-            severity: "blocker",
-            locator: `mcpServers[${i}].url`,
-          });
+          pushFinding(ctx.findings, "unsafe_mcp_url_blocked", "blocker", `${entry.locator}.url`);
           continue;
         }
-        const name = typeof obj.id === "string" ? obj.id : `mcp-${i + 1}`;
+        const name = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : entry.key;
         const slot = allocateFreeSlotName(name, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
         const manifestSha =
           typeof obj.toolManifestSha256 === "string" &&
           /^[0-9a-f]{64}$/.test(obj.toolManifestSha256)
             ? obj.toolManifestSha256
-            : sha256Hex(url);
+            : undefined;
+        if (!manifestSha) {
+          pushFinding(
+            ctx.findings,
+            "unpinned_mcp_manifest",
+            "info",
+            `${entry.locator}.toolManifestSha256`,
+          );
+        }
         connectorSlots.push({
           slot,
           connectorKind: `mcp.${toSlug(name, "server")}`,
           access: "read",
           required: false,
           mcpEndpointUrl: url,
-          toolManifestSha256: manifestSha,
+          ...(manifestSha ? { toolManifestSha256: manifestSha } : {}),
         });
+      }
+    };
+
+    processMcpEntries(parsed.mcpServers, "mcpServers");
+    for (const mcpFile of files) {
+      if (mcpFile.relPath !== "mcp.json" && mcpFile.relPath !== ".mcp.json") continue;
+      if (mcpFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes) {
+        pushFinding(ctx.findings, "oversize_rejected", "blocker", mcpFile.relPath);
+        continue;
+      }
+      try {
+        const mcpParsed = JSON.parse(assertPlainUtf8Text(mcpFile.bytes)) as Record<string, unknown>;
+        processMcpEntries(mcpParsed.mcpServers, `${mcpFile.relPath}.mcpServers`);
+      } catch {
+        pushFinding(ctx.findings, "parse_rejected", "blocker", mcpFile.relPath);
       }
     }
 
     const skills: ScenarioSkillPin[] = [];
+    const seenSkillIds = new Set<string>();
     const skillDirs = new Map<
       string,
       Array<{ readonly relPath: string; readonly bytes: Buffer }>
@@ -1404,57 +1672,82 @@ export class ScenarioImporter {
       a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
     )) {
       if (skills.length >= P45_SCENARIO_LIMITS.maxSkillsPerPack) {
-        ctx.findings.push({
-          code: "oversize_rejected",
-          severity: "blocker",
-          locator: `skills/${dirName}`,
-        });
+        pushFinding(ctx.findings, "oversize_rejected", "blocker", `skills/${dirName}`);
         break;
       }
+      const skillId = toSkillId(dirName, `skill-${skills.length + 1}`);
+      if (seenSkillIds.has(skillId)) {
+        pushFinding(ctx.findings, "path_collision_blocked", "blocker", `skills/${dirName}`);
+        continue;
+      }
+      seenSkillIds.add(skillId);
+
+      if (!pluginGitCommit) {
+        pushFinding(
+          ctx.findings,
+          "missing_git_commit_blocked",
+          "blocker",
+          `skills/${dirName}.gitCommit`,
+        );
+        continue;
+      }
+
       const skillMd = skillFiles.find((f) => f.relPath === "SKILL.md");
       if (!skillMd) {
-        ctx.findings.push({
-          code: "parse_rejected",
-          severity: "blocker",
-          locator: `skills/${dirName}/SKILL.md`,
-        });
+        pushFinding(ctx.findings, "parse_rejected", "blocker", `skills/${dirName}/SKILL.md`);
         continue;
       }
       let parsedSkill: ReturnType<typeof parseSkillMarkdown>;
       try {
         parsedSkill = parseSkillMarkdown(skillMd.bytes);
       } catch {
-        ctx.findings.push({
-          code: "parse_rejected",
-          severity: "blocker",
-          locator: `skills/${dirName}/SKILL.md`,
-        });
+        pushFinding(ctx.findings, "parse_rejected", "blocker", `skills/${dirName}/SKILL.md`);
+        continue;
+      }
+      if (parsedSkill.strippedHiddenUnicodeCount > 0) {
+        pushFinding(
+          ctx.findings,
+          "hidden_unicode_removed",
+          "removed",
+          `skills/${dirName}/SKILL.md`,
+        );
+      }
+      const metaBlob = `${parsedSkill.metadata.name}\n${parsedSkill.metadata.description}\n${parsedSkill.metadata.triggers.join(" ")}`;
+      if (!this.secretScanner.scan(metaBlob).clean) {
+        pushFinding(
+          ctx.findings,
+          "secret_in_body_blocked",
+          "blocker",
+          `skills/${dirName}/SKILL.md.frontmatter`,
+        );
         continue;
       }
       if (!this.secretScanner.scan(parsedSkill.instructionsMd).clean) {
-        ctx.findings.push({
-          code: "secret_in_body_blocked",
-          severity: "blocker",
-          locator: `skills/${dirName}/SKILL.md`,
-        });
+        pushFinding(
+          ctx.findings,
+          "secret_in_body_blocked",
+          "blocker",
+          `skills/${dirName}/SKILL.md`,
+        );
         continue;
       }
       const { manifest, treeSha256 } = buildSkillManifestFromBuffers(skillFiles);
       for (const entry of manifest) {
         if (entry.inert) {
-          ctx.findings.push({
-            code: "executable_marked_inert",
-            severity: "forced",
-            locator: `skills/${dirName}/${entry.relPath}`,
-          });
+          pushFinding(
+            ctx.findings,
+            "executable_marked_inert",
+            "forced",
+            `skills/${dirName}/${entry.relPath}`,
+          );
         }
       }
       skills.push({
-        skillId: toSkillId(dirName, `skill-${skills.length + 1}`),
+        skillId,
         name: parsedSkill.metadata.name,
         description: parsedSkill.metadata.description,
         triggers: [...parsedSkill.metadata.triggers],
-        gitCommit: ZERO_GIT_COMMIT,
+        gitCommit: pluginGitCommit,
         treeSha256,
         instructionsBytes: parsedSkill.instructionsBytes,
         files: [...manifest],
@@ -1475,21 +1768,61 @@ export class ScenarioImporter {
           typeof obj.skillId === "string" ? obj.skillId : `plugin-skill-${i + 1}`,
           `plugin-skill-${i + 1}`,
         );
-        if (skills.some((s) => s.skillId === skillId)) continue;
-        const name =
-          typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 64) : skillId;
-        const description =
+        if (seenSkillIds.has(skillId)) continue;
+        seenSkillIds.add(skillId);
+
+        const rawName = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : skillId;
+        const rawDesc =
           typeof obj.description === "string" && obj.description.trim()
-            ? obj.description.trim().slice(0, 240)
+            ? obj.description.trim()
             : `Plugin skill ${skillId}`;
+        const name =
+          truncateUtf8Safe(
+            sanitizeImportedText(
+              rawName,
+              `skills[${i}].name`,
+              this.secretScanner,
+              ctx.findings,
+              true,
+            )
+              .replace(/[\r\n\t]+/g, " ")
+              .trim(),
+            64,
+          ) || skillId;
+        const description =
+          truncateUtf8Safe(
+            sanitizeImportedText(
+              rawDesc,
+              `skills[${i}].description`,
+              this.secretScanner,
+              ctx.findings,
+              true,
+            )
+              .replace(/[\r\n\t]+/g, " ")
+              .trim(),
+            240,
+          ) || `Plugin skill ${skillId}`;
+
+        const gitCommit =
+          typeof obj.gitCommit === "string" && GIT_COMMIT_RE.test(obj.gitCommit)
+            ? obj.gitCommit
+            : pluginGitCommit;
+        if (!gitCommit) {
+          pushFinding(
+            ctx.findings,
+            "missing_git_commit_blocked",
+            "blocker",
+            `skills[${i}].gitCommit`,
+          );
+          continue;
+        }
         const treeSha256 =
           typeof obj.treeSha256 === "string" && /^[0-9a-f]{64}$/.test(obj.treeSha256)
             ? obj.treeSha256
-            : sha256Hex(`${skillId}:${name}`);
-        const gitCommit =
-          typeof obj.gitCommit === "string" && /^[0-9a-f]{40}$/.test(obj.gitCommit)
-            ? obj.gitCommit
-            : ZERO_GIT_COMMIT;
+            : null;
+        if (treeSha256 === null) {
+          pushFinding(ctx.findings, "unpinned_skill_ref", "info", `skills[${i}].treeSha256`);
+        }
         skills.push({
           skillId,
           name,

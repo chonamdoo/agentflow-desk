@@ -40,17 +40,35 @@ export interface ParsedSkillDocument {
   readonly strippedHiddenUnicodeCount: number;
 }
 
-const BIDI_AND_HIDDEN_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
+function isHiddenOrControlCodePoint(cp: number): boolean {
+  if (cp <= 0x08 || cp === 0x0b || cp === 0x0c || (cp >= 0x0e && cp <= 0x1f)) return true;
+  if (cp >= 0x7f && cp <= 0x9f) return true;
+  if (cp === 0x00ad || cp === 0x034f || cp === 0x061c || cp === 0x180e || cp === 0xfeff)
+    return true;
+  if (cp >= 0x200b && cp <= 0x200f) return true;
+  if (cp >= 0x202a && cp <= 0x202e) return true;
+  if (cp >= 0x2060 && cp <= 0x2069) return true;
+  if (cp >= 0xe0000 && cp <= 0xe007f) return true;
+  return false;
+}
 
 export function stripHiddenUnicode(input: string): {
   readonly cleaned: string;
   readonly removedCount: number;
 } {
   let removedCount = 0;
-  const cleaned = input.replace(BIDI_AND_HIDDEN_RE, () => {
-    removedCount += 1;
-    return "";
-  });
+  let cleaned = "";
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    if (isHiddenOrControlCodePoint(cp)) {
+      removedCount += 1;
+    } else {
+      cleaned += input.slice(i, i + step);
+    }
+    i += step;
+  }
   return { cleaned, removedCount };
 }
 
@@ -110,16 +128,64 @@ export function parseSafeFrontmatterYaml(
   const lines = yamlText.split(/\r?\n/);
   const values: Record<string, string | string[]> = {};
   const unknownKeys: string[] = [];
+  const seenTopKeys = new Set<string>();
   let activeListKey: string | null = null;
+  let skippingUnknownNested = false;
+  let blockScalar: {
+    readonly key: string;
+    readonly style: "|" | ">";
+    readonly chomp: "clip" | "strip" | "keep";
+    readonly lines: string[];
+    baseIndent: number | null;
+  } | null = null;
+
+  const flushBlockScalar = () => {
+    if (!blockScalar) return;
+    let joined =
+      blockScalar.style === "|"
+        ? blockScalar.lines.join("\n")
+        : blockScalar.lines.map((l) => l.trim()).join(" ");
+    if (blockScalar.chomp === "strip") {
+      joined = joined.replace(/\n+$/g, "").trimEnd();
+    } else if (blockScalar.chomp === "clip") {
+      joined = joined.replace(/\n+$/g, "");
+    }
+    values[blockScalar.key] = joined;
+    blockScalar = null;
+  };
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (blockScalar) {
+      if (trimmed.length === 0) {
+        blockScalar.lines.push("");
+        continue;
+      }
+      if (indent > 0) {
+        if (blockScalar.baseIndent === null) {
+          blockScalar.baseIndent = indent;
+        }
+        const stripLen = Math.min(indent, blockScalar.baseIndent);
+        blockScalar.lines.push(rawLine.slice(stripLen));
+        continue;
+      }
+      flushBlockScalar();
+    }
+
     if (trimmed.length === 0 || trimmed.startsWith("#")) {
       continue;
     }
+
+    if (skippingUnknownNested && indent > 0) {
+      assertSafeYamlLine(rawLine);
+      continue;
+    }
+    skippingUnknownNested = false;
+
     assertSafeYamlLine(rawLine);
 
-    const indent = rawLine.length - rawLine.trimStart().length;
     if (indent > 4) {
       throw new SkillFrontmatterError(
         "E_FRONTMATTER_UNSAFE_YAML",
@@ -144,6 +210,13 @@ export function parseSafeFrontmatterYaml(
       continue;
     }
 
+    if (indent > 0) {
+      throw new SkillFrontmatterError(
+        "E_FRONTMATTER_UNSAFE_YAML",
+        "Nested YAML mapping keys are forbidden under scalar frontmatter fields",
+      );
+    }
+
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx <= 0) {
       throw new SkillFrontmatterError(
@@ -159,9 +232,26 @@ export function parseSafeFrontmatterYaml(
         `Unsafe frontmatter key '${key}'`,
       );
     }
+    if (seenTopKeys.has(key)) {
+      throw new SkillFrontmatterError(
+        "E_FRONTMATTER_UNSAFE_YAML",
+        `Duplicate frontmatter key '${key}'`,
+      );
+    }
+    seenTopKeys.add(key);
+
     if (allowedKeys && !allowedKeys.has(key)) {
       unknownKeys.push(key);
       activeListKey = null;
+      skippingUnknownNested = rest.length === 0 || /^[|>][+-]?$/.test(rest);
+      continue;
+    }
+
+    if (/^[|>][+-]?$/.test(rest)) {
+      activeListKey = null;
+      const style = rest[0] === ">" ? ">" : "|";
+      const chomp = rest[1] === "-" ? "strip" : rest[1] === "+" ? "keep" : "clip";
+      blockScalar = { key, style, chomp, lines: [], baseIndent: null };
       continue;
     }
 
@@ -187,6 +277,7 @@ export function parseSafeFrontmatterYaml(
     values[key] = stripScalarQuotes(rest);
   }
 
+  flushBlockScalar();
   return { values, unknownKeys };
 }
 
