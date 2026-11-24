@@ -245,13 +245,33 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     log,
     shutdown: ({ stopRunner }) => {
       opts.onShutdownStart?.();
+      const timeoutMs = opts.shutdownTimeoutMs ?? 15_000;
       setTimeout(() => {
+        let settled = false;
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        const finish = (exitCode: number) => {
+          if (settled) return;
+          settled = true;
+          if (deadline) clearTimeout(deadline);
+          opts.onShutdownRequest?.(exitCode);
+        };
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          deadline = setTimeout(() => {
+            log(`server shutdown timed out after ${timeoutMs}ms; forcing exit`);
+            if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
+            finish(1);
+          }, timeoutMs);
+          deadline.unref();
+        }
         void close({ stopRunner })
-          .catch((error: unknown) => {
-            log(`server shutdown failed: ${String(error)}`);
-            return 1;
-          })
-          .then((exitCode) => opts.onShutdownRequest?.(exitCode ?? 0));
+          .then(
+            () => 0,
+            (error: unknown) => {
+              log(`server shutdown failed: ${String(error)}`);
+              return 1;
+            },
+          )
+          .then((exitCode) => finish(exitCode));
       }, 50);
     },
     afGuard,

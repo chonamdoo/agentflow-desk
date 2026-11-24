@@ -9,10 +9,15 @@ import {
   startServer,
 } from "@codeden/server";
 import { serverLog } from "./log";
+import { createShutdownWatchdog, DEFAULT_SHUTDOWN_DEADLINE_MS } from "./shutdown-watchdog";
 import { IpcDesktopUpdater } from "./update-bridge";
 
-/** How long a server whose app went away gets to close before it exits anyway. */
-const ORPHAN_CLOSE_MS = 30_000;
+function shutdownDeadlineMs(): number {
+  const raw = process.env.CODEDEN_SHUTDOWN_DEADLINE_MS;
+  if (!raw) return DEFAULT_SHUTDOWN_DEADLINE_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SHUTDOWN_DEADLINE_MS;
+}
 
 /**
  * Start the server for the desktop app and connect it to the main process: report `ready`,
@@ -20,12 +25,15 @@ const ORPHAN_CLOSE_MS = 30_000;
  * does) or when the main process goes away (the runner keeps running).
  */
 export async function serve(opts: { home?: string; port: number; fake: boolean }): Promise<void> {
-  const send = (message: DesktopServerMessage) => process.send?.(message);
+  const send = (message: DesktopServerMessage) => {
+    if (!process.connected) return;
+    process.send?.(message);
+  };
   const home = resolveHome(opts.home);
   const paths = ensureHome(home);
   const token = ensureInstallToken(paths.token);
   const desktop = new IpcDesktopUpdater(send, CODEDEN_VERSION);
-  let closing = false;
+  let markApiClosing: (() => void) | undefined;
   // An app started from the Dock, the Finder or a desktop launcher has the system's minimal
   // PATH: the checks, the runner and agents look for tools on the user's login-shell PATH.
   await applyLoginShellPath();
@@ -37,8 +45,9 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
     dataDir: home,
     token,
     enableFakeProvider: opts.fake || process.env.CODEDEN_FAKE_PROVIDER === "1",
+    shutdownTimeoutMs: shutdownDeadlineMs(),
     onShutdownStart: () => {
-      closing = true;
+      markApiClosing?.();
     },
     onShutdownRequest: (exitCode) => {
       console.log(`server: shutdown requested through the API (code ${exitCode})`);
@@ -53,38 +62,33 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
     log: serverLog(),
   });
 
-  const close = (stopRunner: boolean) => {
-    if (closing) return;
-    closing = true;
-    // Commands still waiting (an install in progress) end with this process, not with an error.
-    void server.close({ stopRunner }).then(
-      () => process.exit(0),
-      (error: unknown) => {
-        console.error(error);
-        process.exit(1);
-      },
-    );
-  };
+  const watchdog = createShutdownWatchdog({
+    hasIpc: typeof process.send === "function",
+    isConnected: () => process.connected,
+    close: (stopRunner) => server.close({ stopRunner }),
+    exit: (code) => process.exit(code),
+    deadlineMs: shutdownDeadlineMs(),
+    onLog: (message) => console.log(message),
+    onError: (error) => console.error(error),
+  });
+  markApiClosing = () => watchdog.markClosing();
+
   process.on("message", (raw) => {
     const parsed = DesktopHostMessage.safeParse(raw);
     if (!parsed.success) return;
-    if (parsed.data.type === "shutdown") close(parsed.data.stopRunner);
+    if (parsed.data.type === "shutdown") watchdog.requestClose(parsed.data.stopRunner);
     else desktop.handle(parsed.data);
   });
-  // The app quit or crashed without asking: close; the runner keeps the agents going. Nobody
-  // is left to stop this process if closing hangs, so it exits on its own after a while.
   process.on("disconnect", () => {
-    close(false);
-    setTimeout(() => process.exit(0), ORPHAN_CLOSE_MS).unref();
+    watchdog.onDisconnect();
   });
-  // A signal while already closing means the app gave up waiting: exit now.
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
-      console.log(`server: received ${signal}`);
-      if (closing) process.exit(1);
-      close(false);
+      watchdog.onSignal(signal);
     });
   }
+  watchdog.checkInitialConnection();
+  if (watchdog.isClosing) return;
 
   console.log(`AgentFlow Desk ${CODEDEN_VERSION} is running at ${server.url}`);
   // Network access (§15.1) works the same as with \`codeden\`: the server moves only its HTTP

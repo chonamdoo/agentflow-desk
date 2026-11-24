@@ -454,10 +454,10 @@ export class SessionService {
       if (from === "user" || req.whenBusy === "reject" || !isTransientRunnerError(error)) {
         throw error;
       }
-      this.holds.hold(id, true);
+      this.holds.hold(id, true, from);
       return this.enqueue(id, req.input, from, place);
     }
-    this.holds.release(id);
+    this.holds.release(id, from);
     return { status: "sent" };
   }
 
@@ -637,8 +637,8 @@ export class SessionService {
    * turn still running on the runner is no error: the message waits for its end.
    */
   async flushOutbox(id: string): Promise<void> {
-    if (this.holds.isHeld(id) || this.delivering.has(id) || this.retiring.has(id)) return;
-    const next = this.deps.outbox.peek(id);
+    if (this.delivering.has(id) || this.retiring.has(id)) return;
+    const next = this.deps.outbox.list(id).find((m) => !this.holds.isHeld(id, m.from));
     if (!next) return;
     const session = this.deps.repo.get(id);
     if (!FLUSHABLE.has(session.status) || isArchivedRoleSession(session)) return;
@@ -649,8 +649,8 @@ export class SessionService {
       if (!(await this.deps.legacyGuard?.canAutoDeliverQueue(session))) return;
       if (
         this.delivering.has(id) ||
-        this.holds.isHeld(id) ||
-        this.deps.outbox.peek(id)?.id !== next.id
+        this.holds.isHeld(id, next.from) ||
+        this.deps.outbox.get(id, next.id)?.id !== next.id
       )
         return;
       const current = this.deps.repo.get(id);
@@ -659,6 +659,7 @@ export class SessionService {
     this.deps.outbox.remove(next, "sent");
     try {
       await this.sendNow(session, next.input, next.from, !afSession, next.id);
+      this.holds.release(id, next.from);
     } catch (error) {
       if (isTurnRunningError(error)) {
         this.deps.outbox.restore(next);
@@ -667,7 +668,7 @@ export class SessionService {
       }
       const transient =
         isTransientRunnerError(error) || runnerErrorCode(error) === "af_no_live_worker";
-      this.holds.hold(id, transient);
+      this.holds.hold(id, transient, next.from);
       this.deps.outbox.restore(next);
       if (!afSession && !transient && session.status !== "failed") {
         this.deps.launcher.fail(id, `send-${Date.now()}`, error);
