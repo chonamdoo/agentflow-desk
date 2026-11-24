@@ -181,6 +181,7 @@ export function ThreadView({
           sessionId={sessionId}
           focusItemId={focusItemId}
           earlier={history ? undefined : earlier}
+          showTimestamps={session.role === "pm" || session.role === "orchestrator"}
         />
       ) : firstMessage ? (
         <FirstMessage input={firstMessage} status={session.status} />

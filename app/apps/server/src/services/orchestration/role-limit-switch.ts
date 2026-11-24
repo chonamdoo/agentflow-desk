@@ -114,13 +114,14 @@ export class RoleLimitSwitch {
     const fallback = afterLimit(earlier, session.provider, retryAt, now);
     const settings = this.deps.settings.get().providers;
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
+    const disabled = new Set(settings.disabled);
     const to = pickFallback({
       preferred: [
         settings[session.role].provider,
         project && projectDefaultProvider(project),
         settings.agent.provider,
       ],
-      providers: this.deps.runner.providers(),
+      providers: this.deps.runner.providers().filter((p) => !disabled.has(p.id)),
       ready: await this.readyProviders(),
       limited: fallback.limited,
       now,

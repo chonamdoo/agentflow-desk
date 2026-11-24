@@ -8,7 +8,7 @@ import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Switch } from "@/components/ui/switch";
-import { useSetupStatus, useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
@@ -178,38 +178,59 @@ const roles: { role: Role; label: string; help: string }[] = [
 export function ProviderSettings() {
   const { settings, update } = useSettings();
   const providers = useSnapshotData((s) => s.runner.providers, []);
+  const disabledSet = new Set(settings.providers.disabled);
+  const enabledProviders = providers.filter((p) => !disabledSet.has(p.id));
+  const toggleProvider = (providerId: string, enabled: boolean) => {
+    const next = enabled
+      ? settings.providers.disabled.filter((id) => id !== providerId)
+      : settings.providers.disabled.includes(providerId)
+        ? settings.providers.disabled
+        : [...settings.providers.disabled, providerId];
+    update({ providers: { disabled: next } });
+  };
   // The same checks as the setup checklist, so the two screens never disagree.
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   return (
     <>
       <SettingsSection
         title="Installed providers"
-        description="Detected on this machine and reused with their own logins."
+        description="Detected on this machine and reused with their own logins. Disable any provider you don't want offered or auto-selected."
       >
         {providers.map((p) => {
           const availability = providerAvailability(p.id, checks);
+          const disabled = disabledSet.has(p.id);
           return (
             <SettingRow
               key={p.id}
               label={p.displayName}
               help={
-                availability.ready
-                  ? `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
-                  : (availability.detail ?? undefined)
+                disabled
+                  ? "Disabled for new sessions, auto-selection and fallbacks."
+                  : availability.ready
+                    ? `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
+                    : (availability.detail ?? undefined)
               }
             >
-              <div className="flex items-center gap-2">
-                <ProviderMark provider={p.id} className="size-5" />
+              <div className="flex items-center gap-2.5">
+                <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
                 <span
                   className={cn(
                     "rounded-full px-2 py-0.5 text-2xs",
-                    availability.ready
-                      ? "bg-status-done/12 text-status-done"
-                      : "bg-status-waiting/12 text-status-waiting",
+                    disabled
+                      ? "bg-muted text-muted-foreground"
+                      : availability.ready
+                        ? "bg-status-done/12 text-status-done"
+                        : "bg-status-waiting/12 text-status-waiting",
                   )}
                 >
-                  {availability.ready ? "Ready" : availability.reason}
+                  {disabled ? "Disabled" : availability.ready ? "Ready" : availability.reason}
                 </span>
+                <Switch
+                  checked={!disabled}
+                  onCheckedChange={(checked) => toggleProvider(p.id, checked)}
+                  aria-label={`Enable ${p.displayName}`}
+                  data-testid={`provider-toggle-${p.id}`}
+                />
               </div>
             </SettingRow>
           );
@@ -226,7 +247,7 @@ export function ProviderSettings() {
             <SettingRow key={role} label={label} help={help}>
               <div className="rounded-lg border border-border px-1 py-0.5">
                 <ModelPicker
-                  providers={providers}
+                  providers={enabledProviders}
                   align="end"
                   placeholder="Auto"
                   value={
@@ -319,7 +340,7 @@ export function AutonomySettings() {
 
 export function UtilitySettings() {
   const { settings, update } = useSettings();
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const jobs = [
     ["followups", "Follow-up suggestions", "When the agent didn't suggest any itself."],
     ["sessionTitles", "Session titles", "Short titles from the first message."],

@@ -43,6 +43,22 @@ export function until(iso: string, now = Date.now()): string {
   return `${target.toLocaleDateString([], { weekday: "short" })} ${time}`;
 }
 
+export function messageTimestamp(iso: string, now = Date.now()): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const date = new Date(ms);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const today = new Date(now);
+  if (date.toDateString() === today.toDateString()) return time;
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return `Yesterday ${time}`;
+  const dateLabel =
+    date.getFullYear() === today.getFullYear()
+      ? date.toLocaleDateString([], { month: "short", day: "numeric" })
+      : date.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
+  return `${dateLabel}, ${time}`;
+}
+
 /** "850ms", "4.2s", "1m 36s", "1h 4m". */
 export function duration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;

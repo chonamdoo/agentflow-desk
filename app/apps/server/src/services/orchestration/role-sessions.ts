@@ -152,12 +152,26 @@ export class RoleSessions {
    * providers aren't known, or it doesn't have the named provider (yet).
    */
   private moveTarget(session: Session): string | null {
-    const under = this.deps.repo.find(session.id)?.startMeta?.roleProvider;
-    const setting = this.deps.settings.get().providers[session.role].provider;
-    if (under === undefined || under === setting) return null;
+    const providersSettings = this.deps.settings.get().providers;
+    const disabled = new Set(providersSettings.disabled);
     const { runner } = this.deps;
+    if (disabled.has(session.provider)) {
+      if (!runner.isConnected()) return null;
+      const replacement =
+        runner.providers().find((p) => !disabled.has(p.id) && p.capabilities.readOnly !== false)
+          ?.id ?? null;
+      return replacement;
+    }
+    const under = this.deps.repo.find(session.id)?.startMeta?.roleProvider;
+    const setting = providersSettings[session.role].provider;
+    if (under === undefined || under === setting) return null;
     if (!runner.isConnected()) return null;
-    if (setting !== "auto" && !runner.providers().some((p) => p.id === setting)) return null;
+    if (
+      setting !== "auto" &&
+      (disabled.has(setting) || !runner.providers().some((p) => p.id === setting))
+    ) {
+      return null;
+    }
     const project = session.projectId ? this.deps.projects.get(session.projectId) : null;
     const target =
       setting === "auto"
@@ -194,6 +208,7 @@ export class RoleSessions {
     if (this.moveTarget(session) !== null) return MOVED;
     const fallback = this.deps.repo.find(session.id)?.startMeta?.fallback;
     if (!fallback || !this.deps.runner.isConnected()) return null;
+    if (this.deps.settings.get().providers.disabled.includes(fallback.home)) return null;
     if (!limitReset(fallback, this.deps.now?.() ?? Date.now())) return null;
     return { why: "reset", provider: fallback.home };
   }
@@ -418,7 +433,11 @@ export class RoleSessions {
       startedBy: { kind: "user" },
       title: project ? `PM · ${project.name}` : "Orchestrator",
       autonomy: "supervised",
-      ...(plan.provider && this.loaded(plan.provider) && { provider: plan.provider }),
+      ...(plan.provider &&
+        this.loaded(plan.provider) &&
+        !this.deps.settings.get().providers.disabled.includes(plan.provider) && {
+          provider: plan.provider,
+        }),
       ...(afScope ? { afScope } : {}),
     });
     const result = await this.deps.sessions.start(request);

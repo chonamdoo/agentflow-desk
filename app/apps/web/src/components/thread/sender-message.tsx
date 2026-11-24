@@ -2,6 +2,7 @@ import type { MessageSender } from "@codeden/contracts";
 import { Factory, Hexagon, type LucideIcon, Workflow } from "lucide-react";
 import { useMemo, useState } from "react";
 import { badgePill, RoleBadge } from "@/components/orchestration/role-badge";
+import { messageTimestamp } from "@/lib/format";
 import { separateTagLines } from "@/lib/markdown-tags";
 import { usePrefersReducedMotion } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -49,12 +50,21 @@ function SenderBadge({ from }: { from: Sender }) {
  * border and a slow light along it (still under reduced motion). A long one is collapsed after
  * about 12 lines, so the transcript leads with the agent's work.
  */
-export function SenderMessage({ from, text }: { from: Sender; text: string }) {
+export function SenderMessage({
+  from,
+  text,
+  timestamp,
+}: {
+  from: Sender;
+  text: string;
+  timestamp?: string;
+}) {
   const reducedMotion = usePrefersReducedMotion();
   const [expanded, setExpanded] = useState(false);
   const markdown = useMemo(() => separateTagLines(text), [text]);
   const long = text.split("\n").length > COLLAPSE_LINES || text.length > COLLAPSE_CHARS;
   const clipped = long && !expanded;
+  const formatted = timestamp ? messageTimestamp(timestamp) : "";
   return (
     <article
       aria-label={`Message from ${senderName[from]}`}
@@ -65,8 +75,18 @@ export function SenderMessage({ from, text }: { from: Sender; text: string }) {
         !reducedMotion && "animate-border-shimmer",
       )}
     >
-      <header className="mb-1.5 flex">
+      <header className="mb-1.5 flex items-center justify-between gap-2">
         <SenderBadge from={from} />
+        {formatted && timestamp && (
+          <time
+            dateTime={timestamp}
+            title={new Date(timestamp).toLocaleString()}
+            data-testid="message-timestamp"
+            className="text-3xs text-muted-foreground/70 tabular-nums"
+          >
+            {formatted}
+          </time>
+        )}
       </header>
       {text && (
         <div

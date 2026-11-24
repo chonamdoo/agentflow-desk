@@ -80,16 +80,24 @@ export function TimelineRowView({
   row,
   sessionId,
   focusItemId,
+  showTimestamps = false,
 }: {
   row: Row;
   sessionId: string;
   focusItemId?: string;
+  showTimestamps?: boolean;
 }) {
   switch (row.type) {
     case "user":
-      return <UserMessage item={row.item} />;
+      return <UserMessage item={row.item} timestamp={showTimestamps ? row.timestamp : undefined} />;
     case "assistant":
-      return <AssistantMessage item={row.item} streaming={row.streaming} />;
+      return (
+        <AssistantMessage
+          item={row.item}
+          streaming={row.streaming}
+          timestamp={showTimestamps ? row.timestamp : undefined}
+        />
+      );
     case "work":
       return (
         <WorkGroup

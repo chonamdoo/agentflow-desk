@@ -1,7 +1,7 @@
 import { Eye, EyeOff } from "lucide-react";
 import { isHidden } from "@/components/composer/model-picker/hidden";
 import { useHiddenModels } from "@/components/composer/model-picker/use-model-settings";
-import { useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
@@ -10,7 +10,7 @@ import { SettingRow, SettingsSection } from "./settings-ui";
  * model; the picker can also hide models from a row and reveal hidden ones per provider.
  */
 export function ModelVisibilitySettings() {
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const { hidden, toggle } = useHiddenModels();
   if (providers.length === 0) return null;
   return (

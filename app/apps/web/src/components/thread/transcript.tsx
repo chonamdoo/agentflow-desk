@@ -38,6 +38,7 @@ export function Transcript({
   focusItemId,
   footer,
   earlier,
+  showTimestamps = false,
   className,
   contentClassName,
 }: {
@@ -48,6 +49,7 @@ export function Transcript({
   footer?: ReactNode;
   /** The root turns before the loaded ones, loaded on demand. */
   earlier?: EarlierTurns;
+  showTimestamps?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -209,6 +211,7 @@ export function Transcript({
                       row={row}
                       sessionId={sessionId}
                       focusItemId={focused ? focusItemId : undefined}
+                      showTimestamps={showTimestamps}
                     />
                   </div>
                 </div>

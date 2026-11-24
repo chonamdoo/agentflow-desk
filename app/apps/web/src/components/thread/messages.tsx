@@ -5,6 +5,7 @@ import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
 import { attachmentGallery } from "@/lib/attachments";
 import { copyWithFeedback } from "@/lib/copy";
+import { messageTimestamp } from "@/lib/format";
 import { foldDigest } from "@/lib/orchestration";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
@@ -87,25 +88,46 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
  * a session's opening brief included, becomes a Markdown card headed by its sender. The user's
  * own text stays plain, exactly as typed.
  */
-export function UserMessage({ item }: { item: ItemOf<"user_message"> }) {
+export function UserMessage({
+  item,
+  timestamp,
+}: {
+  item: ItemOf<"user_message">;
+  timestamp?: string;
+}) {
   const { attachments, from: recorded } = item.input;
   const folded = useMemo(() => foldDigest(item.input.text), [item.input.text]);
   const sender = useMemo(() => splitSender(folded.text, recorded), [folded.text, recorded]);
-  if (folded.wake && attachments.length === 0) return <WakeLine folded={folded} />;
+  if (folded.wake && attachments.length === 0) {
+    return <WakeLine folded={folded} timestamp={timestamp} />;
+  }
   const from = sender.from === "user" ? null : sender.from;
   const text = folded.text;
+  const formatted = timestamp ? messageTimestamp(timestamp) : "";
   return (
     <div className="group flex flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
       {attachments.length > 0 && <Attachments id={item.id} attachments={attachments} />}
       {from ? (
-        <SenderMessage from={from} text={sender.text} />
+        <SenderMessage from={from} text={sender.text} timestamp={timestamp} />
       ) : (
-        text && (
-          <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap text-foreground">
-            {text}
-          </div>
-        )
+        <>
+          {text && (
+            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap text-foreground">
+              {text}
+            </div>
+          )}
+          {formatted && timestamp && (
+            <time
+              dateTime={timestamp}
+              title={new Date(timestamp).toLocaleString()}
+              data-testid="message-timestamp"
+              className="px-1 text-3xs text-muted-foreground/70 tabular-nums"
+            >
+              {formatted}
+            </time>
+          )}
+        </>
       )}
     </div>
   );
@@ -115,21 +137,38 @@ export function UserMessage({ item }: { item: ItemOf<"user_message"> }) {
 export function AssistantMessage({
   item,
   streaming,
+  timestamp,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
+  timestamp?: string;
 }) {
+  const formatted = timestamp ? messageTimestamp(timestamp) : "";
   return (
     <div className="group relative">
       <Markdown streaming={streaming}>{item.text}</Markdown>
-      {!streaming && item.text && (
-        <button
-          type="button"
-          className="absolute -bottom-5 left-0 flex items-center gap-1 text-3xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100"
-          onClick={() => void copyWithFeedback(item.text, "Copied message")}
-        >
-          <Copy className="size-3" /> Copy
-        </button>
+      {!streaming && (item.text || (formatted && timestamp)) && (
+        <div className="absolute -bottom-5 left-0 flex items-center gap-2.5 text-3xs text-muted-foreground">
+          {formatted && timestamp && (
+            <time
+              dateTime={timestamp}
+              title={new Date(timestamp).toLocaleString()}
+              data-testid="message-timestamp"
+              className="text-muted-foreground/70 tabular-nums"
+            >
+              {formatted}
+            </time>
+          )}
+          {item.text && (
+            <button
+              type="button"
+              className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100"
+              onClick={() => void copyWithFeedback(item.text, "Copied message")}
+            >
+              <Copy className="size-3" /> Copy
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

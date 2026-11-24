@@ -9,7 +9,7 @@ import {
 import { useCustomModels } from "@/components/composer/model-picker/use-model-settings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 function ProviderCustomModels({
@@ -106,7 +106,7 @@ function ProviderCustomModels({
  * them, marked Custom, after the listed models; the id is sent to the provider unchanged.
  */
 export function CustomModelSettings() {
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const { custom, set } = useCustomModels();
   if (providers.length === 0) return null;
   return (

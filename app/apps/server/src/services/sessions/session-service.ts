@@ -325,6 +325,7 @@ export class SessionService {
    */
   async handoff(id: string, req: HandoffSessionRequest): Promise<HandoffSessionResponse> {
     const { repo, projects, utility } = this.deps;
+    this.assertProviderEnabled(req.provider);
     await this.sourceProjectChecked(id);
     const plan = await planHandoff({ repo, projects, runner: this.runnerOf(id), utility }, id, req);
     repo.create(plan.session, plan.meta);
@@ -340,6 +341,7 @@ export class SessionService {
    */
   async review(id: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse> {
     const { repo, projects } = this.deps;
+    this.assertProviderEnabled(req.provider);
     await this.sourceProjectChecked(id);
     const plan = await planReview({ repo, projects, runner: this.runnerOf(id) }, id, req);
     repo.create(plan.session, plan.meta);
@@ -871,10 +873,25 @@ export class SessionService {
     return runner.providers().find((p) => p.id === id);
   }
 
+  private disabledProviders(): readonly string[] {
+    return this.deps.settings?.get()?.providers?.disabled ?? [];
+  }
+
+  private assertProviderEnabled(providerId: string): void {
+    if (this.disabledProviders().includes(providerId)) {
+      throw badRequest(
+        `Provider ${providerId} is disabled in Settings → Providers.`,
+        "provider_disabled",
+      );
+    }
+  }
+
   private resolveProvider(req: StartSessionRequest, projectDefault: string | null): string {
     const available = this.deps.runner.providers().map((p) => p.id);
     const connected = this.deps.runner.isConnected();
+    const disabled = new Set(this.disabledProviders());
     if (req.provider && req.provider !== "auto") {
+      this.assertProviderEnabled(req.provider);
       if (connected && !available.includes(req.provider)) {
         throw badRequest(
           `Provider ${req.provider} is not available. Loaded providers: ${available.join(", ") || "none"}`,
@@ -885,7 +902,25 @@ export class SessionService {
     }
     const configured = this.configuredProvider(req.role, projectDefault);
     if (configured) return configured;
-    return autoOrder(available)[0] ?? "claude";
+    const enabled = available.filter((id) => !disabled.has(id));
+    if (connected && available.length > 0 && enabled.length === 0) {
+      throw badRequest(
+        "All providers are disabled. Enable at least one in Settings → Providers.",
+        "provider_disabled",
+      );
+    }
+    const fallback = autoOrder(enabled)[0];
+    if (fallback) return fallback;
+    const offlineFallback = autoOrder(
+      ["claude", "codex", "opencode", "cursor", "gemini"].filter((id) => !disabled.has(id)),
+    )[0];
+    if (!offlineFallback) {
+      throw badRequest(
+        "All providers are disabled. Enable at least one in Settings → Providers.",
+        "provider_disabled",
+      );
+    }
+    return offlineFallback;
   }
 
   /**
@@ -896,9 +931,13 @@ export class SessionService {
   configuredProvider(role: Session["role"], projectDefault: string | null): string | null {
     const available = this.deps.runner.providers().map((p) => p.id);
     const connected = this.deps.runner.isConnected();
-    const roleDefault = this.deps.settings.get().providers[role].provider;
+    const { disabled: disabledList, [role]: roleConfig } = this.deps.settings.get().providers;
+    const disabled = new Set(disabledList);
+    const roleDefault = roleConfig.provider;
     for (const choice of [projectDefault, roleDefault === "auto" ? null : roleDefault]) {
-      if (choice && (!connected || available.includes(choice))) return choice;
+      if (choice && !disabled.has(choice) && (!connected || available.includes(choice))) {
+        return choice;
+      }
     }
     return null;
   }

@@ -29,7 +29,13 @@ import {
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
-import { useRecheckSetup, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import {
+  useEnabledProviders,
+  useRecheckSetup,
+  useSession,
+  useSetupStatus,
+  useSnapshotData,
+} from "@/lib/queries";
 import { useReviewBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { initialHandoffChoice } from "./handoff-dialog";
@@ -126,7 +132,7 @@ function ReviewForm({
   asked: string | null;
   onDone: () => void;
 }) {
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   // Until the user picks, the default follows the setup checks as they arrive.
   const [picked, setPicked] = useState<ModelChoice | null>(null);

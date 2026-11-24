@@ -1,5 +1,6 @@
 import { AlarmClock, ChevronRight, Gauge } from "lucide-react";
 import { useState } from "react";
+import { messageTimestamp } from "@/lib/format";
 import type { FoldedMessage } from "@/lib/orchestration";
 import { cn } from "@/lib/utils";
 
@@ -39,11 +40,25 @@ export function DigestDisclosure({ folded }: { folded: FoldedMessage }) {
 }
 
 /** An automatic wake-up turn: a quiet divider instead of a user bubble. */
-export function WakeLine({ folded }: { folded: FoldedMessage }) {
+export function WakeLine({ folded, timestamp }: { folded: FoldedMessage; timestamp?: string }) {
+  const formatted = timestamp ? messageTimestamp(timestamp) : "";
   return (
     <div className="flex flex-col items-center gap-1.5" data-testid="wake-line">
       <span className="inline-flex items-center gap-1.5 text-3xs text-muted-foreground">
         <AlarmClock className="size-3" /> Woken by new updates
+        {formatted && timestamp && (
+          <>
+            <span>·</span>
+            <time
+              dateTime={timestamp}
+              title={new Date(timestamp).toLocaleString()}
+              data-testid="message-timestamp"
+              className="tabular-nums opacity-80"
+            >
+              {formatted}
+            </time>
+          </>
+        )}
       </span>
       <DigestDisclosure folded={folded} />
     </div>
