@@ -38,7 +38,36 @@ const CLAUDE_ISOLATION: [&str; 7] = [
     "json",
 ];
 
-const CODEX_ISOLATION: [&str; 10] = [
+pub const CODEX_TELEMETRY_OFF: [&str; 6] = [
+    "-c",
+    "analytics.enabled=false",
+    "-c",
+    "otel.metrics_exporter=\"none\"",
+    "-c",
+    "feedback.enabled=false",
+];
+
+pub const CODEX_TELEMETRY_ENV: [(&str, &str); 2] =
+    [("DO_NOT_TRACK", "1"), ("CODEX_DISABLE_TELEMETRY", "1")];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexSandbox {
+    ReadOnly,
+    WorkspaceWrite,
+    OuterLandlock,
+}
+
+impl CodexSandbox {
+    pub fn flag_pair(self) -> (&'static str, &'static str) {
+        match self {
+            CodexSandbox::ReadOnly => ("-s", "read-only"),
+            CodexSandbox::WorkspaceWrite => ("-s", "workspace-write"),
+            CodexSandbox::OuterLandlock => ("--sandbox", "danger-full-access"),
+        }
+    }
+}
+
+const CODEX_BASE_ISOLATION: [&str; 8] = [
     "exec",
     // The checkout is a metadata-free extraction (no `.git`): without this
     // codex refuses to run in it (PR 12 GitHub review P1).
@@ -49,14 +78,6 @@ const CODEX_ISOLATION: [&str; 10] = [
     "project_doc_max_bytes=0",
     "-c",
     "skills.include_instructions=false",
-    // Codex's own sandbox (bubblewrap, a user namespace) cannot start inside
-    // the Landlock reviewer profile (`uid map: Permission denied`, 2026-10-29
-    // smoke), so Codex runs unsandboxed *inside* that profile: the outer
-    // Landlock (`/` read, scratch and provider home write — the Claude
-    // reviewer's boundary) is the enforced one, and no reviewer launches
-    // without it (§21, user decision 2026-10-29).
-    "--sandbox",
-    "danger-full-access",
 ];
 
 /// The G-P20 sentence: what the isolation does and does not switch off.
@@ -121,12 +142,13 @@ pub fn delivery(provider: &str) -> (&'static str, &'static str, &'static str, &'
     }
 }
 
-/// The argv after the program for one reviewer: the isolation flags, the
-/// declared identity and the prompt layers — Claude takes the `prefix` file
-/// as its system layer and the request naming the `suffix` file as the user
-/// message; Codex (no system-file flag) gets the request naming both
-/// ([`delivery`] records which layer is carried and which is only offered).
-pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<String> {
+pub fn argv_for_codex_sandbox(
+    r: &Reviewer,
+    sandbox: CodexSandbox,
+    checkout: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Vec<String> {
     let own = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     let ask = format!(
         "Review the commit described in {suffix} following the instructions in {prefix}. Both files are complete; read them first."
@@ -148,7 +170,10 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
             out
         }
         "codex" => {
-            let mut out = own(&CODEX_ISOLATION);
+            let (sb_flag, sb_val) = sandbox.flag_pair();
+            let mut out = own(&CODEX_BASE_ISOLATION);
+            out.extend(own(&CODEX_TELEMETRY_OFF));
+            out.extend([sb_flag.to_owned(), sb_val.to_owned()]);
             out.extend(["--cd".to_owned(), checkout.to_owned()]);
             if let Some(m) = &r.model {
                 out.extend(["--model".to_owned(), m.clone()]);
@@ -161,6 +186,182 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
         }
         _ => Vec::new(),
     }
+}
+
+/// The argv after the program for one reviewer: the isolation flags, the
+/// declared identity and the prompt layers — Claude takes the `prefix` file
+/// as its system layer and the request naming the `suffix` file as the user
+/// message; Codex (no system-file flag) gets the request naming both
+/// ([`delivery`] records which layer is carried and which is only offered).
+pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<String> {
+    argv_for_codex_sandbox(r, CodexSandbox::OuterLandlock, checkout, prefix, suffix)
+}
+
+pub fn codex_reviewer_readonly_argv(
+    r: &Reviewer,
+    checkout: &str,
+    prefix: &str,
+    suffix: &str,
+    exec_args: &[String],
+) -> Vec<String> {
+    argv_for_codex_sandbox_with_exec_args(
+        r,
+        CodexSandbox::ReadOnly,
+        checkout,
+        prefix,
+        suffix,
+        exec_args,
+    )
+}
+
+pub fn codex_resume_argv(
+    r: &Reviewer,
+    sandbox: CodexSandbox,
+    session_id: &str,
+    checkout: &str,
+    prompt: &str,
+    exec_args: &[String],
+) -> Vec<String> {
+    if r.provider != "codex" || session_id.trim().is_empty() || session_id.starts_with('-') {
+        return Vec::new();
+    }
+    let allowed = parse_reviewer_exec_args("codex", exec_args);
+    let (sb_flag, sb_val) = sandbox.flag_pair();
+    let mut out: Vec<String> = vec![
+        "exec".to_owned(),
+        "resume".to_owned(),
+        "--skip-git-repo-check".to_owned(),
+        "--ignore-user-config".to_owned(),
+        "-c".to_owned(),
+        "project_doc_max_bytes=0".to_owned(),
+        "-c".to_owned(),
+        "skills.include_instructions=false".to_owned(),
+    ];
+    out.extend(CODEX_TELEMETRY_OFF.iter().map(|s| (*s).to_owned()));
+    out.extend([
+        sb_flag.to_owned(),
+        sb_val.to_owned(),
+        "--cd".to_owned(),
+        checkout.to_owned(),
+    ]);
+    if let Some(m) = allowed.model {
+        out.extend(m);
+    } else if let Some(m) = &r.model {
+        out.extend(["--model".to_owned(), m.clone()]);
+    }
+    if let Some(e) = allowed.effort {
+        out.extend(e);
+    } else if let Some(e) = &r.effort {
+        out.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{e}\"")]);
+    }
+    out.push(session_id.to_owned());
+    out.push(prompt.to_owned());
+    out
+}
+
+pub fn validate_codex_exec_argv(argv: &[String]) -> Result<(), String> {
+    if argv.first().map(String::as_str) != Some("exec") {
+        return Err("codex argv must start with `exec`".to_owned());
+    }
+    let mut has_sandbox = false;
+    let mut has_default_permissions = false;
+    let mut has_analytics_off = false;
+    let mut has_otel_off = false;
+    let mut has_feedback_off = false;
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        let flag = arg.split('=').next().unwrap_or(arg);
+        if FORBIDDEN_FLAGS.contains(&flag) || FORBIDDEN_FLAGS.contains(&arg) {
+            return Err(format!("forbidden codex flag: {arg}"));
+        }
+        if flag == "-a" || flag == "--ask-for-approval" {
+            return Err(format!("unsupported codex exec flag: {arg}"));
+        }
+        if flag == "-p" || flag == "--profile" {
+            return Err(format!("conflicting codex profile flag: {arg}"));
+        }
+        if arg == "-s" || arg == "--sandbox" {
+            let Some(val) = argv.get(i + 1) else {
+                return Err("missing value for codex sandbox flag".to_owned());
+            };
+            if !matches!(
+                val.as_str(),
+                "read-only" | "workspace-write" | "danger-full-access"
+            ) {
+                return Err(format!("unsupported codex sandbox value: {val}"));
+            }
+            has_sandbox = true;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg
+            .strip_prefix("--sandbox=")
+            .or_else(|| arg.strip_prefix("-s="))
+            .or_else(|| (arg.len() > 2).then(|| arg.strip_prefix("-s")).flatten())
+        {
+            if !matches!(val, "read-only" | "workspace-write" | "danger-full-access") {
+                return Err(format!("unsupported codex sandbox value: {val}"));
+            }
+            has_sandbox = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-c" || arg == "--config" || arg.starts_with("--config=") {
+            let kv = if let Some(rest) = arg.strip_prefix("--config=") {
+                rest
+            } else {
+                let Some(next) = argv.get(i + 1) else {
+                    return Err("missing value for codex config flag".to_owned());
+                };
+                i += 1;
+                next.as_str()
+            };
+            let trimmed = kv.trim();
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let k = key.trim();
+                let v = val.trim().trim_matches('"').trim_matches('\'');
+                if k == "profile" {
+                    return Err("deprecated codex config key `profile=` is rejected".to_owned());
+                }
+                if k == "approval_policy" && v == "untrusted" {
+                    return Err(
+                        "deprecated codex config `approval_policy=\"untrusted\"` is rejected"
+                            .to_owned(),
+                    );
+                }
+                if k == "default_permissions" {
+                    has_default_permissions = true;
+                }
+                if k == "analytics.enabled" && v == "false" {
+                    has_analytics_off = true;
+                }
+                if k == "otel.metrics_exporter" && v == "none" {
+                    has_otel_off = true;
+                }
+                if k == "feedback.enabled" && v == "false" {
+                    has_feedback_off = true;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !has_sandbox {
+        return Err("codex exec/resume argv must pass an explicit sandbox flag".to_owned());
+    }
+    if has_sandbox && has_default_permissions {
+        return Err(
+            "codex exec argv must not combine -s/--sandbox with default_permissions".to_owned(),
+        );
+    }
+    if !(has_analytics_off && has_otel_off && has_feedback_off) {
+        return Err(
+            "codex exec argv must disable analytics, otel metrics, and feedback".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 struct AllowedReviewerArgs {
@@ -288,8 +489,9 @@ pub fn filter_reviewer_exec_args(provider: &str, exec_args: &[String]) -> Vec<St
     out
 }
 
-pub fn argv_with_exec_args(
+pub fn argv_for_codex_sandbox_with_exec_args(
     r: &Reviewer,
+    sandbox: CodexSandbox,
     checkout: &str,
     prefix: &str,
     suffix: &str,
@@ -309,7 +511,7 @@ pub fn argv_with_exec_args(
             r.effort.clone()
         },
     };
-    let mut out = argv(&effective, checkout, prefix, suffix);
+    let mut out = argv_for_codex_sandbox(&effective, sandbox, checkout, prefix, suffix);
     if out.is_empty() {
         return out;
     }
@@ -332,6 +534,23 @@ pub fn argv_with_exec_args(
     };
     out.splice(insert_at..insert_at, filtered);
     out
+}
+
+pub fn argv_with_exec_args(
+    r: &Reviewer,
+    checkout: &str,
+    prefix: &str,
+    suffix: &str,
+    exec_args: &[String],
+) -> Vec<String> {
+    argv_for_codex_sandbox_with_exec_args(
+        r,
+        CodexSandbox::OuterLandlock,
+        checkout,
+        prefix,
+        suffix,
+        exec_args,
+    )
 }
 
 /// The env keys a provider authenticates from inside the reviewer's
@@ -971,5 +1190,88 @@ mod tests {
             ]
         );
         assert!(filter_reviewer_exec_args("other", &["--model".into(), "x".into()]).is_empty());
+    }
+
+    #[test]
+    fn codex_compat_enforces_telemetry_off_readonly_and_explicit_resume_sandbox() {
+        let reviewer = Reviewer {
+            provider: "codex".to_owned(),
+            model: Some("gpt-5.3-codex".to_owned()),
+            effort: Some("high".to_owned()),
+        };
+        let outer = argv(&reviewer, "/c", "/p", "/s");
+        assert!(validate_codex_exec_argv(&outer).is_ok(), "{outer:?}");
+
+        let ro = codex_reviewer_readonly_argv(&reviewer, "/c", "/p", "/s", &[]);
+        assert!(validate_codex_exec_argv(&ro).is_ok(), "{ro:?}");
+        let ro_idx = ro.iter().position(|a| a == "-s").expect("-s");
+        assert_eq!(ro[ro_idx + 1], "read-only");
+        assert!(!ro.iter().any(|a| a == "-a" || a == "--ask-for-approval"));
+        assert!(!ro.iter().any(|a| a.starts_with("profile=")));
+        assert!(!ro.iter().any(|a| a.contains("approval_policy")));
+
+        let resumed = codex_resume_argv(
+            &reviewer,
+            CodexSandbox::ReadOnly,
+            "thread-123",
+            "/c",
+            "continue review",
+            &[],
+        );
+        assert_eq!(resumed[0], "exec");
+        assert_eq!(resumed[1], "resume");
+        assert!(validate_codex_exec_argv(&resumed).is_ok(), "{resumed:?}");
+        let r_sb = resumed.iter().position(|a| a == "-s").expect("-s");
+        assert_eq!(resumed[r_sb + 1], "read-only");
+        assert_eq!(resumed[resumed.len() - 2], "thread-123");
+        assert_eq!(resumed[resumed.len() - 1], "continue review");
+
+        assert!(
+            codex_resume_argv(
+                &reviewer,
+                CodexSandbox::ReadOnly,
+                "--bad",
+                "/c",
+                "prompt",
+                &[],
+            )
+            .is_empty()
+        );
+
+        let mut bad_a = ro.clone();
+        bad_a.insert(1, "-a".to_owned());
+        assert!(validate_codex_exec_argv(&bad_a).is_err());
+
+        let mut bad_profile = ro.clone();
+        bad_profile.splice(1..1, ["-c".to_owned(), "profile=\"foo\"".to_owned()]);
+        assert!(validate_codex_exec_argv(&bad_profile).is_err());
+
+        let mut bad_untrusted = ro.clone();
+        bad_untrusted.splice(
+            1..1,
+            ["-c".to_owned(), "approval_policy=\"untrusted\"".to_owned()],
+        );
+        assert!(validate_codex_exec_argv(&bad_untrusted).is_err());
+
+        let mut bad_default_perm = ro.clone();
+        bad_default_perm.splice(
+            1..1,
+            ["-c".to_owned(), "default_permissions=\"strict\"".to_owned()],
+        );
+        assert!(validate_codex_exec_argv(&bad_default_perm).is_err());
+
+        let no_sandbox: Vec<String> = resumed
+            .iter()
+            .filter(|a| a.as_str() != "-s" && a.as_str() != "read-only")
+            .cloned()
+            .collect();
+        assert!(validate_codex_exec_argv(&no_sandbox).is_err());
+
+        let no_telemetry: Vec<String> = ro
+            .iter()
+            .filter(|a| a.as_str() != "analytics.enabled=false")
+            .cloned()
+            .collect();
+        assert!(validate_codex_exec_argv(&no_telemetry).is_err());
     }
 }
