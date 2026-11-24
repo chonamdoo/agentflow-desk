@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -390,6 +390,21 @@ describe("lint-electron-boundaries static AST analyzer", () => {
     expect(diffJson.ok).toBe(false);
     expect(diffJson.scannedFiles).toBe(2);
     expect(diffJson.violations.map((v) => ({ file: v.file, ruleId: v.ruleId }))).toEqual([
+      { file: "apps/web/src/tracked.ts", ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN },
+      {
+        file: "apps/web/src/untracked-new.ts",
+        ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON,
+      },
+    ]);
+
+    const symlinkAppDir = join(repo, "app-link");
+    symlinkSync(appDir, symlinkAppDir);
+    const symlinkDiffRes = runCli(["--root", symlinkAppDir, "--diff", "HEAD", "--json"]);
+    expect(symlinkDiffRes.status).toBe(1);
+    const symlinkDiffJson = JSON.parse(symlinkDiffRes.stdout);
+    expect(symlinkDiffJson.ok).toBe(false);
+    expect(symlinkDiffJson.scannedFiles).toBe(2);
+    expect(symlinkDiffJson.violations.map((v) => ({ file: v.file, ruleId: v.ruleId }))).toEqual([
       { file: "apps/web/src/tracked.ts", ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN },
       {
         file: "apps/web/src/untracked-new.ts",

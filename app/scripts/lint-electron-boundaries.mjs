@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { builtinModules, createRequire } from "node:module";
 import { extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -961,11 +961,13 @@ function collectDiffFiles(rootDir, baseRef) {
   if (/[\0\r\n]/.test(baseRef)) {
     throw new Error("Invalid control character in --diff base ref");
   }
-  const gitTopLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-    cwd: rootDir,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).replace(/[\r\n]+$/, "");
+  const gitTopLevel = realpathSync(
+    execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).replace(/[\r\n]+$/, ""),
+  );
   const diffOut = execFileSync(
     "git",
     ["diff", "--name-only", "-z", "--no-relative", "--diff-filter=ACMR", baseRef, "--", "."],
@@ -1007,10 +1009,11 @@ function collectDiffFiles(rootDir, baseRef) {
 }
 
 export function scanElectronBoundaries(options = {}) {
-  const rootDir = resolve(options.rootDir ?? fileURLToPath(new URL("..", import.meta.url)));
-  if (!statSync(rootDir).isDirectory()) {
-    throw new Error(`lint-electron-boundaries: target is not a directory: ${rootDir}`);
+  const rawRoot = resolve(options.rootDir ?? fileURLToPath(new URL("..", import.meta.url)));
+  if (!statSync(rawRoot).isDirectory()) {
+    throw new Error(`lint-electron-boundaries: target is not a directory: ${rawRoot}`);
   }
+  const rootDir = realpathSync(rawRoot);
   const allowlist = options.mainSyncIoAllowlist ?? DEFAULT_MAIN_SYNC_IO_ALLOWLIST;
   const files = [];
   if (options.diffBase) {
