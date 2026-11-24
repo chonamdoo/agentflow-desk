@@ -1,4 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   ArchiveSessionResponse,
@@ -479,6 +490,49 @@ describe("everyday / non-dev ideation studio", () => {
       if (redactedNote.target === "note") {
         expect(redactedNote.markdown).toContain("[redacted]");
         expect(redactedNote.markdown).not.toContain("d".repeat(64));
+      }
+
+      if (process.platform !== "win32") {
+        mkdirSync(notesDir, { recursive: true });
+        const outsideHardlink = join(h.home, "outside-hardlink-target.txt");
+        writeFileSync(outsideHardlink, "OUTSIDE_UNMODIFIED\n", "utf8");
+        chmodSync(outsideHardlink, 0o644);
+        const outsideStatBefore = statSync(outsideHardlink);
+        const hardlinkedNote = join(notesDir, "hardlinked-note.md");
+        linkSync(outsideHardlink, hardlinkedNote);
+
+        const hardlinkRes = await h.api("POST", `/sessions/${id}/promote`, {
+          target: "note",
+          filename: "hardlinked-note.md",
+          title: "Atomic Replace Hardlink Check",
+        });
+        expect(hardlinkRes.status).toBe(200);
+        const promotedHardlink = PromoteSessionResponse.parse(hardlinkRes.body);
+        expect(promotedHardlink.target).toBe("note");
+        expect(readFileSync(outsideHardlink, "utf8")).toBe("OUTSIDE_UNMODIFIED\n");
+        expect(statSync(outsideHardlink).mode & 0o777).toBe(0o644);
+        expect(statSync(hardlinkedNote).ino).not.toBe(outsideStatBefore.ino);
+        expect(statSync(hardlinkedNote).mode & 0o777).toBe(0o600);
+        expect(readFileSync(hardlinkedNote, "utf8")).toContain("Atomic Replace Hardlink Check");
+        expect(readdirSync(notesDir).filter((name) => name.startsWith(".promote-"))).toEqual([]);
+
+        const wsDir = everydayWorkspaceDir(h.server.services.paths.home);
+        const outsideWs = join(h.home, "outside-ws-target");
+        mkdirSync(outsideWs, { recursive: true });
+        chmodSync(outsideWs, 0o755);
+        rmSync(wsDir, { recursive: true, force: true });
+        symlinkSync(outsideWs, wsDir);
+        try {
+          const wsSymlinkRes = await h.api("POST", `/sessions/${id}/promote`, {
+            target: "note",
+            filename: "escaped-via-ws.md",
+          });
+          expect(wsSymlinkRes.status).toBe(400);
+          expect(existsSync(join(outsideWs, "notes", "escaped-via-ws.md"))).toBe(false);
+          expect(statSync(outsideWs).mode & 0o777).toBe(0o755);
+        } finally {
+          rmSync(wsDir, { force: true });
+        }
       }
     } finally {
       blockGit = false;

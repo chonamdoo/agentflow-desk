@@ -131,9 +131,15 @@ export class TailscaleServeCollisionError extends TailscaleCliError {
 }
 
 export class TailscaleProbeMismatchError extends TailscaleCliError {
-  constructor(message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.") {
+  readonly cleanupIncomplete: boolean;
+
+  constructor(
+    message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.",
+    cleanupIncomplete = false,
+  ) {
     super("tailscale_probe_mismatch", message, "unknown");
     this.name = "TailscaleProbeMismatchError";
+    this.cleanupIncomplete = cleanupIncomplete;
   }
 }
 
@@ -451,12 +457,12 @@ export class TailscaleServeAdapter {
     });
     const parsed = probe.ok ? TailscaleEnvironmentInfo.safeParse(probe.body) : undefined;
     if (!parsed?.success || parsed.data.environmentId !== opts.expectedEnvironmentId) {
-      await this.disableServe({
+      const cleaned = await this.disableServe({
         magicDnsName: opts.magicDnsName,
         servePort: opts.servePort,
         targetPort: opts.targetPort,
-      }).catch(() => {});
-      throw new TailscaleProbeMismatchError();
+      }).catch(() => false);
+      throw new TailscaleProbeMismatchError(undefined, !cleaned);
     }
     return { magicDnsName: opts.magicDnsName, baseUrl };
   }
@@ -489,7 +495,8 @@ export class TailscaleServeAdapter {
     targetPort: number;
   }): Promise<boolean> {
     const holder = await this.checkRootHolder(opts);
-    if (holder !== "ours") return false;
+    if (holder === "unreadable") return false;
+    if (holder !== "ours") return true;
     const res = await this.runCommand(
       ["serve", `--https=${opts.servePort}`, "--set-path=/", "off"],
       { timeoutMs: this.commandTimeoutMs },

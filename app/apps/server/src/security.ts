@@ -164,6 +164,14 @@ function isTailscaleDeniedPath(method: string, path: string): boolean {
   return false;
 }
 
+function isReadOnlyAllowedPostPath(path: string): boolean {
+  return (
+    path === "/api/auth/ws-ticket" ||
+    path === "/api/auth/sign-out" ||
+    /^\/api\/sessions\/[^/]+\/diff$/.test(path)
+  );
+}
+
 /** `Host` values for the machine's own addresses on `port`. */
 function ownHostValues(remote: RemoteAuth): Set<string> {
   const port = remote.port();
@@ -348,8 +356,7 @@ async function tailscaleGate(
     session.scope === "mobile:readonly" &&
     method !== "GET" &&
     method !== "HEAD" &&
-    path !== "/api/auth/ws-ticket" &&
-    path !== "/api/auth/sign-out"
+    !(method === "POST" && isReadOnlyAllowedPostPath(path))
   ) {
     return c.json(
       {
