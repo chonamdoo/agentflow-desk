@@ -433,9 +433,11 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     };
 
     for (const [method, path, body] of [
+      ["GET", "/api/network", undefined],
       ["PUT", "/api/network", { enabled: true }],
       ["POST", "/api/network/password", { generate: true }],
       ["DELETE", "/api/network/devices", undefined],
+      ["DELETE", `/api/network/devices/${stdSession.sessionId}`, undefined],
       ["POST", "/api/network/tailscale/enable", {}],
       ["POST", "/api/network/tailscale/disable", {}],
       ["POST", "/api/network/tailscale/pair", {}],
@@ -466,7 +468,10 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
       ["POST", "/api/af/install", { project: "p1" }],
       ["POST", "/api/af/incidents/publish", {}],
       ["POST", "/api/sessions/s-everyday/promote", { target: "project", path: "/etc" }],
+      ["GET", "/ws/pty?command=id", undefined],
+      ["GET", "/ws/pty/extra", undefined],
       ["GET", "/ws/terminal/s1", undefined],
+      ["GET", "/ws/unknown", undefined],
     ] as const) {
       const res = await rawHttpRequest({
         port: tsPort,
@@ -1409,5 +1414,172 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     expect(existsSync(pendingFile)).toBe(false);
     expect(sharedHarness.getActiveServeTargetPort()).toBeNull();
     expect(server3.tailscale.status().lastError).toBeNull();
+  });
+
+  it("Opus55 C1/M1/L1/L2/L3: blocks /ws/pty & non-/ws upgrades, denies /api/network/devices/:id, isolates per-peer rate limits, marks route drift degraded, and requires boundHost on mintWsTicket", async () => {
+    let clock = 1_700_000_000_000;
+    const harness = createFakeTailscaleHarness({ portAlive: true });
+    const { server } = await startTailscaleServer({ harness, now: () => clock });
+    const { tsPort, exchanged: stdSession } = await enableAndPair(server, "mobile:standard");
+    const stdAuth = {
+      host: MAGIC_DNS,
+      origin: MAGIC_ORIGIN,
+      authorization: `Bearer ${stdSession.sessionToken}`,
+    };
+
+    const roPairRes = await rawHttpRequest({
+      port: server.port,
+      method: "POST",
+      path: "/api/network/tailscale/pair",
+      headers: { host: `127.0.0.1:${server.port}`, authorization: `Bearer ${TOKEN}` },
+      body: { scope: "mobile:readonly" },
+    });
+    const roPair = JSON.parse(roPairRes.text) as TailscalePairResponse;
+    const roEx = await rawHttpRequest({
+      port: tsPort,
+      method: "POST",
+      path: "/api/auth/pair/exchange",
+      headers: { host: MAGIC_DNS, origin: MAGIC_ORIGIN, "tailscale-user-login": "bob@example.com" },
+      body: { code: roPair.code, deviceLabel: "Guest", env: HOST_ID },
+    });
+    expect(roEx.status).toBe(200);
+    const roSession = JSON.parse(roEx.text) as PairExchangeResponse;
+    const roAuth = {
+      host: MAGIC_DNS,
+      origin: MAGIC_ORIGIN,
+      authorization: `Bearer ${roSession.sessionToken}`,
+    };
+
+    for (const [label, auth] of [
+      ["standard", stdAuth],
+      ["readonly", roAuth],
+    ] as const) {
+      const ptyHttp = await rawHttpRequest({
+        port: tsPort,
+        method: "GET",
+        path: "/ws/pty?command=id",
+        headers: auth,
+      });
+      expect(ptyHttp.status, `${label} HTTP /ws/pty`).toBe(403);
+      expect(JSON.parse(ptyHttp.text).error.code).toBe("mobile_scope_denied");
+
+      const ptyWsStatus = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${tsPort}/ws/pty?command=id`, {
+          headers: auth,
+        });
+        ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        ws.once("open", () => {
+          ws.close();
+          reject(new Error(`${label} /ws/pty upgrade must be denied`));
+        });
+        ws.once("error", () => {});
+      });
+      expect(ptyWsStatus, `${label} WS /ws/pty`).toBe(403);
+
+      const nonWsUpgrade = await rawHttpRequest({
+        port: tsPort,
+        method: "GET",
+        path: "/api/snapshot",
+        headers: { ...auth, upgrade: "websocket", connection: "Upgrade" },
+      });
+      expect(nonWsUpgrade.status, `${label} non-/ws upgrade`).toBe(403);
+    }
+
+    const stdGetNet = await rawHttpRequest({
+      port: tsPort,
+      method: "GET",
+      path: "/api/network",
+      headers: stdAuth,
+    });
+    expect(stdGetNet.status).toBe(403);
+    expect(JSON.parse(stdGetNet.text).error.code).toBe("mobile_scope_denied");
+
+    const stdRevokeOther = await rawHttpRequest({
+      port: tsPort,
+      method: "DELETE",
+      path: `/api/network/devices/${roSession.sessionId}`,
+      headers: stdAuth,
+    });
+    expect(stdRevokeOther.status).toBe(403);
+    expect(JSON.parse(stdRevokeOther.text).error.code).toBe("mobile_scope_denied");
+
+    const roStillAlive = await rawHttpRequest({
+      port: tsPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: roAuth,
+    });
+    expect(roStillAlive.status).toBe(200);
+
+    clock += 61_000;
+    for (let i = 0; i < 10; i += 1) {
+      await rawHttpRequest({
+        port: tsPort,
+        method: "POST",
+        path: "/api/auth/pair/exchange",
+        headers: {
+          host: MAGIC_DNS,
+          origin: MAGIC_ORIGIN,
+          "tailscale-user-login": "noisy-peer@example.com",
+        },
+        body: { code: "afp_wrong_peer_burst", deviceLabel: "Noisy", env: HOST_ID },
+      });
+    }
+    const noisyBlocked = await rawHttpRequest({
+      port: tsPort,
+      method: "POST",
+      path: "/api/auth/pair/exchange",
+      headers: {
+        host: MAGIC_DNS,
+        origin: MAGIC_ORIGIN,
+        "tailscale-user-login": "noisy-peer@example.com",
+      },
+      body: { code: "afp_wrong_peer_burst", deviceLabel: "Noisy", env: HOST_ID },
+    });
+    expect(noisyBlocked.status).toBe(429);
+
+    const freshPairRes = await rawHttpRequest({
+      port: server.port,
+      method: "POST",
+      path: "/api/network/tailscale/pair",
+      headers: { host: `127.0.0.1:${server.port}`, authorization: `Bearer ${TOKEN}` },
+      body: {},
+    });
+    const freshPair = JSON.parse(freshPairRes.text) as TailscalePairResponse;
+    const otherPeerOk = await rawHttpRequest({
+      port: tsPort,
+      method: "POST",
+      path: "/api/auth/pair/exchange",
+      headers: {
+        host: MAGIC_DNS,
+        origin: MAGIC_ORIGIN,
+        "tailscale-user-login": "clean-peer@example.com",
+      },
+      body: { code: freshPair.code, deviceLabel: "Clean Phone", env: HOST_ID },
+    });
+    expect(otherPeerOk.status, otherPeerOk.text).toBe(200);
+
+    expect(() =>
+      server.tailscale.mintWsTicket({
+        id: stdSession.sessionId,
+        scope: "mobile:standard",
+        boundHost: "",
+      }),
+    ).toThrow(/bound host/i);
+
+    harness.setForeignServeJson(JSON.stringify({ Web: {} }));
+    await server.tailscale.checkServeHealth();
+    const degradedStatus = server.tailscale.status();
+    expect(degradedStatus.state).toBe("degraded");
+    expect(degradedStatus.enabled).toBe(false);
+    expect(degradedStatus.lastError?.code).toBe("tailscale_route_lost");
+
+    const blockedWhileDegraded = await rawHttpRequest({
+      port: tsPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: stdAuth,
+    });
+    expect(blockedWhileDegraded.status).toBe(403);
   });
 });

@@ -1,10 +1,11 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants,
   fchmodSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -342,6 +343,10 @@ function slugifyTitle(value: string): string {
   return normalized || "everyday-session";
 }
 
+function shortSessionSuffix(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
+}
+
 function assertSafeFilename(raw: string): string {
   const trimmed = raw.trim();
   if (
@@ -369,6 +374,7 @@ function assertDestinationSafe(fullPath: string): void {
     if (existing.isDirectory()) {
       throw badRequest("Invalid filename", "invalid_filename");
     }
+    throw conflict("A promoted file with that name already exists.", "file_already_exists");
   } catch (error) {
     if (error instanceof ServiceError) throw error;
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -469,7 +475,21 @@ function writeContainedMarkdown(
     }
     assertDestinationSafe(fullPath);
     assertChainIntact(homeDir, wsDir, subDir);
-    renameSync(candidateTempPath, fullPath);
+    if (process.platform !== "win32") {
+      try {
+        linkSync(candidateTempPath, fullPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          throw conflict("A promoted file with that name already exists.", "file_already_exists");
+        }
+        throw error;
+      }
+      try {
+        unlinkSync(candidateTempPath);
+      } catch {}
+    } else {
+      renameSync(candidateTempPath, fullPath);
+    }
     tempPath = null;
     return fullPath;
   } finally {
@@ -635,17 +655,20 @@ export async function promoteEverydaySession(
   const title = redactAndCount(rawTitle, { known: knownSecrets }).text;
   const fallbackPurpose = redactAndCount(session.purpose, { known: knownSecrets }).text;
   const slug = slugifyTitle(title);
+  const suffix = shortSessionSuffix(sessionId);
   const workspaceRoot = ensureEverydayWorkspace(deps.home);
   const messages = loadConversationMessages(deps.db, sessionId, knownSecrets);
 
   if (req.target === "note") {
-    const fileName = req.filename ? assertSafeFilename(req.filename) : `${slug}-${dateStr}.md`;
+    const fileName = req.filename
+      ? assertSafeFilename(req.filename)
+      : `${slug}-${dateStr}-${suffix}.md`;
     const markdown = renderNoteMarkdown(session, title, messages, now);
     const fullPath = writeContainedMarkdown(deps.home, "notes", fileName, markdown);
     return { target: "note", path: fullPath, fileName, markdown };
   }
 
-  const prdFileName = req.filename ? assertSafeFilename(req.filename) : `${slug}.md`;
+  const prdFileName = req.filename ? assertSafeFilename(req.filename) : `${slug}-${suffix}.md`;
   const prdMarkdown = renderPrdMarkdown(session, title, fallbackPurpose, messages, now);
 
   if (req.target === "prd") {

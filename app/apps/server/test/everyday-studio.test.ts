@@ -506,14 +506,13 @@ describe("everyday / non-dev ideation studio", () => {
           filename: "hardlinked-note.md",
           title: "Atomic Replace Hardlink Check",
         });
-        expect(hardlinkRes.status).toBe(200);
-        const promotedHardlink = PromoteSessionResponse.parse(hardlinkRes.body);
-        expect(promotedHardlink.target).toBe("note");
+        expect(hardlinkRes.status).toBe(409);
+        expect((hardlinkRes.body as { error: { code: string } }).error.code).toBe(
+          "file_already_exists",
+        );
         expect(readFileSync(outsideHardlink, "utf8")).toBe("OUTSIDE_UNMODIFIED\n");
         expect(statSync(outsideHardlink).mode & 0o777).toBe(0o644);
-        expect(statSync(hardlinkedNote).ino).not.toBe(outsideStatBefore.ino);
-        expect(statSync(hardlinkedNote).mode & 0o777).toBe(0o600);
-        expect(readFileSync(hardlinkedNote, "utf8")).toContain("Atomic Replace Hardlink Check");
+        expect(statSync(hardlinkedNote).ino).toBe(outsideStatBefore.ino);
         expect(readdirSync(notesDir).filter((name) => name.startsWith(".promote-"))).toEqual([]);
 
         const wsDir = everydayWorkspaceDir(h.server.services.paths.home);
@@ -634,5 +633,92 @@ describe("everyday / non-dev ideation studio", () => {
       expect(prompt).not.toContain("git worktree");
       expect(prompt).not.toContain("create_pull_request");
     }
+  });
+
+  it("keeps distinct Korean-titled promotes separate and returns 409 on duplicate explicit filenames", async () => {
+    const startA = StartSessionResponse.parse(
+      (
+        await h.api("POST", "/sessions", {
+          projectId: null,
+          role: "agent",
+          sessionMode: "ideation",
+          provider: "fake",
+          title: "가격 전략 검토",
+          input: { text: "첫 번째 가격 정책 아이디어" },
+        })
+      ).body,
+    );
+    const startB = StartSessionResponse.parse(
+      (
+        await h.api("POST", "/sessions", {
+          projectId: null,
+          role: "agent",
+          sessionMode: "ideation",
+          provider: "fake",
+          title: "가격 전략 검토",
+          input: { text: "두 번째 가격 정책 아이디어" },
+        })
+      ).body,
+    );
+    if (startA.status !== "started" || startB.status !== "started") {
+      throw new Error("expected everyday sessions to start");
+    }
+    await settled(startA.sessionId);
+    await settled(startB.sessionId);
+
+    const prdARes = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "prd",
+      title: "가격 전략 검토",
+    });
+    const prdBRes = await h.api("POST", `/sessions/${startB.sessionId}/promote`, {
+      target: "prd",
+      title: "가격 전략 검토",
+    });
+    expect(prdARes.status).toBe(200);
+    expect(prdBRes.status).toBe(200);
+    const prdA = PromoteSessionResponse.parse(prdARes.body);
+    const prdB = PromoteSessionResponse.parse(prdBRes.body);
+    if (prdA.target !== "prd" || prdB.target !== "prd") throw new Error("expected prds");
+    expect(prdA.fileName).not.toBe(prdB.fileName);
+    expect(readFileSync(prdA.path, "utf8")).toContain("첫 번째 가격 정책 아이디어");
+    expect(readFileSync(prdB.path, "utf8")).toContain("두 번째 가격 정책 아이디어");
+
+    const noteARes = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "note",
+      title: "출시 체크리스트",
+    });
+    const noteBRes = await h.api("POST", `/sessions/${startB.sessionId}/promote`, {
+      target: "note",
+      title: "출시 체크리스트",
+    });
+    expect(noteARes.status).toBe(200);
+    expect(noteBRes.status).toBe(200);
+    const noteA = PromoteSessionResponse.parse(noteARes.body);
+    const noteB = PromoteSessionResponse.parse(noteBRes.body);
+    if (noteA.target !== "note" || noteB.target !== "note") throw new Error("expected notes");
+    expect(noteA.fileName).not.toBe(noteB.fileName);
+    expect(readFileSync(noteA.path, "utf8")).toContain("첫 번째 가격 정책 아이디어");
+    expect(readFileSync(noteB.path, "utf8")).toContain("두 번째 가격 정책 아이디어");
+
+    const explicitFirst = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "prd",
+      filename: "unique-korean-prd.md",
+      title: "첫 번째 문서",
+    });
+    expect(explicitFirst.status).toBe(200);
+    const firstParsed = PromoteSessionResponse.parse(explicitFirst.body);
+    if (firstParsed.target !== "prd") throw new Error("expected prd");
+    const originalBody = readFileSync(firstParsed.path, "utf8");
+
+    const explicitDup = await h.api("POST", `/sessions/${startB.sessionId}/promote`, {
+      target: "prd",
+      filename: "unique-korean-prd.md",
+      title: "덮어쓰기 시도",
+    });
+    expect(explicitDup.status).toBe(409);
+    expect((explicitDup.body as { error: { code: string } }).error.code).toBe(
+      "file_already_exists",
+    );
+    expect(readFileSync(firstParsed.path, "utf8")).toBe(originalBody);
   });
 });

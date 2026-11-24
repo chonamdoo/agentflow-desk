@@ -250,6 +250,7 @@ export const TailscaleServeState = z.enum([
   "serve_ready",
   "pairing_open",
   "paired_active",
+  "degraded",
 ]);
 export type TailscaleServeState = z.infer<typeof TailscaleServeState>;
 

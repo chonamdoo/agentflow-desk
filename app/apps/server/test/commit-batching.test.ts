@@ -566,4 +566,107 @@ describe("dependency-aware SQLite commit batching", () => {
       haltBatcher.dispose();
     }
   });
+
+  it("preserves retry backoff across EventStore reads and appends and blocks re-entrant flush during listener dispatch", async () => {
+    const seqMsg = (s: number, event: AgentEvent): RunnerEventMessage => ({
+      type: "event",
+      seq: s,
+      ts: "2026-11-24T01:00:00.000Z",
+      event: { kind: "agent", sessionId: "s1", event },
+    });
+
+    const errors: unknown[] = [];
+    const committed: CommittedRunnerBatch[] = [];
+    const batcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 5_000,
+      maxBatchSize: 10,
+      maxPendingPerRunner: 32,
+      retryBaseMs: 80,
+      retryMaxMs: 320,
+      onCommitted: (batch) => committed.push(batch),
+      onError: (_runnerId, _msgs, err) => errors.push(err),
+    });
+
+    const origTx = database.db.transaction.bind(database.db);
+    let failFailedRunner = true;
+    let txCalls = 0;
+    const txSpy = vi.spyOn(database.db, "transaction").mockImplementation(((...args: unknown[]) => {
+      txCalls += 1;
+      if (failFailedRunner) throw new Error("SQLITE_BUSY");
+      return origTx(...(args as Parameters<typeof origTx>));
+    }) as typeof database.db.transaction);
+
+    try {
+      batcher.enqueue("r-backoff", seqMsg(1, { type: "thread.started", thread: { id: "tb-1" } }));
+      expect(errors).toHaveLength(1);
+      expect(txCalls).toBe(1);
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
+
+      failFailedRunner = false;
+      txCalls = 0;
+
+      const head = store.headSeq();
+      expect(head).toBeGreaterThanOrEqual(1);
+      expect(store.listAfter(0)).toBeInstanceOf(Array);
+      expect(txCalls).toBe(0);
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
+
+      store.append([
+        { type: "pty.exited", sessionId: null, payload: { ptyId: "p-ok", exitCode: 0 } },
+      ]);
+      expect(txCalls).toBe(1);
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 130));
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(false);
+      expect(lastAckedSeq(database.db, "r-backoff")).toBe(1);
+      expect(committed.some((b) => b.runnerId === "r-backoff")).toBe(true);
+    } finally {
+      txSpy.mockRestore();
+      batcher.dispose();
+    }
+
+    const order: string[] = [];
+    const listenerBatcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 5_000,
+      maxBatchSize: 10,
+      onCommitted: () => {},
+    });
+    const unsubA = store.subscribe((evts) => {
+      for (const e of evts) order.push(`A:${e.type}`);
+      if (evts.some((e) => e.type === "pty.exited")) {
+        listenerBatcher.enqueue(
+          "r-reent",
+          seqMsg(2, {
+            type: "item.delta",
+            threadId: "t1",
+            turnId: "u1",
+            itemId: "i1",
+            delta: { type: "text", text: "pending" },
+          }),
+        );
+        expect(store.headSeqRaw()).toBeGreaterThan(0);
+        expect(store.headSeq()).toBeGreaterThan(0);
+        expect(listenerBatcher.pendingCount).toBe(1);
+      }
+    });
+    const unsubB = store.subscribe((evts) => {
+      for (const e of evts) order.push(`B:${e.type}`);
+    });
+    try {
+      store.append([
+        { type: "pty.exited", sessionId: null, payload: { ptyId: "p-reent", exitCode: 0 } },
+      ]);
+      expect(order).toEqual(["A:pty.exited", "B:pty.exited"]);
+      expect(listenerBatcher.pendingCount).toBe(1);
+    } finally {
+      unsubA();
+      unsubB();
+      listenerBatcher.dispose();
+    }
+  });
 });

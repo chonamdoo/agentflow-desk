@@ -313,7 +313,7 @@ export class WsHub {
         if (client.pending.length > MAX_PENDING) {
           client.pending = [];
           client.lastSent = undefined;
-          send(client.ws, { type: "resync", reason: "gap", seq: this.store.headSeq() });
+          send(client.ws, { type: "resync", reason: "gap", seq: this.store.headSeqRaw() });
           schedule = false;
         }
       }

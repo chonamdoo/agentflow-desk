@@ -102,4 +102,20 @@ describe("T3-P1-4 PTY Scrollback escape-sequence boundary guards", () => {
       }
     }
   });
+
+  it("terminates cleanly without infinite loop when maxLines=0 or maxChars=0 with unterminated escapes", () => {
+    for (const [maxLines, maxChars] of [
+      [0, 1024],
+      [100, 0],
+      [0, 0],
+    ] as const) {
+      const sb = new Scrollback(maxLines, maxChars);
+      sb.append("\x1b]0;unterminated-osc\n");
+      sb.append("\x1bPunterminated-dcs\n");
+      sb.append("\x1b[38;2;255;0\n");
+      const snap = sb.toString();
+      expect(snap.length).toBeLessThanOrEqual(maxChars);
+      expect(scanEscapeState(snap)).toBe("ground");
+    }
+  });
 });

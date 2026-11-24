@@ -49,6 +49,15 @@ function requireLocal(c: Context): void {
   }
 }
 
+function resolvePairExchangePeerKey(c: Context): string {
+  const tsUser = c.req.header("tailscale-user-login")?.trim().toLowerCase();
+  if (tsUser) return `ts:${tsUser}`;
+  const forwarded = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim().toLowerCase();
+  if (forwarded) return `xff:${forwarded}`;
+  const addr = peerAddress(c).trim().toLowerCase();
+  return addr ? `ip:${addr}` : "unknown";
+}
+
 function setNoStore(c: Context): void {
   c.header("Cache-Control", "no-store");
   c.header("Pragma", "no-cache");
@@ -106,8 +115,17 @@ export function networkRoutes(ctx: NetworkRouteContext) {
   const remoteGuard = featureGateMiddleware(ctx.flags, "remoteAccess");
   const tailscaleGuard = featureGateMiddleware(ctx.flags, "tailscaleMobile");
   const anyGuard = anyRemoteFeatureGuard(ctx.flags);
-  const statusFor = (c: Context) =>
-    network.status({ remote: isRemoteRequest(c), sessionId: remoteSessionId(c, ctx) });
+  const statusFor = (c: Context) => {
+    const sessionId = remoteSessionId(c, ctx);
+    const status = network.status({ remote: isRemoteRequest(c), sessionId });
+    if (!isTailscaleIngress(c)) return status;
+    return {
+      ...status,
+      addresses: [],
+      candidates: [],
+      devices: sessionId ? status.devices.filter((device) => device.id === sessionId) : [],
+    };
+  };
   return new Hono()
     .get("/", anyGuard, (c) => c.json(statusFor(c)))
     .put("/", remoteGuard, jsonBody(SetNetworkAccessRequest), async (c) => {
@@ -132,12 +150,18 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       return c.json(body);
     })
     .delete("/devices/:id", anyGuard, (c) => {
+      if (isTailscaleIngress(c)) {
+        throw forbidden("Device management is restricted to the local machine.");
+      }
       const id = c.req.param("id");
       if (!network.revoke(id)) throw notFound("No such device");
       ctx.tailscale?.revokeSession(id);
       return c.json(statusFor(c));
     })
     .delete("/devices", anyGuard, (c) => {
+      if (isTailscaleIngress(c)) {
+        throw forbidden("Device management is restricted to the local machine.");
+      }
       network.revokeAll();
       ctx.tailscale?.revokeAllSessions();
       return c.json(statusFor(c));
@@ -282,6 +306,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
         deviceLabel: input.deviceLabel,
         env: input.env,
         requestHost: c.req.header("host") ?? "",
+        peerKey: resolvePairExchangePeerKey(c),
       });
       if (!outcome.ok) {
         if (outcome.retryAfterSec !== undefined) {

@@ -43,6 +43,8 @@ const PAIRING_TTL_MS = 120_000;
 const PAIRING_MAX_FAILED_ATTEMPTS = 5;
 const EXCHANGE_WINDOW_MS = 60_000;
 const EXCHANGE_MAX_PER_WINDOW = 10;
+const EXCHANGE_GLOBAL_MAX_PER_WINDOW = 60;
+const MAX_EXCHANGE_PEER_BUCKETS = 256;
 const WS_TICKET_TTL_MS = 30_000;
 const MAX_ACTIVE_WS_TICKETS = 256;
 const HEALTH_CHECK_INTERVAL_MS = 30_000;
@@ -207,6 +209,8 @@ export class TailscaleMobileManager {
   private activeGrant: ActivePairingGrant | null = null;
   private burnedGrantUntil = 0;
   private exchangeTimestamps: number[] = [];
+  private readonly exchangeTimestampsByPeer = new Map<string, number[]>();
+  private routeDegraded = false;
   private readonly wsTickets = new Map<string, WsTicketEntry>();
   private healthTimer: NodeJS.Timeout | undefined;
   private transitionQueue: Promise<void> = Promise.resolve();
@@ -238,8 +242,10 @@ export class TailscaleMobileManager {
   get enabled(): boolean {
     return (
       this.featureEnabled &&
+      !this.routeDegraded &&
       this.state !== "disabled" &&
       this.state !== "checking" &&
+      this.state !== "degraded" &&
       this.tsListener.port > 0 &&
       this.magicDnsName !== null
     );
@@ -332,9 +338,15 @@ export class TailscaleMobileManager {
   }
 
   private async runEnable(servePort: number): Promise<TailscaleStatus> {
-    if (this.enabled || this.tsListener.port > 0 || this.pendingServeCleanup !== null) {
+    if (
+      this.enabled ||
+      this.routeDegraded ||
+      this.tsListener.port > 0 ||
+      this.pendingServeCleanup !== null
+    ) {
       await this.performDisable();
     }
+    this.routeDegraded = false;
     this.state = "checking";
     this.lastError = null;
     let probeTarget: {
@@ -377,6 +389,7 @@ export class TailscaleMobileManager {
       return this.status();
     } catch (error) {
       await this.tsListener.close();
+      this.routeDegraded = false;
       this.state = "disabled";
       this.magicDnsName = null;
       this.baseUrl = null;
@@ -431,6 +444,7 @@ export class TailscaleMobileManager {
         targetPort: prevTargetPort,
       });
     }
+    this.routeDegraded = false;
     this.state = "disabled";
     this.magicDnsName = null;
     this.baseUrl = null;
@@ -527,10 +541,29 @@ export class TailscaleMobileManager {
     deviceLabel: string;
     env: string;
     requestHost: string;
+    peerKey?: string;
   }): PairExchangeOutcome {
     const now = this.now();
+    const peerKey = (input.peerKey?.trim().toLowerCase() || "default").slice(0, 160);
+    const peerHistory = (this.exchangeTimestampsByPeer.get(peerKey) ?? []).filter(
+      (ts) => now - ts < EXCHANGE_WINDOW_MS,
+    );
+    if (peerHistory.length >= EXCHANGE_MAX_PER_WINDOW) {
+      this.exchangeTimestampsByPeer.set(peerKey, peerHistory);
+      const oldest = peerHistory[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + EXCHANGE_WINDOW_MS - now) / 1000));
+      this.onRecordSecurityEvent("tailscale-serve", "pairing exchange rate limited (peer)");
+      return {
+        ok: false,
+        status: 429,
+        code: "rate_limited",
+        message: "Too many pairing attempts. Wait before trying again.",
+        retryAfterSec,
+      };
+    }
+
     this.exchangeTimestamps = this.exchangeTimestamps.filter((ts) => now - ts < EXCHANGE_WINDOW_MS);
-    if (this.exchangeTimestamps.length >= EXCHANGE_MAX_PER_WINDOW) {
+    if (this.exchangeTimestamps.length >= EXCHANGE_GLOBAL_MAX_PER_WINDOW) {
       const oldest = this.exchangeTimestamps[0] ?? now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + EXCHANGE_WINDOW_MS - now) / 1000));
       this.onRecordSecurityEvent("tailscale-serve", "pairing exchange rate limited");
@@ -542,6 +575,9 @@ export class TailscaleMobileManager {
         retryAfterSec,
       };
     }
+    this.pruneExchangePeerBuckets(now);
+    peerHistory.push(now);
+    this.exchangeTimestampsByPeer.set(peerKey, peerHistory);
     this.exchangeTimestamps.push(now);
 
     this.expireGrantIfNeeded();
@@ -638,7 +674,7 @@ export class TailscaleMobileManager {
   }
 
   mintWsTicket(session: AuthenticatedMobileSession): WsTicketResponse {
-    const boundHost = (session.boundHost ?? this.expectedHost() ?? "").trim().toLowerCase();
+    const boundHost = (session.boundHost ?? "").trim().toLowerCase();
     if (!boundHost) {
       throw conflict("Tailscale mobile session has no bound host.", "tailscale_not_enabled");
     }
@@ -734,8 +770,22 @@ export class TailscaleMobileManager {
 
   private computeState(pairedCount: number): TailscaleServeState {
     if (this.state === "disabled" || this.state === "checking") return this.state;
+    if (this.routeDegraded) return "degraded";
     if (this.activeGrant) return "pairing_open";
     return pairedCount > 0 ? "paired_active" : "serve_ready";
+  }
+
+  private pruneExchangePeerBuckets(now: number): void {
+    for (const [key, timestamps] of this.exchangeTimestampsByPeer.entries()) {
+      const fresh = timestamps.filter((ts) => now - ts < EXCHANGE_WINDOW_MS);
+      if (fresh.length === 0) this.exchangeTimestampsByPeer.delete(key);
+      else this.exchangeTimestampsByPeer.set(key, fresh);
+    }
+    while (this.exchangeTimestampsByPeer.size >= MAX_EXCHANGE_PEER_BUCKETS) {
+      const oldestKey = this.exchangeTimestampsByPeer.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.exchangeTimestampsByPeer.delete(oldestKey);
+    }
   }
 
   private pruneExpiredTickets(now: number): void {
@@ -759,19 +809,51 @@ export class TailscaleMobileManager {
     }
   }
 
-  private async checkServeHealth(): Promise<void> {
-    if (!this.enabled || !this.magicDnsName || this.tsListener.port <= 0) return;
-    const holder = await this.adapter.checkRootHolder({
-      magicDnsName: this.magicDnsName,
-      servePort: this.servePort,
-      targetPort: this.tsListener.port,
-    });
+  private isInactive(): boolean {
+    return (
+      this.state === "disabled" ||
+      this.state === "checking" ||
+      !this.magicDnsName ||
+      this.tsListener.port <= 0
+    );
+  }
+
+  async checkServeHealth(): Promise<void> {
+    if (this.isInactive()) return;
+    const targetPort = this.tsListener.port;
+    const magicDnsName = this.magicDnsName;
+    if (!magicDnsName) return;
+    let holder: string;
+    try {
+      holder = await this.adapter.checkRootHolder({
+        magicDnsName,
+        servePort: this.servePort,
+        targetPort,
+      });
+    } catch {
+      holder = "unknown";
+    }
+    if (
+      this.isInactive() ||
+      this.magicDnsName !== magicDnsName ||
+      this.tsListener.port !== targetPort
+    ) {
+      return;
+    }
     if (holder !== "ours") {
+      this.routeDegraded = true;
+      this.state = "degraded";
       this.lastError = {
         code: "tailscale_route_lost",
         message: "Tailscale Serve route is no longer pointing to this AgentFlow Desk instance.",
       };
       this.log(`tailscale mobile health check detected route drift: ${holder}`);
+      return;
+    }
+    if (this.routeDegraded) {
+      this.routeDegraded = false;
+      this.lastError = null;
+      this.state = this.computeState(this.mobileSessionCount());
     }
   }
 }
