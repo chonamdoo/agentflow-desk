@@ -545,7 +545,7 @@ export class TriggerPipeline {
     });
 
     this.runSeq += 1;
-    const runId = `run_${req.routineId}_${this.runSeq}`;
+    const runId = `run_${req.routineId}_${this.runSeq}_${randomBytes(6).toString("hex")}`;
     state.inFlightRunIds.add(runId);
     if (!this.disableDedup) {
       for (const k of dedupKeys) this.inFlightDedupKeys.add(k);

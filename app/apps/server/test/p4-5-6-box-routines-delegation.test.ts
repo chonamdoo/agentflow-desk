@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AfDelegationManager,
@@ -2074,5 +2075,238 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
     expect(await pVer2).toMatchObject({ status: "CANCELLED", reason: "delegation_cancelled" });
     expect(manager.get(sub2.delegation.delegationId)?.status).toBe("CANCELLED");
     expect(bridgeEvents.some((e) => e.startsWith("cancel:"))).toBe(false);
+  });
+
+  it("persists estop against P4-1 3-column desk_flags, revokes pre-estop capabilities across external estop without epoch bump, keeps manager estop sticky, and recovers M-08 requestId after submit crash", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "p4-stagea-regressions-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "p4-1-compat.sqlite");
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb.exec(
+        "CREATE TABLE desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+      );
+      const estopStore = new SqliteEstopStore(rawDb);
+      const gate = new HarnessGate({ persistedEstop: estopStore });
+      const broker = new CredentialBroker({ persistedEstop: estopStore });
+
+      const preExternalCap = gate.issueCapability({
+        botId: "bot-ext",
+        runId: "run-ext",
+        turnId: "turn-ext",
+        routes: ["/api/internal/bot/tools/*"],
+      });
+
+      rawDb
+        .prepare(
+          "INSERT INTO desk_flags(key, value, updated_at) VALUES ('estop', '1', 12345) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .run();
+      expect(
+        gate.authorizeRequest({
+          token: preExternalCap.token,
+          path: "/api/internal/bot/tools/read",
+        }),
+      ).toMatchObject({ ok: false, status: 401, code: "estop_active" });
+
+      rawDb
+        .prepare("UPDATE desk_flags SET value = '0', updated_at = 12346 WHERE key = 'estop'")
+        .run();
+      expect(
+        gate.authorizeRequest({
+          token: preExternalCap.token,
+          path: "/api/internal/bot/tools/read",
+        }),
+      ).toMatchObject({ ok: false, status: 401, code: "token_revoked" });
+
+      const freshPostClearCap = gate.issueCapability({
+        botId: "bot-ext",
+        runId: "run-ext-2",
+        turnId: "turn-ext-2",
+        routes: ["/api/internal/bot/tools/*"],
+      });
+      expect(
+        gate.authorizeRequest({
+          token: freshPostClearCap.token,
+          path: "/api/internal/bot/tools/read",
+        }),
+      ).toMatchObject({ ok: true, status: 200 });
+
+      gate.estop();
+      expect(estopStore.readEstopState().estopped).toBe(true);
+      expect(broker.isEstopped).toBe(true);
+      gate.clearEstop();
+      expect(estopStore.readEstopState().estopped).toBe(false);
+
+      rawDb
+        .prepare("UPDATE desk_flags SET value = 'corrupt', updated_at = 12347 WHERE key = 'estop'")
+        .run();
+      expect(gate.isEstopped).toBe(true);
+      expect(broker.isEstopped).toBe(true);
+      rawDb
+        .prepare("UPDATE desk_flags SET value = '0', updated_at = 12348 WHERE key = 'estop'")
+        .run();
+
+      const delStore = new SqliteAfDelegationStore(rawDb);
+      const seenRequestIds: string[] = [];
+      let failFirstSubmit = true;
+      const bridge: ControlBridgePort = {
+        submitRun: async (input) => {
+          seenRequestIds.push(input.requestId);
+          if (failFirstSubmit) {
+            failFirstSubmit = false;
+            throw new Error("simulated_transport_drop");
+          }
+          return { afRunId: "af-recovered-1" };
+        },
+        readRunStatus: async () => ({
+          afRunId: "af-recovered-1",
+          repoId: "repo-app",
+          fresh: true,
+          state: "done",
+          baseCommit: "1".repeat(40),
+          headCommitSha: "2".repeat(40),
+          runDoneEventSha256: "not-hex-64",
+          diffSnapshot: "+ok",
+          evidence: { diffSummary: "1 file", scopeExecOutputSha256: "3".repeat(64) },
+        }),
+      };
+      const tamperGate: TamperGatePort = {
+        evaluate: async (input) => ({
+          passed: true,
+          baseCommit: "9".repeat(40),
+          headCommit: input.headCommit,
+          ruleVersion: "tamper-v1",
+          resultSha256: "4".repeat(64),
+        }),
+      };
+
+      const mgr1 = new AfDelegationManager({
+        controlBridge: bridge,
+        tamperGate,
+        store: delStore,
+        persistedEstop: estopStore,
+      });
+
+      expect(
+        await mgr1.delegate({
+          botId: "bot-1",
+          runId: "run-forged",
+          stepId: "step-forged",
+          repoId: "repo-app",
+          allowedRepoIds: ["repo-app"],
+          task: "Do work",
+          acceptance: "Pass",
+          taint: 1,
+          autonomyLevel: 3,
+          ownerApprovalId: "unregistered-forged-id",
+        }),
+      ).toMatchObject({ outcome: "ask", reason: "tainted_chain" });
+
+      await expect(
+        mgr1.delegate({
+          botId: "bot-1",
+          runId: "run-crash",
+          stepId: "step-crash",
+          repoId: "repo-app",
+          allowedRepoIds: ["repo-app"],
+          task: "Crash recovery",
+          acceptance: "Pass",
+          taint: 0,
+          autonomyLevel: 3,
+        }),
+      ).rejects.toThrow(/simulated_transport_drop/);
+
+      const mgr2 = new AfDelegationManager({
+        controlBridge: bridge,
+        tamperGate,
+        store: delStore,
+        persistedEstop: estopStore,
+      });
+      const recovered = await mgr2.delegate({
+        botId: "bot-1",
+        runId: "run-crash",
+        stepId: "step-crash",
+        repoId: "repo-app",
+        allowedRepoIds: ["repo-app"],
+        task: "Crash recovery",
+        acceptance: "Pass",
+        taint: 0,
+        autonomyLevel: 3,
+      });
+      expect(recovered.outcome).toBe("submitted");
+      expect(seenRequestIds).toHaveLength(2);
+      expect(seenRequestIds[0]).toBe(seenRequestIds[1]);
+      if (recovered.outcome === "submitted") {
+        expect(await mgr2.verifyCompletion(recovered.delegation.delegationId)).toMatchObject({
+          status: "FAILED",
+          reason: "invalid_run_done_evidence",
+        });
+      }
+
+      const mgrBaseMismatch = new AfDelegationManager({
+        controlBridge: {
+          submitRun: async () => ({ afRunId: "af-base-mm" }),
+          readRunStatus: async () => ({
+            afRunId: "af-base-mm",
+            repoId: "repo-app",
+            fresh: true,
+            state: "done",
+            baseCommit: "1".repeat(40),
+            headCommitSha: "2".repeat(40),
+            runDoneEventSha256: "5".repeat(64),
+            diffSnapshot: "+ok",
+            evidence: { diffSummary: "1 file", scopeExecOutputSha256: "6".repeat(64) },
+          }),
+        },
+        tamperGate,
+        persistedEstop: estopStore,
+      });
+      const bmSub = await mgrBaseMismatch.delegate({
+        botId: "bot-1",
+        runId: "run-bm",
+        stepId: "step-bm",
+        repoId: "repo-app",
+        allowedRepoIds: ["repo-app"],
+        task: "Base mismatch check",
+        acceptance: "Pass",
+        taint: 0,
+        autonomyLevel: 3,
+      });
+      expect(bmSub.outcome).toBe("submitted");
+      if (bmSub.outcome === "submitted") {
+        expect(await mgrBaseMismatch.verifyCompletion(bmSub.delegation.delegationId)).toMatchObject(
+          {
+            status: "FAILED",
+            reason: "tamper_base_commit_mismatch",
+          },
+        );
+      }
+
+      const readOnlyEstop: PersistedEstopPort = {
+        readEstopState: () => ({ estopped: false, estopEpoch: 0 }),
+      };
+      const stickyMgr = new AfDelegationManager({
+        controlBridge: bridge,
+        tamperGate,
+        persistedEstop: readOnlyEstop,
+      });
+      stickyMgr.estop();
+      expect(
+        await stickyMgr.delegate({
+          botId: "bot-1",
+          runId: "run-sticky",
+          stepId: "step-sticky",
+          repoId: "repo-app",
+          allowedRepoIds: ["repo-app"],
+          task: "Must stay blocked",
+          acceptance: "Pass",
+          taint: 0,
+          autonomyLevel: 3,
+        }),
+      ).toMatchObject({ outcome: "denied", reason: "estop_active" });
+    } finally {
+      rawDb.close();
+    }
   });
 });

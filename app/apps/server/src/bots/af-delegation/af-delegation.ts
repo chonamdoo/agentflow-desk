@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { type PersistedEstopPort, readPersistedEstopFailClosed } from "../box/harness-gate";
 
+const HEX_40_RE = /^[0-9a-f]{40}$/i;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const INTERNAL_ALLOW_SELF_REPORT = Symbol("af_delegation_allow_self_report");
 
@@ -484,6 +485,8 @@ export class AfDelegationManager {
   private readonly allowSelfReportDone: boolean;
   private readonly now: () => number;
   private estopped = false;
+  private estopEpoch = 0;
+  private localEstopDirty = false;
   private seq = 0;
 
   constructor(private readonly opts: AfDelegationManagerOptions) {
@@ -495,6 +498,7 @@ export class AfDelegationManager {
     if (this.persistedEstop) {
       const boot = readPersistedEstopFailClosed(this.persistedEstop);
       this.estopped = boot.estopped;
+      this.estopEpoch = boot.estopEpoch;
     }
     if (this.store) {
       for (const rec of this.store.listRecords()) {
@@ -512,9 +516,12 @@ export class AfDelegationManager {
   private syncPersistedEstop(): void {
     if (!this.persistedEstop) return;
     const snap = readPersistedEstopFailClosed(this.persistedEstop);
+    if (snap.estopEpoch > this.estopEpoch) {
+      this.estopEpoch = snap.estopEpoch;
+    }
     if (snap.estopped) {
       this.estopped = true;
-    } else {
+    } else if (!this.localEstopDirty && snap.estopEpoch >= this.estopEpoch) {
       this.estopped = false;
     }
   }
@@ -940,6 +947,22 @@ export class AfDelegationManager {
       };
     }
 
+    if (
+      !HEX_40_RE.test(headCommitSha) ||
+      !HEX_64_RE.test(freshRead.runDoneEventSha256) ||
+      !HEX_64_RE.test(freshRead.evidence.scopeExecOutputSha256)
+    ) {
+      record.status = "FAILED";
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "invalid_run_done_evidence",
+        countsTowardFailureStreak: true,
+      };
+    }
+
     if (typeof freshRead.diffSnapshot !== "string" || freshRead.diffSnapshot.trim().length === 0) {
       record.status = "FAILED";
       this.markFailedTask(repeatKey);
@@ -962,8 +985,8 @@ export class AfDelegationManager {
     if (postTamperGuard) return postTamperGuard;
 
     if (
-      !tamper.baseCommit ||
-      !tamper.headCommit ||
+      !HEX_40_RE.test(tamper.baseCommit) ||
+      !HEX_40_RE.test(tamper.headCommit) ||
       !tamper.ruleVersion ||
       !HEX_64_RE.test(tamper.resultSha256)
     ) {
@@ -974,6 +997,22 @@ export class AfDelegationManager {
         status: "FAILED",
         delegation: { ...record },
         reason: "invalid_tamper_verdict",
+        countsTowardFailureStreak: true,
+      };
+    }
+
+    if (
+      freshRead.baseCommit &&
+      tamper.baseCommit.toLowerCase() !== freshRead.baseCommit.toLowerCase()
+    ) {
+      record.status = "FAILED";
+      record.tamperVerdictSha256 = tamper.resultSha256.toLowerCase();
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "tamper_base_commit_mismatch",
         countsTowardFailureStreak: true,
       };
     }
@@ -1051,8 +1090,24 @@ export class AfDelegationManager {
 
   estop(): number {
     this.estopped = true;
+    this.estopEpoch += 1;
     this.ownerApprovals.clear();
     this.store?.clearPendingApprovals();
+    if (this.persistedEstop) {
+      if (!this.persistedEstop.writeEstopState) {
+        this.localEstopDirty = true;
+      } else {
+        try {
+          this.persistedEstop.writeEstopState({
+            estopped: true,
+            estopEpoch: this.estopEpoch,
+          });
+          this.localEstopDirty = false;
+        } catch {
+          this.localEstopDirty = true;
+        }
+      }
+    }
     let cancelled = 0;
     for (const rec of this.records.values()) {
       if (rec.status === "PENDING" || rec.status === "SUBMITTED" || rec.status === "RUNNING") {
@@ -1065,6 +1120,11 @@ export class AfDelegationManager {
   }
 
   clearEstop(): void {
+    this.persistedEstop?.writeEstopState?.({
+      estopped: false,
+      estopEpoch: this.estopEpoch,
+    });
+    this.localEstopDirty = false;
     this.estopped = false;
   }
 }

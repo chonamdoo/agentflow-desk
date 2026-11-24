@@ -42,9 +42,10 @@ export class MemoryEstopStore implements PersistedEstopPort {
 export class SqliteEstopStore implements PersistedEstopPort {
   private readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
+  private readonly now: () => number;
   private closed = false;
 
-  constructor(dbOrPath: DatabaseSync | string) {
+  constructor(dbOrPath: DatabaseSync | string, opts: { now?: () => number } = {}) {
     if (typeof dbOrPath === "string") {
       this.db = new DatabaseSync(dbOrPath);
       this.ownsDb = true;
@@ -52,8 +53,9 @@ export class SqliteEstopStore implements PersistedEstopPort {
       this.db = dbOrPath;
       this.ownsDb = false;
     }
+    this.now = opts.now ?? Date.now;
     this.db.exec(
-      "CREATE TABLE IF NOT EXISTS desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);",
     );
   }
 
@@ -64,7 +66,12 @@ export class SqliteEstopStore implements PersistedEstopPort {
     const epochRow = this.db
       .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
       .get() as { value: string } | undefined;
-    const estopped = estopRow ? estopRow.value === "1" : false;
+    let estopped = false;
+    if (estopRow !== undefined) {
+      if (estopRow.value === "1") estopped = true;
+      else if (estopRow.value === "0") estopped = false;
+      else throw new Error("Corrupt persisted estop flag");
+    }
     const parsedEpoch = epochRow ? Number.parseInt(epochRow.value, 10) : 0;
     if (!Number.isInteger(parsedEpoch) || parsedEpoch < 0) {
       throw new Error("Corrupt persisted estop_epoch");
@@ -73,13 +80,14 @@ export class SqliteEstopStore implements PersistedEstopPort {
   }
 
   writeEstopState(state: PersistedEstopSnapshot): void {
+    const updatedAt = this.now();
     const upsert = this.db.prepare(
-      "INSERT INTO desk_flags(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      "INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     );
     this.db.exec("SAVEPOINT estop_write;");
     try {
-      upsert.run("estop", state.estopped ? "1" : "0");
-      upsert.run("estop_epoch", String(state.estopEpoch));
+      upsert.run("estop", state.estopped ? "1" : "0", updatedAt);
+      upsert.run("estop_epoch", String(state.estopEpoch), updatedAt);
       this.db.exec("RELEASE SAVEPOINT estop_write;");
     } catch (err) {
       this.db.exec("ROLLBACK TO SAVEPOINT estop_write;");
@@ -279,6 +287,7 @@ export class HarnessGate {
   private readonly wsTickets = new Map<string, StoredWsTicket>();
   private estopped: boolean;
   private estopEpoch: number;
+  private localRevocationGeneration = 0;
   private localEstopDirty = false;
   private minValidIssuedAt = 0;
 
@@ -294,6 +303,10 @@ export class HarnessGate {
     const boot = readPersistedEstopFailClosed(this.persistedEstop);
     this.estopped = boot.estopped;
     this.estopEpoch = boot.estopEpoch;
+  }
+
+  private effectiveTokenEpoch(): number {
+    return this.estopEpoch + this.localRevocationGeneration;
   }
 
   get isEstopped(): boolean {
@@ -313,6 +326,9 @@ export class HarnessGate {
       for (const t of this.wsTickets.values()) t.consumed = true;
     }
     if (snap.estopped) {
+      if (!this.estopped) {
+        this.localRevocationGeneration += 1;
+      }
       this.estopped = true;
       for (const t of this.wsTickets.values()) t.consumed = true;
     } else if (!this.localEstopDirty && snap.estopEpoch >= this.estopEpoch) {
@@ -344,7 +360,7 @@ export class HarnessGate {
       runId: input.runId,
       turnId: input.turnId,
       routes: normalizedRoutes,
-      epoch: this.estopEpoch,
+      epoch: this.effectiveTokenEpoch(),
       iat: issuedAt,
       exp: issuedAt + ttl,
     };
@@ -425,7 +441,7 @@ export class HarnessGate {
       turnId: auth.claims.turnId,
       path: auth.normalizedPath,
       peerSocketBuf: Buffer.from(input.peerSocketId, "utf8"),
-      epoch: this.estopEpoch,
+      epoch: this.effectiveTokenEpoch(),
       issuedAt,
       expiresAt,
       consumed: false,
@@ -494,7 +510,7 @@ export class HarnessGate {
     if (
       this.revokedTurns.has(stored.turnId) ||
       this.revokedBots.has(stored.botId) ||
-      stored.epoch !== this.estopEpoch ||
+      stored.epoch !== this.effectiveTokenEpoch() ||
       stored.issuedAt < this.minValidIssuedAt
     ) {
       stored.consumed = true;
@@ -670,7 +686,7 @@ export class HarnessGate {
     if (
       this.revokedTurns.has(claims.turnId) ||
       this.revokedBots.has(claims.botId) ||
-      claims.epoch !== this.estopEpoch ||
+      claims.epoch !== this.effectiveTokenEpoch() ||
       claims.iat < this.minValidIssuedAt
     ) {
       return {
