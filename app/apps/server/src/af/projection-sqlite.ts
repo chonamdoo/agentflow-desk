@@ -161,6 +161,11 @@ export function configureConnection(client: DatabaseSync): void {
   client.exec("PRAGMA journal_mode = WAL;");
   client.exec("PRAGMA synchronous = NORMAL;");
   client.exec("PRAGMA busy_timeout = 5000;");
+  client.exec("PRAGMA cache_size = -1024;");
+  client.exec("PRAGMA wal_autocheckpoint = 1000;");
+  client.exec("PRAGMA journal_size_limit = 8388608;");
+  client.exec("PRAGMA mmap_size = 0;");
+  client.exec("PRAGMA temp_store = FILE;");
 }
 
 export function runInTransaction<T>(client: DatabaseSync, fn: () => T): T {

@@ -297,4 +297,44 @@ describe("CDP relay: a browser endpoint that knows one session's views", () => {
     const page = c.events("Target.attachedToTarget")[0]?.params?.sessionId as string;
     expect((await c.send("Fail.me", {}, page)).error).toEqual({ code: -32000, message: "Boom" });
   });
+
+  it("releases target and session maps after command completion and dispose", async () => {
+    const host = new FakeHost();
+    const relay = new CdpRelay(host, opts);
+    const handle = relay.connect({ send: () => {}, close: () => {} });
+    const connections = (
+      relay as unknown as {
+        connections: Set<{
+          pages: Map<string, unknown>;
+          children: Map<string, unknown>;
+          browserSessions: Set<string>;
+          pending: Map<unknown, Set<unknown>>;
+        }>;
+      }
+    ).connections;
+    const [conn] = [...connections];
+    expect(conn).toBeDefined();
+
+    handle.receive(
+      JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: { autoAttach: true } }),
+    );
+    await host.createTarget("http://localhost:3000/");
+    const pageId = [...(conn?.pages.keys() ?? [])][0] as string;
+    handle.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Runtime.evaluate",
+        params: { expression: "1" },
+        sessionId: pageId,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(conn?.pending.size).toBe(0);
+
+    handle.close();
+    expect(conn?.pages.size).toBe(0);
+    expect(conn?.children.size).toBe(0);
+    expect(conn?.browserSessions.size).toBe(0);
+    expect(conn?.pending.size).toBe(0);
+  });
 });

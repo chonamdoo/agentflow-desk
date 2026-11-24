@@ -82,6 +82,7 @@ export interface UpdateServiceDeps {
 }
 
 const SIX_HOURS = 6 * 3600_000;
+const MAX_NOTES_CACHE = 32;
 const DEV_HOST: SelfUpdateHost = {
   source: "source",
   restartCommand: "pnpm dev",
@@ -145,6 +146,7 @@ export class UpdateService {
   stop(): void {
     clearInterval(this.timer);
     this.timer = undefined;
+    this.notesCache.clear();
   }
 
   onChange(listener: (status: UpdateStatus) => void): () => void {
@@ -257,11 +259,21 @@ export class UpdateService {
   }
 
   notes(version: string): Promise<ReleaseNotes> {
-    let cached = this.notesCache.get(version);
-    if (!cached) {
-      cached = fetchReleaseNotes(version, this.deps.notes, this.deps.fetch);
-      cached.catch(() => this.notesCache.delete(version));
-      this.notesCache.set(version, cached);
+    const existing = this.notesCache.get(version);
+    if (existing) {
+      this.notesCache.delete(version);
+      this.notesCache.set(version, existing);
+      return existing;
+    }
+    const cached = fetchReleaseNotes(version, this.deps.notes, this.deps.fetch);
+    cached.catch(() => {
+      if (this.notesCache.get(version) === cached) this.notesCache.delete(version);
+    });
+    this.notesCache.set(version, cached);
+    while (this.notesCache.size > MAX_NOTES_CACHE) {
+      const oldest = this.notesCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.notesCache.delete(oldest);
     }
     return cached;
   }

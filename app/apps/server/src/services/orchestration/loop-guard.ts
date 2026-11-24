@@ -67,6 +67,7 @@ export interface LoopGuardDeps {
 }
 
 const pmKey = (projectId: string | null) => `pm:${projectId ?? ""}`;
+const MAX_USER_TURNS = 2000;
 
 /**
  * Loop protection between role sessions (§8.2). A loop is agents messaging each other with no
@@ -191,6 +192,7 @@ export class LoopGuard {
 
   dispose(): void {
     this.relays.dispose();
+    this.userTurns.clear();
   }
 
   /** Wake the PM for its held messages; another wake may have delivered them already. */
@@ -206,16 +208,29 @@ export class LoopGuard {
     let fromUser = this.userTurns.get(sessionId);
     if (fromUser === undefined) {
       fromUser = this.deps.turnOrigins?.load(sessionId) === true;
-      this.userTurns.set(sessionId, fromUser);
     }
+    this.setTurn(sessionId, fromUser);
     return fromUser;
   }
 
   /** Save, then remember, a role session's turn origin (a failed save throws, unchanged). */
   private record(sessionId: string, fromUser: boolean): void {
-    if (this.userTurns.get(sessionId) === fromUser) return;
+    if (this.userTurns.get(sessionId) === fromUser) {
+      this.setTurn(sessionId, fromUser);
+      return;
+    }
     this.deps.turnOrigins?.save(sessionId, fromUser);
+    this.setTurn(sessionId, fromUser);
+  }
+
+  private setTurn(sessionId: string, fromUser: boolean): void {
+    this.userTurns.delete(sessionId);
     this.userTurns.set(sessionId, fromUser);
+    while (this.userTurns.size > MAX_USER_TURNS) {
+      const oldest = this.userTurns.keys().next().value;
+      if (oldest === undefined) break;
+      this.userTurns.delete(oldest);
+    }
   }
 
   private clear(key: string): void {

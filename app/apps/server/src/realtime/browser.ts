@@ -26,6 +26,7 @@ interface AppliedViewport {
 
 /** Skip frames for a socket that has this much unsent data (slow client). */
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_TRACKED_SESSIONS = 512;
 
 interface Viewer {
   id: string;
@@ -110,7 +111,6 @@ export class BrowserBridge {
         viewer.closed = true;
         this.remove(viewer);
         if (viewer.watching) void this.setWatching(viewer, false).catch(() => undefined);
-        // The owner left: the page follows the next viewer (or keeps its size if none).
         const arbiter = this.arbiters.get(viewer.sessionId);
         if (arbiter) {
           const owner = arbiter.ownerId;
@@ -118,6 +118,10 @@ export class BrowserBridge {
           if (arbiter.viewers === 0) this.arbiters.delete(viewer.sessionId);
           else if (resized) this.applyViewport(viewer.sessionId);
           else if (owner !== arbiter.ownerId) this.announceViewport(viewer.sessionId);
+        }
+        if (!this.viewers.has(viewer.sessionId) && !viewer.open) {
+          this.applied.delete(viewer.sessionId);
+          this.engines.delete(viewer.sessionId);
         }
       },
     };
@@ -142,9 +146,12 @@ export class BrowserBridge {
     if (stream.kind === "browser.tabs") {
       const engineChanged =
         stream.engine !== undefined && this.engines.get(stream.sessionId) !== stream.engine;
-      if (stream.engine) this.engines.set(stream.sessionId, stream.engine);
+      if (stream.tabs.length === 0) {
+        this.engines.delete(stream.sessionId);
+      } else if (stream.engine) {
+        setBounded(this.engines, stream.sessionId, stream.engine, MAX_TRACKED_SESSIONS);
+      }
       if (stream.tabs.length === 0 || engineChanged) this.applied.delete(stream.sessionId);
-      // A closed browser, or one moved to the runner's Chromium, has no dialogs open.
       if ((stream.tabs.length === 0 || engineChanged) && this.dialogs.delete(stream.sessionId)) {
         for (const v of this.viewers.get(stream.sessionId) ?? []) {
           send(v.ws, { type: "dialogs", dialogs: [] });
@@ -280,13 +287,18 @@ export class BrowserBridge {
           height: Math.min(size.height, 4320),
           deviceScaleFactor: size.deviceScaleFactor,
         });
-        this.applied.set(sessionId, {
-          key,
-          width: result.width ?? size.width,
-          height: result.height ?? size.height,
-          deviceScaleFactor: result.deviceScaleFactor ?? size.deviceScaleFactor,
-          fixed: result.fixed === true,
-        });
+        setBounded(
+          this.applied,
+          sessionId,
+          {
+            key,
+            width: result.width ?? size.width,
+            height: result.height ?? size.height,
+            deviceScaleFactor: result.deviceScaleFactor ?? size.deviceScaleFactor,
+            fixed: result.fixed === true,
+          },
+          MAX_TRACKED_SESSIONS,
+        );
         this.announceViewport(sessionId);
       } catch (error) {
         // Not open yet: applied when it opens.
@@ -351,11 +363,11 @@ export class BrowserBridge {
   }
 
   private noteEngine(sessionId: string, engine: BrowserEngine | undefined): void {
-    if (engine) this.engines.set(sessionId, engine);
+    if (engine) setBounded(this.engines, sessionId, engine, MAX_TRACKED_SESSIONS);
   }
 
   private noteDialogs(sessionId: string, dialogs: BrowserDialog[]): void {
-    if (dialogs.length > 0) this.dialogs.set(sessionId, dialogs);
+    if (dialogs.length > 0) setBounded(this.dialogs, sessionId, dialogs, MAX_TRACKED_SESSIONS);
     else this.dialogs.delete(sessionId);
   }
 
@@ -374,6 +386,16 @@ export class BrowserBridge {
     const set = this.viewers.get(v.sessionId);
     set?.delete(v);
     if (set?.size === 0) this.viewers.delete(v.sessionId);
+  }
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
   }
 }
 

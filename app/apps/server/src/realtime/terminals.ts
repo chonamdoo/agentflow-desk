@@ -29,21 +29,30 @@ export interface TerminalBridgeDeps extends RunnerDeps {
  * makes every pty id (`pty-<uuid>`), so ids are unique across runners and output, exits and
  * sockets stay keyed by pty id alone.
  */
+const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_EXITED_PTYS = 1024;
+
 export class TerminalBridge {
   private readonly sockets = new Map<string, Set<WSContext>>();
   /** The runner of each terminal opened or attached through this server. */
   private readonly runners = new Map<string, RunnerPort>();
+  private readonly exited = new Set<string>();
 
   constructor(private readonly deps: TerminalBridgeDeps) {}
 
   handlers(query: TerminalQuery): WSEvents {
     let ptyId: string | undefined;
+    let closed = false;
     return {
       onOpen: (_event, ws) => {
-        // Set before `opened` is sent, so input the client sends right away is not dropped.
-        void this.open(ws, query, (id) => {
-          ptyId = id;
-        });
+        void this.open(
+          ws,
+          query,
+          (id) => {
+            ptyId = id;
+          },
+          () => closed,
+        );
       },
       onMessage: (event, ws) => {
         if (!ptyId) return;
@@ -58,7 +67,8 @@ export class TerminalBridge {
         );
       },
       onClose: (_event, ws) => {
-        if (ptyId) this.sockets.get(ptyId)?.delete(ws);
+        closed = true;
+        if (ptyId) this.detach(ptyId, ws);
       },
     };
   }
@@ -66,7 +76,10 @@ export class TerminalBridge {
   /** Runner stream data: terminal output goes to the attached sockets. */
   onStream(stream: RunnerStream): void {
     if (stream.kind !== "pty.output") return;
-    for (const ws of this.sockets.get(stream.ptyId) ?? []) ws.send(stream.data);
+    for (const ws of this.sockets.get(stream.ptyId) ?? []) {
+      if (!isWritable(ws) || buffered(ws) > MAX_BUFFERED_BYTES) continue;
+      ws.send(stream.data);
+    }
   }
 
   /** Committed events: tell sockets when their terminal exits. */
@@ -74,9 +87,15 @@ export class TerminalBridge {
     for (const e of events) {
       if (e.type !== "pty.exited") continue;
       const { ptyId, exitCode } = (e as EventOf<"pty.exited">).payload;
-      if (!this.sockets.get(ptyId)?.size) this.runners.delete(ptyId);
-      for (const ws of this.sockets.get(ptyId) ?? [])
-        control(ws, { type: "exited", ptyId, exitCode });
+      const attached = this.sockets.get(ptyId);
+      if (!attached?.size) {
+        this.sockets.delete(ptyId);
+        this.runners.delete(ptyId);
+        this.exited.delete(ptyId);
+        continue;
+      }
+      this.markExited(ptyId);
+      for (const ws of attached) control(ws, { type: "exited", ptyId, exitCode });
     }
   }
 
@@ -84,17 +103,23 @@ export class TerminalBridge {
     ws: WSContext,
     query: TerminalQuery,
     onReady: (ptyId: string) => void,
+    isClosed: () => boolean,
   ): Promise<void> {
+    let attachedPtyId: string | undefined;
+    let createdNew = false;
     try {
       if (query.ptyId) {
         const runner = this.runners.get(query.ptyId) ?? this.runnerFor(query.sessionId);
         const attached = await runner.request({ name: "pty.attach", ptyId: query.ptyId });
+        if (isClosed()) return;
         this.deps.legacyGuard?.assertTerminalOpenAllowed(attached.cwd ?? null);
         this.runners.set(query.ptyId, runner);
         this.attach(query.ptyId, ws);
+        attachedPtyId = query.ptyId;
+        if (attached.exited) this.markExited(query.ptyId);
         onReady(query.ptyId);
         control(ws, { type: "opened", ptyId: query.ptyId, pid: attached.pid, attached: true });
-        if (attached.scrollback) ws.send(attached.scrollback);
+        if (attached.scrollback && isWritable(ws)) ws.send(attached.scrollback);
         if (attached.exited) {
           control(ws, { type: "exited", ptyId: query.ptyId, exitCode: attached.exitCode });
         }
@@ -106,6 +131,8 @@ export class TerminalBridge {
       const runner = this.runnerFor(query.sessionId);
       this.runners.set(ptyId, runner);
       this.attach(ptyId, ws);
+      attachedPtyId = ptyId;
+      createdNew = true;
       const opened = await runner.request({
         name: "pty.open",
         ptyId,
@@ -114,11 +141,22 @@ export class TerminalBridge {
         rows: query.rows,
         ...(query.sessionId ? { sessionId: query.sessionId } : {}),
       });
+      if (isClosed()) {
+        this.detach(ptyId, ws);
+        return;
+      }
       onReady(ptyId);
       control(ws, { type: "opened", ptyId, pid: opened.pid, attached: false });
       if (query.command)
         await runner.request({ name: "pty.input", ptyId, data: `${query.command}\r` });
     } catch (error) {
+      if (attachedPtyId) {
+        this.detach(attachedPtyId, ws);
+        if (createdNew && !this.sockets.has(attachedPtyId)) {
+          this.runners.delete(attachedPtyId);
+          this.exited.delete(attachedPtyId);
+        }
+      }
       control(ws, { type: "error", message: errorMessage(error) });
       ws.close(1011, "terminal unavailable");
     }
@@ -135,12 +173,12 @@ export class TerminalBridge {
         return;
       case "kill": {
         await runner.request({ name: "pty.close", ptyId });
-        // A terminal closed on request reports no exit event of its own.
         for (const ws of this.sockets.get(ptyId) ?? []) {
           control(ws, { type: "exited", ptyId, exitCode: null });
         }
         this.sockets.delete(ptyId);
         this.runners.delete(ptyId);
+        this.exited.delete(ptyId);
         return;
       }
     }
@@ -156,8 +194,37 @@ export class TerminalBridge {
     set.add(ws);
     this.sockets.set(ptyId, set);
   }
+
+  private detach(ptyId: string, ws: WSContext): void {
+    const set = this.sockets.get(ptyId);
+    if (!set) return;
+    set.delete(ws);
+    if (set.size > 0) return;
+    this.sockets.delete(ptyId);
+    if (this.exited.delete(ptyId)) this.runners.delete(ptyId);
+  }
+
+  private markExited(ptyId: string): void {
+    this.exited.delete(ptyId);
+    this.exited.add(ptyId);
+    while (this.exited.size > MAX_EXITED_PTYS) {
+      const oldest = this.exited.values().next().value;
+      if (oldest === undefined) break;
+      this.exited.delete(oldest);
+      if (!this.sockets.has(oldest)) this.runners.delete(oldest);
+    }
+  }
+}
+
+function isWritable(ws: WSContext): boolean {
+  return ws.readyState === undefined || ws.readyState === 1;
+}
+
+function buffered(ws: WSContext): number {
+  const raw = ws.raw as { bufferedAmount?: number } | undefined;
+  return raw?.bufferedAmount ?? 0;
 }
 
 function control(ws: WSContext, msg: TerminalServerMessage): void {
-  ws.send(`${TERMINAL_CONTROL_PREFIX}${JSON.stringify(msg)}`);
+  if (isWritable(ws)) ws.send(`${TERMINAL_CONTROL_PREFIX}${JSON.stringify(msg)}`);
 }

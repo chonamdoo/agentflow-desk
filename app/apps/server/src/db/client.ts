@@ -44,6 +44,11 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
   client.exec("PRAGMA synchronous = NORMAL;");
   client.exec("PRAGMA foreign_keys = ON;");
   client.exec("PRAGMA busy_timeout = 5000;");
+  client.exec("PRAGMA cache_size = -2000;");
+  client.exec("PRAGMA wal_autocheckpoint = 1000;");
+  client.exec("PRAGMA journal_size_limit = 33554432;");
+  client.exec("PRAGMA mmap_size = 0;");
+  client.exec("PRAGMA temp_store = FILE;");
   const db = createDrizzle(client);
   migrate(db, { migrationsFolder: findMigrationsDir(migrationsDir) });
   const store = new EventStore(db);
@@ -53,7 +58,14 @@ export function openDatabase(file: string, migrationsDir?: string): Database {
     db,
     client,
     close: () => {
-      if (client.isOpen) client.close();
+      if (client.isOpen) {
+        if (file !== ":memory:") {
+          try {
+            client.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+          } catch {}
+        }
+        client.close();
+      }
     },
   };
 }

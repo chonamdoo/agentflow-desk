@@ -35,12 +35,16 @@ export interface PricedRow {
 
 export type LedgerRow = Omit<PricedRow, "costUsd" | "costSource" | "day">;
 
+const MAX_DAY_FORMATS = 64;
 const dayFormats = new Map<string, Intl.DateTimeFormat>();
 
 /** The local day (YYYY-MM-DD) an instant falls on in `timeZone`. */
 export function dayKey(ts: string | number | Date, timeZone: string): string {
   let fmt = dayFormats.get(timeZone);
-  if (!fmt) {
+  if (fmt) {
+    dayFormats.delete(timeZone);
+    dayFormats.set(timeZone, fmt);
+  } else {
     fmt = new Intl.DateTimeFormat("en-CA", {
       timeZone,
       year: "numeric",
@@ -48,6 +52,11 @@ export function dayKey(ts: string | number | Date, timeZone: string): string {
       day: "2-digit",
     });
     dayFormats.set(timeZone, fmt);
+    while (dayFormats.size > MAX_DAY_FORMATS) {
+      const oldest = dayFormats.keys().next().value;
+      if (oldest === undefined) break;
+      dayFormats.delete(oldest);
+    }
   }
   return fmt.format(new Date(ts));
 }

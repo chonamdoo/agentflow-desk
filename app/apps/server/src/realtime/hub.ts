@@ -20,6 +20,9 @@ const MAX_CATCH_UP = 50_000;
 const MAX_WATCH_REPLAY = 20_000;
 /** A client with this many undelivered events is told to resync (it cannot keep up). */
 const MAX_PENDING = 10_000;
+const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_WATCHES_PER_CLIENT = 64;
 const BATCH = 500;
 
 interface Watch {
@@ -35,6 +38,7 @@ interface Client {
   sessionIds: Set<string> | undefined;
   agentEvents: boolean;
   pending: RawEventEnvelope[];
+  pendingBytes: number;
   watches: Map<string, Watch>;
   timer: NodeJS.Timeout | undefined;
   inboxPending: boolean;
@@ -96,6 +100,7 @@ export class WsHub {
           sessionIds: undefined,
           agentEvents: true,
           pending: [],
+          pendingBytes: 0,
           watches: new Map(),
           timer: undefined,
           inboxPending: false,
@@ -127,6 +132,7 @@ export class WsHub {
           case "unsubscribe":
             client.lastSent = undefined;
             client.pending = [];
+            client.pendingBytes = 0;
             break;
           case "subscribe":
             this.subscribe(client, msg.fromSeq, msg.sessionIds, msg.agentEvents);
@@ -141,8 +147,7 @@ export class WsHub {
       },
       onClose: () => {
         if (!client) return;
-        clearTimeout(client.timer);
-        this.clients.delete(client);
+        this.detachClient(client);
       },
     };
   }
@@ -185,11 +190,22 @@ export class WsHub {
 
   close(): void {
     this.unsubscribe();
-    for (const client of this.clients) {
-      clearTimeout(client.timer);
+    for (const client of [...this.clients]) {
+      this.detachClient(client);
       client.ws.close(1001, "server stopping");
     }
     this.clients.clear();
+  }
+
+  private detachClient(client: Client): void {
+    clearTimeout(client.timer);
+    client.timer = undefined;
+    client.pending = [];
+    client.pendingBytes = 0;
+    client.watches.clear();
+    client.sessionIds = undefined;
+    client.lastSent = undefined;
+    this.clients.delete(client);
   }
 
   private subscribe(
@@ -200,6 +216,7 @@ export class WsHub {
   ): void {
     const head = this.store.headSeq();
     client.pending = [];
+    client.pendingBytes = 0;
     if (fromSeq > head) {
       send(client.ws, { type: "resync", reason: "server_restarted", seq: head });
       return;
@@ -212,6 +229,11 @@ export class WsHub {
     client.agentEvents = agentEvents;
     let cursor = fromSeq;
     for (;;) {
+      if (buffered(client.ws) > MAX_BUFFERED_BYTES) {
+        client.lastSent = undefined;
+        send(client.ws, { type: "resync", reason: "too_far_behind", seq: head });
+        return;
+      }
       const batch = this.store.listAfter(cursor, BATCH, sessionIds);
       if (batch.length === 0) break;
       const visible = batch.filter((e) => this.visible(client, e));
@@ -248,19 +270,38 @@ export class WsHub {
       threadIds: threadIds ? new Set(threadIds) : undefined,
       dirty: emptyDirty(),
     };
+    client.watches.delete(sessionId);
     client.watches.set(sessionId, watch);
+    while (client.watches.size > MAX_WATCHES_PER_CLIENT) {
+      const oldest = client.watches.keys().next().value;
+      if (oldest === undefined) break;
+      client.watches.delete(oldest);
+    }
     if (fromSeq > head) {
       send(client.ws, { type: "transcript_resync", sessionId, seq: head });
       return;
     }
-    const events = this.store
-      .listAfter(fromSeq, MAX_WATCH_REPLAY + 1, [sessionId])
-      .filter((e) => e.sessionId === sessionId);
-    if (events.length > MAX_WATCH_REPLAY) {
-      send(client.ws, { type: "transcript_resync", sessionId, seq: head });
-      return;
+    let cursor = fromSeq;
+    let seen = 0;
+    for (;;) {
+      const batch = this.store.listAfter(cursor, BATCH, [sessionId]);
+      if (batch.length === 0) break;
+      let sessionEvents: RawEventEnvelope[] | undefined;
+      for (const e of batch) {
+        if (e.sessionId !== sessionId) continue;
+        seen += 1;
+        if (seen > MAX_WATCH_REPLAY) {
+          watch.dirty = emptyDirty();
+          send(client.ws, { type: "transcript_resync", sessionId, seq: head });
+          return;
+        }
+        if (!sessionEvents) sessionEvents = [];
+        sessionEvents.push(e);
+      }
+      if (sessionEvents) collectDirty(watch.dirty, sessionEvents, sessionId, watch.threadIds);
+      cursor = batch.at(-1)?.seq ?? cursor;
+      if (batch.length < BATCH) break;
     }
-    collectDirty(watch.dirty, events, sessionId, watch.threadIds);
     watch.dirty.seq = head;
     this.sendTranscript(client, sessionId, watch);
   }
@@ -269,8 +310,7 @@ export class WsHub {
     let closed = 0;
     for (const client of [...this.clients]) {
       if (client.sessionId !== sessionId) continue;
-      if (client.timer) clearTimeout(client.timer);
-      this.clients.delete(client);
+      this.detachClient(client);
       try {
         client.ws.close(4001, "session_revoked");
       } catch {}
@@ -283,8 +323,7 @@ export class WsHub {
     let closed = 0;
     for (const client of [...this.clients]) {
       if (!client.sessionId) continue;
-      if (client.timer) clearTimeout(client.timer);
-      this.clients.delete(client);
+      this.detachClient(client);
       try {
         client.ws.close(4001, "session_revoked");
       } catch {}
@@ -304,14 +343,23 @@ export class WsHub {
       let schedule = false;
       const lastSent = client.lastSent;
       if (lastSent !== undefined) {
+        let overflow = false;
         for (const e of events) {
-          if (e.seq > lastSent && this.visible(client, e)) client.pending.push(e);
+          if (e.seq > lastSent && this.visible(client, e)) {
+            client.pending.push(e);
+            client.pendingBytes += estimateEventBytes(e);
+            if (client.pending.length > MAX_PENDING || client.pendingBytes > MAX_PENDING_BYTES) {
+              overflow = true;
+              break;
+            }
+          }
         }
         const last = events.at(-1);
         if (last) client.lastSent = Math.max(lastSent, last.seq);
         schedule = client.pending.length > 0;
-        if (client.pending.length > MAX_PENDING) {
+        if (overflow) {
           client.pending = [];
+          client.pendingBytes = 0;
           client.lastSent = undefined;
           send(client.ws, { type: "resync", reason: "gap", seq: this.store.headSeq() });
           schedule = false;
@@ -330,9 +378,25 @@ export class WsHub {
   private flush(client: Client): void {
     client.timer = undefined;
     if (!this.clients.has(client)) return;
+    if (buffered(client.ws) > MAX_BUFFERED_BYTES) {
+      const head = this.store.headSeq();
+      if (client.pending.length > 0 || client.lastSent !== undefined) {
+        client.pending = [];
+        client.pendingBytes = 0;
+        client.lastSent = undefined;
+        send(client.ws, { type: "resync", reason: "gap", seq: head });
+      }
+      for (const [sessionId, watch] of client.watches) {
+        if (!isDirty(watch.dirty)) continue;
+        watch.dirty = emptyDirty();
+        send(client.ws, { type: "transcript_resync", sessionId, seq: head });
+      }
+      return;
+    }
     if (client.pending.length > 0) {
       const events = this.present(client.pending);
       client.pending = [];
+      client.pendingBytes = 0;
       send(client.ws, { type: "events", events });
     }
     for (const [sessionId, watch] of client.watches) {
@@ -350,6 +414,30 @@ export class WsHub {
     const coalesced = coalesceEvents(events).map((e) => clientEvent(e, this.artifacts));
     return this.opts.presentDomainEvents?.(coalesced) ?? coalesced;
   }
+}
+
+function buffered(ws: WSContext): number {
+  const raw = ws.raw as { bufferedAmount?: number } | undefined;
+  return raw?.bufferedAmount ?? 0;
+}
+
+function estimateValueBytes(value: unknown, depth = 0): number {
+  if (typeof value === "string") return value.length * 2;
+  if (value === null || value === undefined || typeof value !== "object") return 16;
+  if (depth >= 4) return 64;
+  let total = 32;
+  if (Array.isArray(value)) {
+    for (const item of value) total += estimateValueBytes(item, depth + 1);
+    return total;
+  }
+  for (const v of Object.values(value as Record<string, unknown>)) {
+    total += estimateValueBytes(v, depth + 1);
+  }
+  return total;
+}
+
+function estimateEventBytes(event: RawEventEnvelope): number {
+  return 128 + event.type.length * 2 + estimateValueBytes(event.payload);
 }
 
 function send(ws: WSContext, msg: UiServerMessage): void {
