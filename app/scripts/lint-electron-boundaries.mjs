@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import { extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,52 +20,24 @@ function getAstParseSync() {
 }
 
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
-
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".turbo", "drizzle", "fixtures"]);
+const TEST_DIR_SEGMENTS = new Set(["__tests__", "test", "tests", "e2e"]);
 
-const RENDERER_FORBIDDEN_NODE_BUILTINS = new Set([
-  "fs",
-  "path",
-  "child_process",
-  "os",
-  "net",
-  "http",
-  "https",
-  "crypto",
-  "worker_threads",
-  "stream",
-  "zlib",
-  "url",
-  "dgram",
-  "tls",
-  "module",
-  "vm",
-  "dns",
-  "http2",
-  "cluster",
-  "inspector",
-  "v8",
-  "readline",
-  "tty",
+const ALL_NODE_BUILTINS = new Set([
+  ...builtinModules.map((mod) => (mod.startsWith("node:") ? mod.slice(5) : mod).split("/")[0]),
+  "original-fs",
 ]);
 
-const PRELOAD_FORBIDDEN_NODE_BUILTINS = new Set([
-  "child_process",
+const SYNC_IO_SOURCE_MODULES = new Set([
   "fs",
-  "net",
-  "http",
-  "https",
-  "dgram",
-  "tls",
-  "http2",
-  "worker_threads",
-  "cluster",
-  "dns",
-  "vm",
-  "module",
+  "node:fs",
+  "original-fs",
+  "node:original-fs",
+  "child_process",
+  "node:child_process",
 ]);
 
-const SYNC_IO_SOURCE_MODULES = new Set(["fs", "node:fs", "child_process", "node:child_process"]);
+const MODULE_LOADER_NAMES = new Set(["module", "node:module"]);
 
 const BLOCKING_SYNC_IO_FNS = new Set([
   "readFileSync",
@@ -75,12 +47,11 @@ const BLOCKING_SYNC_IO_FNS = new Set([
   "spawnSync",
 ]);
 
+const FUNCTION_INVOKE_PROPS = new Set(["call", "apply", "bind"]);
+
 export const DEFAULT_MAIN_SYNC_IO_ALLOWLIST = new Set([
   "apps/desktop/src/main/diagnostics.ts",
-  "apps/desktop/src/main/exit.ts",
   "apps/desktop/src/main/first-run.ts",
-  "apps/desktop/src/main/login-shell-path.ts",
-  "apps/desktop/src/main/main.ts",
   "apps/desktop/src/main/server-plan.ts",
   "apps/desktop/src/main/updates/updater.ts",
   "apps/desktop/src/main/versions.ts",
@@ -133,8 +104,6 @@ function classifyLayer(relPosix) {
   return null;
 }
 
-const TEST_DIR_SEGMENTS = new Set(["__tests__", "test", "tests", "e2e"]);
-
 function isTestFile(relPosix) {
   if (relPosix.includes(".test.") || relPosix.includes(".spec.")) return true;
   return relPosix.split("/").some((segment) => TEST_DIR_SEGMENTS.has(segment));
@@ -143,6 +112,7 @@ function isTestFile(relPosix) {
 function isCheckableSourceFile(relPosix) {
   if (classifyLayer(relPosix) === null) return false;
   if (isTestFile(relPosix)) return false;
+  if (relPosix.split("/").some((segment) => SKIP_DIRS.has(segment))) return false;
   if (relPosix.endsWith(".d.ts") || relPosix.endsWith(".d.mts") || relPosix.endsWith(".d.cts")) {
     return false;
   }
@@ -178,6 +148,70 @@ function walkEstree(node, visitor, parent = null) {
   }
 }
 
+function collectPatternBindingNames(pattern, out) {
+  if (!pattern || typeof pattern !== "object") return;
+  if (pattern.type === "Identifier") {
+    out.add(pattern.name);
+    return;
+  }
+  if (pattern.type === "AssignmentPattern") {
+    collectPatternBindingNames(pattern.left, out);
+    return;
+  }
+  if (pattern.type === "RestElement") {
+    collectPatternBindingNames(pattern.argument, out);
+    return;
+  }
+  if (pattern.type === "ArrayPattern") {
+    for (const elem of pattern.elements ?? []) collectPatternBindingNames(elem, out);
+    return;
+  }
+  if (pattern.type === "ObjectPattern") {
+    for (const prop of pattern.properties ?? []) {
+      if (prop.type === "RestElement") collectPatternBindingNames(prop.argument, out);
+      else if (prop.type === "Property") collectPatternBindingNames(prop.value, out);
+    }
+  }
+}
+
+function walkEstreeWithShadows(node, visitor, shadowed = new Set(), parent = null) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkEstreeWithShadows(item, visitor, shadowed, parent);
+    return;
+  }
+  if (typeof node.type !== "string") return;
+
+  let nextShadowed = shadowed;
+  if (
+    node.type === "FunctionDeclaration" ||
+    node.type === "FunctionExpression" ||
+    node.type === "ArrowFunctionExpression"
+  ) {
+    const paramNames = new Set();
+    for (const param of node.params ?? []) collectPatternBindingNames(param, paramNames);
+    if (paramNames.size > 0) {
+      nextShadowed = new Set(shadowed);
+      for (const name of paramNames) nextShadowed.add(name);
+    }
+  } else if (node.type === "CatchClause" && node.param) {
+    const catchNames = new Set();
+    collectPatternBindingNames(node.param, catchNames);
+    if (catchNames.size > 0) {
+      nextShadowed = new Set(shadowed);
+      for (const name of catchNames) nextShadowed.add(name);
+    }
+  }
+
+  visitor(node, nextShadowed, parent);
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "start" || key === "end" || key === "loc" || key === "range") continue;
+    if (value && typeof value === "object") {
+      walkEstreeWithShadows(value, visitor, nextShadowed, node);
+    }
+  }
+}
+
 function unwrapExpr(node) {
   let cur = node;
   while (cur) {
@@ -201,6 +235,22 @@ function unwrapExpr(node) {
   return cur;
 }
 
+function unwrapBindingTarget(pattern) {
+  let cur = pattern;
+  while (cur?.type === "AssignmentPattern") {
+    cur = cur.left;
+  }
+  return cur?.type === "Identifier" ? cur.name : null;
+}
+
+function objectPatternPropertyKey(prop) {
+  if (prop?.type !== "Property") return null;
+  if (!prop.computed && prop.key?.type === "Identifier") return prop.key.name;
+  const lit = unwrapExpr(prop.key);
+  if (lit?.type === "Literal" && typeof lit.value === "string") return lit.value;
+  return null;
+}
+
 function memberPropertyName(memberNode) {
   if (memberNode?.type !== "MemberExpression") return null;
   if (!memberNode.computed && memberNode.property?.type === "Identifier") {
@@ -222,113 +272,87 @@ function memberPropertyName(memberNode) {
   return null;
 }
 
-function evalStaticString(rawNode, constBindings, depth = 0, visited = new Set()) {
-  if (!rawNode || depth > 8) return null;
+function evalStaticStrings(rawNode, constBindings, depth = 0, visited = new Set()) {
+  if (!rawNode || depth > 8) return [];
   const node = unwrapExpr(rawNode);
-  if (!node) return null;
+  if (!node) return [];
   if (node.type === "Literal" && typeof node.value === "string") {
-    return node.value;
+    return [node.value];
   }
   if (node.type === "TemplateLiteral") {
-    let out = "";
     const quasis = node.quasis ?? [];
     const exprs = node.expressions ?? [];
-    for (let i = 0; i < quasis.length; i += 1) {
-      out += quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? "";
-      if (i < exprs.length) {
-        const part = evalStaticString(exprs[i], constBindings, depth + 1, visited);
-        if (part === null) return null;
-        out += part;
+    let acc = [quasis[0]?.value?.cooked ?? quasis[0]?.value?.raw ?? ""];
+    for (let i = 0; i < exprs.length; i += 1) {
+      const parts = evalStaticStrings(exprs[i], constBindings, depth + 1, visited);
+      if (parts.length === 0) return [];
+      const tail = quasis[i + 1]?.value?.cooked ?? quasis[i + 1]?.value?.raw ?? "";
+      const next = [];
+      for (const prefix of acc) {
+        for (const part of parts) {
+          next.push(`${prefix}${part}${tail}`);
+          if (next.length >= 16) break;
+        }
+        if (next.length >= 16) break;
       }
+      acc = next;
     }
-    return out;
+    return acc;
   }
   if (node.type === "BinaryExpression" && node.operator === "+") {
-    const left = evalStaticString(node.left, constBindings, depth + 1, visited);
-    const right = evalStaticString(node.right, constBindings, depth + 1, visited);
-    return left !== null && right !== null ? `${left}${right}` : null;
+    const lefts = evalStaticStrings(node.left, constBindings, depth + 1, visited);
+    const rights = evalStaticStrings(node.right, constBindings, depth + 1, visited);
+    if (lefts.length === 0 || rights.length === 0) return [];
+    const combined = [];
+    for (const l of lefts) {
+      for (const r of rights) {
+        combined.push(`${l}${r}`);
+        if (combined.length >= 16) return combined;
+      }
+    }
+    return combined;
   }
   if (node.type === "Identifier") {
-    if (visited.has(node.name)) return null;
-    const init = constBindings.get(node.name);
-    if (!init) return null;
+    if (visited.has(node.name)) return [];
+    const inits = constBindings.get(node.name);
+    if (!inits || inits.length === 0) return [];
     const nextVisited = new Set(visited);
     nextVisited.add(node.name);
-    return evalStaticString(init, constBindings, depth + 1, nextVisited);
+    const out = new Set();
+    for (const init of inits) {
+      for (const value of evalStaticStrings(init, constBindings, depth + 1, nextVisited)) {
+        out.add(value);
+        if (out.size >= 16) break;
+      }
+    }
+    return [...out];
   }
-  return null;
+  return [];
 }
 
-function collectModuleContext(ast) {
-  const constBindings = new Map();
-  const shadowedNames = new Set();
-  const createRequireCallables = new Set();
-  const moduleNamespaces = new Set();
-  const customRequireFns = new Set();
-
-  walkEstree(ast.program, (node) => {
-    if (node.type === "ImportDeclaration" && node.importKind !== "type") {
-      const spec = node.source?.value;
-      if (spec === "node:module" || spec === "module") {
-        for (const item of node.specifiers ?? []) {
-          if (item.type === "ImportNamespaceSpecifier" || item.type === "ImportDefaultSpecifier") {
-            moduleNamespaces.add(item.local.name);
-          } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
-            const imported =
-              item.imported.type === "Identifier"
-                ? item.imported.name
-                : String(item.imported.value);
-            if (imported === "createRequire") {
-              createRequireCallables.add(item.local.name);
-            }
-          }
-        }
-      }
-    }
-    if (node.type === "VariableDeclaration" && node.kind === "const") {
-      for (const decl of node.declarations ?? []) {
-        if (decl.id?.type === "Identifier" && decl.init) {
-          if (constBindings.has(decl.id.name) || shadowedNames.has(decl.id.name)) {
-            constBindings.delete(decl.id.name);
-            shadowedNames.add(decl.id.name);
-          } else {
-            constBindings.set(decl.id.name, decl.init);
-          }
-        }
-      }
-    }
-  });
-
-  walkEstree(ast.program, (node) => {
-    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
-      const init = unwrapExpr(node.init);
-      if (init?.type !== "CallExpression") return;
-      const callee = unwrapExpr(init.callee);
-      if (callee?.type === "Identifier" && createRequireCallables.has(callee.name)) {
-        customRequireFns.add(node.id.name);
-      } else if (
-        callee?.type === "MemberExpression" &&
-        memberPropertyName(callee) === "createRequire"
-      ) {
-        const obj = unwrapExpr(callee.object);
-        if (obj?.type === "Identifier" && moduleNamespaces.has(obj.name)) {
-          customRequireFns.add(node.id.name);
-        }
-      }
-    }
-  });
-
-  return { constBindings, customRequireFns };
+function isProcessObject(rawNode) {
+  const node = unwrapExpr(rawNode);
+  if (node?.type === "Identifier" && node.name === "process") return true;
+  if (node?.type === "MemberExpression" && memberPropertyName(node) === "process") {
+    const root = unwrapExpr(node.object);
+    return root?.type === "Identifier" && root.name === "globalThis";
+  }
+  return false;
 }
 
-function isRequireLikeCall(callee, customRequireFns) {
+function isGetBuiltinModuleCall(callee, builtinModuleFns) {
   if (!callee) return false;
-  if (callee.type === "Identifier") {
-    return callee.name === "require" || customRequireFns.has(callee.name);
+  if (callee.type === "Identifier" && builtinModuleFns.has(callee.name)) return true;
+  if (callee.type === "MemberExpression" && memberPropertyName(callee) === "getBuiltinModule") {
+    return isProcessObject(callee.object);
   }
-  if (callee.type === "MemberExpression") {
-    const prop = memberPropertyName(callee);
-    if (prop !== "require") return false;
+  return false;
+}
+
+function isBaseRequireCallee(callee) {
+  if (!callee) return false;
+  if (callee.type === "Identifier" && callee.name === "require") return true;
+  if (callee.type === "MemberExpression" && memberPropertyName(callee) === "require") {
     const obj = unwrapExpr(callee.object);
     return (
       obj?.type === "Identifier" &&
@@ -341,16 +365,158 @@ function isRequireLikeCall(callee, customRequireFns) {
   return false;
 }
 
-function isGetBuiltinModuleCall(callee) {
-  if (callee?.type !== "MemberExpression") return false;
-  if (memberPropertyName(callee) !== "getBuiltinModule") return false;
-  const obj = unwrapExpr(callee.object);
-  if (obj?.type === "Identifier" && obj.name === "process") return true;
-  if (obj?.type === "MemberExpression" && memberPropertyName(obj) === "process") {
-    const root = unwrapExpr(obj.object);
-    return root?.type === "Identifier" && root.name === "globalThis";
+function unwrapModuleSpecifiers(rawNode, ctx) {
+  let node = unwrapExpr(rawNode);
+  if (node?.type === "AwaitExpression") {
+    node = unwrapExpr(node.argument);
+  }
+  if (!node) return [];
+  if (node.type === "ImportExpression") {
+    return evalStaticStrings(node.source, ctx.constBindings);
+  }
+  if (node.type === "CallExpression") {
+    const callee = unwrapExpr(node.callee);
+    if (isRequireLikeCall(callee, ctx) || isGetBuiltinModuleCall(callee, ctx.builtinModuleFns)) {
+      return evalStaticStrings(node.arguments?.[0], ctx.constBindings);
+    }
+  }
+  return [];
+}
+
+function isCreateRequireCall(rawNode, ctx) {
+  const node = unwrapExpr(rawNode);
+  if (node?.type !== "CallExpression") return false;
+  const callee = unwrapExpr(node.callee);
+  if (!callee) return false;
+  if (callee.type === "Identifier" && ctx.createRequireCallables.has(callee.name)) return true;
+  if (callee.type === "MemberExpression" && memberPropertyName(callee) === "createRequire") {
+    const obj = unwrapExpr(callee.object);
+    if (obj?.type === "Identifier" && ctx.moduleNamespaces.has(obj.name)) return true;
+    const mods = unwrapModuleSpecifiers(obj, ctx);
+    return mods.some((spec) => MODULE_LOADER_NAMES.has(stripSpecifierQuery(spec)));
   }
   return false;
+}
+
+function isRequireLikeCall(callee, ctx) {
+  if (!callee) return false;
+  if (isBaseRequireCallee(callee)) return true;
+  if (callee.type === "Identifier" && ctx.customRequireFns.has(callee.name)) return true;
+  if (callee.type === "CallExpression" && isCreateRequireCall(callee, ctx)) return true;
+  return false;
+}
+
+function collectModuleContext(ast) {
+  const constBindings = new Map();
+  const createRequireCallables = new Set();
+  const moduleNamespaces = new Set();
+  const customRequireFns = new Set();
+  const builtinModuleFns = new Set();
+
+  walkEstree(ast.program, (node) => {
+    if (node.type === "VariableDeclaration" && node.kind === "const") {
+      for (const decl of node.declarations ?? []) {
+        if (decl.id?.type === "Identifier" && decl.init) {
+          let list = constBindings.get(decl.id.name);
+          if (!list) {
+            list = [];
+            constBindings.set(decl.id.name, list);
+          }
+          list.push(decl.init);
+        }
+      }
+    }
+  });
+
+  const ctx = {
+    constBindings,
+    createRequireCallables,
+    moduleNamespaces,
+    customRequireFns,
+    builtinModuleFns,
+  };
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    walkEstree(ast.program, (node) => {
+      if (node.type === "ImportDeclaration" && node.importKind !== "type") {
+        const spec = node.source?.value;
+        if (typeof spec === "string" && MODULE_LOADER_NAMES.has(stripSpecifierQuery(spec))) {
+          for (const item of node.specifiers ?? []) {
+            if (
+              item.type === "ImportNamespaceSpecifier" ||
+              item.type === "ImportDefaultSpecifier"
+            ) {
+              moduleNamespaces.add(item.local.name);
+            } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
+              const imported =
+                item.imported.type === "Identifier"
+                  ? item.imported.name
+                  : String(item.imported.value);
+              if (imported === "default") moduleNamespaces.add(item.local.name);
+              if (imported === "createRequire") createRequireCallables.add(item.local.name);
+            }
+          }
+        }
+        return;
+      }
+
+      if (
+        node.type === "TSImportEqualsDeclaration" &&
+        node.importKind !== "type" &&
+        node.moduleReference?.type === "TSExternalModuleReference" &&
+        node.id?.type === "Identifier"
+      ) {
+        const specs = evalStaticStrings(node.moduleReference.expression, constBindings);
+        if (specs.some((spec) => MODULE_LOADER_NAMES.has(stripSpecifierQuery(spec)))) {
+          moduleNamespaces.add(node.id.name);
+        }
+        return;
+      }
+
+      if (node.type === "VariableDeclarator" && node.init) {
+        const init = unwrapExpr(node.init);
+        if (isProcessObject(init) && node.id?.type === "ObjectPattern") {
+          for (const prop of node.id.properties ?? []) {
+            if (objectPatternPropertyKey(prop) === "getBuiltinModule") {
+              const target = unwrapBindingTarget(prop.value);
+              if (target) builtinModuleFns.add(target);
+            }
+          }
+        }
+        if (
+          init?.type === "MemberExpression" &&
+          memberPropertyName(init) === "getBuiltinModule" &&
+          isProcessObject(init.object) &&
+          node.id?.type === "Identifier"
+        ) {
+          builtinModuleFns.add(node.id.name);
+        }
+
+        const loadedSpecs = unwrapModuleSpecifiers(node.init, ctx);
+        const loadsModule = loadedSpecs.some((spec) =>
+          MODULE_LOADER_NAMES.has(stripSpecifierQuery(spec)),
+        );
+        if (loadsModule) {
+          if (node.id?.type === "Identifier") {
+            moduleNamespaces.add(node.id.name);
+          } else if (node.id?.type === "ObjectPattern") {
+            for (const prop of node.id.properties ?? []) {
+              const key = objectPatternPropertyKey(prop);
+              const target = unwrapBindingTarget(prop.value);
+              if (key === "createRequire" && target) createRequireCallables.add(target);
+              if (key === "default" && target) moduleNamespaces.add(target);
+            }
+          }
+        }
+
+        if (node.id?.type === "Identifier" && isCreateRequireCall(node.init, ctx)) {
+          customRequireFns.add(node.id.name);
+        }
+      }
+    });
+  }
+
+  return ctx;
 }
 
 function extractModuleReferences(ast, ctx) {
@@ -371,38 +537,33 @@ function extractModuleReferences(ast, ctx) {
       node.type === "TSImportEqualsDeclaration" &&
       node.moduleReference?.type === "TSExternalModuleReference"
     ) {
-      const spec = evalStaticString(node.moduleReference.expression, ctx.constBindings);
-      if (spec !== null) {
+      for (const spec of evalStaticStrings(node.moduleReference.expression, ctx.constBindings)) {
         refs.push({ specifier: spec, offset: node.moduleReference.start ?? node.start ?? 0 });
       }
       return;
     }
     if (node.type === "TSImportType") {
-      const spec = evalStaticString(node.source ?? node.argument, ctx.constBindings);
-      if (spec !== null) {
+      for (const spec of evalStaticStrings(node.source ?? node.argument, ctx.constBindings)) {
         refs.push({ specifier: spec, offset: node.start ?? 0 });
       }
       return;
     }
     if (node.type === "ImportExpression") {
-      const spec = evalStaticString(node.source, ctx.constBindings);
-      if (spec !== null) {
+      for (const spec of evalStaticStrings(node.source, ctx.constBindings)) {
         refs.push({ specifier: spec, offset: node.source?.start ?? node.start ?? 0 });
       }
       return;
     }
     if (node.type === "CallExpression") {
       const callee = unwrapExpr(node.callee);
-      if (isRequireLikeCall(callee, ctx.customRequireFns)) {
-        const spec = evalStaticString(node.arguments?.[0], ctx.constBindings);
-        if (spec !== null) {
+      if (isRequireLikeCall(callee, ctx)) {
+        for (const spec of evalStaticStrings(node.arguments?.[0], ctx.constBindings)) {
           refs.push({ specifier: spec, offset: node.arguments?.[0]?.start ?? node.start ?? 0 });
         }
         return;
       }
-      if (isGetBuiltinModuleCall(callee)) {
-        const spec = evalStaticString(node.arguments?.[0], ctx.constBindings);
-        if (spec !== null) {
+      if (isGetBuiltinModuleCall(callee, ctx.builtinModuleFns)) {
+        for (const spec of evalStaticStrings(node.arguments?.[0], ctx.constBindings)) {
           const normalized = spec.startsWith("node:") ? spec : `node:${spec}`;
           refs.push({
             specifier: normalized,
@@ -415,102 +576,108 @@ function extractModuleReferences(ast, ctx) {
   return refs;
 }
 
-function builtinRoot(specifier) {
-  const withoutPrefix = specifier.startsWith("node:") ? specifier.slice(5) : specifier;
+function stripSpecifierQuery(specifier) {
+  if (specifier.startsWith("#")) {
+    const qIdx = specifier.indexOf("?");
+    return qIdx === -1 ? specifier : specifier.slice(0, qIdx);
+  }
+  const idx = specifier.search(/[?#]/);
+  return idx === -1 ? specifier : specifier.slice(0, idx);
+}
+
+function builtinRoot(cleanSpecifier) {
+  const withoutPrefix = cleanSpecifier.startsWith("node:")
+    ? cleanSpecifier.slice(5)
+    : cleanSpecifier;
   const slashIdx = withoutPrefix.indexOf("/");
   return slashIdx === -1 ? withoutPrefix : withoutPrefix.slice(0, slashIdx);
 }
 
-function stripSpecifierQuery(specifier) {
-  const queryIdx = specifier.search(/[?#]/);
-  return queryIdx === -1 ? specifier : specifier.slice(0, queryIdx);
+function isNodeBuiltinSpecifier(cleanSpecifier) {
+  if (cleanSpecifier.startsWith("node:")) return true;
+  return ALL_NODE_BUILTINS.has(builtinRoot(cleanSpecifier));
 }
 
-function resolveRelativeSpecifier(relPosix, specifier) {
-  if (!specifier.startsWith(".")) return null;
-  const normalizedSpec = stripSpecifierQuery(specifier).replaceAll("\\", "/");
+function resolveRelativeSpecifier(relPosix, cleanSpecifier) {
+  if (!cleanSpecifier.startsWith(".")) return null;
+  const normalizedSpec = cleanSpecifier.replaceAll("\\", "/");
   return posix.normalize(posix.join(posix.dirname(relPosix), normalizedSpec));
 }
 
-function matchesPackagePrefix(specifier, pkg) {
-  return specifier === pkg || specifier.startsWith(`${pkg}/`);
+function matchesPackagePrefix(cleanSpecifier, pkg) {
+  return cleanSpecifier === pkg || cleanSpecifier.startsWith(`${pkg}/`);
 }
 
-function checkLayerSpecifier(layer, relPosix, specifier) {
-  const resolvedRel = resolveRelativeSpecifier(relPosix, specifier);
-  const root = builtinRoot(specifier);
+function checkLayerSpecifier(layer, relPosix, rawSpecifier) {
+  const clean = stripSpecifierQuery(rawSpecifier);
+  const resolvedRel = resolveRelativeSpecifier(relPosix, clean);
 
   if (layer === "renderer") {
-    if (matchesPackagePrefix(specifier, "electron")) {
+    if (matchesPackagePrefix(clean, "electron")) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_ELECTRON,
-        message: `Renderer module must not import "${specifier}"`,
+        message: `Renderer module must not import "${rawSpecifier}"`,
       };
     }
-    if (specifier.startsWith("node:") || RENDERER_FORBIDDEN_NODE_BUILTINS.has(root)) {
+    if (isNodeBuiltinSpecifier(clean)) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_NODE_BUILTIN,
-        message: `Renderer module must not import Node built-in "${specifier}"`,
+        message: `Renderer module must not import Node built-in "${rawSpecifier}"`,
       };
     }
     if (
-      matchesPackagePrefix(specifier, "@codeden/server") ||
-      matchesPackagePrefix(specifier, "@codeden/runner") ||
-      matchesPackagePrefix(specifier, "@codeden/desktop")
+      matchesPackagePrefix(clean, "@codeden/server") ||
+      matchesPackagePrefix(clean, "@codeden/runner") ||
+      matchesPackagePrefix(clean, "@codeden/desktop") ||
+      matchesPackagePrefix(clean, "@codeden/providers") ||
+      matchesPackagePrefix(clean, "@codeden/cli")
     ) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
-        message: `Renderer module must not import backend/desktop package "${specifier}"`,
+        message: `Renderer module must not import backend/desktop package "${rawSpecifier}"`,
       };
     }
     if (
       resolvedRel !== null &&
-      (resolvedRel === "apps/server" ||
-        resolvedRel.startsWith("apps/server/") ||
-        resolvedRel === "apps/runner" ||
-        resolvedRel.startsWith("apps/runner/") ||
-        resolvedRel === "apps/desktop/src/main" ||
-        resolvedRel.startsWith("apps/desktop/src/main/") ||
-        resolvedRel === "apps/desktop/src/server" ||
-        resolvedRel.startsWith("apps/desktop/src/server/") ||
-        resolvedRel === "apps/desktop/src/preload" ||
-        resolvedRel.startsWith("apps/desktop/src/preload/") ||
-        resolvedRel === ".." ||
-        resolvedRel.startsWith("../"))
+      resolvedRel !== "apps/web" &&
+      !resolvedRel.startsWith("apps/web/") &&
+      !resolvedRel.startsWith("docs/") &&
+      !resolvedRel.startsWith("packages/contracts/")
     ) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.RENDERER_NO_SERVER_OR_RUNNER,
-        message: `Renderer relative import "${specifier}" escapes into "${resolvedRel}"`,
+        message: `Renderer relative import "${rawSpecifier}" escapes into "${resolvedRel}"`,
       };
     }
     return null;
   }
 
   if (layer === "preload") {
-    if (
-      matchesPackagePrefix(specifier, "@codeden/web") ||
-      matchesPackagePrefix(specifier, "@codeden/server") ||
-      matchesPackagePrefix(specifier, "@codeden/runner")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        message: `Preload module must not import "${specifier}"`,
-      };
-    }
-    if (
-      resolvedRel !== null &&
-      !resolvedRel.startsWith("apps/desktop/src/preload/") &&
-      !resolvedRel.startsWith("apps/desktop/src/shared/")
-    ) {
-      return {
-        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
-        message: `Preload relative import "${specifier}" crosses into "${resolvedRel}"`,
-      };
-    }
-    if (PRELOAD_FORBIDDEN_NODE_BUILTINS.has(root)) {
+    if (isNodeBuiltinSpecifier(clean)) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_NODE_IO,
-        message: `Preload module must not import Node I/O built-in "${specifier}"`,
+        message: `Preload module must not import Node built-in "${rawSpecifier}"`,
+      };
+    }
+    if (resolvedRel !== null) {
+      if (
+        !resolvedRel.startsWith("apps/desktop/src/preload/") &&
+        !resolvedRel.startsWith("apps/desktop/src/shared/")
+      ) {
+        return {
+          ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
+          message: `Preload relative import "${rawSpecifier}" crosses into "${resolvedRel}"`,
+        };
+      }
+      return null;
+    }
+    if (
+      !matchesPackagePrefix(clean, "electron") &&
+      !matchesPackagePrefix(clean, "@codeden/contracts")
+    ) {
+      return {
+        ruleId: ELECTRON_BOUNDARY_RULES.PRELOAD_NO_APP_CROSS_IMPORT,
+        message: `Preload module must only import electron, @codeden/contracts, or shared channels (got "${rawSpecifier}")`,
       };
     }
     return null;
@@ -518,13 +685,13 @@ function checkLayerSpecifier(layer, relPosix, specifier) {
 
   if (layer === "main") {
     if (
-      matchesPackagePrefix(specifier, "react") ||
-      matchesPackagePrefix(specifier, "react-dom") ||
-      matchesPackagePrefix(specifier, "@codeden/web")
+      matchesPackagePrefix(clean, "react") ||
+      matchesPackagePrefix(clean, "react-dom") ||
+      matchesPackagePrefix(clean, "@codeden/web")
     ) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        message: `Main process module must not import renderer package "${specifier}"`,
+        message: `Main process module must not import renderer package "${rawSpecifier}"`,
       };
     }
     if (
@@ -533,7 +700,7 @@ function checkLayerSpecifier(layer, relPosix, specifier) {
     ) {
       return {
         ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_RENDERER_IMPORT,
-        message: `Main process relative import "${specifier}" crosses into "${resolvedRel}"`,
+        message: `Main process relative import "${rawSpecifier}" crosses into "${resolvedRel}"`,
       };
     }
   }
@@ -541,21 +708,42 @@ function checkLayerSpecifier(layer, relPosix, specifier) {
   return null;
 }
 
-function unwrapSyncIoModuleExpr(rawNode, ctx) {
-  let node = unwrapExpr(rawNode);
-  if (node?.type === "AwaitExpression") {
-    node = unwrapExpr(node.argument);
+function isSyncIoModuleExpr(rawNode, ctx, syncNamespaces, shadowed) {
+  const node = unwrapExpr(rawNode);
+  if (!node) return false;
+  if (node.type === "Identifier" && !shadowed.has(node.name) && syncNamespaces.has(node.name)) {
+    return true;
   }
+  if (node.type === "MemberExpression" && memberPropertyName(node) === "default") {
+    return isSyncIoModuleExpr(node.object, ctx, syncNamespaces, shadowed);
+  }
+  const specs = unwrapModuleSpecifiers(node, ctx);
+  return specs.some((spec) => SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec)));
+}
+
+function resolveSyncIoExprName(rawNode, ctx, syncCallables, syncNamespaces, shadowed) {
+  const node = unwrapExpr(rawNode);
   if (!node) return null;
-  if (node.type === "ImportExpression") {
-    const spec = evalStaticString(node.source, ctx.constBindings);
-    return spec && SYNC_IO_SOURCE_MODULES.has(spec) ? spec : null;
+  if (node.type === "Identifier" && !shadowed.has(node.name)) {
+    return syncCallables.get(node.name) ?? null;
+  }
+  if (node.type === "MemberExpression") {
+    const prop = memberPropertyName(node);
+    if (prop && FUNCTION_INVOKE_PROPS.has(prop)) {
+      return resolveSyncIoExprName(node.object, ctx, syncCallables, syncNamespaces, shadowed);
+    }
+    if (
+      prop &&
+      BLOCKING_SYNC_IO_FNS.has(prop) &&
+      isSyncIoModuleExpr(node.object, ctx, syncNamespaces, shadowed)
+    ) {
+      return prop;
+    }
   }
   if (node.type === "CallExpression") {
     const callee = unwrapExpr(node.callee);
-    if (isRequireLikeCall(callee, ctx.customRequireFns) || isGetBuiltinModuleCall(callee)) {
-      const spec = evalStaticString(node.arguments?.[0], ctx.constBindings);
-      if (spec && SYNC_IO_SOURCE_MODULES.has(spec)) return spec;
+    if (callee?.type === "MemberExpression" && memberPropertyName(callee) === "bind") {
+      return resolveSyncIoExprName(callee.object, ctx, syncCallables, syncNamespaces, shadowed);
     }
   }
   return null;
@@ -564,123 +752,119 @@ function unwrapSyncIoModuleExpr(rawNode, ctx) {
 function collectBlockingSyncIoViolations(ast, source, relPosix, ctx) {
   const syncCallables = new Map();
   const syncNamespaces = new Set();
+  const emptyShadow = new Set();
 
-  walkEstree(ast.program, (node) => {
-    if (node.type === "ImportDeclaration" && node.importKind !== "type") {
-      const spec = node.source?.value;
-      if (typeof spec !== "string" || !SYNC_IO_SOURCE_MODULES.has(spec)) return;
-      for (const item of node.specifiers ?? []) {
-        if (item.type === "ImportDefaultSpecifier" || item.type === "ImportNamespaceSpecifier") {
-          syncNamespaces.add(item.local.name);
-        } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
-          const imported =
-            item.imported.type === "Identifier" ? item.imported.name : String(item.imported.value);
-          if (imported === "default") {
-            syncNamespaces.add(item.local.name);
-          } else if (BLOCKING_SYNC_IO_FNS.has(imported)) {
-            syncCallables.set(item.local.name, imported);
-          }
+  for (let pass = 0; pass < 3; pass += 1) {
+    walkEstreeWithShadows(ast.program, (node, shadowed) => {
+      if (node.type === "ImportDeclaration" && node.importKind !== "type") {
+        const spec = node.source?.value;
+        if (typeof spec !== "string" || !SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec))) {
+          return;
         }
-      }
-      return;
-    }
-
-    if (
-      node.type === "TSImportEqualsDeclaration" &&
-      node.importKind !== "type" &&
-      node.moduleReference?.type === "TSExternalModuleReference"
-    ) {
-      const spec = evalStaticString(node.moduleReference.expression, ctx.constBindings);
-      if (spec && SYNC_IO_SOURCE_MODULES.has(spec) && node.id?.type === "Identifier") {
-        syncNamespaces.add(node.id.name);
-      }
-      return;
-    }
-
-    if (node.type === "VariableDeclarator" && node.init) {
-      const modSpec = unwrapSyncIoModuleExpr(node.init, ctx);
-      const unwrappedInit = unwrapExpr(node.init);
-      const fromTrackedNamespace =
-        unwrappedInit?.type === "Identifier" && syncNamespaces.has(unwrappedInit.name);
-      if (modSpec || fromTrackedNamespace) {
-        if (node.id?.type === "Identifier") {
-          syncNamespaces.add(node.id.name);
-        } else if (node.id?.type === "ObjectPattern") {
-          for (const prop of node.id.properties ?? []) {
-            if (prop.type !== "Property") continue;
-            const keyName =
-              prop.key?.type === "Identifier"
-                ? prop.key.name
-                : prop.key?.type === "Literal" && typeof prop.key.value === "string"
-                  ? prop.key.value
-                  : null;
-            if (keyName === "default" && prop.value?.type === "Identifier") {
-              syncNamespaces.add(prop.value.name);
-            } else if (
-              keyName &&
-              BLOCKING_SYNC_IO_FNS.has(keyName) &&
-              prop.value?.type === "Identifier"
-            ) {
-              syncCallables.set(prop.value.name, keyName);
+        for (const item of node.specifiers ?? []) {
+          if (item.type === "ImportDefaultSpecifier" || item.type === "ImportNamespaceSpecifier") {
+            syncNamespaces.add(item.local.name);
+          } else if (item.type === "ImportSpecifier" && item.importKind !== "type") {
+            const imported =
+              item.imported.type === "Identifier"
+                ? item.imported.name
+                : String(item.imported.value);
+            if (imported === "default") syncNamespaces.add(item.local.name);
+            else if (BLOCKING_SYNC_IO_FNS.has(imported)) {
+              syncCallables.set(item.local.name, imported);
             }
           }
         }
         return;
       }
 
-      if (node.id?.type === "Identifier") {
-        const init = unwrapExpr(node.init);
-        if (init?.type === "MemberExpression") {
-          const prop = memberPropertyName(init);
-          const obj = unwrapExpr(init.object);
-          if (
-            prop &&
-            BLOCKING_SYNC_IO_FNS.has(prop) &&
-            ((obj?.type === "Identifier" && syncNamespaces.has(obj.name)) ||
-              unwrapSyncIoModuleExpr(obj, ctx) !== null)
-          ) {
-            syncCallables.set(node.id.name, prop);
-          }
+      if (
+        node.type === "TSImportEqualsDeclaration" &&
+        node.importKind !== "type" &&
+        node.moduleReference?.type === "TSExternalModuleReference" &&
+        node.id?.type === "Identifier"
+      ) {
+        const specs = evalStaticStrings(node.moduleReference.expression, ctx.constBindings);
+        if (specs.some((spec) => SYNC_IO_SOURCE_MODULES.has(stripSpecifierQuery(spec)))) {
+          syncNamespaces.add(node.id.name);
         }
+        return;
       }
-    }
-  });
+
+      if (node.type === "VariableDeclarator" && node.init) {
+        if (isSyncIoModuleExpr(node.init, ctx, syncNamespaces, shadowed)) {
+          if (node.id?.type === "Identifier") {
+            syncNamespaces.add(node.id.name);
+          } else if (node.id?.type === "ObjectPattern") {
+            for (const prop of node.id.properties ?? []) {
+              const keyName = objectPatternPropertyKey(prop);
+              const targetName = unwrapBindingTarget(prop.value);
+              if (!targetName) continue;
+              if (keyName === "default") syncNamespaces.add(targetName);
+              else if (keyName && BLOCKING_SYNC_IO_FNS.has(keyName)) {
+                syncCallables.set(targetName, keyName);
+              }
+            }
+          }
+          return;
+        }
+        if (node.id?.type === "Identifier") {
+          const resolvedFn = resolveSyncIoExprName(
+            node.init,
+            ctx,
+            syncCallables,
+            syncNamespaces,
+            shadowed,
+          );
+          if (resolvedFn) syncCallables.set(node.id.name, resolvedFn);
+        }
+        return;
+      }
+
+      if (node.type === "AssignmentExpression" && node.left?.type === "Identifier") {
+        if (isSyncIoModuleExpr(node.right, ctx, syncNamespaces, shadowed)) {
+          syncNamespaces.add(node.left.name);
+          return;
+        }
+        const resolvedFn = resolveSyncIoExprName(
+          node.right,
+          ctx,
+          syncCallables,
+          syncNamespaces,
+          shadowed,
+        );
+        if (resolvedFn) syncCallables.set(node.left.name, resolvedFn);
+      }
+    });
+  }
 
   const violations = [];
-  walkEstree(ast.program, (node) => {
-    if (node.type !== "CallExpression") return;
-    const callee = unwrapExpr(node.callee);
-    if (!callee) return;
-
-    let syncName = null;
-    if (callee.type === "Identifier") {
-      syncName = syncCallables.get(callee.name) ?? null;
-    } else if (callee.type === "MemberExpression") {
-      const prop = memberPropertyName(callee);
-      if (prop && BLOCKING_SYNC_IO_FNS.has(prop)) {
-        const obj = unwrapExpr(callee.object);
-        if (
-          (obj?.type === "Identifier" && syncNamespaces.has(obj.name)) ||
-          unwrapSyncIoModuleExpr(obj, ctx) !== null
-        ) {
-          syncName = prop;
-        }
+  walkEstreeWithShadows(
+    ast.program,
+    (node, shadowed) => {
+      if (node.type !== "CallExpression") return;
+      const syncName = resolveSyncIoExprName(
+        node.callee,
+        ctx,
+        syncCallables,
+        syncNamespaces,
+        shadowed,
+      );
+      if (syncName) {
+        const pos = positionAt(source, node.start ?? 0);
+        violations.push({
+          ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
+          file: relPosix,
+          line: pos.line,
+          column: pos.column,
+          specifier: syncName,
+          message: `Blocking sync I/O "${syncName}" called in interactive main-process path`,
+          remediation: REMEDIATION[ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO],
+        });
       }
-    }
-
-    if (syncName) {
-      const pos = positionAt(source, node.start ?? 0);
-      violations.push({
-        ruleId: ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO,
-        file: relPosix,
-        line: pos.line,
-        column: pos.column,
-        specifier: syncName,
-        message: `Blocking sync I/O "${syncName}" called in interactive main-process path`,
-        remediation: REMEDIATION[ELECTRON_BOUNDARY_RULES.MAIN_NO_BLOCKING_SYNC_IO],
-      });
-    }
-  });
+    },
+    emptyShadow,
+  );
 
   return violations;
 }
@@ -784,7 +968,7 @@ function collectDiffFiles(rootDir, baseRef) {
   }).replace(/[\r\n]+$/, "");
   const diffOut = execFileSync(
     "git",
-    ["diff", "--name-only", "--diff-filter=ACMR", baseRef, "--", "."],
+    ["diff", "--name-only", "-z", "--no-relative", "--diff-filter=ACMR", baseRef, "--", "."],
     {
       cwd: rootDir,
       encoding: "utf8",
@@ -793,7 +977,7 @@ function collectDiffFiles(rootDir, baseRef) {
   );
   const untrackedOut = execFileSync(
     "git",
-    ["ls-files", "--others", "--exclude-standard", "--", "."],
+    ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", "."],
     {
       cwd: rootDir,
       encoding: "utf8",
@@ -803,10 +987,9 @@ function collectDiffFiles(rootDir, baseRef) {
 
   const seen = new Set();
   const files = [];
-  for (const rawLine of [...diffOut.split(/\r?\n/), ...untrackedOut.split(/\r?\n/)]) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    const absFromGit = resolve(gitTopLevel, trimmed);
+  for (const rawEntry of [...diffOut.split("\0"), ...untrackedOut.split("\0")]) {
+    if (!rawEntry) continue;
+    const absFromGit = resolve(gitTopLevel, rawEntry);
     const relFromRoot = relative(rootDir, absFromGit).replaceAll("\\", "/");
     if (relFromRoot.startsWith("..") || seen.has(relFromRoot)) continue;
     if (!isCheckableSourceFile(relFromRoot)) continue;
@@ -889,7 +1072,7 @@ function parseCliArgs(argv) {
     } else if (arg === "--diff") {
       const next = argv[i + 1];
       if (!next || next.startsWith("-")) {
-        throw new Error("Missing value for --diff");
+        throw new Error(`Invalid --diff base ref: ${String(next ?? "")}`);
       }
       diffBase = next;
       i += 1;
@@ -945,6 +1128,6 @@ if (isCliEntrypoint()) {
     process.stderr.write(
       `lint-electron-boundaries: ${error instanceof Error ? error.message : String(error)}\n`,
     );
-    process.exit(1);
+    process.exit(2);
   }
 }
