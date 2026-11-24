@@ -4706,11 +4706,24 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         // owner is running is not started again — two jobs on one Gradle home
         // and cache made start failures and a dead daemon into `fail`.
         let busy = in_flight_for(cx.common, &root, &records, cx.run, sha, None);
-        let mut members: Vec<StackProfile> = Vec::new();
-        for id in group
-            .iter()
-            .filter(|id| unsettled.contains(id) && !busy.contains_key(id.as_str()))
+        if probe
+            && matches!(
+                af_core::next::fold(&records).decide(),
+                af_core::Decision::Blocked(af_core::Blocked::BundleInvalid | af_core::Blocked::Io)
+            )
         {
+            return Ok(Ran {
+                appended,
+                bundle_ok: false,
+                cleanup_failed,
+            });
+        }
+        let mut members: Vec<StackProfile> = Vec::new();
+        for id in group {
+            let needs_run = unsettled.contains(id) && !busy.contains_key(id.as_str());
+            if !probe && !needs_run {
+                continue;
+            }
             let Some(stack) = pins
                 .iter()
                 .find(|p| &p.id == id)
@@ -4722,7 +4735,9 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                     cleanup_failed,
                 });
             };
-            members.push(stack);
+            if needs_run {
+                members.push(stack);
+            }
         }
         let need_integrity = !probe
             && !records.iter().any(|r| {
@@ -5062,11 +5077,12 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
 /// `test_closure = test_paths[] ∪ test_config_paths[]` of the pinned
 /// profiles (§9 `evidence.test_first`), each part falling back to the kit
 /// defaults when no pinned profile declares it.
-pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Vec<String> {
-    let profiles: Vec<StackProfile> = pinned_stacks(records)
-        .iter()
-        .filter_map(|p| stack_profile(dir, p))
-        .collect();
+pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Option<Vec<String>> {
+    let pins = pinned_stacks(records);
+    let mut profiles = Vec::with_capacity(pins.len());
+    for pin in &pins {
+        profiles.push(stack_profile(dir, pin)?);
+    }
     let mut tests: Vec<String> = profiles.iter().flat_map(|s| s.test_paths.clone()).collect();
     if tests.is_empty() {
         tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
@@ -5084,7 +5100,7 @@ pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Vec<String> {
     tests.extend(config);
     af_core::sort::ord(&mut tests);
     tests.dedup();
-    tests
+    Some(tests)
 }
 
 /// The kit's default test paths when no pinned profile declares
@@ -8540,5 +8556,340 @@ mod integrity_path_tests {
             af_evidence::judge::runner_tampered(&[], &["svc/untracked_link"], &[], &["svc"]),
             vec!["svc/untracked_link"]
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_closure_guard_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn profile_copy_and_pin(
+        stack_id: &str,
+        profile_id: &str,
+        test_paths: &[&str],
+        test_config_paths: &[&str],
+    ) -> (Value, Value) {
+        let tp = serde_json::to_string(test_paths).unwrap();
+        let tcp = serde_json::to_string(test_config_paths).unwrap();
+        let yaml = format!(
+            "id: {profile_id}\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\ntest_paths: {tp}\ntest_config_paths: {tcp}\ngates:\n  - id: test\n    command: [\"python3\", \"gate.py\"]\n    required: true\n    phase: pre-commit\n"
+        );
+        let copy = json!({
+            "base": {"label": format!("project:.agent-flow/profiles/{profile_id}.yaml"), "text": yaml},
+            "local": Value::Null,
+            "stack_local": Value::Null,
+        });
+        let resolved = decl::resolve_copy(profile_id, &copy).unwrap();
+        let pin = json!({
+            "id": stack_id,
+            "profile": profile_id,
+            "digest": resolved.digest,
+            "root": ".",
+            "provision_root": ".",
+            "depends_on": [],
+            "gates_always": false,
+            "selected_by": "explicit",
+            "overrides_team": false,
+            "ignored_overrides": [],
+            "signals": [],
+        });
+        (copy, pin)
+    }
+
+    fn make_record(seq: u64, kind: &str, payload: Value) -> Record {
+        Record {
+            seq,
+            ts: "2026-11-24T00:00:00Z".to_owned(),
+            kind: kind.to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).unwrap(),
+            payload: af_core::record::parse_payload(kind, payload).unwrap(),
+            hash: String::new(),
+        }
+    }
+
+    fn bundle_pinned_record(seq: u64, stacks: Vec<Value>) -> Record {
+        make_record(
+            seq,
+            "bundle.pinned",
+            json!({
+                "graph": {
+                    "id": "refactor",
+                    "version": 1,
+                    "digest_source": "d",
+                    "digest_expanded": "d",
+                    "treatment_digest": "d",
+                    "subgraphs": {},
+                    "node_types": {},
+                    "prompts": {},
+                    "loader_format": "1",
+                    "source": null,
+                    "eval_status": "candidate",
+                    "selected_by": "explicit",
+                },
+                "team": null,
+                "skills": {},
+                "skills_placements": {},
+                "profile": {
+                    "stacks": stacks,
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                    "detect_rules_digest": "d",
+                    "stacks_declaration_digest": "d",
+                    "effective_digest": "d",
+                },
+            }),
+        )
+    }
+
+    #[test]
+    fn test_closure_fails_closed_when_any_pinned_profile_is_tampered_or_missing() {
+        let base =
+            std::env::temp_dir().join(format!("af-test-closure-guard-{}-1", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join(".git");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7000-8000-000000000149";
+        let dir = RunDir::create(&common, run).unwrap();
+        let (copy_a, pin_a) = profile_copy_and_pin("a", "pa", &["a_tests/**"], &["a.ini"]);
+        let (copy_b, pin_b) = profile_copy_and_pin("b", "pb", &["b_tests/**"], &["b.ini"]);
+        let lock = dir.lock_timeout(Duration::from_secs(1)).unwrap();
+        dir.write_in(
+            &lock,
+            "bundle",
+            &profile_copy_name("a"),
+            &af_core::ledger::canonical(&copy_a),
+        )
+        .unwrap();
+        dir.write_in(
+            &lock,
+            "bundle",
+            &profile_copy_name("b"),
+            &af_core::ledger::canonical(&copy_b),
+        )
+        .unwrap();
+        drop(lock);
+
+        let records = vec![bundle_pinned_record(1, vec![pin_a, pin_b])];
+        let full = test_closure(&dir, &records).expect("valid closure");
+        assert_eq!(full, vec!["a.ini", "a_tests/**", "b.ini", "b_tests/**"]);
+
+        let lock = dir.lock_timeout(Duration::from_secs(1)).unwrap();
+        dir.write_in(
+            &lock,
+            "bundle",
+            &profile_copy_name("b"),
+            b"{\"tampered\":true}",
+        )
+        .unwrap();
+        drop(lock);
+        assert_eq!(test_closure(&dir, &records), None);
+
+        let bundle_dir = common.join("agent-flow/runs").join(run).join("bundle");
+        fs::remove_file(bundle_dir.join(profile_copy_name("a"))).unwrap();
+        fs::remove_file(bundle_dir.join(profile_copy_name("b"))).unwrap();
+        assert_eq!(test_closure(&dir, &records), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_probe_rechecks_pinned_profile_and_bundle_state_even_when_all_stacks_settled() {
+        let base =
+            std::env::temp_dir().join(format!("af-probe-settled-guard-{}-1", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let leader = base.join("repo");
+        fs::create_dir_all(&leader).unwrap();
+        let git_bin = Command::new("which")
+            .arg("git")
+            .output()
+            .expect("which git");
+        assert!(git_bin.status.success());
+        let git_path = PathBuf::from(String::from_utf8_lossy(&git_bin.stdout).trim());
+        let git_run = |args: &[&str]| -> String {
+            let out = Command::new(&git_path)
+                .args(args)
+                .current_dir(&leader)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git_run(&["init", "-q"]);
+        fs::write(leader.join("a.txt"), "ok\n").unwrap();
+        git_run(&["add", "a.txt"]);
+        git_run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        let sha = git_run(&["rev-parse", "HEAD"]);
+        let tree = git_run(&["rev-parse", &format!("{sha}^{{tree}}")]);
+        let common = leader.join(".git");
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7000-8000-000000000150";
+        let dir = RunDir::create(&common, run).unwrap();
+        let (copy, pin) = profile_copy_and_pin("default", "p", &["tests/**"], &["pytest.ini"]);
+        let copy_bytes = af_core::ledger::canonical(&copy);
+        let lock = dir.lock_timeout(Duration::from_secs(1)).unwrap();
+        dir.write_in(&lock, "bundle", &profile_copy_name("default"), &copy_bytes)
+            .unwrap();
+        let mut genesis = rec(
+            "run.created",
+            json!({
+                "kit_version": crate::VERSION,
+                "render_format": "1",
+                "pricing_digest": "0".repeat(64),
+                "prompt_protocol_digest": "0".repeat(64),
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": sha,
+                "cost": {"coverage": "c"},
+                "security_digest": "S",
+            }),
+        );
+        genesis.insert("run".into(), json!(run));
+        let ledger = af_core::ledger::seal_genesis(run, genesis).unwrap();
+        fs::write(
+            common
+                .join("agent-flow/runs")
+                .join(run)
+                .join("ledger.jsonl"),
+            &ledger,
+        )
+        .unwrap();
+        let tail_records = vec![
+            rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3,
+                    "max_plan_revs": 2,
+                    "review_rounds_max": 2,
+                    "max_plan_submissions": 5,
+                    "max_revisions": 3,
+                    "max_revision_acks": 2,
+                    "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [1]},
+                    "verify": {"rerun_on_fail": 0},
+                    "changed_paths_max": 10,
+                }),
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                    "graph": {
+                        "id": "refactor",
+                        "version": 1,
+                        "digest_source": "d",
+                        "digest_expanded": af_core::graph::expand(&af_core::graph::refactor_stage1()).digest(),
+                        "treatment_digest": "d",
+                        "subgraphs": {},
+                        "node_types": {},
+                        "prompts": {},
+                        "loader_format": "1",
+                        "source": null,
+                        "eval_status": "candidate",
+                        "selected_by": "explicit",
+                    },
+                    "team": null,
+                    "skills": {},
+                    "skills_placements": {},
+                    "profile": {
+                        "stacks": [pin],
+                        "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d",
+                        "stacks_declaration_digest": "d",
+                        "effective_digest": "d",
+                    },
+                }),
+            ),
+            rec(
+                "evidence.verify",
+                json!({
+                    "sha": sha,
+                    "tree_hash": tree,
+                    "stack_id": "default",
+                    "result": "green",
+                    "flaky": false,
+                }),
+            ),
+        ];
+        append_held(&dir, &lock, run, tail_records, &[None, None, None]).unwrap();
+        drop(lock);
+
+        fs::write(common.join("agent-flow/gitconfig"), "").unwrap();
+        let record = af_install::kitjson::KitRecord {
+            value: json!({
+                "toolchain": {
+                    "git": {"path": git_path.to_string_lossy()}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let ctl = Ctl::from_record(&record, &common).unwrap();
+        let delegate = std::cell::Cell::new(false);
+        let cx = Context {
+            dir: &dir,
+            run,
+            leader: &leader,
+            common: &common,
+            ctl: &ctl,
+            record: &record,
+            delegate: &delegate,
+            protect: Vec::new(),
+        };
+        let stacks = vec!["default".to_owned()];
+
+        let ok = probe(&cx, &sha, &stacks).unwrap();
+        assert!(ok.bundle_ok);
+        assert!(ok.appended.is_empty());
+
+        let lock = dir.lock_timeout(Duration::from_secs(1)).unwrap();
+        dir.write_in(
+            &lock,
+            "bundle",
+            &profile_copy_name("default"),
+            b"{\"tampered\":true}",
+        )
+        .unwrap();
+        drop(lock);
+        let tampered = probe(&cx, &sha, &stacks).unwrap();
+        assert!(!tampered.bundle_ok);
+        assert!(tampered.appended.is_empty());
+
+        let lock = dir.lock_timeout(Duration::from_secs(1)).unwrap();
+        dir.write_in(&lock, "bundle", &profile_copy_name("default"), &copy_bytes)
+            .unwrap();
+        append_held(
+            &dir,
+            &lock,
+            run,
+            vec![rec(
+                "bundle.observed",
+                json!({"state": "mismatch", "digest": null}),
+            )],
+            &[None],
+        )
+        .unwrap();
+        drop(lock);
+        let blocked = probe(&cx, &sha, &stacks).unwrap();
+        assert!(!blocked.bundle_ok);
+        assert!(blocked.appended.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

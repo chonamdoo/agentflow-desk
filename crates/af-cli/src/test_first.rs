@@ -236,7 +236,9 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         .into_iter()
         .map(|p| p.id)
         .collect();
-    let closure = verify::test_closure(cx.dir, &records);
+    let Some(closure) = verify::test_closure(cx.dir, &records) else {
+        return Ok(unrecorded(appended, "profile_copy_invalid"));
+    };
     let spec: Vec<String> = records
         .iter()
         .filter_map(|r| match &r.payload {
@@ -336,6 +338,9 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         != Some((invocation, head))
     {
         return Ok(unrecorded(appended, "superseded"));
+    }
+    if verify::test_closure(cx.dir, &records).as_ref() != Some(&closure) {
+        return Ok(unrecorded(appended, "profile_copy_invalid"));
     }
     appended.extend(verify::append_held(
         cx.dir,

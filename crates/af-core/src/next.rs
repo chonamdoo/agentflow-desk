@@ -2507,19 +2507,28 @@ impl State {
         (!st.unsettled.is_empty()).then_some((st.sha, st.unsettled))
     }
 
+    fn waiting_probe(&self, kind: Kind) -> Option<&Invocation> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != kind
+            || self.decide()
+                != (Decision::Wait {
+                    on: WaitOn::NoHandler,
+                })
+        {
+            return None;
+        }
+        Some(inv)
+    }
+
     /// The `test_first` probe `continue` should run now (proposal
     /// `bugfix-evidence-graph.md` §3.2): the active `test_first`
     /// invocation without a bound `evidence.test_first`, and the latest
     /// clean tree's sha (HEAD).
     pub fn test_first_job(&self) -> Option<(String, String)> {
-        let exp = self.graph()?;
-        let inv = self.active()?;
-        if exp.node(&inv.path)?.kind != Kind::TestFirst {
-            return None;
-        }
+        let inv = self.waiting_probe(Kind::TestFirst)?;
         let (_, sha) = self.latest_tree()?;
-        matches!(self.test_first_step(inv), Step::Wait(WaitOn::NoHandler))
-            .then(|| (inv.id.clone(), sha))
+        Some((inv.id.clone(), sha))
     }
 }
 
@@ -2529,12 +2538,7 @@ impl State {
     /// a bound `evidence.findings`. The probe reads the latest tree itself
     /// (a dirty one is `not_clean`).
     pub fn findings_job(&self) -> Option<String> {
-        let exp = self.graph()?;
-        let inv = self.active()?;
-        if exp.node(&inv.path)?.kind != Kind::Findings {
-            return None;
-        }
-        matches!(self.findings_step(inv), Step::Wait(WaitOn::NoHandler)).then(|| inv.id.clone())
+        Some(self.waiting_probe(Kind::Findings)?.id.clone())
     }
 
     /// The report a person is asked to decide on now: the active invocation
@@ -2560,14 +2564,9 @@ impl State {
     /// `refactor-contract-graph.md` §3.2): the active `contract` invocation
     /// without a bound `evidence.contract`, and the latest clean tree's sha.
     pub fn contract_job(&self) -> Option<(String, String)> {
-        let exp = self.graph()?;
-        let inv = self.active()?;
-        if exp.node(&inv.path)?.kind != Kind::Contract {
-            return None;
-        }
+        let inv = self.waiting_probe(Kind::Contract)?;
         let (_, sha) = self.latest_tree()?;
-        matches!(self.contract_step(inv), Step::Wait(WaitOn::NoHandler))
-            .then(|| (inv.id.clone(), sha))
+        Some((inv.id.clone(), sha))
     }
 }
 
