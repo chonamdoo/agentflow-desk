@@ -1260,7 +1260,8 @@ pub fn pending_run_cleanups_ro_with_budget(
             }
             timer_cap = timer_cap.min(read_dl.saturating_duration_since(Instant::now()));
         }
-        let active_hold = active_hold.get_or_init(|| control::check_held(common).ok().flatten());
+        let active_hold =
+            active_hold.get_or_init(|| crate::global_hold::effective_hold_as_hold_set(common));
         if let Some(row) = pending_run_cleanup_row_with_hold(
             leader,
             common,
@@ -1287,7 +1288,7 @@ pub(crate) fn pending_run_cleanup_row<R: AsRef<[Record]>>(
     timer_cap: Duration,
     read_records: impl FnOnce() -> Option<R>,
 ) -> Option<Value> {
-    let hold = control::check_held(common).ok().flatten();
+    let hold = crate::global_hold::effective_hold_as_hold_set(common);
     pending_run_cleanup_row_with_hold(
         leader,
         common,
@@ -1496,11 +1497,12 @@ pub fn status_all_board_cmd(_opts: &StatusOpts) -> Outcome {
         }
     }
 
+    let global_hold = crate::registry::read_global_hold(&sr).unwrap_or_default();
     let body = json!({
         "schema": BOARD_SCHEMA,
         "projects": projects_json,
         "global": {
-            "hold": null,
+            "hold": global_hold.to_board_json(),
             "roles": crate::roles::global_board_roles_ro(&sr),
         },
         "state_root": sr.display().to_string(),
@@ -1603,6 +1605,7 @@ fn project_board_with_self<'a>(
             .filter(|r| !r.origin.is_empty())
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
+        let effective_hold_set = crate::global_hold::effective_hold_as_hold_set(common);
         let mut analysis = analyze_run_records(
             common,
             run_id,
@@ -1610,9 +1613,9 @@ fn project_board_with_self<'a>(
             recs,
             fallback_origin,
             fallback_request,
-            ctl_state.active_hold(),
+            effective_hold_set.as_ref(),
         );
-        if analysis.has_genesis && analysis.desired == "live" && ctl_state.active_hold.is_some() {
+        if analysis.has_genesis && analysis.desired == "live" && effective_hold_set.is_some() {
             analysis.desired = "held";
         }
         let worktree = recs
@@ -2088,14 +2091,17 @@ fn project_board_with_self<'a>(
         && requests_json
             .iter()
             .all(|r| r["pending_cleanup"].as_array().is_none_or(Vec::is_empty));
-    let hold_val = ctl_state.active_hold.as_ref().map(|hold| {
-        json!({
-            "gen": hold.r#gen,
-            "mode": hold.mode,
-            "scope": "repo",
-            "drained": hold_drained,
-        })
-    });
+    let repo_hold = ctl_state
+        .active_hold
+        .as_ref()
+        .map(|hold| (hold.mode.as_str(), hold.r#gen, hold_drained));
+    let global_hold = crate::registry::read_global_hold_for_repo(common)
+        .ok()
+        .flatten()
+        .map(|(_, st)| st);
+    let hold_val =
+        crate::registry::combine_holds_with_repo_drained(repo_hold, global_hold.as_ref())
+            .map(|eff| eff.to_board_json());
 
     let repo_id = crate::registry::project_id(common)
         .map_err(|e| (format!("status --board: project id: {e}"), 1))?;
@@ -2197,6 +2203,7 @@ pub(crate) fn count_capacity_runs(
             .filter(|r| !r.origin.is_empty())
             .map(|r| r.origin.clone());
         let fallback_request = req_meta.map(|r| r.request_id.clone());
+        let effective_hold_set = crate::global_hold::effective_hold_as_hold_set(common);
         let analysis = analyze_run_records(
             common,
             run_id,
@@ -2204,7 +2211,7 @@ pub(crate) fn count_capacity_runs(
             recs,
             fallback_origin,
             fallback_request,
-            ctl_state.active_hold.as_ref(),
+            effective_hold_set.as_ref(),
         );
         if analysis.desired != "live" {
             continue;

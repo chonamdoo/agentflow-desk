@@ -751,9 +751,113 @@ fn write_atomic(dir_fd: &OwnedFd, filename: &str, bytes: &[u8]) -> io::Result<()
     write_res
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalHoldSet {
+    pub r#gen: u64,
+    pub mode: String,
+    pub by: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalHoldState {
+    pub active: Option<GlobalHoldSet>,
+    pub drained_gen: Option<u64>,
+    pub latest_gen: u64,
+}
+
+impl GlobalHoldState {
+    pub fn is_held(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|h| self.drained_gen == Some(h.r#gen))
+    }
+
+    pub fn to_board_json(&self) -> Value {
+        match &self.active {
+            Some(h) => json!({
+                "gen": h.r#gen,
+                "mode": h.mode,
+                "scope": "global",
+                "drained": self.is_drained(),
+            }),
+            None => Value::Null,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveHold {
+    pub r#gen: u64,
+    pub mode: String,
+    pub scope: &'static str,
+    pub drained: bool,
+}
+
+impl EffectiveHold {
+    pub fn to_board_json(&self) -> Value {
+        json!({
+            "gen": self.r#gen,
+            "mode": self.mode,
+            "scope": self.scope,
+            "drained": self.drained,
+        })
+    }
+}
+
+pub fn combine_holds(
+    repo: Option<(&str, u64)>,
+    global: Option<&GlobalHoldState>,
+) -> Option<EffectiveHold> {
+    combine_holds_with_repo_drained(repo.map(|(m, g)| (m, g, true)), global)
+}
+
+pub fn combine_holds_with_repo_drained(
+    repo: Option<(&str, u64, bool)>,
+    global: Option<&GlobalHoldState>,
+) -> Option<EffectiveHold> {
+    let global_active = global.and_then(|g| g.active.as_ref().map(|h| (h, g.is_drained())));
+    match (repo, global_active) {
+        (None, None) => None,
+        (Some((mode, generation, drained)), None) => Some(EffectiveHold {
+            r#gen: generation,
+            mode: mode.to_owned(),
+            scope: "repo",
+            drained,
+        }),
+        (None, Some((gh, drained))) => Some(EffectiveHold {
+            r#gen: gh.r#gen,
+            mode: gh.mode.clone(),
+            scope: "global",
+            drained,
+        }),
+        (Some((rmode, rgen, rdrained)), Some((gh, gdrained))) => {
+            if rmode == "cancel" && gh.mode != "cancel" {
+                Some(EffectiveHold {
+                    r#gen: rgen,
+                    mode: "cancel".to_owned(),
+                    scope: "repo",
+                    drained: rdrained,
+                })
+            } else {
+                Some(EffectiveHold {
+                    r#gen: gh.r#gen,
+                    mode: gh.mode.clone(),
+                    scope: "global",
+                    drained: gdrained,
+                })
+            }
+        }
+    }
+}
+
 pub struct GlobalLedgerValidation {
     pub projects: BTreeMap<String, RegisteredProject>,
     pub changes: Vec<RegistryChange>,
+    pub hold: GlobalHoldState,
     pub last_seq: u64,
     last_hash: String,
     hashes: Vec<String>,
@@ -879,6 +983,7 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
         "0000000000000000000000000000000000000000000000000000000000000000".to_owned();
     let mut projects: BTreeMap<String, RegisteredProject> = BTreeMap::new();
     let mut changes = Vec::new();
+    let mut hold = GlobalHoldState::default();
     let mut last_seq = 0;
     let mut last_hash = String::new();
     let mut hashes = Vec::new();
@@ -1090,7 +1195,116 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
                     ));
                 }
             }
-            "hold.set" | "hold.cleared" | "hold.drained" => {}
+            "hold.set" => {
+                if payload.len() != 3 {
+                    return Err((
+                        format!("global control ledger line {lineno}: hold.set unexpected fields"),
+                        1,
+                    ));
+                }
+                let generation = payload
+                    .get("gen")
+                    .and_then(Value::as_u64)
+                    .filter(|&g| g >= 1)
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "global control ledger line {lineno}: hold.set missing or invalid gen"
+                            ),
+                            1,
+                        )
+                    })?;
+                if generation <= hold.latest_gen {
+                    return Err((
+                        format!(
+                            "global control ledger line {lineno}: hold.set non-monotonic gen {generation}"
+                        ),
+                        1,
+                    ));
+                }
+                let mode = payload
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|m| matches!(*m, "pause" | "cancel"))
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "global control ledger line {lineno}: hold.set missing or invalid mode"
+                            ),
+                            1,
+                        )
+                    })?;
+                let by = payload
+                    .get("by")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "global control ledger line {lineno}: hold.set missing or invalid by"
+                            ),
+                            1,
+                        )
+                    })?;
+                hold.latest_gen = generation;
+                hold.active = Some(GlobalHoldSet {
+                    r#gen: generation,
+                    mode: mode.to_owned(),
+                    by: by.to_owned(),
+                });
+                hold.drained_gen = None;
+            }
+            "hold.drained" => {
+                if payload.len() != 1 {
+                    return Err((
+                        format!(
+                            "global control ledger line {lineno}: hold.drained unexpected fields"
+                        ),
+                        1,
+                    ));
+                }
+                let generation = payload
+                    .get("gen")
+                    .and_then(Value::as_u64)
+                    .filter(|&g| g >= 1)
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "global control ledger line {lineno}: hold.drained missing or invalid gen"
+                            ),
+                            1,
+                        )
+                    })?;
+                if hold.active.as_ref().is_some_and(|h| h.r#gen == generation) {
+                    hold.drained_gen = Some(generation);
+                }
+            }
+            "hold.cleared" => {
+                if payload.len() != 1 {
+                    return Err((
+                        format!(
+                            "global control ledger line {lineno}: hold.cleared unexpected fields"
+                        ),
+                        1,
+                    ));
+                }
+                let generation = payload
+                    .get("gen")
+                    .and_then(Value::as_u64)
+                    .filter(|&g| g >= 1)
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "global control ledger line {lineno}: hold.cleared missing or invalid gen"
+                            ),
+                            1,
+                        )
+                    })?;
+                if hold.active.as_ref().is_some_and(|h| h.r#gen == generation) {
+                    hold.active = None;
+                    hold.drained_gen = None;
+                }
+            }
             _ => {
                 return Err((
                     format!(
@@ -1104,10 +1318,59 @@ fn validate_global_control_bytes(bytes: Vec<u8>) -> Result<GlobalLedgerValidatio
     Ok(GlobalLedgerValidation {
         projects,
         changes,
+        hold,
         last_seq,
         last_hash,
         hashes,
         bytes,
+    })
+}
+
+pub fn read_global_hold(state_root: &Path) -> Result<GlobalHoldState, (String, u8)> {
+    Ok(read_global_control_validated(state_root)?
+        .map(|v| v.hold)
+        .unwrap_or_default())
+}
+
+pub fn read_global_hold_for_repo(
+    common: &Path,
+) -> Result<Option<(PathBuf, GlobalHoldState)>, (String, u8)> {
+    let pin = match read_project_pin(common) {
+        Ok(Some(pin)) => pin,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(err.into_cli()),
+    };
+    let Some(validated) = read_global_control_validated(&pin.state_root)? else {
+        return Ok(None);
+    };
+    if !validated.projects.contains_key(&pin.id) {
+        return Ok(None);
+    }
+    Ok(Some((pin.state_root, validated.hold)))
+}
+
+pub fn append_global_record_under_lock(
+    state_root: &Path,
+    lock: &TimedLock,
+    kind: &str,
+    payload: Value,
+) -> Result<(), (String, u8)> {
+    lock.verify_lock_inode()
+        .map_err(|e| (format!("global control.lock: {e}"), 1))?;
+    append_global_record(state_root, kind, payload)?;
+    sync_global_directory(state_root)
+}
+
+pub fn acquire_global_lock_until(
+    state_root: &Path,
+    verb: &str,
+    deadline: std::time::Instant,
+    policy: control::HolderKillPolicy,
+) -> Result<TimedLock, (String, u8)> {
+    let lock_path = state_root.join(GLOBAL_CONTROL_LOCK);
+    TimedLock::acquire_until(&lock_path, verb, deadline, policy).map_err(|e| match e {
+        control::LockError::Busy(why) => (format!("busy: {why}"), 3),
+        control::LockError::Io(why) => (format!("cannot acquire global control.lock: {why}"), 1),
     })
 }
 
@@ -2735,5 +2998,243 @@ mod tests {
             assert_eq!(code, 1);
             assert!(message.contains(field), "{message}");
         }
+    }
+
+    #[test]
+    fn global_control_hold_records_validate_lifecycle_escalation_drain_and_clear() {
+        let state_root = std::env::temp_dir().join(format!(
+            "af-reg-global-hold-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&state_root);
+        fs::create_dir_all(&state_root).unwrap();
+
+        assert_eq!(
+            read_global_hold(&state_root).unwrap(),
+            GlobalHoldState::default()
+        );
+
+        let lock = acquire_global_lock_until(
+            &state_root,
+            "test-hold",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        append_global_record_under_lock(
+            &state_root,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        let st = read_global_hold(&state_root).unwrap();
+        assert!(st.is_held());
+        assert!(!st.is_drained());
+        assert_eq!(st.latest_gen, 1);
+        assert_eq!(
+            st.to_board_json(),
+            json!({"gen": 1, "mode": "pause", "scope": "global", "drained": false})
+        );
+
+        append_global_record_under_lock(&state_root, &lock, "hold.drained", json!({"gen": 1}))
+            .unwrap();
+        let st = read_global_hold(&state_root).unwrap();
+        assert!(st.is_drained());
+
+        append_global_record_under_lock(
+            &state_root,
+            &lock,
+            "hold.set",
+            json!({"gen": 2, "mode": "cancel", "by": "human"}),
+        )
+        .unwrap();
+        let st = read_global_hold(&state_root).unwrap();
+        assert!(!st.is_drained());
+        assert_eq!(st.active.as_ref().unwrap().mode, "cancel");
+        assert_eq!(st.active.as_ref().unwrap().r#gen, 2);
+
+        append_global_record_under_lock(&state_root, &lock, "hold.drained", json!({"gen": 2}))
+            .unwrap();
+        assert!(read_global_hold(&state_root).unwrap().is_drained());
+
+        append_global_record_under_lock(&state_root, &lock, "hold.cleared", json!({"gen": 2}))
+            .unwrap();
+        let st = read_global_hold(&state_root).unwrap();
+        assert!(!st.is_held());
+        assert!(!st.is_drained());
+        assert_eq!(st.latest_gen, 2);
+        assert_eq!(st.to_board_json(), Value::Null);
+
+        drop(lock);
+        fs::remove_dir_all(&state_root).unwrap();
+    }
+
+    #[test]
+    fn global_control_hold_rejects_malformed_or_non_monotonic_records() {
+        let genesis = seal_record(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": "0".repeat(64),
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let mk = |kind: &str, payload: Value| -> Vec<u8> {
+            let rec = seal_record(json!({
+                "seq": 2,
+                "ts": "2026-11-23T00:00:01Z",
+                "type": kind,
+                "prev_hash": genesis["hash"],
+                "payload": payload,
+            }));
+            format!("{genesis}\n{rec}\n").into_bytes()
+        };
+        for (bytes, expected) in [
+            (
+                mk(
+                    "hold.set",
+                    json!({"gen": 0, "mode": "pause", "by": "human"}),
+                ),
+                "invalid gen",
+            ),
+            (
+                mk(
+                    "hold.set",
+                    json!({"gen": 1, "mode": "bogus", "by": "human"}),
+                ),
+                "invalid mode",
+            ),
+            (
+                mk("hold.set", json!({"gen": 1, "mode": "pause", "by": ""})),
+                "invalid by",
+            ),
+            (mk("hold.drained", json!({"gen": 0})), "invalid gen"),
+            (
+                mk("hold.cleared", json!({"gen": 1, "extra": true})),
+                "unexpected fields",
+            ),
+        ] {
+            let (msg, code) = validate_global_control_bytes(bytes).err().unwrap();
+            assert_eq!(code, 1);
+            assert!(msg.contains(expected), "{msg}");
+        }
+        let set1 = seal_record(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:01Z",
+            "type": "hold.set",
+            "prev_hash": genesis["hash"],
+            "payload": {"gen": 2, "mode": "pause", "by": "human"}
+        }));
+        let set_dup = seal_record(json!({
+            "seq": 3,
+            "ts": "2026-11-23T00:00:02Z",
+            "type": "hold.set",
+            "prev_hash": set1["hash"],
+            "payload": {"gen": 2, "mode": "cancel", "by": "human"}
+        }));
+        let bytes = format!("{genesis}\n{set1}\n{set_dup}\n").into_bytes();
+        let (msg, code) = validate_global_control_bytes(bytes).err().unwrap();
+        assert_eq!(code, 1);
+        assert!(msg.contains("non-monotonic"), "{msg}");
+    }
+
+    #[test]
+    fn combine_holds_follows_contract_15_4_precedence() {
+        let g_pause = GlobalHoldState {
+            active: Some(GlobalHoldSet {
+                r#gen: 3,
+                mode: "pause".to_owned(),
+                by: "human".to_owned(),
+            }),
+            drained_gen: Some(3),
+            latest_gen: 3,
+        };
+        let g_cancel = GlobalHoldState {
+            active: Some(GlobalHoldSet {
+                r#gen: 4,
+                mode: "cancel".to_owned(),
+                by: "human".to_owned(),
+            }),
+            drained_gen: None,
+            latest_gen: 4,
+        };
+        assert!(combine_holds(None, None).is_none());
+        let repo_only = combine_holds(Some(("pause", 1)), None).unwrap();
+        assert_eq!(
+            (repo_only.mode.as_str(), repo_only.scope, repo_only.drained),
+            ("pause", "repo", true)
+        );
+        let global_cancel_wins = combine_holds(Some(("pause", 1)), Some(&g_cancel)).unwrap();
+        assert_eq!(
+            (
+                global_cancel_wins.mode.as_str(),
+                global_cancel_wins.scope,
+                global_cancel_wins.drained
+            ),
+            ("cancel", "global", false)
+        );
+        let repo_cancel_wins = combine_holds(Some(("cancel", 2)), Some(&g_pause)).unwrap();
+        assert_eq!(
+            (
+                repo_cancel_wins.mode.as_str(),
+                repo_cancel_wins.scope,
+                repo_cancel_wins.drained
+            ),
+            ("cancel", "repo", true)
+        );
+    }
+
+    #[test]
+    fn read_global_hold_for_repo_ignores_unregistered_repos_and_sees_registered_ones() {
+        let base = std::env::temp_dir().join(format!("af-reg-repo-ghold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let state_root = base.join("state");
+        let common = base.join("repo/.git");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(common.join("agent-flow")).unwrap();
+        let leader = base.join("repo");
+
+        assert!(read_global_hold_for_repo(&common).unwrap().is_none());
+
+        let id = project_id(&common).unwrap();
+        write_project_json(&common, &id, &state_root).unwrap();
+        let lock = acquire_global_lock_until(
+            &state_root,
+            "test-hold",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        append_global_record_under_lock(
+            &state_root,
+            &lock,
+            "hold.set",
+            json!({"gen": 1, "mode": "pause", "by": "human"}),
+        )
+        .unwrap();
+        assert!(read_global_hold_for_repo(&common).unwrap().is_none());
+
+        let canon_leader = fs::canonicalize(&leader).unwrap();
+        append_global_record_under_lock(
+            &state_root,
+            &lock,
+            "project.added",
+            json!({"id": id, "path": canon_leader, "by": "human"}),
+        )
+        .unwrap();
+        let (_, st) = read_global_hold_for_repo(&common).unwrap().unwrap();
+        assert_eq!(st.active.as_ref().unwrap().mode, "pause");
+
+        append_global_record_under_lock(
+            &state_root,
+            &lock,
+            "project.removed",
+            json!({"id": id, "by": "human"}),
+        )
+        .unwrap();
+        assert!(read_global_hold_for_repo(&common).unwrap().is_none());
+
+        drop(lock);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

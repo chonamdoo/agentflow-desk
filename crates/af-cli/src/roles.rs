@@ -723,9 +723,12 @@ fn global_hold_active(state: &Path) -> Result<bool, String> {
                         .map_err(|e| {
                             format!("global control.jsonl line {lineno}: invalid hold.set: {e}")
                         })?;
-                    if p.r#gen <= last_hold_gen || p.by.is_empty() {
+                    if p.r#gen <= last_hold_gen
+                        || p.by.is_empty()
+                        || !matches!(p.mode.as_str(), "pause" | "cancel")
+                    {
                         return Err(format!(
-                            "global control.jsonl line {lineno}: invalid hold.set generation or actor"
+                            "global control.jsonl line {lineno}: invalid hold.set generation, mode, or actor"
                         ));
                     }
                     last_hold_gen = p.r#gen;
@@ -1776,6 +1779,105 @@ pub(crate) fn reconcile_all_role_scopes(
         return;
     };
     reconcile_all_role_scopes_in_state_root(&state, deadline, all_done, all_pending);
+}
+
+pub(crate) fn end_all_role_scopes_for_global_hold(
+    state: &Path,
+    deadline: Instant,
+    all_done: &mut Vec<String>,
+    all_pending: &mut Vec<Value>,
+) {
+    let root_opt = match Root::from_template(state) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => {
+            all_pending.push(json!({
+                "what": "role_scope",
+                "why": "root_open_failed",
+            }));
+            return;
+        }
+    };
+    for (role, project) in discover_role_pairs_ro(state, root_opt.as_ref()) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            all_pending.push(json!({
+                "role": role,
+                "project": project,
+                "what": "role_scope",
+                "why": "timeout",
+            }));
+            continue;
+        }
+        let lock_common = resolve_role_lock_common(state, &role, &project, None);
+        let lock_target = RoleLockTarget {
+            state,
+            project: &project,
+            common: lock_common.as_deref(),
+        };
+        let _lock = match acquire_role_lock(
+            &lock_target,
+            "hold_global_end_role",
+            rem.min(GATE_LOCK_TIMEOUT),
+            HolderKillPolicy::AfterOwnerAge,
+        ) {
+            Ok(lock) => lock,
+            Err(LockError::Busy(_)) => {
+                all_pending.push(json!({
+                    "role": role,
+                    "project": project,
+                    "what": "role_scope",
+                    "why": "lock_busy",
+                }));
+                continue;
+            }
+            Err(LockError::Io(_)) => {
+                all_pending.push(json!({
+                    "role": role,
+                    "project": project,
+                    "what": "role_scope",
+                    "why": "lock_error",
+                }));
+                continue;
+            }
+        };
+        let receipts = read_role_receipts(state, &role, &project);
+        if let Some(root) = root_opt.as_ref()
+            && let Ok(Some(sc)) = root.open_role_scope(&role, &project)
+        {
+            let dl = deadline.min(Instant::now() + KILL_TIMEOUT);
+            let emptied = kill_role_scope(&sc, &receipts, dl).unwrap_or(false);
+            let removed = emptied && remove_scope_strict(&sc, dl);
+            if !emptied || !removed {
+                all_pending.push(json!({
+                    "role": role,
+                    "project": project,
+                    "what": "role_scope",
+                    "why": "members_remain",
+                }));
+                continue;
+            }
+        } else {
+            for entry in &receipts {
+                if let Some(ref rec) = entry.receipt {
+                    signal_verified_receipt_child(rec);
+                }
+            }
+        }
+        if remove_all_role_receipts_and_dir(state, &role, &project).is_err() {
+            all_pending.push(json!({
+                "role": role,
+                "project": project,
+                "what": "role_receipt",
+                "why": "remove_failed",
+            }));
+            continue;
+        }
+        let tag = format!("role:{role}:{project}");
+        if !all_done.iter().any(|d| d == &tag) {
+            all_done.push(tag);
+        }
+    }
 }
 
 pub(crate) fn reconcile_all_role_scopes_in_state_root(
