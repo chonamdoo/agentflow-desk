@@ -267,7 +267,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     }
   });
 
-  it("builds Linux bwrap command without root mount, forwarding allowlisted env via --setenv and isolating full .git + .agent-flow", () => {
+  it("builds Linux bwrap command recursively isolating nested .git dirs/files and .agent-flow dirs and failing closed on symlinked protected paths", () => {
     const { pin, fsOps } = makeVirtualPin("/usr/bin/python3");
     const spec = buildBwrapCommand({
       platform: "linux",
@@ -283,7 +283,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     });
 
     expect(spec.launcher).toBe("/usr/bin/bwrap");
-    expect(spec.gitIsolationScope).toBe("top_level_mount_only");
+    expect(spec.gitIsolationScope).toBe("recursive_discovered_mounts");
     expect(spec.args).toContain("--unshare-all");
     expect(spec.args).toContain("--die-with-parent");
     expect(spec.args).toContain("--new-session");
@@ -294,6 +294,103 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(spec.args).toContain("/var/lib/bots/bot-linux/workspace/.git");
     expect(spec.args).not.toContain("/");
     expect(() => validateJailProfileInvariants(spec)).not.toThrow();
+
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "p4-4-bwrap-rec-")));
+    tempDirs.push(base);
+    const root = join(base, "bots");
+    const ws = join(root, "ws1");
+    mkdirSync(join(ws, "packages", "a", ".git"), { recursive: true });
+    mkdirSync(join(ws, "packages", "b"), { recursive: true });
+    writeFileSync(join(ws, "packages", "b", ".git"), "gitdir: /host/.git/worktrees/b\n");
+    const binPath = join(base, "helper");
+    const binBytes = Buffer.from("#!/bin/sh\n", "utf8");
+    writeFileSync(binPath, binBytes);
+    const realBin = realpathSync(binPath);
+    const binSha = createHash("sha256").update(binBytes).digest("hex");
+
+    const recSpec = buildBwrapCommand({
+      platform: "linux",
+      botId: "bot-rec",
+      workspacesRoot: root,
+      workspaceDir: ws,
+      proxyPort: 18443,
+      proxyUnixSocketPath: "/run/user/1000/egress.sock",
+      executable: { path: binPath, realpath: realBin, sha256: binSha },
+      args: [],
+    });
+    const wsBindIdx = recSpec.args.indexOf("--bind");
+    const nestedDirIdx = recSpec.args.indexOf(join(ws, "packages", "a", ".git"));
+    const nestedFileIdx = recSpec.args.indexOf(join(ws, "packages", "b", ".git"));
+    expect(nestedDirIdx).toBeGreaterThan(wsBindIdx);
+    expect(recSpec.args[nestedDirIdx - 1]).toBe("--tmpfs");
+    expect(nestedFileIdx).toBeGreaterThan(wsBindIdx);
+    expect(recSpec.args[nestedFileIdx - 2]).toBe("--ro-bind");
+    expect(recSpec.args[nestedFileIdx - 1]).toBe("/dev/null");
+    expect(() => validateJailProfileInvariants(recSpec)).not.toThrow();
+
+    const symWs = join(root, "ws-sym");
+    mkdirSync(join(symWs, "sub"), { recursive: true });
+    symlinkSync(join(base, "bots"), join(symWs, "sub", ".git"));
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-sym",
+        workspacesRoot: root,
+        workspaceDir: symWs,
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: { path: binPath, realpath: realBin, sha256: binSha },
+        args: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
+
+    const virtualAfSpec = buildBwrapCommand({
+      platform: "linux",
+      botId: "bot-nested-af",
+      workspacesRoot: "/var/lib/bots",
+      workspaceDir: "/var/lib/bots/ws-af",
+      proxyPort: 18443,
+      proxyUnixSocketPath: "/run/user/1000/egress.sock",
+      executable: pin,
+      args: [],
+      fsOps: {
+        ...fsOps,
+        existsSync: (p) => p === "/var/lib/bots/ws-af",
+        readdirSync: (dir) => {
+          if (dir === "/var/lib/bots/ws-af") {
+            return [{ name: "sub", isDirectory: () => true, isSymbolicLink: () => false }];
+          }
+          if (dir === "/var/lib/bots/ws-af/sub") {
+            return [{ name: ".agent-flow", isDirectory: () => true, isSymbolicLink: () => false }];
+          }
+          return [];
+        },
+      },
+    });
+    const nestedAfIdx = virtualAfSpec.args.indexOf("/var/lib/bots/ws-af/sub/.agent-flow");
+    expect(nestedAfIdx).toBeGreaterThan(virtualAfSpec.args.indexOf("--bind"));
+    expect(virtualAfSpec.args[nestedAfIdx - 1]).toBe("--tmpfs");
+    expect(() => validateJailProfileInvariants(virtualAfSpec)).not.toThrow();
+
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-unreadable",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/ws-unreadable",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: pin,
+        args: [],
+        fsOps: {
+          ...fsOps,
+          existsSync: (p) => p === "/var/lib/bots/ws-unreadable",
+          readdirSync: () => {
+            throw new Error("EACCES: permission denied");
+          },
+        },
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
   });
 
   it("builds Windows AppContainer + JobObject spec disabling internetClient and isolating full .git + .agent-flow", () => {
@@ -427,6 +524,19 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       { HTTP_PROXY: "http://evil:8080" },
       { NO_PROXY: "*" },
       { PATH: "/tmp/attacker-bin" },
+      { BOT_API_KEY: "not-even-secret-shaped" },
+      { BOT_AUTH_TOKEN: "plain" },
+      { BOT_WORK_ID: "sk-ant-api03-1234567890abcdef1234" },
+      { BOT_NOTE: "ghp_1234567890abcdefghij123456" },
+      { BOT_REF: "AKIAIOSFODNN7EXAMPLE" },
+      {
+        BOT_CTX:
+          "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      },
+      { BOT_URL: "https://alice:hunter2@db.example.com/app" },
+      { BOT_HEADER: "Bearer secret_token_12345678" },
+      { BOT_CAP: "af_cap_1234567890abcdef" },
+      { BOT_PEM: "-----BEGIN RSA PRIVATE KEY-----" },
     ];
     for (const badEnv of badEnvs) {
       expect(() =>
@@ -617,7 +727,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       validateJailProfileInvariants({
         platform: "linux",
         launcher: "/usr/bin/bwrap",
-        gitIsolationScope: "top_level_mount_only",
+        gitIsolationScope: "recursive_discovered_mounts",
         args: [
           "--unshare-all",
           "--die-with-parent",
@@ -639,7 +749,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       validateJailProfileInvariants({
         platform: "linux",
         launcher: "/usr/bin/bwrap",
-        gitIsolationScope: "top_level_mount_only",
+        gitIsolationScope: "recursive_discovered_mounts",
         args: [
           "--unshare-all",
           "--die-with-parent",
@@ -659,7 +769,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       validateJailProfileInvariants({
         platform: "linux",
         launcher: "/usr/bin/bwrap",
-        gitIsolationScope: "top_level_mount_only",
+        gitIsolationScope: "recursive_discovered_mounts",
         args: [
           "--unshare-all",
           "--die-with-parent",
@@ -670,6 +780,31 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
           "--tmpfs",
           "/ws/.git",
           "--bind",
+          "/ws",
+          "/ws",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "recursive_discovered_mounts",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
+          "--bind",
+          "/ws",
+          "/ws",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+          "--ro-bind",
           "/ws",
           "/ws",
         ],

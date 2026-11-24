@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, relative } from "node:path";
 
@@ -11,10 +11,18 @@ export interface PinnedExecutable {
   sha256: string;
 }
 
+export interface PinDirEntry {
+  name: string;
+  isDirectory: () => boolean;
+  isSymbolicLink: () => boolean;
+  isFile?: () => boolean;
+}
+
 export interface PinFsOps {
   realpathSync: (filePath: string) => string;
   readFileSync: (filePath: string) => Buffer;
   existsSync?: (filePath: string) => boolean;
+  readdirSync?: (dirPath: string) => readonly PinDirEntry[];
 }
 
 export interface JailProfileOptions {
@@ -32,7 +40,7 @@ export interface JailProfileOptions {
   fsOps?: PinFsOps;
 }
 
-export type GitIsolationScope = "recursive_regex" | "top_level_mount_only" | "acl_subpath";
+export type GitIsolationScope = "recursive_regex" | "recursive_discovered_mounts" | "acl_subpath";
 
 export interface SeatbeltJailSpec {
   platform: "darwin";
@@ -48,7 +56,7 @@ export interface BwrapJailSpec {
   launcher: "/usr/bin/bwrap";
   args: readonly string[];
   env: Readonly<Record<string, string>>;
-  gitIsolationScope: "top_level_mount_only";
+  gitIsolationScope: "recursive_discovered_mounts";
 }
 
 export interface WindowsAppContainerSpec {
@@ -117,6 +125,25 @@ const SAFE_BOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const ALLOWED_ENV_EXACT_KEYS = new Set(["TZ", "TERM", "NO_COLOR", "COLORTERM", "LC_ALL", "LANG"]);
 const ALLOWED_ENV_PREFIX_RE = /^BOT_[A-Z0-9_]{1,48}$/;
+const FORBIDDEN_BOT_ENV_KEY_RE =
+  /(?:^|_)(?:SECRET|TOKEN|KEY|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|COOKIE|COOKIES|PRIVATE|SIGNING|VAULT|CERT)(?:$|_)/i;
+const FORBIDDEN_ENV_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+  /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}/,
+  /\bsk_(?:live|test)_[A-Za-z0-9]{16,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/,
+  /\baf_(?:cap|tok)_[A-Za-z0-9._-]{8,}/,
+];
+const MAX_PROTECTED_WALK_DEPTH = 16;
+const MAX_PROTECTED_WALK_ENTRIES = 10_000;
+const PROTECTED_DIR_NAMES = new Set([".git", ".agent-flow"]);
 const SENSITIVE_PATH_SEGMENTS_RE =
   /(^|\/)(?:\.agent-flow|\.git|\.ssh|\.aws|\.gnupg|\.kube|LaunchAgents|LaunchDaemons|Keychains)(\/|$)/i;
 
@@ -265,8 +292,22 @@ function buildCleanEnv(allowedEnv?: Record<string, string>): Readonly<Record<str
         `Env key "${k}" is not in the strict jail allowlist (BOT_* or TZ/TERM/NO_COLOR/COLORTERM/LC_ALL/LANG)`,
       );
     }
+    if (k.startsWith("BOT_") && FORBIDDEN_BOT_ENV_KEY_RE.test(k.slice(4))) {
+      throw new JailProfileError(
+        "E_INVALID_ENV",
+        `Env key "${k}" matches forbidden secret-bearing BOT_* naming pattern`,
+      );
+    }
     if (/[\0\r\n]/.test(k) || /[\0]/.test(v)) {
       throw new JailProfileError("E_INVALID_ENV", `Invalid characters in env "${k}"`);
+    }
+    for (const pattern of FORBIDDEN_ENV_SECRET_VALUE_PATTERNS) {
+      if (pattern.test(v)) {
+        throw new JailProfileError(
+          "E_INVALID_ENV",
+          `Env value for "${k}" matches forbidden secret or credential pattern`,
+        );
+      }
     }
     out[k] = v;
   }
@@ -278,7 +319,98 @@ function escapeSeatbeltString(raw: string): string {
 }
 
 function defaultFsOps(): PinFsOps {
-  return { realpathSync, readFileSync, existsSync };
+  return {
+    realpathSync,
+    readFileSync,
+    existsSync,
+    readdirSync: (dirPath: string) => readdirSync(dirPath, { withFileTypes: true }),
+  };
+}
+
+interface DiscoveredProtectedTarget {
+  readonly path: string;
+  readonly kind: "dir" | "file";
+}
+
+interface DiscoveredProtectedScan {
+  readonly topLevelGitKind: "dir" | "file";
+  readonly topLevelAfKind: "dir" | "file";
+  readonly nested: readonly DiscoveredProtectedTarget[];
+}
+
+function discoverNestedProtectedTargets(
+  workspaceDir: string,
+  fsOps: PinFsOps,
+): DiscoveredProtectedScan {
+  const existsCheck = fsOps.existsSync ?? existsSync;
+  if (!existsCheck(workspaceDir)) {
+    return { topLevelGitKind: "dir", topLevelAfKind: "dir", nested: [] };
+  }
+  const readDir =
+    fsOps.readdirSync ?? ((dirPath: string) => readdirSync(dirPath, { withFileTypes: true }));
+  const discovered: DiscoveredProtectedTarget[] = [];
+  let topLevelGitKind: "dir" | "file" = "dir";
+  let topLevelAfKind: "dir" | "file" = "dir";
+  let visitedEntries = 0;
+
+  const walk = (currentDir: string, depth: number): void => {
+    if (depth > MAX_PROTECTED_WALK_DEPTH) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        `Workspace directory depth exceeded ${MAX_PROTECTED_WALK_DEPTH} during recursive .git/.agent-flow protection scan`,
+      );
+    }
+    let entries: readonly PinDirEntry[];
+    try {
+      entries = readDir(currentDir);
+    } catch (err) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        `Failed to scan workspace directory "${currentDir}" for protected paths: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    for (const entry of entries) {
+      visitedEntries += 1;
+      if (visitedEntries > MAX_PROTECTED_WALK_ENTRIES) {
+        throw new JailProfileError(
+          "E_INSECURE_PROFILE",
+          `Workspace entry count exceeded ${MAX_PROTECTED_WALK_ENTRIES} during recursive .git/.agent-flow protection scan`,
+        );
+      }
+      const childPath = posix.join(currentDir, entry.name);
+      const lowerName = entry.name.toLowerCase();
+      const isProtected = PROTECTED_DIR_NAMES.has(lowerName);
+      if (entry.isSymbolicLink()) {
+        if (isProtected) {
+          throw new JailProfileError(
+            "E_INSECURE_PROFILE",
+            `Refusing symlinked protected path "${childPath}" inside Linux bwrap workspace`,
+          );
+        }
+        continue;
+      }
+      if (isProtected) {
+        const kind: "dir" | "file" = entry.isDirectory() ? "dir" : "file";
+        if (depth === 0) {
+          if (lowerName === ".git") {
+            topLevelGitKind = kind;
+          } else if (lowerName === ".agent-flow") {
+            topLevelAfKind = kind;
+          }
+        } else {
+          discovered.push({ path: childPath, kind });
+        }
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(childPath, depth + 1);
+      }
+    }
+  };
+
+  walk(workspaceDir, 0);
+  discovered.sort((a, b) => a.path.localeCompare(b.path));
+  return { topLevelGitKind, topLevelAfKind, nested: discovered };
 }
 
 export function verifyPinnedExecutable(
@@ -389,6 +521,23 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
   for (const [k, v] of Object.entries(env)) {
     envArgs.push("--setenv", k, v);
   }
+  const protectedScan = discoverNestedProtectedTargets(workspace, fsOps);
+  const topLevelAfMount =
+    protectedScan.topLevelAfKind === "file"
+      ? ["--ro-bind", "/dev/null", posix.join(workspace, ".agent-flow")]
+      : ["--tmpfs", posix.join(workspace, ".agent-flow")];
+  const topLevelGitMount =
+    protectedScan.topLevelGitKind === "file"
+      ? ["--ro-bind", "/dev/null", posix.join(workspace, ".git")]
+      : ["--tmpfs", posix.join(workspace, ".git")];
+  const nestedMountArgs: string[] = [];
+  for (const target of protectedScan.nested) {
+    if (target.kind === "dir") {
+      nestedMountArgs.push("--tmpfs", target.path);
+    } else {
+      nestedMountArgs.push("--ro-bind", "/dev/null", target.path);
+    }
+  }
   const args: string[] = [
     "--unshare-all",
     "--die-with-parent",
@@ -419,10 +568,9 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     "--bind",
     workspace,
     workspace,
-    "--tmpfs",
-    posix.join(workspace, ".agent-flow"),
-    "--tmpfs",
-    posix.join(workspace, ".git"),
+    ...topLevelAfMount,
+    ...topLevelGitMount,
+    ...nestedMountArgs,
     "--ro-bind",
     opts.executable.realpath,
     opts.executable.realpath,
@@ -438,7 +586,7 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     launcher: "/usr/bin/bwrap",
     args,
     env,
-    gitIsolationScope: "top_level_mount_only",
+    gitIsolationScope: "recursive_discovered_mounts",
   };
   validateJailProfileInvariants(spec);
   return spec;
@@ -583,14 +731,26 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
       }
     }
     let lastWorkspaceBindIdx = -1;
+    let boundWorkspaceTarget: string | null = null;
     let afTmpfsIdx = -1;
     let gitTmpfsIdx = -1;
     for (let i = 0; i < spec.args.length - 1; i += 1) {
-      if (spec.args[i] === "--bind" || spec.args[i] === "--bind-try") {
+      const flag = spec.args[i];
+      if (flag === "--bind" || flag === "--bind-try") {
         lastWorkspaceBindIdx = i;
+        boundWorkspaceTarget = spec.args[i + 2] ?? spec.args[i + 1] ?? null;
       }
-      if (spec.args[i] === "--tmpfs") {
+      if (flag === "--tmpfs") {
         const target = spec.args[i + 1] ?? "";
+        if (target.endsWith("/.agent-flow")) {
+          afTmpfsIdx = i;
+        }
+        if (target.endsWith("/.git")) {
+          gitTmpfsIdx = i;
+        }
+      }
+      if (flag === "--ro-bind" && spec.args[i + 1] === "/dev/null") {
+        const target = spec.args[i + 2] ?? "";
         if (target.endsWith("/.agent-flow")) {
           afTmpfsIdx = i;
         }
@@ -616,6 +776,27 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         "E_INSECURE_PROFILE",
         "bwrap --tmpfs isolation mounts must appear after workspace --bind",
       );
+    }
+    const minIsolationIdx = Math.min(afTmpfsIdx, gitTmpfsIdx);
+    if (boundWorkspaceTarget) {
+      const wsPrefix = boundWorkspaceTarget.replace(/\/+$/, "");
+      for (let i = minIsolationIdx + 2; i < spec.args.length - 2; i += 1) {
+        const flag = spec.args[i];
+        if (!flag || !bindFlags.has(flag)) {
+          continue;
+        }
+        const src = spec.args[i + 1] ?? "";
+        const dst = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
+        if (src === "/dev/null" && (dst.endsWith("/.git") || dst.endsWith("/.agent-flow"))) {
+          continue;
+        }
+        if (dst === wsPrefix || wsPrefix.startsWith(`${dst}/`)) {
+          throw new JailProfileError(
+            "E_INSECURE_PROFILE",
+            `bwrap must not re-bind workspace "${dst}" after .git/.agent-flow isolation mounts`,
+          );
+        }
+      }
     }
     return;
   }

@@ -14,10 +14,13 @@ import {
   InputArbiter,
 } from "../src/bots/computer/input-arbiter";
 import {
+  type ApprovalConsumePort,
   type BrowserCommittedState,
   type BrowserMainPort,
+  buildAtRestVaultAad,
   type CommitGatePort,
   type CommitTicket,
+  type CredentialFillRequest,
   computeElementSha256,
   computeSubmitPayloadSha256,
   type DomTargetDescriptor,
@@ -26,7 +29,11 @@ import {
   OpaqueLeakRedactor,
   type PolicyPort,
   type SubmitDomContext,
-  type VaultCryptoPort,
+  TrustedMainOpaqueFillExecutor,
+  VAULT_MAGIC,
+  type VaultAadBinding,
+  type VaultPort,
+  type VaultUseClaimContext,
   type VaultUsesPort,
 } from "../src/bots/computer/opaque-fill";
 import {
@@ -62,6 +69,23 @@ function makeTarget(overrides: Partial<DomTargetDescriptor> = {}): DomTargetDesc
   };
 }
 
+function makeFillRequest(overrides: Partial<CredentialFillRequest> = {}): CredentialFillRequest {
+  return {
+    botId: "bot_1",
+    runId: "run_1",
+    sessionId: "sess_1",
+    credentialId: "cred_login",
+    useId: "use_001",
+    fieldHint: "#login-password",
+    allowedOrigins: ["https://app.example.com"],
+    hostId: "host_mac_1",
+    ownerId: "owner_alice",
+    purpose: "credential_fill",
+    approvalId: "appr_1",
+    ...overrides,
+  };
+}
+
 function makeFillHarness(
   options: {
     secret?: string;
@@ -71,6 +95,7 @@ function makeFillHarness(
     mutateBeforeLock?: () => void;
     onBeforePolicy?: () => void;
     onBeforeClaim?: () => void;
+    failOnApprovalConsume?: boolean;
     failOnDecrypt?: boolean;
     failOnInsert?: boolean;
     failOnMarkFilled?: boolean;
@@ -82,6 +107,7 @@ function makeFillHarness(
     postSubmitState?: BrowserCommittedState;
     policyDecision?: "allow" | "ask" | "deny";
     policyEpoch?: number;
+    skipBootRecovery?: boolean;
   } = {},
 ) {
   const secretText = options.secret ?? "S3cr3t!Pass/+=&99";
@@ -89,6 +115,9 @@ function makeFillHarness(
   let currentEpoch = options.policyEpoch ?? 3;
   const arbiter = new InputArbiter({ clock: () => now });
   const takeover = new TakeoverController({ arbiter, clock: () => now });
+  if (!options.skipBootRecovery) {
+    takeover.recoverToAutonomous();
+  }
   const redactor = new OpaqueLeakRedactor();
 
   let state: BrowserCommittedState = options.committedState ?? {
@@ -103,10 +132,11 @@ function makeFillHarness(
   let submitCtx: SubmitDomContext | null = options.submitContext ?? null;
 
   const events: string[] = [];
-  const claimedUses = new Set<string>();
+  const claimedUses = new Map<string, VaultUseClaimContext>();
   const uncertainUses = new Map<string, string>();
   const filledUses = new Set<string>();
   const capturedAads: Buffer[] = [];
+  const capturedBindings: VaultAadBinding[] = [];
   const issuedPlaintexts: Buffer[] = [];
   let claimCount = 0;
   let scriptDisabled = false;
@@ -115,7 +145,7 @@ function makeFillHarness(
   let issuedTicket: CommitTicket | null = null;
 
   const policy: PolicyPort = {
-    getPolicyEpoch: vi.fn(async () => currentEpoch),
+    getPolicyEpoch: vi.fn(async (_botId: string) => currentEpoch),
     decideCredentialFill: vi.fn(async () => {
       options.onBeforePolicy?.();
       return {
@@ -137,12 +167,6 @@ function makeFillHarness(
       events.push(disabled ? "script:paused" : "script:resumed");
       if (disabled && options.mutateBeforeLock) {
         options.mutateBeforeLock();
-      }
-    }),
-    focusAndInsertText: vi.fn(async (_nodeId: number, plaintext: Buffer) => {
-      events.push(`insert:${plaintext.length}`);
-      if (options.failOnInsert) {
-        throw new Error("Simulated renderer crash during insert");
       }
     }),
     dispatchInputAndChange: vi.fn(async () => {
@@ -196,14 +220,18 @@ function makeFillHarness(
     }),
   };
 
+  const approvalConsume: ApprovalConsumePort = {
+    consumeFillApproval: vi.fn(async () => !options.failOnApprovalConsume),
+  };
+
   const vaultUses: VaultUsesPort = {
-    claim: vi.fn(async (useId: string) => {
+    claim: vi.fn(async (useId: string, ctx: VaultUseClaimContext) => {
       options.onBeforeClaim?.();
       claimCount += 1;
       if (claimedUses.has(useId)) {
         return false;
       }
-      claimedUses.add(useId);
+      claimedUses.set(useId, ctx);
       return true;
     }),
     markFilled: vi.fn(async (useId: string) => {
@@ -220,9 +248,10 @@ function makeFillHarness(
     }),
   };
 
-  const vaultCrypto: VaultCryptoPort = {
-    decryptWithAad: vi.fn(async (_credentialId: string, aad: Buffer) => {
+  const vault: VaultPort = {
+    decrypt: vi.fn(async (_credentialId: string, aad: Buffer, binding: VaultAadBinding) => {
       capturedAads.push(Buffer.from(aad));
+      capturedBindings.push({ ...binding });
       if (options.failOnDecrypt) {
         throw new Error("Simulated crash during decrypt");
       }
@@ -232,14 +261,27 @@ function makeFillHarness(
     }),
   };
 
+  const focusAndInsertText = vi.fn(async (_nodeId: number, plaintext: Buffer) => {
+    events.push(`insert:${plaintext.length}`);
+    if (options.failOnInsert) {
+      throw new Error("Simulated renderer crash during insert");
+    }
+  });
+
+  const fillExecutor = new TrustedMainOpaqueFillExecutor({
+    vault,
+    focusAndInsertText,
+  });
+
   const coordinator = new OpaqueCredentialFillCoordinator({
     arbiter,
     takeover,
     policy,
     browser,
     commitGate,
+    approvalConsume,
     vaultUses,
-    vaultCrypto,
+    fillExecutor,
     redactor,
   });
 
@@ -253,9 +295,14 @@ function makeFillHarness(
     policy,
     browser,
     commitGate,
+    approvalConsume,
     vaultUses,
-    vaultCrypto,
+    vault,
+    focusAndInsertText,
+    fillExecutor,
+    claimedUses,
     capturedAads,
+    capturedBindings,
     issuedPlaintexts,
     uncertainUses,
     filledUses,
@@ -281,12 +328,31 @@ function makeFillHarness(
 }
 
 describe("P4-4 Control FSM & InputArbiter", () => {
-  it("enforces full transition table, system-lock guards, HUMAN_CONTROL blocking, and handback verification", () => {
+  it("boots fail-closed (owner none + BLOCKED_RECOVERY) and enforces full transition table, system locks, and handback verification", () => {
     let now = 10_000;
     const arbiter = new InputArbiter({ clock: () => now });
-    const controller = new TakeoverController({ arbiter, clock: () => now });
+    expect(arbiter.getOwner()).toBe("none");
+    expect(arbiter.canDeliverObservationToBot("frame")).toBe(false);
+    expect(() => arbiter.assertBotControl("input")).toThrow(ControlNotHeldError);
 
+    const controller = new TakeoverController({ arbiter, clock: () => now });
+    expect(controller.getState()).toBe("BLOCKED_RECOVERY");
+    expect(controller.getRunAttention()).toBe("NEEDS_YOU");
+    expect(controller.getStepOutcome()).toBe("blocked_recovery");
+    expect(arbiter.getOwner()).toBe("none");
+    expect(() => controller.requestPolicyApproval()).toThrow(TakeoverTransitionError);
+    expect(() => controller.acquireSystemLock()).toThrow(ControlNotHeldError);
+
+    const estoppedArbiter = new InputArbiter({ initialOwner: "bot", clock: () => now });
+    const estoppedCtrl = new TakeoverController({ arbiter: estoppedArbiter, clock: () => now });
+    expect(estoppedArbiter.getOwner()).toBe("none");
+    estoppedCtrl.recoverToAutonomous({ persistedEstopped: true });
+    expect(estoppedCtrl.getState()).toBe("ESTOPPED");
+    expect(estoppedArbiter.getOwner()).toBe("none");
+
+    controller.recoverToAutonomous();
     expect(controller.getState()).toBe("AUTONOMOUS");
+    expect(controller.getRunAttention()).toBe("active");
     expect(arbiter.getOwner()).toBe("bot");
     expect(arbiter.canDeliverObservationToBot("frame")).toBe(true);
 
@@ -443,6 +509,7 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     let now = 50_000;
     const arbiter = new InputArbiter({ clock: () => now });
     const controller = new TakeoverController({ arbiter, clock: () => now });
+    controller.recoverToAutonomous();
     const clearObs: WallObservation = { url: "https://app.example.com/dashboard", statusCode: 200 };
 
     controller.enterWallWait({
@@ -496,14 +563,7 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     const h = makeFillHarness();
     h.takeover.humanTake({ source: "desktop_local", site: "app.example.com" });
 
-    const req = {
-      botId: "bot_1",
-      runId: "run_1",
-      credentialId: "cred_1",
-      useId: "use_guard_check",
-      fieldHint: "#login-password",
-      allowedOrigins: ["https://app.example.com"],
-    };
+    const req = makeFillRequest({ useId: "use_guard_check" });
 
     await expect(h.coordinator.fill(req)).rejects.toThrow(ControlNotHeldError);
     expect(h.browser.getCommittedState).not.toHaveBeenCalled();
@@ -571,7 +631,7 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
     expect(() => assertNoWallBypassTools(["captcha.solve"])).toThrow();
   });
 
-  it("executes W0-W5 ladder with fake clock, connector reroute, 5x dedup, W5 NEEDS_YOU, and fresh push after expiry", async () => {
+  it("executes W0-W5 ladder with fake clock, connector reroute, 5x dedup, W5 NEEDS_YOU, and fresh push after expiry/skip", async () => {
     let now = 100_000;
     const waitMs = async (ms: number) => {
       now += ms;
@@ -583,6 +643,7 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
       clock: () => now,
       onPush: (n) => pushes.push(n),
     });
+    controller.recoverToAutonomous();
 
     const captchaObs: WallObservation = {
       url: "https://sub.example.com/pay?email=alice@example.com&secret=xyz",
@@ -807,7 +868,7 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
 });
 
 describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redaction", () => {
-  it("completes 15-step opaque fill, masks id-less inputs via selector/bbox, blocks pre-lock humanTake race, and fails closed on dispatch error", async () => {
+  it("decouples static at-rest VaultAadBinding from per-use approval/claim, keeps plaintext inside TrustedMainOpaqueFillExecutor, and enforces botId epoch", async () => {
     const h = makeFillHarness({
       target: makeTarget({
         type: "email",
@@ -816,18 +877,66 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
         boundingBox: { x: 10, y: 20, width: 100, height: 30 },
       }),
     });
-    const res = await h.coordinator.fill({
-      botId: "bot_1",
-      runId: "run_1",
-      credentialId: "cred_login",
-      useId: "use_001",
-      fieldHint: "form#login input[data-role=user]",
-      allowedOrigins: ["https://app.example.com"],
-    });
+    const res1 = await h.coordinator.fill(
+      makeFillRequest({
+        useId: "use_001",
+        fieldHint: "form#login input[data-role=user]",
+      }),
+    );
+    const res2 = await h.coordinator.fill(
+      makeFillRequest({
+        useId: "use_002",
+        fieldHint: "form#login input[data-role=user]",
+      }),
+    );
 
-    expect(res).toEqual({ status: "filled", fieldLabel: "Password" });
+    expect(res1).toEqual({ status: "filled", fieldLabel: "Password" });
+    expect(res2).toEqual({ status: "filled", fieldLabel: "Password" });
+    expect(h.policy.getPolicyEpoch).toHaveBeenCalledWith("bot_1");
+
+    const expectedAtRestAad = Buffer.from(
+      JSON.stringify([
+        VAULT_MAGIC,
+        "host_mac_1",
+        "owner_alice",
+        "cred_login",
+        "https://app.example.com",
+        "credential_fill",
+      ]),
+      "utf8",
+    );
+    expect(h.capturedAads).toHaveLength(2);
+    expect(h.capturedAads[0]?.equals(expectedAtRestAad)).toBe(true);
+    expect(h.capturedAads[1]?.equals(expectedAtRestAad)).toBe(true);
+    expect(h.capturedAads[0]?.toString("utf8")).not.toContain("use_001");
+    expect(h.capturedAads[1]?.toString("utf8")).not.toContain("use_002");
+
+    const claim1 = h.claimedUses.get("use_001");
+    const claim2 = h.claimedUses.get("use_002");
+    expect(claim1?.vaultId).toBe("cred_login");
+    expect(claim1?.policyEpoch).toBe(3);
+    expect(claim1?.actionHash).not.toBe(claim2?.actionHash);
+    expect(h.approvalConsume.consumeFillApproval).toHaveBeenCalledTimes(2);
     expect(h.issuedPlaintexts[0]?.every((b) => b === 0)).toBe(true);
+    expect(h.issuedPlaintexts[1]?.every((b) => b === 0)).toBe(true);
     expect(h.arbiter.getOwner()).toBe("bot");
+
+    await expect(
+      h.fillExecutor.decryptAndInsert({
+        credentialId: "cred_login",
+        aadBinding: {
+          hostId: "host_mac_1",
+          ownerId: "owner_alice",
+          vaultId: "cred_login",
+          origin: "https://app.example.com",
+          purpose: "credential_fill",
+        },
+        aad: Buffer.from("per-use-wrong-aad", "utf8"),
+        backendNodeId: 42,
+        onPlaintextForRedaction: () => {},
+        assertNotEstopped: () => {},
+      }),
+    ).rejects.toMatchObject({ code: "E_VAULT_BINDING_INVALID" });
 
     const snap = h.arbiter.maskSnapshotFields([
       {
@@ -852,49 +961,45 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(snap[1]?.value).toBe("[REDACTED]");
     expect(snap[2]?.value).toBe("public@example.com");
 
+    const hApprovalFail = makeFillHarness({ failOnApprovalConsume: true });
+    await expect(
+      hApprovalFail.coordinator.fill(makeFillRequest({ useId: "use_appr_fail" })),
+    ).rejects.toMatchObject({ code: "E_COMMIT_GATE_REJECTED" });
+    expect(hApprovalFail.getClaimCount()).toBe(0);
+
+    const hUnrecovered = makeFillHarness({ skipBootRecovery: true });
+    await expect(
+      hUnrecovered.coordinator.fill(makeFillRequest({ useId: "use_unrecovered" })),
+    ).rejects.toThrow(ControlNotHeldError);
+    expect(hUnrecovered.getClaimCount()).toBe(0);
+
     const hRace = makeFillHarness({
       onBeforePolicy: () => {
         hRace.takeover.humanTake({ source: "desktop_local", site: "app.example.com" });
       },
     });
-    await expect(
-      hRace.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_login",
-        useId: "use_race_1",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
-    ).rejects.toThrow(ControlNotHeldError);
+    await expect(hRace.coordinator.fill(makeFillRequest({ useId: "use_race_1" }))).rejects.toThrow(
+      ControlNotHeldError,
+    );
     expect(hRace.arbiter.getOwner()).toBe("human");
     expect(hRace.takeover.getState()).toBe("HUMAN_CONTROL");
     expect(hRace.getClaimCount()).toBe(0);
 
     const hDispatchFail = makeFillHarness({ failOnDispatch: true });
     await expect(
-      hDispatchFail.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_login",
-        useId: "use_002",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
-    ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_002" });
+      hDispatchFail.coordinator.fill(makeFillRequest({ useId: "use_003" })),
+    ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_003" });
     expect(hDispatchFail.arbiter.getOwner()).toBe("none");
     expect(hDispatchFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
   });
 
   it("rejects plaintext HTTP, lookalike origin, cross-origin iframe, external formAction, and estop mid-fill", async () => {
-    const baseReq = {
-      botId: "bot_1",
-      runId: "run_1",
+    const baseReq = makeFillRequest({
       credentialId: "cred_1",
       useId: "use_o",
       fieldHint: "#pw",
       allowedOrigins: ["https://example.com"],
-    };
+    });
 
     const httpOnly = makeFillHarness({
       committedState: {
@@ -963,34 +1068,20 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(estopMidFill.getClaimCount()).toBe(0);
   });
 
-  it("aborts with E_TOCTOU (0 claims) on DOM swap and marks NEEDS_YOU + uncertain on post-claim failure", async () => {
+  it("aborts with E_TOCTOU (0 claims) on DOM/epoch swap and marks NEEDS_YOU + uncertain on post-claim failure", async () => {
     const hToctou = makeFillHarness({
       mutateBeforeLock: () => {
         hToctou.setTarget(makeTarget({ domPath: "html>body>form#spoofed>input#login-password" }));
       },
     });
     await expect(
-      hToctou.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_1",
-        useId: "use_toctou",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
+      hToctou.coordinator.fill(makeFillRequest({ credentialId: "cred_1", useId: "use_toctou" })),
     ).rejects.toMatchObject({ code: "E_TOCTOU" });
     expect(hToctou.getClaimCount()).toBe(0);
 
     const hCrash = makeFillHarness({ failOnMarkFilled: true });
     await expect(
-      hCrash.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_1",
-        useId: "use_crash_mf",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
+      hCrash.coordinator.fill(makeFillRequest({ credentialId: "cred_1", useId: "use_crash_mf" })),
     ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_crash_mf" });
 
     expect(hCrash.uncertainUses.has("use_crash_mf")).toBe(true);
@@ -1007,14 +1098,9 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
 
     const hDoubleDbFail = makeFillHarness({ failOnMarkFilled: true, failOnMarkUncertain: true });
     await expect(
-      hDoubleDbFail.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_1",
-        useId: "use_double_db_fail",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
+      hDoubleDbFail.coordinator.fill(
+        makeFillRequest({ credentialId: "cred_1", useId: "use_double_db_fail" }),
+      ),
     ).rejects.toMatchObject({
       code: "E_FILL_UNCERTAIN",
       useId: "use_double_db_fail",
@@ -1030,14 +1116,9 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       .mockImplementation(() => {});
     try {
       await expect(
-        hGuardOffNeedsYou.coordinator.fill({
-          botId: "bot_1",
-          runId: "run_1",
-          credentialId: "cred_1",
-          useId: "use_guard_off_ny",
-          fieldHint: "#login-password",
-          allowedOrigins: ["https://app.example.com"],
-        }),
+        hGuardOffNeedsYou.coordinator.fill(
+          makeFillRequest({ credentialId: "cred_1", useId: "use_guard_off_ny" }),
+        ),
       ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN" });
       expect(hGuardOffNeedsYou.uncertainUses.has("use_guard_off_ny")).toBe(true);
       expect(hGuardOffNeedsYou.takeover.getRunAttention()).toBe("active");
@@ -1047,14 +1128,9 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
 
     const hResumeFail = makeFillHarness({ failOnResumeScriptOnce: true });
     await expect(
-      hResumeFail.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_1",
-        useId: "use_resume_fail",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
+      hResumeFail.coordinator.fill(
+        makeFillRequest({ credentialId: "cred_1", useId: "use_resume_fail" }),
+      ),
     ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_resume_fail" });
     expect(hResumeFail.arbiter.getOwner()).toBe("none");
     expect(hResumeFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
@@ -1066,29 +1142,32 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       },
     });
     await expect(
-      hEpochToctou.coordinator.fill({
-        botId: "bot_1",
-        runId: "run_1",
-        credentialId: "cred_1",
-        useId: "use_epoch_toctou",
-        fieldHint: "#login-password",
-        allowedOrigins: ["https://app.example.com"],
-      }),
+      hEpochToctou.coordinator.fill(
+        makeFillRequest({ credentialId: "cred_1", useId: "use_epoch_toctou" }),
+      ),
     ).rejects.toMatchObject({ code: "E_TOCTOU" });
     expect(hEpochToctou.getClaimCount()).toBe(0);
   });
 
-  it("redacts encoded secrets with zero plaintext retention, supports liveBoxes/DPR blackout, and verifies real guard-off falsifier", async () => {
+  it("redacts encoded secrets with zero plaintext retention, requires liveBoxes+dpr when sensitive fields are active, and verifies real guard-off falsifier", async () => {
     const secret = "S3cr3t!Pass/+\"'&99";
     const h = makeFillHarness({ secret });
-    await h.coordinator.fill({
-      botId: "bot_1",
-      runId: "run_1",
-      credentialId: "cred_1",
-      useId: "use_red_1",
-      fieldHint: "#login-password",
-      allowedOrigins: ["https://app.example.com"],
-    });
+
+    const idleWidth = 4;
+    const idleHeight = 4;
+    const idleRgba = new Uint8Array(idleWidth * idleHeight * 4).fill(255);
+    expect(h.redactor.hasSensitiveFieldsActive()).toBe(false);
+    expect(
+      h.redactor.redactScreenshot({
+        width: idleWidth,
+        height: idleHeight,
+        rgba: idleRgba,
+        metadata: "safe",
+      }).metadata,
+    ).toBe("safe");
+
+    await h.coordinator.fill(makeFillRequest({ credentialId: "cred_1", useId: "use_red_1" }));
+    expect(h.redactor.hasSensitiveFieldsActive()).toBe(true);
 
     const serializedState = JSON.stringify(h.redactor, (_key, value) =>
       value instanceof Map || value instanceof Set ? Array.from(value) : value,
@@ -1133,6 +1212,29 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     const width = 16;
     const height = 12;
     const rgba = new Uint8Array(width * height * 4).fill(255);
+
+    expect(() =>
+      h.redactor.redactScreenshot({ width, height, rgba, metadata: `pw=${secret}` }),
+    ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
+    expect(() =>
+      h.redactor.redactScreenshot(
+        { width, height, rgba, metadata: `pw=${secret}` },
+        { liveBoxes: [], dpr: 2 },
+      ),
+    ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
+    expect(() =>
+      h.redactor.redactScreenshot(
+        { width, height, rgba, metadata: `pw=${secret}` },
+        { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 0 },
+      ),
+    ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
+    expect(() =>
+      h.redactor.redactScreenshot(
+        { width, height, rgba, metadata: `pw=${secret}` },
+        { liveBoxes: [{ x: 5, y: 4, width: 0, height: 1 }], dpr: 2 },
+      ),
+    ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
+
     const shot = h.redactor.redactScreenshot(
       { width, height, rgba, metadata: `pw=${secret}` },
       { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
@@ -1147,19 +1249,35 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
 
     const spy = vi.spyOn(OpaqueLeakRedactor.prototype, "redactText").mockImplementation((s) => s);
     try {
-      const unguardedShot = h.redactor.redactScreenshot({
-        width,
-        height,
-        rgba,
-        metadata: `pw=${secret}`,
-      });
+      const unguardedShot = h.redactor.redactScreenshot(
+        { width, height, rgba, metadata: `pw=${secret}` },
+        { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
+      );
       expect(unguardedShot.metadata).toContain(secret);
     } finally {
       spy.mockRestore();
     }
+
+    const staticAad = buildAtRestVaultAad({
+      hostId: "host_1",
+      ownerId: "owner_1",
+      vaultId: "vault_1",
+      origin: "HTTPS://APP.EXAMPLE.COM/login",
+      purpose: "credential_fill",
+    });
+    expect(staticAad.toString("utf8")).toBe(
+      JSON.stringify([
+        VAULT_MAGIC,
+        "host_1",
+        "owner_1",
+        "vault_1",
+        "https://app.example.com",
+        "credential_fill",
+      ]),
+    );
   });
 
-  it("enforces step 14 script-paused submit click, clickSubmit/settle uncertain lock, and step 15 origin escape freeze", async () => {
+  it("enforces step 14 script-paused submit click, botId epoch, clickSubmit/settle uncertain lock, and step 15 origin escape freeze", async () => {
     const submitTarget = makeTarget({
       backendNodeId: 77,
       tag: "button",
@@ -1219,6 +1337,7 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
         fieldHint: "#pay-btn",
       }),
     ).rejects.toThrow(OpaqueFillError);
+    expect(h.policy.getPolicyEpoch).toHaveBeenCalledWith("bot_1");
 
     h.setSubmitContext({
       target: submitTarget,

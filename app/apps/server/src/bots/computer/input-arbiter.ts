@@ -117,12 +117,19 @@ export class InputArbiter {
   private lastHumanInputAt: number | null = null;
 
   constructor(options: InputArbiterOptions = {}) {
-    this.owner = options.initialOwner ?? "bot";
+    this.owner = options.initialOwner ?? "none";
     this.clock = options.clock ?? (() => Date.now());
   }
 
   getOwner(): InputOwner {
     return this.owner;
+  }
+
+  acquireBotControl(): void {
+    if (this.owner !== "none") {
+      throw new ControlNotHeldError(this.owner, "input");
+    }
+    this.setOwner("bot");
   }
 
   setOwner(next: InputOwner, context?: { site?: string }): void {

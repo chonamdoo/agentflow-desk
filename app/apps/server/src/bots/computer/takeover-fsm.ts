@@ -9,6 +9,7 @@ import {
 } from "./wall-detector";
 
 export type ControlState =
+  | "BLOCKED_RECOVERY"
   | "AUTONOMOUS"
   | "WAITING_HUMAN_WALL"
   | "WAITING_APPROVAL"
@@ -19,6 +20,7 @@ export type ControlState =
 export type TakeoverCardStatus = "open" | "taken" | "handed_back" | "skipped" | "expired";
 
 export type StepOutcome =
+  | "blocked_recovery"
   | "running"
   | "blocked_wall"
   | "failed_denied"
@@ -133,7 +135,7 @@ export function formatTakeoverPushMessage(botName: string, siteEtld1: string): s
 }
 
 export class TakeoverController {
-  private state: ControlState = "AUTONOMOUS";
+  private state: ControlState = "BLOCKED_RECOVERY";
   private readonly arbiter: InputArbiter;
   private readonly clock: () => number;
   private readonly onPush?: (notification: PushNotification) => void;
@@ -141,8 +143,8 @@ export class TakeoverController {
   private readonly cards = new Map<string, TakeoverCard>();
   private readonly pushLog: PushNotification[] = [];
   private activeCardKey: string | null = null;
-  private stepOutcome: StepOutcome = "running";
-  private runAttention: RunAttentionState = "active";
+  private stepOutcome: StepOutcome = "blocked_recovery";
+  private runAttention: RunAttentionState = "NEEDS_YOU";
   private autoHandbackNegativeProbeAt: number | null = null;
 
   constructor(options: TakeoverControllerOptions) {
@@ -150,6 +152,20 @@ export class TakeoverController {
     this.clock = options.clock ?? (() => Date.now());
     this.onPush = options.onPush;
     this.defaultCardTtlMs = options.defaultCardTtlMs ?? DEFAULT_CARD_TTL_MS;
+    this.arbiter.setOwner("none");
+  }
+
+  recoverToAutonomous(params?: { persistedEstopped?: boolean }): void {
+    this.assertNotSystemLocked("system.recover");
+    if (params?.persistedEstopped === true) {
+      this.estop();
+      return;
+    }
+    this.assertState(["BLOCKED_RECOVERY"], "system.recover");
+    this.state = "AUTONOMOUS";
+    this.runAttention = "active";
+    this.stepOutcome = "running";
+    this.arbiter.acquireBotControl();
   }
 
   getState(): ControlState {
@@ -353,7 +369,7 @@ export class TakeoverController {
 
   humanTake(params: { source: "desktop_local" | "mobile" | "remote"; site?: string }): void {
     this.assertNotSystemLocked("human.take");
-    this.assertState(["AUTONOMOUS", "WAITING_HUMAN_WALL"], "human.take");
+    this.assertState(["BLOCKED_RECOVERY", "AUTONOMOUS", "WAITING_HUMAN_WALL"], "human.take");
     if (params.source !== "desktop_local") {
       throw new TakeoverTransitionError(
         "E_LOCAL_TAKEOVER_REQUIRED",

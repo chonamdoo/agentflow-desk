@@ -14,8 +14,20 @@ export type OpaqueFillErrorCode =
   | "E_USE_ALREADY_CLAIMED"
   | "E_FILL_UNCERTAIN"
   | "E_SUBMIT_UNCERTAIN"
+  | "E_STALE_REDACTION_COORDS"
+  | "E_VAULT_BINDING_INVALID"
   | "E_ESTOPPED"
   | "E_ORIGIN_ESCAPED";
+
+export const VAULT_MAGIC = "afdesk.vault.v1";
+
+export interface VaultAadBinding {
+  readonly hostId: string;
+  readonly ownerId: string;
+  readonly vaultId: string;
+  readonly origin?: string;
+  readonly purpose?: string;
+}
 
 export class OpaqueFillError extends Error {
   readonly code: OpaqueFillErrorCode;
@@ -61,10 +73,15 @@ export interface SubmitDomContext {
 export interface CredentialFillRequest {
   botId: string;
   runId: string;
+  sessionId: string;
   credentialId: string;
   useId: string;
   fieldHint: string;
   allowedOrigins: readonly string[];
+  hostId: string;
+  ownerId: string;
+  purpose?: string;
+  approvalId?: string;
 }
 
 export interface CommitTicket {
@@ -81,7 +98,7 @@ export interface CommitTicket {
 }
 
 export interface PolicyPort {
-  getPolicyEpoch(): Promise<number>;
+  getPolicyEpoch(botId: string): Promise<number>;
   decideCredentialFill(params: {
     botId: string;
     credentialId: string;
@@ -94,7 +111,6 @@ export interface BrowserMainPort {
   resolveTarget(fieldHint: string): Promise<DomTargetDescriptor | null>;
   readSubmitContext(fieldHint: string): Promise<SubmitDomContext | null>;
   setScriptExecutionDisabled(disabled: boolean): Promise<void>;
-  focusAndInsertText(backendNodeId: number, plaintext: Buffer): Promise<void>;
   dispatchInputAndChange(backendNodeId: number): Promise<void>;
   clickSubmit(backendNodeId: number): Promise<void>;
   waitForPostSubmitSettle(): Promise<BrowserCommittedState>;
@@ -123,14 +139,51 @@ export interface CommitGatePort {
   }): Promise<boolean>;
 }
 
+export interface ApprovalConsumePort {
+  consumeFillApproval(params: {
+    approvalId?: string;
+    botId: string;
+    runId: string;
+    origin: string;
+    urlSha256: string;
+    elementSha256: string;
+    credentialId: string;
+    policyEpoch: number;
+    useId: string;
+  }): Promise<boolean>;
+}
+
+export interface VaultUseClaimContext {
+  readonly vaultId: string;
+  readonly botId: string;
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly origin: string;
+  readonly actionHash: string;
+  readonly urlSha256: string;
+  readonly elementSha256: string;
+  readonly policyEpoch: number;
+}
+
 export interface VaultUsesPort {
-  claim(useId: string): Promise<boolean>;
+  claim(useId: string, ctx: VaultUseClaimContext): Promise<boolean>;
   markFilled(useId: string): Promise<void>;
   markUncertain(useId: string, reason: string): Promise<void>;
 }
 
-export interface VaultCryptoPort {
-  decryptWithAad(credentialId: string, aad: Buffer): Promise<Buffer>;
+export interface VaultPort {
+  decrypt(credentialId: string, aad: Buffer, binding: VaultAadBinding): Promise<Buffer>;
+}
+
+export interface OpaqueFillExecutorPort {
+  decryptAndInsert(params: {
+    credentialId: string;
+    aadBinding: VaultAadBinding;
+    aad: Buffer;
+    backendNodeId: number;
+    onPlaintextForRedaction: (plaintext: Buffer) => void;
+    assertNotEstopped: () => void;
+  }): Promise<void>;
 }
 
 export interface RedactedScreenshotFrame {
@@ -141,8 +194,8 @@ export interface RedactedScreenshotFrame {
 }
 
 export interface ScreenshotRedactionOptions {
-  liveBoxes?: readonly BoundingBox[];
-  dpr?: number;
+  liveBoxes: readonly BoundingBox[];
+  dpr: number;
 }
 
 export interface OpaqueFillResult {
@@ -220,20 +273,71 @@ export function computeSubmitPayloadSha256(params: {
   );
 }
 
-export function buildCredentialAad(params: {
-  credentialId: string;
-  botId: string;
-  origin: string;
-  useId: string;
-}): Buffer {
+function assertVaultBindingField(value: string, field: string): string {
+  if (value.length === 0 || value !== value.trim() || value.includes("\0")) {
+    throw new OpaqueFillError(
+      "E_VAULT_BINDING_INVALID",
+      `Invalid at-rest vault binding field: ${field}`,
+    );
+  }
+  return value;
+}
+
+function normalizeVaultBindingOrigin(origin: string | undefined): string {
+  if (origin === undefined) {
+    return "";
+  }
+  const trimmed = origin.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new OpaqueFillError("E_VAULT_BINDING_INVALID", "Vault origin must use http or https");
+    }
+    return parsed.origin.toLowerCase();
+  } catch (err) {
+    if (err instanceof OpaqueFillError) {
+      throw err;
+    }
+    throw new OpaqueFillError("E_VAULT_BINDING_INVALID", "Vault origin is not a valid URL");
+  }
+}
+
+export function buildAtRestVaultAad(binding: VaultAadBinding): Buffer {
+  const hostId = assertVaultBindingField(binding.hostId, "hostId");
+  const ownerId = assertVaultBindingField(binding.ownerId, "ownerId");
+  const vaultId = assertVaultBindingField(binding.vaultId, "vaultId");
+  const origin = normalizeVaultBindingOrigin(binding.origin);
+  const purpose = binding.purpose ? assertVaultBindingField(binding.purpose, "purpose") : "";
   return Buffer.from(
-    canonicalJson({
-      botId: params.botId,
-      credentialId: params.credentialId,
-      origin: params.origin,
-      useId: params.useId,
-    }),
+    JSON.stringify([VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]),
     "utf8",
+  );
+}
+
+export function computeFillActionHash(params: {
+  botId: string;
+  runId: string;
+  origin: string;
+  urlSha256: string;
+  elementSha256: string;
+  credentialId: string;
+  policyEpoch: number;
+  useId: string;
+}): string {
+  return sha256Hex(
+    JSON.stringify([
+      params.botId,
+      params.runId,
+      params.origin,
+      params.urlSha256,
+      params.elementSha256,
+      params.credentialId,
+      params.policyEpoch,
+      params.useId,
+    ]),
   );
 }
 
@@ -508,15 +612,59 @@ export class OpaqueLeakRedactor {
     });
   }
 
+  hasSensitiveFieldsActive(): boolean {
+    return this.maskedNodeIds.size > 0 || this.maskedBoxes.length > 0;
+  }
+
   redactScreenshot(
     frame: RedactedScreenshotFrame,
-    options: ScreenshotRedactionOptions = {},
+    options?: ScreenshotRedactionOptions,
   ): RedactedScreenshotFrame {
+    const sensitiveActive = this.hasSensitiveFieldsActive();
+    let scale = 1;
+    let boxes: readonly BoundingBox[] = [];
+    if (sensitiveActive) {
+      if (
+        !options ||
+        !Array.isArray(options.liveBoxes) ||
+        options.liveBoxes.length === 0 ||
+        typeof options.dpr !== "number" ||
+        !Number.isFinite(options.dpr) ||
+        options.dpr <= 0
+      ) {
+        throw new OpaqueFillError(
+          "E_STALE_REDACTION_COORDS",
+          "Per-frame liveBoxes and positive finite dpr are required while sensitive fields are active",
+        );
+      }
+      for (const box of options.liveBoxes) {
+        if (
+          !Number.isFinite(box.x) ||
+          !Number.isFinite(box.y) ||
+          !Number.isFinite(box.width) ||
+          !Number.isFinite(box.height) ||
+          box.width <= 0 ||
+          box.height <= 0
+        ) {
+          throw new OpaqueFillError(
+            "E_STALE_REDACTION_COORDS",
+            "Invalid per-frame liveBoxes coordinates while sensitive fields are active",
+          );
+        }
+      }
+      scale = options.dpr;
+      boxes = [...this.maskedBoxes, ...options.liveBoxes];
+    } else if (options) {
+      if (!Number.isFinite(options.dpr) || options.dpr <= 0) {
+        throw new OpaqueFillError(
+          "E_STALE_REDACTION_COORDS",
+          "dpr must be a positive finite number",
+        );
+      }
+      scale = options.dpr;
+      boxes = options.liveBoxes;
+    }
     const rgba = new Uint8Array(frame.rgba);
-    const scale = options.dpr !== undefined && options.dpr > 0 ? options.dpr : 1;
-    const boxes = options.liveBoxes
-      ? [...this.maskedBoxes, ...options.liveBoxes]
-      : this.maskedBoxes;
     for (const box of boxes) {
       const minX = Math.max(0, Math.floor(box.x * scale));
       const minY = Math.max(0, Math.floor(box.y * scale));
@@ -607,14 +755,60 @@ function validateDomTarget(
   return { target, elementSha256: computeElementSha256(target) };
 }
 
+export class TrustedMainOpaqueFillExecutor implements OpaqueFillExecutorPort {
+  private readonly vault: VaultPort;
+  private readonly focusAndInsertText: (backendNodeId: number, plaintext: Buffer) => Promise<void>;
+
+  constructor(deps: {
+    vault: VaultPort;
+    focusAndInsertText: (backendNodeId: number, plaintext: Buffer) => Promise<void>;
+  }) {
+    this.vault = deps.vault;
+    this.focusAndInsertText = deps.focusAndInsertText;
+  }
+
+  async decryptAndInsert(params: {
+    credentialId: string;
+    aadBinding: VaultAadBinding;
+    aad: Buffer;
+    backendNodeId: number;
+    onPlaintextForRedaction: (plaintext: Buffer) => void;
+    assertNotEstopped: () => void;
+  }): Promise<void> {
+    if (params.aadBinding.vaultId !== params.credentialId) {
+      throw new OpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Vault AAD binding vaultId must match credentialId",
+      );
+    }
+    const expectedAad = buildAtRestVaultAad(params.aadBinding);
+    if (!params.aad.equals(expectedAad)) {
+      throw new OpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Supplied AAD does not match static at-rest VaultAadBinding",
+      );
+    }
+    params.assertNotEstopped();
+    const plaintext = await this.vault.decrypt(params.credentialId, expectedAad, params.aadBinding);
+    try {
+      params.onPlaintextForRedaction(plaintext);
+      params.assertNotEstopped();
+      await this.focusAndInsertText(params.backendNodeId, plaintext);
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+}
+
 export interface OpaqueFillDependencies {
   arbiter: InputArbiter;
   takeover: TakeoverController;
   policy: PolicyPort;
   browser: BrowserMainPort;
   commitGate: CommitGatePort;
+  approvalConsume: ApprovalConsumePort;
   vaultUses: VaultUsesPort;
-  vaultCrypto: VaultCryptoPort;
+  fillExecutor: OpaqueFillExecutorPort;
   redactor: OpaqueLeakRedactor;
 }
 
@@ -676,7 +870,7 @@ export class OpaqueCredentialFillCoordinator {
       );
     }
 
-    const policyEpoch = await this.deps.policy.getPolicyEpoch();
+    const policyEpoch = await this.deps.policy.getPolicyEpoch(req.botId);
     const resolvedBefore = await this.deps.browser.resolveTarget(req.fieldHint);
     const { target: targetBefore, elementSha256: elementHashBefore } = validateDomTarget(
       resolvedBefore,
@@ -746,7 +940,7 @@ export class OpaqueCredentialFillCoordinator {
           "DOM target or URL mutated between verification and claim",
         );
       }
-      const lockedEpoch = await this.deps.policy.getPolicyEpoch();
+      const lockedEpoch = await this.deps.policy.getPolicyEpoch(req.botId);
       if (lockedEpoch !== policyEpoch) {
         throw new OpaqueFillError(
           "E_TOCTOU",
@@ -754,8 +948,58 @@ export class OpaqueCredentialFillCoordinator {
         );
       }
 
+      const aadBinding: VaultAadBinding = {
+        hostId: req.hostId,
+        ownerId: req.ownerId,
+        vaultId: req.credentialId,
+        origin,
+        purpose: req.purpose ?? "credential_fill",
+      };
+      const aad = buildAtRestVaultAad(aadBinding);
+
       this.assertNotEstopped();
-      const claimed = await this.deps.vaultUses.claim(req.useId);
+      const approvalConsumed = await this.deps.approvalConsume.consumeFillApproval({
+        approvalId: req.approvalId,
+        botId: req.botId,
+        runId: req.runId,
+        origin,
+        urlSha256,
+        elementSha256: recheckedHash,
+        credentialId: req.credentialId,
+        policyEpoch,
+        useId: req.useId,
+      });
+      if (!approvalConsumed) {
+        throw new OpaqueFillError(
+          "E_COMMIT_GATE_REJECTED",
+          `Single-use fill approval CAS failed for ${req.useId}`,
+          req.useId,
+        );
+      }
+
+      const actionHash = computeFillActionHash({
+        botId: req.botId,
+        runId: req.runId,
+        origin,
+        urlSha256,
+        elementSha256: recheckedHash,
+        credentialId: req.credentialId,
+        policyEpoch,
+        useId: req.useId,
+      });
+
+      this.assertNotEstopped();
+      const claimed = await this.deps.vaultUses.claim(req.useId, {
+        vaultId: req.credentialId,
+        botId: req.botId,
+        runId: req.runId,
+        sessionId: req.sessionId,
+        origin,
+        actionHash,
+        urlSha256,
+        elementSha256: recheckedHash,
+        policyEpoch,
+      });
       if (!claimed) {
         throw new OpaqueFillError(
           "E_USE_ALREADY_CLAIMED",
@@ -763,13 +1007,6 @@ export class OpaqueCredentialFillCoordinator {
           req.useId,
         );
       }
-
-      const aad = buildCredentialAad({
-        credentialId: req.credentialId,
-        botId: req.botId,
-        origin,
-        useId: req.useId,
-      });
 
       this.deps.redactor.registerPinnedOrigin(origin);
       this.deps.redactor.registerMaskedTarget(targetLocked.backendNodeId, targetLocked.boundingBox);
@@ -780,13 +1017,19 @@ export class OpaqueCredentialFillCoordinator {
         boundingBox: targetLocked.boundingBox,
       });
 
-      let plaintext: Buffer | null = null;
       try {
-        this.assertNotEstopped();
-        plaintext = await this.deps.vaultCrypto.decryptWithAad(req.credentialId, aad);
-        this.deps.redactor.registerSecretFingerprint(plaintext);
-        this.assertNotEstopped();
-        await this.deps.browser.focusAndInsertText(targetLocked.backendNodeId, plaintext);
+        await this.deps.fillExecutor.decryptAndInsert({
+          credentialId: req.credentialId,
+          aadBinding,
+          aad,
+          backendNodeId: targetLocked.backendNodeId,
+          onPlaintextForRedaction: (pt) => {
+            this.deps.redactor.registerSecretFingerprint(pt);
+          },
+          assertNotEstopped: () => {
+            this.assertNotEstopped();
+          },
+        });
         await this.deps.vaultUses.markFilled(req.useId);
       } catch (err) {
         keepLocked = true;
@@ -806,11 +1049,6 @@ export class OpaqueCredentialFillCoordinator {
           `Credential fill interrupted after claim for ${req.useId}; manual resolution required${uncertainPersistError}`,
           req.useId,
         );
-      } finally {
-        if (plaintext) {
-          plaintext.fill(0);
-          plaintext = null;
-        }
       }
 
       fieldLabel = targetLocked.fieldLabel;
@@ -891,7 +1129,7 @@ export class OpaqueCredentialFillCoordinator {
         throw new OpaqueFillError("E_COMMIT_GATE_REJECTED", "Submit target backendNodeId mutated");
       }
 
-      const policyEpoch = await this.deps.policy.getPolicyEpoch();
+      const policyEpoch = await this.deps.policy.getPolicyEpoch(req.ticket.botId);
       const payloadSha256 = computeSubmitPayloadSha256({
         action: req.action,
         origin,
