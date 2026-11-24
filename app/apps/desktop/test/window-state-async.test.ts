@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -11,7 +12,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { mockWindow } = vi.hoisted(() => ({
+const { fsSpy, mockWindow } = vi.hoisted(() => ({
+  fsSpy: {
+    openCount: 0,
+    renameCount: 0,
+    unlinkCount: 0,
+    failNextRename: false,
+    reset() {
+      this.openCount = 0;
+      this.renameCount = 0;
+      this.unlinkCount = 0;
+      this.failNextRename = false;
+    },
+  },
   mockWindow: {
     destroyed: false,
     minimized: false,
@@ -32,6 +45,29 @@ const { mockWindow } = vi.hoisted(() => ({
     },
   },
 }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      fsSpy.openCount += 1;
+      return actual.open(...args);
+    },
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      fsSpy.renameCount += 1;
+      if (fsSpy.failNextRename) {
+        fsSpy.failNextRename = false;
+        throw new Error("simulated rename failure");
+      }
+      return actual.rename(...args);
+    },
+    unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      fsSpy.unlinkCount += 1;
+      return actual.unlink(...args);
+    },
+  };
+});
 
 vi.mock("electron", () => {
   class MockBrowserWindow {
@@ -90,19 +126,20 @@ function createTempDir(): string {
 afterEach(() => {
   vi.useRealTimers();
   mockWindow.reset();
+  fsSpy.reset();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 describe("MainWindow async atomic state persistence", () => {
-  it("coalesces burst resize/move events into a single debounced async atomic write with 0o600 mode", async () => {
+  it("coalesces burst resize/move events into exactly one debounced atomic write after 400ms", async () => {
     vi.useFakeTimers();
     const dir = createTempDir();
     const stateFile = join(dir, "desktop", "window-state.json");
     const logs: string[] = [];
 
-    const win = new MainWindow({
+    new MainWindow({
       preload: "/tmp/unused-preload.cjs",
       icon: "/tmp/unused-icon.png",
       stateFile,
@@ -120,12 +157,19 @@ describe("MainWindow async atomic state persistence", () => {
     mockWindow.bounds = { x: 200, y: 210, width: 1400, height: 900 };
     mockWindow.emit("resize");
 
-    expect(readdirSync(dir)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(399);
+    expect(existsSync(stateFile)).toBe(false);
+    expect(fsSpy.openCount).toBe(0);
 
-    await vi.advanceTimersByTimeAsync(400);
-    await win.flushState();
+    await vi.advanceTimersByTimeAsync(1);
+    vi.useRealTimers();
+    await vi.waitFor(() => {
+      expect(existsSync(stateFile)).toBe(true);
+    });
 
     expect(logs).toEqual([]);
+    expect(fsSpy.openCount).toBe(1);
+    expect(fsSpy.renameCount).toBe(1);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({
       x: 200,
       y: 210,
@@ -138,7 +182,7 @@ describe("MainWindow async atomic state persistence", () => {
     expect(readdirSync(join(dir, "desktop"))).toEqual(["window-state.json"]);
   });
 
-  it("flushes the latest bounds immediately on close and cancels pending timers on closed", async () => {
+  it("flushes immediately on close without manual flushState, skips duplicate writes, and cancels timers on closed", async () => {
     vi.useFakeTimers();
     const dir = createTempDir();
     const stateFile = join(dir, "window-state.json");
@@ -158,8 +202,12 @@ describe("MainWindow async atomic state persistence", () => {
     mockWindow.emit("resize");
     mockWindow.bounds = { x: 300, y: 250, width: 1500, height: 920 };
     mockWindow.emit("close", { preventDefault: () => undefined });
-    await win.flushState();
 
+    vi.useRealTimers();
+    await vi.waitFor(() => {
+      expect(existsSync(stateFile)).toBe(true);
+    });
+    expect(fsSpy.openCount).toBe(1);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({
       x: 300,
       y: 250,
@@ -167,12 +215,17 @@ describe("MainWindow async atomic state persistence", () => {
       height: 920,
     });
 
+    await win.flushState();
+    expect(fsSpy.openCount).toBe(1);
+
+    vi.useFakeTimers();
     mockWindow.bounds = { x: 999, y: 999, width: 999, height: 999 };
     mockWindow.emit("resize");
-    mockWindow.destroyed = true;
     mockWindow.emit("closed");
     await vi.advanceTimersByTimeAsync(500);
+    vi.useRealTimers();
 
+    expect(fsSpy.openCount).toBe(1);
     expect(JSON.parse(readFileSync(stateFile, "utf8"))).toMatchObject({
       x: 300,
       y: 250,
@@ -181,18 +234,15 @@ describe("MainWindow async atomic state persistence", () => {
     });
   });
 
-  it("refuses to overwrite a symlink target and logs errors cleanly without leaving temp files", async () => {
+  it("cleans up temp files when rename fails and logs symlink refusal once", async () => {
     const dir = createTempDir();
-    const decoy = join(dir, "decoy.txt");
-    writeFileSync(decoy, "do-not-overwrite\n", "utf8");
-    const symlinkState = join(dir, "window-state.json");
-    symlinkSync(decoy, symlinkState);
+    const stateFile = join(dir, "window-state.json");
     const logs: string[] = [];
 
     const win = new MainWindow({
       preload: "/tmp/unused-preload.cjs",
       icon: "/tmp/unused-icon.png",
-      stateFile: symlinkState,
+      stateFile,
       show: false,
       hideOnClose: () => true,
       log: (msg) => logs.push(msg),
@@ -200,10 +250,34 @@ describe("MainWindow async atomic state persistence", () => {
       onRendererGone: () => undefined,
     });
 
+    fsSpy.failNextRename = true;
     await win.flushState();
+    expect(fsSpy.unlinkCount).toBe(1);
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(logs.some((line) => line.includes("simulated rename failure"))).toBe(true);
+
+    const decoy = join(dir, "decoy.txt");
+    writeFileSync(decoy, "do-not-overwrite\n", "utf8");
+    const symlinkState = join(dir, "symlink-window-state.json");
+    symlinkSync(decoy, symlinkState);
+    const symlinkLogs: string[] = [];
+
+    const symlinkWin = new MainWindow({
+      preload: "/tmp/unused-preload.cjs",
+      icon: "/tmp/unused-icon.png",
+      stateFile: symlinkState,
+      show: false,
+      hideOnClose: () => true,
+      log: (msg) => symlinkLogs.push(msg),
+      quit: () => undefined,
+      onRendererGone: () => undefined,
+    });
+
+    await symlinkWin.flushState();
+    await symlinkWin.flushState();
 
     expect(readFileSync(decoy, "utf8")).toBe("do-not-overwrite\n");
-    expect(logs.some((line) => line.includes("refusing to overwrite symbolic link"))).toBe(true);
-    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(symlinkLogs).toHaveLength(1);
+    expect(symlinkLogs[0]).toContain("refusing to overwrite symbolic link");
   });
 });

@@ -20,7 +20,12 @@ export function formatToolInput(value: unknown): string | null {
   }
   if (text === undefined) return null;
   if (text.length <= MAX_TOOL_INPUT_PREVIEW_CHARS) return text;
-  return `${text.slice(0, MAX_TOOL_INPUT_PREVIEW_CHARS)}\n…`;
+  let cut = MAX_TOOL_INPUT_PREVIEW_CHARS;
+  const lastCode = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut)}\n…`;
 }
 
 function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) {

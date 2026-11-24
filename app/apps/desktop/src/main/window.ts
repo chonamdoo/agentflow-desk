@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { BrowserWindow, nativeTheme, type Rectangle, screen, shell } from "electron";
 import { applyContentSecurityPolicy } from "./content-security";
@@ -35,6 +36,8 @@ export class MainWindow {
   private saveTimer: NodeJS.Timeout | undefined;
   private pendingState: WindowState | null = null;
   private writeLoop: Promise<void> | null = null;
+  private lastWrittenPayload: string | null = null;
+  private loggedSymlinkRefusal = false;
 
   constructor(private readonly opts: MainWindowOptions) {
     const saved = readWindowState(opts.stateFile);
@@ -246,25 +249,59 @@ export class MainWindow {
   }
 
   private async writeStateAtomically(state: WindowState): Promise<void> {
+    const serialized = JSON.stringify(state);
+    if (serialized === this.lastWrittenPayload) return;
     const tmpFile = `${this.opts.stateFile}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    let wroteTmp = false;
     try {
       const existing = await lstat(this.opts.stateFile).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;
       });
       if (existing?.isSymbolicLink()) {
-        throw new Error(`refusing to overwrite symbolic link at ${this.opts.stateFile}`);
+        if (!this.loggedSymlinkRefusal) {
+          this.loggedSymlinkRefusal = true;
+          this.opts.log(
+            `window: could not save its state: refusing to overwrite symbolic link at ${this.opts.stateFile}`,
+          );
+        }
+        return;
       }
       await mkdir(dirname(this.opts.stateFile), { recursive: true });
-      await writeFile(tmpFile, JSON.stringify(state), {
-        encoding: "utf8",
-        mode: 0o600,
-        flag: "wx",
-      });
-      await rename(tmpFile, this.opts.stateFile);
+      const openFlags =
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+      const handle = await open(tmpFile, openFlags, 0o600);
+      wroteTmp = true;
+      try {
+        await handle.writeFile(serialized, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await this.renameWithRetry(tmpFile, this.opts.stateFile);
+      wroteTmp = false;
+      this.lastWrittenPayload = serialized;
+      this.loggedSymlinkRefusal = false;
     } catch (error) {
-      await unlink(tmpFile).catch(() => undefined);
+      if (wroteTmp) {
+        await unlink(tmpFile).catch(() => undefined);
+      }
       this.opts.log(`window: could not save its state: ${String(error)}`);
+    }
+  }
+
+  private async renameWithRetry(from: string, to: string): Promise<void> {
+    const maxAttempts = process.platform === "win32" ? 4 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await rename(from, to);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const retryable = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+        if (!retryable || attempt >= maxAttempts) throw error;
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, attempt * 10));
+      }
     }
   }
 }
