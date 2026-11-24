@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 export const MAX_TRIGGER_PAYLOAD_BYTES = 262_144;
@@ -12,6 +13,14 @@ const MAX_BLOBS = 256;
 const MAX_DEDUP_ENTRIES = 4096;
 const MAX_RATE_BUCKETS = 1024;
 const MAX_TICKS = 2000;
+
+const INTERNAL_DISABLE_DEDUP = Symbol("trigger_disable_dedup");
+
+function assertVitestOnly(): void {
+  if (process.env.VITEST !== "true") {
+    throw new Error("TriggerPipeline test override is forbidden outside VITEST");
+  }
+}
 
 export const TriggerSourceSchema = z.enum([
   "webhook",
@@ -58,6 +67,13 @@ export interface RoutineConfig {
   precheckRef?: string;
   allowUnpairedChannel?: boolean;
   state: "enabled" | "paused" | "needs_you";
+}
+
+export interface PersistedRoutineRuntimeState {
+  routineId: string;
+  lastPrecheckSha256: string | null;
+  consecutivePrecheckFailures: number;
+  state: RoutineConfig["state"];
 }
 
 export type PrecheckExecutionResult =
@@ -133,15 +149,194 @@ export type TriggerIngestOutcome =
         | "deduped"
         | "rate_limited"
         | "inflight_limit"
-        | "precheck_error";
+        | "precheck_error"
+        | "queue_failed";
       routineState?: "enabled" | "paused" | "needs_you";
     };
+
+export interface TriggerDedupStorePort {
+  hasActiveDedupKey(key: string, now: number): boolean;
+  pruneExpiredDedup(now: number): void;
+  getRoutineState(routineId: string): PersistedRoutineRuntimeState | undefined;
+  saveRoutineState(state: PersistedRoutineRuntimeState): void;
+  commitOutcome(input: {
+    dedupKeys: readonly string[];
+    expiresAt: number;
+    routineState: PersistedRoutineRuntimeState;
+    tick: TriggerTickRecord;
+  }): void;
+  recordTick(tick: TriggerTickRecord): void;
+  listTicks(routineId?: string): TriggerTickRecord[];
+}
+
+export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
+  private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
+
+  constructor(dbOrPath: DatabaseSync | string) {
+    if (typeof dbOrPath === "string") {
+      this.db = new DatabaseSync(dbOrPath);
+      this.ownsDb = true;
+    } else {
+      this.db = dbOrPath;
+      this.ownsDb = false;
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS trigger_dedup_keys (
+        dedup_key TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS trigger_routine_state (
+        routine_id TEXT PRIMARY KEY,
+        last_precheck_sha256 TEXT,
+        consecutive_precheck_failures INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK (state IN ('enabled', 'paused', 'needs_you'))
+      );
+      CREATE TABLE IF NOT EXISTS trigger_ticks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        routine_id TEXT NOT NULL,
+        tick_id TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        result TEXT NOT NULL,
+        run_id TEXT
+      );
+    `);
+  }
+
+  hasActiveDedupKey(key: string, now: number): boolean {
+    const row = this.db
+      .prepare("SELECT expires_at FROM trigger_dedup_keys WHERE dedup_key = ?")
+      .get(key) as { expires_at: number } | undefined;
+    if (!row) return false;
+    if (row.expires_at <= now) {
+      this.db.prepare("DELETE FROM trigger_dedup_keys WHERE dedup_key = ?").run(key);
+      return false;
+    }
+    return true;
+  }
+
+  pruneExpiredDedup(now: number): void {
+    this.db.prepare("DELETE FROM trigger_dedup_keys WHERE expires_at <= ?").run(now);
+  }
+
+  getRoutineState(routineId: string): PersistedRoutineRuntimeState | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT routine_id, last_precheck_sha256, consecutive_precheck_failures, state FROM trigger_routine_state WHERE routine_id = ?",
+      )
+      .get(routineId) as
+      | {
+          routine_id: string;
+          last_precheck_sha256: string | null;
+          consecutive_precheck_failures: number;
+          state: RoutineConfig["state"];
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      routineId: row.routine_id,
+      lastPrecheckSha256: row.last_precheck_sha256,
+      consecutivePrecheckFailures: row.consecutive_precheck_failures,
+      state: row.state,
+    };
+  }
+
+  saveRoutineState(state: PersistedRoutineRuntimeState): void {
+    this.db
+      .prepare(
+        "INSERT INTO trigger_routine_state(routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, ?, ?) ON CONFLICT(routine_id) DO UPDATE SET last_precheck_sha256 = excluded.last_precheck_sha256, consecutive_precheck_failures = excluded.consecutive_precheck_failures, state = excluded.state",
+      )
+      .run(
+        state.routineId,
+        state.lastPrecheckSha256,
+        state.consecutivePrecheckFailures,
+        state.state,
+      );
+  }
+
+  commitOutcome(input: {
+    dedupKeys: readonly string[];
+    expiresAt: number;
+    routineState: PersistedRoutineRuntimeState;
+    tick: TriggerTickRecord;
+  }): void {
+    const insKey = this.db.prepare(
+      "INSERT INTO trigger_dedup_keys(dedup_key, expires_at) VALUES (?, ?) ON CONFLICT(dedup_key) DO UPDATE SET expires_at = excluded.expires_at",
+    );
+    this.db.exec("SAVEPOINT trigger_commit;");
+    try {
+      for (const k of input.dedupKeys) {
+        insKey.run(k, input.expiresAt);
+      }
+      this.saveRoutineState(input.routineState);
+      this.recordTick(input.tick);
+      this.db.exec("RELEASE SAVEPOINT trigger_commit;");
+    } catch (err) {
+      this.db.exec("ROLLBACK TO SAVEPOINT trigger_commit;");
+      this.db.exec("RELEASE SAVEPOINT trigger_commit;");
+      throw err;
+    }
+  }
+
+  recordTick(tick: TriggerTickRecord): void {
+    this.db
+      .prepare(
+        "INSERT INTO trigger_ticks(routine_id, tick_id, at, result, run_id) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(tick.routineId, tick.tickId, tick.at, tick.result, tick.runId);
+  }
+
+  listTicks(routineId?: string): TriggerTickRecord[] {
+    const rows = (
+      routineId
+        ? this.db
+            .prepare(
+              "SELECT routine_id, tick_id, at, result, run_id FROM trigger_ticks WHERE routine_id = ? ORDER BY id ASC",
+            )
+            .all(routineId)
+        : this.db
+            .prepare(
+              "SELECT routine_id, tick_id, at, result, run_id FROM trigger_ticks ORDER BY id ASC",
+            )
+            .all()
+    ) as Array<{
+      routine_id: string;
+      tick_id: string;
+      at: number;
+      result: TriggerTickResultKind;
+      run_id: string | null;
+    }>;
+    return rows.map((r) => ({
+      routineId: r.routine_id,
+      tickId: r.tick_id,
+      at: r.at,
+      result: r.result,
+      runId: r.run_id,
+    }));
+  }
+
+  close(): void {
+    if (!this.closed && this.ownsDb && this.db.isOpen) {
+      this.closed = true;
+      this.db.close();
+    }
+  }
+}
 
 export interface TriggerPipelineOptions {
   now?: () => number;
   precheck?: PrecheckExecutor;
-  onRunQueued?: (runId: string, envelope: TriggerEnvelope, turnInput: FramedTurnInput) => void;
-  disableDedupForTest?: boolean;
+  store?: TriggerDedupStorePort;
+  onRunQueued?: (
+    runId: string,
+    envelope: TriggerEnvelope,
+    turnInput: FramedTurnInput,
+  ) => void | Promise<void>;
+}
+
+interface InternalTriggerPipelineOptions extends TriggerPipelineOptions {
+  [INTERNAL_DISABLE_DEDUP]?: boolean;
 }
 
 function sha256Hex(value: string): string {
@@ -220,26 +415,50 @@ export class TriggerPipeline {
   private readonly rateBuckets = new Map<string, number[]>();
   private readonly blobs = new Map<string, string>();
   private readonly ticks: TriggerTickRecord[] = [];
+  private readonly store: TriggerDedupStorePort | undefined;
+  private readonly disableDedup: boolean;
   private readonly now: () => number;
   private runSeq = 0;
 
   constructor(private readonly opts: TriggerPipelineOptions = {}) {
+    const internal = opts as InternalTriggerPipelineOptions;
     this.now = opts.now ?? Date.now;
+    this.store = opts.store;
+    this.disableDedup = internal[INTERNAL_DISABLE_DEDUP] === true;
   }
 
   registerRoutine(config: RoutineConfig): void {
-    this.routines.set(config.routineId, {
-      config: { ...config },
-      lastPrecheckSha256: null,
-      consecutivePrecheckFailures: 0,
+    const persisted = this.store?.getRoutineState(config.routineId);
+    const runtime: RoutineRuntimeState = {
+      config: {
+        ...config,
+        state: persisted ? persisted.state : config.state,
+      },
+      lastPrecheckSha256: persisted ? persisted.lastPrecheckSha256 : null,
+      consecutivePrecheckFailures: persisted ? persisted.consecutivePrecheckFailures : 0,
       inFlightRunIds: new Set(),
-    });
+    };
+    this.routines.set(config.routineId, runtime);
+    if (!persisted && this.store) {
+      this.store.saveRoutineState({
+        routineId: config.routineId,
+        lastPrecheckSha256: null,
+        consecutivePrecheckFailures: 0,
+        state: config.state,
+      });
+    }
   }
 
   setRoutineState(routineId: string, state: RoutineConfig["state"]): boolean {
     const st = this.routines.get(routineId);
     if (!st) return false;
     st.config.state = state;
+    this.store?.saveRoutineState({
+      routineId,
+      lastPrecheckSha256: st.lastPrecheckSha256,
+      consecutivePrecheckFailures: st.consecutivePrecheckFailures,
+      state,
+    });
     return true;
   }
 
@@ -257,6 +476,7 @@ export class TriggerPipeline {
   }
 
   getTicks(routineId?: string): TriggerTickRecord[] {
+    if (this.store) return this.store.listTicks(routineId);
     return routineId ? this.ticks.filter((t) => t.routineId === routineId) : [...this.ticks];
   }
 
@@ -291,10 +511,7 @@ export class TriggerPipeline {
     if (req.source === "webhook" && req.hmacSignatureHex) {
       dedupKeys.push(`${req.routineId}:sig:${req.hmacSignatureHex.toLowerCase()}`);
     }
-    if (
-      !this.opts.disableDedupForTest &&
-      dedupKeys.some((k) => this.dedupSeen.has(k) || this.inFlightDedupKeys.has(k))
-    ) {
+    if (!this.disableDedup && this.isDeduped(dedupKeys, now)) {
       this.recordTick(req.routineId, req.triggerId, now, "deduped", null);
       return { accepted: false, status: 409, code: "deduped" };
     }
@@ -330,11 +547,12 @@ export class TriggerPipeline {
     this.runSeq += 1;
     const runId = `run_${req.routineId}_${this.runSeq}`;
     state.inFlightRunIds.add(runId);
-    if (!this.opts.disableDedupForTest) {
+    if (!this.disableDedup) {
       for (const k of dedupKeys) this.inFlightDedupKeys.add(k);
     }
 
     try {
+      let nextPrecheckSha256 = state.lastPrecheckSha256;
       if (state.config.hasPrecheck) {
         let precheckRes: PrecheckExecutionResult;
         if (!this.opts.precheck) {
@@ -359,20 +577,25 @@ export class TriggerPipeline {
             routineState: state.config.state,
           };
         }
-        state.consecutivePrecheckFailures = 0;
         if (
           state.lastPrecheckSha256 !== null &&
           timingSafeHexEqual(state.lastPrecheckSha256, precheckRes.stdoutSha256)
         ) {
           state.inFlightRunIds.delete(runId);
-          this.recordDedupKeys(dedupKeys, now + DEDUP_WINDOW_MS);
-          this.recordTick(req.routineId, req.triggerId, this.now(), "quiet_skip", null);
+          state.consecutivePrecheckFailures = 0;
+          const skipAt = this.now();
+          const tick: TriggerTickRecord = {
+            routineId: req.routineId,
+            tickId: req.triggerId,
+            at: skipAt,
+            result: "quiet_skip",
+            runId: null,
+          };
+          this.commitOutcome(dedupKeys, now + DEDUP_WINDOW_MS, state, tick);
           return { accepted: true, result: "quiet_skip", envelope };
         }
-        state.lastPrecheckSha256 = precheckRes.stdoutSha256;
+        nextPrecheckSha256 = precheckRes.stdoutSha256;
       }
-
-      this.recordDedupKeys(dedupKeys, now + DEDUP_WINDOW_MS);
 
       const turnInput = frameExternalData({
         instruction: state.config.instruction,
@@ -383,12 +606,63 @@ export class TriggerPipeline {
         payloadSha256: payloadRef,
       });
 
-      this.recordTick(req.routineId, req.triggerId, this.now(), "run", runId);
-      this.opts.onRunQueued?.(runId, envelope, turnInput);
+      try {
+        await this.opts.onRunQueued?.(runId, envelope, turnInput);
+      } catch {
+        state.inFlightRunIds.delete(runId);
+        return { accepted: false, status: 500, code: "queue_failed" };
+      }
+
+      state.consecutivePrecheckFailures = 0;
+      state.lastPrecheckSha256 = nextPrecheckSha256;
+      const runTick: TriggerTickRecord = {
+        routineId: req.routineId,
+        tickId: req.triggerId,
+        at: this.now(),
+        result: "run",
+        runId,
+      };
+      this.commitOutcome(dedupKeys, now + DEDUP_WINDOW_MS, state, runTick);
       return { accepted: true, result: "run", envelope, turnInput, runId };
     } finally {
       for (const k of dedupKeys) this.inFlightDedupKeys.delete(k);
     }
+  }
+
+  private isDeduped(keys: readonly string[], now: number): boolean {
+    for (const k of keys) {
+      if (this.inFlightDedupKeys.has(k)) return true;
+      const memExp = this.dedupSeen.get(k);
+      if (memExp !== undefined && memExp > now) return true;
+      if (this.store?.hasActiveDedupKey(k, now)) return true;
+    }
+    return false;
+  }
+
+  private commitOutcome(
+    dedupKeys: readonly string[],
+    expiresAt: number,
+    state: RoutineRuntimeState,
+    tick: TriggerTickRecord,
+  ): void {
+    const persistedState: PersistedRoutineRuntimeState = {
+      routineId: state.config.routineId,
+      lastPrecheckSha256: state.lastPrecheckSha256,
+      consecutivePrecheckFailures: state.consecutivePrecheckFailures,
+      state: state.config.state,
+    };
+    if (this.store) {
+      this.store.commitOutcome({
+        dedupKeys: this.disableDedup ? [] : dedupKeys,
+        expiresAt,
+        routineState: persistedState,
+        tick,
+      });
+    }
+    if (!this.disableDedup) {
+      this.recordDedupKeysInMemory(dedupKeys, expiresAt);
+    }
+    this.appendTickInMemory(tick);
   }
 
   private failPrecheck(
@@ -400,6 +674,12 @@ export class TriggerPipeline {
     if (state.consecutivePrecheckFailures >= PRECHECK_FAIL_CAP) {
       state.config.state = "needs_you";
     }
+    this.store?.saveRoutineState({
+      routineId: state.config.routineId,
+      lastPrecheckSha256: state.lastPrecheckSha256,
+      consecutivePrecheckFailures: state.consecutivePrecheckFailures,
+      state: state.config.state,
+    });
     this.recordTick(state.config.routineId, triggerId, now, "precheck_error", null);
     return {
       accepted: false,
@@ -513,7 +793,7 @@ export class TriggerPipeline {
     return true;
   }
 
-  private recordDedupKeys(keys: readonly string[], exp: number): void {
+  private recordDedupKeysInMemory(keys: readonly string[], exp: number): void {
     for (const k of keys) {
       this.dedupSeen.delete(k);
       this.dedupSeen.set(k, exp);
@@ -539,6 +819,14 @@ export class TriggerPipeline {
     for (const [k, exp] of this.dedupSeen) {
       if (exp <= now) this.dedupSeen.delete(k);
     }
+    this.store?.pruneExpiredDedup(now);
+  }
+
+  private appendTickInMemory(tick: TriggerTickRecord): void {
+    this.ticks.push(tick);
+    if (this.ticks.length > MAX_TICKS) {
+      this.ticks.splice(0, this.ticks.length - MAX_TICKS);
+    }
   }
 
   private recordTick(
@@ -548,9 +836,20 @@ export class TriggerPipeline {
     result: TriggerTickResultKind,
     runId: string | null,
   ): void {
-    this.ticks.push({ routineId, tickId, at, result, runId });
-    if (this.ticks.length > MAX_TICKS) {
-      this.ticks.splice(0, this.ticks.length - MAX_TICKS);
-    }
+    const tick: TriggerTickRecord = { routineId, tickId, at, result, runId };
+    this.store?.recordTick(tick);
+    this.appendTickInMemory(tick);
   }
+}
+
+export function createTriggerPipelineForTest(
+  opts: TriggerPipelineOptions = {},
+  overrides: { disableDedup?: boolean } = {},
+): TriggerPipeline {
+  assertVitestOnly();
+  const internal: InternalTriggerPipelineOptions = {
+    ...opts,
+    [INTERNAL_DISABLE_DEDUP]: overrides.disableDedup === true,
+  };
+  return new TriggerPipeline(internal);
 }

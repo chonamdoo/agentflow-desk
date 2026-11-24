@@ -35,6 +35,8 @@ const METADATA_HOSTS = new Set([
   "ip6-loopback",
 ]);
 
+const INTERNAL_TEST_GUARD_OFF = Symbol("egress_test_guard_off");
+
 export type EgressDenyCode =
   | "invalid_url"
   | "unsupported_scheme"
@@ -65,7 +67,16 @@ export interface EgressCheckOptions {
   allowedOrigins?: ReadonlySet<string> | readonly string[];
   allowHttp?: boolean;
   maxRedirects?: number;
-  guardDisabledForTest?: boolean;
+}
+
+interface InternalEgressCheckOptions extends EgressCheckOptions {
+  [INTERNAL_TEST_GUARD_OFF]?: boolean;
+}
+
+function assertVitestOnly(): void {
+  if (process.env.VITEST !== "true") {
+    throw new Error("EgressGate test guard override is forbidden outside VITEST");
+  }
 }
 
 function hasControlChars(value: string): boolean {
@@ -225,10 +236,10 @@ export function isMetadataOrLocalHostname(hostname: string): boolean {
   return false;
 }
 
-export function evaluateHostnameAndAddresses(
+function evaluateHostnameAndAddressesInternal(
   rawUrl: string,
   resolvedAddresses: readonly string[],
-  opts: EgressCheckOptions = {},
+  opts: InternalEgressCheckOptions = {},
 ): EgressDecision {
   if (!rawUrl || hasControlChars(rawUrl)) {
     return {
@@ -261,7 +272,7 @@ export function evaluateHostnameAndAddresses(
   const hostname = normalizeHostname(parsed.hostname);
   const canonicalOrigin = parsed.origin.toLowerCase();
 
-  if (opts.guardDisabledForTest) {
+  if (opts[INTERNAL_TEST_GUARD_OFF] === true) {
     return {
       allowed: true,
       canonicalOrigin,
@@ -333,18 +344,26 @@ export function evaluateHostnameAndAddresses(
   return { allowed: true, canonicalOrigin, hostname, pinnedAddresses: pinned };
 }
 
+export function evaluateHostnameAndAddresses(
+  rawUrl: string,
+  resolvedAddresses: readonly string[],
+  opts: EgressCheckOptions = {},
+): EgressDecision {
+  return evaluateHostnameAndAddressesInternal(rawUrl, resolvedAddresses, opts);
+}
+
 function matchesAllowedOrigins(
   origin: string,
   allowedOrigins?: ReadonlySet<string> | readonly string[],
 ): boolean {
   if (!allowedOrigins) return true;
-  if (allowedOrigins instanceof Set) {
+  if (Array.isArray(allowedOrigins)) {
     for (const item of allowedOrigins) {
       if (item.toLowerCase() === origin) return true;
     }
     return false;
   }
-  for (const item of allowedOrigins) {
+  for (const item of allowedOrigins as ReadonlySet<string>) {
     if (item.toLowerCase() === origin) return true;
   }
   return false;
@@ -354,6 +373,36 @@ export class EgressGate {
   constructor(private readonly resolver: DnsResolver) {}
 
   async checkUrl(rawUrl: string, opts: EgressCheckOptions = {}): Promise<EgressDecision> {
+    return this.checkUrlInternal(rawUrl, opts);
+  }
+
+  async checkRedirectChain(
+    urls: readonly string[],
+    opts: EgressCheckOptions = {},
+  ): Promise<EgressDecision> {
+    const maxRedirects = opts.maxRedirects ?? 5;
+    if (urls.length === 0) {
+      return { allowed: false, code: "invalid_url", reason: "Empty redirect chain" };
+    }
+    if (urls.length - 1 > maxRedirects) {
+      return {
+        allowed: false,
+        code: "redirect_limit_exceeded",
+        reason: `Redirect count ${urls.length - 1} exceeds limit ${maxRedirects}`,
+      };
+    }
+    let last: EgressDecision = { allowed: false, code: "invalid_url", reason: "Empty chain" };
+    for (const url of urls) {
+      last = await this.checkUrl(url, opts);
+      if (!last.allowed) return last;
+    }
+    return last;
+  }
+
+  private async checkUrlInternal(
+    rawUrl: string,
+    opts: InternalEgressCheckOptions,
+  ): Promise<EgressDecision> {
     if (!rawUrl || hasControlChars(rawUrl)) {
       return { allowed: false, code: "invalid_url", reason: "Invalid URL" };
     }
@@ -366,9 +415,9 @@ export class EgressGate {
     const hostname = normalizeHostname(parsed.hostname);
     const unbracketed = hostname.replace(/^\[|\]$/g, "");
     if (isIP(unbracketed) !== 0) {
-      return evaluateHostnameAndAddresses(rawUrl, [unbracketed], opts);
+      return evaluateHostnameAndAddressesInternal(rawUrl, [unbracketed], opts);
     }
-    if (!opts.guardDisabledForTest) {
+    if (opts[INTERNAL_TEST_GUARD_OFF] !== true) {
       if (isSolverBlockedHost(hostname)) {
         return {
           allowed: false,
@@ -394,29 +443,18 @@ export class EgressGate {
         reason: `DNS lookup failed for ${hostname}`,
       };
     }
-    return evaluateHostnameAndAddresses(rawUrl, addresses, opts);
+    return evaluateHostnameAndAddressesInternal(rawUrl, addresses, opts);
   }
+}
 
-  async checkRedirectChain(
-    urls: readonly string[],
-    opts: EgressCheckOptions = {},
-  ): Promise<EgressDecision> {
-    const maxRedirects = opts.maxRedirects ?? 5;
-    if (urls.length === 0) {
-      return { allowed: false, code: "invalid_url", reason: "Empty redirect chain" };
-    }
-    if (urls.length - 1 > maxRedirects) {
-      return {
-        allowed: false,
-        code: "redirect_limit_exceeded",
-        reason: `Redirect count ${urls.length - 1} exceeds limit ${maxRedirects}`,
-      };
-    }
-    let last: EgressDecision = { allowed: false, code: "invalid_url", reason: "Empty chain" };
-    for (const url of urls) {
-      last = await this.checkUrl(url, opts);
-      if (!last.allowed) return last;
-    }
-    return last;
-  }
+export async function checkEgressUrlGuardOffForTest(
+  gate: EgressGate,
+  rawUrl: string,
+  opts: EgressCheckOptions = {},
+): Promise<EgressDecision> {
+  assertVitestOnly();
+  const internalGate = gate as unknown as {
+    checkUrlInternal: (u: string, o: InternalEgressCheckOptions) => Promise<EgressDecision>;
+  };
+  return internalGate.checkUrlInternal(rawUrl, { ...opts, [INTERNAL_TEST_GUARD_OFF]: true });
 }

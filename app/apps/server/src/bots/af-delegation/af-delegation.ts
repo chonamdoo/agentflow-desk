@@ -1,4 +1,15 @@
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { type PersistedEstopPort, readPersistedEstopFailClosed } from "../box/harness-gate";
+
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const INTERNAL_ALLOW_SELF_REPORT = Symbol("af_delegation_allow_self_report");
+
+function assertVitestOnly(): void {
+  if (process.env.VITEST !== "true") {
+    throw new Error("AfDelegationManager test override is forbidden outside VITEST");
+  }
+}
 
 export type AfDelegationStatus =
   | "PENDING"
@@ -43,8 +54,11 @@ export interface AfSubmitResult {
 
 export interface AfFreshStatusRead {
   afRunId: string;
+  repoId: string;
   fresh: boolean;
   state: "running" | "done" | "failed" | "needs_you" | "cancelled";
+  baseCommit?: string;
+  headCommitSha?: string;
   headCommit?: string;
   runDoneEventSha256?: string;
   diffSnapshot?: string;
@@ -57,32 +71,55 @@ export interface AfFreshStatusRead {
 
 export interface ControlBridgePort {
   submitRun(input: {
+    requestId: string;
     repoId: string;
     task: string;
     acceptance: string;
     taskSha256: string;
   }): Promise<AfSubmitResult>;
   readRunStatus(afRunId: string): Promise<AfFreshStatusRead>;
-  cancelRun?(afRunId: string): Promise<void> | void;
 }
 
 export interface TamperGateVerdict {
   passed: boolean;
-  verdictSha256: string;
+  baseCommit: string;
+  headCommit: string;
+  ruleVersion: string;
+  resultSha256: string;
   reasons?: string[];
 }
 
 export interface TamperGatePort {
-  evaluate(input: { afRunId: string; diffSnapshot: string }): Promise<TamperGateVerdict>;
+  evaluate(input: {
+    afRunId: string;
+    diffSnapshot: string;
+    baseCommit?: string;
+    headCommit: string;
+  }): Promise<TamperGateVerdict>;
+}
+
+export interface AfRunValidatorPayload {
+  stepId: string;
+  afRunId: string;
+  repoId: string;
+  headCommitSha: string;
+  runDoneEventSha256: string;
+  tamperVerdictSha256: string;
+  scopeExecOutputSha256: string;
+  compositeArtifactSha256: string;
 }
 
 export interface AfRunDeliverableReceipt {
   type: "af_run";
   delegationId: string;
+  stepId: string;
   afRunId: string;
-  headCommit: string;
+  repoId: string;
+  headCommitSha: string;
   runDoneEventSha256: string;
   tamperVerdictSha256: string;
+  scopeExecOutputSha256: string;
+  compositeArtifactSha256: string;
   artifactSha256: string;
   evidence: {
     diffSummary: string;
@@ -93,11 +130,13 @@ export interface AfRunDeliverableReceipt {
 
 export interface AfDelegationRecord {
   delegationId: string;
+  requestId: string;
   botId: string;
   runId: string;
   stepId: string;
   repoId: string;
   taskSha256: string;
+  repeatFailedTaskKey: string;
   taint: 0 | 1;
   afRunId: string | null;
   status: AfDelegationStatus;
@@ -120,7 +159,7 @@ export type DelegationStartOutcome =
     }
   | {
       outcome: "denied";
-      reason: "repo_not_allowed" | "estop_active" | "delegation_cancelled";
+      reason: "repo_not_allowed" | "estop_active" | "delegation_cancelled" | "idempotency_conflict";
     };
 
 export type DelegationVerifyOutcome =
@@ -136,21 +175,232 @@ export type DelegationVerifyOutcome =
       countsTowardFailureStreak: boolean;
     };
 
+export interface AfDelegationStorePort {
+  saveRecord(record: AfDelegationRecord): void;
+  getRecord(delegationId: string): AfDelegationRecord | undefined;
+  getRecordByRunStep(runId: string, stepId: string): AfDelegationRecord | undefined;
+  listRecords(): AfDelegationRecord[];
+  markFailedTaskKey(repeatKey: string): void;
+  hasFailedTaskKey(repeatKey: string): boolean;
+  saveApprovalGrant(grant: OwnerApprovalGrant): void;
+  consumeApprovalGrant(input: {
+    approvalId: string;
+    botId: string;
+    repoId: string;
+    taskSha256: string;
+    now: number;
+  }): boolean;
+  clearPendingApprovals(): void;
+}
+
+export class SqliteAfDelegationStore implements AfDelegationStorePort {
+  private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
+
+  constructor(dbOrPath: DatabaseSync | string) {
+    if (typeof dbOrPath === "string") {
+      this.db = new DatabaseSync(dbOrPath);
+      this.ownsDb = true;
+    } else {
+      this.db = dbOrPath;
+      this.ownsDb = false;
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS af_delegations (
+        delegation_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL UNIQUE,
+        bot_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        task_sha256 TEXT NOT NULL,
+        repeat_failed_task_key TEXT NOT NULL,
+        taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
+        af_run_id TEXT,
+        status TEXT NOT NULL,
+        observed_at INTEGER,
+        run_done_event_sha256 TEXT,
+        tamper_verdict_sha256 TEXT,
+        receipt_json TEXT,
+        UNIQUE(run_id, step_id)
+      );
+      CREATE TABLE IF NOT EXISTS af_delegation_failed_tasks (
+        repeat_key TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS af_delegation_approvals (
+        approval_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        task_sha256 TEXT NOT NULL,
+        expires_at INTEGER,
+        consumed_at INTEGER
+      );
+    `);
+  }
+
+  saveRecord(record: AfDelegationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO af_delegations (
+          delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+          task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+          observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(delegation_id) DO UPDATE SET
+          af_run_id = excluded.af_run_id,
+          status = excluded.status,
+          observed_at = excluded.observed_at,
+          run_done_event_sha256 = excluded.run_done_event_sha256,
+          tamper_verdict_sha256 = excluded.tamper_verdict_sha256,
+          receipt_json = excluded.receipt_json`,
+      )
+      .run(
+        record.delegationId,
+        record.requestId,
+        record.botId,
+        record.runId,
+        record.stepId,
+        record.repoId,
+        record.taskSha256,
+        record.repeatFailedTaskKey,
+        record.taint,
+        record.afRunId,
+        record.status,
+        record.observedAt,
+        record.runDoneEventSha256,
+        record.tamperVerdictSha256,
+        record.receipt ? JSON.stringify(record.receipt) : null,
+      );
+  }
+
+  private mapRow(row: {
+    delegation_id: string;
+    request_id: string;
+    bot_id: string;
+    run_id: string;
+    step_id: string;
+    repo_id: string;
+    task_sha256: string;
+    repeat_failed_task_key: string;
+    taint: number;
+    af_run_id: string | null;
+    status: AfDelegationStatus;
+    observed_at: number | null;
+    run_done_event_sha256: string | null;
+    tamper_verdict_sha256: string | null;
+    receipt_json: string | null;
+  }): AfDelegationRecord {
+    return {
+      delegationId: row.delegation_id,
+      requestId: row.request_id,
+      botId: row.bot_id,
+      runId: row.run_id,
+      stepId: row.step_id,
+      repoId: row.repo_id,
+      taskSha256: row.task_sha256,
+      repeatFailedTaskKey: row.repeat_failed_task_key,
+      taint: row.taint === 1 ? 1 : 0,
+      afRunId: row.af_run_id,
+      status: row.status,
+      observedAt: row.observed_at,
+      runDoneEventSha256: row.run_done_event_sha256,
+      tamperVerdictSha256: row.tamper_verdict_sha256,
+      receipt: row.receipt_json ? (JSON.parse(row.receipt_json) as AfRunDeliverableReceipt) : null,
+    };
+  }
+
+  getRecord(delegationId: string): AfDelegationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM af_delegations WHERE delegation_id = ?")
+      .get(delegationId) as Parameters<SqliteAfDelegationStore["mapRow"]>[0] | undefined;
+    return row ? this.mapRow(row) : undefined;
+  }
+
+  getRecordByRunStep(runId: string, stepId: string): AfDelegationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM af_delegations WHERE run_id = ? AND step_id = ?")
+      .get(runId, stepId) as Parameters<SqliteAfDelegationStore["mapRow"]>[0] | undefined;
+    return row ? this.mapRow(row) : undefined;
+  }
+
+  listRecords(): AfDelegationRecord[] {
+    const rows = this.db.prepare("SELECT * FROM af_delegations").all() as Array<
+      Parameters<SqliteAfDelegationStore["mapRow"]>[0]
+    >;
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  markFailedTaskKey(repeatKey: string): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO af_delegation_failed_tasks(repeat_key) VALUES (?)")
+      .run(repeatKey);
+  }
+
+  hasFailedTaskKey(repeatKey: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM af_delegation_failed_tasks WHERE repeat_key = ?")
+      .get(repeatKey) as { found: number } | undefined;
+    return Boolean(row);
+  }
+
+  saveApprovalGrant(grant: OwnerApprovalGrant): void {
+    this.db
+      .prepare(
+        "INSERT INTO af_delegation_approvals(approval_id, bot_id, repo_id, task_sha256, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(approval_id) DO NOTHING",
+      )
+      .run(grant.approvalId, grant.botId, grant.repoId, grant.taskSha256, grant.expiresAt ?? null);
+  }
+
+  consumeApprovalGrant(input: {
+    approvalId: string;
+    botId: string;
+    repoId: string;
+    taskSha256: string;
+    now: number;
+  }): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE af_delegation_approvals
+         SET consumed_at = ?
+         WHERE approval_id = ?
+           AND bot_id = ?
+           AND repo_id = ?
+           AND task_sha256 = ?
+           AND consumed_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .run(input.now, input.approvalId, input.botId, input.repoId, input.taskSha256, input.now);
+    return Number(res.changes) === 1;
+  }
+
+  clearPendingApprovals(): void {
+    this.db.prepare("DELETE FROM af_delegation_approvals WHERE consumed_at IS NULL").run();
+  }
+
+  close(): void {
+    if (!this.closed && this.ownsDb && this.db.isOpen) {
+      this.closed = true;
+      this.db.close();
+    }
+  }
+}
+
 export interface AfDelegationManagerOptions {
   controlBridge: ControlBridgePort;
   tamperGate: TamperGatePort;
   verifyOwnerApproval?: OwnerApprovalVerifier;
+  store?: AfDelegationStorePort;
+  persistedEstop?: PersistedEstopPort;
   now?: () => number;
-  allowSelfReportDoneForTest?: boolean;
 }
 
-function sha256Hex(parts: readonly string[]): string {
-  const hash = createHash("sha256");
-  for (const part of parts) {
-    hash.update(part, "utf8");
-    hash.update("\0", "utf8");
-  }
-  return hash.digest("hex");
+interface InternalAfDelegationManagerOptions extends AfDelegationManagerOptions {
+  [INTERNAL_ALLOW_SELF_REPORT]?: boolean;
+}
+
+function sha256JsonArray(parts: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex");
 }
 
 function repoInScope(repoId: string, allowed: ReadonlySet<string> | readonly string[]): boolean {
@@ -162,26 +412,127 @@ function normalizeTaskText(text: string): string {
   return text.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+export function computeApprovalPayloadSha256(input: {
+  repoId: string;
+  task: string;
+  acceptance: string;
+}): string {
+  return sha256JsonArray([input.repoId, input.task, input.acceptance]);
+}
+
 export function computeTaskSha256(input: {
   repoId: string;
   task: string;
   acceptance: string;
 }): string {
-  return sha256Hex([
+  return computeApprovalPayloadSha256(input);
+}
+
+export function computeRepeatFailedTaskKey(input: {
+  botId: string;
+  repoId: string;
+  task: string;
+  acceptance: string;
+}): string {
+  return sha256JsonArray([
+    input.botId,
     input.repoId.trim(),
     normalizeTaskText(input.task),
     normalizeTaskText(input.acceptance),
   ]);
 }
 
+export function computeDelegationRequestId(runId: string, stepId: string): string {
+  return `afreq_${sha256JsonArray([runId, stepId]).slice(0, 32)}`;
+}
+
+export function computeAfRunCompositeSha256(parts: {
+  readonly afRunId: string;
+  readonly headCommitSha: string;
+  readonly runDoneEventSha256: string;
+  readonly scopeExecOutputSha256: string;
+}): string {
+  return sha256JsonArray([
+    parts.afRunId,
+    parts.headCommitSha.toLowerCase(),
+    parts.runDoneEventSha256.toLowerCase(),
+    parts.scopeExecOutputSha256.toLowerCase(),
+  ]);
+}
+
+export function toAfRunValidatorPayload(receipt: AfRunDeliverableReceipt): AfRunValidatorPayload {
+  return {
+    stepId: receipt.stepId,
+    afRunId: receipt.afRunId,
+    repoId: receipt.repoId,
+    headCommitSha: receipt.headCommitSha.toLowerCase(),
+    runDoneEventSha256: receipt.runDoneEventSha256.toLowerCase(),
+    tamperVerdictSha256: receipt.tamperVerdictSha256.toLowerCase(),
+    scopeExecOutputSha256: receipt.scopeExecOutputSha256.toLowerCase(),
+    compositeArtifactSha256: receipt.compositeArtifactSha256.toLowerCase(),
+  };
+}
+
 export class AfDelegationManager {
   private readonly records = new Map<string, AfDelegationRecord>();
+  private readonly runStepIndex = new Map<string, string>();
   private readonly failedTaskKeys = new Set<string>();
   private readonly ownerApprovals = new Map<string, OwnerApprovalGrant>();
   private readonly consumedApprovalIds = new Set<string>();
+  private readonly store: AfDelegationStorePort | undefined;
+  private readonly persistedEstop: PersistedEstopPort | undefined;
+  private readonly allowSelfReportDone: boolean;
   private readonly now: () => number;
   private estopped = false;
   private seq = 0;
+
+  constructor(private readonly opts: AfDelegationManagerOptions) {
+    const internal = opts as InternalAfDelegationManagerOptions;
+    this.now = opts.now ?? Date.now;
+    this.store = opts.store;
+    this.persistedEstop = opts.persistedEstop;
+    this.allowSelfReportDone = internal[INTERNAL_ALLOW_SELF_REPORT] === true;
+    if (this.persistedEstop) {
+      const boot = readPersistedEstopFailClosed(this.persistedEstop);
+      this.estopped = boot.estopped;
+    }
+    if (this.store) {
+      for (const rec of this.store.listRecords()) {
+        this.records.set(rec.delegationId, rec);
+        this.runStepIndex.set(`${rec.runId}\0${rec.stepId}`, rec.delegationId);
+        const match = /^afdel_(\d+)$/.exec(rec.delegationId);
+        if (match?.[1]) {
+          const n = Number.parseInt(match[1], 10);
+          if (n > this.seq) this.seq = n;
+        }
+      }
+    }
+  }
+
+  private syncPersistedEstop(): void {
+    if (!this.persistedEstop) return;
+    const snap = readPersistedEstopFailClosed(this.persistedEstop);
+    if (snap.estopped) {
+      this.estopped = true;
+    } else {
+      this.estopped = false;
+    }
+  }
+
+  private persistRecord(record: AfDelegationRecord): void {
+    this.records.set(record.delegationId, record);
+    this.runStepIndex.set(`${record.runId}\0${record.stepId}`, record.delegationId);
+    this.store?.saveRecord(record);
+  }
+
+  private markFailedTask(repeatKey: string): void {
+    this.failedTaskKeys.add(repeatKey);
+    this.store?.markFailedTaskKey(repeatKey);
+  }
+
+  private hasFailedTask(repeatKey: string): boolean {
+    return this.failedTaskKeys.has(repeatKey) || Boolean(this.store?.hasFailedTaskKey(repeatKey));
+  }
 
   private markApprovalConsumed(approvalId: string): void {
     this.consumedApprovalIds.delete(approvalId);
@@ -193,12 +544,12 @@ export class AfDelegationManager {
     }
   }
 
-  constructor(private readonly opts: AfDelegationManagerOptions) {
-    this.now = opts.now ?? Date.now;
-  }
-
   get(delegationId: string): AfDelegationRecord | undefined {
-    const rec = this.records.get(delegationId);
+    const rec = this.records.get(delegationId) ?? this.store?.getRecord(delegationId);
+    if (rec && !this.records.has(delegationId)) {
+      this.records.set(delegationId, rec);
+      this.runStepIndex.set(`${rec.runId}\0${rec.stepId}`, rec.delegationId);
+    }
     return rec ? { ...rec } : undefined;
   }
 
@@ -206,7 +557,11 @@ export class AfDelegationManager {
     if (!grant.approvalId || !grant.botId || !grant.repoId || !grant.taskSha256) {
       throw new Error("Invalid owner approval grant");
     }
-    this.ownerApprovals.set(grant.approvalId, { ...grant });
+    if (this.store) {
+      this.store.saveApprovalGrant(grant);
+    } else {
+      this.ownerApprovals.set(grant.approvalId, { ...grant });
+    }
   }
 
   private async consumeOwnerApproval(input: {
@@ -225,7 +580,20 @@ export class AfDelegationManager {
           taskSha256: input.taskSha256,
         }),
       );
+      this.syncPersistedEstop();
       if (!ok || this.estopped || this.consumedApprovalIds.has(input.approvalId)) return false;
+      this.markApprovalConsumed(input.approvalId);
+      return true;
+    }
+    if (this.store) {
+      const ok = this.store.consumeApprovalGrant({
+        approvalId: input.approvalId,
+        botId: input.botId,
+        repoId: input.repoId,
+        taskSha256: input.taskSha256,
+        now: this.now(),
+      });
+      if (!ok) return false;
       this.markApprovalConsumed(input.approvalId);
       return true;
     }
@@ -248,18 +616,72 @@ export class AfDelegationManager {
   }
 
   async delegate(req: AfDelegationRequest): Promise<DelegationStartOutcome> {
+    this.syncPersistedEstop();
     if (this.estopped) {
       return { outcome: "denied", reason: "estop_active" };
     }
     if (!req.repoId || !repoInScope(req.repoId, req.allowedRepoIds)) {
       return { outcome: "denied", reason: "repo_not_allowed" };
     }
-    const taskSha256 = computeTaskSha256({
+    const taskSha256 = computeApprovalPayloadSha256({
       repoId: req.repoId,
       task: req.task,
       acceptance: req.acceptance,
     });
-    const repeatKey = `${req.botId}:${req.repoId}:${taskSha256}`;
+    const repeatKey = computeRepeatFailedTaskKey({
+      botId: req.botId,
+      repoId: req.repoId,
+      task: req.task,
+      acceptance: req.acceptance,
+    });
+
+    const existingId = this.runStepIndex.get(`${req.runId}\0${req.stepId}`);
+    const existing =
+      (existingId ? this.records.get(existingId) : undefined) ??
+      this.store?.getRecordByRunStep(req.runId, req.stepId);
+    if (existing) {
+      if (existing.repoId !== req.repoId || existing.taskSha256 !== taskSha256) {
+        return { outcome: "denied", reason: "idempotency_conflict" };
+      }
+      if (existing.status === "CANCELLED") {
+        return { outcome: "denied", reason: "delegation_cancelled" };
+      }
+      if (existing.status === "FAILED" || existing.status === "NEEDS_YOU") {
+        return { outcome: "denied", reason: "idempotency_conflict" };
+      }
+      if (
+        (existing.status === "RUNNING" || existing.status === "DONE_VERIFIED") &&
+        existing.afRunId
+      ) {
+        this.records.set(existing.delegationId, existing);
+        this.runStepIndex.set(`${existing.runId}\0${existing.stepId}`, existing.delegationId);
+        return { outcome: "submitted", delegation: { ...existing } };
+      }
+      if (existing.status === "PENDING") {
+        const submitted = await this.opts.controlBridge.submitRun({
+          requestId: existing.requestId,
+          repoId: req.repoId,
+          task: req.task,
+          acceptance: req.acceptance,
+          taskSha256,
+        });
+        existing.afRunId = submitted.afRunId;
+        existing.observedAt = this.now();
+        this.syncPersistedEstop();
+        if (this.estopped) {
+          existing.status = "CANCELLED";
+          this.persistRecord(existing);
+          return { outcome: "denied", reason: "estop_active" };
+        }
+        if ((existing.status as AfDelegationStatus) === "CANCELLED") {
+          this.persistRecord(existing);
+          return { outcome: "denied", reason: "delegation_cancelled" };
+        }
+        existing.status = "RUNNING";
+        this.persistRecord(existing);
+        return { outcome: "submitted", delegation: { ...existing } };
+      }
+    }
 
     const requiredAskReason:
       | "tainted_chain"
@@ -268,7 +690,7 @@ export class AfDelegationManager {
       | null =
       req.taint === 1
         ? "tainted_chain"
-        : this.failedTaskKeys.has(repeatKey)
+        : this.hasFailedTask(repeatKey)
           ? "repeat_failed_task"
           : req.autonomyLevel < 2
             ? "autonomy_requires_approval"
@@ -289,6 +711,7 @@ export class AfDelegationManager {
           repoId: req.repoId,
         };
       }
+      this.syncPersistedEstop();
       if (this.estopped) {
         return { outcome: "denied", reason: "estop_active" };
       }
@@ -296,13 +719,16 @@ export class AfDelegationManager {
 
     this.seq += 1;
     const delegationId = `afdel_${this.seq}`;
+    const requestId = computeDelegationRequestId(req.runId, req.stepId);
     const record: AfDelegationRecord = {
       delegationId,
+      requestId,
       botId: req.botId,
       runId: req.runId,
       stepId: req.stepId,
       repoId: req.repoId,
       taskSha256,
+      repeatFailedTaskKey: repeatKey,
       taint: req.taint,
       afRunId: null,
       status: "PENDING",
@@ -311,9 +737,10 @@ export class AfDelegationManager {
       tamperVerdictSha256: null,
       receipt: null,
     };
-    this.records.set(delegationId, record);
+    this.persistRecord(record);
 
     const submitted = await this.opts.controlBridge.submitRun({
+      requestId,
       repoId: req.repoId,
       task: req.task,
       acceptance: req.acceptance,
@@ -321,27 +748,19 @@ export class AfDelegationManager {
     });
     record.afRunId = submitted.afRunId;
     record.observedAt = this.now();
+    this.syncPersistedEstop();
     if (this.estopped) {
       record.status = "CANCELLED";
-      this.notifyCancelRun(submitted.afRunId);
+      this.persistRecord(record);
       return { outcome: "denied", reason: "estop_active" };
     }
     if (record.status === "CANCELLED") {
-      this.notifyCancelRun(submitted.afRunId);
+      this.persistRecord(record);
       return { outcome: "denied", reason: "delegation_cancelled" };
     }
     record.status = "RUNNING";
+    this.persistRecord(record);
     return { outcome: "submitted", delegation: { ...record } };
-  }
-
-  private notifyCancelRun(afRunId: string | null): void {
-    if (!afRunId || !this.opts.controlBridge.cancelRun) return;
-    try {
-      const res = this.opts.controlBridge.cancelRun(afRunId);
-      if (res && typeof res.catch === "function") {
-        void res.catch(() => {});
-      }
-    } catch {}
   }
 
   private checkImmutableOrAborted(record: AfDelegationRecord): DelegationVerifyOutcome | null {
@@ -360,8 +779,10 @@ export class AfDelegationManager {
         countsTowardFailureStreak: false,
       };
     }
+    this.syncPersistedEstop();
     if (this.estopped) {
       record.status = "CANCELLED";
+      this.persistRecord(record);
       return {
         status: "CANCELLED",
         delegation: { ...record },
@@ -384,26 +805,44 @@ export class AfDelegationManager {
     delegationId: string,
     opts: { botSelfReportedDone?: boolean } = {},
   ): Promise<DelegationVerifyOutcome> {
-    const record = this.records.get(delegationId);
+    const record = this.records.get(delegationId) ?? this.store?.getRecord(delegationId);
     if (!record?.afRunId) {
       throw new Error(`Unknown or unsubmitted delegation: ${delegationId}`);
+    }
+    if (!this.records.has(delegationId)) {
+      this.records.set(delegationId, record);
     }
     const preGuard = this.checkImmutableOrAborted(record);
     if (preGuard) return preGuard;
 
-    if (this.opts.allowSelfReportDoneForTest && opts.botSelfReportedDone) {
+    if (this.allowSelfReportDone && opts.botSelfReportedDone) {
+      const fakeScopeSha = "0".repeat(64);
+      const fakeRunDoneSha = "0".repeat(64);
+      const fakeTamperSha = "0".repeat(64);
+      const fakeHead = "0".repeat(40);
+      const compositeArtifactSha256 = computeAfRunCompositeSha256({
+        afRunId: record.afRunId,
+        headCommitSha: fakeHead,
+        runDoneEventSha256: fakeRunDoneSha,
+        scopeExecOutputSha256: fakeScopeSha,
+      });
       const receipt: AfRunDeliverableReceipt = {
         type: "af_run",
         delegationId: record.delegationId,
+        stepId: record.stepId,
         afRunId: record.afRunId,
-        headCommit: "unverified-self-report",
-        runDoneEventSha256: "unverified",
-        tamperVerdictSha256: "unverified",
-        artifactSha256: sha256Hex([record.afRunId, "self-report"]),
-        evidence: { diffSummary: "self-reported", scopeExecOutputSha256: "unverified" },
+        repoId: record.repoId,
+        headCommitSha: fakeHead,
+        runDoneEventSha256: fakeRunDoneSha,
+        tamperVerdictSha256: fakeTamperSha,
+        scopeExecOutputSha256: fakeScopeSha,
+        compositeArtifactSha256,
+        artifactSha256: compositeArtifactSha256,
+        evidence: { diffSummary: "self-reported", scopeExecOutputSha256: fakeScopeSha },
       };
       record.status = "DONE_VERIFIED";
       record.receipt = receipt;
+      this.persistRecord(record);
       return { status: "DONE_VERIFIED", delegation: { ...record }, receipt };
     }
 
@@ -412,7 +851,34 @@ export class AfDelegationManager {
     const postReadGuard = this.checkImmutableOrAborted(record);
     if (postReadGuard) return postReadGuard;
 
+    const repeatKey = record.repeatFailedTaskKey;
+
+    if (freshRead.afRunId !== record.afRunId) {
+      record.status = "FAILED";
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "af_run_id_mismatch",
+        countsTowardFailureStreak: true,
+      };
+    }
+
+    if (!freshRead.repoId || freshRead.repoId !== record.repoId) {
+      record.status = "FAILED";
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "af_repo_id_mismatch",
+        countsTowardFailureStreak: true,
+      };
+    }
+
     if (!freshRead.fresh) {
+      this.persistRecord(record);
       return {
         status: "RUNNING",
         delegation: { ...record },
@@ -421,10 +887,9 @@ export class AfDelegationManager {
       };
     }
 
-    const repeatKey = `${record.botId}:${record.repoId}:${record.taskSha256}`;
-
     if (freshRead.state === "running") {
       record.status = "RUNNING";
+      this.persistRecord(record);
       return {
         status: "RUNNING",
         delegation: { ...record },
@@ -435,7 +900,8 @@ export class AfDelegationManager {
 
     if (freshRead.state === "failed" || freshRead.state === "cancelled") {
       record.status = freshRead.state === "cancelled" ? "CANCELLED" : "FAILED";
-      this.failedTaskKeys.add(repeatKey);
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
       return {
         status: record.status,
         delegation: { ...record },
@@ -446,7 +912,8 @@ export class AfDelegationManager {
 
     if (freshRead.state === "needs_you") {
       record.status = "NEEDS_YOU";
-      this.failedTaskKeys.add(repeatKey);
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
       return {
         status: "NEEDS_YOU",
         delegation: { ...record },
@@ -455,14 +922,16 @@ export class AfDelegationManager {
       };
     }
 
+    const headCommitSha = (freshRead.headCommitSha ?? freshRead.headCommit ?? "").toLowerCase();
     if (
-      !freshRead.headCommit ||
+      !headCommitSha ||
       !freshRead.runDoneEventSha256 ||
       !freshRead.evidence?.diffSummary ||
       !freshRead.evidence.scopeExecOutputSha256
     ) {
       record.status = "FAILED";
-      this.failedTaskKeys.add(repeatKey);
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
       return {
         status: "FAILED",
         delegation: { ...record },
@@ -473,7 +942,8 @@ export class AfDelegationManager {
 
     if (typeof freshRead.diffSnapshot !== "string" || freshRead.diffSnapshot.trim().length === 0) {
       record.status = "FAILED";
-      this.failedTaskKeys.add(repeatKey);
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
       return {
         status: "FAILED",
         delegation: { ...record },
@@ -485,14 +955,47 @@ export class AfDelegationManager {
     const tamper = await this.opts.tamperGate.evaluate({
       afRunId: record.afRunId,
       diffSnapshot: freshRead.diffSnapshot,
+      baseCommit: freshRead.baseCommit,
+      headCommit: headCommitSha,
     });
     const postTamperGuard = this.checkImmutableOrAborted(record);
     if (postTamperGuard) return postTamperGuard;
 
+    if (
+      !tamper.baseCommit ||
+      !tamper.headCommit ||
+      !tamper.ruleVersion ||
+      !HEX_64_RE.test(tamper.resultSha256)
+    ) {
+      record.status = "FAILED";
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "invalid_tamper_verdict",
+        countsTowardFailureStreak: true,
+      };
+    }
+
+    if (tamper.headCommit.toLowerCase() !== headCommitSha) {
+      record.status = "FAILED";
+      record.tamperVerdictSha256 = tamper.resultSha256.toLowerCase();
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "tamper_head_commit_mismatch",
+        countsTowardFailureStreak: true,
+      };
+    }
+
     if (!tamper.passed) {
       record.status = "FAILED";
-      record.tamperVerdictSha256 = tamper.verdictSha256;
-      this.failedTaskKeys.add(repeatKey);
+      record.tamperVerdictSha256 = tamper.resultSha256.toLowerCase();
+      this.markFailedTask(repeatKey);
+      this.persistRecord(record);
       return {
         status: "FAILED",
         delegation: { ...record },
@@ -501,48 +1004,60 @@ export class AfDelegationManager {
       };
     }
 
-    const artifactSha256 = sha256Hex([
-      record.afRunId,
-      freshRead.headCommit,
-      freshRead.runDoneEventSha256,
-      tamper.verdictSha256,
-    ]);
+    const runDoneEventSha256 = freshRead.runDoneEventSha256.toLowerCase();
+    const tamperVerdictSha256 = tamper.resultSha256.toLowerCase();
+    const scopeExecOutputSha256 = freshRead.evidence.scopeExecOutputSha256.toLowerCase();
+    const compositeArtifactSha256 = computeAfRunCompositeSha256({
+      afRunId: record.afRunId,
+      headCommitSha,
+      runDoneEventSha256,
+      scopeExecOutputSha256,
+    });
     const receipt: AfRunDeliverableReceipt = {
       type: "af_run",
       delegationId: record.delegationId,
+      stepId: record.stepId,
       afRunId: record.afRunId,
-      headCommit: freshRead.headCommit,
-      runDoneEventSha256: freshRead.runDoneEventSha256,
-      tamperVerdictSha256: tamper.verdictSha256,
-      artifactSha256,
-      evidence: freshRead.evidence,
+      repoId: record.repoId,
+      headCommitSha,
+      runDoneEventSha256,
+      tamperVerdictSha256,
+      scopeExecOutputSha256,
+      compositeArtifactSha256,
+      artifactSha256: compositeArtifactSha256,
+      evidence: {
+        ...freshRead.evidence,
+        scopeExecOutputSha256,
+      },
     };
     record.status = "DONE_VERIFIED";
-    record.runDoneEventSha256 = freshRead.runDoneEventSha256;
-    record.tamperVerdictSha256 = tamper.verdictSha256;
+    record.runDoneEventSha256 = runDoneEventSha256;
+    record.tamperVerdictSha256 = tamperVerdictSha256;
     record.receipt = receipt;
+    this.persistRecord(record);
     return { status: "DONE_VERIFIED", delegation: { ...record }, receipt };
   }
 
   cancelWaiting(delegationId: string): boolean {
-    const rec = this.records.get(delegationId);
+    const rec = this.records.get(delegationId) ?? this.store?.getRecord(delegationId);
     if (!rec) return false;
     if (rec.status === "DONE_VERIFIED" || rec.status === "FAILED" || rec.status === "CANCELLED") {
       return false;
     }
     rec.status = "CANCELLED";
-    this.notifyCancelRun(rec.afRunId);
+    this.persistRecord(rec);
     return true;
   }
 
   estop(): number {
     this.estopped = true;
     this.ownerApprovals.clear();
+    this.store?.clearPendingApprovals();
     let cancelled = 0;
     for (const rec of this.records.values()) {
       if (rec.status === "PENDING" || rec.status === "SUBMITTED" || rec.status === "RUNNING") {
         rec.status = "CANCELLED";
-        this.notifyCancelRun(rec.afRunId);
+        this.persistRecord(rec);
         cancelled += 1;
       }
     }
@@ -552,4 +1067,16 @@ export class AfDelegationManager {
   clearEstop(): void {
     this.estopped = false;
   }
+}
+
+export function createAfDelegationManagerForTest(
+  opts: AfDelegationManagerOptions,
+  overrides: { allowSelfReportDone?: boolean } = {},
+): AfDelegationManager {
+  assertVitestOnly();
+  const internal: InternalAfDelegationManagerOptions = {
+    ...opts,
+    [INTERNAL_ALLOW_SELF_REPORT]: overrides.allowSelfReportDone === true,
+  };
+  return new AfDelegationManager(internal);
 }

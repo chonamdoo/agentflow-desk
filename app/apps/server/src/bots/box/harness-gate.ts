@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
 const INTERNAL_BOT_PREFIX = "/api/internal/bot/";
@@ -7,9 +8,109 @@ const MAX_CAP_TTL_MS = 24 * 60 * 60_000;
 const WS_TICKET_TTL_MS = 30_000;
 const MAX_WS_TICKETS = 1024;
 const MAX_REVOCATION_ENTRIES = 4096;
-const MIN_SIGNING_KEY_BYTES = 16;
 const CAP_PREFIX = "af_cap_";
 const WS_TICKET_RE = /^af_wst_[0-9a-f]{32}$/;
+
+const INTERNAL_DISABLE_ROUTE_FENCE = Symbol("harness_disable_route_fence");
+
+export interface PersistedEstopSnapshot {
+  estopped: boolean;
+  estopEpoch: number;
+}
+
+export interface PersistedEstopPort {
+  readEstopState(): PersistedEstopSnapshot;
+  writeEstopState?(state: PersistedEstopSnapshot): void;
+}
+
+export class MemoryEstopStore implements PersistedEstopPort {
+  private state: PersistedEstopSnapshot;
+
+  constructor(initial: PersistedEstopSnapshot = { estopped: false, estopEpoch: 0 }) {
+    this.state = { ...initial };
+  }
+
+  readEstopState(): PersistedEstopSnapshot {
+    return { ...this.state };
+  }
+
+  writeEstopState(state: PersistedEstopSnapshot): void {
+    this.state = { estopped: Boolean(state.estopped), estopEpoch: state.estopEpoch };
+  }
+}
+
+export class SqliteEstopStore implements PersistedEstopPort {
+  private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
+  private closed = false;
+
+  constructor(dbOrPath: DatabaseSync | string) {
+    if (typeof dbOrPath === "string") {
+      this.db = new DatabaseSync(dbOrPath);
+      this.ownsDb = true;
+    } else {
+      this.db = dbOrPath;
+      this.ownsDb = false;
+    }
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    );
+  }
+
+  readEstopState(): PersistedEstopSnapshot {
+    const estopRow = this.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+      | { value: string }
+      | undefined;
+    const epochRow = this.db
+      .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
+      .get() as { value: string } | undefined;
+    const estopped = estopRow ? estopRow.value === "1" : false;
+    const parsedEpoch = epochRow ? Number.parseInt(epochRow.value, 10) : 0;
+    if (!Number.isInteger(parsedEpoch) || parsedEpoch < 0) {
+      throw new Error("Corrupt persisted estop_epoch");
+    }
+    return { estopped, estopEpoch: parsedEpoch };
+  }
+
+  writeEstopState(state: PersistedEstopSnapshot): void {
+    const upsert = this.db.prepare(
+      "INSERT INTO desk_flags(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    );
+    this.db.exec("SAVEPOINT estop_write;");
+    try {
+      upsert.run("estop", state.estopped ? "1" : "0");
+      upsert.run("estop_epoch", String(state.estopEpoch));
+      this.db.exec("RELEASE SAVEPOINT estop_write;");
+    } catch (err) {
+      this.db.exec("ROLLBACK TO SAVEPOINT estop_write;");
+      this.db.exec("RELEASE SAVEPOINT estop_write;");
+      throw err;
+    }
+  }
+
+  close(): void {
+    if (!this.closed && this.ownsDb && this.db.isOpen) {
+      this.closed = true;
+      this.db.close();
+    }
+  }
+}
+
+export function readPersistedEstopFailClosed(port: PersistedEstopPort): PersistedEstopSnapshot {
+  try {
+    const snap = port.readEstopState();
+    if (
+      typeof snap?.estopped !== "boolean" ||
+      !Number.isInteger(snap.estopEpoch) ||
+      snap.estopEpoch < 0
+    ) {
+      return { estopped: true, estopEpoch: 1 };
+    }
+    return { estopped: snap.estopped, estopEpoch: snap.estopEpoch };
+  } catch {
+    return { estopped: true, estopEpoch: 1 };
+  }
+}
 
 const CapPayloadSchema = z
   .object({
@@ -100,9 +201,18 @@ interface StoredWsTicket {
 }
 
 export interface HarnessGateOptions {
-  signingKey?: Buffer | string;
+  persistedEstop: PersistedEstopPort;
   now?: () => number;
-  disableRouteFenceForTest?: boolean;
+}
+
+interface InternalHarnessGateOptions extends HarnessGateOptions {
+  [INTERNAL_DISABLE_ROUTE_FENCE]?: boolean;
+}
+
+function assertVitestOnly(): void {
+  if (process.env.VITEST !== "true") {
+    throw new Error("HarnessGate test override is forbidden outside VITEST");
+  }
 }
 
 function hasControlOrBadChars(value: string): boolean {
@@ -161,29 +271,57 @@ function routeMatches(allowedPattern: string, path: string): boolean {
 
 export class HarnessGate {
   private readonly key: Buffer;
+  private readonly persistedEstop: PersistedEstopPort;
   private readonly now: () => number;
+  private readonly disableRouteFence: boolean;
   private readonly revokedTurns = new Map<string, number>();
   private readonly revokedBots = new Map<string, number>();
   private readonly wsTickets = new Map<string, StoredWsTicket>();
-  private estopped = false;
-  private estopEpoch = 0;
+  private estopped: boolean;
+  private estopEpoch: number;
+  private localEstopDirty = false;
   private minValidIssuedAt = 0;
 
-  constructor(private readonly opts: HarnessGateOptions = {}) {
-    const resolvedKey =
-      opts.signingKey === undefined
-        ? randomBytes(32)
-        : typeof opts.signingKey === "string"
-          ? Buffer.from(opts.signingKey, "utf8")
-          : opts.signingKey;
-    if (resolvedKey.length < MIN_SIGNING_KEY_BYTES) {
-      throw new Error(`signingKey must be at least ${MIN_SIGNING_KEY_BYTES} bytes`);
+  constructor(opts: HarnessGateOptions) {
+    if (!opts?.persistedEstop) {
+      throw new Error("HarnessGate requires persistedEstop");
     }
-    this.key = resolvedKey;
+    const internal = opts as InternalHarnessGateOptions;
+    this.key = randomBytes(32);
+    this.persistedEstop = opts.persistedEstop;
     this.now = opts.now ?? Date.now;
+    this.disableRouteFence = internal[INTERNAL_DISABLE_ROUTE_FENCE] === true;
+    const boot = readPersistedEstopFailClosed(this.persistedEstop);
+    this.estopped = boot.estopped;
+    this.estopEpoch = boot.estopEpoch;
+  }
+
+  get isEstopped(): boolean {
+    this.syncPersistedEstop();
+    return this.estopped;
+  }
+
+  get currentEstopEpoch(): number {
+    this.syncPersistedEstop();
+    return this.estopEpoch;
+  }
+
+  private syncPersistedEstop(): void {
+    const snap = readPersistedEstopFailClosed(this.persistedEstop);
+    if (snap.estopEpoch > this.estopEpoch) {
+      this.estopEpoch = snap.estopEpoch;
+      for (const t of this.wsTickets.values()) t.consumed = true;
+    }
+    if (snap.estopped) {
+      this.estopped = true;
+      for (const t of this.wsTickets.values()) t.consumed = true;
+    } else if (!this.localEstopDirty && snap.estopEpoch >= this.estopEpoch) {
+      this.estopped = false;
+    }
   }
 
   issueCapability(input: IssueCapabilityInput): { token: string; claims: CapabilityPayload } {
+    this.syncPersistedEstop();
     if (this.estopped) {
       throw new Error("HarnessGate is estopped");
     }
@@ -220,8 +358,9 @@ export class HarnessGate {
     path: string;
     expectedBotId?: string;
   }): HarnessAuthResult {
+    this.syncPersistedEstop();
     const normalizedPath = normalizeInternalBotPath(input.path);
-    if (!this.opts.disableRouteFenceForTest && normalizedPath === null) {
+    if (!this.disableRouteFence && normalizedPath === null) {
       return {
         ok: false,
         status: 404,
@@ -250,7 +389,7 @@ export class HarnessGate {
       };
     }
     const effectivePath = normalizedPath ?? input.path;
-    if (!this.opts.disableRouteFenceForTest) {
+    if (!this.disableRouteFence) {
       const matched = claims.routes.some((pattern) => routeMatches(pattern, effectivePath));
       if (!matched) {
         return {
@@ -309,8 +448,9 @@ export class HarnessGate {
     path: string;
     peerSocketId: string;
   }): WsTicketConsumeResult {
+    this.syncPersistedEstop();
     const normalizedPath = normalizeInternalBotPath(input.path);
-    if (!this.opts.disableRouteFenceForTest && normalizedPath === null) {
+    if (!this.disableRouteFence && normalizedPath === null) {
       return {
         ok: false,
         status: 404,
@@ -436,9 +576,27 @@ export class HarnessGate {
     this.estopped = true;
     this.estopEpoch += 1;
     for (const t of this.wsTickets.values()) t.consumed = true;
+    if (!this.persistedEstop.writeEstopState) {
+      this.localEstopDirty = true;
+      return;
+    }
+    try {
+      this.persistedEstop.writeEstopState({
+        estopped: true,
+        estopEpoch: this.estopEpoch,
+      });
+      this.localEstopDirty = false;
+    } catch {
+      this.localEstopDirty = true;
+    }
   }
 
   clearEstop(): void {
+    this.persistedEstop.writeEstopState?.({
+      estopped: false,
+      estopEpoch: this.estopEpoch,
+    });
+    this.localEstopDirty = false;
     this.estopped = false;
   }
 
@@ -532,4 +690,16 @@ export class HarnessGate {
     }
     return { ok: true, claims };
   }
+}
+
+export function createHarnessGateForTest(
+  opts: HarnessGateOptions,
+  overrides: { disableRouteFence?: boolean } = {},
+): HarnessGate {
+  assertVitestOnly();
+  const internal: InternalHarnessGateOptions = {
+    ...opts,
+    [INTERNAL_DISABLE_ROUTE_FENCE]: overrides.disableRouteFence === true,
+  };
+  return new HarnessGate(internal);
 }
