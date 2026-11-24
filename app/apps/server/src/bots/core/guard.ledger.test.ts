@@ -244,4 +244,68 @@ describe("P4-1 guard.ledger & atomic authorizeAction", () => {
     expect(store.consumeGuardAllowance(parent.botId, "send:email").consumed).toBe(false);
     store.close();
   });
+
+  it("HIGH-3 (F-31): rolls back child self-deduction via SAVEPOINT when parent cap is already exhausted (and guard-off leaks)", () => {
+    const nowMs = Date.UTC(2026, 10, 24, 10, 0, 0);
+    const runDualDeductScenario = (faults?: BotVitestFaults) => {
+      const store = createStore(":memory:", () => nowMs);
+      try {
+        const { bot: parent } = store.createBot({
+          botId: "bot_p_rb",
+          slug: "parent-rb",
+          displayName: "Parent RB",
+          kind: "primary",
+          role: "Comms",
+          soulSha256: SOUL_HASH,
+          autonomyLevel: 2,
+          bindingId: "bind_cli",
+          guards: [
+            {
+              guard: "send:email",
+              mode: "daily_allowance",
+              dailyCap: 1,
+              perActionCapMinor: null,
+              tz: "UTC",
+            },
+          ],
+        });
+        const { bot: child } = store.createBot({
+          botId: "bot_c_rb",
+          slug: "child-rb",
+          displayName: "Child RB",
+          kind: "ephemeral",
+          role: "Sub",
+          soulSha256: SOUL_HASH,
+          autonomyLevel: 2,
+          bindingId: "bind_cli",
+          parentBotId: parent.botId,
+          guards: [
+            {
+              guard: "send:email",
+              mode: "daily_allowance",
+              dailyCap: 1,
+              perActionCapMinor: null,
+              tz: "UTC",
+            },
+          ],
+        });
+        expect(store.consumeGuardAllowance(parent.botId, "send:email").consumed).toBe(true);
+        const childAttempt = faults
+          ? withBotTestFaults(faults, () => store.consumeGuardAllowance(child.botId, "send:email"))
+          : store.consumeGuardAllowance(child.botId, "send:email");
+        expect(childAttempt.consumed).toBe(false);
+        const childRow = store.db
+          .prepare(
+            "SELECT used FROM bot_guard_ledger WHERE bot_id = ? AND guard = 'send:email' AND day_key = '2026-11-24'",
+          )
+          .get(child.botId) as { used: number } | undefined;
+        return childRow?.used ?? 0;
+      } finally {
+        store.close();
+      }
+    };
+
+    expect(runDualDeductScenario()).toBe(0);
+    expect(runDualDeductScenario({ disableEphemeralDualDeductAtomicRollback: true })).toBe(1);
+  });
 });

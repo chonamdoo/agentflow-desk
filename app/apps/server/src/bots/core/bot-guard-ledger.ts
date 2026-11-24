@@ -119,6 +119,25 @@ export function consumeGuardAllowanceInTx(
     const parentCap = parentGuard.daily_cap;
     const selfCap = guardRow.daily_cap;
 
+    if (faults?.disableEphemeralDualDeductAtomicRollback) {
+      const selfRes = consumeSingleLedgerRow(db, botId, guard, dayKey, selfCap, faults);
+      if (!selfRes.consumed) {
+        return { ...selfRes, dayKey };
+      }
+      const parentRes = consumeSingleLedgerRow(
+        db,
+        parentBotId,
+        guard,
+        parentDayKey,
+        parentCap,
+        faults,
+      );
+      if (!parentRes.consumed) {
+        return { consumed: false, used: parentRes.used, remaining: 0, dayKey: parentDayKey };
+      }
+      return { ...selfRes, dayKey };
+    }
+
     let failedResult: GuardAllowanceConsumeResult | null = null;
     try {
       return runInImmediateTx(db, () => {

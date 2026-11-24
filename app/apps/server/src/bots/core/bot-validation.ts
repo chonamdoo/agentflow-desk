@@ -61,8 +61,12 @@ export function runInImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
       return result;
     } catch (error) {
       if (db.isTransaction) {
-        db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
-        db.exec(`RELEASE SAVEPOINT ${sp};`);
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+          db.exec(`RELEASE SAVEPOINT ${sp};`);
+        } catch (rbError) {
+          throw new AggregateError([error, rbError], "savepoint_rollback_failed");
+        }
       }
       throw error;
     }
@@ -151,25 +155,23 @@ export function assertApprovalChannelAuthorized(
   opts: {
     readonly paired?: boolean;
     readonly biometricVerified?: boolean;
-    readonly mfaVerified?: boolean;
     readonly reversible: boolean;
     readonly tainted: boolean;
   },
 ): void {
   if (channel === "desktop") return;
-  if (opts.paired === false) {
+  if (opts.paired !== true) {
     throw new BotStoreError(
       "unpaired_guest_sender",
       `Unpaired sender on channel '${channel}' cannot approve actions`,
     );
   }
   if (channel === "mobile") {
-    const strongAuth = opts.biometricVerified === true || opts.mfaVerified === true;
-    if (strongAuth) return;
+    if (opts.biometricVerified === true) return;
     if (MOBILE_NO_BIO_ALLOWLIST.has(actionClass)) return;
     throw new BotStoreError(
       "channel_requires_biometric",
-      `Mobile approval for '${actionClass}' requires biometric or MFA verification`,
+      `Mobile approval for '${actionClass}' requires biometric verification`,
     );
   }
   if (opts.reversible && !opts.tainted && MESSENGER_REVERSIBLE_ALLOWLIST.has(actionClass)) {

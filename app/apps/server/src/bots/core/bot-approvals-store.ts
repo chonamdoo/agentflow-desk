@@ -142,7 +142,6 @@ export function approveRequestRecord(
     readonly channel: ApprovalChannel;
     readonly paired?: boolean;
     readonly biometricVerified?: boolean;
-    readonly mfaVerified?: boolean;
     readonly nowMs: number;
   },
 ): BotApproval | null {
@@ -166,7 +165,6 @@ export function approveRequestRecord(
     assertApprovalChannelAuthorized(existing.action_class, channel, {
       paired: opts.paired,
       biometricVerified: opts.biometricVerified,
-      mfaVerified: opts.mfaVerified,
       reversible: existing.reversible === 1,
       tainted: existing.tainted === 1,
     });

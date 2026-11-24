@@ -181,6 +181,7 @@ describe("P4-1 approval.cas", () => {
       store.approveRequest(irrevSendReq.approvalId, {
         approvedBy: "tg_user",
         channel: "telegram",
+        paired: true,
       }),
     ).toThrow(/cannot approve 'send'/);
 
@@ -198,6 +199,7 @@ describe("P4-1 approval.cas", () => {
       store.approveRequest(taintedWriteReq.approvalId, {
         approvedBy: "slack_user",
         channel: "slack",
+        paired: true,
       }),
     ).toThrow(/cannot approve 'write_scoped'/);
 
@@ -211,6 +213,12 @@ describe("P4-1 approval.cas", () => {
       payloadSha256: PAYLOAD_HASH_A,
       ttlSec: 300,
     });
+    expect(() =>
+      store.approveRequest(cleanRevWriteReq.approvalId, {
+        approvedBy: "guest",
+        channel: "telegram",
+      }),
+    ).toThrow(/Unpaired sender/);
     expect(() =>
       store.approveRequest(cleanRevWriteReq.approvalId, {
         approvedBy: "guest",
@@ -240,14 +248,23 @@ describe("P4-1 approval.cas", () => {
       store.approveRequest(credFillReq.approvalId, {
         approvedBy: "owner",
         channel: "mobile",
+        biometricVerified: true,
+      }),
+    ).toThrow(/Unpaired sender/);
+    expect(() =>
+      store.approveRequest(credFillReq.approvalId, {
+        approvedBy: "owner",
+        channel: "mobile",
+        paired: true,
         biometricVerified: false,
       }),
-    ).toThrow(/requires biometric or MFA/);
+    ).toThrow(/requires biometric verification/);
     expect(
       store.approveRequest(credFillReq.approvalId, {
         approvedBy: "owner",
         channel: "mobile",
-        mfaVerified: true,
+        paired: true,
+        biometricVerified: true,
       })?.status,
     ).toBe("approved");
 
@@ -265,9 +282,10 @@ describe("P4-1 approval.cas", () => {
       store.approveRequest(botContactReq.approvalId, {
         approvedBy: "owner",
         channel: "mobile",
+        paired: true,
         biometricVerified: false,
       }),
-    ).toThrow(/requires biometric or MFA/);
+    ).toThrow(/requires biometric verification/);
 
     const finReq = store.createApprovalRequest({
       botId: bot.botId,
@@ -283,13 +301,15 @@ describe("P4-1 approval.cas", () => {
       store.approveRequest(finReq.approvalId, {
         approvedBy: "owner",
         channel: "mobile",
+        paired: true,
         biometricVerified: false,
       }),
-    ).toThrow(/requires biometric or MFA/);
+    ).toThrow(/requires biometric verification/);
     expect(
       store.approveRequest(finReq.approvalId, {
         approvedBy: "owner",
         channel: "mobile",
+        paired: true,
         biometricVerified: true,
       })?.status,
     ).toBe("approved");

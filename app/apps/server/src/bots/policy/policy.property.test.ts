@@ -132,6 +132,47 @@ describe("P4-1 policy.property & adversarial bypass regressions", () => {
       kind: "ask",
       approvalTtlSec: HIGH_RISK_APPROVAL_TTL_SEC,
     });
+
+    const financialDenySnap = makeSnapshot({
+      autonomyLevel: 3,
+      guards: [
+        {
+          botId: "bot_primary",
+          guard: "financial",
+          mode: "deny",
+          dailyCap: null,
+          perActionCapMinor: null,
+          tz: "UTC",
+        },
+      ],
+    });
+    expect(decide(financialDemotedToRead, financialDenySnap)).toEqual({
+      kind: "deny",
+      rule: "guard_deny:financial",
+    });
+
+    const writeExternalDenySnap = makeSnapshot({
+      autonomyLevel: 3,
+      guards: [
+        {
+          botId: "bot_primary",
+          guard: "write_external",
+          mode: "deny",
+          dailyCap: null,
+          perActionCapMinor: null,
+          tz: "UTC",
+        },
+      ],
+    });
+    expect(
+      decide(
+        makeAction("write_external", { toolManifestSha256: "9".repeat(64) }),
+        writeExternalDenySnap,
+      ),
+    ).toEqual({
+      kind: "deny",
+      rule: "guard_deny:write_external",
+    });
   });
 
   it("C2 regression: rejects descriptor-injected guardKey or connectorId overrides", () => {

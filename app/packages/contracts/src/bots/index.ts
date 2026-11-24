@@ -1,5 +1,7 @@
 export {
   type AfRunCompositeParts,
+  type AfRunEvidence,
+  AfRunEvidenceSchema,
   type AfRunReceiptPayload,
   AfRunReceiptPayloadSchema,
   canonicalizeAfRunCompositeInput,

@@ -749,7 +749,6 @@ export class BotStore {
       readonly channel: ApprovalChannel;
       readonly paired?: boolean;
       readonly biometricVerified?: boolean;
-      readonly mfaVerified?: boolean;
     },
   ): BotApproval | null {
     return approveRequestRecord(this.db, approvalId, { ...opts, nowMs: this.now() });

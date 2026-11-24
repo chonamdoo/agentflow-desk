@@ -89,7 +89,7 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
     expect(computeAfRunCompositeSha256(parts)).toBe(expectedNodeComposite);
 
     const validReceipt = {
-      stepId: "step_42",
+      stepId: "  step_42  ",
       afRunId: parts.afRunId,
       repoId: "repo-alpha",
       headCommitSha: parts.headCommitSha,
@@ -99,22 +99,46 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
       compositeArtifactSha256: expectedNodeComposite,
       type: "af_run" as const,
       delegationId: "del_01",
+      evidence: {
+        diffSummary: "1 file changed",
+        scopeExecOutputSha256: parts.scopeExecOutputSha256,
+      },
     };
-    expect(AfRunReceiptPayloadSchema.safeParse(validReceipt).success).toBe(true);
+    const parsedReceipt = AfRunReceiptPayloadSchema.safeParse(validReceipt);
+    expect(parsedReceipt.success).toBe(true);
+    if (parsedReceipt.success) {
+      expect(parsedReceipt.data.stepId).toBe("step_42");
+    }
     expect(
       AfRunReceiptPayloadSchema.safeParse({
         ...validReceipt,
         compositeArtifactSha256: PAYLOAD_HASH_A,
       }).success,
     ).toBe(false);
+    expect(
+      AfRunReceiptPayloadSchema.safeParse({
+        ...validReceipt,
+        evidence: {
+          diffSummary: "1 file changed",
+          scopeExecOutputSha256: PAYLOAD_HASH_A,
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      AfRunReceiptPayloadSchema.safeParse({
+        ...validReceipt,
+        evidence: { arbitrary: 123 },
+      }).success,
+    ).toBe(false);
 
+    const longBotId = `bot_${"a".repeat(100)}`;
     const validTicket = {
       ticketId: "tkt_12345678",
       cardId: "card_1",
-      approvalId: "apr_1",
+      approvalId: `apr_${"b".repeat(100)}`,
       action: "approve" as const,
       payloadSha256: PAYLOAD_HASH_A,
-      botId: "bot_1",
+      botId: longBotId,
       policyEpoch: 1,
       channel: "mobile" as const,
       deviceBinding: "dev_abc",
@@ -128,17 +152,20 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
     expect(ActionTicketSchema.safeParse({ ...validTicket, mac: "not-hex-64" }).success).toBe(false);
   });
 
-  it("F-13: production decide/classifyAction expose no fault params and VITEST harness throws outside VITEST", () => {
+  it("F-13: production decide/classifyAction expose no fault params and VITEST harness throws & hides faults outside VITEST", () => {
     expect(decide.length).toBe(2);
     expect(classifyAction.length).toBe(2);
 
     const prevVitest = process.env.VITEST;
     try {
-      process.env.VITEST = "false";
-      expect(() => withBotTestFaults({ alwaysAllow: true }, () => 1)).toThrow(
-        /test_fault_forbidden_outside_vitest/,
-      );
-      expect(readActiveVitestFaults()).toBeUndefined();
+      withBotTestFaults({ alwaysAllow: true }, () => {
+        expect(readActiveVitestFaults()?.alwaysAllow).toBe(true);
+        process.env.VITEST = "false";
+        expect(readActiveVitestFaults()).toBeUndefined();
+        expect(() => withBotTestFaults({ alwaysAllow: true }, () => 1)).toThrow(
+          /test_fault_forbidden_outside_vitest/,
+        );
+      });
     } finally {
       if (prevVitest === undefined) {
         delete process.env.VITEST;
@@ -148,7 +175,7 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
     }
   });
 
-  it("F-31: supports shared-connection SAVEPOINT nested transactions with outer commit and outer rollback", () => {
+  it("F-31: supports shared-connection SAVEPOINT nested commit, inner savepoint rollback with outer commit, and outer rollback", () => {
     const sharedDb = new DatabaseSync(":memory:");
     const store = new BotStore(sharedDb, { now: () => 1_700_000_000_000 });
     store.upsertProviderBinding({
@@ -188,6 +215,20 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
       expect(consumed.consumed).toBe(true);
     });
 
+    runInImmediateTx(sharedDb, () => {
+      store.updatePermissions(bot.botId, { autonomyLevel: 1 });
+      expect(() =>
+        runInImmediateTx(sharedDb, () => {
+          store.updatePermissions(bot.botId, { autonomyLevel: 3 });
+          expect(store.getBot(bot.botId)?.autonomyLevel).toBe(3);
+          throw new Error("inner_savepoint_abort");
+        }),
+      ).toThrow(/inner_savepoint_abort/);
+      expect(store.getBot(bot.botId)?.autonomyLevel).toBe(1);
+    });
+    expect(store.getBot(bot.botId)?.autonomyLevel).toBe(1);
+    expect(store.getBot(bot.botId)?.policyEpoch).toBe(2);
+
     expect(() =>
       runInImmediateTx(sharedDb, () => {
         store.updatePermissions(bot.botId, { autonomyLevel: 3 });
@@ -196,8 +237,8 @@ describe("P4-1 Bot Core invariants, M-02/F-13/F-15/F-16/F-31 contracts, DDL CHEC
       }),
     ).toThrow(/abort_outer_tx/);
 
-    expect(store.getBot(bot.botId)?.autonomyLevel).toBe(0);
-    expect(store.getBot(bot.botId)?.policyEpoch).toBe(1);
+    expect(store.getBot(bot.botId)?.autonomyLevel).toBe(1);
+    expect(store.getBot(bot.botId)?.policyEpoch).toBe(2);
     sharedDb.close();
   });
 

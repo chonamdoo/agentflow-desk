@@ -112,19 +112,28 @@ export function computeAfRunCompositeSha256(parts: AfRunCompositeParts): string 
   return sha256HexUtf8(canonicalizeAfRunCompositeInput(parts));
 }
 
+export const AfRunEvidenceSchema = z
+  .object({
+    diffSummary: z.string().min(1),
+    scopeExecOutputSha256: Sha256HexSchema,
+    visualEvidenceSha256: Sha256HexSchema.optional(),
+  })
+  .strict();
+export type AfRunEvidence = z.infer<typeof AfRunEvidenceSchema>;
+
 export const AfRunReceiptPayloadSchema = z
   .object({
-    stepId: z.string().min(1).max(128),
-    afRunId: z.string().min(1).max(128),
-    repoId: z.string().min(1).max(128),
+    stepId: z.string().trim().min(1).max(128),
+    afRunId: z.string().trim().min(1).max(128),
+    repoId: z.string().trim().min(1).max(128),
     headCommitSha: GitCommitHexSchema,
     runDoneEventSha256: Sha256HexSchema,
     tamperVerdictSha256: Sha256HexSchema,
     scopeExecOutputSha256: Sha256HexSchema,
     compositeArtifactSha256: Sha256HexSchema,
     type: z.literal("af_run").optional(),
-    delegationId: z.string().min(1).max(128).optional(),
-    evidence: z.record(z.string(), z.unknown()).optional(),
+    delegationId: z.string().trim().min(1).max(128).optional(),
+    evidence: AfRunEvidenceSchema.optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -134,6 +143,16 @@ export const AfRunReceiptPayloadSchema = z
         code: "custom",
         path: ["compositeArtifactSha256"],
         message: "compositeArtifactSha256 does not match canonical JSON-array UTF-8 SHA-256",
+      });
+    }
+    if (
+      val.evidence !== undefined &&
+      val.evidence.scopeExecOutputSha256 !== val.scopeExecOutputSha256
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["evidence", "scopeExecOutputSha256"],
+        message: "evidence.scopeExecOutputSha256 must match top-level scopeExecOutputSha256",
       });
     }
   });

@@ -85,6 +85,7 @@ describe("P4-1 Bot Core & Policy Engine end-to-end integration", () => {
     store.approveRequest(finReq.approvalId, {
       approvedBy: "owner",
       channel: "mobile",
+      paired: true,
       biometricVerified: true,
     });
     expect(
