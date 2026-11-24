@@ -84,7 +84,10 @@ export function createServerHttpHost(opts: {
         ownHosts: () => network.ownHosts(),
         port: getPort,
         sessionCookieName: sessionCookie,
-        verifySession: (token) => network.store.verifySession(token),
+        verifySession: (token) => {
+          const session = network.store.verifySession(token);
+          return session && session.scope === undefined ? session : undefined;
+        },
       },
       tailscale: {
         enabled: () => tailscale.enabled,

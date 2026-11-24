@@ -435,13 +435,32 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     for (const [method, path, body] of [
       ["PUT", "/api/network", { enabled: true }],
       ["POST", "/api/network/password", { generate: true }],
+      ["DELETE", "/api/network/devices", undefined],
       ["POST", "/api/network/tailscale/enable", {}],
       ["POST", "/api/network/tailscale/disable", {}],
       ["POST", "/api/network/tailscale/pair", {}],
       ["POST", "/api/shutdown", {}],
       ["GET", "/api/secrets", undefined],
       ["PUT", "/api/secrets/elevenlabs.apiKey", { value: "x" }],
+      ["GET", "/api/files?path=/etc/hosts", undefined],
+      ["PUT", "/api/files", { path: "/tmp/pwn.txt", content: "x" }],
+      ["GET", "/api/directories?path=/tmp", undefined],
+      ["GET", "/api/agent-config", undefined],
+      ["PUT", "/api/agent-config/file", { path: "x", content: "y" }],
+      ["POST", "/api/agent-config/file", { path: "x", content: "y" }],
+      ["DELETE", "/api/agent-config/file", undefined],
+      ["GET", "/api/sessions/s1/agent-config", undefined],
+      ["GET", "/api/sessions/s1/files", undefined],
+      ["GET", "/api/setup", undefined],
+      ["POST", "/api/setup/check", {}],
+      ["GET", "/api/updates", undefined],
+      ["POST", "/api/updates/install", {}],
+      ["GET", "/api/execution", undefined],
+      ["POST", "/api/projects", { path: "/tmp/repo" }],
+      ["POST", "/api/projects/clone", { url: "https://example.com/a.git" }],
       ["GET", "/api/browser/state", undefined],
+      ["GET", "/api/sessions/s1/browser/state", undefined],
+      ["POST", "/api/sessions/s1/browser/open", {}],
       ["POST", "/api/af/project-add", { path: "/tmp/repo" }],
       ["POST", "/api/af/project-remove", { project: "p1" }],
       ["POST", "/api/af/install", { project: "p1" }],
@@ -458,6 +477,37 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
       });
       expect([403, 404], `${method} ${path} -> ${res.status} ${res.text}`).toContain(res.status);
     }
+
+    expect(
+      (
+        await rawHttpRequest({
+          port: tsPort,
+          method: "GET",
+          path: "/api/sessions/s1/browser/state",
+          headers: stdAuth,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await rawHttpRequest({
+          port: tsPort,
+          method: "GET",
+          path: "/api/projects",
+          headers: stdAuth,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await rawHttpRequest({
+          port: tsPort,
+          method: "GET",
+          path: "/api/af/diagnostics",
+          headers: stdAuth,
+        })
+      ).status,
+    ).toBe(200);
 
     for (const [path, body] of [
       [
@@ -865,5 +915,175 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     expect(tearHarness.commands.some((cmd) => cmd[0] === "serve" && cmd.at(-1) === "off")).toBe(
       false,
     );
+  });
+
+  it("rejects cross-ingress mobile tokens on real server-network remoteGate, fails closed on missing boundHost, and blocks concurrent enable transitions", async () => {
+    const dir = makeTempDir("afdesk-ts-cross-");
+    const lanHost = "192.168.1.20";
+    const { openDatabase } = await import("../src/db/client");
+    const { EventStore } = await import("../src/events/store");
+    const { ensureHome } = await import("../src/paths");
+    const { resolveAfdeskFlags } = await import("../src/afdesk-flags");
+    const { createServerHttpHost } = await import("../src/server-network");
+    const { authRoutes } = await import("../src/routes/network");
+    const { loopbackOrigins } = await import("../src/security");
+
+    const paths = ensureHome(dir);
+    const database = openDatabase(paths.db);
+    const store = new EventStore(database.db);
+    const flags = resolveAfdeskFlags({ remoteAccess: true, tailscaleMobile: true });
+    let boundPort = 0;
+    const harness = createFakeTailscaleHarness();
+    const host = createServerHttpHost({
+      serverOpts: {
+        port: 0,
+        dataDir: dir,
+        token: TOKEN,
+        networkInterfaces: () => ({
+          "Wi-Fi": [
+            {
+              address: lanHost,
+              family: "IPv4",
+              internal: false,
+              netmask: "255.255.255.0",
+              mac: "00:00:00:00:00:00",
+              cidr: `${lanHost}/24`,
+            },
+          ],
+        }),
+        tailscaleMobile: { adapter: harness.adapter },
+      },
+      flags,
+      paths,
+      store,
+      log: () => {},
+      getPort: () => boundPort,
+      getBaseOrigins: () => new Set(loopbackOrigins(boundPort)),
+      getHostId: () => HOST_ID,
+    });
+    host.app.get("/.well-known/afdesk/environment", async (c) =>
+      c.json(await host.tailscale.environmentInfo()),
+    );
+    host.app.get("/api/snapshot", (c) => c.json({ ok: true }));
+    host.app.route(
+      "/api/auth",
+      authRoutes({
+        network: host.network,
+        tailscale: host.tailscale,
+        sessionCookie: host.sessionCookie,
+        tokenCookie: host.tokenCookie,
+        token: TOKEN,
+        flags,
+      }),
+    );
+
+    try {
+      await host.network.setPassword({ password: "maple-river-quiet-orbit-candle" });
+      boundPort = await host.listener.listen(0, "127.0.0.1");
+      await host.network.setEnabled(true);
+
+      const { token: mobileRoToken } = host.network.store.createSession({
+        label: "Mobile ReadOnly",
+        address: "tailscale-serve",
+        scope: "mobile:readonly",
+        boundHost: MAGIC_DNS,
+      });
+      const { token: unboundMobileToken } = host.network.store.createSession({
+        label: "Unbound Mobile",
+        address: "tailscale-serve",
+        scope: "mobile:standard",
+      });
+      const { token: lanToken } = host.network.store.createSession({
+        label: "Real LAN Browser",
+        address: "192.168.1.99",
+      });
+
+      const remoteEnv = { incoming: { socket: { remoteAddress: "192.168.1.99" } } };
+      const crossSnap = await host.app.fetch(
+        new Request(`http://${lanHost}:${boundPort}/api/snapshot`, {
+          headers: {
+            host: `${lanHost}:${boundPort}`,
+            cookie: `${host.sessionCookie()}=${mobileRoToken}`,
+          },
+        }),
+        remoteEnv,
+      );
+      expect(crossSnap.status).toBe(401);
+
+      const crossStatus = await host.app.fetch(
+        new Request(`http://${lanHost}:${boundPort}/api/auth/status`, {
+          headers: {
+            host: `${lanHost}:${boundPort}`,
+            cookie: `${host.sessionCookie()}=${mobileRoToken}`,
+          },
+        }),
+        remoteEnv,
+      );
+      expect(crossStatus.status).toBe(200);
+      expect(((await crossStatus.json()) as { signedIn: boolean }).signedIn).toBe(false);
+
+      const realLanSnap = await host.app.fetch(
+        new Request(`http://${lanHost}:${boundPort}/api/snapshot`, {
+          headers: {
+            host: `${lanHost}:${boundPort}`,
+            cookie: `${host.sessionCookie()}=${lanToken}`,
+          },
+        }),
+        remoteEnv,
+      );
+      expect(realLanSnap.status).toBe(200);
+
+      await host.tailscale.enable();
+      expect(host.tailscale.verifyBearerSession(unboundMobileToken, MAGIC_DNS)).toBeUndefined();
+      expect(host.tailscale.verifyBearerSession(mobileRoToken, MAGIC_DNS)?.scope).toBe(
+        "mobile:readonly",
+      );
+    } finally {
+      await host.tailscale.close();
+      await host.listener.close();
+      host.wss.close();
+      database.close();
+    }
+
+    let releasePreflight!: () => void;
+    const preflightGate = new Promise<void>((resolve) => {
+      releasePreflight = resolve;
+    });
+    const baseHarness = createFakeTailscaleHarness();
+    const slowAdapter = {
+      ...baseHarness.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "status" && args[1] === "--json") {
+          await preflightGate;
+        }
+        return baseHarness.adapter.runCommand(args, opts);
+      },
+    };
+    const { server: raceServer } = await startTailscaleServer({
+      harness: { ...baseHarness, adapter: slowAdapter },
+    });
+    const firstEnable = rawHttpRequest({
+      port: raceServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: { host: `127.0.0.1:${raceServer.port}`, authorization: `Bearer ${TOKEN}` },
+      body: {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const secondEnable = await rawHttpRequest({
+      port: raceServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: { host: `127.0.0.1:${raceServer.port}`, authorization: `Bearer ${TOKEN}` },
+      body: {},
+    });
+    expect(secondEnable.status).toBe(409);
+    expect(JSON.parse(secondEnable.text).error.code).toBe("tailscale_busy");
+
+    releasePreflight();
+    const firstRes = await firstEnable;
+    expect(firstRes.status, firstRes.text).toBe(200);
+    expect(raceServer.tailscale.enabled).toBe(true);
+    expect(raceServer.tailscale.tsIngressPort).toBeGreaterThan(0);
   });
 });

@@ -112,6 +112,7 @@ export class TailscaleMobileManager {
   private exchangeTimestamps: number[] = [];
   private readonly wsTickets = new Map<string, WsTicketEntry>();
   private healthTimer: NodeJS.Timeout | undefined;
+  private transitionInFlight: Promise<unknown> | null = null;
 
   constructor(opts: TailscaleMobileManagerOptions) {
     this.store = opts.store;
@@ -196,11 +197,29 @@ export class TailscaleMobileManager {
     if (!this.featureEnabled) {
       throw featureDisabledError("tailscaleMobile", "Tailscale mobile access is disabled.");
     }
+    if (this.transitionInFlight !== null || this.state === "checking") {
+      throw conflict(
+        "Tailscale mobile ingress transition is already in progress.",
+        "tailscale_busy",
+      );
+    }
     if (this.enabled && this.servePort === servePort) {
       return this.status();
     }
+    const run = this.runEnable(servePort);
+    this.transitionInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.transitionInFlight === run) {
+        this.transitionInFlight = null;
+      }
+    }
+  }
+
+  private async runEnable(servePort: number): Promise<TailscaleStatus> {
     if (this.enabled || this.tsListener.port > 0) {
-      await this.disable();
+      await this.performDisable();
     }
     this.state = "checking";
     this.lastError = null;
@@ -246,6 +265,22 @@ export class TailscaleMobileManager {
   }
 
   async disable(): Promise<TailscaleStatus> {
+    const inFlight = this.transitionInFlight;
+    if (inFlight !== null) {
+      await inFlight.catch(() => {});
+    }
+    const run = this.performDisable();
+    this.transitionInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.transitionInFlight === run) {
+        this.transitionInFlight = null;
+      }
+    }
+  }
+
+  private async performDisable(): Promise<TailscaleStatus> {
     this.stopHealthCheck();
     this.activeGrant = null;
     this.burnedGrantUntil = 0;
@@ -420,7 +455,7 @@ export class TailscaleMobileManager {
     const session = this.store.verifySession(token);
     if (!session?.scope) return undefined;
     const normalizedHost = requestHost.trim().toLowerCase();
-    if (session.boundHost && session.boundHost.toLowerCase() !== normalizedHost) {
+    if (!session.boundHost || session.boundHost.toLowerCase() !== normalizedHost) {
       return undefined;
     }
     return {
@@ -431,11 +466,14 @@ export class TailscaleMobileManager {
   }
 
   mintWsTicket(session: AuthenticatedMobileSession): WsTicketResponse {
+    const boundHost = (session.boundHost ?? this.expectedHost() ?? "").trim().toLowerCase();
+    if (!boundHost) {
+      throw conflict("Tailscale mobile session has no bound host.", "tailscale_not_enabled");
+    }
     const now = this.now();
     this.pruneExpiredTickets(now);
     const ticket = `${WS_TICKET_PREFIX}${randomBytes(32).toString("base64url")}`;
     const expiresAt = now + WS_TICKET_TTL_MS;
-    const boundHost = session.boundHost ?? this.expectedHost() ?? "";
     if (this.wsTickets.size >= MAX_ACTIVE_WS_TICKETS) {
       const oldestKey = this.wsTickets.keys().next().value;
       if (oldestKey !== undefined) this.wsTickets.delete(oldestKey);

@@ -36,11 +36,10 @@ export interface NetworkRouteContext {
 
 /** Session id of a remote caller, from its cookie. */
 function remoteSessionId(c: Context, ctx: NetworkRouteContext): string | null {
-  return (
-    getRequestMobileSession(c.req.raw)?.id ??
-    ctx.network.store.verifySession(getCookie(c, ctx.sessionCookie()))?.id ??
-    null
-  );
+  const mobile = getRequestMobileSession(c.req.raw);
+  if (mobile) return mobile.id;
+  const session = ctx.network.store.verifySession(getCookie(c, ctx.sessionCookie()));
+  return session && session.scope === undefined ? session.id : null;
 }
 
 /** Changing network access is for this machine only (and the CLI). */

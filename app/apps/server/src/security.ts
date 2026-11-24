@@ -124,10 +124,15 @@ function extractBearerToken(c: Context): string | undefined {
   return auth?.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
 }
 
+const SESSION_BROWSER_PATH_RE = /^\/api\/sessions\/[^/]+\/browser(?:\/|$)/;
+const SESSION_AGENT_CONFIG_PATH_RE = /^\/api\/sessions\/[^/]+\/agent-config(?:\/|$)/;
+const SESSION_FILES_PATH_RE = /^\/api\/sessions\/[^/]+\/files(?:\/|$)/;
+
 function isLoopbackOnlyPath(path: string, loopbackOnlyPaths?: ReadonlySet<string>): boolean {
   if (path === "/mcp" || path.startsWith("/mcp/")) return true;
   if (path === "/api/browser" || path.startsWith("/api/browser/")) return true;
   if (path === "/ws/browser" || path.startsWith("/ws/browser/")) return true;
+  if (SESSION_BROWSER_PATH_RE.test(path)) return true;
   return Boolean(loopbackOnlyPaths?.has(path));
 }
 
@@ -135,9 +140,25 @@ function isTailscaleDeniedPath(method: string, path: string): boolean {
   if (path === "/ws/terminal" || path.startsWith("/ws/terminal/")) return true;
   if (path === "/api/shutdown" || path.startsWith("/api/shutdown/")) return true;
   if (path === "/api/secrets" || path.startsWith("/api/secrets/")) return true;
+  if (path === "/api/files" || path.startsWith("/api/files/")) return true;
+  if (path === "/api/directories" || path.startsWith("/api/directories/")) return true;
+  if (path === "/api/agent-config" || path.startsWith("/api/agent-config/")) return true;
+  if (SESSION_AGENT_CONFIG_PATH_RE.test(path)) return true;
+  if (SESSION_FILES_PATH_RE.test(path)) return true;
+  if (path === "/api/setup" || path.startsWith("/api/setup/")) return true;
+  if (path === "/api/updates" || path.startsWith("/api/updates/")) return true;
+  if (path === "/api/execution" || path.startsWith("/api/execution/")) return true;
   if (path === "/api/network/tailscale" || path.startsWith("/api/network/tailscale/")) return true;
   if (path === "/api/network/password") return true;
+  if (path === "/api/network/devices" && method === "DELETE") return true;
   if (path === "/api/network" && method !== "GET" && method !== "HEAD") return true;
+  if (
+    method !== "GET" &&
+    method !== "HEAD" &&
+    (path === "/api/projects" || path.startsWith("/api/projects/"))
+  ) {
+    return true;
+  }
   if (TAILSCALE_DENIED_AF_OPS.has(path)) return true;
   if (method !== "GET" && method !== "HEAD" && path.startsWith("/api/af/incidents/")) return true;
   return false;
