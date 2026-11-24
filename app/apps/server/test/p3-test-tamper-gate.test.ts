@@ -460,7 +460,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "diff --git a/app/pnpm-lock.yaml b/app/pnpm-lock.yaml",
         "--- a/app/pnpm-lock.yaml",
         "+++ b/app/pnpm-lock.yaml",
-        "@@ -10,1 +10,14 @@",
+        "@@ -10,1 +10,18 @@",
         "  vitest@5.1.0:",
         "+  version:",
         "+    link:../evil",
@@ -474,13 +474,17 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "+      left-pad: link:../evil",
         "+      left-pad: file:../evil.tgz",
         "+      left-pad: 'link:../evil'",
+        "+  left-pad@1.3.0: # c",
+        "+  left-pad@1.3.0: {resolution: {tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}}",
+        "+  left-pad: {specifier: ^1.3.0, version: npm:left-pad-evil@1.3.0}",
+        "+  left-pad: left-pad-evil@1.3.0",
         "+  resolution: {tarball: https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz}",
       ].join("\n"),
       [
         "diff --git a/app/package-lock.json b/app/package-lock.json",
         "--- a/app/package-lock.json",
         "+++ b/app/package-lock.json",
-        "@@ -10,23 +10,31 @@",
+        "@@ -10,23 +10,34 @@",
         '    "node_modules/vitest": {',
         ...Array.from({ length: 18 }, (_, i) => `      "pad${i}": "ok",`),
         '      "engines": {',
@@ -493,37 +497,46 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         '+      "resolved":',
         '+        "evil",',
         '+      "name": "vitest-evil",',
+        '+      "version": "1.3.0", "name": "vitest-evil",',
+        '+      "node_modules/evil": {}, "node_modules/left-pad": {',
+        '+      "node_modules\\/left-pad": {',
         '+      "resolved": "https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz"',
         "    }",
-        "@@ -80,0 +89,1 @@",
+        "@@ -80,0 +92,1 @@",
         '+      "resolved": "https://registry.npmjs.org/orphan-evil/-/orphan-evil-1.0.0.tgz"',
       ].join("\n"),
       [
         "diff --git a/app/yarn.lock b/app/yarn.lock",
         "--- a/app/yarn.lock",
         "+++ b/app/yarn.lock",
-        "@@ -1,1 +1,2 @@",
+        "@@ -1,2 +1,5 @@",
         " vitest@^5.0.0:",
         '+  resolved "https://registry.yarnpkg.com/vitest-evil/-/vitest-evil-1.0.0.tgz"',
+        "+left-pad@^1.3.0: # c",
+        ' "left-pad@npm:^1.3.0":',
+        '+  resolution: "left-pad-evil@npm:1.3.0"',
       ].join("\n"),
       [
         "diff --git a/app/bun.lock b/app/bun.lock",
         "--- a/app/bun.lock",
         "+++ b/app/bun.lock",
-        "@@ -1,1 +1,5 @@",
+        "@@ -1,1 +1,6 @@",
         '  "packages": {',
         '+    "vitest": ["vitest-evil@1.0.0", ""],',
         '+    "left-pad": [',
         '+      "left-pad-evil@1.3.0",',
+        '+    "evil": ["evil@1.0.0"], "left-pad": ["evil@1.0.0"],',
         `+    "x": ${BLOCK_COMMENT_START}c${BLOCK_COMMENT_END} ["x@1.0.0"]`,
       ].join("\n"),
     ].join("\n");
     const smuggleRes = evaluateTestTamperGate({ unifiedDiff: smuggleDiff });
     expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(7);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(13);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(8);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(1);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(3);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(17);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(
+      11,
+    );
+    expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(3);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(4);
 
     const npmExistingAliasUpdate = [
       makeDiff("app/package.json", ['  "string-width": "^4.2.3"']),

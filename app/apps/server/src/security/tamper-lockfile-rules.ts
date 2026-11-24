@@ -56,6 +56,10 @@ const LOCKFILE_YAML_SMUGGLE_RE =
   /(?:^|[\s:,[{])![A-Za-z0-9_!-]+|(?:^|[\s:,[{])[&*][A-Za-z0-9_.-]+|:\s*[>|][+-]?\s*$|^\s*\?\s+/;
 const LOCKFILE_YAML_DISALLOWED_VALUE_SCHEME_RE =
   /:\s*["']?(?:link|file|portal|exec|patch|git\+https?|git\+ssh|git|ssh|ftp):/i;
+const LOCKFILE_YAML_FLOW_HEADER_RE = /^\s{0,4}['"]?[^:'"\n]+@[^:'"\n]+['"]?\s*:\s*\{/;
+const LOCKFILE_PNPM_FLOW_VER_RE = /\{[^}]*\b(?:version|specifier)\s*:/i;
+const LOCKFILE_PNPM_SNAPSHOT_ALIAS_RE =
+  /^\s*['"]?(?!resolution['"]?\s*:)([^:'"\s]+)['"]?\s*:\s*['"]?(?:npm:)?(\/?@?[A-Za-z][A-Za-z0-9_./-]*)@[^\s'",}]+/;
 const LOCKFILE_SPLIT_KEY_RE =
   /^\s*["']?(?:resolved|resolution|tarball|url|download|source|version|specifier|link|repo|type|directory|path|editable|virtual)["']?\s*[:=]\s*$/i;
 const LOCKFILE_BARE_SCHEME_LINE_RE =
@@ -64,14 +68,30 @@ const LOCKFILE_STRUCTURAL_BLOCK_RE =
   /\blink["']?\s*[:=]\s*true\b|\brepo["']?\s*[:=]\s*[^\s,}]+|\btype["']?\s*[:=]\s*["']?(?:git|directory|file|path|editable)["']?|\b(?:directory|editable|virtual)["']?\s*[:=]\s*["']?(?!\.(?:["']|\s|,|\}|$))[^\s,}]+|\{\s*[^}]*\b(?:directory|path|editable)["']?\s*[:=]/i;
 const YARN_BUILTIN_COMPAT_PATCH_RE =
   /^(typescript|resolve|fsevents)@[^#\s]+#(?:~|optional!)?builtin<compat\/\1>(?:::[^"'\s]*)?$/i;
+const YARN_BERRY_RES_RE = /^\s*resolution\s*:\s*["']([^"']+)["']/i;
 const NPM_NODE_MODULES_OPEN_RE = /"([^"]*node_modules\/([^"]+))"\s*:\s*\{/;
-const NPM_NAME_FIELD_RE = /^\s*"name"\s*:\s*"([^"]+)"/;
+const NPM_NAME_FIELD_RE = /"name"\s*:\s*"([^"]+)"/g;
 const PNPM_PKG_HEADER_RE =
   /^\s{1,4}['"]?(\/?@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?@[^:'"\s]+)['"]?\s*:\s*$/;
 const BUN_ARRAY_OPEN_RE = /^\s*"([^"]+)"\s*:\s*\[(.*)$/;
 const BUN_FIRST_STRING_RE = /^\s*"([^"]+)"/;
 const SAFE_LOCKFILE_AT_PROTOCOLS = new Set(["npm", "workspace"]);
 const SAFE_LOCKFILE_VERSION_PROTOCOLS = new Set(["npm", "workspace"]);
+
+function hasYamlInlineComment(line: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    if (quote !== null) {
+      if (quote === '"' && ch === "\\" && i + 1 < line.length) i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#" && i > 0 && (line[i - 1] === " " || line[i - 1] === "\t")) return true;
+  }
+  return false;
+}
 
 export function hasUnclosedQuote(line: string, checkSingle: boolean): boolean {
   let quote: string | null = null;
@@ -113,6 +133,7 @@ function hasJsoncCommentOutsideStrings(line: string): boolean {
 
 export function isDisallowedJsonStructureLine(line: string): string | null {
   if (JSON_UNICODE_ESCAPE_RE.test(line)) return "Encoded escape sequence";
+  if (line.includes("\\/")) return "Escaped slash sequence";
   if (TRAILING_BACKSLASH_RE.test(line)) return "Trailing backslash line continuation";
   if (hasUnclosedQuote(line, false)) return "Unclosed JSON string across line boundary";
   if (hasJsoncCommentOutsideStrings(line)) return "JSONC comment smuggling";
@@ -286,9 +307,10 @@ export function inspectLockfileFile(
         activeContextAliasName = null;
         npmDepth = Math.max(1, countBraceDelta(raw));
       } else if (activeEntryPkg !== null) {
-        if (ev.kind === "context") {
-          const aliasMatch = NPM_NAME_FIELD_RE.exec(raw);
-          if (aliasMatch?.[1] && npmDepth === 1) activeContextAliasName = aliasMatch[1];
+        if (ev.kind === "context" && npmDepth === 1) {
+          for (const aliasMatch of raw.matchAll(NPM_NAME_FIELD_RE)) {
+            if (aliasMatch[1]) activeContextAliasName = aliasMatch[1];
+          }
         }
         npmDepth += countBraceDelta(raw);
         if (npmDepth <= 0) {
@@ -331,6 +353,22 @@ export function inspectLockfileFile(
         });
         continue;
       }
+      if (isNpmJsonLock && [...scrubbed.matchAll(/node_modules\//g)].length > 1) {
+        out.push({
+          line: ev.line,
+          reason: `Multiple node_modules entries on one line in lockfile '${file.path}' are blocked`,
+          content: raw,
+        });
+        continue;
+      }
+      if (isBunLock && [...scrubbed.matchAll(/"[^"]+"\s*:\s*\[/g)].length > 1) {
+        out.push({
+          line: ev.line,
+          reason: `Multiple bun lockfile entries on one line in '${file.path}' are blocked`,
+          content: raw,
+        });
+        continue;
+      }
     } else if (
       JSON_UNICODE_ESCAPE_RE.test(scrubbed) ||
       TRAILING_BACKSLASH_RE.test(scrubbed) ||
@@ -347,12 +385,14 @@ export function inspectLockfileFile(
     if (isYamlLock) {
       if (
         hasUnclosedQuote(scrubbed, true) ||
+        hasYamlInlineComment(scrubbed) ||
+        LOCKFILE_YAML_FLOW_HEADER_RE.test(scrubbed) ||
         LOCKFILE_YAML_SMUGGLE_RE.test(scrubbed) ||
         LOCKFILE_YAML_DISALLOWED_VALUE_SCHEME_RE.test(scrubbed)
       ) {
         out.push({
           line: ev.line,
-          reason: `Disallowed YAML construct or local/git protocol value in lockfile '${file.path}'`,
+          reason: `Disallowed YAML construct, inline comment, flow header, or local/git protocol value in lockfile '${file.path}'`,
           content: raw,
         });
         continue;
@@ -378,25 +418,51 @@ export function inspectLockfileFile(
     }
 
     if (isNpmJsonLock) {
-      const addedName = NPM_NAME_FIELD_RE.exec(scrubbed);
-      if (addedName?.[1] && addedName[1] !== activeEntryPkg) {
+      let mismatchedName: string | null = null;
+      for (const addedName of scrubbed.matchAll(NPM_NAME_FIELD_RE)) {
+        if (addedName[1] && addedName[1] !== activeEntryPkg) {
+          mismatchedName = addedName[1];
+          break;
+        }
+      }
+      if (mismatchedName !== null) {
         out.push({
           line: ev.line,
-          reason: `Lockfile entry '${activeEntryPkg ?? "<unknown>"}' sets mismatched package name '${addedName[1]}'`,
+          reason: `Lockfile entry '${activeEntryPkg ?? "<unknown>"}' sets mismatched package name '${mismatchedName}'`,
           content: raw,
         });
         continue;
       }
     }
 
-    if (isPnpmLock && LOCKFILE_PNPM_VERSION_LINE_RE.test(scrubbed)) {
-      if (!LOCKFILE_PNPM_VALID_VERSION_RE.test(scrubbed)) {
+    if (isPnpmLock) {
+      if (
+        (LOCKFILE_PNPM_VERSION_LINE_RE.test(scrubbed) &&
+          !LOCKFILE_PNPM_VALID_VERSION_RE.test(scrubbed)) ||
+        LOCKFILE_PNPM_FLOW_VER_RE.test(scrubbed) ||
+        LOCKFILE_PNPM_SNAPSHOT_ALIAS_RE.test(scrubbed)
+      ) {
         out.push({
           line: ev.line,
-          reason: `Non-canonical or package-aliased version entry in pnpm lockfile '${file.path}' is blocked`,
+          reason: `Non-canonical, flow-mapped, or package-aliased version entry in pnpm lockfile '${file.path}' is blocked`,
           content: raw,
         });
         continue;
+      }
+    }
+
+    if (isYarnLock) {
+      const berryRes = YARN_BERRY_RES_RE.exec(scrubbed);
+      if (berryRes?.[1] && /@npm:/i.test(berryRes[1])) {
+        const resPkg = stripPkgVersionSuffix(berryRes[1]);
+        if (activeEntryPkg === null || resPkg !== activeEntryPkg) {
+          out.push({
+            line: ev.line,
+            reason: `Yarn resolution package '${resPkg ?? berryRes[1]}' does not match entry '${activeEntryPkg ?? "<unknown>"}'`,
+            content: raw,
+          });
+          continue;
+        }
       }
     }
 
