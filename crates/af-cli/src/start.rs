@@ -6431,6 +6431,129 @@ fn terminal_start_request(
     }
 }
 
+fn check_capacity_locked(
+    leader: &Path,
+    common: &Path,
+    ctl_state: &crate::control::ControlState,
+    exclude_run: Option<&str>,
+) -> R<()> {
+    let eff_state =
+        crate::capacity::resolve_effective_state_root(common).map_err(|(m, _)| fail("io", m))?;
+    let pid = crate::capacity::project_id_for_common(common)
+        .map_err(|e| fail("io", format!("project id: {e}")))?;
+    let max_live_runs =
+        crate::capacity::read_project_max_live_runs(&eff_state, &pid).map_err(|m| fail("io", m))?;
+    if max_live_runs > 0 {
+        let counted = crate::board::count_capacity_runs(leader, common, ctl_state, exclude_run);
+        if counted >= max_live_runs {
+            return Err(refuse(
+                "at_capacity",
+                format!("project is at live run capacity ({counted}/{max_live_runs})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_capacity_pre_worktree_in(
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    request_id: Option<&str>,
+    origin: Option<&str>,
+    caller_in_scope: bool,
+) -> R<Option<String>> {
+    let has_ctl = request_id.is_some() || origin.is_some();
+    if !has_ctl && crate::seams::disabled("start_common_checks") {
+        return Ok(None);
+    }
+    let cap_policy = if caller_in_scope {
+        crate::control::HolderKillPolicy::Never
+    } else {
+        crate::control::HolderKillPolicy::AfterOwnerAge
+    };
+    let cap_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(common),
+        "start-capacity-check",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        cap_policy,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+    })?;
+    let ctl_state = crate::control::read(common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    let check_res = (|| -> R<Option<String>> {
+        check_hold(common, &ctl_state)?;
+        if let Some(req_id) = request_id
+            && let Some(committed) = terminal_start_request(common, &ctl_state, req_id)?
+        {
+            return Ok(Some(committed));
+        }
+        match crate::control::run_ledger_state(common, run) {
+            crate::control::LedgerState::Valid(_, _) => return Ok(Some(run.to_owned())),
+            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+            crate::control::LedgerState::Absent => {}
+        }
+        if let Some(orig) = origin {
+            pm_cancelled_origin_needs_human(common, &ctl_state, orig, None, Some(run))?;
+            if !crate::seams::disabled("origin_single_run")
+                && crate::control::has_live_run_for_origin(common, &ctl_state, orig, Some(run))
+            {
+                return Err(refuse(
+                    "conflict_state",
+                    format!("origin {orig} already has a non-terminal run"),
+                ));
+            }
+        }
+        check_capacity_locked(leader, common, &ctl_state, Some(run))?;
+        Ok(None)
+    })();
+    drop(cap_lock);
+    check_res
+}
+
+fn should_tombstone_refusal(refusal: &Refusal) -> bool {
+    refusal.rc == 2
+        && !matches!(
+            refusal.code,
+            "at_capacity" | "on_hold" | "busy" | "reuse_checkout_unverified" | "start_cancelled"
+        )
+}
+
+fn maybe_tombstone_refusal(
+    ctx: &Ctx,
+    request_id: Option<&str>,
+    pre_run: Option<&str>,
+    refusal: &Refusal,
+) -> R<()> {
+    if let Some(req_id) = request_id
+        && pre_run.is_some()
+        && should_tombstone_refusal(refusal)
+    {
+        tombstone_refused_request(ctx, req_id, refusal.code)?;
+    }
+    Ok(())
+}
+
+fn check_capacity_pre_worktree(ctx: &Ctx, plan: &Plan, caller_in_scope: bool) -> R<Option<String>> {
+    check_capacity_pre_worktree_in(
+        &ctx.leader,
+        &ctx.common,
+        &plan.run,
+        plan.request_id.as_deref(),
+        plan.origin.as_deref(),
+        caller_in_scope,
+    )
+}
+
 fn prepare_request(
     opts: &mut Options,
     ctx: &mut Ctx,
@@ -7222,22 +7345,7 @@ fn write_journaled(
         }
     }
     if has_ctl || !crate::seams::disabled("start_common_checks") {
-        let eff_state = crate::capacity::resolve_effective_state_root(common)
-            .map_err(|(m, _)| fail("io", m))?;
-        let pid =
-            crate::capacity::project_id_for_common(common).map_err(|e| io_fail("project id", e))?;
-        let max_live_runs = crate::capacity::read_project_max_live_runs(&eff_state, &pid)
-            .map_err(|m| fail("io", m))?;
-        if max_live_runs > 0 {
-            let counted =
-                crate::board::count_capacity_runs(&ctx.leader, common, &ctl_state, Some(&plan.run));
-            if counted >= max_live_runs {
-                return Err(refuse(
-                    "at_capacity",
-                    format!("project is at live run capacity ({counted}/{max_live_runs})"),
-                ));
-            }
-        }
+        check_capacity_locked(&ctx.leader, common, &ctl_state, Some(&plan.run))?;
     }
     if crate::seams::fault_fail("start.at_capacity") {
         return Err(refuse("at_capacity", "the repository is at capacity"));
@@ -7883,19 +7991,29 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         let plan = match plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated) {
             Ok(p) => p,
             Err(refusal) => {
-                if let Some(ref req_id) = opts.request_id
-                    && pre_run.is_some()
-                    && refusal.rc == 2
-                    && refusal.code != "at_capacity"
-                    && refusal.code != "on_hold"
-                    && refusal.code != "busy"
-                    && refusal.code != "reuse_checkout_unverified"
-                {
-                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
-                }
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
                 return Err(refusal);
             }
         };
+
+        match check_capacity_pre_worktree(&ctx, &plan, caller_in_scope) {
+            Ok(Some(committed_run)) => return existing_run_report(&ctx, &committed_run),
+            Ok(None) => {}
+            Err(refusal) => {
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
+                return Err(refusal);
+            }
+        }
 
         let create_lock = acquire_create_lock()?;
         {
@@ -8012,16 +8130,12 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             Ok(w) => w,
             Err(refusal) => {
                 drop(create_lock);
-                if let Some(ref req_id) = opts.request_id
-                    && pre_run.is_some()
-                    && refusal.rc == 2
-                    && refusal.code != "at_capacity"
-                    && refusal.code != "on_hold"
-                    && refusal.code != "busy"
-                    && refusal.code != "reuse_checkout_unverified"
-                {
-                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
-                }
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
                 return Err(refusal);
             }
         };
@@ -10094,5 +10208,145 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_worktree_capacity_check_refuses_at_capacity_while_worktree_lock_held() {
+        let base = std::env::temp_dir().join(format!(
+            "af-start-pre-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let state_root = base.join("state");
+        fs::create_dir_all(common.join("agent-flow/runs")).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        let pid = crate::capacity::project_id_for_common(&common).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            serde_json::json!({
+                "schema": 1,
+                "id": pid,
+                "state_root": state_root.to_string_lossy()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::capacity::write_project_max_live_runs(&state_root, &pid, 1).unwrap();
+
+        let live_run = "0192f3a4-5b6c-7001-8000-0000000000a1";
+        let next_run = "0192f3a4-5b6c-7001-8000-0000000000a2";
+        let live_dir = common.join("agent-flow/runs").join(live_run);
+        fs::create_dir_all(&live_dir).unwrap();
+        let genesis = af_core::ledger::seal_genesis(
+            live_run,
+            serde_json::json!({
+                "schema": 1,
+                "run": live_run,
+                "ts": "2026-11-24T00:00:00Z",
+                "actor": {"kind": "controller"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": crate::VERSION,
+                    "render_format": "1",
+                    "pricing_digest": "d".repeat(64),
+                    "prompt_protocol_digest": "d".repeat(64),
+                    "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+                    "enforcement": "none",
+                    "integration_base_oid": "a".repeat(40),
+                    "cost": {"coverage": "none"},
+                    "origin": "card:live-origin"
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        fs::write(live_dir.join("ledger.jsonl"), genesis).unwrap();
+
+        let _wt_lock = crate::control::TimedLock::acquire(
+            &journal::lock_path(&common),
+            "test-holder",
+            std::time::Duration::from_secs(2),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+
+        let denied = check_capacity_pre_worktree_in(&leader, &common, next_run, None, None, true);
+        let err = denied.expect_err("expected at_capacity refusal");
+        assert_eq!(err.code, "at_capacity", "{}", err.message);
+        assert_eq!(err.rc, 2);
+        assert!(!journal::exists(&common, next_run));
+
+        let origin_conflict = check_capacity_pre_worktree_in(
+            &leader,
+            &common,
+            next_run,
+            None,
+            Some("card:live-origin"),
+            true,
+        )
+        .expect_err("expected conflict_state before at_capacity");
+        assert_eq!(
+            origin_conflict.code, "conflict_state",
+            "{}",
+            origin_conflict.message
+        );
+        assert_eq!(origin_conflict.rc, 2);
+        assert!(should_tombstone_refusal(&origin_conflict));
+        assert!(!should_tombstone_refusal(&err));
+        assert!(!should_tombstone_refusal(&refuse("start_cancelled", "x")));
+        assert!(!should_tombstone_refusal(&refuse("on_hold", "x")));
+        assert!(should_tombstone_refusal(&refuse("needs_human", "x")));
+
+        let committed =
+            check_capacity_pre_worktree_in(&leader, &common, live_run, None, None, true).unwrap();
+        assert_eq!(committed.as_deref(), Some(live_run));
+
+        let req_cancelled = "0192f3a4-5b6c-7001-8000-0000000000f1";
+        let ctl_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(&common),
+            "test-cancel",
+            std::time::Duration::from_secs(2),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+        crate::control::append_under_lock(
+            &common,
+            &ctl_lock,
+            "start.cancelled",
+            serde_json::json!({
+                "request_id": req_cancelled,
+                "cause": "user",
+                "by": "human",
+            }),
+        )
+        .unwrap();
+        drop(ctl_lock);
+        let cancel_err = check_capacity_pre_worktree_in(
+            &leader,
+            &common,
+            next_run,
+            Some(req_cancelled),
+            None,
+            true,
+        )
+        .expect_err("expected start_cancelled refusal");
+        assert_eq!(cancel_err.code, "start_cancelled");
+        assert_eq!(cancel_err.rc, 2);
+
+        crate::capacity::write_project_max_live_runs(&state_root, &pid, 2).unwrap();
+        assert_eq!(
+            check_capacity_pre_worktree_in(&leader, &common, next_run, None, None, true).unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

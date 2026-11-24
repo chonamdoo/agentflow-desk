@@ -4413,8 +4413,75 @@ pub(crate) fn running_note_with_wait(
     })
 }
 
-fn owner_of(dir: &Path) -> Option<(u32, u64)> {
-    let text = crate::scope::read_small_regular_file(&dir.join("ctl").join("owner"))?;
+static NEXT_OWNER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_atomic_nofollow(dir: &Path, filename: &str, bytes: &[u8]) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fsync, open, openat, renameat, unlinkat};
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let (tmp_name, tmp_fd) = {
+        let mut attempt = 0u8;
+        loop {
+            let seq = NEXT_OWNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(".{filename}.tmp.{}.{seq}", std::process::id());
+            match openat(
+                &dir_fd,
+                &candidate,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => break (candidate, fd),
+                Err(rustix::io::Errno::EXIST) if attempt < 8 => {
+                    attempt += 1;
+                }
+                Err(errno) => return Err(io::Error::from(errno)),
+            }
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::from(tmp_fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    if let Err(errno) = renameat(&dir_fd, &tmp_name, &dir_fd, filename) {
+        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        return Err(io::Error::from(errno));
+    }
+    fsync(&dir_fd).map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn parse_owner_json(text: &str) -> Option<(u32, u64)> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    if val.get("schema").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let pid = u32::try_from(val.get("pid").and_then(Value::as_u64)?).ok()?;
+    let start = val.get("start_time").and_then(Value::as_u64)?;
+    Some((pid, start))
+}
+
+pub(crate) fn owner_of(dir: &Path) -> Option<(u32, u64)> {
+    let ctl = dir.join("ctl");
+    let json_path = ctl.join("owner.json");
+    if let Some(text) = crate::scope::read_small_regular_file(&json_path)
+        && let Some(parsed) = parse_owner_json(&text)
+    {
+        return Some(parsed);
+    }
+    let text = crate::scope::read_small_regular_file(&ctl.join("owner"))?;
     let (pid, start) = text.trim().split_once(':')?;
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
@@ -4422,8 +4489,11 @@ fn owner_of(dir: &Path) -> Option<(u32, u64)> {
 pub(crate) fn own(dir: &Path) -> io::Result<()> {
     let me = std::process::id();
     let start = af_sandbox::supervise::start_time_of(me).unwrap_or(0);
-    fs::create_dir_all(dir.join("ctl"))?;
-    fs::write(dir.join("ctl").join("owner"), format!("{me}:{start}"))
+    let ctl = dir.join("ctl");
+    fs::create_dir_all(&ctl)?;
+    let json_body = format!("{{\"schema\":1,\"pid\":{me},\"start_time\":{start}}}\n");
+    write_atomic_nofollow(&ctl, "owner.json", json_body.as_bytes())?;
+    write_atomic_nofollow(&ctl, "owner", format!("{me}:{start}").as_bytes())
 }
 
 /// Directories of processes that are no longer running (or every directory
@@ -9055,6 +9125,107 @@ mod probe_closure_guard_tests {
         let blocked = probe(&cx, &sha, &stacks).unwrap();
         assert!(!blocked.bundle_ok);
         assert!(blocked.appended.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn own_writes_atomic_owner_json_with_zero_partial_reads_under_concurrent_readers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "af-verify-own-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let job_dir = base.join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        own(&job_dir).unwrap();
+
+        let expected_pid = std::process::id();
+        let expected_start = af_sandbox::supervise::start_time_of(expected_pid).unwrap_or(0);
+        assert_eq!(owner_of(&job_dir), Some((expected_pid, expected_start)));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let bad_reads = Arc::new(AtomicUsize::new(0));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let dir = job_dir.clone();
+            let stop_flag = Arc::clone(&stop);
+            let reads = Arc::clone(&read_count);
+            let bad = Arc::clone(&bad_reads);
+            readers.push(std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    if owner_of(&dir) != Some((expected_pid, expected_start)) {
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let json_path = dir.join("ctl").join("owner.json");
+                    match fs::read_to_string(&json_path) {
+                        Ok(raw) => {
+                            let parsed = serde_json::from_str::<Value>(&raw).ok();
+                            let ok = parsed.as_ref().is_some_and(|v| {
+                                v.get("schema").and_then(Value::as_u64) == Some(1)
+                                    && v.get("pid").and_then(Value::as_u64)
+                                        == Some(u64::from(expected_pid))
+                                    && v.get("start_time").and_then(Value::as_u64)
+                                        == Some(expected_start)
+                            });
+                            if !ok {
+                                bad.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            bad.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for _ in 0..200 {
+            own(&job_dir).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+
+        assert!(read_count.load(Ordering::Relaxed) > 0);
+        assert_eq!(bad_reads.load(Ordering::Relaxed), 0);
+
+        let leftovers: Vec<String> = fs::read_dir(job_dir.join("ctl"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".tmp.").then_some(n)
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        fs::write(job_dir.join("ctl/owner.json"), "{truncated").unwrap();
+        assert_eq!(owner_of(&job_dir), Some((expected_pid, expected_start)));
+
+        fs::remove_file(job_dir.join("ctl/owner")).unwrap();
+        assert_eq!(owner_of(&job_dir), None);
+
+        #[cfg(unix)]
+        {
+            let target_dir = base.join("outside");
+            fs::create_dir_all(&target_dir).unwrap();
+            let sym_job = base.join("sym-job");
+            fs::create_dir_all(&sym_job).unwrap();
+            std::os::unix::fs::symlink(&target_dir, sym_job.join("ctl")).unwrap();
+            assert!(own(&sym_job).is_err());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
