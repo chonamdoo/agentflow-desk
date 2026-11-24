@@ -409,11 +409,7 @@ impl Set {
     }
 }
 
-/// `leader/rel` read through directory fds without following any symlink
-/// (every component `O_NOFOLLOW`, PR 16 review): `Ok(None)` only when it
-/// is absent; a symlinked component, a non-regular file, `..`, an absolute
-/// path or an I/O error is `Err` — never treated as absent.
-pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+fn validated_rel_path(rel: &str) -> Result<&Path, String> {
     let rel_path = Path::new(rel);
     if rel.is_empty()
         || !rel_path
@@ -422,8 +418,30 @@ pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     {
         return Err(format!("{rel}: not a plain checkout-relative path"));
     }
+    Ok(rel_path)
+}
+
+/// `leader/rel` read through directory fds without following any symlink
+/// (every component `O_NOFOLLOW`, PR 16 review): `Ok(None)` only when it
+/// is absent; a symlinked component, a non-regular file, `..`, an absolute
+/// path or an I/O error is `Err` — never treated as absent.
+pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let rel_path = validated_rel_path(rel)?;
     let root = af_install::fsutil::Root::open(leader).map_err(|e| format!("{rel}: {e}"))?;
     root.read(rel_path).map_err(|e| format!("{rel}: {e}"))
+}
+
+/// Like [`read_under`], failing fast without reading past `max_bytes + 1`
+/// bytes when the target file exceeds `max_bytes`.
+pub fn read_under_capped(
+    leader: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let rel_path = validated_rel_path(rel)?;
+    let root = af_install::fsutil::Root::open(leader).map_err(|e| format!("{rel}: {e}"))?;
+    root.read_capped(rel_path, max_bytes)
+        .map_err(|e| format!("{rel}: {e}"))
 }
 
 /// A skill directory's render inputs: `(SKILL.md, requires_skills, inject

@@ -693,4 +693,40 @@ fn import_from_host_refuses_symlinks_disallowed_files_and_conflicts() {
         fs::read_to_string(dest.join("SKILL.md")).unwrap(),
         "---\nname: existing-skill\ndescription: mine\n---\n# Mine\n"
     );
+
+    let empty_host = f.home.join(".agents/skills/empty-dest-skill");
+    fs::create_dir_all(empty_host.join("references")).unwrap();
+    fs::write(
+        empty_host.join("SKILL.md"),
+        "---\nname: empty-dest-skill\ndescription: ok\n---\n# Empty Dest\n",
+    )
+    .unwrap();
+    fs::write(empty_host.join("references/note.md"), "note\n").unwrap();
+    fs::create_dir_all(f.repo.join(".agent-flow/local-skills/empty-dest-skill")).unwrap();
+    expect_status(
+        &f.af(
+            &f.repo,
+            &["skill", "import", "--from-host", "empty-dest-skill"],
+        ),
+        0,
+    );
+    assert_eq!(
+        fs::read_to_string(
+            f.repo
+                .join(".agent-flow/local-skills/empty-dest-skill/references/note.md")
+        )
+        .unwrap(),
+        "note\n"
+    );
+
+    let local_entries: Vec<String> = fs::read_dir(f.repo.join(".agent-flow/local-skills"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        local_entries
+            .iter()
+            .all(|n| !af_install::fsutil::is_staging_name(n)),
+        "leftover staging dirs: {local_entries:?}"
+    );
 }
