@@ -66,6 +66,7 @@ export interface StartServerOptions {
   onShutdownStart?: () => void;
   /** Called when a client requests shutdown via the API (the CLI exits the process). */
   onShutdownRequest?: (exitCode: number) => void;
+  shutdownTimeoutMs?: number;
   /** Secret storage: the OS keychain by default; `"memory"` for tests. */
   secrets?: SecretStore | "memory";
   /** Utility-model jobs (§7.4); one-shots through the runner's providers by default. */

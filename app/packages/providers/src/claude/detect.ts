@@ -20,6 +20,61 @@ export type ClaudeDetectOptions = DetectExeOptions;
  * `CLAUDE_MIN_VERSION` only when there is no newer one), then `claude auth status` (§14).
  * Never throws.
  */
+const TRANSIENT_AUTH_PROBE_RE =
+  /keychain|security framework|errsec|user interaction is not allowed|timed out|econnrefused|enotfound|etimedout|eai_again|socket hang up/i;
+const SENSITIVE_AUTH_TOKEN_RE =
+  /(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~+/=-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi;
+
+function summarizeProbeStderr(stderr: string): string | undefined {
+  const firstLine = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return undefined;
+  return firstLine.replace(SENSITIVE_AUTH_TOKEN_RE, "[redacted]").slice(0, 160);
+}
+
+function parseJsonCandidates(text: string): Record<string, unknown> | null {
+  let cursor = text.indexOf("{");
+  while (cursor >= 0) {
+    const tail = text.slice(cursor);
+    try {
+      const parsed = JSON.parse(tail);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {}
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = cursor; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(text.slice(cursor, i + 1));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>;
+            }
+          } catch {}
+          break;
+        }
+      }
+    }
+    cursor = text.indexOf("{", cursor + 1);
+  }
+  return null;
+}
+
 export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<ProviderStatus> {
   const checkedAt = new Date().toISOString();
   const status: ProviderStatus = {
@@ -74,7 +129,13 @@ export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<Prov
     return { ...status, installed: true, version, executablePath, ...broken, issues };
   }
   const authRun = await runCommand(exe, ["auth", "status"], { timeoutMs });
-  const auth = parseClaudeAuthStatus(authRun.stdout);
+  const parsedAuth = parseClaudeAuthStatus(authRun.stdout, authRun.stderr);
+  const stderrSummary = summarizeProbeStderr(authRun.stderr);
+  const transientAuthFailure =
+    parsedAuth.loggedIn === false &&
+    authRun.code !== 0 &&
+    Boolean(stderrSummary && TRANSIENT_AUTH_PROBE_RE.test(stderrSummary));
+  const auth = transientAuthFailure ? { ...parsedAuth, loggedIn: null } : parsedAuth;
   if (auth.loggedIn === false) {
     issues.push({
       code: "not_logged_in",
@@ -82,7 +143,9 @@ export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<Prov
       fix: { kind: "login", command: "claude auth login" },
     });
   } else if (auth.loggedIn === null) {
-    const why = authRun.error?.message ?? (authRun.timedOut ? "timed out" : `exit ${authRun.code}`);
+    const baseWhy =
+      authRun.error?.message ?? (authRun.timedOut ? "timed out" : `exit ${authRun.code}`);
+    const why = stderrSummary ? `${baseWhy}: ${stderrSummary}` : baseWhy;
     issues.push({
       code: "detect_failed",
       message: `Could not read \`claude auth status\` (${why}).`,
@@ -112,21 +175,17 @@ export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<Prov
 /** Parse `claude auth status` JSON (`loggedIn`, `authMethod`, `email`, `loginExpiresAt`). */
 export function parseClaudeAuthStatus(
   stdout: string,
+  stderr = "",
 ): Pick<ProviderStatus, "loggedIn" | "authMethod" | "account" | "loginExpiresAt"> {
   const unknown = { loggedIn: null, authMethod: null, account: null, loginExpiresAt: null };
-  const start = stdout.indexOf("{");
-  if (start < 0) return unknown;
-  try {
-    const json = JSON.parse(stdout.slice(start)) as Record<string, unknown>;
-    const expires = typeof json.loginExpiresAt === "string" ? json.loginExpiresAt : null;
-    return {
-      loggedIn: typeof json.loggedIn === "boolean" ? json.loggedIn : null,
-      authMethod: typeof json.authMethod === "string" ? json.authMethod : null,
-      account: typeof json.email === "string" ? json.email : null,
-      loginExpiresAt:
-        expires && !Number.isNaN(Date.parse(expires)) ? new Date(expires).toISOString() : null,
-    };
-  } catch {
-    return unknown;
-  }
+  const json = parseJsonCandidates(stdout) ?? (stderr ? parseJsonCandidates(stderr) : null);
+  if (!json) return unknown;
+  const expires = typeof json.loginExpiresAt === "string" ? json.loginExpiresAt : null;
+  return {
+    loggedIn: typeof json.loggedIn === "boolean" ? json.loggedIn : null,
+    authMethod: typeof json.authMethod === "string" ? json.authMethod : null,
+    account: typeof json.email === "string" ? json.email : null,
+    loginExpiresAt:
+      expires && !Number.isNaN(Date.parse(expires)) ? new Date(expires).toISOString() : null,
+  };
 }

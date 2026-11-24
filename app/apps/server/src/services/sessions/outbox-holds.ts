@@ -1,3 +1,4 @@
+import type { QueueSender } from "@codeden/contracts";
 import { runnerErrorCode } from "../runner-port";
 
 /** Runner failures worth retrying: the runner is away or slow, not refusing the message. */
@@ -28,43 +29,73 @@ export function isTurnRunningError(error: unknown): boolean {
  * after `retryMs` when the failure was transient, when the runner is ready again
  * (`releaseAll`), or once any message reaches the session (`release`).
  */
+type HoldKey = QueueSender | "*";
+
 export class OutboxHolds {
-  private readonly held = new Map<string, NodeJS.Timeout | undefined>();
+  private readonly held = new Map<string, Map<HoldKey, NodeJS.Timeout | undefined>>();
 
   constructor(
     private readonly opts: {
       /** Wait before retrying a transient failure (default 30 s). */
       retryMs?: number;
       /** Retry delivery for a session whose hold ran out. */
-      onRetry: (sessionId: string) => void;
+      onRetry: (sessionId: string, sender?: QueueSender) => void;
     },
   ) {}
 
-  isHeld(sessionId: string): boolean {
-    return this.held.has(sessionId);
+  isHeld(sessionId: string, sender?: QueueSender): boolean {
+    const senders = this.held.get(sessionId);
+    if (!senders || senders.size === 0) return false;
+    if (sender === undefined) return true;
+    return senders.has("*") || senders.has(sender);
   }
 
   /** Pause delivery; `retry` resumes it on its own after the retry delay. */
-  hold(sessionId: string, retry: boolean): void {
-    this.release(sessionId);
+  hold(sessionId: string, retry: boolean, sender?: QueueSender): void {
+    const key: HoldKey = sender ?? "*";
+    this.releaseKey(sessionId, key);
+    let senders = this.held.get(sessionId);
+    if (!senders) {
+      senders = new Map();
+      this.held.set(sessionId, senders);
+    }
     const timer = retry
       ? setTimeout(() => {
-          this.held.delete(sessionId);
-          this.opts.onRetry(sessionId);
+          const current = this.held.get(sessionId);
+          current?.delete(key);
+          if (current && current.size === 0) this.held.delete(sessionId);
+          this.opts.onRetry(sessionId, sender);
         }, this.opts.retryMs ?? 30_000)
       : undefined;
     timer?.unref?.();
-    this.held.set(sessionId, timer);
+    senders.set(key, timer);
   }
 
-  release(sessionId: string): void {
-    const timer = this.held.get(sessionId);
-    if (timer) clearTimeout(timer);
+  release(sessionId: string, sender?: QueueSender): void {
+    if (sender !== undefined) {
+      this.releaseKey(sessionId, sender);
+      this.releaseKey(sessionId, "*");
+      return;
+    }
+    const senders = this.held.get(sessionId);
+    if (!senders) return;
+    for (const timer of senders.values()) {
+      if (timer) clearTimeout(timer);
+    }
     this.held.delete(sessionId);
   }
 
   /** Release every hold, or only those of the sessions `which` picks. */
   releaseAll(which?: (sessionId: string) => boolean): void {
     for (const id of [...this.held.keys()]) if (!which || which(id)) this.release(id);
+  }
+
+  private releaseKey(sessionId: string, key: HoldKey): void {
+    const senders = this.held.get(sessionId);
+    if (!senders) return;
+    const timer = senders.get(key);
+    if (timer) clearTimeout(timer);
+    senders.delete(key);
+    if (senders.size === 0) this.held.delete(sessionId);
   }
 }

@@ -102,11 +102,13 @@ export function executableOptions(
  */
 export function claudeEnv(
   extra: Record<string, string> | undefined,
+  opts?: { resume?: boolean },
 ): Record<string, string | undefined> {
   return {
     ...agentEnv(extra),
     CLAUDE_AGENT_SDK_CLIENT_APP: `codeden/${CODEDEN_VERSION}`,
     CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+    ...(opts?.resume ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "0" } : {}),
   };
 }
 
@@ -184,7 +186,7 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
       preset: "claude_code",
       ...(session.systemPrompt ? { append: session.systemPrompt } : {}),
     },
-    env: claudeEnv(session.env),
+    env: claudeEnv(session.env, { resume: Boolean(input.resume) }),
     ...(input.workerLaunch || pinnedPath || process.env.AFDESK_TEST === "1" || input.onSpawn
       ? {
           spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
