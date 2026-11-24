@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { git, gitText } from "../git/exec";
+import { currentBranch } from "../git/ops";
 import { isInside } from "../util/paths";
 import {
   clearPendingPrune,
@@ -10,6 +11,7 @@ import {
   recordPendingPrune,
   retryPendingPrunes,
 } from "./pending-prunes";
+import { withCommonDirLock } from "./repo-lock";
 import { discardFolder, isManagedWorktreePath } from "./trash";
 
 /**
@@ -124,6 +126,7 @@ export interface PruneWorktreesOptions {
   targetPath?: string;
   log?: (message: string) => void;
   runPrune?: (repo: string) => Promise<unknown>;
+  skipLock?: boolean;
 }
 
 /** Drop git's records of worktrees whose folders are gone. */
@@ -132,9 +135,11 @@ export async function pruneWorktrees(
   opts: PruneWorktreesOptions = {},
 ): Promise<boolean> {
   const runPrune = opts.runPrune ?? ((dir: string) => git(dir, ["worktree", "prune"]));
+  const execute = () =>
+    opts.skipLock ? runPrune(repo) : withCommonDirLock(repo, "worktree", () => runPrune(repo));
   const genBefore = opts.home ? pendingPruneGeneration(opts.home, repo) : undefined;
   try {
-    await runPrune(repo);
+    await execute();
   } catch (error) {
     opts.log?.(
       `worktree prune deferred for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
@@ -192,6 +197,7 @@ export async function removeWorkspace(
   const path = resolve(cmd.path);
   const info = await assertRemovable(cmd, home);
   const registered = info.state === "registered";
+  const wasDetached = registered && (await currentBranch(path)) === null;
   const discardedChanges = registered && cmd.force === true && (await isDirty(path));
   try {
     if (registered && info.locked) {
@@ -208,7 +214,7 @@ export async function removeWorkspace(
       );
     });
   }
-  if (cmd.deleteBranch) {
+  if (cmd.deleteBranch && !wasDetached) {
     await git(cmd.repoPath, ["branch", "-D", cmd.deleteBranch]).catch(() => undefined);
   }
   return { removed: true, ...(discardedChanges ? { discardedChanges } : {}) };

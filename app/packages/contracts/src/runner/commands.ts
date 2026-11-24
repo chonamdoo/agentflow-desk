@@ -450,7 +450,7 @@ export const RunnerCommandResults = {
     created: z.boolean(),
     detachedSha: z
       .string()
-      .regex(/^[0-9a-f]{40,64}$/)
+      .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
       .optional(),
     /** Parsed `.codeden/project.json`, when present and valid. */
     config: ProjectConfigFile.nullable().optional(),

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { git } from "../git/exec";
+import { withCommonDirLock } from "./repo-lock";
 
 const MAX_PENDING_PRUNES = 256;
 const homeLocks = new Map<string, Promise<void>>();
@@ -139,7 +140,9 @@ export async function retryPendingPrunes(
   const skipped = new Set((opts.skip ?? []).map((repo) => resolve(repo)));
   const pruned: string[] = [];
   const removable = new Map<string, number>();
-  const runPrune = opts.runPrune ?? ((repo: string) => git(repo, ["worktree", "prune"]));
+  const runPrune =
+    opts.runPrune ??
+    ((repo: string) => withCommonDirLock(repo, "worktree", () => git(repo, ["worktree", "prune"])));
 
   for (const repo of snapshot) {
     if (skipped.has(repo)) continue;
