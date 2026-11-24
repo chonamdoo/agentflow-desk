@@ -1,23 +1,35 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const DEFAULT_MAX_INLINE_DATA_URI_BYTES = 4_096;
+export const DEFAULT_MAX_INLINE_DATA_URI_CHARS = 4_096;
+export const DEFAULT_MAX_INLINE_DATA_URI_BYTES = DEFAULT_MAX_INLINE_DATA_URI_CHARS;
 export const MAX_SCAN_FILE_BYTES = 8 * 1024 * 1024;
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", "__tests__"]);
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[A-Za-z0-9]+$|\.d\.mts$|\.d\.cts$|\.d\.ts$/;
 const DATA_MEDIA_BASE64_RE =
   /data:(?:image|video)\/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._+-]+)*;base64,/i;
-const GLOBAL_LISTENER_TARGETS = new Set(["window", "document", "globalThis"]);
+const GLOBAL_LISTENER_TARGETS = new Set([
+  "window",
+  "document",
+  "document.body",
+  "document.documentElement",
+  "globalThis",
+  "self",
+]);
 const OBSERVER_CONSTRUCTORS = new Set([
   "ResizeObserver",
   "MutationObserver",
   "IntersectionObserver",
 ]);
 const TIME_POLL_CALLS = new Set(["Date.now", "performance.now"]);
+const DISPOSER_NAME_RE =
+  /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop|close|disconnect|abort|cancel|clear|remove|off)/;
+const CUSTOM_DISPOSER_HELPER_RE =
+  /^(?:dispose|destroy|cleanup|cleanUp|teardown|tearDown|unsubscribe|unsub|stop)[A-Z0-9_]*$/;
 const AST_SKIP_KEYS = new Set(["start", "end", "loc", "type", "raw"]);
 const TS_TYPE_ONLY_NODES = new Set([
   "TSTypeAnnotation",
@@ -26,7 +38,6 @@ const TS_TYPE_ONLY_NODES = new Set([
   "TSInterfaceDeclaration",
   "TSTypeAliasDeclaration",
   "TSDeclareFunction",
-  "TSModuleDeclaration",
 ]);
 
 let cachedParseSync = null;
@@ -44,19 +55,20 @@ function getAstParseSync() {
   return cachedParseSync;
 }
 
-function parserFilenameFor(relPosix) {
-  const ext = extname(relPosix).toLowerCase();
-  if (ext === ".tsx" || ext === ".jsx" || ext === ".ts" || ext === ".js") return relPosix;
-  if (ext === ".mts" || ext === ".cts") return `${relPosix}.ts`;
-  return `${relPosix}.js`;
-}
-
 function parseSourceAst(source, relPosix) {
-  const result = getAstParseSync()(parserFilenameFor(relPosix), source);
+  const ext = extname(relPosix).toLowerCase();
+  const filename =
+    ext === ".tsx" || ext === ".jsx" || ext === ".ts" || ext === ".js"
+      ? relPosix
+      : ext === ".mts" || ext === ".cts"
+        ? `${relPosix}.ts`
+        : `${relPosix}.js`;
+  const result = getAstParseSync()(filename, source);
   if (Array.isArray(result.errors) && result.errors.length > 0) {
     const first = result.errors[0];
-    const msg = typeof first?.message === "string" ? first.message : "AST parse error";
-    throw new Error(`${relPosix}: ${msg}`);
+    throw new Error(
+      `${relPosix}: ${typeof first?.message === "string" ? first.message : "AST parse error"}`,
+    );
   }
   return result.program;
 }
@@ -67,6 +79,14 @@ function cmp(a, b) {
 
 function toPosix(p) {
   return p.replace(/\\/g, "/");
+}
+
+function safeRealpath(p) {
+  try {
+    return realpathSync.native(resolve(p));
+  } catch {
+    return null;
+  }
 }
 
 function hasControlChars(value) {
@@ -80,9 +100,7 @@ function hasControlChars(value) {
 function buildLineStarts(source) {
   const starts = [0];
   for (let i = 0; i < source.length; i += 1) {
-    if (source.charCodeAt(i) === 10) {
-      starts.push(i + 1);
-    }
+    if (source.charCodeAt(i) === 10) starts.push(i + 1);
   }
   return starts;
 }
@@ -96,24 +114,19 @@ function offsetToLocation(lineStarts, offset) {
     if ((lineStarts[mid] ?? 0) <= safeOffset) lo = mid;
     else hi = mid - 1;
   }
-  return {
-    line: lo + 1,
-    column: safeOffset - (lineStarts[lo] ?? 0) + 1,
-  };
+  return { line: lo + 1, column: safeOffset - (lineStarts[lo] ?? 0) + 1 };
 }
 
 function matchSegment(pattern, value) {
-  const pLen = pattern.length;
-  const vLen = value.length;
   let pi = 0;
   let vi = 0;
   let starPi = -1;
   let starVi = 0;
-  while (vi < vLen) {
-    if (pi < pLen && (pattern[pi] === "?" || pattern[pi] === value[vi])) {
+  while (vi < value.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === value[vi])) {
       pi += 1;
       vi += 1;
-    } else if (pi < pLen && pattern[pi] === "*") {
+    } else if (pi < pattern.length && pattern[pi] === "*") {
       starPi = pi;
       starVi = vi;
       pi += 1;
@@ -125,8 +138,8 @@ function matchSegment(pattern, value) {
       return false;
     }
   }
-  while (pi < pLen && pattern[pi] === "*") pi += 1;
-  return pi === pLen;
+  while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+  return pi === pattern.length;
 }
 
 export function matchGlob(rawPattern, rawTarget) {
@@ -134,8 +147,8 @@ export function matchGlob(rawPattern, rawTarget) {
   const pattern = toPosix(rawPattern.trim()).replace(/^\.\//, "");
   const target = toPosix(rawTarget.trim()).replace(/^\.\//, "");
   if (pattern.length === 0 || target.length === 0) return false;
-  const pSegs = pattern.split("/").filter((s) => s.length > 0);
-  const tSegs = target.split("/").filter((s) => s.length > 0);
+  const pSegs = pattern.split("/").filter(Boolean);
+  const tSegs = target.split("/").filter(Boolean);
   const pLen = pSegs.length;
   const tLen = tSegs.length;
   const memo = new Int8Array((pLen + 1) * (tLen + 1));
@@ -144,13 +157,9 @@ export function matchGlob(rawPattern, rawTarget) {
     const idx = pi * (tLen + 1) + ti;
     if (memo[idx] !== 0) return memo[idx] === 1;
     let res = false;
-    if (pi === pLen) {
-      res = ti === tLen;
-    } else if (pSegs[pi] === "**") {
-      res = dp(pi + 1, ti) || (ti < tLen && dp(pi, ti + 1));
-    } else if (ti < tLen && matchSegment(pSegs[pi], tSegs[ti])) {
-      res = dp(pi + 1, ti + 1);
-    }
+    if (pi === pLen) res = ti === tLen;
+    else if (pSegs[pi] === "**") res = dp(pi + 1, ti) || (ti < tLen && dp(pi, ti + 1));
+    else if (ti < tLen && matchSegment(pSegs[pi], tSegs[ti])) res = dp(pi + 1, ti + 1);
     memo[idx] = res ? 1 : -1;
     return res;
   }
@@ -160,15 +169,10 @@ export function matchGlob(rawPattern, rawTarget) {
 
 function matchesAnyForbidGlob(relPath, globs) {
   if (!globs || globs.length === 0) return false;
-  const webRelative = relPath.startsWith("apps/web/src/")
+  const webRel = relPath.startsWith("apps/web/src/")
     ? relPath.slice("apps/web/src/".length)
     : relPath;
-  for (const glob of globs) {
-    if (matchGlob(glob, relPath) || matchGlob(glob, webRelative)) {
-      return true;
-    }
-  }
-  return false;
+  return globs.some((g) => matchGlob(g, relPath) || matchGlob(g, webRel));
 }
 
 function unwrapExpr(node) {
@@ -236,8 +240,8 @@ function getCalleeMethodName(callee) {
 function walkAst(node, onEnter, options = {}) {
   if (!node || typeof node !== "object") return;
   if (TS_TYPE_ONLY_NODES.has(node.type)) return;
-  const control = onEnter(node);
-  if (control === false) return;
+  if (node.type === "TSModuleDeclaration" && node.declare === true) return;
+  if (onEnter(node) === false) return;
   for (const key of Object.keys(node)) {
     if (AST_SKIP_KEYS.has(key)) continue;
     const child = node[key];
@@ -266,9 +270,7 @@ function collectReactImportBindings(program) {
     useState: new Set(["useState"]),
   };
   for (const stmt of program.body ?? []) {
-    if (stmt.type !== "ImportDeclaration") continue;
-    const src = stmt.source?.value;
-    if (src !== "react") continue;
+    if (stmt.type !== "ImportDeclaration" || stmt.source?.value !== "react") continue;
     for (const spec of stmt.specifiers ?? []) {
       if (spec.type === "ImportDefaultSpecifier" || spec.type === "ImportNamespaceSpecifier") {
         if (spec.local?.name) reactNamespaces.add(spec.local.name);
@@ -306,65 +308,6 @@ function resolveReactHookKind(callee, bindings) {
   return null;
 }
 
-function hasObjectBooleanProp(argNode, propName) {
-  const expr = unwrapExpr(argNode);
-  if (expr?.type !== "ObjectExpression") return false;
-  for (const prop of expr.properties ?? []) {
-    if (prop.type !== "Property") continue;
-    const key = getPropertyName(prop.key);
-    if (key === propName) {
-      const val = unwrapExpr(prop.value);
-      if (val?.type === "Literal" && val.value === true) return true;
-    }
-  }
-  return false;
-}
-
-function hasObjectProp(argNode, propName) {
-  const expr = unwrapExpr(argNode);
-  if (expr?.type !== "ObjectExpression") return false;
-  for (const prop of expr.properties ?? []) {
-    if (prop.type !== "Property") continue;
-    if (getPropertyName(prop.key) === propName) return true;
-  }
-  return false;
-}
-
-function classifyEffectResource(node) {
-  if (node.type === "CallExpression") {
-    const chain = getMemberChain(node.callee);
-    if (
-      chain === "setInterval" ||
-      chain === "window.setInterval" ||
-      chain === "globalThis.setInterval"
-    ) {
-      return { resource: "setInterval", expectedCleanups: ["clearInterval"], node };
-    }
-    const method = getCalleeMethodName(node.callee);
-    if (method === "addEventListener" && node.callee.type === "MemberExpression") {
-      const optsArg = node.arguments?.[2];
-      if (hasObjectBooleanProp(optsArg, "once")) return null;
-      return {
-        resource: "addEventListener",
-        expectedCleanups: ["removeEventListener", "abort"],
-        hasSignal: hasObjectProp(optsArg, "signal"),
-        node,
-      };
-    }
-  }
-  if (node.type === "NewExpression") {
-    const chain = getMemberChain(node.callee);
-    const ctorName = chain?.split(".").pop() ?? "";
-    if (OBSERVER_CONSTRUCTORS.has(ctorName)) {
-      return { resource: `new ${ctorName}`, expectedCleanups: ["disconnect", "unobserve"], node };
-    }
-    if (ctorName === "WebSocket") {
-      return { resource: "new WebSocket", expectedCleanups: ["close"], node };
-    }
-  }
-  return null;
-}
-
 function unwrapComponentFunction(node) {
   const expr = unwrapExpr(node);
   if (!expr) return null;
@@ -378,9 +321,245 @@ function unwrapComponentFunction(node) {
   return null;
 }
 
-function collectCleanupSignals(expr) {
+function containsJsx(body) {
+  let found = false;
+  walkAst(body, (child) => {
+    if (child.type === "JSXElement" || child.type === "JSXFragment") {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+
+function collectComponentsAndHooks(program) {
+  const results = [];
+  const seenFns = new Set();
+  const register = (fnNode, assignedName, allowAnonymousJsx) => {
+    if (!fnNode || seenFns.has(fnNode)) return;
+    const name = fnNode.id?.name ?? assignedName ?? "";
+    const isHook = /^use[A-Z]/.test(name);
+    const hasJsx = containsJsx(fnNode.body);
+    const isComponent = (/^[A-Z]/.test(name) && hasJsx) || (allowAnonymousJsx && hasJsx);
+    if (!isHook && !isComponent) return;
+    seenFns.add(fnNode);
+    results.push({ fnNode, name, isHook, isComponent });
+  };
+
+  walkAst(program, (node) => {
+    if (node.type === "FunctionDeclaration") {
+      register(node, node.id?.name, false);
+    } else if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+      const compFn = unwrapComponentFunction(node.init);
+      if (compFn) register(compFn, node.id.name, false);
+    } else if (node.type === "ExportDefaultDeclaration") {
+      const compFn = unwrapComponentFunction(node.declaration);
+      if (compFn) register(compFn, compFn.id?.name ?? "DefaultExport", true);
+    }
+  });
+  return results;
+}
+
+function getObjectPropExpr(argNode, propName) {
+  const expr = unwrapExpr(argNode);
+  if (expr?.type !== "ObjectExpression") return null;
+  for (const prop of expr.properties ?? []) {
+    if (prop.type !== "Property") continue;
+    if (getPropertyName(prop.key) === propName) return unwrapExpr(prop.value);
+  }
+  return null;
+}
+
+function hasObjectBooleanTrue(argNode, propName) {
+  const val = getObjectPropExpr(argNode, propName);
+  return val?.type === "Literal" && val.value === true;
+}
+
+function extractAssignedVarName(node, parentMap) {
+  const parent = parentMap.get(node);
+  if (!parent) return null;
+  if (parent.type === "VariableDeclarator" && parent.id?.type === "Identifier") {
+    return parent.id.name;
+  }
+  if (parent.type === "AssignmentExpression" && parent.left?.type === "Identifier") {
+    return parent.left.name;
+  }
+  return null;
+}
+
+function buildEffectContext(effectBody) {
+  const localFunctions = new Map();
+  const localVarInits = new Map();
+  const localAbortControllers = new Set();
+  const localWebSockets = new Set();
+  const parentMap = new WeakMap();
+
+  const indexParents = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (TS_TYPE_ONLY_NODES.has(node.type)) return;
+    for (const key of Object.keys(node)) {
+      if (AST_SKIP_KEYS.has(key)) continue;
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (item && typeof item === "object" && typeof item.type === "string") {
+            parentMap.set(item, node);
+            indexParents(item);
+          }
+        }
+      } else if (child && typeof child === "object" && typeof child.type === "string") {
+        parentMap.set(child, node);
+        indexParents(child);
+      }
+    }
+  };
+  indexParents(effectBody);
+
+  walkAst(
+    effectBody,
+    (node) => {
+      if (node.type === "FunctionDeclaration" && node.id?.name) {
+        localFunctions.set(node.id.name, node);
+      } else if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+        const init = unwrapExpr(node.init);
+        if (init) {
+          localVarInits.set(node.id.name, init);
+          if (isFunctionNode(init)) localFunctions.set(node.id.name, init);
+          if (init.type === "NewExpression") {
+            const ctor = getMemberChain(init.callee)?.split(".").pop();
+            if (ctor === "AbortController") localAbortControllers.add(node.id.name);
+            if (ctor === "WebSocket") localWebSockets.add(node.id.name);
+          }
+        }
+      } else if (node.type === "AssignmentExpression" && node.left?.type === "Identifier") {
+        const right = unwrapExpr(node.right);
+        if (right?.type === "NewExpression") {
+          const ctor = getMemberChain(right.callee)?.split(".").pop();
+          if (ctor === "AbortController") localAbortControllers.add(node.left.name);
+          if (ctor === "WebSocket") localWebSockets.add(node.left.name);
+        }
+      }
+      return true;
+    },
+    { stopAtFunctions: false },
+  );
+
+  return { localFunctions, localVarInits, localAbortControllers, localWebSockets, parentMap };
+}
+
+function classifyEffectResource(node, ctx) {
+  if (node.type === "CallExpression") {
+    const chain = getMemberChain(node.callee);
+    if (
+      chain === "setInterval" ||
+      chain === "window.setInterval" ||
+      chain === "globalThis.setInterval"
+    ) {
+      return {
+        resource: "setInterval",
+        expectedCleanups: ["clearInterval"],
+        varName: extractAssignedVarName(node, ctx.parentMap),
+        node,
+      };
+    }
+    const method = getCalleeMethodName(node.callee);
+    if (method === "addEventListener" && node.callee.type === "MemberExpression") {
+      const optsArg = node.arguments?.[2];
+      if (hasObjectBooleanTrue(optsArg, "once")) return null;
+      const signalExpr = getObjectPropExpr(optsArg, "signal");
+      let externalSignal = false;
+      let abortCtrlVar = null;
+      if (signalExpr) {
+        const sigChain = getMemberChain(signalExpr);
+        const owner = sigChain?.split(".")[0] ?? "";
+        if (ctx.localAbortControllers.has(owner)) {
+          abortCtrlVar = owner;
+        } else {
+          externalSignal = true;
+        }
+      }
+      if (externalSignal) return null;
+      const targetName = getMemberChain(node.callee.object);
+      const isLocalWs = Boolean(targetName && ctx.localWebSockets.has(targetName));
+      return {
+        resource: "addEventListener",
+        expectedCleanups: isLocalWs
+          ? ["removeEventListener", "abort", "close"]
+          : ["removeEventListener", "abort"],
+        varName: abortCtrlVar ?? targetName,
+        node,
+      };
+    }
+  }
+  if (node.type === "NewExpression") {
+    const ctorName = getMemberChain(node.callee)?.split(".").pop() ?? "";
+    if (OBSERVER_CONSTRUCTORS.has(ctorName)) {
+      return {
+        resource: `new ${ctorName}`,
+        expectedCleanups: ["disconnect", "unobserve"],
+        varName: extractAssignedVarName(node, ctx.parentMap),
+        node,
+      };
+    }
+    if (ctorName === "WebSocket") {
+      return {
+        resource: "new WebSocket",
+        expectedCleanups: ["close"],
+        varName: extractAssignedVarName(node, ctx.parentMap),
+        node,
+      };
+    }
+  }
+  return null;
+}
+
+function collectTeardownsFromBody(body, localFunctions, visitedFns, out) {
+  walkAst(body, (n) => {
+    if (n.type === "ForStatement" || n.type === "ForOfStatement" || n.type === "ForInStatement") {
+      out.hasLoop = true;
+    }
+    if (n.type !== "CallExpression") return true;
+    const method = getCalleeMethodName(n.callee);
+    const chain = getMemberChain(n.callee);
+    if (method) {
+      out.callCounts.set(method, (out.callCounts.get(method) ?? 0) + 1);
+      if (DISPOSER_NAME_RE.test(method) && n.callee.type === "MemberExpression") {
+        const recv = getMemberChain(n.callee.object);
+        if (recv) out.tornDownVars.add(recv);
+      }
+      if (method === "clearInterval" || method === "removeEventListener") {
+        for (const arg of n.arguments ?? []) {
+          const argId = getMemberChain(arg);
+          if (argId) out.tornDownVars.add(argId);
+        }
+        if (method === "removeEventListener" && n.callee.type === "MemberExpression") {
+          const recv = getMemberChain(n.callee.object);
+          if (recv) out.tornDownVars.add(recv);
+        }
+      }
+      if (method === "forEach" && n.callee.type === "MemberExpression") {
+        out.hasLoop = true;
+      }
+    }
+    if (chain) out.callCounts.set(chain, (out.callCounts.get(chain) ?? 0) + 1);
+    const calleeExpr = unwrapExpr(n.callee);
+    if (calleeExpr?.type === "Identifier") {
+      const targetFn = localFunctions.get(calleeExpr.name);
+      if (targetFn && !visitedFns.has(targetFn)) {
+        visitedFns.add(targetFn);
+        collectTeardownsFromBody(targetFn.body, localFunctions, visitedFns, out);
+      } else if (CUSTOM_DISPOSER_HELPER_RE.test(calleeExpr.name)) {
+        out.hasNamedDisposer = true;
+      }
+    }
+    return true;
+  });
+}
+
+function analyzeCleanupExpr(expr, ctx) {
   const unwrapped = unwrapExpr(expr);
-  if (!unwrapped) return { kind: "none", calls: new Set() };
+  if (!unwrapped) return { kind: "none" };
   if (
     unwrapped.type === "Literal" ||
     unwrapped.type === "ObjectExpression" ||
@@ -388,86 +567,129 @@ function collectCleanupSignals(expr) {
     unwrapped.type === "NewExpression" ||
     unwrapped.type === "TemplateLiteral"
   ) {
-    return { kind: "none", calls: new Set() };
+    return { kind: "none" };
   }
   if (unwrapped.type === "Identifier") {
-    if (unwrapped.name === "undefined") return { kind: "none", calls: new Set() };
-    return { kind: "delegated", calls: new Set([unwrapped.name]) };
+    if (unwrapped.name === "undefined") return { kind: "none" };
+    const fnDecl = ctx.localFunctions.get(unwrapped.name);
+    if (fnDecl) return analyzeCleanupExpr(fnDecl, ctx);
+    const init = ctx.localVarInits.get(unwrapped.name);
+    if (init) {
+      if (
+        init.type === "Literal" ||
+        init.type === "ObjectExpression" ||
+        init.type === "ArrayExpression"
+      ) {
+        return { kind: "none" };
+      }
+      if (init.type === "CallExpression") return { kind: "delegated_disposer" };
+    }
+    if (DISPOSER_NAME_RE.test(unwrapped.name)) return { kind: "delegated_disposer" };
+    return { kind: "none" };
   }
-  if (unwrapped.type === "CallExpression" || unwrapped.type === "MemberExpression") {
-    return { kind: "delegated", calls: new Set() };
+  if (unwrapped.type === "CallExpression") {
+    const calleeName = getCalleeMethodName(unwrapped.callee) ?? "";
+    if (DISPOSER_NAME_RE.test(calleeName) || calleeName === "bind") {
+      return { kind: "delegated_disposer" };
+    }
+    return { kind: "delegated_disposer" };
   }
   if (unwrapped.type === "ConditionalExpression") {
-    const left = collectCleanupSignals(unwrapped.consequent);
-    const right = collectCleanupSignals(unwrapped.alternate);
-    if (left.kind === "none" && right.kind === "none") return { kind: "none", calls: new Set() };
-    const merged = new Set([...left.calls, ...right.calls]);
-    const kind =
-      left.kind === "delegated" || right.kind === "delegated"
-        ? "delegated"
-        : left.kind === "inline_with_helper" || right.kind === "inline_with_helper"
-          ? "inline_with_helper"
-          : "inline";
-    return { kind, calls: merged };
+    const a = analyzeCleanupExpr(unwrapped.consequent, ctx);
+    const b = analyzeCleanupExpr(unwrapped.alternate, ctx);
+    if (a.kind === "none" && b.kind === "none") return { kind: "none" };
+    if (a.kind === "delegated_disposer" || b.kind === "delegated_disposer") {
+      return { kind: "delegated_disposer" };
+    }
+    return a.kind === "inline" ? a : b;
   }
   if (unwrapped.type === "LogicalExpression") {
-    return collectCleanupSignals(unwrapped.right);
+    return analyzeCleanupExpr(unwrapped.right, ctx);
   }
-  if (!isFunctionNode(unwrapped)) {
-    return { kind: "none", calls: new Set() };
-  }
+  if (!isFunctionNode(unwrapped)) return { kind: "none" };
   if (unwrapped.body?.type === "BlockStatement" && unwrapped.body.body.length === 0) {
-    return { kind: "empty_fn", calls: new Set() };
+    return { kind: "none" };
   }
-  const calls = new Set();
-  let hasDelegatedHelperCall = false;
-  walkAst(unwrapped.body, (n) => {
-    if (n.type === "CallExpression") {
-      const method = getCalleeMethodName(n.callee);
-      const chain = getMemberChain(n.callee);
-      if (method) calls.add(method);
-      if (chain) calls.add(chain);
-      if (
-        method &&
-        method !== "setState" &&
-        !method.startsWith("set") &&
-        method !== "clearInterval" &&
-        method !== "removeEventListener" &&
-        method !== "disconnect" &&
-        method !== "unobserve" &&
-        method !== "close" &&
-        method !== "abort"
-      ) {
-        hasDelegatedHelperCall = true;
+  const out = {
+    callCounts: new Map(),
+    tornDownVars: new Set(),
+    hasLoop: false,
+    hasNamedDisposer: false,
+  };
+  collectTeardownsFromBody(unwrapped.body, ctx.localFunctions, new Set([unwrapped]), out);
+  return { kind: "inline", ...out };
+}
+
+function collectEffectRegistrations(cbBody, ctx) {
+  const registrations = [];
+  const returns = [];
+  const skipCallbacks = new Set();
+
+  const visit = (node, inReturnStmt) => {
+    if (!node || typeof node !== "object") return;
+    if (TS_TYPE_ONLY_NODES.has(node.type)) return;
+    if (node.type === "ReturnStatement" && !inReturnStmt) {
+      returns.push({
+        start: node.start ?? 0,
+        cleanup: analyzeCleanupExpr(node.argument, ctx),
+      });
+      return;
+    }
+    const reg = classifyEffectResource(node, ctx);
+    if (reg) {
+      registrations.push(reg);
+      if (node.type === "CallExpression") {
+        if (reg.resource === "setInterval" && node.arguments?.[0]) {
+          skipCallbacks.add(unwrapExpr(node.arguments[0]));
+        }
+        if (reg.resource === "addEventListener" && node.arguments?.[1]) {
+          skipCallbacks.add(unwrapExpr(node.arguments[1]));
+        }
+      } else if (node.type === "NewExpression" && node.arguments?.[0]) {
+        skipCallbacks.add(unwrapExpr(node.arguments[0]));
       }
     }
-  });
-  return {
-    kind: hasDelegatedHelperCall ? "inline_with_helper" : "inline",
-    calls,
+    if (node.type === "CallExpression") {
+      const iifeFn = unwrapExpr(node.callee);
+      if (isFunctionNode(iifeFn) && !skipCallbacks.has(iifeFn)) {
+        visit(iifeFn.body, true);
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (AST_SKIP_KEYS.has(key)) continue;
+      const child = node[key];
+      const visitChild = (item) => {
+        if (!item || typeof item !== "object" || typeof item.type !== "string") return;
+        if (skipCallbacks.has(item)) return;
+        if (isFunctionNode(item)) {
+          const isPromiseCallback =
+            node.type === "CallExpression" &&
+            (getCalleeMethodName(node.callee) === "then" ||
+              getCalleeMethodName(node.callee) === "catch" ||
+              getCalleeMethodName(node.callee) === "finally");
+          if (isPromiseCallback) {
+            visit(item.body, true);
+          }
+          return;
+        }
+        visit(item, inReturnStmt);
+      };
+      if (Array.isArray(child)) {
+        for (const item of child) visitChild(item);
+      } else {
+        visitChild(child);
+      }
+    }
   };
+  visit(cbBody, false);
+  return { registrations, returns };
 }
 
 function analyzeEffectCall(callNode, relPath, lineStarts, violations) {
   const cb = unwrapExpr(callNode.arguments?.[0]);
   if (!cb || !isFunctionNode(cb)) return;
-  const registrations = [];
-  const cleanupReturns = [];
-
-  walkAst(
-    cb.body,
-    (node) => {
-      if (node.type === "ReturnStatement") {
-        cleanupReturns.push(collectCleanupSignals(node.argument));
-        return false;
-      }
-      const reg = classifyEffectResource(node);
-      if (reg) registrations.push(reg);
-      return true;
-    },
-    { stopAtFunctions: true },
-  );
-
+  const ctx = buildEffectContext(cb.body);
+  const { registrations, returns } = collectEffectRegistrations(cb.body, ctx);
   if (registrations.length === 0) return;
 
   if (cb.async) {
@@ -479,16 +701,35 @@ function analyzeEffectCall(callNode, relPath, lineStarts, violations) {
         line: loc.line,
         column: loc.column,
         message: `${reg.resource} registered inside an async effect callback cannot return a cleanup function`,
-        hint: "Use a synchronous effect callback with an inner async IIFE and return a cleanup function.",
+        hint: "Use a synchronous effect callback and return a cleanup function that tears down the resource.",
       });
     }
     return;
   }
 
-  const activeCleanups = cleanupReturns.filter((c) => c.kind !== "none" && c.kind !== "empty_fn");
+  const activeCleanups = returns.filter((r) => r.cleanup.kind !== "none").map((r) => r.cleanup);
+  const resourceTotals = new Map();
   for (const reg of registrations) {
+    resourceTotals.set(reg.resource, (resourceTotals.get(reg.resource) ?? 0) + 1);
+  }
+
+  for (const reg of registrations) {
+    const loc = offsetToLocation(lineStarts, reg.node.start);
+    const earlyBareReturn = returns.some(
+      (r) => r.cleanup.kind === "none" && r.start > (reg.node.end ?? 0),
+    );
+    if (earlyBareReturn) {
+      violations.push({
+        ruleId: "uncleaned-effect-resource",
+        file: relPath,
+        line: loc.line,
+        column: loc.column,
+        message: `${reg.resource} precedes an early return without cleanup`,
+        hint: `Clean up ${reg.resource} before returning early or move the guard before registration.`,
+      });
+      continue;
+    }
     if (activeCleanups.length === 0) {
-      const loc = offsetToLocation(lineStarts, reg.node.start);
       violations.push({
         ruleId: "uncleaned-effect-resource",
         file: relPath,
@@ -500,18 +741,40 @@ function analyzeEffectCall(callNode, relPath, lineStarts, violations) {
       continue;
     }
     const satisfied = activeCleanups.some((cleanup) => {
-      if (cleanup.kind === "delegated" || cleanup.kind === "inline_with_helper") return true;
-      return reg.expectedCleanups.some((expected) => cleanup.calls.has(expected));
+      if (cleanup.kind === "delegated_disposer") return true;
+      if (cleanup.hasNamedDisposer) return true;
+      const matchingCount = reg.expectedCleanups.reduce(
+        (sum, expected) => sum + (cleanup.callCounts.get(expected) ?? 0),
+        0,
+      );
+      if (matchingCount === 0) return false;
+      if (reg.varName && !cleanup.hasLoop) {
+        if (
+          cleanup.tornDownVars.has(reg.varName) ||
+          (reg.resource === "addEventListener" && (cleanup.callCounts.get("abort") ?? 0) > 0)
+        ) {
+          return true;
+        }
+        const totalOfKind = resourceTotals.get(reg.resource) ?? 1;
+        return totalOfKind === 1 && matchingCount >= 1;
+      }
+      const totalOfKind = resourceTotals.get(reg.resource) ?? 1;
+      if (totalOfKind > 1 && !cleanup.hasLoop) {
+        if (reg.resource === "addEventListener" && (cleanup.callCounts.get("abort") ?? 0) > 0) {
+          return true;
+        }
+        return matchingCount >= totalOfKind;
+      }
+      return true;
     });
     if (!satisfied) {
-      const loc = offsetToLocation(lineStarts, reg.node.start);
       violations.push({
         ruleId: "uncleaned-effect-resource",
         file: relPath,
         line: loc.line,
         column: loc.column,
         message: `${reg.resource} inside effect is not torn down by the returned cleanup function`,
-        hint: `Invoke ${reg.expectedCleanups.join(" or ")} in the effect cleanup return.`,
+        hint: `Invoke ${reg.expectedCleanups.join(" or ")} for every registered ${reg.resource} in cleanup.`,
       });
     }
   }
@@ -522,15 +785,37 @@ function collectObjectUrlAliases(scopeNode) {
   const revokeAliases = new Set();
   walkAst(scopeNode, (node) => {
     if (node.type !== "VariableDeclarator") return;
-    const initChain = getMemberChain(node.init);
-    if (initChain !== "URL" && initChain !== "window.URL" && initChain !== "globalThis.URL") return;
-    if (node.id?.type !== "ObjectPattern") return;
-    for (const prop of node.id.properties ?? []) {
-      if (prop.type !== "Property") continue;
-      const key = getPropertyName(prop.key);
-      const localName = prop.value?.type === "Identifier" ? prop.value.name : null;
-      if (key === "createObjectURL" && localName) createAliases.add(localName);
-      if (key === "revokeObjectURL" && localName) revokeAliases.add(localName);
+    const init = unwrapExpr(node.init);
+    const initChain = getMemberChain(init);
+    if (node.id?.type === "ObjectPattern") {
+      if (initChain !== "URL" && initChain !== "window.URL" && initChain !== "globalThis.URL")
+        return;
+      for (const prop of node.id.properties ?? []) {
+        if (prop.type !== "Property") continue;
+        const key = getPropertyName(prop.key);
+        const localName = prop.value?.type === "Identifier" ? prop.value.name : null;
+        if (key === "createObjectURL" && localName) createAliases.add(localName);
+        if (key === "revokeObjectURL" && localName) revokeAliases.add(localName);
+      }
+    } else if (node.id?.type === "Identifier") {
+      const targetChain =
+        init?.type === "CallExpression" && getCalleeMethodName(init.callee) === "bind"
+          ? getMemberChain(init.callee.object)
+          : initChain;
+      if (
+        targetChain === "URL.createObjectURL" ||
+        targetChain === "window.URL.createObjectURL" ||
+        targetChain === "globalThis.URL.createObjectURL"
+      ) {
+        createAliases.add(node.id.name);
+      }
+      if (
+        targetChain === "URL.revokeObjectURL" ||
+        targetChain === "window.URL.revokeObjectURL" ||
+        targetChain === "globalThis.URL.revokeObjectURL"
+      ) {
+        revokeAliases.add(node.id.name);
+      }
     }
   });
   return { createAliases, revokeAliases };
@@ -551,28 +836,7 @@ function isObjectUrlCall(node, targetMethod, aliases) {
   return expr?.type === "Identifier" && aliases.has(expr.name);
 }
 
-function isComponentOrHookFunction(node, assignedName) {
-  const name = node.id?.name ?? assignedName ?? "";
-  if (/^use[A-Z]/.test(name)) return true;
-  if (/^[A-Z]/.test(name)) {
-    let returnsJsx = false;
-    walkAst(
-      node.body,
-      (child) => {
-        if (child.type === "JSXElement" || child.type === "JSXFragment") {
-          returnsJsx = true;
-          return false;
-        }
-        return true;
-      },
-      { stopAtFunctions: false },
-    );
-    return returnsJsx;
-  }
-  return false;
-}
-
-function analyzeObjectUrlLeaks(program, relPath, lineStarts, violations) {
+function analyzeObjectUrlLeaks(program, components, relPath, lineStarts, violations) {
   const moduleAliases = collectObjectUrlAliases(program);
   let moduleHasRevoke = false;
   walkAst(program, (n) => {
@@ -584,14 +848,13 @@ function analyzeObjectUrlLeaks(program, relPath, lineStarts, violations) {
   });
 
   const componentChecked = new Set();
-  const visitTopLevelOrComponent = (fnNode, assignedName) => {
-    if (!isComponentOrHookFunction(fnNode, assignedName)) return;
-    const localAliases = collectObjectUrlAliases(fnNode);
+  for (const comp of components) {
+    const localAliases = collectObjectUrlAliases(comp.fnNode);
     const createNames = new Set([...moduleAliases.createAliases, ...localAliases.createAliases]);
     const revokeNames = new Set([...moduleAliases.revokeAliases, ...localAliases.revokeAliases]);
     const creates = [];
     let hasLocalRevoke = false;
-    walkAst(fnNode.body, (n) => {
+    walkAst(comp.fnNode.body, (n) => {
       if (isObjectUrlCall(n, "createObjectURL", createNames)) {
         creates.push(n);
         componentChecked.add(n);
@@ -609,22 +872,11 @@ function analyzeObjectUrlLeaks(program, relPath, lineStarts, violations) {
           column: loc.column,
           message:
             "URL.createObjectURL called without a matching URL.revokeObjectURL in the same component/hook scope",
-          hint: "Revoke created object URLs in an effect cleanup or use TrackedObjectUrlRegistry.",
+          hint: "Revoke created object URLs in an effect cleanup or use a tracked URL registry.",
         });
       }
     }
-  };
-
-  walkAst(program, (node) => {
-    if (node.type === "FunctionDeclaration") {
-      visitTopLevelOrComponent(node, node.id?.name);
-    } else if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
-      const compFn = unwrapComponentFunction(node.init);
-      if (compFn) {
-        visitTopLevelOrComponent(compFn, node.id.name);
-      }
-    }
-  });
+  }
 
   walkAst(program, (node) => {
     if (componentChecked.has(node)) return;
@@ -643,26 +895,35 @@ function analyzeObjectUrlLeaks(program, relPath, lineStarts, violations) {
   });
 }
 
-function staticDataUriPayloadLength(node) {
+function foldStaticString(node) {
   const expr = unwrapExpr(node);
   if (!expr) return null;
-  if (expr.type === "Literal" && typeof expr.value === "string") {
-    const m = DATA_MEDIA_BASE64_RE.exec(expr.value);
-    if (!m) return null;
-    return expr.value.length - (m.index + m[0].length);
-  }
+  if (expr.type === "Literal" && typeof expr.value === "string") return expr.value;
   if (expr.type === "TemplateLiteral" && (expr.expressions?.length ?? 0) === 0) {
-    const raw = (expr.quasis ?? []).map((q) => q.value?.cooked ?? q.value?.raw ?? "").join("");
-    const m = DATA_MEDIA_BASE64_RE.exec(raw);
-    if (!m) return null;
-    return raw.length - (m.index + m[0].length);
+    return (expr.quasis ?? []).map((q) => q.value?.cooked ?? q.value?.raw ?? "").join("");
+  }
+  if (expr.type === "BinaryExpression" && expr.operator === "+") {
+    const left = foldStaticString(expr.left);
+    const right = foldStaticString(expr.right);
+    if (left !== null && right !== null) return `${left}${right}`;
   }
   return null;
 }
 
-function isDynamicMediaBase64Expr(node) {
+function isDynamicMediaBase64Expr(node, taintedVars, fileReaderVars) {
   const expr = unwrapExpr(node);
   if (!expr) return false;
+  if (expr.type === "Identifier") return taintedVars.has(expr.name);
+  if (expr.type === "MemberExpression") {
+    const obj = unwrapExpr(expr.object);
+    if (
+      obj?.type === "Identifier" &&
+      fileReaderVars.has(obj.name) &&
+      getPropertyName(expr.property) === "result"
+    ) {
+      return true;
+    }
+  }
   if (expr.type === "TemplateLiteral" && (expr.expressions?.length ?? 0) > 0) {
     const combined = (expr.quasis ?? []).map((q) => q.value?.cooked ?? q.value?.raw ?? "").join("");
     return /data:(?:image|video)\//i.test(combined) && /base64,/i.test(combined);
@@ -677,49 +938,111 @@ function isDynamicMediaBase64Expr(node) {
         stack.push(cur.left, cur.right);
       } else if (cur.type === "Literal" && typeof cur.value === "string") {
         parts.push(cur.value);
+      } else if (isDynamicMediaBase64Expr(cur, taintedVars, fileReaderVars)) {
+        return true;
       }
     }
     const joined = parts.join("");
     return /data:(?:image|video)\//i.test(joined) && /base64,/i.test(joined);
   }
-  if (expr.type === "CallExpression" && getCalleeMethodName(expr.callee) === "toDataURL") {
-    return true;
+  if (expr.type === "CallExpression") {
+    if (getCalleeMethodName(expr.callee) === "toDataURL") return true;
+    const calleeName = getMemberChain(expr.callee);
+    if (
+      calleeName === "String" &&
+      expr.arguments?.[0] &&
+      isDynamicMediaBase64Expr(expr.arguments[0], taintedVars, fileReaderVars)
+    ) {
+      return true;
+    }
+  }
+  if (isFunctionNode(expr)) {
+    if (expr.body?.type !== "BlockStatement") {
+      return isDynamicMediaBase64Expr(expr.body, taintedVars, fileReaderVars);
+    }
+    let returnsDynamic = false;
+    walkAst(
+      expr.body,
+      (n) => {
+        if (
+          n.type === "ReturnStatement" &&
+          isDynamicMediaBase64Expr(n.argument, taintedVars, fileReaderVars)
+        ) {
+          returnsDynamic = true;
+          return false;
+        }
+        return true;
+      },
+      { stopAtFunctions: true },
+    );
+    return returnsDynamic;
   }
   return false;
 }
 
-function collectStateSetters(scopeNode, bindings) {
-  const setters = new Set();
-  walkAst(scopeNode, (node) => {
-    if (node.type !== "VariableDeclarator") return;
-    const init = unwrapExpr(node.init);
-    if (init?.type !== "CallExpression") return;
-    if (resolveReactHookKind(init.callee, bindings) !== "useState") return;
-    if (node.id?.type === "ArrayPattern") {
-      const second = node.id.elements?.[1];
-      if (second?.type === "Identifier") setters.add(second.name);
-    }
-  });
-  return setters;
-}
-
-function analyzeDataUriStorage(program, bindings, relPath, lineStarts, maxBytes, violations) {
-  const stateSetters = collectStateSetters(program, bindings);
-  const flaggedDynamicNodes = new Set();
+function analyzeDataUriStorage(program, bindings, relPath, lineStarts, maxChars, violations) {
+  const stateSetters = new Set();
+  const fileReaderVars = new Set();
+  const taintedVars = new Set();
 
   walkAst(program, (node) => {
-    if (node.type === "Literal" || node.type === "TemplateLiteral") {
-      const payloadLen = staticDataUriPayloadLength(node);
-      if (payloadLen !== null && payloadLen > maxBytes) {
-        const loc = offsetToLocation(lineStarts, node.start);
-        violations.push({
-          ruleId: "large-inline-data-uri",
-          file: relPath,
-          line: loc.line,
-          column: loc.column,
-          message: `Inline media base64 data URI payload (${payloadLen} bytes) exceeds ${maxBytes}-byte limit`,
-          hint: "Serve large images/videos via object URLs with explicit revocation or static asset URLs.",
-        });
+    if (node.type === "VariableDeclarator") {
+      const init = unwrapExpr(node.init);
+      if (
+        init?.type === "CallExpression" &&
+        resolveReactHookKind(init.callee, bindings) === "useState"
+      ) {
+        const second = node.id?.type === "ArrayPattern" ? node.id.elements?.[1] : null;
+        if (second?.type === "Identifier") stateSetters.add(second.name);
+      }
+      if (
+        node.id?.type === "Identifier" &&
+        init?.type === "NewExpression" &&
+        getMemberChain(init.callee)?.split(".").pop() === "FileReader"
+      ) {
+        fileReaderVars.add(node.id.name);
+      }
+    }
+    if (node.type === "CallExpression" && getCalleeMethodName(node.callee) === "readAsDataURL") {
+      const owner = getMemberChain(node.callee.object);
+      if (owner) fileReaderVars.add(owner);
+    }
+  });
+
+  walkAst(program, (node) => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+      if (isDynamicMediaBase64Expr(node.init, taintedVars, fileReaderVars)) {
+        taintedVars.add(node.id.name);
+      }
+    }
+  });
+
+  const flaggedNodes = new Set();
+  walkAst(program, (node) => {
+    if (
+      node.type === "Literal" ||
+      node.type === "TemplateLiteral" ||
+      (node.type === "BinaryExpression" && node.operator === "+")
+    ) {
+      const folded = foldStaticString(node);
+      if (folded !== null) {
+        const m = DATA_MEDIA_BASE64_RE.exec(folded);
+        if (m) {
+          const payloadLen = folded.length - (m.index + m[0].length);
+          if (payloadLen > maxChars && !flaggedNodes.has(node)) {
+            flaggedNodes.add(node);
+            const loc = offsetToLocation(lineStarts, node.start);
+            violations.push({
+              ruleId: "large-inline-data-uri",
+              file: relPath,
+              line: loc.line,
+              column: loc.column,
+              message: `Inline media base64 data URI payload (${payloadLen} chars) exceeds ${maxChars}-char limit`,
+              hint: "Serve large images/videos via managed object URLs or static assets instead of inline base64.",
+            });
+            return false;
+          }
+        }
       }
     }
 
@@ -731,8 +1054,11 @@ function analyzeDataUriStorage(program, bindings, relPath, lineStarts, maxBytes,
         (calleeExpr?.type === "Identifier" && stateSetters.has(calleeExpr.name));
       if (isStateSetterCall) {
         for (const arg of node.arguments ?? []) {
-          if (isDynamicMediaBase64Expr(arg) && !flaggedDynamicNodes.has(arg)) {
-            flaggedDynamicNodes.add(arg);
+          if (
+            isDynamicMediaBase64Expr(arg, taintedVars, fileReaderVars) &&
+            !flaggedNodes.has(arg)
+          ) {
+            flaggedNodes.add(arg);
             const loc = offsetToLocation(lineStarts, arg.start);
             violations.push({
               ruleId: "large-inline-data-uri",
@@ -746,6 +1072,7 @@ function analyzeDataUriStorage(program, bindings, relPath, lineStarts, maxBytes,
         }
       }
     }
+    return true;
   });
 }
 
@@ -764,21 +1091,34 @@ function containsTimePollCall(node) {
   return found;
 }
 
+function isAlwaysTruthyLiteral(node) {
+  const expr = unwrapExpr(node);
+  return (
+    expr?.type === "Literal" &&
+    (expr.value === true || (typeof expr.value === "number" && expr.value !== 0))
+  );
+}
+
+function isPureTimePollCondition(node) {
+  const expr = unwrapExpr(node);
+  if (!expr) return false;
+  if (expr.type === "LogicalExpression" && expr.operator === "&&") return false;
+  return containsTimePollCall(expr);
+}
+
 function isEmptyLoopBody(body) {
-  if (!body) return true;
-  if (body.type === "EmptyStatement") return true;
-  if (body.type === "BlockStatement" && body.body.length === 0) return true;
-  return false;
+  if (!body || body.type === "EmptyStatement") return true;
+  return body.type === "BlockStatement" && body.body.length === 0;
 }
 
 function analyzeBusyLoops(program, relPath, lineStarts, violations) {
   walkAst(program, (node) => {
     if (node.type === "WhileStatement" || node.type === "DoWhileStatement") {
-      const test = unwrapExpr(node.test);
-      const isInfiniteTest = test?.type === "Literal" && test.value === true;
+      const empty = isEmptyLoopBody(node.body);
+      const infinite = isAlwaysTruthyLiteral(node.test);
       if (
-        containsTimePollCall(node.test) ||
-        (isInfiniteTest && (isEmptyLoopBody(node.body) || containsTimePollCall(node.body)))
+        (containsTimePollCall(node.test) && (empty || isPureTimePollCondition(node.test))) ||
+        (infinite && (empty || containsTimePollCall(node.body)))
       ) {
         const loc = offsetToLocation(lineStarts, node.start);
         violations.push({
@@ -791,10 +1131,13 @@ function analyzeBusyLoops(program, relPath, lineStarts, violations) {
         });
       }
     } else if (node.type === "ForStatement") {
-      const isInfiniteFor = !node.test;
+      const empty = isEmptyLoopBody(node.body);
+      const infinite = !node.test || isAlwaysTruthyLiteral(node.test);
       if (
-        containsTimePollCall(node.test) ||
-        (isInfiniteFor && (isEmptyLoopBody(node.body) || containsTimePollCall(node.body)))
+        (node.test &&
+          containsTimePollCall(node.test) &&
+          (empty || isPureTimePollCondition(node.test))) ||
+        (infinite && (empty || containsTimePollCall(node.body)))
       ) {
         const loc = offsetToLocation(lineStarts, node.start);
         violations.push({
@@ -810,36 +1153,52 @@ function analyzeBusyLoops(program, relPath, lineStarts, violations) {
   });
 }
 
-function analyzeRenderPathAndGlobalListeners(program, bindings, relPath, lineStarts, violations) {
-  let moduleHasGlobalRemove = false;
+function analyzeRenderPathAndGlobalListeners(
+  program,
+  bindings,
+  components,
+  relPath,
+  lineStarts,
+  violations,
+) {
+  const removedTargets = new Set();
   walkAst(program, (n) => {
     if (n.type === "CallExpression" && n.callee.type === "MemberExpression") {
-      const chain = getMemberChain(n.callee);
-      if (
-        chain === "window.removeEventListener" ||
-        chain === "document.removeEventListener" ||
-        chain === "globalThis.removeEventListener"
-      ) {
-        moduleHasGlobalRemove = true;
-        return false;
+      const objChain = getMemberChain(n.callee.object);
+      if (getCalleeMethodName(n.callee) === "removeEventListener" && objChain) {
+        removedTargets.add(objChain);
       }
     }
-    return true;
   });
 
   for (const stmt of program.body ?? []) {
+    if (
+      stmt.type === "FunctionDeclaration" ||
+      stmt.type === "ClassDeclaration" ||
+      (stmt.type === "ExportNamedDeclaration" &&
+        (stmt.declaration?.type === "FunctionDeclaration" ||
+          stmt.declaration?.type === "ClassDeclaration")) ||
+      (stmt.type === "ExportDefaultDeclaration" &&
+        (isFunctionNode(unwrapExpr(stmt.declaration)) ||
+          stmt.declaration?.type === "ClassDeclaration"))
+    ) {
+      continue;
+    }
     walkAst(
       stmt,
       (node) => {
         if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
           const objChain = getMemberChain(node.callee.object);
-          const method = getCalleeMethodName(node.callee);
-          if (method === "addEventListener" && objChain && GLOBAL_LISTENER_TARGETS.has(objChain)) {
+          if (
+            getCalleeMethodName(node.callee) === "addEventListener" &&
+            objChain &&
+            GLOBAL_LISTENER_TARGETS.has(objChain)
+          ) {
             const optsArg = node.arguments?.[2];
             if (
-              !hasObjectBooleanProp(optsArg, "once") &&
-              !hasObjectProp(optsArg, "signal") &&
-              !moduleHasGlobalRemove
+              !hasObjectBooleanTrue(optsArg, "once") &&
+              !getObjectPropExpr(optsArg, "signal") &&
+              !removedTargets.has(objChain)
             ) {
               const loc = offsetToLocation(lineStarts, node.start);
               violations.push({
@@ -847,7 +1206,7 @@ function analyzeRenderPathAndGlobalListeners(program, bindings, relPath, lineSta
                 file: relPath,
                 line: loc.line,
                 column: loc.column,
-                message: `Top-level ${objChain}.addEventListener registered without { once: true }, AbortSignal, or removeEventListener`,
+                message: `Top-level ${objChain}.addEventListener registered without { once: true }, AbortSignal, or matching removeEventListener`,
                 hint: "Move listener registration into a lifecycle hook with cleanup or pass { once: true } / { signal }.",
               });
             }
@@ -859,11 +1218,10 @@ function analyzeRenderPathAndGlobalListeners(program, bindings, relPath, lineSta
     );
   }
 
-  const checkComponentRender = (fnNode, assignedName) => {
-    if (!isComponentOrHookFunction(fnNode, assignedName)) return;
-    if (/^use[A-Z]/.test(fnNode.id?.name ?? assignedName ?? "")) return;
+  for (const comp of components) {
+    if (!comp.isComponent) continue;
     walkAst(
-      fnNode.body,
+      comp.fnNode.body,
       (node) => {
         if (node.type === "CallExpression") {
           const hookKind = resolveReactHookKind(node.callee, bindings);
@@ -889,9 +1247,8 @@ function analyzeRenderPathAndGlobalListeners(program, bindings, relPath, lineSta
           }
           if (node.callee.type === "MemberExpression") {
             const objChain = getMemberChain(node.callee.object);
-            const method = getCalleeMethodName(node.callee);
             if (
-              method === "addEventListener" &&
+              getCalleeMethodName(node.callee) === "addEventListener" &&
               objChain &&
               GLOBAL_LISTENER_TARGETS.has(objChain)
             ) {
@@ -911,32 +1268,45 @@ function analyzeRenderPathAndGlobalListeners(program, bindings, relPath, lineSta
       },
       { stopAtFunctions: true },
     );
-  };
+  }
+}
 
-  walkAst(program, (node) => {
-    if (node.type === "FunctionDeclaration") {
-      checkComponentRender(node, node.id?.name);
-    } else if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
-      const compFn = unwrapComponentFunction(node.init);
-      if (compFn) {
-        checkComponentRender(compFn, node.id.name);
-      }
-    }
-  });
+function dedupeAndSortViolations(violations) {
+  const seen = new Set();
+  const unique = [];
+  for (const v of violations) {
+    const key = `${v.file}\0${v.line}\0${v.column}\0${v.ruleId}\0${v.message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(v);
+  }
+  unique.sort(
+    (a, b) =>
+      cmp(a.file, b.file) ||
+      a.line - b.line ||
+      a.column - b.column ||
+      cmp(a.ruleId, b.ruleId) ||
+      cmp(a.message, b.message),
+  );
+  return unique;
 }
 
 export function analyzeRendererSource(source, relPath, options = {}) {
   if (typeof source !== "string") {
     throw new Error("analyzeRendererSource: source must be a string");
   }
-  const maxInlineDataUriBytes = options.maxInlineDataUriBytes ?? DEFAULT_MAX_INLINE_DATA_URI_BYTES;
-  if (!Number.isInteger(maxInlineDataUriBytes) || maxInlineDataUriBytes < 1) {
-    throw new Error("analyzeRendererSource: maxInlineDataUriBytes must be a positive integer");
+  const maxChars =
+    options.maxInlineDataUriChars ??
+    options.maxInlineDataUriBytes ??
+    DEFAULT_MAX_INLINE_DATA_URI_CHARS;
+  if (!Number.isInteger(maxChars) || maxChars < 1) {
+    throw new Error("analyzeRendererSource: maxInlineDataUriChars must be a positive integer");
   }
   const normalizedRel = toPosix(relPath);
   const program = parseSourceAst(source, normalizedRel);
   const lineStarts = buildLineStarts(source);
   const bindings = collectReactImportBindings(program);
+  const components = collectComponentsAndHooks(program);
   const violations = [];
   const forbidRawUseEffect = matchesAnyForbidGlob(normalizedRel, options.forbidRawUseEffectGlobs);
 
@@ -959,31 +1329,23 @@ export function analyzeRendererSource(source, relPath, options = {}) {
     }
   });
 
-  analyzeObjectUrlLeaks(program, normalizedRel, lineStarts, violations);
-  analyzeDataUriStorage(
+  analyzeObjectUrlLeaks(program, components, normalizedRel, lineStarts, violations);
+  analyzeDataUriStorage(program, bindings, normalizedRel, lineStarts, maxChars, violations);
+  analyzeBusyLoops(program, normalizedRel, lineStarts, violations);
+  analyzeRenderPathAndGlobalListeners(
     program,
     bindings,
+    components,
     normalizedRel,
     lineStarts,
-    maxInlineDataUriBytes,
     violations,
   );
-  analyzeBusyLoops(program, normalizedRel, lineStarts, violations);
-  analyzeRenderPathAndGlobalListeners(program, bindings, normalizedRel, lineStarts, violations);
 
-  violations.sort(
-    (a, b) =>
-      cmp(a.file, b.file) ||
-      a.line - b.line ||
-      a.column - b.column ||
-      cmp(a.ruleId, b.ruleId) ||
-      cmp(a.message, b.message),
-  );
-  return violations;
+  return dedupeAndSortViolations(violations);
 }
 
-function collectWebSourceFiles(appRoot) {
-  const webSrcRoot = join(appRoot, "apps", "web", "src");
+function collectWebSourceFiles(canonicalAppRoot) {
+  const webSrcRoot = join(canonicalAppRoot, "apps", "web", "src");
   if (!existsSync(webSrcRoot)) return [];
   const files = [];
   const stack = [webSrcRoot];
@@ -999,7 +1361,7 @@ function collectWebSourceFiles(appRoot) {
       } else if (entry.isFile()) {
         const ext = extname(entry.name).toLowerCase();
         if (!CHECKED_EXTENSIONS.has(ext) || TEST_FILE_RE.test(entry.name)) continue;
-        files.push(toPosix(relative(appRoot, full)));
+        files.push(toPosix(relative(canonicalAppRoot, full)));
       }
     }
   }
@@ -1007,7 +1369,7 @@ function collectWebSourceFiles(appRoot) {
   return files;
 }
 
-function collectDiffChangedWebFiles(appRoot, diffBase) {
+function collectDiffChangedWebFiles(canonicalAppRoot, diffBase) {
   if (
     typeof diffBase !== "string" ||
     diffBase.trim().length === 0 ||
@@ -1016,66 +1378,72 @@ function collectDiffChangedWebFiles(appRoot, diffBase) {
   ) {
     throw new Error(`Invalid --diff base reference: ${String(diffBase)}`);
   }
-  const gitTopLevel = execFileSync("git", ["-C", appRoot, "rev-parse", "--show-toplevel"], {
-    encoding: "utf8",
-  }).trim();
+  const gitTopLevel = realpathSync.native(
+    execFileSync("git", ["-C", canonicalAppRoot, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+    }).trim(),
+  );
   const diffOut = execFileSync(
     "git",
-    ["-C", gitTopLevel, "diff", "--name-only", "--diff-filter=ACMR", diffBase, "--"],
+    ["-C", gitTopLevel, "diff", "-z", "--name-only", "--diff-filter=ACMR", diffBase, "--"],
     { encoding: "utf8" },
   );
-  const resolvedAppRoot = resolve(appRoot);
+  const untrackedOut = execFileSync(
+    "git",
+    ["-C", gitTopLevel, "ls-files", "-z", "--others", "--exclude-standard", "--"],
+    { encoding: "utf8" },
+  );
   const changed = new Set();
-  for (const rawLine of diffOut.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    const absPath = resolve(gitTopLevel, trimmed);
-    const relToApp = toPosix(relative(resolvedAppRoot, absPath));
+  for (const rawEntry of `${diffOut}\0${untrackedOut}`.split("\0")) {
+    if (!rawEntry) continue;
+    const absPath = resolve(gitTopLevel, rawEntry);
+    if (!existsSync(absPath)) continue;
+    const lstat = lstatSync(absPath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) continue;
+    const realFile = realpathSync.native(absPath);
+    const relToApp = toPosix(relative(canonicalAppRoot, realFile));
     if (!relToApp.startsWith("apps/web/src/")) continue;
     const ext = extname(relToApp).toLowerCase();
     if (!CHECKED_EXTENSIONS.has(ext) || TEST_FILE_RE.test(relToApp)) continue;
-    if (existsSync(absPath) && statSync(absPath).isFile()) {
-      changed.add(relToApp);
-    }
+    changed.add(relToApp);
   }
   return [...changed].sort(cmp);
 }
 
 export function scanRendererMemory(appRoot, options = {}) {
-  const resolvedRoot = resolve(appRoot);
-  const files = options.diffBase
-    ? collectDiffChangedWebFiles(resolvedRoot, options.diffBase)
-    : collectWebSourceFiles(resolvedRoot);
+  const canonicalRoot = safeRealpath(appRoot);
+  if (!canonicalRoot) {
+    throw new Error(`scanRendererMemory: root directory does not exist: ${String(appRoot)}`);
+  }
+  const files =
+    options.diffBase !== undefined
+      ? collectDiffChangedWebFiles(canonicalRoot, options.diffBase)
+      : collectWebSourceFiles(canonicalRoot);
   const violations = [];
   for (const relPath of files) {
-    const absPath = join(resolvedRoot, relPath);
-    const stat = statSync(absPath);
+    const absPath = join(canonicalRoot, relPath);
+    const stat = lstatSync(absPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) continue;
     if (stat.size > MAX_SCAN_FILE_BYTES) {
       throw new Error(`File exceeds maximum scan size (${MAX_SCAN_FILE_BYTES} bytes): ${relPath}`);
     }
     const source = readFileSync(absPath, "utf8");
-    const fileViolations = analyzeRendererSource(source, relPath, options);
-    for (const v of fileViolations) violations.push(v);
+    for (const v of analyzeRendererSource(source, relPath, options)) {
+      violations.push(v);
+    }
   }
-  violations.sort(
-    (a, b) =>
-      cmp(a.file, b.file) ||
-      a.line - b.line ||
-      a.column - b.column ||
-      cmp(a.ruleId, b.ruleId) ||
-      cmp(a.message, b.message),
-  );
+  const sortedViolations = dedupeAndSortViolations(violations);
   const counts = new Map();
-  for (const v of violations) {
+  for (const v of sortedViolations) {
     counts.set(v.ruleId, (counts.get(v.ruleId) ?? 0) + 1);
   }
   const summaryByRule = Object.fromEntries([...counts.entries()].sort((a, b) => cmp(a[0], b[0])));
   return {
     schema: "afdesk-renderer-memory-lint/1",
     scannedFiles: files.length,
-    violationCount: violations.length,
+    violationCount: sortedViolations.length,
     summaryByRule,
-    violations,
+    violations: sortedViolations,
   };
 }
 
@@ -1085,7 +1453,7 @@ function parseCliArgs(argv) {
     root: defaultRoot,
     diffBase: undefined,
     forbidRawUseEffectGlobs: [],
-    maxInlineDataUriBytes: DEFAULT_MAX_INLINE_DATA_URI_BYTES,
+    maxInlineDataUriChars: DEFAULT_MAX_INLINE_DATA_URI_CHARS,
     json: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -1107,13 +1475,16 @@ function parseCliArgs(argv) {
       if (!val || val.startsWith("-")) throw new Error("--forbid-raw-use-effect requires a glob");
       opts.forbidRawUseEffectGlobs.push(val);
       i += 1;
-    } else if (arg === "--max-data-uri-bytes") {
+    } else if (arg === "--max-data-uri-bytes" || arg === "--max-data-uri-chars") {
       const val = argv[i + 1];
-      const parsed = Number(val);
-      if (!val || !Number.isInteger(parsed) || parsed < 1) {
-        throw new Error("--max-data-uri-bytes requires a positive integer");
+      if (!val || !/^\d+$/.test(val)) {
+        throw new Error(`${arg} requires a base-10 positive integer`);
       }
-      opts.maxInlineDataUriBytes = parsed;
+      const parsed = Number(val);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new Error(`${arg} requires a base-10 positive integer`);
+      }
+      opts.maxInlineDataUriChars = parsed;
       i += 1;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
@@ -1122,7 +1493,9 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const resolvedArgv1 = process.argv[1] ? safeRealpath(process.argv[1]) : null;
+const resolvedSelf = safeRealpath(fileURLToPath(import.meta.url));
+const isMain = Boolean(resolvedArgv1 && resolvedSelf && resolvedArgv1 === resolvedSelf);
 
 if (isMain) {
   try {
@@ -1136,7 +1509,9 @@ if (isMain) {
       );
     } else {
       for (const v of report.violations) {
-        process.stderr.write(`${v.file}:${v.line}:${v.column} [${v.ruleId}] ${v.message}\n`);
+        process.stderr.write(
+          `${v.file}:${v.line}:${v.column} [${v.ruleId}] ${v.message} (${v.hint})\n`,
+        );
       }
       process.stderr.write(
         `lint-renderer-memory: ${report.violationCount} violation(s) across ${report.scannedFiles} file(s)\n`,
