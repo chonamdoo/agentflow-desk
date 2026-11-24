@@ -14,6 +14,11 @@ export interface BotRunEventRecord {
   readonly at: number;
 }
 
+export interface EventChainAnchor {
+  readonly expectedSeq: number;
+  readonly expectedHeadSha256: string;
+}
+
 export interface EventChainVerificationResult {
   readonly valid: boolean;
   readonly count: number;
@@ -153,7 +158,7 @@ export class BotRunEventLog {
     );
   }
 
-  verifyChain(runId: string): EventChainVerificationResult {
+  verifyChain(runId: string, anchor?: EventChainAnchor): EventChainVerificationResult {
     const events = this.list(runId);
     let expectedPrev = GENESIS_EVENT_SHA256;
     let expectedSeq = 1;
@@ -204,6 +209,27 @@ export class BotRunEventLog {
       }
       expectedPrev = ev.sha256;
       expectedSeq += 1;
+    }
+
+    if (anchor) {
+      if (events.length !== anchor.expectedSeq) {
+        return {
+          valid: false,
+          count: events.length,
+          headSha256: expectedPrev,
+          brokenAtSeq: events.length + 1,
+          reason: `Tail truncation or extra events: expected ${anchor.expectedSeq}, found ${events.length}`,
+        };
+      }
+      if (expectedPrev !== anchor.expectedHeadSha256) {
+        return {
+          valid: false,
+          count: events.length,
+          headSha256: expectedPrev,
+          brokenAtSeq: events.length,
+          reason: "Event chain head digest does not match external anchor",
+        };
+      }
     }
 
     return {

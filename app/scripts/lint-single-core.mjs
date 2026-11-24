@@ -42,18 +42,15 @@ const AF_SPAWN_ALLOWLIST = new Set([
   "scripts/lint-single-core.mjs",
 ]);
 
-const SKIP_DIRS = new Set([
+const GLOBAL_SKIP_DIRS = new Set([
   "node_modules",
   "dist",
   ".git",
   ".turbo",
   "drizzle",
-  "test",
-  "tests",
-  "e2e",
-  "fixtures",
   "__tests__",
 ]);
+const PACKAGE_TEST_DIR_RE = /^(?:apps|packages)\/[^/]+\/(?:test|tests|e2e|fixtures)(?:\/|$)/;
 
 const CHECKED_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".mjs", ".js", ".cjs"]);
 const PROCESS_MODULE_SPECIFIER_RE = /^(?:node:)?child_process$|^cross-spawn$|^execa(?:\/.*)?$/;
@@ -72,6 +69,7 @@ const CP_EXEC_FNS = new Set([
   "execaCommand",
   "execaCommandSync",
   "crossSpawn",
+  "$",
 ]);
 
 const FS_WRITE_FNS = new Set([
@@ -83,6 +81,8 @@ const FS_WRITE_FNS = new Set([
   "renameSync",
   "rm",
   "rmSync",
+  "rmdir",
+  "rmdirSync",
   "unlink",
   "unlinkSync",
   "truncate",
@@ -93,6 +93,19 @@ const FS_WRITE_FNS = new Set([
   "cpSync",
   "copyFile",
   "copyFileSync",
+  "symlink",
+  "symlinkSync",
+  "link",
+  "linkSync",
+  "chmod",
+  "chmodSync",
+  "chown",
+  "chownSync",
+  "lchown",
+  "lchownSync",
+  "utimes",
+  "utimesSync",
+  "lutimes",
   "open",
   "openSync",
   "createWriteStream",
@@ -112,7 +125,20 @@ const AF_LEDGER_EXACT_TOKENS = new Set([
 const AF_LEDGER_FRAGMENT_RE =
   /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
 
-const SHELL_PREFIX_WORDS = new Set(["exec", "command", "env", "nohup", "time", "nice", "sudo"]);
+const SHELL_PREFIX_WORDS = new Set([
+  "exec",
+  "command",
+  "env",
+  "nohup",
+  "time",
+  "nice",
+  "sudo",
+  "npx",
+  "pnpx",
+  "bunx",
+]);
+
+const SHELL_PREFIX_FLAG_WITH_ARG = new Set(["-u", "-g", "-C", "-n", "-p", "--user", "--group"]);
 
 function shouldCheckFile(relPosix) {
   if (
@@ -123,21 +149,22 @@ function shouldCheckFile(relPosix) {
   ) {
     return false;
   }
-  if (!relPosix.startsWith("apps/")) return false;
+  if (PACKAGE_TEST_DIR_RE.test(relPosix)) return false;
+  if (!relPosix.startsWith("apps/") && !relPosix.startsWith("packages/")) return false;
   return CHECKED_EXTENSIONS.has(extname(relPosix));
 }
 
-function collectAppSourceFiles(rootDir, currentDir = rootDir, out = []) {
+function collectScopedSourceFiles(rootDir, currentDir = rootDir, out = []) {
   for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
     const fullPath = join(currentDir, entry.name);
+    const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) {
-        collectAppSourceFiles(rootDir, fullPath, out);
-      }
+      if (GLOBAL_SKIP_DIRS.has(entry.name)) continue;
+      if (PACKAGE_TEST_DIR_RE.test(`${relPosix}/`)) continue;
+      collectScopedSourceFiles(rootDir, fullPath, out);
       continue;
     }
     if (!entry.isFile()) continue;
-    const relPosix = relative(rootDir, fullPath).replaceAll("\\", "/");
     if (shouldCheckFile(relPosix)) {
       out.push({ fullPath, relPosix });
     }
@@ -201,19 +228,84 @@ function memberPropertyName(memberNode) {
   return null;
 }
 
+function evalStaticString(rawNode, constBindings, depth = 0) {
+  if (!rawNode || depth > 6) return null;
+  const node = unwrapExpr(rawNode);
+  if (!node) return null;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type === "Identifier") {
+    const init = constBindings.get(node.name);
+    return init ? evalStaticString(init, constBindings, depth + 1) : null;
+  }
+  if (node.type === "BinaryExpression" && node.operator === "+") {
+    const left = evalStaticString(node.left, constBindings, depth + 1);
+    const right = evalStaticString(node.right, constBindings, depth + 1);
+    if (left !== null && right !== null) return left + right;
+    return null;
+  }
+  if (node.type === "TemplateLiteral") {
+    let acc = "";
+    const quasis = node.quasis ?? [];
+    const exprs = node.expressions ?? [];
+    for (let i = 0; i < quasis.length; i += 1) {
+      acc += quasis[i]?.value?.cooked ?? quasis[i]?.value?.raw ?? "";
+      if (i < exprs.length) {
+        const part = evalStaticString(exprs[i], constBindings, depth + 1);
+        if (part === null) return null;
+        acc += part;
+      }
+    }
+    return acc;
+  }
+  if (
+    node.type === "CallExpression" &&
+    node.callee?.type === "MemberExpression" &&
+    memberPropertyName(node.callee) === "join"
+  ) {
+    const sep =
+      node.arguments?.length > 0
+        ? (evalStaticString(node.arguments[0], constBindings, depth + 1) ?? "")
+        : ",";
+    const arr = unwrapExpr(node.callee.object);
+    if (arr?.type === "ArrayExpression") {
+      const parts = [];
+      for (const el of arr.elements ?? []) {
+        const s = evalStaticString(el, constBindings, depth + 1);
+        if (s === null) return null;
+        parts.push(s);
+      }
+      return parts.join(sep);
+    }
+  }
+  if (
+    node.type === "NewExpression" &&
+    unwrapExpr(node.callee)?.type === "Identifier" &&
+    unwrapExpr(node.callee).name === "URL"
+  ) {
+    return evalStaticString(node.arguments?.[0], constBindings, depth + 1);
+  }
+  return null;
+}
+
 function collectStringFragments(rawNode, constBindings, out, depth = 0) {
-  if (!rawNode || depth > 5) return;
+  if (!rawNode || depth > 6) return;
   const node = unwrapExpr(rawNode);
   if (!node) return;
-  if (node.type === "Literal" && typeof node.value === "string") {
-    out.push(node.value);
+  const evaluated = evalStaticString(node, constBindings, depth);
+  if (evaluated !== null) {
+    out.push(evaluated);
     return;
   }
   if (node.type === "TemplateLiteral") {
+    let combined = "";
     for (const quasi of node.quasis ?? []) {
       const text = quasi.value?.cooked ?? quasi.value?.raw ?? "";
-      if (text) out.push(text);
+      if (text) {
+        out.push(text);
+        combined += text;
+      }
     }
+    if (combined) out.push(combined);
     for (const expr of node.expressions ?? []) {
       collectStringFragments(expr, constBindings, out, depth + 1);
     }
@@ -235,7 +327,7 @@ function collectStringFragments(rawNode, constBindings, out, depth = 0) {
     }
     return;
   }
-  if (node.type === "CallExpression") {
+  if (node.type === "NewExpression" || node.type === "CallExpression") {
     for (const arg of node.arguments ?? []) {
       collectStringFragments(arg, constBindings, out, depth + 1);
     }
@@ -252,12 +344,16 @@ function fragmentsReferenceAfLedger(fragments) {
   return false;
 }
 
+function isAfBinaryBasename(token) {
+  const base = (token.split(/[\\/]/).pop() ?? "").replace(/\.(?:exe|cmd|bat)$/i, "");
+  return base === "af" || base === "afx";
+}
+
 function fragmentInvokesAfBinary(raw, depth = 0) {
   if (depth > 4) return false;
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (trimmed === "af" || trimmed === "afx") return true;
-  if (/(?:^|[\\/])afx?$/.test(trimmed)) return true;
+  if (isAfBinaryBasename(trimmed)) return true;
 
   const dashCRe = /(?:^|\s)-[A-Za-z]*c\s+("([^"\\]|\\.)*"|'([^'\\]|\\.)*')/g;
   for (const match of trimmed.matchAll(dashCRe)) {
@@ -269,69 +365,109 @@ function fragmentInvokesAfBinary(raw, depth = 0) {
   const segments = trimmed.split(/(?:&&|\|\||[;|\n\r`()]|\$\()/);
   for (const seg of segments) {
     const words = seg.trim().split(/\s+/).filter(Boolean);
-    for (const word of words) {
-      const clean = word.replace(/^["']|["']$/g, "");
+    let expectFlagArg = false;
+    let inPrefix = true;
+    for (let i = 0; i < words.length; i += 1) {
+      const clean = (words[i] ?? "").replace(/^["']|["']$/g, "");
+      if (!clean) continue;
+      if (expectFlagArg) {
+        expectFlagArg = false;
+        continue;
+      }
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(clean)) continue;
-      const base = clean.split(/[\\/]/).pop() ?? "";
-      if (SHELL_PREFIX_WORDS.has(base)) continue;
-      if (base === "af" || base === "afx") return true;
+      const base = (clean.split(/[\\/]/).pop() ?? "").toLowerCase();
+      if (inPrefix && SHELL_PREFIX_WORDS.has(base)) {
+        continue;
+      }
+      if (inPrefix && clean === "pnpm" && (words[i + 1] ?? "") === "exec") {
+        i += 1;
+        continue;
+      }
+      if (inPrefix && clean.startsWith("-")) {
+        if (SHELL_PREFIX_FLAG_WITH_ARG.has(clean)) {
+          expectFlagArg = true;
+        }
+        continue;
+      }
+      if (isAfBinaryBasename(clean)) return true;
+      inPrefix = false;
       break;
     }
   }
   return false;
 }
 
-function isReadOnlyOpenMode(callNode) {
-  const modeArg = unwrapExpr(callNode.arguments?.[1]);
-  if (!modeArg) return false;
-  if (modeArg.type === "Literal" && typeof modeArg.value === "string") {
-    return modeArg.value === "r";
-  }
-  if (
-    modeArg.type === "TemplateLiteral" &&
-    modeArg.expressions.length === 0 &&
-    modeArg.quasis.length === 1
-  ) {
-    return (modeArg.quasis[0]?.value?.cooked ?? "") === "r";
-  }
-  return false;
+function isReadOnlyOpenMode(callNode, constBindings) {
+  const mode = evalStaticString(callNode.arguments?.[1], constBindings);
+  return mode === "r";
 }
 
-function extractStaticString(rawNode) {
-  const node = unwrapExpr(rawNode);
-  if (!node) return null;
-  if (node.type === "Literal" && typeof node.value === "string") return node.value;
-  if (
-    node.type === "TemplateLiteral" &&
-    node.expressions.length === 0 &&
-    node.quasis.length === 1
-  ) {
-    return node.quasis[0]?.value?.cooked ?? null;
-  }
-  return null;
+function extractRequireFnNames(ast) {
+  const names = new Set(["require"]);
+  walkEstree(ast.program, (node) => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier" && node.init) {
+      const init = unwrapExpr(node.init);
+      if (init?.type === "CallExpression") {
+        const callee = unwrapExpr(init.callee);
+        const isCreateRequire =
+          (callee?.type === "Identifier" && callee.name === "createRequire") ||
+          (callee?.type === "MemberExpression" && memberPropertyName(callee) === "createRequire");
+        if (isCreateRequire) {
+          names.add(node.id.name);
+        }
+      }
+    }
+  });
+  return names;
 }
 
-function extractModuleLoadSpecifier(rawNode) {
+function extractModuleLoadSpecifier(rawNode, constBindings, requireNames) {
   const node = unwrapExpr(rawNode);
   if (!node) return null;
   if (node.type === "AwaitExpression") {
-    return extractModuleLoadSpecifier(node.argument);
+    return extractModuleLoadSpecifier(node.argument, constBindings, requireNames);
   }
   if (node.type === "ImportExpression") {
-    return extractStaticString(node.source);
+    return evalStaticString(node.source, constBindings);
   }
-  if (
-    node.type === "CallExpression" &&
-    node.callee?.type === "Identifier" &&
-    node.callee.name === "require"
-  ) {
-    return extractStaticString(node.arguments?.[0]);
+  if (node.type === "CallExpression") {
+    const callee = unwrapExpr(node.callee);
+    if (callee?.type === "Identifier" && requireNames.has(callee.name)) {
+      return evalStaticString(node.arguments?.[0], constBindings);
+    }
+    if (
+      callee?.type === "CallExpression" &&
+      ((unwrapExpr(callee.callee)?.type === "Identifier" &&
+        unwrapExpr(callee.callee).name === "createRequire") ||
+        (unwrapExpr(callee.callee)?.type === "MemberExpression" &&
+          memberPropertyName(unwrapExpr(callee.callee)) === "createRequire"))
+    ) {
+      return evalStaticString(node.arguments?.[0], constBindings);
+    }
   }
   return null;
 }
 
-function registerDestructuredBindings(pattern, spec, cpCallables, fsCallables) {
-  if (pattern?.type !== "ObjectPattern") return;
+function registerPatternBindings(
+  pattern,
+  spec,
+  cpCallables,
+  cpNamespaces,
+  fsCallables,
+  fsNamespaces,
+) {
+  if (!pattern) return;
+  if (pattern.type === "Identifier") {
+    if (PROCESS_MODULE_SPECIFIER_RE.test(spec)) {
+      if (/^(?:node:)?child_process$/.test(spec)) cpNamespaces.add(pattern.name);
+      else cpCallables.set(pattern.name, spec);
+    }
+    if (FS_MODULE_SPECIFIER_RE.test(spec)) {
+      fsNamespaces.add(pattern.name);
+    }
+    return;
+  }
+  if (pattern.type !== "ObjectPattern") return;
   for (const prop of pattern.properties ?? []) {
     if (prop.type !== "Property") continue;
     const keyName =
@@ -345,8 +481,12 @@ function registerDestructuredBindings(pattern, spec, cpCallables, fsCallables) {
     if (PROCESS_MODULE_SPECIFIER_RE.test(spec) && CP_EXEC_FNS.has(keyName)) {
       cpCallables.set(localName, keyName);
     }
-    if (FS_MODULE_SPECIFIER_RE.test(spec) && FS_WRITE_FNS.has(keyName)) {
-      fsCallables.set(localName, keyName);
+    if (FS_MODULE_SPECIFIER_RE.test(spec)) {
+      if (keyName === "promises") {
+        fsNamespaces.add(localName);
+      } else if (FS_WRITE_FNS.has(keyName)) {
+        fsCallables.set(localName, keyName);
+      }
     }
   }
 }
@@ -361,11 +501,13 @@ function isAfDelegationBotsPath(relPosix) {
 
 function specifierTargetsAfModule(specifier, relPosix) {
   if (typeof specifier !== "string") return false;
-  const trimmed = specifier.trim();
+  const trimmed = specifier.trim().replaceAll("\\", "/");
+  if (!trimmed) return false;
   if (trimmed === "@codeden/server/af-bootstrap") return true;
-  if (/(?:^|\/)af(?:\/|$)/.test(trimmed) && !trimmed.startsWith(".")) {
-    return trimmed.startsWith("@codeden/server/af");
-  }
+  if (/^@codeden\/server\/af(?:\/|$)/.test(trimmed)) return true;
+  if (/^(?:@|~|#)?\/?src\/af(?:\/|$)/.test(trimmed)) return true;
+  if (/^(?:@|~|#)\/af(?:\/|$)/.test(trimmed)) return true;
+  if (/^apps\/server\/src\/af(?:\/|$)/.test(trimmed)) return true;
   if (trimmed.startsWith(".")) {
     const resolved = posix.normalize(posix.join(dirname(relPosix), trimmed));
     if (/(?:^|\/)src\/af(?:\/|$)/.test(resolved) || /(?:^|\/)af(?:\/|$)/.test(resolved)) {
@@ -387,6 +529,7 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
   const fsCallables = new Map();
   const fsNamespaces = new Set();
   const constBindings = new Map();
+  const requireNames = extractRequireFnNames(ast);
 
   for (const stmt of ast.program.body ?? []) {
     if (
@@ -442,7 +585,9 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
               item.imported.type === "Identifier"
                 ? item.imported.name
                 : String(item.imported.value);
-            if (FS_WRITE_FNS.has(imported)) {
+            if (imported === "promises") {
+              fsNamespaces.add(item.local.name);
+            } else if (FS_WRITE_FNS.has(imported)) {
               fsCallables.set(item.local.name, imported);
             }
           }
@@ -451,95 +596,43 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
     }
   }
 
-  walkEstree(ast.program, (node) => {
-    if (node.type === "VariableDeclarator" && node.init) {
-      const loadedSpec = extractModuleLoadSpecifier(node.init);
-      if (node.id?.type === "Identifier") {
-        constBindings.set(node.id.name, node.init);
-        if (loadedSpec) {
-          if (PROCESS_MODULE_SPECIFIER_RE.test(loadedSpec)) {
-            if (/^(?:node:)?child_process$/.test(loadedSpec)) cpNamespaces.add(node.id.name);
-            else cpCallables.set(node.id.name, loadedSpec);
-          }
-          if (FS_MODULE_SPECIFIER_RE.test(loadedSpec)) fsNamespaces.add(node.id.name);
-        }
-        const init = unwrapExpr(node.init);
-        if (init?.type === "CallExpression") {
-          const callee = unwrapExpr(init.callee);
-          const isPromisify =
-            (callee?.type === "Identifier" && callee.name === "promisify") ||
-            (callee?.type === "MemberExpression" && memberPropertyName(callee) === "promisify");
-          if (isPromisify && init.arguments?.[0]) {
-            const wrapped = resolveCpCallName(init.arguments[0]);
-            if (wrapped) cpCallables.set(node.id.name, wrapped);
-          }
-        }
-      } else if (node.id?.type === "ObjectPattern" && loadedSpec) {
-        registerDestructuredBindings(node.id, loadedSpec, cpCallables, fsCallables);
+  function resolveCpRef(rawExpr) {
+    const expr = unwrapExpr(rawExpr);
+    if (!expr) return null;
+    if (expr.type === "Identifier") {
+      return cpCallables.get(expr.name) ?? null;
+    }
+    if (expr.type === "MemberExpression") {
+      const prop = memberPropertyName(expr);
+      if (prop === "call" || prop === "apply" || prop === "bind") {
+        return resolveCpRef(expr.object);
       }
-    }
-
-    if (
-      enabledRules.has("no-direct-af-import-in-bots") &&
-      isBotsPath(relPosix) &&
-      !isAfDelegationBotsPath(relPosix)
-    ) {
-      const dynamicSpec =
-        node.type === "ImportExpression"
-          ? extractStaticString(node.source)
-          : node.type === "CallExpression" &&
-              node.callee?.type === "Identifier" &&
-              node.callee.name === "require"
-            ? extractStaticString(node.arguments?.[0])
-            : null;
-      if (dynamicSpec && specifierTargetsAfModule(dynamicSpec, relPosix)) {
-        violations.push({
-          rule: "no-direct-af-import-in-bots",
-          file: relPosix,
-          line: lineNumberAt(source, node.start ?? 0),
-          detail: dynamicSpec,
-        });
-      }
-    }
-  });
-
-  function resolveCpCallName(rawCallee) {
-    const callee = unwrapExpr(rawCallee);
-    if (!callee) return null;
-    if (callee.type === "Identifier") {
-      return cpCallables.get(callee.name) ?? null;
-    }
-    if (callee.type === "MemberExpression") {
-      const prop = memberPropertyName(callee);
       if (!prop || !CP_EXEC_FNS.has(prop)) return null;
-      const obj = unwrapExpr(callee.object);
+      const obj = unwrapExpr(expr.object);
       if (obj?.type === "Identifier" && cpNamespaces.has(obj.name)) {
         return `${obj.name}.${prop}`;
       }
-      if (
-        obj?.type === "CallExpression" &&
-        obj.callee?.type === "Identifier" &&
-        obj.callee.name === "require" &&
-        obj.arguments?.[0]?.type === "Literal" &&
-        typeof obj.arguments[0].value === "string" &&
-        PROCESS_MODULE_SPECIFIER_RE.test(obj.arguments[0].value)
-      ) {
+      const inlineSpec = extractModuleLoadSpecifier(obj, constBindings, requireNames);
+      if (inlineSpec && PROCESS_MODULE_SPECIFIER_RE.test(inlineSpec)) {
         return `child_process.${prop}`;
       }
     }
     return null;
   }
 
-  function resolveFsWriteName(rawCallee) {
-    const callee = unwrapExpr(rawCallee);
-    if (!callee) return null;
-    if (callee.type === "Identifier") {
-      return fsCallables.get(callee.name) ?? null;
+  function resolveFsWriteRef(rawExpr) {
+    const expr = unwrapExpr(rawExpr);
+    if (!expr) return null;
+    if (expr.type === "Identifier") {
+      return fsCallables.get(expr.name) ?? null;
     }
-    if (callee.type === "MemberExpression") {
-      const prop = memberPropertyName(callee);
+    if (expr.type === "MemberExpression") {
+      const prop = memberPropertyName(expr);
+      if (prop === "call" || prop === "apply" || prop === "bind") {
+        return resolveFsWriteRef(expr.object);
+      }
       if (!prop || !FS_WRITE_FNS.has(prop)) return null;
-      const obj = unwrapExpr(callee.object);
+      const obj = unwrapExpr(expr.object);
       if (obj?.type === "Identifier" && fsNamespaces.has(obj.name)) {
         return `${obj.name}.${prop}`;
       }
@@ -549,21 +642,151 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
           return `${rootObj.name}.promises.${prop}`;
         }
       }
+      const inlineSpec = extractModuleLoadSpecifier(obj, constBindings, requireNames);
+      if (inlineSpec && FS_MODULE_SPECIFIER_RE.test(inlineSpec)) {
+        return `fs.${prop}`;
+      }
     }
     return null;
   }
 
   walkEstree(ast.program, (node) => {
+    if (node.type === "VariableDeclarator" && node.init) {
+      if (node.id?.type === "Identifier") {
+        constBindings.set(node.id.name, node.init);
+      }
+      const loadedSpec = extractModuleLoadSpecifier(node.init, constBindings, requireNames);
+      if (loadedSpec) {
+        registerPatternBindings(
+          node.id,
+          loadedSpec,
+          cpCallables,
+          cpNamespaces,
+          fsCallables,
+          fsNamespaces,
+        );
+      } else if (node.id?.type === "Identifier") {
+        const init = unwrapExpr(node.init);
+        const cpAlias = resolveCpRef(init);
+        if (cpAlias) cpCallables.set(node.id.name, cpAlias);
+        const fsAlias = resolveFsWriteRef(init);
+        if (fsAlias) fsCallables.set(node.id.name, fsAlias);
+        if (init?.type === "MemberExpression" && memberPropertyName(init) === "promises") {
+          const rootObj = unwrapExpr(init.object);
+          if (rootObj?.type === "Identifier" && fsNamespaces.has(rootObj.name)) {
+            fsNamespaces.add(node.id.name);
+          }
+        }
+        if (init?.type === "CallExpression") {
+          const callee = unwrapExpr(init.callee);
+          const isPromisify =
+            (callee?.type === "Identifier" && callee.name === "promisify") ||
+            (callee?.type === "MemberExpression" && memberPropertyName(callee) === "promisify");
+          if (isPromisify && init.arguments?.[0]) {
+            const wrapped = resolveCpRef(init.arguments[0]);
+            if (wrapped) cpCallables.set(node.id.name, wrapped);
+          }
+        }
+      }
+    }
+
+    if (
+      node.type === "CallExpression" &&
+      node.callee?.type === "MemberExpression" &&
+      memberPropertyName(node.callee) === "then"
+    ) {
+      const loadedSpec = extractModuleLoadSpecifier(
+        node.callee.object,
+        constBindings,
+        requireNames,
+      );
+      const cb = unwrapExpr(node.arguments?.[0]);
+      if (
+        loadedSpec &&
+        (cb?.type === "ArrowFunctionExpression" || cb?.type === "FunctionExpression") &&
+        cb.params?.[0]
+      ) {
+        registerPatternBindings(
+          cb.params[0],
+          loadedSpec,
+          cpCallables,
+          cpNamespaces,
+          fsCallables,
+          fsNamespaces,
+        );
+      }
+    }
+
+    if (
+      enabledRules.has("no-direct-af-import-in-bots") &&
+      isBotsPath(relPosix) &&
+      !isAfDelegationBotsPath(relPosix)
+    ) {
+      const dynamicTarget =
+        node.type === "ImportExpression"
+          ? node.source
+          : node.type === "CallExpression" &&
+              unwrapExpr(node.callee)?.type === "Identifier" &&
+              requireNames.has(unwrapExpr(node.callee).name)
+            ? node.arguments?.[0]
+            : null;
+      if (dynamicTarget) {
+        const fragments = [];
+        collectStringFragments(dynamicTarget, constBindings, fragments);
+        const hit = fragments.find((f) => specifierTargetsAfModule(f, relPosix));
+        if (hit) {
+          violations.push({
+            rule: "no-direct-af-import-in-bots",
+            file: relPosix,
+            line: lineNumberAt(source, node.start ?? 0),
+            detail: hit,
+          });
+        }
+      }
+    }
+  });
+
+  walkEstree(ast.program, (node) => {
+    if (
+      node.type === "TaggedTemplateExpression" &&
+      enabledRules.has("no-af-spawn-outside-bridge") &&
+      !AF_SPAWN_ALLOWLIST.has(relPosix)
+    ) {
+      const cpTag = resolveCpRef(node.tag);
+      if (cpTag) {
+        const fragments = [];
+        collectStringFragments(node.quasi, constBindings, fragments);
+        if (fragments.some((f) => fragmentInvokesAfBinary(f))) {
+          violations.push({
+            rule: "no-af-spawn-outside-bridge",
+            file: relPosix,
+            line: lineNumberAt(source, node.start ?? 0),
+            detail: `${cpTag}\`...\``,
+          });
+        }
+      }
+      return;
+    }
+
     if (node.type !== "CallExpression") return;
 
     if (enabledRules.has("no-af-spawn-outside-bridge") && !AF_SPAWN_ALLOWLIST.has(relPosix)) {
-      const cpCall = resolveCpCallName(node.callee);
+      const cpCall = resolveCpRef(node.callee);
       if (cpCall) {
+        const callee = unwrapExpr(node.callee);
+        const isCallOrApply =
+          callee?.type === "MemberExpression" &&
+          (memberPropertyName(callee) === "call" ||
+            memberPropertyName(callee) === "apply" ||
+            memberPropertyName(callee) === "bind");
+        const argSlice = isCallOrApply
+          ? (node.arguments ?? []).slice(1, 3)
+          : (node.arguments ?? []).slice(0, 2);
         const fragments = [];
-        for (const arg of (node.arguments ?? []).slice(0, 2)) {
+        for (const arg of argSlice) {
           collectStringFragments(arg, constBindings, fragments);
         }
-        if (fragments.some(fragmentInvokesAfBinary)) {
+        if (fragments.some((f) => fragmentInvokesAfBinary(f))) {
           violations.push({
             rule: "no-af-spawn-outside-bridge",
             file: relPosix,
@@ -575,19 +798,35 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
     }
 
     if (enabledRules.has("no-agent-flow-write")) {
-      const fsWrite = resolveFsWriteName(node.callee);
+      const fsWrite = resolveFsWriteRef(node.callee);
       if (fsWrite) {
         const baseFn = fsWrite.split(".").pop() ?? fsWrite;
-        if ((baseFn === "open" || baseFn === "openSync") && isReadOnlyOpenMode(node)) return;
-        const pathArgs =
-          baseFn === "rename" ||
-          baseFn === "renameSync" ||
-          baseFn === "cp" ||
-          baseFn === "cpSync" ||
-          baseFn === "copyFile" ||
-          baseFn === "copyFileSync"
-            ? (node.arguments ?? []).slice(0, 2)
-            : (node.arguments ?? []).slice(0, 1);
+        if (
+          (baseFn === "open" || baseFn === "openSync") &&
+          isReadOnlyOpenMode(node, constBindings)
+        ) {
+          return;
+        }
+        const callee = unwrapExpr(node.callee);
+        const isCallOrApply =
+          callee?.type === "MemberExpression" &&
+          (memberPropertyName(callee) === "call" ||
+            memberPropertyName(callee) === "apply" ||
+            memberPropertyName(callee) === "bind");
+        const rawArgs = isCallOrApply ? (node.arguments ?? []).slice(1) : (node.arguments ?? []);
+        const twoPathFns = new Set([
+          "rename",
+          "renameSync",
+          "cp",
+          "cpSync",
+          "copyFile",
+          "copyFileSync",
+          "symlink",
+          "symlinkSync",
+          "link",
+          "linkSync",
+        ]);
+        const pathArgs = twoPathFns.has(baseFn) ? rawArgs.slice(0, 2) : rawArgs.slice(0, 1);
         const fragments = [];
         for (const arg of pathArgs) {
           collectStringFragments(arg, constBindings, fragments);
@@ -608,7 +847,7 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
 }
 
 export function scanSingleCore(rootDir, opts = {}) {
-  const files = collectAppSourceFiles(rootDir);
+  const files = collectScopedSourceFiles(rootDir);
   const violations = [];
   for (const { fullPath, relPosix } of files) {
     const raw = readFileSync(fullPath, "utf8");

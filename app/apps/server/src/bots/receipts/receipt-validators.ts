@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { inflateRawSync, inflateSync } from "node:zlib";
 import { z } from "zod";
 
 export const DELIVERABLE_TYPES = [
@@ -22,6 +23,11 @@ export const DeliverableTypeSchema = z.enum(DELIVERABLE_TYPES);
 export const RECEIPT_STATES = ["DRAFT", "VALIDATED", "INVALID", "SIGNED_OFF", "SEALED"] as const;
 
 export type ReceiptState = (typeof RECEIPT_STATES)[number];
+
+export const DESK_ONLY_DELIVERABLE_TYPES: ReadonlySet<DeliverableType> = new Set([
+  "external_effect",
+  "af_run",
+]);
 
 export const DEFAULT_SIGNOFF_REQUIRED: Readonly<Record<DeliverableType, boolean>> = Object.freeze({
   csv: false,
@@ -152,11 +158,11 @@ const LEAK_PATTERNS: ReadonlyArray<{ readonly code: string; readonly re: RegExp 
   },
   {
     code: "leak_github_token",
-    re: /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{16,256}|github_pat_[A-Za-z0-9_]{20,256})(?![A-Za-z0-9_-])/,
+    re: /(?<![A-Za-z0-9_-])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])/,
   },
   {
     code: "leak_provider_sk_token",
-    re: /(?<![A-Za-z0-9_-])(?:(?:sk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{16,256}|xai-[A-Za-z0-9_-]{16,256}|glpat-[A-Za-z0-9_-]{16,256}|npm_[A-Za-z0-9]{20,256})(?![A-Za-z0-9_-])/,
+    re: /(?<![A-Za-z0-9_-])(?:(?:sk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})(?![A-Za-z0-9_-])/,
   },
   {
     code: "leak_aws_key",
@@ -164,23 +170,23 @@ const LEAK_PATTERNS: ReadonlyArray<{ readonly code: string; readonly re: RegExp 
   },
   {
     code: "leak_slack_or_channel_token",
-    re: /(?<![A-Za-z0-9_-])(?:xox[baprs]-[A-Za-z0-9-]{10,256}|cdc_[A-Za-z0-9_-]{16,256}|whsec_[A-Za-z0-9_-]{16,256}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/,
+    re: /(?<![A-Za-z0-9_-])(?:xox[baprs]-[A-Za-z0-9-]{10,}|cdc_[A-Za-z0-9_-]{16,}|whsec_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/,
   },
   {
     code: "leak_jwt",
-    re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,512}(?![A-Za-z0-9_-])/,
+    re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/,
   },
   {
     code: "leak_auth_bearer",
-    re: /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,512}/i,
+    re: /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/i,
   },
   {
     code: "leak_url_credentials",
-    re: /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^/\s:@]{1,128}:[^/\s@]{1,256}@/i,
+    re: /\b[a-z][a-z0-9+.-]{1,15}:\/\/[^/\s:@]{1,128}:[^/\s@]{1,}@/i,
   },
   {
     code: "leak_secret_assignment",
-    re: /(?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|pwd)(?:["']?)\s*[:=]\s*(?!\[REDACTED\])(?:"[^"\r\n]{4,256}"|'[^'\r\n]{4,256}'|[^\s"',;&}\])]{4,256})/i,
+    re: /(?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd|pwd)(?:["']?)\s*[:=]\s*(?!\[REDACTED\])(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s"',;&}\])]{4,})/i,
   },
 ];
 
@@ -199,6 +205,7 @@ const HEX_40_RE = /^[a-f0-9]{40}$/i;
 const STRICT_NUMBER_RE = /^-?\d+(?:\.\d+)?$/;
 const STRICT_INTEGER_RE = /^-?\d+$/;
 const FORMULA_PREFIX_CHARS = new Set(["=", "+", "-", "@", "\t", "\r"]);
+const MAX_PDF_INFLATE_BYTES = 2 * 1024 * 1024;
 
 function parseRfc4180Csv(input: string): {
   readonly rows: readonly (readonly string[])[];
@@ -279,26 +286,31 @@ function parseRfc4180Csv(input: string): {
   return { rows };
 }
 
-const CsvColumnSpecSchema = z.object({
-  name: z.string().min(1),
-  type: z.enum(["string", "number", "integer", "boolean"]).default("string"),
-  required: z.boolean().default(false),
-});
+const CsvColumnSpecSchema = z
+  .object({
+    name: z.string().min(1),
+    type: z.enum(["string", "number", "integer", "boolean"]).default("string"),
+    required: z.boolean().default(false),
+  })
+  .strict();
 
-const CsvSpecSchema = z.object({
-  columns: z.array(CsvColumnSpecSchema).optional(),
-  minRows: z.number().int().min(0).optional(),
-  maxRows: z.number().int().min(0).optional(),
-  reconciliation: z
-    .object({
-      billedColumn: z.string().min(1),
-      adjustmentColumn: z.string().min(1),
-      paidColumn: z.string().min(1),
-      balanceColumn: z.string().min(1),
-      tolerance: z.number().finite().min(0).default(0.005),
-    })
-    .optional(),
-});
+const CsvSpecSchema = z
+  .object({
+    columns: z.array(CsvColumnSpecSchema).optional(),
+    minRows: z.number().int().min(0).optional(),
+    maxRows: z.number().int().min(0).optional(),
+    reconciliation: z
+      .object({
+        billedColumn: z.string().min(1),
+        adjustmentColumn: z.string().min(1),
+        paidColumn: z.string().min(1),
+        balanceColumn: z.string().min(1),
+        tolerance: z.number().finite().min(0).default(0.005),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
 
 const csvValidator: DeliverableValidator = {
   id: "validator.csv",
@@ -355,8 +367,11 @@ const csvValidator: DeliverableValidator = {
 
     for (let hIdx = 0; hIdx < header.length; hIdx += 1) {
       const hVal = header[hIdx] ?? "";
-      const first = hVal.charAt(0);
-      if (FORMULA_PREFIX_CHARS.has(first)) {
+      const hTrimmed = hVal.trim();
+      if (
+        FORMULA_PREFIX_CHARS.has(hVal.charAt(0)) ||
+        FORMULA_PREFIX_CHARS.has(hTrimmed.charAt(0))
+      ) {
         findings.push({
           code: "csv_formula_injection",
           message: `Header cell at col ${hIdx} begins with forbidden formula prefix`,
@@ -451,23 +466,27 @@ const csvValidator: DeliverableValidator = {
       } else {
         for (let rIdx = 0; rIdx < dataRows.length; rIdx += 1) {
           const row = dataRows[rIdx] ?? [];
-          const billed = Number(row[bIdx]);
-          const adj = Number(row[aIdx]);
-          const paid = Number(row[pIdx]);
-          const bal = Number(row[balIdx]);
+          const bStr = (row[bIdx] ?? "").trim();
+          const aStr = (row[aIdx] ?? "").trim();
+          const pStr = (row[pIdx] ?? "").trim();
+          const balStr = (row[balIdx] ?? "").trim();
           if (
-            !Number.isFinite(billed) ||
-            !Number.isFinite(adj) ||
-            !Number.isFinite(paid) ||
-            !Number.isFinite(bal)
+            !STRICT_NUMBER_RE.test(bStr) ||
+            !STRICT_NUMBER_RE.test(aStr) ||
+            !STRICT_NUMBER_RE.test(pStr) ||
+            !STRICT_NUMBER_RE.test(balStr)
           ) {
             findings.push({
               code: "csv_reconciliation_non_numeric",
-              message: `Non-numeric reconciliation value at row ${rIdx + 1}`,
+              message: `Empty or non-numeric reconciliation value at row ${rIdx + 1}`,
               path: `row[${rIdx + 1}]`,
             });
             continue;
           }
+          const billed = Number(bStr);
+          const adj = Number(aStr);
+          const paid = Number(pStr);
+          const bal = Number(balStr);
           const expected = billed - adj - paid;
           if (Math.abs(expected - bal) > tolerance) {
             findings.push({
@@ -496,6 +515,111 @@ function decodePdfNameHexEscapes(raw: string): string {
   );
 }
 
+function extractPdfLiteralStringsLinear(decoded: string): string {
+  const chunks: string[] = [];
+  let i = 0;
+  const n = decoded.length;
+  while (i < n) {
+    if (decoded.charCodeAt(i) !== 0x28) {
+      i += 1;
+      continue;
+    }
+    i += 1;
+    let depth = 1;
+    let buf = "";
+    while (i < n && depth > 0) {
+      const code = decoded.charCodeAt(i);
+      if (code === 0x5c && i + 1 < n) {
+        buf += decoded.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      if (code === 0x28) {
+        depth += 1;
+        buf += "(";
+        i += 1;
+        continue;
+      }
+      if (code === 0x29) {
+        depth -= 1;
+        if (depth > 0) buf += ")";
+        i += 1;
+        continue;
+      }
+      buf += decoded.charAt(i);
+      i += 1;
+    }
+    if (depth === 0 && buf.length > 0) {
+      chunks.push(buf);
+    }
+  }
+  return chunks.join(" ");
+}
+
+function decompressPdfStreams(rawBytes: Buffer): {
+  readonly decompressedTexts: readonly string[];
+  readonly unreadableCompressedStream: boolean;
+} {
+  const decompressedTexts: string[] = [];
+  let unreadableCompressedStream = false;
+  const streamToken = Buffer.from("stream", "ascii");
+  const endStreamToken = Buffer.from("endstream", "ascii");
+  let cursor = 0;
+
+  while (cursor < rawBytes.length) {
+    const startIdx = rawBytes.indexOf(streamToken, cursor);
+    if (startIdx === -1) break;
+    const prevByte = startIdx > 0 ? rawBytes[startIdx - 1] : 0x20;
+    const isWordBoundary =
+      prevByte === 0x0a || prevByte === 0x0d || prevByte === 0x20 || prevByte === 0x3e;
+    if (!isWordBoundary) {
+      cursor = startIdx + streamToken.length;
+      continue;
+    }
+    let bodyStart = startIdx + streamToken.length;
+    if (rawBytes[bodyStart] === 0x0d && rawBytes[bodyStart + 1] === 0x0a) {
+      bodyStart += 2;
+    } else if (rawBytes[bodyStart] === 0x0a || rawBytes[bodyStart] === 0x0d) {
+      bodyStart += 1;
+    } else {
+      cursor = startIdx + streamToken.length;
+      continue;
+    }
+    const endIdx = rawBytes.indexOf(endStreamToken, bodyStart);
+    if (endIdx === -1) break;
+    let bodyEnd = endIdx;
+    while (
+      bodyEnd > bodyStart &&
+      (rawBytes[bodyEnd - 1] === 0x0a || rawBytes[bodyEnd - 1] === 0x0d)
+    ) {
+      bodyEnd -= 1;
+    }
+    const headerSlice = rawBytes.subarray(Math.max(0, startIdx - 512), startIdx).toString("latin1");
+    const isFlateOrObjStm =
+      /\/FlateDecode(?![A-Za-z0-9])/i.test(headerSlice) ||
+      /\/ObjStm(?![A-Za-z0-9])/i.test(headerSlice);
+    const compressed = rawBytes.subarray(bodyStart, bodyEnd);
+    if (isFlateOrObjStm && compressed.length > 0) {
+      let inflated: Buffer | null = null;
+      try {
+        inflated = inflateSync(compressed, { maxOutputLength: MAX_PDF_INFLATE_BYTES });
+      } catch {
+        try {
+          inflated = inflateRawSync(compressed, { maxOutputLength: MAX_PDF_INFLATE_BYTES });
+        } catch {
+          unreadableCompressedStream = true;
+        }
+      }
+      if (inflated) {
+        decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
+      }
+    }
+    cursor = endIdx + endStreamToken.length;
+  }
+
+  return { decompressedTexts, unreadableCompressedStream };
+}
+
 const PDF_FORBIDDEN_TOKENS: ReadonlyArray<{ readonly code: string; readonly re: RegExp }> = [
   { code: "pdf_javascript_forbidden", re: /\/JavaScript(?![A-Za-z0-9])/i },
   { code: "pdf_js_forbidden", re: /\/JS(?![A-Za-z0-9])/i },
@@ -505,12 +629,19 @@ const PDF_FORBIDDEN_TOKENS: ReadonlyArray<{ readonly code: string; readonly re: 
   { code: "pdf_rich_media_forbidden", re: /\/RichMedia(?![A-Za-z0-9])/i },
   { code: "pdf_embedded_file_forbidden", re: /\/EmbeddedFile(?![A-Za-z0-9])/i },
   { code: "pdf_xfa_forbidden", re: /\/XFA(?![A-Za-z0-9])/i },
+  { code: "pdf_uri_action_forbidden", re: /\/URI(?![A-Za-z0-9])/i },
+  { code: "pdf_submit_form_forbidden", re: /\/SubmitForm(?![A-Za-z0-9])/i },
+  { code: "pdf_gotor_forbidden", re: /\/GoToR(?![A-Za-z0-9])/i },
+  { code: "pdf_import_data_forbidden", re: /\/ImportData(?![A-Za-z0-9])/i },
+  { code: "pdf_encrypted_forbidden", re: /\/Encrypt(?![A-Za-z0-9])/i },
 ];
 
-const PdfSpecSchema = z.object({
-  minPages: z.number().int().min(1).default(1),
-  maxPages: z.number().int().min(1).default(10_000),
-});
+const PdfSpecSchema = z
+  .object({
+    minPages: z.number().int().min(1).default(1),
+    maxPages: z.number().int().min(1).default(10_000),
+  })
+  .strict();
 
 const pdfValidator: DeliverableValidator = {
   id: "validator.pdf",
@@ -527,8 +658,17 @@ const pdfValidator: DeliverableValidator = {
     }
 
     const decoded = decodePdfNameHexEscapes(rawLatin1);
+    const { decompressedTexts, unreadableCompressedStream } = decompressPdfStreams(artifact.bytes);
+    if (unreadableCompressedStream) {
+      findings.push({
+        code: "pdf_unreadable_compressed_stream",
+        message: "Failed to decompress FlateDecode or ObjStm stream; rejecting fail-closed",
+      });
+    }
+
+    const allInspectable = [decoded, ...decompressedTexts].join("\n");
     for (const token of PDF_FORBIDDEN_TOKENS) {
-      if (token.re.test(decoded)) {
+      if (token.re.test(allInspectable)) {
         findings.push({
           code: token.code,
           message: `Forbidden active PDF action detected (${token.code})`,
@@ -536,7 +676,7 @@ const pdfValidator: DeliverableValidator = {
       }
     }
 
-    const pageMatches = decoded.match(/\/Type\s*\/Page(?![A-Za-z0-9])/g) ?? [];
+    const pageMatches = allInspectable.match(/\/Type\s*\/Page(?![A-Za-z0-9])/g) ?? [];
     const pageCount = pageMatches.length;
     const spec = artifact.spec ? PdfSpecSchema.parse(artifact.spec) : PdfSpecSchema.parse({});
     if (pageCount < spec.minPages || pageCount > spec.maxPages) {
@@ -546,7 +686,7 @@ const pdfValidator: DeliverableValidator = {
       });
     }
 
-    const extractedText = (decoded.match(/\((?:\\.|[^\\)])*\)/g) ?? []).join(" ");
+    const extractedText = extractPdfLiteralStringsLinear(allInspectable);
     const extractedTextSha256 = sha256Hex(extractedText);
 
     return {
@@ -559,29 +699,53 @@ const pdfValidator: DeliverableValidator = {
   },
 };
 
-const MediaProbePayloadSchema = z.object({
-  durationSec: z.number().finite().positive(),
-  width: z.number().int().positive(),
-  height: z.number().int().positive(),
-  videoCodec: z.string().trim().min(1),
-  audioCodec: z.string().trim().min(1).optional(),
-  fps: z.number().finite().positive(),
-  hasAudioTrack: z.boolean(),
-  loudnessLufs: z.number().finite().optional(),
-});
+function hasValidMediaMagic(buf: Buffer): boolean {
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") return true;
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return true;
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WAVE"
+  ) {
+    return true;
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).toString("ascii") === "OggS") return true;
+  if (buf.length >= 3 && buf.subarray(0, 3).toString("ascii") === "ID3") return true;
+  return false;
+}
 
-const MediaSpecSchema = z.object({
-  minDurationSec: z.number().finite().positive().optional(),
-  maxDurationSec: z.number().finite().positive().optional(),
-  expectedWidth: z.number().int().positive().optional(),
-  expectedHeight: z.number().int().positive().optional(),
-  allowedVideoCodecs: z.array(z.string().min(1)).optional(),
-  minFps: z.number().finite().positive().optional(),
-  maxFps: z.number().finite().positive().optional(),
-  requireAudioTrack: z.boolean().default(true),
-  minLoudnessLufs: z.number().finite().optional(),
-  maxLoudnessLufs: z.number().finite().optional(),
-});
+export const MediaProbePayloadSchema = z
+  .object({
+    mediaVaultRef: z.string().trim().min(1),
+    mediaSha256: z.string().regex(HEX_64_RE),
+    durationSec: z.number().finite().positive(),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    videoCodec: z.string().trim().min(1),
+    audioCodec: z.string().trim().min(1).optional(),
+    fps: z.number().finite().positive(),
+    hasAudioTrack: z.boolean(),
+    loudnessLufs: z.number().finite().optional(),
+  })
+  .strict();
+
+const MediaSpecSchema = z
+  .object({
+    minDurationSec: z.number().finite().positive().optional(),
+    maxDurationSec: z.number().finite().positive().optional(),
+    expectedWidth: z.number().int().positive().optional(),
+    expectedHeight: z.number().int().positive().optional(),
+    allowedVideoCodecs: z.array(z.string().min(1)).optional(),
+    minFps: z.number().finite().positive().optional(),
+    maxFps: z.number().finite().positive().optional(),
+    requireAudioTrack: z.boolean().default(true),
+    minLoudnessLufs: z.number().finite().optional(),
+    maxLoudnessLufs: z.number().finite().optional(),
+    trustedProbeSha256: z.string().regex(HEX_64_RE).optional(),
+  })
+  .strict();
 
 const mediaValidator: DeliverableValidator = {
   id: "validator.media",
@@ -600,12 +764,50 @@ const mediaValidator: DeliverableValidator = {
     if (!probeResult.success) {
       findings.push({
         code: "media_invalid_probe_schema",
-        message: "Media probe payload missing required fields",
+        message: "Media probe payload invalid or contains unknown fields",
       });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const probe = probeResult.data;
     const spec = artifact.spec ? MediaSpecSchema.parse(artifact.spec) : MediaSpecSchema.parse({});
+
+    if (!artifact.vault) {
+      findings.push({
+        code: "media_missing_vault",
+        message: "Vault is required to verify media artifact bytes",
+      });
+    } else {
+      const mediaBlob = artifact.vault.get(probe.mediaVaultRef);
+      if (!mediaBlob) {
+        findings.push({
+          code: "media_blob_missing",
+          message: `Media blob '${probe.mediaVaultRef}' not found in vault`,
+        });
+      } else {
+        if (mediaBlob.sha256 !== probe.mediaSha256.toLowerCase()) {
+          findings.push({
+            code: "media_blob_hash_mismatch",
+            message: "Media binary SHA-256 does not match probe mediaSha256",
+          });
+        }
+        if (!hasValidMediaMagic(mediaBlob.bytes)) {
+          findings.push({
+            code: "media_invalid_container_magic",
+            message: "Media binary lacks recognized MP4/WebM/WAV/OGG/MP3 container magic bytes",
+          });
+        }
+      }
+    }
+
+    if (
+      spec.trustedProbeSha256 &&
+      artifact.artifactSha256.toLowerCase() !== spec.trustedProbeSha256.toLowerCase()
+    ) {
+      findings.push({
+        code: "media_untrusted_probe",
+        message: "Media probe digest does not match Desk-generated trustedProbeSha256",
+      });
+    }
 
     if (spec.minDurationSec !== undefined && probe.durationSec < spec.minDurationSec) {
       findings.push({
@@ -663,32 +865,38 @@ const mediaValidator: DeliverableValidator = {
   },
 };
 
-const ImageSetItemSchema = z.object({
-  width: z.number().int().positive(),
-  height: z.number().int().positive(),
-  colorSpace: z.string().trim().min(1),
-  bytes: z.number().int().positive(),
-  alt: z.string(),
-  vaultRef: z.string().trim().min(1).optional(),
-  sha256: z.string().regex(HEX_64_RE).optional(),
-});
+export const ImageSetItemSchema = z
+  .object({
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+    colorSpace: z.string().trim().min(1),
+    bytes: z.number().int().positive(),
+    alt: z.string(),
+    vaultRef: z.string().trim().min(1),
+    sha256: z.string().regex(HEX_64_RE),
+  })
+  .strict();
 
-const ImageSetPayloadSchema = z.object({
-  images: z.array(ImageSetItemSchema),
-});
+export const ImageSetPayloadSchema = z
+  .object({
+    images: z.array(ImageSetItemSchema),
+  })
+  .strict();
 
-const ImageSetSpecSchema = z.object({
-  minCount: z.number().int().min(1).default(1),
-  maxCount: z.number().int().min(1).default(50),
-  expectedWidth: z.number().int().positive().optional(),
-  expectedHeight: z.number().int().positive().optional(),
-  allowedColorSpaces: z.array(z.string().min(1)).default(["srgb", "display-p3"]),
-  maxBytesPerImage: z
-    .number()
-    .int()
-    .positive()
-    .default(10 * 1024 * 1024),
-});
+const ImageSetSpecSchema = z
+  .object({
+    minCount: z.number().int().min(1).default(1),
+    maxCount: z.number().int().min(1).default(50),
+    expectedWidth: z.number().int().positive().optional(),
+    expectedHeight: z.number().int().positive().optional(),
+    allowedColorSpaces: z.array(z.string().min(1)).default(["srgb", "display-p3"]),
+    maxBytesPerImage: z
+      .number()
+      .int()
+      .positive()
+      .default(10 * 1024 * 1024),
+  })
+  .strict();
 
 function hasValidImageMagic(buf: Buffer): boolean {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -722,7 +930,10 @@ const imageSetValidator: DeliverableValidator = {
     }
     const payloadResult = ImageSetPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({ code: "image_set_invalid_schema", message: "Invalid image_set payload" });
+      findings.push({
+        code: "image_set_invalid_schema",
+        message: "Invalid image_set payload (vaultRef and sha256 required; unknown keys forbidden)",
+      });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const { images } = payloadResult.data;
@@ -735,6 +946,14 @@ const imageSetValidator: DeliverableValidator = {
         code: "image_set_count_out_of_range",
         message: `Image count ${images.length} outside [${spec.minCount}, ${spec.maxCount}]`,
       });
+    }
+
+    if (!artifact.vault) {
+      findings.push({
+        code: "image_set_missing_vault",
+        message: "Vault is required to verify image_set member blobs",
+      });
+      return { validatorId: this.id, version: this.version, pass: false, findings };
     }
 
     for (let i = 0; i < images.length; i += 1) {
@@ -775,29 +994,34 @@ const imageSetValidator: DeliverableValidator = {
           path: `images[${i}].bytes`,
         });
       }
-      if (img.vaultRef && artifact.vault) {
-        const blob = artifact.vault.get(img.vaultRef);
-        if (!blob) {
+      const blob = artifact.vault.get(img.vaultRef);
+      if (!blob) {
+        findings.push({
+          code: "image_set_missing_blob",
+          message: `Image ${i} vaultRef '${img.vaultRef}' not found`,
+          path: `images[${i}].vaultRef`,
+        });
+      } else {
+        if (blob.sha256 !== img.sha256.toLowerCase()) {
           findings.push({
-            code: "image_set_missing_blob",
-            message: `Image ${i} vaultRef '${img.vaultRef}' not found`,
+            code: "image_set_hash_mismatch",
+            message: `Image ${i} hash mismatch`,
+            path: `images[${i}].sha256`,
+          });
+        }
+        if (blob.bytes.byteLength !== img.bytes) {
+          findings.push({
+            code: "image_set_byte_length_mismatch",
+            message: `Image ${i} declared bytes ${img.bytes} !== actual ${blob.bytes.byteLength}`,
+            path: `images[${i}].bytes`,
+          });
+        }
+        if (!hasValidImageMagic(blob.bytes)) {
+          findings.push({
+            code: "image_set_invalid_magic",
+            message: `Image ${i} bytes lack valid PNG/JPEG/WebP header`,
             path: `images[${i}].vaultRef`,
           });
-        } else {
-          if (img.sha256 && blob.sha256 !== img.sha256.toLowerCase()) {
-            findings.push({
-              code: "image_set_hash_mismatch",
-              message: `Image ${i} hash mismatch`,
-              path: `images[${i}].sha256`,
-            });
-          }
-          if (!hasValidImageMagic(blob.bytes)) {
-            findings.push({
-              code: "image_set_invalid_magic",
-              message: `Image ${i} bytes lack valid PNG/JPEG/WebP header`,
-              path: `images[${i}].vaultRef`,
-            });
-          }
         }
       }
     }
@@ -808,6 +1032,10 @@ const imageSetValidator: DeliverableValidator = {
 
 const EMAIL_ADDR_RE = /^[^\s@<>(),;:"[\]\\]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$/;
 const URL_EXTRACT_RE = /\b((?:https?|javascript|data):[^\s<>"')]+)/gi;
+const PROTOCOL_RELATIVE_URL_RE =
+  /(?:^|[\s(<"'])(\/\/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:\/[^\s<>"')]*)?)/g;
+const SCHEMELESS_WWW_RE =
+  /(?<![A-Za-z0-9@/:.-])\b(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\/[^\s<>"')]*)?)/gi;
 
 function hasHeaderInjection(value: string): boolean {
   return value.includes("\r") || value.includes("\n") || value.includes("\0");
@@ -833,32 +1061,56 @@ function extractLinkDomains(text: string): {
       forbiddenSchemes.add("malformed_url");
     }
   }
+  for (const match of text.matchAll(PROTOCOL_RELATIVE_URL_RE)) {
+    const rawRef = match[1] ?? "";
+    try {
+      const parsed = new URL(`https:${rawRef}`);
+      domains.add(parsed.hostname.toLowerCase());
+    } catch {
+      forbiddenSchemes.add("malformed_url");
+    }
+  }
+  for (const match of text.matchAll(SCHEMELESS_WWW_RE)) {
+    const rawRef = match[1] ?? "";
+    try {
+      const parsed = new URL(`https://${rawRef}`);
+      domains.add(parsed.hostname.toLowerCase());
+    } catch {
+      forbiddenSchemes.add("malformed_url");
+    }
+  }
   return { domains: [...domains], forbiddenSchemes: [...forbiddenSchemes] };
 }
 
-const EmailDraftPayloadSchema = z.object({
-  from: z.string().min(1),
-  to: z.array(z.string().min(1)).min(1),
-  cc: z.array(z.string().min(1)).default([]),
-  subject: z.string().min(1),
-  body: z.string().min(1),
-  attachments: z
-    .array(
-      z.object({
-        name: z.string().min(1),
-        vaultRef: z.string().min(1),
-        sha256: z.string().regex(HEX_64_RE),
-      }),
-    )
-    .default([]),
-});
+const EmailDraftPayloadSchema = z
+  .object({
+    from: z.string().min(1),
+    to: z.array(z.string().min(1)).min(1),
+    cc: z.array(z.string().min(1)).default([]),
+    subject: z.string().min(1),
+    body: z.string().min(1),
+    attachments: z
+      .array(
+        z
+          .object({
+            name: z.string().min(1),
+            vaultRef: z.string().min(1),
+            sha256: z.string().regex(HEX_64_RE),
+          })
+          .strict(),
+      )
+      .default([]),
+  })
+  .strict();
 
-const EmailDraftSpecSchema = z.object({
-  allowedRecipientDomains: z.array(z.string().min(1)).optional(),
-  deniedRecipientDomains: z.array(z.string().min(1)).optional(),
-  knownRecipients: z.array(z.string().min(1)).optional(),
-  allowedLinkDomains: z.array(z.string().min(1)).optional(),
-});
+const EmailDraftSpecSchema = z
+  .object({
+    allowedRecipientDomains: z.array(z.string().min(1)).optional(),
+    deniedRecipientDomains: z.array(z.string().min(1)).optional(),
+    knownRecipients: z.array(z.string().min(1)).optional(),
+    allowedLinkDomains: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
 
 const emailDraftValidator: DeliverableValidator = {
   id: "validator.email_draft",
@@ -875,7 +1127,10 @@ const emailDraftValidator: DeliverableValidator = {
     }
     const payloadResult = EmailDraftPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({ code: "email_invalid_schema", message: "Invalid email_draft payload" });
+      findings.push({
+        code: "email_invalid_schema",
+        message: "Invalid email_draft payload or unexpected fields",
+      });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const email = payloadResult.data;
@@ -888,6 +1143,7 @@ const emailDraftValidator: DeliverableValidator = {
       ["subject", email.subject],
       ...email.to.map((addr, idx) => [`to[${idx}]`, addr] as const),
       ...email.cc.map((addr, idx) => [`cc[${idx}]`, addr] as const),
+      ...email.attachments.map((att, idx) => [`attachments[${idx}].name`, att.name] as const),
     ]) {
       if (hasHeaderInjection(value)) {
         findings.push({
@@ -967,7 +1223,9 @@ const emailDraftValidator: DeliverableValidator = {
       }
     }
 
-    const leaks = detectSecretLeaks(`${email.subject}\n${email.body}`);
+    const leaks = detectSecretLeaks(
+      [email.from, ...email.to, ...email.cc, email.subject, email.body].join("\n"),
+    );
     findings.push(...leaks);
 
     return {
@@ -980,15 +1238,19 @@ const emailDraftValidator: DeliverableValidator = {
   },
 };
 
-const PostDraftPayloadSchema = z.object({
-  channel: z.string().trim().min(1),
-  text: z.string().min(1),
-});
+const PostDraftPayloadSchema = z
+  .object({
+    channel: z.string().trim().min(1),
+    text: z.string().min(1),
+  })
+  .strict();
 
-const PostDraftSpecSchema = z.object({
-  maxChars: z.number().int().positive().default(2000),
-  allowedLinkDomains: z.array(z.string().min(1)).optional(),
-});
+const PostDraftSpecSchema = z
+  .object({
+    maxChars: z.number().int().positive().default(2000),
+    allowedLinkDomains: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
 
 const postDraftValidator: DeliverableValidator = {
   id: "validator.post_draft",
@@ -1005,7 +1267,10 @@ const postDraftValidator: DeliverableValidator = {
     }
     const payloadResult = PostDraftPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({ code: "post_invalid_schema", message: "Invalid post_draft payload" });
+      findings.push({
+        code: "post_invalid_schema",
+        message: "Invalid post_draft payload or unexpected fields",
+      });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const post = payloadResult.data;
@@ -1053,21 +1318,27 @@ const postDraftValidator: DeliverableValidator = {
   },
 };
 
-const ResearchReportPayloadSchema = z.object({
-  title: z.string().trim().min(1),
-  summary: z.string().trim().min(1),
-  citations: z.array(
-    z.object({
-      sourceSha256: z.string().regex(HEX_64_RE),
-      quote: z.string().min(1),
-    }),
-  ),
-});
+const ResearchReportPayloadSchema = z
+  .object({
+    title: z.string().trim().min(1),
+    summary: z.string().trim().min(1),
+    citations: z.array(
+      z
+        .object({
+          sourceSha256: z.string().regex(HEX_64_RE),
+          quote: z.string().min(1),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 
-const ResearchReportSpecSchema = z.object({
-  minSources: z.number().int().min(1).default(1),
-  sourceLedger: z.record(z.string(), z.string()),
-});
+const ResearchReportSpecSchema = z
+  .object({
+    minSources: z.number().int().min(1).default(1),
+    sourceLedger: z.record(z.string(), z.string()),
+  })
+  .strict();
 
 const researchReportValidator: DeliverableValidator = {
   id: "validator.research_report",
@@ -1086,7 +1357,7 @@ const researchReportValidator: DeliverableValidator = {
     if (!payloadResult.success) {
       findings.push({
         code: "research_invalid_schema",
-        message: "Invalid research_report payload",
+        message: "Invalid research_report payload or unexpected fields",
       });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
@@ -1153,28 +1424,34 @@ const researchReportValidator: DeliverableValidator = {
   },
 };
 
-const LedgerEntryPayloadSchema = z.object({
-  entryKey: z.string().trim().min(1),
-  currency: z.string().regex(/^[A-Z]{3}$/),
-  lines: z
-    .array(
-      z.object({
-        account: z.string().trim().min(1),
-        debitCents: z.number().int().min(0),
-        creditCents: z.number().int().min(0),
-      }),
-    )
-    .min(2),
-});
+const LedgerEntryPayloadSchema = z
+  .object({
+    entryKey: z.string().trim().min(1),
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    lines: z
+      .array(
+        z
+          .object({
+            account: z.string().trim().min(1),
+            debitCents: z.number().int().min(0),
+            creditCents: z.number().int().min(0),
+          })
+          .strict(),
+      )
+      .min(2),
+  })
+  .strict();
 
-const LedgerEntrySpecSchema = z.object({
-  expectedCurrency: z
-    .string()
-    .regex(/^[A-Z]{3}$/)
-    .optional(),
-  sourceExtractedTotalCents: z.number().int().positive().optional(),
-  existingEntryKeys: z.array(z.string()).default([]),
-});
+const LedgerEntrySpecSchema = z
+  .object({
+    expectedCurrency: z
+      .string()
+      .regex(/^[A-Z]{3}$/)
+      .optional(),
+    sourceExtractedTotalCents: z.number().int().positive().optional(),
+    existingEntryKeys: z.array(z.string()).default([]),
+  })
+  .strict();
 
 const ledgerEntryValidator: DeliverableValidator = {
   id: "validator.ledger_entry",
@@ -1191,7 +1468,10 @@ const ledgerEntryValidator: DeliverableValidator = {
     }
     const payloadResult = LedgerEntryPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({ code: "ledger_invalid_schema", message: "Invalid ledger_entry payload" });
+      findings.push({
+        code: "ledger_invalid_schema",
+        message: "Invalid ledger_entry payload or unexpected fields",
+      });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const entry = payloadResult.data;
@@ -1261,10 +1541,12 @@ const ledgerEntryValidator: DeliverableValidator = {
   },
 };
 
-const SkillPatchSpecSchema = z.object({
-  skillRoot: z.string().trim().min(1).default("skills/"),
-  allowExecModeChange: z.boolean().default(false),
-});
+const SkillPatchSpecSchema = z
+  .object({
+    skillRoot: z.string().trim().min(1).default("skills/"),
+    allowExecModeChange: z.boolean().default(false),
+  })
+  .strict();
 
 function isPathInsideSkillRoot(rawPath: string, skillRoot: string): boolean {
   const cleaned = rawPath.replace(/\\/g, "/").replace(/^[ab]\//, "");
@@ -1300,6 +1582,25 @@ const skillPatchValidator: DeliverableValidator = {
       const line = lines[i] ?? "";
       if (line.startsWith("@@ ") && line.includes(" @@")) {
         hasHunk = true;
+      }
+      if (line === "GIT binary patch" || /^Binary files .+ differ$/.test(line)) {
+        findings.push({
+          code: "skill_patch_binary_forbidden",
+          message: "Binary patches are forbidden in skill_patch",
+          path: `line:${i + 1}`,
+        });
+      }
+      if (line.startsWith("diff --git ")) {
+        const parts = line.slice("diff --git ".length).trim().split(/\s+/);
+        for (const p of parts.slice(0, 2)) {
+          if (!p || !isPathInsideSkillRoot(p, spec.skillRoot)) {
+            findings.push({
+              code: "skill_patch_path_outside_root",
+              message: `diff --git target '${p}' escapes allowed skillRoot '${spec.skillRoot}'`,
+              path: `line:${i + 1}`,
+            });
+          }
+        }
       }
       if (line.startsWith("--- ") || line.startsWith("+++ ")) {
         hasFileHeader = true;
@@ -1358,18 +1659,33 @@ const skillPatchValidator: DeliverableValidator = {
   },
 };
 
-const ExternalEffectPayloadSchema = z.object({
-  receiptId: z.string().trim().min(1),
-  provider: z.string().trim().min(1),
-  consumedPayloadSha256: z.string().regex(HEX_64_RE),
-  approvalId: z.string().trim().min(1).optional(),
-  allowanceLedgerId: z.string().trim().min(1).optional(),
-});
+const ExternalEffectPayloadSchema = z
+  .object({
+    stepId: z.string().trim().min(1),
+    receiptId: z.string().trim().min(1),
+    provider: z.string().trim().min(1),
+    consumedPayloadSha256: z.string().regex(HEX_64_RE),
+    approvalId: z.string().trim().min(1).optional(),
+    allowanceLedgerId: z.string().trim().min(1).optional(),
+  })
+  .strict();
 
-const ExternalEffectSpecSchema = z.object({
-  expectedPayloadSha256: z.string().regex(HEX_64_RE),
-  expectedApprovalId: z.string().trim().min(1).optional(),
-});
+const TrustedCommitReceiptSchema = z
+  .object({
+    stepId: z.string().trim().min(1),
+    receiptId: z.string().trim().min(1),
+    provider: z.string().trim().min(1),
+    consumedPayloadSha256: z.string().regex(HEX_64_RE),
+    approvalId: z.string().trim().min(1).optional(),
+    allowanceLedgerId: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+const ExternalEffectSpecSchema = z
+  .object({
+    trustedCommitReceipt: TrustedCommitReceiptSchema,
+  })
+  .strict();
 
 const externalEffectValidator: DeliverableValidator = {
   id: "validator.external_effect",
@@ -1391,37 +1707,39 @@ const externalEffectValidator: DeliverableValidator = {
     if (!payloadResult.success) {
       findings.push({
         code: "external_effect_invalid_schema",
-        message: "Invalid external_effect receipt payload",
+        message: "Invalid external_effect receipt payload or unexpected fields",
       });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const specResult = ExternalEffectSpecSchema.safeParse(artifact.spec);
     if (!specResult.success) {
       findings.push({
-        code: "external_effect_missing_spec",
-        message: "expectedPayloadSha256 spec is required for external_effect validation",
+        code: "external_effect_untrusted_self_report",
+        message:
+          "Desk-issued trustedCommitReceipt is required; self-reported receipts are rejected",
       });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
     const payload = payloadResult.data;
-    const spec = specResult.data;
+    const trusted = specResult.data.trustedCommitReceipt;
 
-    if (!payload.approvalId && !payload.allowanceLedgerId) {
+    if (!trusted.approvalId && !trusted.allowanceLedgerId) {
       findings.push({
         code: "external_effect_missing_authorization",
-        message: "Either approvalId or allowanceLedgerId is required",
+        message: "Trusted commit receipt must bind approvalId or allowanceLedgerId",
       });
     }
-    if (payload.consumedPayloadSha256.toLowerCase() !== spec.expectedPayloadSha256.toLowerCase()) {
+    if (
+      payload.stepId !== trusted.stepId ||
+      payload.receiptId !== trusted.receiptId ||
+      payload.provider !== trusted.provider ||
+      payload.consumedPayloadSha256.toLowerCase() !== trusted.consumedPayloadSha256.toLowerCase() ||
+      (payload.approvalId ?? null) !== (trusted.approvalId ?? null) ||
+      (payload.allowanceLedgerId ?? null) !== (trusted.allowanceLedgerId ?? null)
+    ) {
       findings.push({
-        code: "external_effect_payload_hash_mismatch",
-        message: "Consumed payload SHA-256 does not match expected payload SHA-256",
-      });
-    }
-    if (spec.expectedApprovalId && payload.approvalId !== spec.expectedApprovalId) {
-      findings.push({
-        code: "external_effect_approval_mismatch",
-        message: "Receipt approvalId does not match expectedApprovalId",
+        code: "external_effect_receipt_mismatch",
+        message: "Artifact receipt does not match Desk-issued trustedCommitReceipt",
       });
     }
 
@@ -1429,16 +1747,36 @@ const externalEffectValidator: DeliverableValidator = {
   },
 };
 
-const AfRunPayloadSchema = z.object({
-  afRunId: z.string().trim().min(1),
-  headCommit: z.string().regex(HEX_40_RE),
-  runDoneVerified: z.boolean(),
-  runDoneEventSha256: z.string().regex(HEX_64_RE),
-  tamperGatePassed: z.boolean(),
-  tamperVerdictSha256: z.string().regex(HEX_64_RE),
-  scopeExecOutputSha256: z.string().regex(HEX_64_RE),
-  compositeArtifactSha256: z.string().regex(HEX_64_RE),
-});
+const AfRunPayloadSchema = z
+  .object({
+    stepId: z.string().trim().min(1),
+    afRunId: z.string().trim().min(1),
+    headCommit: z.string().regex(HEX_40_RE),
+    runDoneEventSha256: z.string().regex(HEX_64_RE),
+    tamperVerdictSha256: z.string().regex(HEX_64_RE),
+    scopeExecOutputSha256: z.string().regex(HEX_64_RE),
+    compositeArtifactSha256: z.string().regex(HEX_64_RE),
+  })
+  .strict();
+
+const TrustedAfVerificationSchema = z
+  .object({
+    stepId: z.string().trim().min(1),
+    afRunId: z.string().trim().min(1),
+    headCommit: z.string().regex(HEX_40_RE),
+    runDoneVerified: z.boolean(),
+    runDoneEventSha256: z.string().regex(HEX_64_RE),
+    tamperGatePassed: z.boolean(),
+    tamperVerdictSha256: z.string().regex(HEX_64_RE),
+    scopeExecOutputSha256: z.string().regex(HEX_64_RE),
+  })
+  .strict();
+
+const AfRunSpecSchema = z
+  .object({
+    trustedAfVerification: TrustedAfVerificationSchema,
+  })
+  .strict();
 
 const afRunValidator: DeliverableValidator = {
   id: "validator.af_run",
@@ -1455,27 +1793,54 @@ const afRunValidator: DeliverableValidator = {
     }
     const payloadResult = AfRunPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
-      findings.push({ code: "af_run_invalid_schema", message: "Invalid af_run evidence payload" });
+      findings.push({
+        code: "af_run_invalid_schema",
+        message: "Invalid af_run evidence payload or unexpected fields",
+      });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
+    const specResult = AfRunSpecSchema.safeParse(artifact.spec);
+    if (!specResult.success) {
+      findings.push({
+        code: "af_run_untrusted_self_report",
+        message: "Fresh Desk trustedAfVerification from af ledger is required",
+      });
+      return { validatorId: this.id, version: this.version, pass: false, findings };
+    }
+
     const ev = payloadResult.data;
-    if (!ev.runDoneVerified) {
+    const trusted = specResult.data.trustedAfVerification;
+    if (!trusted.runDoneVerified) {
       findings.push({
         code: "af_run_not_done_verified",
         message: "Fresh af run.done verification is required",
       });
     }
-    if (!ev.tamperGatePassed) {
+    if (!trusted.tamperGatePassed) {
       findings.push({
         code: "af_run_tamper_gate_failed",
         message: "test-tamper-gate must pass before sealing af_run deliverable",
       });
     }
+    if (
+      ev.stepId !== trusted.stepId ||
+      ev.afRunId !== trusted.afRunId ||
+      ev.headCommit.toLowerCase() !== trusted.headCommit.toLowerCase() ||
+      ev.runDoneEventSha256.toLowerCase() !== trusted.runDoneEventSha256.toLowerCase() ||
+      ev.tamperVerdictSha256.toLowerCase() !== trusted.tamperVerdictSha256.toLowerCase() ||
+      ev.scopeExecOutputSha256.toLowerCase() !== trusted.scopeExecOutputSha256.toLowerCase()
+    ) {
+      findings.push({
+        code: "af_run_verification_mismatch",
+        message: "af_run artifact fields do not match Desk trustedAfVerification",
+      });
+    }
+
     const expectedComposite = computeAfRunArtifactSha256({
-      afRunId: ev.afRunId,
-      headCommit: ev.headCommit,
-      runDoneEventSha256: ev.runDoneEventSha256,
-      tamperVerdictSha256: ev.tamperVerdictSha256,
+      afRunId: trusted.afRunId,
+      headCommit: trusted.headCommit,
+      runDoneEventSha256: trusted.runDoneEventSha256,
+      tamperVerdictSha256: trusted.tamperVerdictSha256,
     });
     if (ev.compositeArtifactSha256.toLowerCase() !== expectedComposite) {
       findings.push({
