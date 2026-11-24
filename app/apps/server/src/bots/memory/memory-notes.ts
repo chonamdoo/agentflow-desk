@@ -1,10 +1,17 @@
 import { timingSafeEqual } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import {
   buildDeterministicMemoryPack,
   compareCodeUnits,
   type MutableMemoryNote,
+  markTestOnlyPackBypass,
   sweepExpiredNotes,
 } from "./memory-pack.js";
+import {
+  ensureMemorySqliteSchema,
+  loadMemoryStoreState,
+  saveMemoryStoreState,
+} from "./memory-sqlite-store.js";
 import {
   type ApproveProposalInput,
   assertMemoryId,
@@ -56,6 +63,7 @@ function noteStorageKey(botId: string, noteId: string): string {
 const MEMORY_GUARD_PROBES = new WeakMap<BotMemoryStore, MemoryStoreGuardProbeFlags>();
 
 export class BotMemoryStore {
+  private readonly db: DatabaseSync | null;
   private readonly now: MemoryStoreClock;
   private readonly notes = new Map<string, MutableMemoryNote>();
   private readonly proposalsPerRun = new Map<string, { readonly botId: string; count: number }>();
@@ -65,7 +73,20 @@ export class BotMemoryStore {
   private seqCounter = 0;
 
   constructor(options: BotMemoryStoreOptions = {}) {
+    this.db = options.db ?? null;
     this.now = options.now ?? (() => Date.now());
+    if (this.db !== null) {
+      ensureMemorySqliteSchema(this.db);
+      this.seqCounter = loadMemoryStoreState(this.db, {
+        notes: this.notes,
+        proposalsPerRun: this.proposalsPerRun,
+        seenTitleFamilies: this.seenTitleFamilies,
+        titleFamilyUpdates: this.titleFamilyUpdates,
+        promotedTitleFamilies: this.promotedTitleFamilies,
+        assertNoteInvariant: (p, s) => this.assertNoteInvariant(p, s),
+        noteStorageKey,
+      });
+    }
   }
 
   getBotToolSurface(): readonly BotMemoryToolDescriptor[] {
@@ -164,6 +185,7 @@ export class BotMemoryStore {
     }
 
     const skillPromotionSuggestion = this.evaluateSkillPromotion(botId, noteId, title, body);
+    this.persist();
     return { note: this.snapshotNote(record), skillPromotionSuggestion };
   }
 
@@ -248,6 +270,7 @@ export class BotMemoryStore {
 
     this.notes.set(key, record);
     this.proposalsPerRun.set(sourceRunId, { botId, count: existingCount + 1 });
+    this.persist();
     return { note: this.snapshotNote(record), warnings };
   }
 
@@ -327,6 +350,7 @@ export class BotMemoryStore {
       nextTitle,
       nextBody,
     );
+    this.persist();
     return { note: this.snapshotNote(record), skillPromotionSuggestion };
   }
 
@@ -343,6 +367,7 @@ export class BotMemoryStore {
     }
     record.status = "rejected";
     record.updatedAt = this.now();
+    this.persist();
     return this.snapshotNote(record);
   }
 
@@ -385,6 +410,7 @@ export class BotMemoryStore {
     record.expiresAt = now + ttlMs;
     record.updatedAt = now;
     record.expiryNoticeEmitted = false;
+    this.persist();
     return this.snapshotNote(record);
   }
 
@@ -393,6 +419,7 @@ export class BotMemoryStore {
     const noteId = assertMemoryId(input.noteId, "noteId");
     this.requireBotNote(botId, noteId);
     this.notes.delete(noteStorageKey(botId, noteId));
+    this.persist();
   }
 
   restoreNoteSnapshot(record: MemoryNoteRecord): MemoryNoteRecord {
@@ -480,22 +507,27 @@ export class BotMemoryStore {
       expiryNoticeEmitted: record.expiryNoticeEmitted === true,
     };
     this.notes.set(key, mutable);
+    this.persist();
     return this.snapshotNote(mutable);
   }
 
   sweepExpired(at?: number): ExpirySweepResult {
-    return sweepExpiredNotes(this.notes.values(), at ?? this.now(), (prefix) =>
+    const result = sweepExpiredNotes(this.notes.values(), at ?? this.now(), (prefix) =>
       this.nextId(prefix),
     );
+    if (result.expiredNoteIds.length > 0 || result.renewalCards.length > 0) {
+      this.persist();
+    }
+    return result;
   }
 
   buildMemoryPack(botId: string, at?: number): MemoryPackResult {
-    return buildDeterministicMemoryPack(
-      this.notes.values(),
-      botId,
-      at ?? this.now(),
-      this.isBotProposedActiveDisabled(),
-    );
+    if (this.isBotProposedActiveDisabled()) {
+      const snapshot = [...this.notes.values()];
+      markTestOnlyPackBypass(snapshot);
+      return buildDeterministicMemoryPack(snapshot, botId, at ?? this.now());
+    }
+    return buildDeterministicMemoryPack(this.notes.values(), botId, at ?? this.now());
   }
 
   getNote(botId: string, noteId: string): MemoryNoteRecord | null {
@@ -517,12 +549,31 @@ export class BotMemoryStore {
     return result;
   }
 
+  private persist(): void {
+    if (this.db !== null) {
+      saveMemoryStoreState(this.db, {
+        notes: this.notes,
+        proposalsPerRun: this.proposalsPerRun,
+        seenTitleFamilies: this.seenTitleFamilies,
+        titleFamilyUpdates: this.titleFamilyUpdates,
+        promotedTitleFamilies: this.promotedTitleFamilies,
+        seqCounter: this.seqCounter,
+      });
+    }
+  }
+
   private isBotProposedActiveDisabled(): boolean {
-    return MEMORY_GUARD_PROBES.get(this)?.disableBotProposedActiveInvariant === true;
+    return (
+      process.env.VITEST === "true" &&
+      MEMORY_GUARD_PROBES.get(this)?.disableBotProposedActiveInvariant === true
+    );
   }
 
   private isApprovalHashDisabled(): boolean {
-    return MEMORY_GUARD_PROBES.get(this)?.disableApprovalHashBinding === true;
+    return (
+      process.env.VITEST === "true" &&
+      MEMORY_GUARD_PROBES.get(this)?.disableApprovalHashBinding === true
+    );
   }
 
   private requireBotNote(botId: string, noteId: string): MutableMemoryNote {

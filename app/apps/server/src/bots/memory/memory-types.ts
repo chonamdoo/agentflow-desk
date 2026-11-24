@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 
 export const MEMORY_PROVENANCES = ["owner", "bot_proposed", "verified"] as const;
 export type MemoryProvenance = (typeof MEMORY_PROVENANCES)[number];
@@ -202,6 +203,7 @@ export class MemoryNoteError extends Error {
 export type MemoryStoreClock = () => number;
 
 export interface BotMemoryStoreOptions {
+  readonly db?: DatabaseSync;
   readonly now?: MemoryStoreClock;
 }
 

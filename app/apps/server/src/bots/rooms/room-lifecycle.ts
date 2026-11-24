@@ -218,7 +218,6 @@ export function activateIngressMessage(
   authorRef: string,
   now: number,
   alreadyRecorded: boolean,
-  disableTaintPropagation: boolean,
 ): IngestMessageResult {
   if (room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") {
     if (originClass !== "owner") {
@@ -234,7 +233,7 @@ export function activateIngressMessage(
     );
   }
 
-  const taint = computeInitialTaint(originClass, rootPrincipal, disableTaintPropagation);
+  const taint = computeInitialTaint(originClass, rootPrincipal);
   const authorityCeiling = computeInitialCeiling(rootPrincipal, taint, input.routineCeiling);
   const chainId = store.nextId("chain");
   const chain: MutableChainRecord = {

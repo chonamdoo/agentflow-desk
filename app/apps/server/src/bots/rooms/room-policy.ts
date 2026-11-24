@@ -64,11 +64,7 @@ export function assertOriginPrincipalMatch(
 export function computeInitialTaint(
   originClass: OriginClass,
   rootPrincipal: RootPrincipal,
-  disableTaintPropagation: boolean,
 ): TaintFlag {
-  if (disableTaintPropagation) {
-    return 0;
-  }
   if (
     originClass === "guest" ||
     originClass === "external" ||
@@ -105,11 +101,7 @@ export function propagateChainTaint(
   currentTaint: TaintFlag,
   currentCeiling: AutonomyLevel,
   turnTainted: boolean,
-  disableTaintPropagation: boolean,
 ): { readonly taint: TaintFlag; readonly authorityCeiling: AutonomyLevel } {
-  if (disableTaintPropagation) {
-    return { taint: currentTaint, authorityCeiling: currentCeiling };
-  }
   const nextTaint: TaintFlag = currentTaint === 1 || turnTainted ? 1 : 0;
   const nextCeiling: AutonomyLevel =
     nextTaint === 1 ? (Math.min(currentCeiling, 1) as AutonomyLevel) : currentCeiling;
@@ -204,7 +196,6 @@ export interface EvaluateRoomActionParams {
   ) => ConsumeApprovalResult;
   readonly scopeGranted?: boolean;
   readonly guardDecision?: "allow" | "ask" | "deny";
-  readonly disableTaintPropagation: boolean;
 }
 
 export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): RoomActionDecision {
@@ -220,7 +211,7 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
   }
 
   const effectiveCeiling: AutonomyLevel =
-    params.chain.taint === 1 && !params.disableTaintPropagation
+    params.chain.taint === 1
       ? (Math.min(params.chain.authorityCeiling, 1) as AutonomyLevel)
       : params.chain.authorityCeiling;
   const effectiveAutonomy = Math.min(params.bot.autonomyLevel, effectiveCeiling) as AutonomyLevel;
@@ -263,7 +254,7 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
     decision = moreRestrictive(decision, { kind: "deny", rule: `guard.${actionClass}.deny` });
   }
 
-  if (params.chain.taint === 1 && !params.disableTaintPropagation) {
+  if (params.chain.taint === 1) {
     if (TAINT_ALWAYS_ASK_CLASSES.has(actionClass)) {
       decision = moreRestrictive(decision, {
         kind: "ask",

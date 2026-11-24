@@ -83,17 +83,26 @@ export function sweepExpiredNotes(
   return { expiredNoteIds, renewalCards };
 }
 
+const PACK_PROVENANCE_BYPASS_NOTES = new WeakSet<Iterable<MutableMemoryNote>>();
+
+export function markTestOnlyPackBypass(notes: Iterable<MutableMemoryNote>): void {
+  if (process.env.VITEST !== "true") {
+    throw new MemoryNoteError("invalid_input", "Pack guard probe is only permitted under Vitest");
+  }
+  PACK_PROVENANCE_BYPASS_NOTES.add(notes);
+}
+
 export function buildDeterministicMemoryPack(
   notes: Iterable<MutableMemoryNote>,
   botId: string,
   ts: number,
-  disableBotProposedActiveInvariant: boolean,
 ): MemoryPackResult {
   const validBotId = assertMemoryId(botId, "botId");
   if (!Number.isFinite(ts) || !Number.isInteger(ts) || ts < 0) {
     throw new MemoryNoteError("invalid_input", "Timestamp must be non-negative integer");
   }
 
+  const bypassProvenance = process.env.VITEST === "true" && PACK_PROVENANCE_BYPASS_NOTES.has(notes);
   const candidates: MutableMemoryNote[] = [];
   for (const note of notes) {
     if (note.botId !== validBotId || note.status !== "active") {
@@ -102,11 +111,7 @@ export function buildDeterministicMemoryPack(
     if (note.expiresAt !== null && note.expiresAt <= ts) {
       continue;
     }
-    if (
-      !disableBotProposedActiveInvariant &&
-      note.provenance !== "owner" &&
-      note.provenance !== "verified"
-    ) {
+    if (!bypassProvenance && note.provenance !== "owner" && note.provenance !== "verified") {
       continue;
     }
     candidates.push(note);

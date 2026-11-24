@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import {
   type AntiLoopLimits,
   checkAntiLoopRules,
@@ -21,6 +22,12 @@ import {
   propagateChainTaint,
   validateApprovalForConsumption,
 } from "./room-policy.js";
+import {
+  ensureRoomSqliteSchema,
+  loadRoomRouterState,
+  type MutableApprovalRecord,
+  saveRoomRouterState,
+} from "./room-sqlite-store.js";
 import {
   type ActiveTurnContext,
   type AskOwnerInput,
@@ -78,23 +85,10 @@ const ROUTABLE_TOOLS: readonly RoomToolDescriptor[] = Object.freeze([
   Object.freeze({ name: "handoff", mode: "single_target_sequential" }),
 ]);
 
-interface MutableApprovalRecord {
-  readonly approvalId: string;
-  readonly roomId: string;
-  readonly chainId: string;
-  readonly botId: string;
-  readonly actionClass: OwnerApprovalRecord["actionClass"];
-  readonly payloadSha256: string;
-  readonly policyEpoch: number;
-  status: "approved" | "consumed" | "void";
-  readonly createdAt: number;
-  readonly expiresAt: number;
-  consumedAt: number | null;
-}
-
 const ROUTER_GUARD_PROBES = new WeakMap<RoomRouter, RoomRouterGuardProbeFlags>();
 
 export class RoomRouter implements TurnTaintAuthority {
+  private readonly db: DatabaseSync | null;
   private readonly now: RoomRouterClock;
   private readonly turnLeaseMs: number;
   private readonly antiLoopLimits: AntiLoopLimits;
@@ -104,6 +98,7 @@ export class RoomRouter implements TurnTaintAuthority {
   private seqCounter = 0;
 
   constructor(options: RoomRouterOptions = {}) {
+    this.db = options.db ?? null;
     this.now = options.now ?? (() => Date.now());
     this.turnLeaseMs = assertPositiveInt(
       options.turnLeaseMs ?? DEFAULT_TURN_LEASE_MS,
@@ -139,6 +134,10 @@ export class RoomRouter implements TurnTaintAuthority {
       ownerCards: [],
       nextId: (prefix: string) => this.nextId(prefix),
     };
+    if (this.db !== null) {
+      ensureRoomSqliteSchema(this.db);
+      this.seqCounter = loadRoomRouterState(this.db, this.store, this.approvals);
+    }
   }
 
   registerBot(profile: BotProfile): BotProfile {
@@ -155,11 +154,14 @@ export class RoomRouter implements TurnTaintAuthority {
       isPrimary: profile.isPrimary === true,
     });
     this.store.bots.set(botId, frozen);
+    this.persist();
     return frozen;
   }
 
   createRoom(input: CreateRoomInput): RoomSnapshot {
-    return snapshotRoomState(createInternalRoom(input, this.store));
+    const created = snapshotRoomState(createInternalRoom(input, this.store));
+    this.persist();
+    return created;
   }
 
   getBotRoomToolSurface(roomId: string): readonly RoomToolDescriptor[] {
@@ -201,6 +203,7 @@ export class RoomRouter implements TurnTaintAuthority {
     const { room, chain } = this.requireActiveTurnOwner(input.roomId, input.botId, input.turnSeq);
     if (input.turnTainted === true) {
       this.applyTurnTaintAndTokens(chain, true, 0);
+      this.persist();
     }
     return Object.freeze({
       roomId: room.roomId,
@@ -243,6 +246,7 @@ export class RoomRouter implements TurnTaintAuthority {
       consumedAt: null,
     };
     this.approvals.set(approvalId, record);
+    this.persist();
     return Object.freeze({ ...record });
   }
 
@@ -294,7 +298,7 @@ export class RoomRouter implements TurnTaintAuthority {
       ) {
         room.interruptRequested = true;
       }
-      const taint = computeInitialTaint(originClass, rootPrincipal, this.isTaintDisabled());
+      const taint = this.isTaintDisabled() ? 0 : computeInitialTaint(originClass, rootPrincipal);
       const envelopeXml =
         taint === 1 || originClass !== "owner"
           ? buildHandoffEnvelope(`${originClass}:${authorRef}`, taint, input.body)
@@ -314,6 +318,7 @@ export class RoomRouter implements TurnTaintAuthority {
         createdAt: now,
       });
       this.store.messages.get(room.roomId)?.push(queuedMsg);
+      this.persist();
       return {
         outcome: "queued",
         message: queuedMsg,
@@ -325,7 +330,7 @@ export class RoomRouter implements TurnTaintAuthority {
       };
     }
 
-    return activateIngressMessage(
+    const activated = activateIngressMessage(
       this.store,
       room,
       { ...input, msgId },
@@ -334,8 +339,9 @@ export class RoomRouter implements TurnTaintAuthority {
       authorRef,
       now,
       false,
-      this.isTaintDisabled(),
     );
+    this.persist();
+    return activated;
   }
 
   drainNextQueuedMessage(roomId: string): IngestMessageResult | null {
@@ -358,7 +364,7 @@ export class RoomRouter implements TurnTaintAuthority {
       if (next === undefined) {
         return null;
       }
-      return activateIngressMessage(
+      const activated = activateIngressMessage(
         this.store,
         room,
         next.input,
@@ -367,8 +373,9 @@ export class RoomRouter implements TurnTaintAuthority {
         assertNonEmptyIdentifier(next.input.authorRef, "authorRef"),
         this.now(),
         true,
-        this.isTaintDisabled(),
       );
+      this.persist();
+      return activated;
     }
     if (room.state === "IDLE" || room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") {
       const ownerIdx = room.ingressQueue.findIndex((entry) => entry.input.originClass === "owner");
@@ -380,7 +387,7 @@ export class RoomRouter implements TurnTaintAuthority {
       if (next === undefined) {
         return null;
       }
-      return activateIngressMessage(
+      const activated = activateIngressMessage(
         this.store,
         room,
         next.input,
@@ -389,8 +396,9 @@ export class RoomRouter implements TurnTaintAuthority {
         assertNonEmptyIdentifier(next.input.authorRef, "authorRef"),
         this.now(),
         true,
-        this.isTaintDisabled(),
       );
+      this.persist();
+      return activated;
     }
     return null;
   }
@@ -425,6 +433,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (room.interruptRequested) {
       chain.status = "closed";
       resetRoomStateToIdle(room, true);
+      this.persist();
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -441,7 +450,16 @@ export class RoomRouter implements TurnTaintAuthority {
 
     const now = this.now();
     if (chain.tokensUsed >= chain.tokenBudget) {
-      return haltRoomChain(this.store, room, chain, "HALTED_BUDGET", "token_budget_exceeded", now);
+      const halted = haltRoomChain(
+        this.store,
+        room,
+        chain,
+        "HALTED_BUDGET",
+        "token_budget_exceeded",
+        now,
+      );
+      this.persist();
+      return halted;
     }
 
     const violation = checkAntiLoopRules(
@@ -453,7 +471,9 @@ export class RoomRouter implements TurnTaintAuthority {
       this.antiLoopLimits,
     );
     if (violation !== null) {
-      return haltRoomChain(this.store, room, chain, "HALTED_LOOP", violation, now);
+      const halted = haltRoomChain(this.store, room, chain, "HALTED_LOOP", violation, now);
+      this.persist();
+      return halted;
     }
 
     room.turnSeq += 1;
@@ -474,6 +494,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (!isRetry) {
       chain.botVisitCounts.set(targetBotId, (chain.botVisitCounts.get(targetBotId) ?? 0) + 1);
     }
+    this.persist();
 
     return {
       outcome: "turn_active",
@@ -524,6 +545,7 @@ export class RoomRouter implements TurnTaintAuthority {
       createdAt: this.now(),
     });
     this.store.messages.get(room.roomId)?.push(msg);
+    this.persist();
     return msg;
   }
 
@@ -561,6 +583,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (room.interruptRequested) {
       chain.status = "closed";
       resetRoomStateToIdle(room, true);
+      this.persist();
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -593,6 +616,7 @@ export class RoomRouter implements TurnTaintAuthority {
     room.pendingPipelineIndex = 0;
     room.leaseRetryBotId = null;
     room.leaseRetryCount = 0;
+    this.persist();
 
     return {
       outcome: "routing",
@@ -632,6 +656,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (room.interruptRequested) {
       chain.status = "closed";
       resetRoomStateToIdle(room, true);
+      this.persist();
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -651,6 +676,7 @@ export class RoomRouter implements TurnTaintAuthority {
         "token_budget_exceeded",
         now,
       );
+      this.persist();
       return {
         outcome: "halted_budget",
         room: halted.room,
@@ -699,6 +725,7 @@ export class RoomRouter implements TurnTaintAuthority {
       room.pendingIsLeaseRetry = false;
       room.leaseRetryBotId = null;
       room.leaseRetryCount = 0;
+      this.persist();
       return {
         outcome: "routing",
         room: snapshotRoomState(room),
@@ -711,6 +738,7 @@ export class RoomRouter implements TurnTaintAuthority {
 
     chain.status = "closed";
     resetRoomStateToIdle(room, true);
+    this.persist();
     return {
       outcome: "closed",
       room: snapshotRoomState(room),
@@ -730,6 +758,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (room.interruptRequested) {
       chain.status = "closed";
       resetRoomStateToIdle(room, true);
+      this.persist();
       return { outcome: "interrupted", room: snapshotRoomState(room), card: null };
     }
 
@@ -753,6 +782,7 @@ export class RoomRouter implements TurnTaintAuthority {
     room.pendingIsLeaseRetry = false;
     room.turnOwner = null;
     room.turnDeadline = null;
+    this.persist();
     return { outcome: "awaiting_owner", room: snapshotRoomState(room), card };
   }
 
@@ -803,6 +833,7 @@ export class RoomRouter implements TurnTaintAuthority {
     room.pendingDeliveryBody = input.body;
     room.pendingDeliveryEnvelopeXml = null;
     room.pendingIsLeaseRetry = true;
+    this.persist();
     return { room: snapshotRoomState(room), chain: snapshotChainState(chain), message };
   }
 
@@ -827,6 +858,7 @@ export class RoomRouter implements TurnTaintAuthority {
     if (room.interruptRequested) {
       chain.status = "closed";
       resetRoomStateToIdle(room, true);
+      this.persist();
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -848,6 +880,7 @@ export class RoomRouter implements TurnTaintAuthority {
         "lease_retry_exhausted",
         now,
       );
+      this.persist();
       return { outcome: "halted_loop", room: halted.room, chain: halted.chain, card: halted.card };
     }
 
@@ -862,6 +895,7 @@ export class RoomRouter implements TurnTaintAuthority {
     room.pendingDeliveryBody = room.activeTurnBody;
     room.pendingDeliveryEnvelopeXml = room.activeTurnEnvelopeXml;
     room.pendingIsLeaseRetry = true;
+    this.persist();
     return {
       outcome: "retrying",
       room: snapshotRoomState(room),
@@ -881,7 +915,16 @@ export class RoomRouter implements TurnTaintAuthority {
     const chain = this.requireActiveChain(room);
     const now = this.now();
     if (now - chain.createdAt > this.antiLoopLimits.chainWallClockMs) {
-      return haltRoomChain(this.store, room, chain, "HALTED_LOOP", "wall_clock_exceeded", now);
+      const halted = haltRoomChain(
+        this.store,
+        room,
+        chain,
+        "HALTED_LOOP",
+        "wall_clock_exceeded",
+        now,
+      );
+      this.persist();
+      return halted;
     }
     return null;
   }
@@ -903,6 +946,7 @@ export class RoomRouter implements TurnTaintAuthority {
     resetRoomStateToIdle(room, true);
     room.state = "ESTOPPED";
     room.ingressQueue.length = 0;
+    this.persist();
     return snapshotRoomState(room);
   }
 
@@ -915,6 +959,7 @@ export class RoomRouter implements TurnTaintAuthority {
       );
     }
     room.state = "IDLE";
+    this.persist();
     return snapshotRoomState(room);
   }
 
@@ -940,6 +985,7 @@ export class RoomRouter implements TurnTaintAuthority {
     const turnSeqMatches = this.isCasDisabled() || room.turnSeq === request.turnSeq;
     const leaseExpired = room.turnDeadline !== null && now >= room.turnDeadline;
 
+    let consumedApproval = false;
     const consumeApproval =
       request.approvalId !== undefined
         ? (actionClass: OwnerApprovalRecord["actionClass"], payloadSha256: string) => {
@@ -957,12 +1003,13 @@ export class RoomRouter implements TurnTaintAuthority {
             if (verdict.consumed && record !== undefined) {
               record.status = "consumed";
               record.consumedAt = now;
+              consumedApproval = true;
             }
             return verdict;
           }
         : undefined;
 
-    return evaluateRoomActionPolicy({
+    const decision = evaluateRoomActionPolicy({
       roomState: room.state,
       isActiveChain,
       isActiveTurnOwner,
@@ -976,8 +1023,11 @@ export class RoomRouter implements TurnTaintAuthority {
       consumeApproval,
       scopeGranted: request.scopeGranted,
       guardDecision: request.guardDecision,
-      disableTaintPropagation: this.isTaintDisabled(),
     });
+    if (consumedApproval) {
+      this.persist();
+    }
+    return decision;
   }
 
   private applyTurnTaintAndTokens(
@@ -985,23 +1035,29 @@ export class RoomRouter implements TurnTaintAuthority {
     turnTainted: boolean,
     tokensDelta: number,
   ): void {
-    const propagated = propagateChainTaint(
-      chain.taint,
-      chain.authorityCeiling,
-      turnTainted,
-      this.isTaintDisabled(),
-    );
-    chain.taint = propagated.taint;
-    chain.authorityCeiling = propagated.authorityCeiling;
+    if (!this.isTaintDisabled()) {
+      const propagated = propagateChainTaint(chain.taint, chain.authorityCeiling, turnTainted);
+      chain.taint = propagated.taint;
+      chain.authorityCeiling = propagated.authorityCeiling;
+    }
     chain.tokensUsed += tokensDelta;
   }
 
+  private persist(): void {
+    if (this.db !== null) {
+      saveRoomRouterState(this.db, this.store, this.approvals, this.seqCounter);
+    }
+  }
+
   private isTaintDisabled(): boolean {
-    return ROUTER_GUARD_PROBES.get(this)?.disableTaintPropagation === true;
+    return (
+      process.env.VITEST === "true" &&
+      ROUTER_GUARD_PROBES.get(this)?.disableTaintPropagation === true
+    );
   }
 
   private isCasDisabled(): boolean {
-    return ROUTER_GUARD_PROBES.get(this)?.disableTurnCas === true;
+    return process.env.VITEST === "true" && ROUTER_GUARD_PROBES.get(this)?.disableTurnCas === true;
   }
 
   private requireRoom(roomId: string): InternalRoomState {

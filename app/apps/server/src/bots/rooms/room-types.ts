@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 
 export const ROOM_MODES = ["pipeline", "coordinator", "standup"] as const;
 export type RoomMode = (typeof ROOM_MODES)[number];
@@ -346,6 +347,7 @@ export class RoomRouterError extends Error {
 export type RoomRouterClock = () => number;
 
 export interface RoomRouterOptions {
+  readonly db?: DatabaseSync;
   readonly now?: RoomRouterClock;
   readonly turnLeaseMs?: number;
   readonly chainWallClockMs?: number;
