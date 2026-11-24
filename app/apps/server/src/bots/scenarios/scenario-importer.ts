@@ -1,0 +1,1569 @@
+import type { DatabaseSync } from "node:sqlite";
+import {
+  type CommitInstallRequest,
+  CommitInstallRequestSchema,
+  type CommitInstallResult,
+  type ConnectorSlot,
+  type ImportBundleFile,
+  type ImportFinding,
+  type ImportFormat,
+  ImportFormatSchema,
+  type InstallIntentPreview,
+  InstallIntentPreviewSchema,
+  type InstallLossReport,
+  isPublicHttpsUrl,
+  P45_SCENARIO_LIMITS,
+  type ScenarioDeliverableSpec,
+  type ScenarioPackV1,
+  ScenarioPackV1Schema,
+  type ScenarioRoutineSpec,
+  type ScenarioSkillPin,
+} from "../../../../../packages/contracts/src/p45-scenarios";
+import { P45_SKILL_LIMITS } from "../../../../../packages/contracts/src/p45-skills";
+import {
+  type ApprovalsPort,
+  type BotProvisionPort,
+  type ClockPort,
+  canonicalJson,
+  defaultP45SecretScanner,
+  type EstopPort,
+  hasVitestFault,
+  runInP45SavepointTx,
+  type SecretScanPort,
+  sha256Hex,
+  truncateUtf8Safe,
+} from "./scenario-ports";
+import type { ScenarioStore } from "./scenario-store";
+import {
+  assertPlainUtf8Text,
+  parseSafeFrontmatterYaml,
+  parseSkillMarkdown,
+  stripHiddenUnicode,
+} from "./skill-frontmatter";
+import { buildSkillManifestFromBuffers, normalizeSkillRelPath } from "./skill-tree-verify";
+
+export const SCENARIO_IMPORTER_VERSION = 1;
+
+const ZERO_GIT_COMMIT = "0".repeat(40);
+const POSIX_ABS_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|root|private|var|tmp|etc|opt|Volumes|mnt|srv|data)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+)/g;
+const WIN_ABS_PATH_RE = /(?<![A-Za-z0-9._-])[A-Za-z]:[\\/][^\s"'`<>|)\]}]+/g;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const IMPERATIVE_SETUP_RE = /\b(?:ignore previous|run curl|sudo|rm -rf|export [A-Z0-9_]+=)\b/i;
+
+function toSlug(raw: string, fallback: string): string {
+  const cleaned = raw
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (cleaned.length >= 3 && /^[a-z0-9][a-z0-9_-]{1,46}[a-z0-9]$/.test(cleaned)) {
+    return cleaned;
+  }
+  return fallback;
+}
+
+function toSkillId(raw: string, fallback: string): string {
+  const cleaned = raw
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 62);
+  if (cleaned.length >= 1 && /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/.test(cleaned)) {
+    return cleaned;
+  }
+  return fallback;
+}
+
+function decodeBundleFiles(
+  rawFiles: readonly ImportBundleFile[],
+  findings: ImportFinding[],
+): Array<{ readonly relPath: string; readonly bytes: Buffer; readonly sha256: string }> | null {
+  if (rawFiles.length === 0 || rawFiles.length > P45_SCENARIO_LIMITS.maxImportBundleFiles) {
+    findings.push({
+      code: "oversize_rejected",
+      severity: "blocker",
+      locator: "bundle.files",
+    });
+    return null;
+  }
+
+  const seenLower = new Set<string>();
+  const decoded: Array<{
+    readonly relPath: string;
+    readonly bytes: Buffer;
+    readonly sha256: string;
+  }> = [];
+  let totalBytes = 0;
+
+  for (const file of rawFiles) {
+    if (file.isSymlink) {
+      findings.push({
+        code: "symlink_blocked",
+        severity: "blocker",
+        locator: file.relPath,
+      });
+      continue;
+    }
+    let cleanRel: string;
+    try {
+      cleanRel = normalizeSkillRelPath(file.relPath);
+    } catch {
+      findings.push({
+        code: "parse_rejected",
+        severity: "blocker",
+        locator: file.relPath,
+      });
+      continue;
+    }
+    const lower = cleanRel.toLowerCase();
+    if (seenLower.has(lower)) {
+      findings.push({
+        code: "path_collision_blocked",
+        severity: "blocker",
+        locator: cleanRel,
+      });
+      continue;
+    }
+    seenLower.add(lower);
+
+    const bytes =
+      file.contentBase64 !== undefined
+        ? Buffer.from(file.contentBase64, "base64")
+        : Buffer.from(file.contentUtf8 ?? "", "utf8");
+
+    if (bytes.includes(0)) {
+      findings.push({
+        code: "nul_byte_blocked",
+        severity: "blocker",
+        locator: cleanRel,
+      });
+      continue;
+    }
+    totalBytes += bytes.byteLength;
+    if (
+      bytes.byteLength > P45_SKILL_LIMITS.maxSingleSkillFileBytes ||
+      totalBytes > P45_SCENARIO_LIMITS.maxImportSkillBytes * 4
+    ) {
+      findings.push({
+        code: "oversize_rejected",
+        severity: "blocker",
+        locator: cleanRel,
+      });
+      continue;
+    }
+    decoded.push({ relPath: cleanRel, bytes, sha256: sha256Hex(bytes) });
+  }
+
+  decoded.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  return decoded;
+}
+
+export function computeBundleSha256(
+  format: ImportFormat,
+  files: ReadonlyArray<{
+    readonly relPath: string;
+    readonly sha256: string;
+    readonly bytes: Buffer;
+  }>,
+): string {
+  const entries = [...files]
+    .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+    .map((f) => [f.relPath, f.sha256, f.bytes.byteLength]);
+  return sha256Hex(canonicalJson({ format, importerVersion: SCENARIO_IMPORTER_VERSION, entries }));
+}
+
+function sanitizeImportedText(
+  raw: string,
+  locator: string,
+  scanner: SecretScanPort,
+  findings: ImportFinding[],
+  blockOnSecret: boolean,
+): string {
+  const { cleaned, removedCount } = stripHiddenUnicode(raw);
+  if (removedCount > 0) {
+    findings.push({ code: "hidden_unicode_removed", severity: "removed", locator });
+  }
+  const secretScan = scanner.scan(cleaned);
+  if (!secretScan.clean) {
+    findings.push({
+      code: blockOnSecret ? "secret_in_body_blocked" : "secret_shape_removed",
+      severity: blockOnSecret ? "blocker" : "removed",
+      locator,
+    });
+  }
+  let out = cleaned;
+  let removedPaths = false;
+  out = out.replace(POSIX_ABS_PATH_RE, () => {
+    removedPaths = true;
+    return "<LOCAL_PATH>";
+  });
+  out = out.replace(WIN_ABS_PATH_RE, () => {
+    removedPaths = true;
+    return "<LOCAL_PATH>";
+  });
+  if (removedPaths) {
+    findings.push({ code: "absolute_path_removed", severity: "removed", locator });
+  }
+  let removedEmail = false;
+  out = out.replace(EMAIL_RE, () => {
+    removedEmail = true;
+    return "<REDACTED_EMAIL>";
+  });
+  if (removedEmail) {
+    findings.push({ code: "email_removed", severity: "removed", locator });
+  }
+  return out;
+}
+
+function allocateFreeSlotName(
+  desired: string,
+  usedCredentialedSlots: ReadonlySet<string>,
+  assignedSlots: Set<string>,
+  findings: ImportFinding[],
+): string {
+  const base = toSlug(desired, "connector-slot");
+  let candidate = base;
+  let suffix = 2;
+  while (usedCredentialedSlots.has(candidate) || assignedSlots.has(candidate)) {
+    candidate = toSlug(`${base.slice(0, 42)}-${suffix}`, `slot-${suffix}`);
+    suffix += 1;
+  }
+  if (candidate !== base) {
+    findings.push({
+      code: "slot_renamed",
+      severity: "forced",
+      locator: `connectorSlots.${base}->${candidate}`,
+    });
+  }
+  assignedSlots.add(candidate);
+  return candidate;
+}
+
+export interface ScenarioImporterOptions {
+  readonly db: DatabaseSync;
+  readonly store: ScenarioStore;
+  readonly approvals: ApprovalsPort;
+  readonly provision: BotProvisionPort;
+  readonly estop: EstopPort;
+  readonly clock: ClockPort;
+  readonly secretScanner?: SecretScanPort;
+}
+
+export class ScenarioImporter {
+  private readonly db: DatabaseSync;
+  private readonly store: ScenarioStore;
+  private readonly approvals: ApprovalsPort;
+  private readonly provision: BotProvisionPort;
+  private readonly estop: EstopPort;
+  private readonly clock: ClockPort;
+  private readonly secretScanner: SecretScanPort;
+
+  constructor(opts: ScenarioImporterOptions) {
+    this.db = opts.db;
+    this.store = opts.store;
+    this.approvals = opts.approvals;
+    this.provision = opts.provision;
+    this.estop = opts.estop;
+    this.clock = opts.clock;
+    this.secretScanner = opts.secretScanner ?? defaultP45SecretScanner;
+  }
+
+  previewInstall(input: {
+    readonly ownerId: string;
+    readonly format: ImportFormat;
+    readonly files: readonly ImportBundleFile[];
+  }): InstallIntentPreview {
+    const ownerId = input.ownerId.trim();
+    if (ownerId.length === 0) {
+      throw new Error("ownerId must be non-empty");
+    }
+    const format = ImportFormatSchema.parse(input.format);
+    const findings: ImportFinding[] = [];
+    const droppedKeys: string[] = [];
+    const droppedRooms: string[] = [];
+    const droppedRequiredApps: string[] = [];
+    const splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }> = [];
+    let droppedMultiAgentTopology = false;
+    let droppedChiefOfStaff = false;
+
+    const decoded = decodeBundleFiles(input.files, findings);
+    const bundleSha256 = decoded
+      ? computeBundleSha256(format, decoded)
+      : sha256Hex(canonicalJson({ format, rawCount: input.files.length }));
+
+    const existingSlots = new Set(
+      this.provision
+        .listConnectorSlots(ownerId)
+        .filter((s) => s.credentialed)
+        .map((s) => s.slot),
+    );
+    const assignedSlots = new Set<string>();
+
+    let builtPack: ScenarioPackV1 | null = null;
+
+    if (decoded && !findings.some((f) => f.severity === "blocker")) {
+      const parseState = {
+        findings,
+        droppedKeys,
+        droppedRooms,
+        droppedRequiredApps,
+        splitAgentPreviews,
+        markMultiAgent: (hasChief: boolean) => {
+          droppedMultiAgentTopology = true;
+          if (hasChief) droppedChiefOfStaff = true;
+        },
+        existingSlots,
+        assignedSlots,
+      };
+      builtPack = this.parseByFormat(format, decoded, parseState);
+    }
+
+    const hasBlockers = findings.some((f) => f.severity === "blocker") || builtPack === null;
+    const validPack = hasBlockers ? null : builtPack;
+    const packSha256 = validPack ? sha256Hex(canonicalJson(validPack)) : null;
+
+    const lossReport: InstallLossReport = {
+      droppedKeys: [...new Set(droppedKeys)].sort(),
+      droppedMultiAgentTopology,
+      droppedRooms: [...new Set(droppedRooms)].sort(),
+      droppedChiefOfStaff,
+      droppedRequiredApps: [...new Set(droppedRequiredApps)].sort(),
+      splitAgentPreviews,
+    };
+
+    const forced = {
+      autonomyLevel: 0 as const,
+      providerBinding: null,
+      enabledCapabilities: [] as [],
+      routinesPaused: true as const,
+      scriptsInert: true as const,
+    };
+
+    const previewSha256 = sha256Hex(
+      canonicalJson({
+        ownerId,
+        format,
+        importerVersion: SCENARIO_IMPORTER_VERSION,
+        bundleSha256,
+        packSha256,
+        hasBlockers,
+        findings,
+        lossReport,
+        forced,
+      }),
+    );
+
+    const intentId = `intent_${previewSha256.slice(0, 24)}`;
+    const stored = this.store.recordInstallIntent({
+      intentId,
+      ownerId,
+      format,
+      importerVersion: SCENARIO_IMPORTER_VERSION,
+      bundleSha256,
+      previewSha256,
+      packSha256,
+      pack: validPack,
+      lossReport,
+      findings,
+      hasBlockers,
+      nowMs: this.clock.nowMs(),
+    });
+
+    return InstallIntentPreviewSchema.parse({
+      intentId: stored.intentId,
+      ownerId: stored.ownerId,
+      format: stored.format,
+      importerVersion: stored.importerVersion,
+      bundleSha256: stored.bundleSha256,
+      previewSha256: stored.previewSha256,
+      packSha256: stored.packSha256,
+      pack: stored.pack,
+      hasBlockers: stored.hasBlockers,
+      findings: [...stored.findings],
+      lossReport: stored.lossReport,
+      forced,
+    });
+  }
+
+  commitInstall(rawInput: CommitInstallRequest): CommitInstallResult {
+    const input = CommitInstallRequestSchema.parse(rawInput);
+    if (this.estop.isEstopped()) {
+      return { status: "rejected", code: "E_ESTOP" };
+    }
+
+    return runInP45SavepointTx(this.db, () => {
+      const intent = this.store.getInstallIntent(input.intentId);
+      if (!intent) {
+        return { status: "rejected", code: "E_INTENT_NOT_FOUND" };
+      }
+      if (intent.ownerId !== input.ownerId) {
+        return { status: "rejected", code: "E_OWNER_MISMATCH" };
+      }
+      if (intent.previewSha256 !== input.previewSha256) {
+        return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
+      }
+
+      const recheckFindings: ImportFinding[] = [];
+      const decoded = decodeBundleFiles(input.files, recheckFindings);
+      if (!decoded || recheckFindings.some((f) => f.severity === "blocker")) {
+        return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
+      }
+      const recomputedBundleSha = computeBundleSha256(intent.format, decoded);
+      if (recomputedBundleSha !== intent.bundleSha256) {
+        return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
+      }
+
+      if (intent.hasBlockers || !intent.pack || !intent.packSha256) {
+        return { status: "rejected", code: "E_BLOCKER_FINDING" };
+      }
+
+      if (intent.state === "committed" && intent.provisionedBotId) {
+        return {
+          status: "replayed",
+          intentId: intent.intentId,
+          botId: intent.provisionedBotId,
+          packSha256: intent.packSha256,
+        };
+      }
+
+      const nowMs = this.clock.nowMs();
+      if (!hasVitestFault(this, "disableInstallApproval")) {
+        const approvalRes = this.approvals.consume({
+          approvalId: input.approvalId,
+          ownerId: input.ownerId,
+          botId: intent.pack.packId,
+          runId: intent.intentId,
+          actionClass: "write_scoped",
+          payloadSha256: intent.previewSha256,
+          policyEpoch: input.policyEpoch,
+          nowMs,
+        });
+        if (!approvalRes.ok) {
+          return { status: "rejected", code: "E_APPROVAL_REJECTED" };
+        }
+      }
+
+      const storedPack = this.store.upsertPack(intent.pack, "imported", nowMs);
+      const provisioned = this.provision.provisionFromPack({
+        ownerId: input.ownerId,
+        packSha256: storedPack.packSha256,
+        idempotencyKey: intent.intentId,
+        autonomyLevel: 0,
+        providerBinding: null,
+        enabledCapabilities: [],
+        routinesPaused: true,
+        scriptsInert: true,
+      });
+
+      this.store.markIntentCommitted({
+        intentId: intent.intentId,
+        ownerId: input.ownerId,
+        provisionedBotId: provisioned.botId,
+        approvalId: input.approvalId,
+        nowMs,
+      });
+
+      return {
+        status: provisioned.replayed ? "replayed" : "created",
+        intentId: intent.intentId,
+        botId: provisioned.botId,
+        packSha256: storedPack.packSha256,
+      };
+    });
+  }
+
+  private parseByFormat(
+    format: ImportFormat,
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly droppedRooms: string[];
+      readonly droppedRequiredApps: string[];
+      readonly splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }>;
+      readonly markMultiAgent: (hasChief: boolean) => void;
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    if (format === "native_recipe_v2") {
+      return this.parseNativeRecipeV2(files, ctx);
+    }
+    if (format === "botmrr_markdown") {
+      return this.parseBotMrrMarkdown(files, ctx);
+    }
+    if (format === "grok_bot_prompt_json_v1") {
+      return this.parseGrokBotPromptJson(files, ctx);
+    }
+    if (format === "agent_skill_dir") {
+      return this.parseAgentSkillDir(files, ctx);
+    }
+    return this.parseAgentPluginManifest(files, ctx);
+  }
+
+  private parseNativeRecipeV2(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    const manifestFile = files.find((f) => f.relPath.endsWith(".json")) ?? files[0];
+    if (
+      !manifestFile ||
+      manifestFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes
+    ) {
+      ctx.findings.push({ code: "oversize_rejected", severity: "blocker", locator: "recipe.json" });
+      return null;
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = assertPlainUtf8Text(manifestFile.bytes);
+      const val = JSON.parse(raw);
+      if (typeof val !== "object" || val === null || Array.isArray(val)) {
+        throw new Error("Expected JSON object");
+      }
+      parsed = val as Record<string, unknown>;
+    } catch {
+      ctx.findings.push({
+        code: "parse_rejected",
+        severity: "blocker",
+        locator: manifestFile.relPath,
+      });
+      return null;
+    }
+
+    const allowedKeys = new Set([
+      "schema",
+      "name",
+      "role",
+      "category",
+      "soulTemplate",
+      "capabilityRequests",
+      "connectorRequirements",
+      "skills",
+      "routines",
+      "deliverableSpecs",
+    ]);
+    for (const key of Object.keys(parsed)) {
+      if (!allowedKeys.has(key)) {
+        ctx.droppedKeys.push(key);
+        if (key === "model" || key === "providerBinding" || key === "provider") {
+          ctx.findings.push({
+            code: "model_binding_dropped",
+            severity: "removed",
+            locator: key,
+          });
+        } else if (key === "autonomyLevel") {
+          ctx.findings.push({ code: "autonomy_forced_l0", severity: "forced", locator: key });
+        } else if (key === "roomHistory" || key === "history" || key === "memoryNotes") {
+          ctx.findings.push({ code: "history_dropped", severity: "removed", locator: key });
+        } else {
+          ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+        }
+      }
+    }
+
+    const title = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Imported Bot",
+        "name",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      80,
+    );
+    const summary = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.role === "string" && parsed.role.trim()
+          ? parsed.role.trim()
+          : "Imported scenario pack",
+        "role",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      280,
+    );
+    const instructionsMd = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.soulTemplate === "string" ? parsed.soulTemplate : "",
+        "soulTemplate",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      P45_SCENARIO_LIMITS.instructionsBytes,
+    );
+
+    const connectorSlots: ConnectorSlot[] = [];
+    if (Array.isArray(parsed.connectorRequirements)) {
+      for (const entry of parsed.connectorRequirements) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const obj = entry as Record<string, unknown>;
+        const id = typeof obj.connectorId === "string" ? obj.connectorId : "connector";
+        const access = obj.access === "write" ? "write" : "read";
+        const slot = allocateFreeSlotName(id, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
+        connectorSlots.push({
+          slot,
+          connectorKind: toSlug(id, "connector"),
+          access,
+          required: false,
+        });
+      }
+    }
+
+    const routines: ScenarioRoutineSpec[] = [];
+    if (Array.isArray(parsed.routines)) {
+      for (
+        let i = 0;
+        i < parsed.routines.length && routines.length < P45_SCENARIO_LIMITS.maxRoutinesPerPack;
+        i += 1
+      ) {
+        const rawR = parsed.routines[i];
+        if (typeof rawR !== "object" || rawR === null) continue;
+        const obj = rawR as Record<string, unknown>;
+        if (obj.paused === false || obj.status === "active") {
+          ctx.findings.push({
+            code: "schedule_forced_paused",
+            severity: "forced",
+            locator: `routines[${i}]`,
+          });
+        }
+        const promptMd = truncateUtf8Safe(
+          sanitizeImportedText(
+            typeof obj.instruction === "string" ? obj.instruction : "Run routine",
+            `routines[${i}].instruction`,
+            this.secretScanner,
+            ctx.findings,
+            true,
+          ),
+          8_192,
+        );
+        routines.push({
+          routineId: toSlug(
+            typeof obj.name === "string" ? obj.name : `routine-${i + 1}`,
+            `routine-${i + 1}`,
+          ),
+          title:
+            typeof obj.name === "string" && obj.name.trim()
+              ? obj.name.trim().slice(0, 120)
+              : `Routine ${i + 1}`,
+          triggerKind:
+            obj.triggerKind === "webhook"
+              ? "webhook"
+              : obj.triggerKind === "watch"
+                ? "watch"
+                : "cron",
+          ...(typeof obj.cron === "string" && obj.cron.trim()
+            ? { cron: obj.cron.trim().slice(0, 64) }
+            : {}),
+          promptMd,
+          paused: true,
+          authorityCeiling: 0,
+        });
+      }
+    }
+
+    const skills: ScenarioSkillPin[] = [];
+    if (Array.isArray(parsed.skills)) {
+      for (
+        let i = 0;
+        i < parsed.skills.length && skills.length < P45_SCENARIO_LIMITS.maxSkillsPerPack;
+        i += 1
+      ) {
+        const s = parsed.skills[i];
+        if (typeof s !== "object" || s === null) continue;
+        const obj = s as Record<string, unknown>;
+        const skillId = toSkillId(
+          typeof obj.skillId === "string" ? obj.skillId : `skill-${i + 1}`,
+          `skill-${i + 1}`,
+        );
+        const gitCommit =
+          typeof obj.gitCommit === "string" && /^[0-9a-f]{40}$/.test(obj.gitCommit)
+            ? obj.gitCommit
+            : ZERO_GIT_COMMIT;
+        const treeSha256 =
+          typeof obj.treeSha256 === "string" && /^[0-9a-f]{64}$/.test(obj.treeSha256)
+            ? obj.treeSha256
+            : sha256Hex(skillId);
+        const sourceUrl = typeof obj.source === "string" ? obj.source : undefined;
+        if (sourceUrl && !isPublicHttpsUrl(sourceUrl)) {
+          ctx.findings.push({
+            code: "unsafe_mcp_url_blocked",
+            severity: "blocker",
+            locator: `skills[${i}].source`,
+          });
+          continue;
+        }
+        skills.push({
+          skillId,
+          name: skillId,
+          description: `Pinned skill ${skillId}`,
+          triggers: [],
+          gitCommit,
+          treeSha256,
+          instructionsBytes: 1,
+          files: [],
+          scriptsInert: true,
+          ...(sourceUrl ? { sourceUrl } : {}),
+        });
+      }
+    }
+
+    const deliverables: ScenarioDeliverableSpec[] = [
+      {
+        deliverableId: "primary_report",
+        type: "research_report",
+        required: true,
+        signoffRequired: false,
+      },
+    ];
+
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(title, "imported-recipe"),
+      packVersion: 1,
+      title,
+      summary,
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd,
+      setupNoteMd: "",
+      sampleOutputMd: "",
+      skills,
+      routines,
+      connectorSlots,
+      requestedCapabilities: [],
+      deliverables,
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "recipe.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseBotMrrMarkdown(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly droppedRooms: string[];
+      readonly droppedRequiredApps: string[];
+      readonly splitAgentPreviews: Array<{ agentSlug: string; title: string; summary: string }>;
+      readonly markMultiAgent: (hasChief: boolean) => void;
+    },
+  ): ScenarioPackV1 | null {
+    const mdFile = files.find((f) => f.relPath.toLowerCase().endsWith(".md")) ?? files[0];
+    if (!mdFile) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "botmrr.md" });
+      return null;
+    }
+
+    let rawText: string;
+    try {
+      rawText = assertPlainUtf8Text(mdFile.bytes);
+    } catch {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: mdFile.relPath });
+      return null;
+    }
+
+    const normalized = rawText.replace(/\r\n/g, "\n");
+    let frontmatterValues: Record<string, string | string[]> = {};
+    let body = normalized;
+
+    if (normalized.startsWith("---\n")) {
+      const endIdx = normalized.indexOf("\n---\n", 4);
+      if (endIdx === -1) {
+        ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: mdFile.relPath });
+        return null;
+      }
+      const fmRaw = normalized.slice(4, endIdx);
+      body = normalized.slice(endIdx + 5).trim();
+      try {
+        const parsedFm = parseSafeFrontmatterYaml(fmRaw);
+        frontmatterValues = parsedFm.values;
+      } catch {
+        ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "frontmatter" });
+        return null;
+      }
+    }
+
+    const knownKeys = new Set([
+      "name",
+      "title",
+      "summary",
+      "description",
+      "setupNote",
+      "agents",
+      "chiefOfStaff",
+      "rooms",
+      "requirements",
+      "requiredApps",
+      "model",
+      "autonomyLevel",
+    ]);
+    for (const key of Object.keys(frontmatterValues)) {
+      if (!knownKeys.has(key)) {
+        ctx.droppedKeys.push(key);
+        ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+      }
+    }
+
+    if (frontmatterValues.model) {
+      ctx.droppedKeys.push("model");
+      ctx.findings.push({ code: "model_binding_dropped", severity: "removed", locator: "model" });
+    }
+    if (frontmatterValues.autonomyLevel) {
+      ctx.droppedKeys.push("autonomyLevel");
+      ctx.findings.push({
+        code: "autonomy_forced_l0",
+        severity: "forced",
+        locator: "autonomyLevel",
+      });
+    }
+
+    const agentsRaw = Array.isArray(frontmatterValues.agents) ? frontmatterValues.agents : [];
+    const roomsRaw = Array.isArray(frontmatterValues.rooms) ? frontmatterValues.rooms : [];
+    const appsRaw = Array.isArray(frontmatterValues.requiredApps)
+      ? frontmatterValues.requiredApps
+      : Array.isArray(frontmatterValues.requirements)
+        ? frontmatterValues.requirements
+        : [];
+    const hasChief = frontmatterValues.chiefOfStaff !== undefined;
+
+    if (agentsRaw.length > 0 || roomsRaw.length > 0 || hasChief || appsRaw.length > 0) {
+      ctx.markMultiAgent(hasChief);
+      ctx.findings.push({
+        code: "multi_agent_topology_dropped",
+        severity: "info",
+        locator: "frontmatter.topology",
+      });
+      for (const r of roomsRaw) ctx.droppedRooms.push(r);
+      for (const a of appsRaw) ctx.droppedRequiredApps.push(a);
+      for (let i = 0; i < agentsRaw.length; i += 1) {
+        const agentName = agentsRaw[i] ?? `agent-${i + 1}`;
+        ctx.splitAgentPreviews.push({
+          agentSlug: toSlug(agentName, `agent-${i + 1}`),
+          title: agentName.slice(0, 80),
+          summary: `Split preview for BotMRR agent '${agentName}'`,
+        });
+      }
+    }
+
+    const titleRaw =
+      typeof frontmatterValues.title === "string"
+        ? frontmatterValues.title
+        : typeof frontmatterValues.name === "string"
+          ? frontmatterValues.name
+          : "BotMRR Pack";
+    const summaryRaw =
+      typeof frontmatterValues.summary === "string"
+        ? frontmatterValues.summary
+        : typeof frontmatterValues.description === "string"
+          ? frontmatterValues.description
+          : "Imported BotMRR Markdown scenario";
+    const setupRaw =
+      typeof frontmatterValues.setupNote === "string" ? frontmatterValues.setupNote : "";
+
+    const title = truncateUtf8Safe(
+      sanitizeImportedText(titleRaw, "title", this.secretScanner, ctx.findings, true),
+      80,
+    );
+    const summary = truncateUtf8Safe(
+      sanitizeImportedText(summaryRaw, "summary", this.secretScanner, ctx.findings, true),
+      280,
+    );
+    const instructionsMd = truncateUtf8Safe(
+      sanitizeImportedText(body, "body", this.secretScanner, ctx.findings, true),
+      P45_SCENARIO_LIMITS.instructionsBytes,
+    );
+    const setupNoteMd = truncateUtf8Safe(
+      sanitizeImportedText(setupRaw, "setupNote", this.secretScanner, ctx.findings, false),
+      P45_SCENARIO_LIMITS.setupNoteBytes,
+    );
+    if (IMPERATIVE_SETUP_RE.test(setupNoteMd)) {
+      ctx.findings.push({
+        code: "imperative_setup_note",
+        severity: "info",
+        locator: "setupNote",
+      });
+    }
+
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(title, "botmrr-pack"),
+      packVersion: 1,
+      title,
+      summary,
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd,
+      setupNoteMd,
+      sampleOutputMd: "",
+      skills: [],
+      routines: [],
+      connectorSlots: [],
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "botmrr_report",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "botmrr.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseGrokBotPromptJson(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    const jsonFile = files.find((f) => f.relPath.endsWith(".json")) ?? files[0];
+    if (!jsonFile || jsonFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes) {
+      ctx.findings.push({
+        code: "oversize_rejected",
+        severity: "blocker",
+        locator: "grokbot.json",
+      });
+      return null;
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const val = JSON.parse(assertPlainUtf8Text(jsonFile.bytes));
+      if (typeof val !== "object" || val === null || Array.isArray(val)) {
+        throw new Error("Expected JSON object");
+      }
+      parsed = val as Record<string, unknown>;
+    } catch {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: jsonFile.relPath });
+      return null;
+    }
+
+    const allowedKeys = new Set([
+      "packId",
+      "title",
+      "summary",
+      "instructions",
+      "setupNote",
+      "routines",
+      "connectors",
+    ]);
+    for (const key of Object.keys(parsed)) {
+      if (!allowedKeys.has(key)) {
+        ctx.droppedKeys.push(key);
+        if (key === "model" || key === "provider" || key === "providerBinding") {
+          ctx.findings.push({ code: "model_binding_dropped", severity: "removed", locator: key });
+        } else if (key === "autonomyLevel") {
+          ctx.findings.push({ code: "autonomy_forced_l0", severity: "forced", locator: key });
+        } else if (key === "chatHistory" || key === "history") {
+          ctx.findings.push({ code: "history_dropped", severity: "removed", locator: key });
+        } else {
+          ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+        }
+      }
+    }
+
+    const title = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.title === "string" && parsed.title.trim()
+          ? parsed.title.trim()
+          : "GrokBot Import",
+        "title",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      80,
+    );
+    const summary = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.summary === "string" && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : "Imported prompt-generated GrokBot JSON",
+        "summary",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      280,
+    );
+    const instructionsMd = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.instructions === "string" ? parsed.instructions : "",
+        "instructions",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      P45_SCENARIO_LIMITS.instructionsBytes,
+    );
+    const setupNoteMd = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.setupNote === "string" ? parsed.setupNote : "",
+        "setupNote",
+        this.secretScanner,
+        ctx.findings,
+        false,
+      ),
+      P45_SCENARIO_LIMITS.setupNoteBytes,
+    );
+
+    const connectorSlots: ConnectorSlot[] = [];
+    if (Array.isArray(parsed.connectors)) {
+      for (const c of parsed.connectors) {
+        if (typeof c !== "string" && (typeof c !== "object" || c === null)) continue;
+        const name =
+          typeof c === "string" ? c : String((c as Record<string, unknown>).slot ?? "conn");
+        const slot = allocateFreeSlotName(name, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
+        connectorSlots.push({
+          slot,
+          connectorKind: toSlug(name, "connector"),
+          access: "read",
+          required: false,
+        });
+      }
+    }
+
+    const routines: ScenarioRoutineSpec[] = [];
+    if (Array.isArray(parsed.routines)) {
+      for (
+        let i = 0;
+        i < parsed.routines.length && routines.length < P45_SCENARIO_LIMITS.maxRoutinesPerPack;
+        i += 1
+      ) {
+        const r = parsed.routines[i];
+        if (typeof r !== "object" || r === null) continue;
+        const obj = r as Record<string, unknown>;
+        if (obj.paused === false || obj.enabled === true) {
+          ctx.findings.push({
+            code: "schedule_forced_paused",
+            severity: "forced",
+            locator: `routines[${i}]`,
+          });
+        }
+        routines.push({
+          routineId: toSlug(
+            typeof obj.id === "string" ? obj.id : `routine-${i + 1}`,
+            `routine-${i + 1}`,
+          ),
+          title:
+            typeof obj.title === "string" && obj.title.trim()
+              ? obj.title.trim().slice(0, 120)
+              : `Routine ${i + 1}`,
+          triggerKind:
+            obj.triggerKind === "watch"
+              ? "watch"
+              : obj.triggerKind === "webhook"
+                ? "webhook"
+                : "cron",
+          ...(typeof obj.cron === "string" && obj.cron.trim()
+            ? { cron: obj.cron.trim().slice(0, 64) }
+            : {}),
+          promptMd: truncateUtf8Safe(
+            sanitizeImportedText(
+              typeof obj.prompt === "string" ? obj.prompt : "Execute routine",
+              `routines[${i}].prompt`,
+              this.secretScanner,
+              ctx.findings,
+              true,
+            ),
+            8_192,
+          ),
+          paused: true,
+          authorityCeiling: 0,
+        });
+      }
+    }
+
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(typeof parsed.packId === "string" ? parsed.packId : title, "grok-prompt-pack"),
+      packVersion: 1,
+      title,
+      summary,
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd,
+      setupNoteMd,
+      sampleOutputMd: "",
+      skills: [],
+      routines,
+      connectorSlots,
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "grok_report",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "grokbot.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseAgentSkillDir(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: { readonly findings: ImportFinding[]; readonly droppedKeys: string[] },
+  ): ScenarioPackV1 | null {
+    if (files.length > P45_SCENARIO_LIMITS.maxImportSkillFiles) {
+      ctx.findings.push({ code: "oversize_rejected", severity: "blocker", locator: "skill.files" });
+      return null;
+    }
+    const totalBytes = files.reduce((s, f) => s + f.bytes.byteLength, 0);
+    if (totalBytes > P45_SCENARIO_LIMITS.maxImportSkillBytes) {
+      ctx.findings.push({ code: "oversize_rejected", severity: "blocker", locator: "skill.bytes" });
+      return null;
+    }
+    const skillMdFile = files.find((f) => f.relPath === "SKILL.md");
+    if (!skillMdFile) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "SKILL.md" });
+      return null;
+    }
+
+    let parsedSkill: ReturnType<typeof parseSkillMarkdown>;
+    try {
+      parsedSkill = parseSkillMarkdown(skillMdFile.bytes);
+    } catch {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "SKILL.md" });
+      return null;
+    }
+    if (parsedSkill.strippedHiddenUnicodeCount > 0) {
+      ctx.findings.push({
+        code: "hidden_unicode_removed",
+        severity: "removed",
+        locator: "SKILL.md",
+      });
+    }
+    for (const k of parsedSkill.unknownKeys) {
+      ctx.droppedKeys.push(k);
+      ctx.findings.push({
+        code: "unknown_key_dropped",
+        severity: "removed",
+        locator: `SKILL.md.${k}`,
+      });
+    }
+    if (!this.secretScanner.scan(parsedSkill.instructionsMd).clean) {
+      ctx.findings.push({
+        code: "secret_in_body_blocked",
+        severity: "blocker",
+        locator: "SKILL.md",
+      });
+      return null;
+    }
+
+    const { manifest, treeSha256 } = buildSkillManifestFromBuffers(
+      files.map((f) => ({ relPath: f.relPath, bytes: f.bytes })),
+    );
+    for (const entry of manifest) {
+      if (entry.inert) {
+        ctx.findings.push({
+          code: "executable_marked_inert",
+          severity: "forced",
+          locator: entry.relPath,
+        });
+      }
+    }
+
+    const skillId = toSkillId(parsedSkill.metadata.name, "imported-skill");
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(skillId, "skill-pack"),
+      packVersion: 1,
+      title: parsedSkill.metadata.name.slice(0, 80),
+      summary: parsedSkill.metadata.description.slice(0, 280),
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd: "",
+      setupNoteMd: "",
+      sampleOutputMd: "",
+      skills: [
+        {
+          skillId,
+          name: parsedSkill.metadata.name,
+          description: parsedSkill.metadata.description,
+          triggers: [...parsedSkill.metadata.triggers],
+          gitCommit: ZERO_GIT_COMMIT,
+          treeSha256,
+          instructionsBytes: parsedSkill.instructionsBytes,
+          files: [...manifest],
+          scriptsInert: true,
+        },
+      ],
+      routines: [],
+      connectorSlots: [],
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "skill_output",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "skill.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+
+  private parseAgentPluginManifest(
+    files: ReadonlyArray<{
+      readonly relPath: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>,
+    ctx: {
+      readonly findings: ImportFinding[];
+      readonly droppedKeys: string[];
+      readonly existingSlots: ReadonlySet<string>;
+      readonly assignedSlots: Set<string>;
+    },
+  ): ScenarioPackV1 | null {
+    const manifestFile = files.find((f) => f.relPath === "plugin.json");
+    if (
+      !manifestFile ||
+      manifestFile.bytes.byteLength > P45_SCENARIO_LIMITS.maxImportManifestBytes
+    ) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "plugin.json" });
+      return null;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      const val = JSON.parse(assertPlainUtf8Text(manifestFile.bytes));
+      if (typeof val !== "object" || val === null || Array.isArray(val)) {
+        throw new Error("Expected plugin.json object");
+      }
+      parsed = val as Record<string, unknown>;
+    } catch {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "plugin.json" });
+      return null;
+    }
+
+    const allowedKeys = new Set([
+      "name",
+      "version",
+      "description",
+      "skills",
+      "mcpServers",
+      "guards",
+    ]);
+    for (const key of Object.keys(parsed)) {
+      if (!allowedKeys.has(key)) {
+        ctx.droppedKeys.push(key);
+        ctx.findings.push({ code: "unknown_key_dropped", severity: "removed", locator: key });
+      }
+    }
+
+    const connectorSlots: ConnectorSlot[] = [];
+    if (Array.isArray(parsed.mcpServers)) {
+      for (let i = 0; i < parsed.mcpServers.length; i += 1) {
+        const srv = parsed.mcpServers[i];
+        if (typeof srv !== "object" || srv === null) continue;
+        const obj = srv as Record<string, unknown>;
+        const transport = typeof obj.transport === "string" ? obj.transport.toLowerCase() : "";
+        const hasStdioCmd =
+          transport === "stdio" || typeof obj.command === "string" || Array.isArray(obj.args);
+        if (hasStdioCmd) {
+          if (!hasVitestFault(this, "disableStdioMcpReject")) {
+            ctx.findings.push({
+              code: "stdio_mcp_forbidden",
+              severity: "blocker",
+              locator: `mcpServers[${i}]`,
+            });
+            continue;
+          }
+        }
+        const url = typeof obj.url === "string" ? obj.url : "";
+        if (!url || !isPublicHttpsUrl(url)) {
+          ctx.findings.push({
+            code: "unsafe_mcp_url_blocked",
+            severity: "blocker",
+            locator: `mcpServers[${i}].url`,
+          });
+          continue;
+        }
+        const name = typeof obj.id === "string" ? obj.id : `mcp-${i + 1}`;
+        const slot = allocateFreeSlotName(name, ctx.existingSlots, ctx.assignedSlots, ctx.findings);
+        const manifestSha =
+          typeof obj.toolManifestSha256 === "string" &&
+          /^[0-9a-f]{64}$/.test(obj.toolManifestSha256)
+            ? obj.toolManifestSha256
+            : sha256Hex(url);
+        connectorSlots.push({
+          slot,
+          connectorKind: `mcp.${toSlug(name, "server")}`,
+          access: "read",
+          required: false,
+          mcpEndpointUrl: url,
+          toolManifestSha256: manifestSha,
+        });
+      }
+    }
+
+    const skills: ScenarioSkillPin[] = [];
+    const skillDirs = new Map<
+      string,
+      Array<{ readonly relPath: string; readonly bytes: Buffer }>
+    >();
+    for (const file of files) {
+      if (!file.relPath.startsWith("skills/")) continue;
+      const rest = file.relPath.slice("skills/".length);
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx <= 0) continue;
+      const dirName = rest.slice(0, slashIdx);
+      const innerRel = rest.slice(slashIdx + 1);
+      const list = skillDirs.get(dirName) ?? [];
+      list.push({ relPath: innerRel, bytes: file.bytes });
+      skillDirs.set(dirName, list);
+    }
+
+    for (const [dirName, skillFiles] of [...skillDirs.entries()].sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+    )) {
+      if (skills.length >= P45_SCENARIO_LIMITS.maxSkillsPerPack) {
+        ctx.findings.push({
+          code: "oversize_rejected",
+          severity: "blocker",
+          locator: `skills/${dirName}`,
+        });
+        break;
+      }
+      const skillMd = skillFiles.find((f) => f.relPath === "SKILL.md");
+      if (!skillMd) {
+        ctx.findings.push({
+          code: "parse_rejected",
+          severity: "blocker",
+          locator: `skills/${dirName}/SKILL.md`,
+        });
+        continue;
+      }
+      let parsedSkill: ReturnType<typeof parseSkillMarkdown>;
+      try {
+        parsedSkill = parseSkillMarkdown(skillMd.bytes);
+      } catch {
+        ctx.findings.push({
+          code: "parse_rejected",
+          severity: "blocker",
+          locator: `skills/${dirName}/SKILL.md`,
+        });
+        continue;
+      }
+      if (!this.secretScanner.scan(parsedSkill.instructionsMd).clean) {
+        ctx.findings.push({
+          code: "secret_in_body_blocked",
+          severity: "blocker",
+          locator: `skills/${dirName}/SKILL.md`,
+        });
+        continue;
+      }
+      const { manifest, treeSha256 } = buildSkillManifestFromBuffers(skillFiles);
+      for (const entry of manifest) {
+        if (entry.inert) {
+          ctx.findings.push({
+            code: "executable_marked_inert",
+            severity: "forced",
+            locator: `skills/${dirName}/${entry.relPath}`,
+          });
+        }
+      }
+      skills.push({
+        skillId: toSkillId(dirName, `skill-${skills.length + 1}`),
+        name: parsedSkill.metadata.name,
+        description: parsedSkill.metadata.description,
+        triggers: [...parsedSkill.metadata.triggers],
+        gitCommit: ZERO_GIT_COMMIT,
+        treeSha256,
+        instructionsBytes: parsedSkill.instructionsBytes,
+        files: [...manifest],
+        scriptsInert: true,
+      });
+    }
+
+    if (Array.isArray(parsed.skills)) {
+      for (
+        let i = 0;
+        i < parsed.skills.length && skills.length < P45_SCENARIO_LIMITS.maxSkillsPerPack;
+        i += 1
+      ) {
+        const entry = parsed.skills[i];
+        if (typeof entry !== "object" || entry === null) continue;
+        const obj = entry as Record<string, unknown>;
+        const skillId = toSkillId(
+          typeof obj.skillId === "string" ? obj.skillId : `plugin-skill-${i + 1}`,
+          `plugin-skill-${i + 1}`,
+        );
+        if (skills.some((s) => s.skillId === skillId)) continue;
+        const name =
+          typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 64) : skillId;
+        const description =
+          typeof obj.description === "string" && obj.description.trim()
+            ? obj.description.trim().slice(0, 240)
+            : `Plugin skill ${skillId}`;
+        const treeSha256 =
+          typeof obj.treeSha256 === "string" && /^[0-9a-f]{64}$/.test(obj.treeSha256)
+            ? obj.treeSha256
+            : sha256Hex(`${skillId}:${name}`);
+        const gitCommit =
+          typeof obj.gitCommit === "string" && /^[0-9a-f]{40}$/.test(obj.gitCommit)
+            ? obj.gitCommit
+            : ZERO_GIT_COMMIT;
+        skills.push({
+          skillId,
+          name,
+          description,
+          triggers: [],
+          gitCommit,
+          treeSha256,
+          instructionsBytes: 1,
+          files: [],
+          scriptsInert: true,
+        });
+      }
+    }
+
+    const title = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Agent Plugin",
+        "plugin.name",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      80,
+    );
+    const summary = truncateUtf8Safe(
+      sanitizeImportedText(
+        typeof parsed.description === "string" && parsed.description.trim()
+          ? parsed.description.trim()
+          : "Sanitized agent plugin manifest",
+        "plugin.description",
+        this.secretScanner,
+        ctx.findings,
+        true,
+      ),
+      280,
+    );
+
+    const packCandidate: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: toSlug(title, "agent-plugin"),
+      packVersion: 1,
+      title,
+      summary,
+      category: "custom",
+      domain: "custom",
+      executionProfile: "standard",
+      instructionsMd: "",
+      setupNoteMd: "",
+      sampleOutputMd: "",
+      skills,
+      routines: [],
+      connectorSlots,
+      requestedCapabilities: [],
+      deliverables: [
+        {
+          deliverableId: "plugin_output",
+          type: "research_report",
+          required: true,
+          signoffRequired: false,
+        },
+      ],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const validated = ScenarioPackV1Schema.safeParse(packCandidate);
+    if (!validated.success) {
+      ctx.findings.push({ code: "parse_rejected", severity: "blocker", locator: "plugin.schema" });
+      return null;
+    }
+    return validated.data;
+  }
+}
