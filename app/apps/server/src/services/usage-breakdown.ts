@@ -39,11 +39,25 @@ export const DEFAULT_OUTLIER_MULTIPLIER = 3;
 export const DEFAULT_MIN_OUTLIER_COST_NANODOLLARS = 500_000_000;
 export const UNASSIGNED_BUCKET_KEY = "__unassigned__";
 
+const TRIGGER_KIND_PRIORITY: Record<RoutineTriggerKind, number> = {
+  polling: 0,
+  cron: 1,
+  webhook: 2,
+  mcp_event: 3,
+  manual: 4,
+};
+
 const SAFE_NONNEG_INT = z
   .number()
   .int()
   .min(0)
   .refine((v) => Number.isSafeInteger(v), "Value must be a safe non-negative integer");
+
+const SAFE_POS_INT = z
+  .number()
+  .int()
+  .min(1)
+  .refine((v) => Number.isSafeInteger(v), "Value must be a safe positive integer");
 
 const SAFE_NONNEG_USD = z
   .number()
@@ -92,7 +106,7 @@ export const UsageBreakdownEventSchema = z
   .strict()
   .superRefine((ev, ctx) => {
     if (ev.costNanodollars !== undefined && ev.costUsd !== undefined) {
-      const converted = Math.round(ev.costUsd * NANODOLLARS_PER_USD);
+      const converted = usdToNanodollars(ev.costUsd);
       if (Math.abs(converted - ev.costNanodollars) > 1) {
         ctx.addIssue({
           code: "custom",
@@ -108,12 +122,13 @@ export type UsageBreakdownEvent = z.output<typeof UsageBreakdownEventSchema>;
 
 export const ChurnDetectionOptionsSchema = z
   .object({
-    minPollingIntervalMs: z.number().int().positive().default(DEFAULT_MIN_POLLING_INTERVAL_MS),
-    maxNoopRatio: z.number().min(0).max(1).default(DEFAULT_MAX_NOOP_RATIO),
-    minWakesForNoopRatio: z.number().int().min(1).default(DEFAULT_MIN_WAKES_FOR_NOOP_RATIO),
+    minPollingIntervalMs: SAFE_POS_INT.default(DEFAULT_MIN_POLLING_INTERVAL_MS),
+    maxNoopRatio: z.number().finite().min(0).max(1).default(DEFAULT_MAX_NOOP_RATIO),
+    minWakesForNoopRatio: SAFE_POS_INT.default(DEFAULT_MIN_WAKES_FOR_NOOP_RATIO),
     outlierMultiplier: z.number().finite().min(1).default(DEFAULT_OUTLIER_MULTIPLIER),
     minOutlierCostNanodollars: SAFE_NONNEG_INT.default(DEFAULT_MIN_OUTLIER_COST_NANODOLLARS),
-    highCostAbsoluteNanodollars: SAFE_NONNEG_INT.optional(),
+    highCostAbsoluteNanodollars: SAFE_POS_INT.optional(),
+    deduplicateByEventId: z.boolean().default(true),
   })
   .strict();
 
@@ -124,13 +139,15 @@ export interface UsageBreakdownOptions {
   labels?: Readonly<Record<string, string>>;
   unassignedLabel?: string;
   deduplicateByEventId?: boolean;
-  churn?: ChurnDetectionOptions;
+  churn?: Omit<ChurnDetectionOptions, "deduplicateByEventId">;
 }
 
 export interface UsageBreakdownBucket {
   key: string;
+  isUnassigned: boolean;
   label: string;
   eventCount: number;
+  unpricedCount: number;
   sessionCount: number;
   workDoneCount: number;
   noopCount: number;
@@ -150,6 +167,7 @@ export interface UsageBreakdownBucket {
 export interface UsageBreakdownTotals {
   eventCount: number;
   deduplicatedCount: number;
+  unpricedCount: number;
   sessionCount: number;
   workDoneCount: number;
   noopCount: number;
@@ -203,7 +221,12 @@ interface NormalizedEvent {
   cacheWriteTokens: number;
   reasoningTokens: number;
   costNanodollars: number;
+  unpriced: boolean;
   tsMs: number;
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function toSafeNumber(value: bigint, label: string): number {
@@ -220,8 +243,29 @@ function roundRatio(numerator: number, denominator: number): number {
 
 function roundPct(part: bigint, total: bigint): number {
   if (total <= 0n) return 0;
-  const scaled = (part * 10_000n) / total;
+  const scaled = (part * 10_000n + total / 2n) / total;
   return Number(scaled) / 100;
+}
+
+function eventsEqualForDedup(a: NormalizedEvent, b: NormalizedEvent): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    a.botId === b.botId &&
+    a.routineId === b.routineId &&
+    a.studioId === b.studioId &&
+    a.projectId === b.projectId &&
+    a.triggerKind === b.triggerKind &&
+    a.intervalMs === b.intervalMs &&
+    a.outcome === b.outcome &&
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.cacheReadTokens === b.cacheReadTokens &&
+    a.cacheWriteTokens === b.cacheWriteTokens &&
+    a.reasoningTokens === b.reasoningTokens &&
+    a.costNanodollars === b.costNanodollars &&
+    a.unpriced === b.unpriced &&
+    a.tsMs === b.tsMs
+  );
 }
 
 function normalizeEvents(
@@ -238,6 +282,7 @@ function normalizeEvents(
       throw badRequest(z.prettifyError(parsed.error), "invalid_usage_event");
     }
     const ev = parsed.data;
+    const unpriced = ev.costNanodollars === undefined && ev.costUsd === undefined;
     const costNanodollars =
       ev.costNanodollars !== undefined
         ? ev.costNanodollars
@@ -264,19 +309,14 @@ function normalizeEvents(
       cacheWriteTokens: ev.cacheWriteTokens,
       reasoningTokens: ev.reasoningTokens,
       costNanodollars,
+      unpriced,
       tsMs,
     };
 
     if (deduplicateByEventId && normalized.eventId !== undefined) {
       const existing = seenById.get(normalized.eventId);
       if (existing) {
-        if (
-          existing.costNanodollars !== normalized.costNanodollars ||
-          existing.inputTokens !== normalized.inputTokens ||
-          existing.outputTokens !== normalized.outputTokens ||
-          existing.sessionId !== normalized.sessionId ||
-          existing.outcome !== normalized.outcome
-        ) {
+        if (!eventsEqualForDedup(existing, normalized)) {
           throw conflict(
             `Conflicting duplicate usage eventId: ${normalized.eventId}`,
             "conflicting_usage_event",
@@ -294,21 +334,38 @@ function normalizeEvents(
   return { events: out, deduplicatedCount };
 }
 
-function dimensionKeyFor(event: NormalizedEvent, groupBy: UsageGroupBy): string {
+function dimensionValueFor(event: NormalizedEvent, groupBy: UsageGroupBy): string | null {
   switch (groupBy) {
     case "bot":
-      return event.botId ?? UNASSIGNED_BUCKET_KEY;
+      return event.botId;
     case "routine":
-      return event.routineId ?? UNASSIGNED_BUCKET_KEY;
+      return event.routineId;
     case "studio":
-      return event.studioId ?? UNASSIGNED_BUCKET_KEY;
+      return event.studioId;
     case "project":
-      return event.projectId ?? UNASSIGNED_BUCKET_KEY;
+      return event.projectId;
   }
 }
 
 function isScheduledTrigger(kind: RoutineTriggerKind): boolean {
   return kind === "polling" || kind === "cron";
+}
+
+function selectPrimaryTriggerKind(
+  current: RoutineTriggerKind,
+  incoming: RoutineTriggerKind,
+): RoutineTriggerKind {
+  return TRIGGER_KIND_PRIORITY[incoming] < TRIGGER_KIND_PRIORITY[current] ? incoming : current;
+}
+
+function exceedsMaxNoopRatio(noopWakes: number, totalWakes: number, maxNoopRatio: number): boolean {
+  if (totalWakes <= 0) return false;
+  return noopWakes > totalWakes * maxNoopRatio;
+}
+
+function meetsCriticalNoopRatio(noopWakes: number, totalWakes: number): boolean {
+  if (totalWakes <= 0) return false;
+  return BigInt(noopWakes) * 100n >= BigInt(totalWakes) * 95n;
 }
 
 function computeMedianBigInt(sortedAsc: readonly bigint[]): bigint {
@@ -343,6 +400,21 @@ function inferMedianIntervalMs(timestampsMs: readonly number[]): number | null {
   return Math.round((left + right) / 2);
 }
 
+function resolveEffectiveIntervalMs(
+  configuredMin: number | null,
+  observedMedian: number | null,
+): number | null {
+  if (configuredMin !== null && observedMedian !== null) {
+    return Math.min(configuredMin, observedMedian);
+  }
+  return configuredMin ?? observedMedian;
+}
+
+function formatMinutesLabel(ms: number): string {
+  const mins = Math.round((ms / 60_000) * 10) / 10;
+  return `${mins}m`;
+}
+
 interface RoutineAccumulator {
   routineId: string;
   triggerKind: RoutineTriggerKind;
@@ -354,27 +426,22 @@ interface RoutineAccumulator {
   costNanodollars: bigint;
 }
 
-function selectPrimaryTriggerKind(
-  current: RoutineTriggerKind,
-  incoming: RoutineTriggerKind,
-): RoutineTriggerKind {
-  if (isScheduledTrigger(current)) return current;
-  if (isScheduledTrigger(incoming)) return incoming;
-  if (current === "webhook" || current === "mcp_event") return current;
-  return incoming;
+function parseChurnOptions(
+  rawOptions: ChurnDetectionOptions,
+): z.output<typeof ChurnDetectionOptionsSchema> {
+  const parsed = ChurnDetectionOptionsSchema.safeParse(rawOptions);
+  if (!parsed.success) {
+    throw badRequest(z.prettifyError(parsed.error), "invalid_churn_options");
+  }
+  return parsed.data;
 }
 
 export function detectRoutineChurn(
   rawEvents: readonly UsageBreakdownEventInput[],
   rawOptions: ChurnDetectionOptions = {},
-  deduplicateByEventId = true,
 ): RoutineChurnWarning[] {
-  const parsedOpts = ChurnDetectionOptionsSchema.safeParse(rawOptions);
-  if (!parsedOpts.success) {
-    throw badRequest(z.prettifyError(parsedOpts.error), "invalid_churn_options");
-  }
-  const opts = parsedOpts.data;
-  const { events } = normalizeEvents(rawEvents, deduplicateByEventId);
+  const opts = parseChurnOptions(rawOptions);
+  const { events } = normalizeEvents(rawEvents, opts.deduplicateByEventId);
   return detectRoutineChurnFromNormalized(events, opts);
 }
 
@@ -438,20 +505,26 @@ function detectRoutineChurnFromNormalized(
     const costUsd = nanodollarsToUsd(costNano);
     const noopRatio = roundRatio(r.noopWakes, r.totalWakes);
     const scheduled = isScheduledTrigger(r.triggerKind);
-    const effectiveIntervalMs =
-      r.minConfiguredIntervalMs ?? (scheduled ? inferMedianIntervalMs(r.timestampsMs) : null);
+    const observedMedianMs = scheduled ? inferMedianIntervalMs(r.timestampsMs) : null;
+    const effectiveIntervalMs = scheduled
+      ? resolveEffectiveIntervalMs(r.minConfiguredIntervalMs, observedMedianMs)
+      : r.minConfiguredIntervalMs;
 
     const shortInterval =
       scheduled && effectiveIntervalMs !== null && effectiveIntervalMs < opts.minPollingIntervalMs;
-    const highNoop = r.totalWakes >= opts.minWakesForNoopRatio && noopRatio > opts.maxNoopRatio;
+    const highNoop =
+      r.totalWakes >= opts.minWakesForNoopRatio &&
+      exceedsMaxNoopRatio(r.noopWakes, r.totalWakes, opts.maxNoopRatio);
+    const criticalNoop = highNoop && meetsCriticalNoopRatio(r.noopWakes, r.totalWakes);
 
     if (scheduled && (shortInterval || highNoop)) {
       const severity: ChurnSeverity =
-        (shortInterval && highNoop) || noopRatio >= 0.95 ? "critical" : "warning";
+        (shortInterval && highNoop) || criticalNoop ? "critical" : "warning";
       const parts: string[] = [];
       if (shortInterval && effectiveIntervalMs !== null) {
-        const mins = Math.round((effectiveIntervalMs / 60_000) * 10) / 10;
-        parts.push(`interval ${mins}m < ${opts.minPollingIntervalMs / 60_000}m`);
+        parts.push(
+          `interval ${formatMinutesLabel(effectiveIntervalMs)} < ${formatMinutesLabel(opts.minPollingIntervalMs)}`,
+        );
       }
       if (highNoop) {
         parts.push(
@@ -471,14 +544,14 @@ function detectRoutineChurnFromNormalized(
         costNanodollars: costNano,
         costUsd,
         reason: `Polling routine churn detected: ${parts.join("; ")}`,
-        recommendation:
-          "Replace tight polling with Webhooks or MCP Events, increase interval >= 15m, or add a deterministic Phase-Zero precheck.",
+        recommendation: `Replace tight polling with Webhooks or MCP Events, increase interval >= ${formatMinutesLabel(opts.minPollingIntervalMs)}, or add a deterministic Phase-Zero precheck.`,
       });
     } else if (!scheduled && highNoop) {
+      const originLabel = r.triggerKind === "manual" ? "Manual routine" : "Event-driven routine";
       warnings.push({
         routineId: r.routineId,
         code: "high_noop_ratio",
-        severity: noopRatio >= 0.95 ? "critical" : "warning",
+        severity: criticalNoop ? "critical" : "warning",
         triggerKind: r.triggerKind,
         effectiveIntervalMs,
         totalWakes: r.totalWakes,
@@ -487,7 +560,7 @@ function detectRoutineChurnFromNormalized(
         noopRatio,
         costNanodollars: costNano,
         costUsd,
-        reason: `Event-driven routine has high no-op ratio ${Math.round(noopRatio * 100)}% (${r.noopWakes}/${r.totalWakes})`,
+        reason: `${originLabel} has high no-op ratio ${Math.round(noopRatio * 100)}% (${r.noopWakes}/${r.totalWakes})`,
         recommendation:
           "Add a deterministic Phase-Zero pre-filter before waking the model on no-op events.",
       });
@@ -528,17 +601,18 @@ function detectRoutineChurnFromNormalized(
   warnings.sort((a, b) => {
     if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
     if (a.costNanodollars !== b.costNanodollars) return b.costNanodollars - a.costNanodollars;
-    const idCmp = a.routineId.localeCompare(b.routineId);
+    const idCmp = compareCodeUnits(a.routineId, b.routineId);
     if (idCmp !== 0) return idCmp;
-    return a.code.localeCompare(b.code);
+    return compareCodeUnits(a.code, b.code);
   });
 
   return warnings;
 }
 
 interface BucketAccumulator {
-  key: string;
+  rawKey: string | null;
   eventCount: number;
+  unpricedCount: number;
   sessions: Set<string>;
   workDoneCount: number;
   noopCount: number;
@@ -549,6 +623,19 @@ interface BucketAccumulator {
   cacheWriteTokens: bigint;
   reasoningTokens: bigint;
   costNanodollars: bigint;
+}
+
+function resolveBucketLabel(
+  rawKey: string | null,
+  labels: Readonly<Record<string, string>> | undefined,
+  unassignedLabel: string,
+): string {
+  if (rawKey === null) return unassignedLabel;
+  if (labels && Object.hasOwn(labels, rawKey)) {
+    const custom = labels[rawKey];
+    if (typeof custom === "string") return custom;
+  }
+  return rawKey;
 }
 
 export function aggregateUsageBreakdown(
@@ -562,11 +649,14 @@ export function aggregateUsageBreakdown(
       "invalid_group_by",
     );
   }
-  const churnOpts = ChurnDetectionOptionsSchema.parse(options.churn ?? {});
   const deduplicate = options.deduplicateByEventId ?? true;
+  const churnOpts = parseChurnOptions({
+    ...(options.churn ?? {}),
+    deduplicateByEventId: deduplicate,
+  });
   const { events, deduplicatedCount } = normalizeEvents(rawEvents, deduplicate);
 
-  const bucketsMap = new Map<string, BucketAccumulator>();
+  const bucketsMap = new Map<string | null, BucketAccumulator>();
   const allSessions = new Set<string>();
   let totalInput = 0n;
   let totalOutput = 0n;
@@ -577,14 +667,16 @@ export function aggregateUsageBreakdown(
   let totalWorkDone = 0;
   let totalNoop = 0;
   let totalError = 0;
+  let totalUnpriced = 0;
 
   for (const ev of events) {
-    const key = dimensionKeyFor(ev, validGroupBy.data);
-    let bucket = bucketsMap.get(key);
+    const rawKey = dimensionValueFor(ev, validGroupBy.data);
+    let bucket = bucketsMap.get(rawKey);
     if (!bucket) {
       bucket = {
-        key,
+        rawKey,
         eventCount: 0,
+        unpricedCount: 0,
         sessions: new Set<string>(),
         workDoneCount: 0,
         noopCount: 0,
@@ -596,10 +688,14 @@ export function aggregateUsageBreakdown(
         reasoningTokens: 0n,
         costNanodollars: 0n,
       };
-      bucketsMap.set(key, bucket);
+      bucketsMap.set(rawKey, bucket);
     }
 
     bucket.eventCount += 1;
+    if (ev.unpriced) {
+      bucket.unpricedCount += 1;
+      totalUnpriced += 1;
+    }
     bucket.sessions.add(ev.sessionId);
     allSessions.add(ev.sessionId);
     if (ev.outcome === "work_done") {
@@ -643,14 +739,17 @@ export function aggregateUsageBreakdown(
     const cacheWriteTokens = toSafeNumber(b.cacheWriteTokens, "Bucket cacheWriteTokens");
     const reasoningTokens = toSafeNumber(b.reasoningTokens, "Bucket reasoningTokens");
     const totalTokens = toSafeNumber(
-      b.inputTokens + b.outputTokens + b.cacheReadTokens + b.cacheWriteTokens + b.reasoningTokens,
+      b.inputTokens + b.outputTokens + b.cacheReadTokens + b.cacheWriteTokens,
       "Bucket totalTokens",
     );
     const costNanodollars = toSafeNumber(b.costNanodollars, "Bucket costNanodollars");
+    const isUnassigned = b.rawKey === null;
     return {
-      key: b.key,
-      label: b.key === UNASSIGNED_BUCKET_KEY ? unassignedLabel : (options.labels?.[b.key] ?? b.key),
+      key: b.rawKey ?? UNASSIGNED_BUCKET_KEY,
+      isUnassigned,
+      label: resolveBucketLabel(b.rawKey, options.labels, unassignedLabel),
       eventCount: b.eventCount,
+      unpricedCount: b.unpricedCount,
       sessionCount: b.sessions.size,
       workDoneCount: b.workDoneCount,
       noopCount: b.noopCount,
@@ -672,13 +771,15 @@ export function aggregateUsageBreakdown(
     if (a.costNanodollars !== b.costNanodollars) return b.costNanodollars - a.costNanodollars;
     if (a.totalTokens !== b.totalTokens) return b.totalTokens - a.totalTokens;
     if (a.eventCount !== b.eventCount) return b.eventCount - a.eventCount;
-    return a.key.localeCompare(b.key);
+    if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+    return compareCodeUnits(a.key, b.key);
   });
 
   const totalsCostNano = toSafeNumber(totalCostNano, "Totals costNanodollars");
   const totals: UsageBreakdownTotals = {
     eventCount: events.length,
     deduplicatedCount,
+    unpricedCount: totalUnpriced,
     sessionCount: allSessions.size,
     workDoneCount: totalWorkDone,
     noopCount: totalNoop,
@@ -689,7 +790,7 @@ export function aggregateUsageBreakdown(
     cacheWriteTokens: toSafeNumber(totalCacheWrite, "Totals cacheWriteTokens"),
     reasoningTokens: toSafeNumber(totalReasoning, "Totals reasoningTokens"),
     totalTokens: toSafeNumber(
-      totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning,
+      totalInput + totalOutput + totalCacheRead + totalCacheWrite,
       "Totals totalTokens",
     ),
     costNanodollars: totalsCostNano,
