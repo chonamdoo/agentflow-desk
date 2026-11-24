@@ -399,6 +399,23 @@ describe("P4-3 Multi-Bot Room Router FSM & CAS", () => {
     const expInt = rInt.expireLease("room-int");
     expect(expInt.outcome).toBe("interrupted");
     expect(expInt.room.state).toBe("IDLE");
+
+    const lateGuest = rInt.ingestMessage({
+      roomId: "room-int",
+      originClass: "guest",
+      rootPrincipal: "channel_guest",
+      authorRef: "guest-cutter",
+      body: "Must not jump ahead of queued owner interrupt",
+    });
+    expect(lateGuest.outcome).toBe("queued");
+    expect(rInt.getRoom("room-int").state).toBe("IDLE");
+
+    const drainedOwnerFirst = rInt.drainNextQueuedMessage("room-int");
+    expect(drainedOwnerFirst?.outcome).toBe("routing");
+    expect(drainedOwnerFirst?.message.originClass).toBe("owner");
+    expect(rInt.getMessageBody(drainedOwnerFirst?.message.bodyRef ?? "")).toBe(
+      "Interrupt during expired lease",
+    );
   });
 
   it("enforces turn_seq CAS concurrency protection, auto-ID collision safety, and turn ownership", () => {

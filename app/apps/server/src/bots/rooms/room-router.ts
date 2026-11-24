@@ -271,17 +271,27 @@ export class RoomRouter implements TurnTaintAuthority {
     }
 
     const now = this.now();
-    if (
+    const shouldQueueBehindPending =
       room.state === "TURN_ACTIVE" ||
       room.state === "ROUTING" ||
-      room.state === "AWAITING_OWNER"
-    ) {
+      room.state === "AWAITING_OWNER" ||
+      (room.state === "IDLE" && room.ingressQueue.length > 0) ||
+      ((room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") &&
+        originClass === "owner" &&
+        room.ingressQueue.some((entry) => entry.input.originClass === "owner"));
+
+    if (shouldQueueBehindPending) {
       if (room.ingressQueue.length >= this.queueCap) {
         throw new RoomRouterError("queue_full", `Room ingress queue full (cap ${this.queueCap})`);
       }
       this.store.seenMsgIds.add(msgId);
       room.ingressQueue.push({ input: { ...input, msgId }, msgId });
-      if (originClass === "owner") {
+      if (
+        originClass === "owner" &&
+        (room.state === "TURN_ACTIVE" ||
+          room.state === "ROUTING" ||
+          room.state === "AWAITING_OWNER")
+      ) {
         room.interruptRequested = true;
       }
       const taint = computeInitialTaint(originClass, rootPrincipal, this.isTaintDisabled());
@@ -756,6 +766,12 @@ export class RoomRouter implements TurnTaintAuthority {
       throw new RoomRouterError(
         "invalid_state_transition",
         `replyAsOwner requires AWAITING_OWNER, found ${room.state}`,
+      );
+    }
+    if (room.interruptRequested) {
+      throw new RoomRouterError(
+        "invalid_state_transition",
+        "Cannot reply while owner interrupt is pending; drain queued owner message first",
       );
     }
     const authorRef = assertNonEmptyIdentifier(input.authorRef, "authorRef");
