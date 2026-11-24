@@ -187,6 +187,24 @@ function isBlockedNonLoopbackIpv6(rawHost: string): boolean {
   return b0 === 0xff;
 }
 
+function isLoopbackHost(host: string): boolean {
+  if (host === "localhost" || host === "localhost.localdomain" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  if (host.includes(":")) {
+    const bytes = parseIpv6Bytes(host);
+    if (!bytes) return false;
+    if (bytesPrefixZero(bytes, 15) && bytes[15] === 1) return true;
+    if (bytesPrefixZero(bytes, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+      return ((readU32(bytes, 12) >>> 24) & 0xff) === 127;
+    }
+    return false;
+  }
+  const v4 = parseIpv4Int(host);
+  return v4 !== null && ((v4 >>> 24) & 0xff) === 127;
+}
+
 export function isAllowedBrowserEgressUrl(
   rawUrl: string,
   extraReservedPorts?: ReadonlySet<number> | readonly number[],
@@ -227,11 +245,6 @@ export function isAllowedBrowserEgressUrl(
   if (!Number.isInteger(port) || port < 1 || port > 65535 || RESERVED_DESK_PORTS.has(port)) {
     return false;
   }
-  if (extraReservedPorts) {
-    for (const p of extraReservedPorts) {
-      if (p === port) return false;
-    }
-  }
   const host = parsed.hostname
     .replace(/^\[|\]$/g, "")
     .replace(/\.+$/, "")
@@ -240,6 +253,11 @@ export function isAllowedBrowserEgressUrl(
   if (BLOCKED_EGRESS_HOSTS.has(host)) return false;
   for (const suffix of BLOCKED_EGRESS_SUFFIXES) {
     if (host.endsWith(suffix)) return false;
+  }
+  if (extraReservedPorts && isLoopbackHost(host)) {
+    for (const p of extraReservedPorts) {
+      if (p === port) return false;
+    }
   }
   if (host.includes(":")) {
     return isIP(host) === 6 && !isBlockedNonLoopbackIpv6(host);

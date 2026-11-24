@@ -14,6 +14,11 @@ import {
   type WatchProcess,
 } from "../src/af/projector";
 import { SignedWebhookIngress, signWebhookPayload } from "../src/channels/webhook-ingress";
+import {
+  ComputerCommitGate,
+  computeBrowserTargetBinding,
+  createComputerCommitTool,
+} from "../src/mcp/tools/computer-commit-gate";
 import { remoteImageRoutes } from "../src/routes/remote-image";
 import { errorResponse } from "../src/routes/validate";
 import { startServer } from "../src/server";
@@ -754,6 +759,100 @@ describe("Wave 5.1–5.3 production wiring", () => {
     expect(overlaps).toHaveLength(2);
     await loop.stop();
     await tracker.stop();
+    db.close();
+  });
+
+  it("isolates liveTabId per concurrent computer_browser_step call in the same session (B1)", async () => {
+    const gate = new ComputerCommitGate();
+    const stepA = { action: "click" as const, url: "https://example.com/a", ref: "e1" };
+    const stepB = { action: "click" as const, url: "https://example.com/b", ref: "e2" };
+    const reqA = gate.requestApproval(stepA, { sessionId: "sess-race" });
+    const reqB = gate.requestApproval(stepB, { sessionId: "sess-race" });
+    const tokA = gate.approve(reqA.approvalId).approvalToken;
+    const tokB = gate.approve(reqB.approvalId).approvalToken;
+
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const dispatched: Array<{ url: string; liveTabId: string | undefined }> = [];
+
+    const tool = createComputerCommitTool({
+      gate,
+      ssrf: { resolveAll: async () => [{ address: "93.184.216.34", family: 4 }] },
+      readLiveTarget: async ({ step }) => {
+        const binding = computeBrowserTargetBinding(step);
+        if (step.url.endsWith("/a")) {
+          await gateA;
+          return { ...binding, tabId: "tab-A" };
+        }
+        return { ...binding, tabId: "tab-B" };
+      },
+      dispatchStep: async ({ step, liveTabId }) => {
+        dispatched.push({ url: step.url, liveTabId });
+        return "ok";
+      },
+    });
+
+    const ctx = {
+      services: {} as never,
+      sessionId: "sess-race",
+      role: "agent" as const,
+      projectId: "proj-wave5",
+      caller: "mcp" as const,
+      signal: new AbortController().signal,
+    };
+    const pA = tool.handler({ step: stepA, approvalToken: tokA }, ctx);
+    const pB = tool.handler({ step: stepB, approvalToken: tokB }, ctx);
+    releaseA();
+    await Promise.all([pA, pB]);
+
+    expect(dispatched).toEqual(
+      expect.arrayContaining([
+        { url: "https://example.com/a", liveTabId: "tab-A" },
+        { url: "https://example.com/b", liveTabId: "tab-B" },
+      ]),
+    );
+  });
+
+  it("rotates AfProgressLoop round-robin independently across multiple projects without starvation (B3)", async () => {
+    const dir = makeTempDir("wave5-rr-");
+    const db = new ProjectionDb(projectionDbPath(dir));
+    const snapA = makeBoardSnapshot(join(dir, "a"), 2);
+    const snapB = makeBoardSnapshot(join(dir, "b"), 3);
+    const projA = snapA.projects[0];
+    const projB = snapB.projects[0];
+    if (!projA || !projB) throw new Error("expected two project snapshots");
+    db.applySnapshot({
+      schema: "af-board/1",
+      projects: [
+        { ...projA, id: "proj-a" },
+        { ...projB, id: "proj-b" },
+      ],
+    });
+
+    const started = new Set<string>();
+    const loop = new AfProgressLoop(
+      {
+        db,
+        localHostId: "local-host",
+        invoker: {
+          af: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+        },
+      },
+      { maxConcurrentRuns: 1 },
+    );
+
+    for (let i = 0; i < 6; i += 1) {
+      const res = await loop.tick();
+      for (const r of res.startedControllerRuns) started.add(r);
+      await loop.waitForInFlight();
+    }
+
+    expect(started.has("proj-a:run-1")).toBe(true);
+    expect(started.has("proj-a:run-2")).toBe(true);
+    expect(started.size).toBeGreaterThanOrEqual(2);
+    await loop.stop();
     db.close();
   });
 });

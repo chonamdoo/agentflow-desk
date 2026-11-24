@@ -68,7 +68,7 @@ function isInvalidSinceSeqError(stderr: string): boolean {
   );
 }
 
-function clampPositiveMs(value: number | undefined, fallback: number): number {
+function clampPositiveInt(value: number | undefined, fallback: number): number {
   if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
     return Math.floor(value);
   }
@@ -242,39 +242,39 @@ export class Projector {
     this.cwd = options.cwd ?? homedir();
     this.monoNow = options.monoNow ?? (() => performance.now());
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    this.reconcileIntervalMs = clampPositiveMs(
+    this.reconcileIntervalMs = clampPositiveInt(
       options.reconcileIntervalMs,
       DEFAULT_RECONCILE_INTERVAL_MS,
     );
-    this.reconcileTimeoutS = clampPositiveMs(
+    this.reconcileTimeoutS = clampPositiveInt(
       options.reconcileTimeoutS,
       DEFAULT_RECONCILE_TIMEOUT_S,
     );
-    this.watchTimeoutMs = clampPositiveMs(options.watchTimeoutMs, DEFAULT_WATCH_TIMEOUT_MS);
-    this.watchBackoffBaseMs = clampPositiveMs(
+    this.watchTimeoutMs = clampPositiveInt(options.watchTimeoutMs, DEFAULT_WATCH_TIMEOUT_MS);
+    this.watchBackoffBaseMs = clampPositiveInt(
       options.watchBackoffBaseMs,
       DEFAULT_WATCH_BACKOFF_BASE_MS,
     );
     this.watchBackoffMaxMs = Math.max(
       this.watchBackoffBaseMs,
-      clampPositiveMs(options.watchBackoffMaxMs, DEFAULT_WATCH_BACKOFF_MAX_MS),
+      clampPositiveInt(options.watchBackoffMaxMs, DEFAULT_WATCH_BACKOFF_MAX_MS),
     );
-    this.watchNoProgressBackoffBaseMs = clampPositiveMs(
+    this.watchNoProgressBackoffBaseMs = clampPositiveInt(
       options.watchNoProgressBackoffBaseMs,
       DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS,
     );
     this.watchNoProgressBackoffMaxMs = Math.max(
       this.watchNoProgressBackoffBaseMs,
-      clampPositiveMs(
+      clampPositiveInt(
         options.watchNoProgressBackoffMaxMs,
         DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS,
       ),
     );
-    this.watchMaxFastPages = clampPositiveMs(
+    this.watchMaxFastPages = clampPositiveInt(
       options.watchMaxFastPages,
       DEFAULT_WATCH_MAX_FAST_PAGES,
     );
-    this.watchHealthyAfterMs = clampPositiveMs(
+    this.watchHealthyAfterMs = clampPositiveInt(
       options.watchHealthyAfterMs,
       DEFAULT_WATCH_HEALTHY_AFTER_MS,
     );

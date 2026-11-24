@@ -46,13 +46,23 @@ describe("Wave 5 desktop browser egress policy (F-19)", () => {
     ]) {
       expect(isAllowedBrowserEgressUrl(allowed), allowed).toBe(true);
     }
+
+    expect(isAllowedBrowserEgressUrl("http://127.0.0.1:4317/api/health", [4317])).toBe(false);
+    expect(isAllowedBrowserEgressUrl("http://localhost:4317/api/health", [4317])).toBe(false);
+    expect(isAllowedBrowserEgressUrl("ws://127.0.0.1:4317/ws", [4317])).toBe(false);
+    expect(isAllowedBrowserEgressUrl("https://example.com:4317/docs", [4317])).toBe(true);
+    expect(isAllowedBrowserEgressUrl("https://example.com/", [443])).toBe(true);
   });
 });
 
 describe("Wave 5 desktop E3+H1 flushState ordering (F-20)", () => {
-  it("awaits MainWindow.flushState() strictly before destroying a hidden renderer", async () => {
+  it("awaits MainWindow.flushState() strictly before destroying a hidden renderer and ignores intentional recycle close while tracking external close (B4)", async () => {
     const events: string[] = [];
     let destroyed = false;
+    let recyclingFlag = false;
+    const closedListeners: Array<() => void> = [];
+    let externalCloseCount = 0;
+
     const handle: RendererWindowHandle = {
       isDestroyed: () => destroyed,
       isVisible: () => false,
@@ -67,7 +77,11 @@ describe("Wave 5 desktop E3+H1 flushState ordering (F-20)", () => {
       restore: vi.fn(),
       destroy: () => {
         events.push("destroy");
+        recyclingFlag = true;
         destroyed = true;
+        queueMicrotask(() => {
+          for (const listener of closedListeners) listener();
+        });
       },
     };
 
@@ -80,11 +94,27 @@ describe("Wave 5 desktop E3+H1 flushState ordering (F-20)", () => {
       },
     });
 
+    closedListeners.push(() => {
+      if (recyclingFlag) {
+        recyclingFlag = false;
+        return;
+      }
+      externalCloseCount += 1;
+      controller.onWindowClosedExternally();
+    });
+
     controller.attachWindow(handle);
     controller.onWindowHidden();
     const res = await controller.forceRecycleIfHidden();
+    await Promise.resolve();
     expect(res.recycled).toBe(true);
     expect(events).toEqual(["flush:start", "flush:done", "destroy"]);
+    expect(externalCloseCount).toBe(0);
+
+    destroyed = false;
+    controller.attachWindow(handle);
+    for (const listener of closedListeners) listener();
+    expect(externalCloseCount).toBe(1);
     controller.dispose();
   });
 });

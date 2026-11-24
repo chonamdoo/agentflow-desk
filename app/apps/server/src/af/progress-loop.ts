@@ -241,9 +241,13 @@ export class AfProgressLoop {
     const seenLiveBackoffKeys = new Set<string>();
     const seenLiveControllerKeys = new Set<string>();
     const seenProjectIds = new Set<string>();
+    let completedFullScan = true;
 
     for (const project of this.deps.db.getProjects()) {
-      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
+      if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
+        completedFullScan = false;
+        break;
+      }
       if (!this.deps.db.canReadProjectSnapshot(project.id)) continue;
       seenProjectIds.add(project.id);
 
@@ -264,7 +268,10 @@ export class AfProgressLoop {
       }
 
       for (const runRecord of orderedRuns) {
-        if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) break;
+        if (this.shutdown.signal.aborted || this.deps.isProjectionReady?.() === false) {
+          completedFullScan = false;
+          break;
+        }
         const compositeKey = `${project.id}:${runRecord.run}`;
         const row = runRecord.row;
         const waiting = row.waiting;
@@ -368,14 +375,16 @@ export class AfProgressLoop {
       }
     }
 
-    for (const key of this.attemptedRetries.keys()) {
-      if (!seenLiveBackoffKeys.has(key)) this.attemptedRetries.delete(key);
-    }
-    for (const key of this.suppressedControllers.keys()) {
-      if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
-    }
-    for (const projectId of this.roundRobinOffsetByProject.keys()) {
-      if (!seenProjectIds.has(projectId)) this.roundRobinOffsetByProject.delete(projectId);
+    if (completedFullScan) {
+      for (const key of this.attemptedRetries.keys()) {
+        if (!seenLiveBackoffKeys.has(key)) this.attemptedRetries.delete(key);
+      }
+      for (const key of this.suppressedControllers.keys()) {
+        if (!seenLiveControllerKeys.has(key)) this.suppressedControllers.delete(key);
+      }
+      for (const projectId of this.roundRobinOffsetByProject.keys()) {
+        if (!seenProjectIds.has(projectId)) this.roundRobinOffsetByProject.delete(projectId);
+      }
     }
 
     if (this.deps.onDeadlineChanged) {

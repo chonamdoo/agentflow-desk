@@ -410,10 +410,11 @@ export class DesktopApp {
         this.recyclingWindow = mainWindow;
         try {
           bw.destroy();
-        } finally {
-          if (!bw.isDestroyed() && this.recyclingWindow === mainWindow) {
+        } catch (error) {
+          if (this.recyclingWindow === mainWindow) {
             this.recyclingWindow = null;
           }
+          throw error;
         }
       },
     };
@@ -424,8 +425,13 @@ export class DesktopApp {
     if (!rawUrl) return [];
     try {
       const parsed = new URL(rawUrl);
-      const p = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-      return Number.isInteger(p) && p >= 1 && p <= 65535 ? [p] : [];
+      const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+        return [];
+      }
+      if (!parsed.port) return [];
+      const p = Number(parsed.port);
+      return Number.isInteger(p) && p >= 1 && p <= 65535 && p !== 80 && p !== 443 ? [p] : [];
     } catch {
       return [];
     }
