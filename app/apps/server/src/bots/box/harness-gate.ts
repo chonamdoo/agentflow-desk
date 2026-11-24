@@ -1,0 +1,451 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { z } from "zod";
+
+const INTERNAL_BOT_PREFIX = "/api/internal/bot/";
+const DEFAULT_CAP_TTL_MS = 60 * 60_000;
+const MAX_CAP_TTL_MS = 24 * 60 * 60_000;
+const WS_TICKET_TTL_MS = 30_000;
+const CAP_PREFIX = "af_cap_";
+const WS_TICKET_RE = /^af_wst_[0-9a-f]{32}$/;
+
+const CapPayloadSchema = z
+  .object({
+    jti: z.string().min(8).max(64),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128),
+    turnId: z.string().min(1).max(128),
+    routes: z.array(z.string().min(1).max(256)).min(1).max(64),
+    exp: z.number().int().positive(),
+  })
+  .strict();
+
+export type CapabilityPayload = z.infer<typeof CapPayloadSchema>;
+
+export interface IssueCapabilityInput {
+  botId: string;
+  runId: string;
+  turnId: string;
+  routes: readonly string[];
+  ttlMs?: number;
+}
+
+export type HarnessAuthResult =
+  | {
+      ok: true;
+      status: 200;
+      claims: CapabilityPayload;
+      normalizedPath: string;
+    }
+  | {
+      ok: false;
+      status: 401 | 403 | 404;
+      code:
+        | "route_not_found"
+        | "estop_active"
+        | "invalid_token"
+        | "token_expired"
+        | "token_revoked"
+        | "bot_mismatch"
+        | "route_forbidden";
+      message: string;
+    };
+
+export interface IssuedWsTicket {
+  ticket: string;
+  expiresAt: number;
+  path: string;
+  botId: string;
+  runId: string;
+  turnId: string;
+}
+
+export type WsTicketConsumeResult =
+  | {
+      ok: true;
+      botId: string;
+      runId: string;
+      turnId: string;
+      path: string;
+    }
+  | {
+      ok: false;
+      status: 401 | 403 | 404;
+      code:
+        | "estop_active"
+        | "route_not_found"
+        | "invalid_ticket"
+        | "ticket_expired"
+        | "ticket_replayed"
+        | "ticket_revoked"
+        | "path_mismatch"
+        | "peer_mismatch";
+      message: string;
+    };
+
+interface StoredWsTicket {
+  botId: string;
+  runId: string;
+  turnId: string;
+  path: string;
+  peerSocketId?: string;
+  expiresAt: number;
+  consumed: boolean;
+}
+
+export interface HarnessGateOptions {
+  signingKey?: Buffer | string;
+  now?: () => number;
+  disableRouteFenceForTest?: boolean;
+}
+
+function hasControlOrBadChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return value.includes("\\");
+}
+
+export function normalizeInternalBotPath(rawPath: string): string | null {
+  if (!rawPath || hasControlOrBadChars(rawPath)) return null;
+  const queryIdx = rawPath.indexOf("?");
+  const hashIdx = rawPath.indexOf("#");
+  const cut =
+    queryIdx >= 0 && hashIdx >= 0
+      ? Math.min(queryIdx, hashIdx)
+      : queryIdx >= 0
+        ? queryIdx
+        : hashIdx;
+  const pathOnly = cut >= 0 ? rawPath.slice(0, cut) : rawPath;
+  if (!pathOnly.startsWith("/") || pathOnly.includes("//")) return null;
+  if (/%2e|%2f|%5c|%00/i.test(pathOnly)) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    return null;
+  }
+  if (hasControlOrBadChars(decoded) || decoded.includes("//")) return null;
+  const segments = decoded.split("/");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") return null;
+  }
+  if (!decoded.startsWith(INTERNAL_BOT_PREFIX) || decoded.length <= INTERNAL_BOT_PREFIX.length) {
+    return null;
+  }
+  return decoded;
+}
+
+function routeMatches(allowedPattern: string, path: string): boolean {
+  if (allowedPattern === path) return true;
+  if (allowedPattern.endsWith("/*")) {
+    const prefix = allowedPattern.slice(0, -1);
+    return path.startsWith(prefix);
+  }
+  return false;
+}
+
+export class HarnessGate {
+  private readonly key: Buffer;
+  private readonly now: () => number;
+  private readonly revokedTurns = new Set<string>();
+  private readonly revokedBots = new Set<string>();
+  private readonly wsTickets = new Map<string, StoredWsTicket>();
+  private estopped = false;
+
+  constructor(private readonly opts: HarnessGateOptions = {}) {
+    this.key =
+      typeof opts.signingKey === "string"
+        ? Buffer.from(opts.signingKey, "utf8")
+        : (opts.signingKey ?? randomBytes(32));
+    this.now = opts.now ?? Date.now;
+  }
+
+  issueCapability(input: IssueCapabilityInput): { token: string; claims: CapabilityPayload } {
+    if (this.estopped) {
+      throw new Error("HarnessGate is estopped");
+    }
+    if (input.routes.length === 0) {
+      throw new Error("At least one route is required");
+    }
+    const normalizedRoutes: string[] = [];
+    for (const r of input.routes) {
+      const checkTarget = r.endsWith("/*") ? `${r.slice(0, -1)}probe` : r;
+      if (normalizeInternalBotPath(checkTarget) === null) {
+        throw new Error(`Capability route outside ${INTERNAL_BOT_PREFIX}: ${r}`);
+      }
+      normalizedRoutes.push(r);
+    }
+    const ttl = Math.max(1_000, Math.min(input.ttlMs ?? DEFAULT_CAP_TTL_MS, MAX_CAP_TTL_MS));
+    const claims: CapabilityPayload = {
+      jti: randomBytes(16).toString("hex"),
+      botId: input.botId,
+      runId: input.runId,
+      turnId: input.turnId,
+      routes: normalizedRoutes,
+      exp: this.now() + ttl,
+    };
+    const encoded = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
+    const sig = this.sign(encoded);
+    return { token: `${CAP_PREFIX}${encoded}.${sig}`, claims };
+  }
+
+  authorizeRequest(input: {
+    token: string;
+    path: string;
+    expectedBotId?: string;
+  }): HarnessAuthResult {
+    const normalizedPath = normalizeInternalBotPath(input.path);
+    if (!this.opts.disableRouteFenceForTest && normalizedPath === null) {
+      return {
+        ok: false,
+        status: 404,
+        code: "route_not_found",
+        message: "Route is not exposed through harness-gate",
+      };
+    }
+    if (this.estopped) {
+      return {
+        ok: false,
+        status: 401,
+        code: "estop_active",
+        message: "HarnessGate is estopped",
+      };
+    }
+    const verified = this.verifyToken(input.token);
+    if (!verified.ok) return verified;
+
+    const claims = verified.claims;
+    if (input.expectedBotId !== undefined && claims.botId !== input.expectedBotId) {
+      return {
+        ok: false,
+        status: 403,
+        code: "bot_mismatch",
+        message: "Capability token does not belong to requested bot",
+      };
+    }
+    const effectivePath = normalizedPath ?? input.path;
+    if (!this.opts.disableRouteFenceForTest) {
+      const matched = claims.routes.some((pattern) => routeMatches(pattern, effectivePath));
+      if (!matched) {
+        return {
+          ok: false,
+          status: 403,
+          code: "route_forbidden",
+          message: `Route ${effectivePath} not allowed by capability`,
+        };
+      }
+    }
+    return { ok: true, status: 200, claims, normalizedPath: effectivePath };
+  }
+
+  issueWsTicket(input: {
+    capToken: string;
+    path: string;
+    peerSocketId?: string;
+  }): { ok: true; ticket: IssuedWsTicket } | { ok: false; status: 401 | 403 | 404; code: string } {
+    const auth = this.authorizeRequest({ token: input.capToken, path: input.path });
+    if (!auth.ok) {
+      return { ok: false, status: auth.status, code: auth.code };
+    }
+    const ticket = `af_wst_${randomBytes(16).toString("hex")}`;
+    const expiresAt = this.now() + WS_TICKET_TTL_MS;
+    this.wsTickets.set(ticket, {
+      botId: auth.claims.botId,
+      runId: auth.claims.runId,
+      turnId: auth.claims.turnId,
+      path: auth.normalizedPath,
+      peerSocketId: input.peerSocketId,
+      expiresAt,
+      consumed: false,
+    });
+    return {
+      ok: true,
+      ticket: {
+        ticket,
+        expiresAt,
+        path: auth.normalizedPath,
+        botId: auth.claims.botId,
+        runId: auth.claims.runId,
+        turnId: auth.claims.turnId,
+      },
+    };
+  }
+
+  consumeWsTicket(input: {
+    ticket: string;
+    path: string;
+    peerSocketId?: string;
+  }): WsTicketConsumeResult {
+    const normalizedPath = normalizeInternalBotPath(input.path);
+    if (!this.opts.disableRouteFenceForTest && normalizedPath === null) {
+      return {
+        ok: false,
+        status: 404,
+        code: "route_not_found",
+        message: "WS route outside harness-gate",
+      };
+    }
+    if (this.estopped) {
+      return {
+        ok: false,
+        status: 401,
+        code: "estop_active",
+        message: "HarnessGate is estopped",
+      };
+    }
+    if (!WS_TICKET_RE.test(input.ticket)) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_ticket",
+        message: "Malformed WS ticket",
+      };
+    }
+    const stored = this.wsTickets.get(input.ticket);
+    if (!stored) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_ticket",
+        message: "Unknown WS ticket",
+      };
+    }
+    if (stored.consumed) {
+      return {
+        ok: false,
+        status: 401,
+        code: "ticket_replayed",
+        message: "WS ticket already consumed",
+      };
+    }
+    if (this.revokedTurns.has(stored.turnId) || this.revokedBots.has(stored.botId)) {
+      stored.consumed = true;
+      return {
+        ok: false,
+        status: 401,
+        code: "ticket_revoked",
+        message: "WS ticket revoked",
+      };
+    }
+    if (this.now() >= stored.expiresAt) {
+      stored.consumed = true;
+      return {
+        ok: false,
+        status: 401,
+        code: "ticket_expired",
+        message: "WS ticket expired",
+      };
+    }
+    const effectivePath = normalizedPath ?? input.path;
+    if (stored.path !== effectivePath) {
+      return {
+        ok: false,
+        status: 403,
+        code: "path_mismatch",
+        message: "WS ticket path mismatch",
+      };
+    }
+    if (stored.peerSocketId !== undefined && stored.peerSocketId !== input.peerSocketId) {
+      return {
+        ok: false,
+        status: 401,
+        code: "peer_mismatch",
+        message: "WS ticket peer mismatch",
+      };
+    }
+    stored.consumed = true;
+    return {
+      ok: true,
+      botId: stored.botId,
+      runId: stored.runId,
+      turnId: stored.turnId,
+      path: stored.path,
+    };
+  }
+
+  revokeTurn(turnId: string): void {
+    this.revokedTurns.add(turnId);
+  }
+
+  revokeBot(botId: string): void {
+    this.revokedBots.add(botId);
+  }
+
+  estop(): void {
+    this.estopped = true;
+    for (const t of this.wsTickets.values()) t.consumed = true;
+  }
+
+  clearEstop(): void {
+    this.estopped = false;
+  }
+
+  private sign(encoded: string): string {
+    return createHmac("sha256", this.key).update(encoded, "utf8").digest("base64url");
+  }
+
+  private verifyToken(token: string):
+    | { ok: true; claims: CapabilityPayload }
+    | {
+        ok: false;
+        status: 401;
+        code: "invalid_token" | "token_expired" | "token_revoked";
+        message: string;
+      } {
+    if (!token.startsWith(CAP_PREFIX)) {
+      return { ok: false, status: 401, code: "invalid_token", message: "Missing af_cap_ prefix" };
+    }
+    const body = token.slice(CAP_PREFIX.length);
+    const dot = body.indexOf(".");
+    if (dot <= 0 || body.indexOf(".", dot + 1) !== -1) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Malformed capability token",
+      };
+    }
+    const encoded = body.slice(0, dot);
+    const providedSig = body.slice(dot + 1);
+    const expectedSig = this.sign(encoded);
+    const a = Buffer.from(providedSig, "utf8");
+    const b = Buffer.from(expectedSig, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Invalid capability signature",
+      };
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    } catch {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Corrupt capability payload",
+      };
+    }
+    const parsed = CapPayloadSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 401,
+        code: "invalid_token",
+        message: "Invalid capability schema",
+      };
+    }
+    const claims = parsed.data;
+    if (this.revokedTurns.has(claims.turnId) || this.revokedBots.has(claims.botId)) {
+      return { ok: false, status: 401, code: "token_revoked", message: "Capability token revoked" };
+    }
+    if (this.now() >= claims.exp) {
+      return { ok: false, status: 401, code: "token_expired", message: "Capability token expired" };
+    }
+    return { ok: true, claims };
+  }
+}
