@@ -271,6 +271,13 @@ export class HandoffDispatch {
           )
           .run(cardId, nowMs, row.handoff_id, row.generation);
         if (res.changes === 1) {
+          this.db
+            .prepare(
+              `UPDATE workflow_runs
+               SET status = 'NEEDS_YOU', state_seq = state_seq + 1, updated_at = ?
+               WHERE workflow_run_id = ? AND status = 'WAITING_HANDOFF' AND current_step_index = ?`,
+            )
+            .run(nowMs, row.workflow_run_id, row.step_index);
           list.push({ handoffId: row.handoff_id, escalationCardId: cardId });
           if (newlyCreated) {
             eventsToNotify.push({

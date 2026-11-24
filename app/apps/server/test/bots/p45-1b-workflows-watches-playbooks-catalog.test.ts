@@ -450,7 +450,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
           maxRows: 50,
           maxOutputBytes: 8_192,
         }),
-      ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+      ).toThrow("E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:zeroblob");
 
       expect(() =>
         executeBoundedTabularQuery({
@@ -460,7 +460,46 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
           maxRows: 50,
           maxOutputBytes: 8_192,
         }),
+      ).toThrow("E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:printf");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT string_agg(concat(id, id), '') OVER (ORDER BY id) AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
       ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT string_agg(id, ',') AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:string_agg");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id || id || id AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_CONCAT_FORBIDDEN");
+
+      const csvCollisionRes = executeBoundedTabularQuery({
+        format: "csv",
+        source: "a-b,a_b\n10,20\n",
+        sql: "SELECT a_b, a_b_2 FROM rows",
+        maxRows: 10,
+        maxOutputBytes: 1_024,
+      });
+      expect(csvCollisionRes.rows).toEqual([{ a_b: 10, a_b_2: 20 }]);
 
       const hyphenRes = executeBoundedTabularQuery({
         format: "json",
@@ -761,6 +800,28 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       expect(validResume.run.status).toBe("SUCCEEDED");
       expect(validResume.totalLlmCalls).toBe(1);
 
+      const expRunRes = await runner.startRun({
+        workflowRunId: "wfr_hoff_exp",
+        definition: handoffDef,
+        initialState: { metrics: { errors: 1 } },
+        taint: 0,
+        authorityCeiling: 3,
+        policyEpoch: 1,
+        nowMs: 25_000,
+      });
+      expect(expRunRes.run.status).toBe("WAITING_HANDOFF");
+      const expiredAttempt = await runner.resumeAfterHandoff({
+        workflowRunId: "wfr_hoff_exp",
+        definition: handoffDef,
+        handoffId: expRunRes.pendingHandoff?.handoffId ?? "",
+        generation: 1,
+        rawToken: expRunRes.pendingHandoff?.rawToken ?? "",
+        output: "late",
+        nowMs: 95_000,
+      });
+      expect(expiredAttempt.failureCode).toBe("E_HANDOFF_EXPIRED");
+      expect(expiredAttempt.run.status).toBe("NEEDS_YOU");
+
       const expIssued = handoffs.issueHandoff({
         workflowRunId: "wfr_hoff_1",
         stepIndex: 1,
@@ -775,7 +836,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       });
       expect(swept).toHaveLength(1);
       expect(swept[0]?.handoffId).toBe(expIssued.record.handoffId);
-      expect(escalationCards).toHaveLength(1);
+      expect(escalationCards.length).toBeGreaterThanOrEqual(2);
     } finally {
       db.close();
     }

@@ -17,7 +17,52 @@ import type { WorkflowStore } from "./workflow-store.js";
 const FORBIDDEN_PATH_SEGMENTS_LOWER = new Set([".git", ".agent-flow", "agent-flow", ".."]);
 
 const FORBIDDEN_SQL_TOKENS_RE =
-  /\b(insert|update|delete|drop|create|alter|attach|detach|pragma|vacuum|reindex|replace|trigger|load_extension|recursive|join|union|intersect|except|zeroblob|randomblob|printf|format|char|hex|quote|group_concat|json_group_array|json_group_object|sqlite_master|sqlite_schema|sqlite_temp_master|sqlite_temp_schema)\b/i;
+  /\b(insert|update|delete|drop|create|alter|attach|detach|pragma|vacuum|reindex|replace|trigger|load_extension|recursive|join|union|intersect|except|over|window|sqlite_master|sqlite_schema|sqlite_temp_master|sqlite_temp_schema)\b/i;
+
+const ALLOWED_TABULAR_SQL_FUNCTIONS = new Set([
+  "count",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "length",
+  "lower",
+  "upper",
+  "substr",
+  "trim",
+  "ltrim",
+  "rtrim",
+  "abs",
+  "round",
+  "coalesce",
+  "ifnull",
+  "nullif",
+  "typeof",
+  "cast",
+]);
+
+const NON_FUNCTION_SQL_KEYWORDS = new Set([
+  "select",
+  "from",
+  "where",
+  "and",
+  "or",
+  "not",
+  "in",
+  "as",
+  "case",
+  "when",
+  "then",
+  "else",
+  "end",
+  "between",
+  "having",
+  "is",
+  "like",
+  "glob",
+  "distinct",
+  "all",
+]);
 
 const SINGLE_TABLE_FROM_RE =
   /\bfrom\s+(?:"rows"|rows)(?:\s+(?:as\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?(?=\s*(?:$|where\b|group\b|having\b|order\b|limit\b))/i;
@@ -223,7 +268,19 @@ export function parseCsvRfc4180(csvText: string): Array<Record<string, string | 
   if (!headerRow || headerRow.length === 0) {
     return [];
   }
-  const headers = headerRow.map((h) => h.trim().replace(/[^a-zA-Z0-9_]/g, "_"));
+  const usedHeaders = new Set<string>();
+  const headers = headerRow.map((h, idx) => {
+    const base = h.trim().replace(/[^a-zA-Z0-9_]/g, "_");
+    const safeBase = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(base) ? base : `col_${idx + 1}`;
+    let colName = safeBase;
+    let suffix = 2;
+    while (usedHeaders.has(colName)) {
+      colName = `${safeBase}_${suffix}`;
+      suffix += 1;
+    }
+    usedHeaders.add(colName);
+    return colName;
+  });
   const parsed: Array<Record<string, string | number>> = [];
   for (let r = 1; r < rows.length; r += 1) {
     const dataRow = rows[r];
@@ -265,15 +322,25 @@ function assertReadOnlyTabularSql(sql: string): string {
     throw new Error("E_TABULAR_SQL_READ_ONLY_REQUIRED");
   }
   const stripped = stripSqlSingleQuotedLiterals(trimmed);
+  if (stripped.includes("||")) {
+    throw new Error("E_TABULAR_SQL_CONCAT_FORBIDDEN");
+  }
   if (FORBIDDEN_SQL_TOKENS_RE.test(stripped)) {
     throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
   }
+  const fnCallRe = /\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g;
+  for (const match of stripped.matchAll(fnCallRe)) {
+    const fnName = (match[1] ?? "").toLowerCase();
+    if (!NON_FUNCTION_SQL_KEYWORDS.has(fnName) && !ALLOWED_TABULAR_SQL_FUNCTIONS.has(fnName)) {
+      throw new Error(`E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:${fnName}`);
+    }
+  }
   const selectMatches = stripped.match(/\bselect\b/gi);
-  if (!selectMatches || selectMatches.length !== 1) {
+  if (selectMatches?.length !== 1) {
     throw new Error("E_TABULAR_SQL_SUBQUERY_FORBIDDEN");
   }
   const fromMatches = stripped.match(/\bfrom\b/gi);
-  if (!fromMatches || fromMatches.length !== 1) {
+  if (fromMatches?.length !== 1) {
     throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
   }
   if (!SINGLE_TABLE_FROM_RE.test(stripped)) {
