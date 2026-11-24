@@ -6463,9 +6463,6 @@ fn check_capacity_pre_worktree_in(
     origin: Option<&str>,
     caller_in_scope: bool,
 ) -> R<Option<String>> {
-    if crate::seams::disabled("pre_wt_capacity") {
-        return Ok(None);
-    }
     let has_ctl = request_id.is_some() || origin.is_some();
     if !has_ctl && crate::seams::disabled("start_common_checks") {
         return Ok(None);
@@ -6521,6 +6518,29 @@ fn check_capacity_pre_worktree_in(
     })();
     drop(cap_lock);
     check_res
+}
+
+fn should_tombstone_refusal(refusal: &Refusal) -> bool {
+    refusal.rc == 2
+        && !matches!(
+            refusal.code,
+            "at_capacity" | "on_hold" | "busy" | "reuse_checkout_unverified" | "start_cancelled"
+        )
+}
+
+fn maybe_tombstone_refusal(
+    ctx: &Ctx,
+    request_id: Option<&str>,
+    pre_run: Option<&str>,
+    refusal: &Refusal,
+) -> R<()> {
+    if let Some(req_id) = request_id
+        && pre_run.is_some()
+        && should_tombstone_refusal(refusal)
+    {
+        tombstone_refused_request(ctx, req_id, refusal.code)?;
+    }
+    Ok(())
 }
 
 fn check_capacity_pre_worktree(ctx: &Ctx, plan: &Plan, caller_in_scope: bool) -> R<Option<String>> {
@@ -7971,22 +7991,28 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
         let plan = match plan(&opts, &ctx, pre_run.clone(), scope_root, scope_delegated) {
             Ok(p) => p,
             Err(refusal) => {
-                if let Some(ref req_id) = opts.request_id
-                    && pre_run.is_some()
-                    && refusal.rc == 2
-                    && refusal.code != "at_capacity"
-                    && refusal.code != "on_hold"
-                    && refusal.code != "busy"
-                    && refusal.code != "reuse_checkout_unverified"
-                {
-                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
-                }
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
                 return Err(refusal);
             }
         };
 
-        if let Some(committed_run) = check_capacity_pre_worktree(&ctx, &plan, caller_in_scope)? {
-            return existing_run_report(&ctx, &committed_run);
+        match check_capacity_pre_worktree(&ctx, &plan, caller_in_scope) {
+            Ok(Some(committed_run)) => return existing_run_report(&ctx, &committed_run),
+            Ok(None) => {}
+            Err(refusal) => {
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
+                return Err(refusal);
+            }
         }
 
         let create_lock = acquire_create_lock()?;
@@ -8104,16 +8130,12 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
             Ok(w) => w,
             Err(refusal) => {
                 drop(create_lock);
-                if let Some(ref req_id) = opts.request_id
-                    && pre_run.is_some()
-                    && refusal.rc == 2
-                    && refusal.code != "at_capacity"
-                    && refusal.code != "on_hold"
-                    && refusal.code != "busy"
-                    && refusal.code != "reuse_checkout_unverified"
-                {
-                    tombstone_refused_request(&ctx, req_id, refusal.code)?;
-                }
+                maybe_tombstone_refusal(
+                    &ctx,
+                    opts.request_id.as_deref(),
+                    pre_run.as_deref(),
+                    &refusal,
+                )?;
                 return Err(refusal);
             }
         };
@@ -10277,6 +10299,11 @@ mod tests {
             origin_conflict.message
         );
         assert_eq!(origin_conflict.rc, 2);
+        assert!(should_tombstone_refusal(&origin_conflict));
+        assert!(!should_tombstone_refusal(&err));
+        assert!(!should_tombstone_refusal(&refuse("start_cancelled", "x")));
+        assert!(!should_tombstone_refusal(&refuse("on_hold", "x")));
+        assert!(should_tombstone_refusal(&refuse("needs_human", "x")));
 
         let committed =
             check_capacity_pre_worktree_in(&leader, &common, live_run, None, None, true).unwrap();

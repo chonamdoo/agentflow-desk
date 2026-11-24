@@ -927,6 +927,8 @@ struct JobClaim<'a> {
     expected_owner: Option<(u32, u64)>,
     holds_lock: bool,
     drop_lock_timeout: Duration,
+    #[cfg(test)]
+    on_before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
 }
 
 impl<'a> JobClaim<'a> {
@@ -937,10 +939,18 @@ impl<'a> JobClaim<'a> {
             expected_owner: me(),
             holds_lock,
             drop_lock_timeout: Duration::from_secs(5),
+            #[cfg(test)]
+            on_before_lock: None,
         }
     }
 
     fn lock_released(&mut self) {
+        self.holds_lock = false;
+    }
+
+    fn release_under_lock(&mut self, _lock: &RunLock) {
+        self.remove_if_owned();
+        self.expected_owner = None;
         self.holds_lock = false;
     }
 
@@ -959,6 +969,10 @@ impl Drop for JobClaim<'_> {
         }
         if self.expected_owner.is_none() || job_owner(&self.root) != self.expected_owner {
             return;
+        }
+        #[cfg(test)]
+        if let Some(barrier) = &self.on_before_lock {
+            barrier.wait();
         }
         match self
             .dir
@@ -2516,6 +2530,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     if af_sandbox::interrupted() {
+        claim.release_under_lock(&lock);
         return Err((
             "interrupted; the reviewers were ended and nothing was recorded".into(),
             130,
@@ -2529,6 +2544,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         && (!current_job || !owns_job(&root))
     {
         appended.extend(keep_observed_costs_locked(cx, &lock, &records, &results)?);
+        claim.release_under_lock(&lock);
         return Ok(Ran {
             appended,
             busy: false,
@@ -2537,6 +2553,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         });
     }
     if verify::ended(&records) || !current_job {
+        claim.release_under_lock(&lock);
         return Ok(Ran {
             appended,
             busy: false,
@@ -2584,6 +2601,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             );
         }
     }
+    claim.release_under_lock(&lock);
     Ok(Ran {
         appended,
         busy: false,
@@ -3272,6 +3290,8 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
 
         verify::own(&root.join(JOB_DIR)).unwrap();
         let held_race = dir.lock().unwrap();
+        let entered_lock_wait = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let entered_lock_wait_bg = std::sync::Arc::clone(&entered_lock_wait);
         let common_bg = common.clone();
         let root_bg = root.clone();
         let dropper = std::thread::spawn(move || {
@@ -3279,8 +3299,9 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
             let mut claim = JobClaim::new(&dir_bg, root_bg, true);
             claim.lock_released();
             claim.drop_lock_timeout = Duration::from_secs(3);
+            claim.on_before_lock = Some(entered_lock_wait_bg);
         });
-        std::thread::sleep(Duration::from_millis(80));
+        entered_lock_wait.wait();
         let swapped_pid = std::process::id().saturating_add(2);
         fs::write(
             root.join(JOB_DIR).join("ctl/owner.json"),
@@ -3295,6 +3316,16 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
         drop(held_race);
         dropper.join().unwrap();
         assert!(root.join(JOB_DIR).exists());
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held_release = dir.lock().unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            claim.release_under_lock(&held_release);
+            assert!(!root.join(JOB_DIR).exists());
+        }
+        drop(held_release);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -46,6 +46,6 @@ def test_start_at_capacity_refuses_before_worktree_create_lock_and_leaks_zero_wo
     assert "at_capacity" in r2.stderr, r2.stderr
     assert elapsed < 5.0, elapsed
     assert _worktrees(repo.leader) == wts_before
-    journal_dir = repo.common / "agent-flow" / "start-journals"
+    journal_dir = repo.common / "agent-flow" / "starts"
     leftovers = list(journal_dir.glob("*.json")) if journal_dir.exists() else []
     assert leftovers == [], leftovers
