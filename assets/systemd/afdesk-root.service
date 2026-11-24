@@ -5,6 +5,7 @@ Description=AgentFlow Desk Root Delegate Service
 Type=simple
 Delegate=yes
 KillMode=control-group
+ManagedOOMMemoryPressure=auto
 Restart=always
 ExecStart=:<af> scope keeper
 

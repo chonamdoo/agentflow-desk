@@ -4820,11 +4820,10 @@ fn run_init_delegate(state: &Path) -> Outcome {
         })?;
         let unit_path = unit_dir.join("afdesk-root.service");
 
-        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nKillMode=control-group\nRestart=always\nExecStart=:<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
-        let raw_template = match af_install::ASSETS.get_file("systemd/afdesk-root.service") {
-            Some(f) => f.contents_utf8().unwrap_or(default_template),
-            None => default_template,
-        };
+        let default_template = "[Unit]\nDescription=AgentFlow Desk Root Delegate Service\n\n[Service]\nType=simple\nDelegate=yes\nKillMode=control-group\nManagedOOMMemoryPressure=auto\nRestart=always\nExecStart=:<af> scope keeper\n\n[Install]\nWantedBy=default.target\n";
+        let raw_template = af_install::asset_bytes("systemd/afdesk-root.service")
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or(default_template);
         let current_exe = std::env::current_exe().map_err(|e| {
             (
                 format!("scope init --delegate: cannot resolve executable: {e}"),
@@ -4842,6 +4841,7 @@ fn run_init_delegate(state: &Path) -> Outcome {
             )
         })?;
 
+        let oomd_before = read_systemd_oomd_snapshot();
         let reloaded = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status()
@@ -4901,12 +4901,17 @@ fn run_init_delegate(state: &Path) -> Outcome {
             InitError::NoScope(m) => (m, 78),
             InitError::Io(err) => (format!("scope init --delegate: {err}"), 1),
         })?;
-        let body = json!({
+        let oomd_after = read_systemd_oomd_snapshot();
+        let oomd_report = evaluate_delegate_oomd_transition(&oomd_before, &oomd_after);
+        let mut body = json!({
             "schema": SCOPE_SCHEMA,
             "root": root.path(),
             "grade": root.grade(),
             "delegated": true,
         });
+        if oomd_report.assessment.has_data() || !oomd_report.policy_preserved {
+            body["systemd_oomd"] = oomd_report.to_json();
+        }
         Ok((line(&body), 0))
     }
 
@@ -7410,9 +7415,220 @@ fn build_worker_command(
 
 // --- Read-only helpers for `af doctor` (CONTRACTS.md §3.10) --------------------------------
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemdOomdSnapshot {
+    pub user_service_policy: Option<String>,
+    pub root_slice_policy: Option<String>,
+    pub user_service_oom_group: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemdOomdAssessment {
+    pub user_service_policy: Option<String>,
+    pub root_slice_policy: Option<String>,
+    pub user_service_oom_group: Option<bool>,
+    pub drift: bool,
+    pub oom_group_risk: bool,
+}
+
+impl SystemdOomdAssessment {
+    pub fn has_data(&self) -> bool {
+        self.user_service_policy.is_some()
+            || self.root_slice_policy.is_some()
+            || self.user_service_oom_group.is_some()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "user_service_policy": self.user_service_policy,
+            "root_slice_policy": self.root_slice_policy,
+            "user_service_oom_group": self.user_service_oom_group,
+            "drift": self.drift,
+            "oom_group_risk": self.oom_group_risk,
+        })
+    }
+
+    pub fn warning_message(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.drift {
+            parts.push(format!(
+                "systemd-oomd policy drift (systemd#43174): user@<uid>.service ManagedOOMMemoryPressure={} while user -.slice is {}; memory pressure or daemon-reload can kill the entire user manager and delegated afdesk-root.service tree",
+                self.user_service_policy.as_deref().unwrap_or("unknown"),
+                self.root_slice_policy.as_deref().unwrap_or("unset"),
+            ));
+        }
+        if self.oom_group_risk {
+            parts.push(
+                "user@<uid>.service has memory.oom.group=1; kernel OOM can terminate the entire user manager and all active runs"
+                    .to_owned(),
+            );
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateOomdReport {
+    pub assessment: SystemdOomdAssessment,
+    pub policy_preserved: bool,
+    pub before_root_slice_policy: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DelegateOomdReport {
+    pub fn to_json(&self) -> Value {
+        let mut obj = self.assessment.to_json();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("policy_preserved".to_owned(), json!(self.policy_preserved));
+            if !self.policy_preserved {
+                map.insert(
+                    "before_root_slice_policy".to_owned(),
+                    json!(self.before_root_slice_policy),
+                );
+            }
+            if let Some(warning) = &self.warning {
+                map.insert("warning".to_owned(), json!(warning));
+            }
+        }
+        obj
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_systemctl_property_value(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let value = line
+        .strip_prefix("ManagedOOMMemoryPressure=")
+        .unwrap_or(line)
+        .trim()
+        .to_ascii_lowercase();
+    (!value.is_empty()).then_some(value)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_oom_group_value(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn assess_systemd_oomd(snapshot: &SystemdOomdSnapshot) -> SystemdOomdAssessment {
+    let drift = snapshot.user_service_policy.as_deref() == Some("kill")
+        && snapshot.root_slice_policy.as_deref() == Some("auto");
+    let oom_group_risk = snapshot.user_service_oom_group == Some(true);
+    SystemdOomdAssessment {
+        user_service_policy: snapshot.user_service_policy.clone(),
+        root_slice_policy: snapshot.root_slice_policy.clone(),
+        user_service_oom_group: snapshot.user_service_oom_group,
+        drift,
+        oom_group_risk,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn evaluate_delegate_oomd_transition(
+    before: &SystemdOomdSnapshot,
+    after: &SystemdOomdSnapshot,
+) -> DelegateOomdReport {
+    let assessment = assess_systemd_oomd(after);
+    let policy_preserved =
+        before.root_slice_policy.is_none() || before.root_slice_policy == after.root_slice_policy;
+    let mut parts = Vec::new();
+    if !policy_preserved {
+        parts.push(format!(
+            "systemctl --user daemon-reload changed -.slice ManagedOOMMemoryPressure from {} to {}",
+            before.root_slice_policy.as_deref().unwrap_or("unset"),
+            after.root_slice_policy.as_deref().unwrap_or("unset"),
+        ));
+    }
+    if let Some(msg) = assessment.warning_message() {
+        parts.push(msg);
+    }
+    let warning = (!parts.is_empty()).then(|| parts.join("; "));
+    DelegateOomdReport {
+        assessment,
+        policy_preserved,
+        before_root_slice_policy: before.root_slice_policy.clone(),
+        warning,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_systemctl_oom_pressure(user_instance: bool, unit: &str) -> Option<String> {
+    let mut cmd = Command::new("systemctl");
+    if user_instance {
+        cmd.arg("--user");
+        crate::control::apply_xdg_runtime_fallback(&mut cmd);
+    }
+    cmd.args([
+        "show",
+        "-p",
+        "ManagedOOMMemoryPressure",
+        "--value",
+        "--",
+        unit,
+    ])
+    .stdin(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    parse_systemctl_property_value(text)
+}
+
+#[cfg(target_os = "linux")]
+fn read_systemd_oomd_snapshot() -> SystemdOomdSnapshot {
+    let uid = rustix::process::geteuid().as_raw();
+    let user_unit = format!("user@{uid}.service");
+    let user_service_policy = query_systemctl_oom_pressure(false, &user_unit);
+    let root_slice_policy = query_systemctl_oom_pressure(true, "-.slice");
+    let user_service_oom_group = af_sandbox::cgroup::cgroup2_mount_point()
+        .ok()
+        .and_then(|mount| {
+            let rel = af_sandbox::cgroup::systemd_user_manager_path();
+            let trimmed = rel.strip_prefix("/").unwrap_or(&rel);
+            fs::read_to_string(mount.join(trimmed).join("memory.oom.group")).ok()
+        })
+        .and_then(|raw| parse_oom_group_value(&raw));
+    SystemdOomdSnapshot {
+        user_service_policy,
+        root_slice_policy,
+        user_service_oom_group,
+    }
+}
+
+pub fn probe_systemd_oomd() -> Option<SystemdOomdAssessment> {
+    #[cfg(target_os = "linux")]
+    {
+        let assessment = assess_systemd_oomd(&read_systemd_oomd_snapshot());
+        assessment.has_data().then_some(assessment)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn attach_systemd_oomd(mut report: Value, oomd: Option<&SystemdOomdAssessment>) -> Value {
+    if let Some(oomd) = oomd
+        && oomd.has_data()
+    {
+        report["systemd_oomd"] = oomd.to_json();
+    }
+    report
+}
+
 /// Build the `scope` object for `af doctor` (strictly read-only, deterministic).
 pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
     let lock_evidence = crate::control::lock_evidence_readable();
+    let systemd_oomd = probe_systemd_oomd();
     #[cfg(target_os = "linux")]
     let landlock_ok = matches!(
         af_sandbox::landlock::probe(),
@@ -7438,7 +7654,8 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
         None
     };
     if let Some(err) = run_scope_err {
-        return json!({
+        return attach_systemd_oomd(
+            json!({
                 "grade": "none",
                 "root": Value::Null,
                 "can_freeze": false,
@@ -7446,7 +7663,9 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
                 "lock_evidence": lock_evidence,
                 "containment": containment,
                 "error": err,
-        });
+            }),
+            systemd_oomd.as_ref(),
+        );
     }
     let sj = pinned_sj.or_else(|| {
         let state = crate::registry::project_state_root(common).ok()?;
@@ -7457,26 +7676,32 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
         Some(sj) => {
             #[cfg(target_os = "macos")]
             if sj.grade == GRADE_D {
-                return json!({
-                    "grade": GRADE_D,
-                    "guarantee": "best_effort",
-                    "root": sj.root,
-                    "can_freeze": false,
-                    "can_kill": false,
-                    "lock_evidence": false,
-                    "containment": "none",
-                });
+                return attach_systemd_oomd(
+                    json!({
+                        "grade": GRADE_D,
+                        "guarantee": "best_effort",
+                        "root": sj.root,
+                        "can_freeze": false,
+                        "can_kill": false,
+                        "lock_evidence": false,
+                        "containment": "none",
+                    }),
+                    systemd_oomd.as_ref(),
+                );
             }
             if sj.grade == GRADE_C {
-                return json!({
-                    "grade": GRADE_C,
-                    "root": sj.root,
-                    "can_freeze": false,
-                    "can_kill": false,
-                    "lock_evidence": lock_evidence,
-                    "containment": containment,
-                    "guarantee": "best_effort",
-                });
+                return attach_systemd_oomd(
+                    json!({
+                        "grade": GRADE_C,
+                        "root": sj.root,
+                        "can_freeze": false,
+                        "can_kill": false,
+                        "lock_evidence": lock_evidence,
+                        "containment": containment,
+                        "guarantee": "best_effort",
+                    }),
+                    systemd_oomd.as_ref(),
+                );
             }
             #[cfg(target_os = "linux")]
             let error = Root::inspect_grade_a_root(&sj)
@@ -7496,16 +7721,19 @@ pub fn doctor_scope_json(leader: &Path, common: &Path, cwd: &Path) -> Value {
             if let Some(error) = error {
                 report["error"] = json!(error);
             }
-            report
+            attach_systemd_oomd(report, systemd_oomd.as_ref())
         }
-        None => json!({
+        None => attach_systemd_oomd(
+            json!({
                 "grade": "none",
                 "root": Value::Null,
                 "can_freeze": false,
                 "can_kill": false,
                 "lock_evidence": lock_evidence,
                 "containment": containment,
-        }),
+            }),
+            systemd_oomd.as_ref(),
+        ),
     }
 }
 
@@ -12180,5 +12408,114 @@ mod k4_post_r3_tests {
             "child test failed: {stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn systemd_oomd_parser_drift_and_delegate_transition_cases() {
+        assert_eq!(
+            parse_systemctl_property_value("kill\n"),
+            Some("kill".to_owned())
+        );
+        assert_eq!(
+            parse_systemctl_property_value("ManagedOOMMemoryPressure=Auto\n"),
+            Some("auto".to_owned())
+        );
+        assert_eq!(parse_systemctl_property_value("   \n"), None);
+        assert_eq!(parse_oom_group_value("1\n"), Some(true));
+        assert_eq!(parse_oom_group_value("0\n"), Some(false));
+        assert_eq!(parse_oom_group_value("invalid"), None);
+
+        let drifted = assess_systemd_oomd(&SystemdOomdSnapshot {
+            user_service_policy: Some("kill".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(false),
+        });
+        assert!(drifted.drift);
+        assert!(!drifted.oom_group_risk);
+        let msg = drifted.warning_message().unwrap();
+        assert!(msg.contains("systemd#43174") && msg.contains("-.slice"));
+
+        let aligned_kill = assess_systemd_oomd(&SystemdOomdSnapshot {
+            user_service_policy: Some("kill".to_owned()),
+            root_slice_policy: Some("kill".to_owned()),
+            user_service_oom_group: Some(false),
+        });
+        assert!(!aligned_kill.drift);
+        assert!(aligned_kill.warning_message().is_none());
+
+        let aligned_auto = assess_systemd_oomd(&SystemdOomdSnapshot {
+            user_service_policy: Some("auto".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(false),
+        });
+        assert!(!aligned_auto.drift);
+        assert!(aligned_auto.warning_message().is_none());
+
+        let unreachable_user_bus = assess_systemd_oomd(&SystemdOomdSnapshot {
+            user_service_policy: Some("kill".to_owned()),
+            root_slice_policy: None,
+            user_service_oom_group: Some(false),
+        });
+        assert!(!unreachable_user_bus.drift);
+        assert!(unreachable_user_bus.warning_message().is_none());
+
+        let oom_group = assess_systemd_oomd(&SystemdOomdSnapshot {
+            user_service_policy: Some("auto".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(true),
+        });
+        assert!(!oom_group.drift);
+        assert!(oom_group.oom_group_risk);
+        assert!(
+            oom_group
+                .warning_message()
+                .unwrap()
+                .contains("memory.oom.group=1")
+        );
+
+        let reload_drop = evaluate_delegate_oomd_transition(
+            &SystemdOomdSnapshot {
+                user_service_policy: Some("kill".to_owned()),
+                root_slice_policy: Some("kill".to_owned()),
+                user_service_oom_group: Some(false),
+            },
+            &SystemdOomdSnapshot {
+                user_service_policy: Some("kill".to_owned()),
+                root_slice_policy: Some("auto".to_owned()),
+                user_service_oom_group: Some(false),
+            },
+        );
+        assert!(!reload_drop.policy_preserved);
+        assert!(reload_drop.assessment.drift);
+        let report_json = reload_drop.to_json();
+        assert_eq!(report_json["policy_preserved"], json!(false));
+        assert_eq!(report_json["before_root_slice_policy"], json!("kill"));
+        assert!(
+            report_json["warning"]
+                .as_str()
+                .unwrap()
+                .contains("daemon-reload")
+        );
+
+        let preserved = evaluate_delegate_oomd_transition(
+            &SystemdOomdSnapshot {
+                user_service_policy: Some("auto".to_owned()),
+                root_slice_policy: Some("auto".to_owned()),
+                user_service_oom_group: Some(false),
+            },
+            &SystemdOomdSnapshot {
+                user_service_policy: Some("auto".to_owned()),
+                root_slice_policy: Some("auto".to_owned()),
+                user_service_oom_group: Some(false),
+            },
+        );
+        assert!(preserved.policy_preserved);
+        assert!(preserved.warning.is_none());
+
+        let raw_unit = af_install::asset_bytes("systemd/afdesk-root.service").unwrap();
+        let unit_text = std::str::from_utf8(raw_unit).unwrap();
+        assert!(unit_text.contains("Delegate=yes"));
+        assert!(unit_text.contains("KillMode=control-group"));
+        assert!(unit_text.contains("ManagedOOMMemoryPressure=auto"));
     }
 }

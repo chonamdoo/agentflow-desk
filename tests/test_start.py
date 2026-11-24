@@ -192,7 +192,7 @@ def test_start_resolves_model_aliases_to_full_names_and_pins_them(af_bin: Path, 
     created2 = sh.one(rp, body2["run"], "run.created")
     assert created2["providers"] == [{"role": "worker", "model": "claude-sonnet-5-5"}]
     before = sh.residue(rp)
-    for bad in ("worker=opux", "reviewer=opus", "reviewer=opux"):
+    for bad in ("worker=opux", "reviewer=", "reviewer=opus", "reviewer=opux"):
         refused = sh.refused(sh.start(rp, "--model", bad))
         assert refused["refused"] == "unknown_model", (bad, refused)
         if bad.startswith("reviewer="):
