@@ -292,24 +292,40 @@ function lowercasePercentHex(encoded: string): string {
   return encoded.replace(/%[0-9A-F]{2}/g, (seq) => seq.toLowerCase());
 }
 
-function keyedPrefixHash(key: number, text: string, start: number, count: number): number {
-  let h = (0x811c9dc5 ^ key) >>> 0;
-  for (let idx = 0; idx < count; idx += 1) {
-    h ^= text.charCodeAt(start + idx);
-    h = Math.imul(h, 0x01000193) >>> 0;
+const ROLLING_MOD = 2_147_483_647;
+
+function fullWindowRollingHash(text: string, start: number, len: number, base: number): number {
+  let h = 0;
+  for (let idx = 0; idx < len; idx += 1) {
+    h = (h * base + text.charCodeAt(start + idx)) % ROLLING_MOD;
   }
   return h;
 }
 
+function modPow(base: number, exp: number): number {
+  const mod = BigInt(ROLLING_MOD);
+  let result = 1n;
+  let b = BigInt(base) % mod;
+  let e = exp;
+  while (e > 0) {
+    if (e % 2 === 1) {
+      result = (result * b) % mod;
+    }
+    b = (b * b) % mod;
+    e = Math.floor(e / 2);
+  }
+  return Number(result);
+}
+
 interface HashedVariantBucket {
-  prefixLen: number;
-  prefixes: Set<number>;
+  rollingHashes: Set<number>;
   macs: Set<string>;
 }
 
 export class OpaqueLeakRedactor {
   private readonly hmacKey: Buffer;
-  private readonly prefilterKey: number;
+  private readonly rollingBase: number;
+  private readonly rollingSalt: number;
   private readonly pinnedOrigins = new Set<string>();
   private readonly maskedBoxes: BoundingBox[] = [];
   private readonly maskedNodeIds = new Set<number>();
@@ -318,11 +334,16 @@ export class OpaqueLeakRedactor {
 
   constructor() {
     this.hmacKey = randomBytes(32);
-    this.prefilterKey = this.hmacKey.readUInt32BE(0);
+    this.rollingBase = ((this.hmacKey.readUInt32BE(0) | 1) % 65_521) + 257;
+    this.rollingSalt = this.hmacKey.readUInt32BE(4);
   }
 
   private mac(value: string | Buffer): string {
     return createHmac("sha256", this.hmacKey).update(value).digest("hex");
+  }
+
+  private keyedRolling(rawHash: number): number {
+    return (rawHash ^ this.rollingSalt) >>> 0;
   }
 
   registerSecretFingerprint(plaintext: Buffer): void {
@@ -365,17 +386,16 @@ export class OpaqueLeakRedactor {
         continue;
       }
       const len = variant.length;
-      const prefixLen = Math.min(len, 4);
       let bucket = this.hashedVariants.get(len);
       if (!bucket) {
         bucket = {
-          prefixLen,
-          prefixes: new Set<number>(),
+          rollingHashes: new Set<number>(),
           macs: new Set<string>(),
         };
         this.hashedVariants.set(len, bucket);
       }
-      bucket.prefixes.add(keyedPrefixHash(this.prefilterKey, variant, 0, prefixLen));
+      const fullHash = fullWindowRollingHash(variant, 0, len, this.rollingBase);
+      bucket.rollingHashes.add(this.keyedRolling(fullHash));
       bucket.macs.add(this.mac(variant));
     }
   }
@@ -415,24 +435,40 @@ export class OpaqueLeakRedactor {
       return input;
     }
     const entries = Array.from(this.hashedVariants.entries()).sort((a, b) => b[0] - a[0]);
+    const matchLenAt = new Map<number, number>();
+    for (const [len, bucket] of entries) {
+      if (len > input.length) {
+        continue;
+      }
+      const highPow = modPow(this.rollingBase, len - 1);
+      let h = fullWindowRollingHash(input, 0, len, this.rollingBase);
+      const lastStart = input.length - len;
+      for (let i = 0; i <= lastStart; i += 1) {
+        if (
+          !matchLenAt.has(i) &&
+          bucket.rollingHashes.has(this.keyedRolling(h)) &&
+          bucket.macs.has(this.mac(input.slice(i, i + len)))
+        ) {
+          matchLenAt.set(i, len);
+        }
+        if (i < lastStart) {
+          const remove = (input.charCodeAt(i) * highPow) % ROLLING_MOD;
+          let next = h - remove;
+          if (next < 0) {
+            next += ROLLING_MOD;
+          }
+          h = (next * this.rollingBase + input.charCodeAt(i + len)) % ROLLING_MOD;
+        }
+      }
+    }
+    if (matchLenAt.size === 0) {
+      return input;
+    }
     let out = "";
     let i = 0;
     while (i < input.length) {
-      let matchedLen = 0;
-      for (const [len, bucket] of entries) {
-        if (i + len > input.length) {
-          continue;
-        }
-        const prefix = keyedPrefixHash(this.prefilterKey, input, i, bucket.prefixLen);
-        if (!bucket.prefixes.has(prefix)) {
-          continue;
-        }
-        if (bucket.macs.has(this.mac(input.slice(i, i + len)))) {
-          matchedLen = len;
-          break;
-        }
-      }
-      if (matchedLen > 0) {
+      const matchedLen = matchLenAt.get(i);
+      if (matchedLen && matchedLen > 0) {
         out += "[REDACTED_SECRET]";
         i += matchedLen;
       } else {
@@ -755,17 +791,19 @@ export class OpaqueCredentialFillCoordinator {
       } catch (err) {
         keepLocked = true;
         this.deps.takeover.markNeedsYou("fill_uncertain");
+        let uncertainPersistError = "";
         try {
           await this.deps.vaultUses.markUncertain(
             req.useId,
             err instanceof Error ? err.message : String(err),
           );
-        } catch {
+        } catch (markErr) {
           keepLocked = true;
+          uncertainPersistError = `; markUncertain failed: ${markErr instanceof Error ? markErr.message : String(markErr)}`;
         }
         throw new OpaqueFillError(
           "E_FILL_UNCERTAIN",
-          `Credential fill interrupted after claim for ${req.useId}; manual resolution required`,
+          `Credential fill interrupted after claim for ${req.useId}; manual resolution required${uncertainPersistError}`,
           req.useId,
         );
       } finally {

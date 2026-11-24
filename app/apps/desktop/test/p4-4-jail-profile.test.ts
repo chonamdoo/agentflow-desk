@@ -118,25 +118,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
   });
 
   it("executes real OS sandbox-exec on darwin verifying positive+negative fs reads/writes, .git/.agent-flow denial, and live network port allow+deny", async () => {
-    if (process.platform !== "darwin") {
-      const { pin, fsOps } = makeVirtualPin(
-        process.platform === "win32" ? "C:\\Program Files\\AgentFlow\\helper.exe" : "/usr/bin/env",
-      );
-      const spec = buildTier1JailSpec({
-        platform: process.platform === "win32" ? "win32" : "linux",
-        botId: "non_darwin_host",
-        workspacesRoot: process.platform === "win32" ? "C:\\Bots" : "/var/lib/bots",
-        workspaceDir: process.platform === "win32" ? "C:\\Bots\\ws1" : "/var/lib/bots/ws1",
-        proxyPort: 18443,
-        proxyUnixSocketPath: "/run/user/1000/egress.sock",
-        proxyNamedPipePath: "\\\\.\\pipe\\af-egress-host",
-        executable: pin,
-        args: [],
-        fsOps,
-      });
-      expect(() => validateJailProfileInvariants(spec)).not.toThrow();
-      return;
-    }
+    expect(process.platform).toBe("darwin");
     const base = realpathSync(mkdtempSync(join(tmpdir(), "p4-4-sbx-")));
     tempDirs.push(base);
     const workspacesRoot = join(base, "workspaces");
@@ -668,6 +650,28 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
           "--bind",
           "/ws/.git",
           "/ws/.git",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "top_level_mount_only",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+          "--bind",
+          "/ws",
+          "/ws",
         ],
         env: {},
       }),

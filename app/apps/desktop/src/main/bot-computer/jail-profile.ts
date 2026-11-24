@@ -582,27 +582,40 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         );
       }
     }
-    let hasAfTmpfs = false;
-    let hasGitTmpfs = false;
+    let lastWorkspaceBindIdx = -1;
+    let afTmpfsIdx = -1;
+    let gitTmpfsIdx = -1;
     for (let i = 0; i < spec.args.length - 1; i += 1) {
+      if (spec.args[i] === "--bind" || spec.args[i] === "--bind-try") {
+        lastWorkspaceBindIdx = i;
+      }
       if (spec.args[i] === "--tmpfs") {
         const target = spec.args[i + 1] ?? "";
         if (target.endsWith("/.agent-flow")) {
-          hasAfTmpfs = true;
+          afTmpfsIdx = i;
         }
         if (target.endsWith("/.git")) {
-          hasGitTmpfs = true;
+          gitTmpfsIdx = i;
         }
       }
     }
-    if (!hasAfTmpfs) {
+    if (afTmpfsIdx < 0) {
       throw new JailProfileError(
         "E_INSECURE_PROFILE",
         "bwrap missing --tmpfs .agent-flow isolation",
       );
     }
-    if (!hasGitTmpfs) {
+    if (gitTmpfsIdx < 0) {
       throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing --tmpfs .git isolation");
+    }
+    if (
+      lastWorkspaceBindIdx >= 0 &&
+      (afTmpfsIdx < lastWorkspaceBindIdx || gitTmpfsIdx < lastWorkspaceBindIdx)
+    ) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        "bwrap --tmpfs isolation mounts must appear after workspace --bind",
+      );
     }
     return;
   }

@@ -690,6 +690,22 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
     expect(pushes).toHaveLength(2);
     expect(controller.getCard("run_dedup", "example.com")?.pushCount).toBe(2);
 
+    controller.expireOrSkipCard("skipped");
+    controller.acknowledgeNeedsYou();
+    const reopenedAfterSkip = await controller.handleWallLadder({
+      runId: "run_dedup",
+      botId: "bot_1",
+      botName: "FinanceBot",
+      observation: captchaObs,
+      waitMs,
+      reloadPage: async () => {},
+      recheckWall: async () => captchaObs,
+    });
+    expect(reopenedAfterSkip.stage).toBe("W4_TAKEOVER_CARD");
+    expect(reopenedAfterSkip.pushSent).toBe(true);
+    expect(pushes).toHaveLength(3);
+    expect(controller.getCard("run_dedup", "example.com")?.pushCount).toBe(3);
+
     controller.humanTake({ source: "desktop_local" });
     controller.humanHandback();
     controller.completeHandbackVerification({
@@ -965,7 +981,7 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     ).rejects.toMatchObject({ code: "E_TOCTOU" });
     expect(hToctou.getClaimCount()).toBe(0);
 
-    const hCrash = makeFillHarness({ failOnMarkFilled: true, failOnMarkUncertain: true });
+    const hCrash = makeFillHarness({ failOnMarkFilled: true });
     await expect(
       hCrash.coordinator.fill({
         botId: "bot_1",
@@ -977,12 +993,36 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       }),
     ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_crash_mf" });
 
+    expect(hCrash.uncertainUses.has("use_crash_mf")).toBe(true);
+    expect(hCrash.vaultUses.markUncertain).toHaveBeenCalledWith(
+      "use_crash_mf",
+      "Simulated DB write failure on markFilled",
+    );
     expect(hCrash.arbiter.getOwner()).toBe("none");
     expect(hCrash.takeover.getRunAttention()).toBe("NEEDS_YOU");
     expect(hCrash.redactor.shouldRecordRequestBody("https://app.example.com/login")).toBe(false);
     expect(hCrash.redactor.redactText(`leaked ${hCrash.secretText}`)).not.toContain(
       hCrash.secretText,
     );
+
+    const hDoubleDbFail = makeFillHarness({ failOnMarkFilled: true, failOnMarkUncertain: true });
+    await expect(
+      hDoubleDbFail.coordinator.fill({
+        botId: "bot_1",
+        runId: "run_1",
+        credentialId: "cred_1",
+        useId: "use_double_db_fail",
+        fieldHint: "#login-password",
+        allowedOrigins: ["https://app.example.com"],
+      }),
+    ).rejects.toMatchObject({
+      code: "E_FILL_UNCERTAIN",
+      useId: "use_double_db_fail",
+      message: expect.stringContaining("markUncertain failed"),
+    });
+    expect(hDoubleDbFail.vaultUses.markUncertain).toHaveBeenCalledTimes(1);
+    expect(hDoubleDbFail.arbiter.getOwner()).toBe("none");
+    expect(hDoubleDbFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
 
     const hGuardOffNeedsYou = makeFillHarness({ failOnMarkFilled: true });
     const needsYouSpy = vi
@@ -999,6 +1039,7 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
           allowedOrigins: ["https://app.example.com"],
         }),
       ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN" });
+      expect(hGuardOffNeedsYou.uncertainUses.has("use_guard_off_ny")).toBe(true);
       expect(hGuardOffNeedsYou.takeover.getRunAttention()).toBe("active");
     } finally {
       needsYouSpy.mockRestore();
