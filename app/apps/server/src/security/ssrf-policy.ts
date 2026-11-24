@@ -221,18 +221,12 @@ export function isBlockedIPv6Bytes(bytes: Uint8Array): boolean {
     return isBlockedIPv4Int(readU32(bytes, 12));
   }
   if (b0 === 0x00 && b1 === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
-    if (bytes[4] === 0 && bytes[5] === 1) return true;
-    if (bytes.slice(4, 12).every((v) => v === 0)) {
-      return isBlockedIPv4Int(readU32(bytes, 12));
-    }
     return true;
   }
   if (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((v) => v === 0)) return true;
   if (b0 === 0x20 && b1 === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
   if (b0 === 0x20 && b1 === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true;
-  if (b0 === 0x20 && b1 === 0x02) {
-    return isBlockedIPv4Int(readU32(bytes, 2));
-  }
+  if (b0 === 0x20 && b1 === 0x02) return true;
   if ((b0 & 0xfe) === 0xfc) return true;
   if (b0 === 0xfe && (b1 & 0xc0) === 0x80) return true;
   if (b0 === 0xfe && (b1 & 0xc0) === 0xc0) return true;

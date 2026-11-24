@@ -11,6 +11,7 @@ import {
   type ComputerBrowserStep,
   ComputerCommitGate,
   commits,
+  computeBrowserTargetBinding,
   createComputerCommitTool,
 } from "../src/mcp/tools/computer-commit-gate";
 import {
@@ -100,9 +101,23 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
       { action: "evaluate", url: "https://example.com/", readOnly: true, scriptWrites: false },
       { action: "evaluate", url: "https://example.com/", readOnly: true, scriptWrites: true },
       { action: "evaluate", url: "https://example.com/" },
+      { action: "type", url: "https://example.com/", text: "hi", vaultId: "vault-bank" },
+      { action: "snapshot", url: "https://example.com/", fileNames: ["id.pdf"] },
+      { action: "snapshot", url: "https://example.com/", formAction: "https://example.com/post" },
     ];
     for (const step of committing) {
       expect(commits(step)).toBe(true);
+    }
+
+    for (const badUrl of ["javascript:alert(1)", "data:text/html,<h1>x</h1>"]) {
+      try {
+        computeBrowserTargetBinding({ action: "navigate", url: badUrl });
+        expect.unreachable(`non-http(s) URL must be rejected: ${badUrl}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(ServiceError);
+        expect((error as ServiceError).status).toBe(400);
+        expect((error as ServiceError).code).toBe("invalid_step_url");
+      }
     }
   });
 
@@ -187,6 +202,46 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
     }
     clock += 1_001;
     expect(boundedGate.requestApproval(step, { sessionId: "sess-a" }).status).toBe("pending");
+
+    let nonFiniteClock = 1_700_000_000_000;
+    const clampedGate = new ComputerCommitGate({
+      ttlMs: Number.NaN,
+      maxEntries: Number.NaN,
+      now: () => nonFiniteClock,
+    });
+    const clampedReq = clampedGate.requestApproval(step, { sessionId: "sess-a" });
+    expect(Number.isFinite(clampedReq.expiresAt)).toBe(true);
+    const clampedApproved = clampedGate.approve(clampedReq.approvalId);
+    nonFiniteClock += 5 * 60_000 + 1;
+    try {
+      clampedGate.assertAndConsumeApproval(step, {
+        sessionId: "sess-a",
+        approvalToken: clampedApproved.approvalToken,
+      });
+      expect.unreachable("clamped default TTL must expire");
+    } catch (error) {
+      expect((error as ServiceError).status).toBe(403);
+      expect((error as ServiceError).code).toBe("approval_expired");
+    }
+
+    const infGate = new ComputerCommitGate({
+      ttlMs: Number.POSITIVE_INFINITY,
+      now: () => nonFiniteClock,
+    });
+    const infReq = infGate.requestApproval(step, { sessionId: "sess-a" });
+    const infApproved = infGate.approve(infReq.approvalId);
+    nonFiniteClock = Number.NaN;
+    try {
+      infGate.assertAndConsumeApproval(step, {
+        sessionId: "sess-a",
+        approvalToken: infApproved.approvalToken,
+      });
+      expect.unreachable("NaN clock must fail closed as expired");
+    } catch (error) {
+      expect((error as ServiceError).status).toBe(403);
+      expect((error as ServiceError).code).toBe("approval_expired");
+    }
+    expect(() => infGate.requestApproval(step, { sessionId: "sess-a" })).toThrowError(ServiceError);
   });
 
   it("rejects target mutation with 409 browser_target_changed and burns the token", () => {
@@ -224,6 +279,11 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
         name: "mutated liveTarget hash",
         step: approvedStep,
         liveTarget: { targetHash: "0".repeat(64) },
+      },
+      {
+        name: "mismatched step with spoofed liveTarget matching approved step",
+        step: { ...approvedStep, args: { amount: 999_999 } },
+        liveTarget: computeBrowserTargetBinding(approvedStep),
       },
     ];
 
@@ -633,6 +693,44 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
     expect(errRes.isError).toBe(true);
     expect(errRes.text).toBe("upstream failed with [vault-redacted]");
     expect(errRes.text).not.toContain(secret);
+
+    const benignReq = gate.requestApproval(commitStep, { sessionId: "sess-1" });
+    const benignApproved = gate.approve(benignReq.approvalId);
+    const spoofedRes = await registry.call(
+      "computer_browser_step",
+      {
+        step: { ...commitStep, selector: "#evil" },
+        approvalToken: benignApproved.approvalToken,
+        liveTarget: computeBrowserTargetBinding(commitStep),
+      },
+      makeCaller("agent", "sess-1"),
+    );
+    expect(spoofedRes.isError).toBe(true);
+    expect(dispatches).toBe(3);
+
+    let driftedLiveTarget: Partial<BrowserTargetBinding> | undefined;
+    const liveCheckedTool = createComputerCommitTool({
+      gate,
+      ssrf: { resolveAll: PUBLIC_DNS },
+      readLiveTarget: async () => driftedLiveTarget,
+      dispatchStep: async () => {
+        dispatches += 1;
+        return "dispatched";
+      },
+    });
+    const liveRegistry = new ToolRegistry([liveCheckedTool], {} as AppServices);
+    const driftReq = gate.requestApproval(commitStep, { sessionId: "sess-1" });
+    const driftApproved = gate.approve(driftReq.approvalId);
+    driftedLiveTarget = { url: "https://example.com/redirected" };
+    const driftRes = await liveRegistry.call(
+      "computer_browser_step",
+      { step: commitStep, approvalToken: driftApproved.approvalToken },
+      makeCaller("agent", "sess-1"),
+    );
+    expect(driftRes.isError).toBe(true);
+    expect(driftRes.text).toContain("changed before dispatch");
+    expect(gate.get(driftReq.approvalId)?.status).toBe("invalidated");
+    expect(dispatches).toBe(3);
   });
 });
 
@@ -803,5 +901,32 @@ describe("B10: single-use vault_uses ledger with abort and crash recovery -> unc
       }),
     ).toThrow();
     expect(failingStore.listForRun("run-fail")).toHaveLength(0);
+
+    const transientDir = makeTempDir("afdesk-vault-uses-abort-io-");
+    const transientFile = join(transientDir, "uses.json");
+    const transientStore = new VaultUseStore({ storeFile: transientFile, bootEpoch: "boot-4" });
+    const transientAbort = new AbortController();
+    await expect(
+      transientStore.executeWithClaim(
+        {
+          vaultId: "v-abort-io",
+          runId: "run-abort-io",
+          sessionId: "sess-abort-io",
+          origin: "https://bank.example",
+          actionHash: "hash-abort-io",
+        },
+        async () => {
+          rmSync(transientFile, { force: true });
+          mkdirSync(transientFile);
+          transientAbort.abort();
+          rmSync(transientFile, { recursive: true, force: true });
+          return "resolved-after-abort";
+        },
+        transientAbort.signal,
+      ),
+    ).rejects.toThrowError(ServiceError);
+    const postAbortRecords = transientStore.listForRun("run-abort-io");
+    expect(postAbortRecords).toHaveLength(1);
+    expect(postAbortRecords[0]?.status).toBe("uncertain");
   });
 });

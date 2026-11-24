@@ -9,6 +9,9 @@ const IV_BYTES = 12;
 const TAG_BYTES = 16;
 const KEY_BYTES = 32;
 
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/;
+const VALID_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 const SENSITIVE_ENV_NAME_PATTERN =
   /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|AUTH|COOKIE|COOKIES|PRIVATE_KEY|SIGNING|CERT|VAULT)(?:$|_)/i;
 
@@ -166,7 +169,11 @@ export function unsealVaultValue(
     typeof envelope.salt !== "string" ||
     typeof envelope.iv !== "string" ||
     typeof envelope.tag !== "string" ||
-    typeof envelope.ciphertext !== "string"
+    typeof envelope.ciphertext !== "string" ||
+    !BASE64URL_PATTERN.test(envelope.salt) ||
+    !BASE64URL_PATTERN.test(envelope.iv) ||
+    !BASE64URL_PATTERN.test(envelope.tag) ||
+    !BASE64URL_PATTERN.test(envelope.ciphertext)
   ) {
     throw new VaultCryptoError("vault_decrypt_failed", "Failed to decrypt vault entry");
   }
@@ -235,7 +242,7 @@ export function buildSafeWorkerEnv(
     safe[key] = value;
   }
   for (const [key, value] of Object.entries(extraSafe)) {
-    if (isSensitiveEnvName(key)) {
+    if (!VALID_ENV_NAME_PATTERN.test(key) || isSensitiveEnvName(key)) {
       throw new VaultCryptoError(
         "vault_binding_invalid",
         `Refusing to inject sensitive env variable into worker: ${key}`,

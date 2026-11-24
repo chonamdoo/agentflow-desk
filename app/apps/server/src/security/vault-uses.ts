@@ -95,7 +95,9 @@ function parseStoredRecords(raw: string): VaultUseRecord[] {
       typeof r.actionHash !== "string" ||
       !isValidStatus(r.status) ||
       typeof r.claimedAt !== "string" ||
-      (r.settledAt !== null && typeof r.settledAt !== "string") ||
+      !Number.isFinite(Date.parse(r.claimedAt)) ||
+      (r.settledAt !== null &&
+        (typeof r.settledAt !== "string" || !Number.isFinite(Date.parse(r.settledAt)))) ||
       (r.reason !== null && typeof r.reason !== "string") ||
       typeof r.bootEpoch !== "string"
     ) {
@@ -163,12 +165,18 @@ export class VaultUseStore {
 
   private loadFromDisk(): void {
     if (!this.storeFile) return;
-    let raw: string;
+    let fd: number;
     try {
-      raw = readFileSync(this.storeFile, "utf8");
+      fd = openSync(this.storeFile, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
     }
     const records = parseStoredRecords(raw);
     for (const rec of records) {
@@ -312,13 +320,18 @@ export class VaultUseStore {
     const claim = this.claim(input);
     const onAbort = () => {
       if (this.byId.get(claim.useId)?.status === "claimed") {
-        this.markUncertain(claim.useId, "signal_aborted");
+        try {
+          this.markUncertain(claim.useId, "signal_aborted");
+        } catch {}
       }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const result = await dispatch(claim);
-      if (this.byId.get(claim.useId)?.status === "uncertain") {
+      if (this.byId.get(claim.useId)?.status === "uncertain" || signal?.aborted) {
+        if (this.byId.get(claim.useId)?.status === "claimed") {
+          this.markUncertain(claim.useId, "signal_aborted");
+        }
         throw conflict("Vault use became uncertain during abort", "vault_use_uncertain_no_retry");
       }
       const committed = this.markCommitted(claim.useId);

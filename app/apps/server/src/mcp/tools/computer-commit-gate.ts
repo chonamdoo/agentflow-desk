@@ -12,7 +12,9 @@ import { defineTool, type ServerTool, ToolError } from "../define";
 
 const APPROVAL_TOKEN_PREFIX = "cba_";
 const DEFAULT_APPROVAL_TTL_MS = 5 * 60_000;
+const MAX_APPROVAL_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_APPROVALS = 1_024;
+const MAX_APPROVALS_CAP = 10_000;
 const SAFE_NON_COMMITTING_KEYS: ReadonlySet<string> = new Set([
   "ArrowUp",
   "ArrowDown",
@@ -125,6 +127,13 @@ function canonicalJson(value: unknown): string {
 }
 
 export function commits(step: ComputerBrowserStep): boolean {
+  if (
+    (typeof step.vaultId === "string" && step.vaultId.trim().length > 0) ||
+    (Array.isArray(step.fileNames) && step.fileNames.length > 0) ||
+    (typeof step.formAction === "string" && step.formAction.trim().length > 0)
+  ) {
+    return true;
+  }
   switch (step.action) {
     case "form_post":
     case "upload":
@@ -164,6 +173,9 @@ export function computeBrowserTargetBinding(step: ComputerBrowserStep): BrowserT
   } catch {
     throw badRequest("Invalid browser step URL", "invalid_step_url");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw badRequest("Browser step URL must use http or https", "invalid_step_url");
+  }
   const origin = parsed.origin.toLowerCase();
   const normalizedUrl = parsed.toString();
   const payload = canonicalJson({
@@ -192,6 +204,24 @@ export function computeBrowserTargetBinding(step: ComputerBrowserStep): BrowserT
   };
 }
 
+function clampApprovalTtlMs(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_APPROVAL_TTL_MS;
+  }
+  return Math.min(Math.max(1, Math.floor(value)), MAX_APPROVAL_TTL_MS);
+}
+
+function clampMaxApprovals(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) {
+    return DEFAULT_MAX_APPROVALS;
+  }
+  return Math.min(Math.floor(value), MAX_APPROVALS_CAP);
+}
+
+function isExpiredTimestamp(expiresAt: number, nowMs: number): boolean {
+  return !Number.isFinite(expiresAt) || !Number.isFinite(nowMs) || expiresAt <= nowMs;
+}
+
 export class ComputerCommitGate {
   private readonly ttlMs: number;
   private readonly maxEntries: number;
@@ -200,8 +230,8 @@ export class ComputerCommitGate {
   private readonly idByTokenHash = new Map<string, string>();
 
   constructor(opts: ComputerCommitGateOptions = {}) {
-    this.ttlMs = opts.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
-    this.maxEntries = opts.maxEntries ?? DEFAULT_MAX_APPROVALS;
+    this.ttlMs = clampApprovalTtlMs(opts.ttlMs);
+    this.maxEntries = clampMaxApprovals(opts.maxEntries);
     this.now = opts.now ?? Date.now;
   }
 
@@ -212,6 +242,9 @@ export class ComputerCommitGate {
     this.pruneAndEnforceCapacity();
     const binding = computeBrowserTargetBinding(step);
     const createdAt = this.now();
+    if (!Number.isFinite(createdAt)) {
+      throw conflict("Approval clock returned a non-finite timestamp", "invalid_clock");
+    }
     const record: StoredApproval = {
       approvalId: randomUUID(),
       sessionId: ctx.sessionId,
@@ -240,7 +273,7 @@ export class ComputerCommitGate {
         "approval_not_pending",
       );
     }
-    if (stored.expiresAt <= this.now()) {
+    if (isExpiredTimestamp(stored.expiresAt, this.now())) {
       stored.status = "invalidated";
       throw forbidden("Browser commit approval expired", "approval_expired");
     }
@@ -316,20 +349,24 @@ export class ComputerCommitGate {
         "invalid_approval_token",
       );
     }
-    if (stored.expiresAt <= this.now()) {
+    if (isExpiredTimestamp(stored.expiresAt, this.now())) {
       this.burn(stored);
       throw forbidden("Browser approval token expired", "approval_expired");
     }
 
-    const liveOrigin = (opts.liveTarget?.origin ?? binding.origin).toLowerCase();
-    const liveUrl = opts.liveTarget?.url ?? binding.url;
-    const liveTargetHash = opts.liveTarget?.targetHash ?? binding.targetHash;
+    const stepMatches =
+      stored.origin === binding.origin &&
+      stored.url === binding.url &&
+      stored.targetHash === binding.targetHash;
 
-    if (
-      stored.origin !== liveOrigin ||
-      stored.url !== liveUrl ||
-      stored.targetHash !== liveTargetHash
-    ) {
+    const liveOriginMatches =
+      opts.liveTarget?.origin === undefined ||
+      opts.liveTarget.origin.toLowerCase() === stored.origin;
+    const liveUrlMatches = opts.liveTarget?.url === undefined || opts.liveTarget.url === stored.url;
+    const liveHashMatches =
+      opts.liveTarget?.targetHash === undefined || opts.liveTarget.targetHash === stored.targetHash;
+
+    if (!stepMatches || !liveOriginMatches || !liveUrlMatches || !liveHashMatches) {
       this.burn(stored);
       throw conflict(
         "Approved browser target (origin, url, or target_hash) changed before dispatch",
@@ -346,7 +383,7 @@ export class ComputerCommitGate {
   private pruneAndEnforceCapacity(): void {
     const now = this.now();
     for (const [id, stored] of this.byId.entries()) {
-      if (stored.expiresAt <= now) {
+      if (isExpiredTimestamp(stored.expiresAt, now)) {
         if (stored.tokenHash) {
           this.idByTokenHash.delete(stored.tokenHash.toString("hex"));
           stored.tokenHash = null;
@@ -390,22 +427,21 @@ export class ComputerCommitGate {
   }
 }
 
-export const ComputerBrowserToolInput = z.object({
-  step: ComputerBrowserStepSchema,
-  approvalToken: z.string().min(1).max(256).optional(),
-  liveTarget: z
-    .object({
-      origin: z.string().min(1).max(512).optional(),
-      url: z.string().min(1).max(8_000).optional(),
-      targetHash: z.string().min(1).max(128).optional(),
-    })
-    .optional(),
-});
+export const ComputerBrowserToolInput = z
+  .object({
+    step: ComputerBrowserStepSchema,
+    approvalToken: z.string().min(1).max(256).optional(),
+  })
+  .strict();
 
 export interface ComputerCommitToolDeps {
   readonly gate: ComputerCommitGate;
   readonly ssrf?: SsrfPolicyOptions;
   readonly getKnownSecrets?: () => readonly string[];
+  readonly readLiveTarget?: (ctx: {
+    sessionId: string;
+    step: ComputerBrowserStep;
+  }) => Promise<Partial<BrowserTargetBinding> | undefined>;
   readonly dispatchStep: (req: {
     sessionId: string;
     step: ComputerBrowserStep;
@@ -432,10 +468,14 @@ export function createComputerCommitTool(
         if (input.step.formAction) {
           await assertDestinationAllowed(input.step.formAction, deps.ssrf);
         }
+        const liveTarget =
+          commits(input.step) && deps.readLiveTarget
+            ? await deps.readLiveTarget({ sessionId: ctx.sessionId, step: input.step })
+            : undefined;
         const check = deps.gate.assertAndConsumeApproval(input.step, {
           sessionId: ctx.sessionId,
           approvalToken: input.approvalToken,
-          liveTarget: input.liveTarget,
+          liveTarget,
         });
         const output = await deps.dispatchStep({
           sessionId: ctx.sessionId,
