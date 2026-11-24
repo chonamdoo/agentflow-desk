@@ -2,6 +2,9 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { z } from "zod";
 import {
   assertDestinationAllowed,
+  createSafeEgressGuard,
+  resolveDestinationCandidate,
+  type SafeEgressGuard,
   SsrfBlockedError,
   type SsrfPolicyOptions,
   type ValidatedDestination,
@@ -122,13 +125,13 @@ function canonicalJson(value: unknown): string {
   }
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
 
 export function commits(step: ComputerBrowserStep): boolean {
   if (
-    (typeof step.vaultId === "string" && step.vaultId.trim().length > 0) ||
+    step.vaultId !== undefined ||
     (Array.isArray(step.fileNames) && step.fileNames.length > 0) ||
     (typeof step.formAction === "string" && step.formAction.trim().length > 0)
   ) {
@@ -176,6 +179,19 @@ export function computeBrowserTargetBinding(step: ComputerBrowserStep): BrowserT
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw badRequest("Browser step URL must use http or https", "invalid_step_url");
   }
+  let normalizedFormAction: string | null = null;
+  if (typeof step.formAction === "string" && step.formAction.trim().length > 0) {
+    let parsedAction: URL;
+    try {
+      parsedAction = new URL(step.formAction.trim(), parsed);
+    } catch {
+      throw badRequest("Invalid browser formAction URL", "invalid_step_url");
+    }
+    if (parsedAction.protocol !== "http:" && parsedAction.protocol !== "https:") {
+      throw badRequest("Browser formAction URL must use http or https", "invalid_step_url");
+    }
+    normalizedFormAction = parsedAction.toString();
+  }
   const origin = parsed.origin.toLowerCase();
   const normalizedUrl = parsed.toString();
   const payload = canonicalJson({
@@ -185,7 +201,7 @@ export function computeBrowserTargetBinding(step: ComputerBrowserStep): BrowserT
     method: step.method ?? "GET",
     selector: step.selector ?? null,
     ref: step.ref ?? null,
-    formAction: step.formAction ?? null,
+    formAction: normalizedFormAction,
     controlLabel: step.controlLabel ?? null,
     dialogMessage: step.dialogMessage ?? null,
     text: step.text ?? null,
@@ -242,7 +258,8 @@ export class ComputerCommitGate {
     this.pruneAndEnforceCapacity();
     const binding = computeBrowserTargetBinding(step);
     const createdAt = this.now();
-    if (!Number.isFinite(createdAt)) {
+    const expiresAt = createdAt + this.ttlMs;
+    if (!Number.isFinite(createdAt) || !Number.isFinite(expiresAt)) {
       throw conflict("Approval clock returned a non-finite timestamp", "invalid_clock");
     }
     const record: StoredApproval = {
@@ -254,7 +271,7 @@ export class ComputerCommitGate {
       url: binding.url,
       targetHash: binding.targetHash,
       createdAt,
-      expiresAt: createdAt + this.ttlMs,
+      expiresAt,
       status: "pending",
       tokenHash: null,
     };
@@ -311,6 +328,7 @@ export class ComputerCommitGate {
       sessionId: string;
       approvalToken?: string;
       liveTarget?: Partial<BrowserTargetBinding>;
+      requireLiveTarget?: boolean;
     },
   ): { requiresApproval: boolean; binding: BrowserTargetBinding; approvalId?: string } {
     const binding = computeBrowserTargetBinding(step);
@@ -345,7 +363,7 @@ export class ComputerCommitGate {
     }
     if (stored.sessionId !== opts.sessionId) {
       throw forbidden(
-        "Browser approval token belongs to another session",
+        "Invalid or already-consumed browser approval token",
         "invalid_approval_token",
       );
     }
@@ -358,6 +376,22 @@ export class ComputerCommitGate {
       stored.origin === binding.origin &&
       stored.url === binding.url &&
       stored.targetHash === binding.targetHash;
+
+    const liveTargetComplete =
+      typeof opts.liveTarget?.origin === "string" &&
+      opts.liveTarget.origin.length > 0 &&
+      typeof opts.liveTarget?.url === "string" &&
+      opts.liveTarget.url.length > 0 &&
+      typeof opts.liveTarget?.targetHash === "string" &&
+      opts.liveTarget.targetHash.length > 0;
+
+    if (opts.requireLiveTarget && !liveTargetComplete) {
+      this.burn(stored);
+      throw conflict(
+        "Approved browser target (origin, url, or target_hash) changed before dispatch",
+        "browser_target_changed",
+      );
+    }
 
     const liveOriginMatches =
       opts.liveTarget?.origin === undefined ||
@@ -438,7 +472,7 @@ export interface ComputerCommitToolDeps {
   readonly gate: ComputerCommitGate;
   readonly ssrf?: SsrfPolicyOptions;
   readonly getKnownSecrets?: () => readonly string[];
-  readonly readLiveTarget?: (ctx: {
+  readonly readLiveTarget: (ctx: {
     sessionId: string;
     step: ComputerBrowserStep;
   }) => Promise<Partial<BrowserTargetBinding> | undefined>;
@@ -446,6 +480,8 @@ export interface ComputerCommitToolDeps {
     sessionId: string;
     step: ComputerBrowserStep;
     destination: ValidatedDestination;
+    formActionDestination?: ValidatedDestination;
+    egress: SafeEgressGuard;
     binding: BrowserTargetBinding;
     approvalId?: string;
   }) => Promise<string>;
@@ -465,22 +501,35 @@ export function createComputerCommitTool(
       const secrets = deps.getKnownSecrets?.() ?? [];
       try {
         const destination = await assertDestinationAllowed(input.step.url, deps.ssrf);
-        if (input.step.formAction) {
-          await assertDestinationAllowed(input.step.formAction, deps.ssrf);
+        let formActionDestination: ValidatedDestination | undefined;
+        if (input.step.formAction !== undefined && input.step.formAction.trim().length > 0) {
+          const candidateAction = resolveDestinationCandidate(
+            input.step.formAction,
+            destination.url,
+          );
+          formActionDestination = await assertDestinationAllowed(candidateAction, deps.ssrf);
         }
+        const requiresCommitApproval = commits(input.step);
         const liveTarget =
-          commits(input.step) && deps.readLiveTarget
+          requiresCommitApproval && input.approvalToken && typeof deps.readLiveTarget === "function"
             ? await deps.readLiveTarget({ sessionId: ctx.sessionId, step: input.step })
             : undefined;
         const check = deps.gate.assertAndConsumeApproval(input.step, {
           sessionId: ctx.sessionId,
           approvalToken: input.approvalToken,
           liveTarget,
+          requireLiveTarget: requiresCommitApproval,
         });
+        const egress = createSafeEgressGuard(
+          formActionDestination ? [destination, formActionDestination] : [destination],
+          deps.ssrf,
+        );
         const output = await deps.dispatchStep({
           sessionId: ctx.sessionId,
           step: input.step,
           destination,
+          formActionDestination,
+          egress,
           binding: check.binding,
           approvalId: check.approvalId,
         });

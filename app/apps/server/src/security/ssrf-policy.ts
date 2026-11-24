@@ -223,10 +223,26 @@ export function isBlockedIPv6Bytes(bytes: Uint8Array): boolean {
   if (b0 === 0x00 && b1 === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
     return true;
   }
+  const b2 = bytes[2] ?? 0;
+  const b3 = bytes[3] ?? 0;
   if (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((v) => v === 0)) return true;
-  if (b0 === 0x20 && b1 === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
-  if (b0 === 0x20 && b1 === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true;
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x0d && b3 === 0xb8) return true;
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true;
+  if (
+    b0 === 0x20 &&
+    b1 === 0x01 &&
+    b2 === 0x00 &&
+    b3 === 0x02 &&
+    bytes[4] === 0x00 &&
+    bytes[5] === 0x00
+  ) {
+    return true;
+  }
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && (b3 & 0xf0) === 0x10) return true;
+  if (b0 === 0x20 && b1 === 0x01 && b2 === 0x00 && (b3 & 0xf0) === 0x20) return true;
   if (b0 === 0x20 && b1 === 0x02) return true;
+  if (b0 === 0x3f && b1 === 0xff && (b2 & 0xf0) === 0x00) return true;
+  if (b0 === 0x5f && b1 === 0x00) return true;
   if ((b0 & 0xfe) === 0xfc) return true;
   if (b0 === 0xfe && (b1 & 0xc0) === 0x80) return true;
   if (b0 === 0xfe && (b1 & 0xc0) === 0xc0) return true;
@@ -301,7 +317,7 @@ function extractRawAuthorityHost(rawUrl: string): string | null {
 
 function assertHostnamePolicy(rawHost: string): ResolvedDestinationAddress | null {
   if (rawHost.includes("%")) {
-    throw new SsrfBlockedError("scoped_ipv6");
+    throw new SsrfBlockedError(rawHost.includes(":") ? "scoped_ipv6" : "percent_encoded_hostname");
   }
   const host = normalizeHostname(rawHost);
   if (host.length === 0 || /[\s\0]/.test(host)) {
@@ -418,7 +434,34 @@ type NodeLookupCallback = (
   family?: number,
 ) => void;
 
-export function createSafeLookup(opts: SsrfPolicyOptions = {}) {
+export type SafeLookupFn = (
+  hostname: string,
+  optionsOrCb: LookupOptions | number | NodeLookupCallback,
+  maybeCb?: NodeLookupCallback,
+) => void;
+
+export interface SafeEgressGuard {
+  readonly pinnedHosts: ReadonlyMap<string, readonly ResolvedDestinationAddress[]>;
+  readonly lookup: SafeLookupFn;
+  readonly assertUrlAllowed: (rawUrl: string, baseUrl?: URL) => Promise<ValidatedDestination>;
+}
+
+export function resolveDestinationCandidate(rawUrl: string, baseUrl?: URL): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) {
+    throw new SsrfBlockedError("invalid_url");
+  }
+  if (!baseUrl || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    throw new SsrfBlockedError("invalid_url");
+  }
+}
+
+export function createSafeLookup(opts: SsrfPolicyOptions = {}): SafeLookupFn {
   return (
     hostname: string,
     optionsOrCb: LookupOptions | number | NodeLookupCallback,
@@ -462,6 +505,47 @@ export function createSafeLookup(opts: SsrfPolicyOptions = {}) {
         cb(blocked as unknown as NodeJS.ErrnoException, "");
       },
     );
+  };
+}
+
+export function createSafeEgressGuard(
+  destinations: readonly ValidatedDestination[],
+  opts: SsrfPolicyOptions = {},
+): SafeEgressGuard {
+  const pinnedHosts = new Map<string, readonly ResolvedDestinationAddress[]>();
+  const recordValidated = (dest: ValidatedDestination): void => {
+    const host = normalizeHostname(dest.hostname);
+    assertHostnamePolicy(host);
+    if (dest.addresses.length === 0) {
+      throw new SsrfBlockedError("dns_empty");
+    }
+    const verified = dest.addresses.map((addr) => assertIpAllowed(addr.address));
+    pinnedHosts.set(host, verified);
+  };
+  for (const dest of destinations) {
+    recordValidated(dest);
+  }
+  const pinnedResolveAll: DnsResolveAll = async (hostname) => {
+    const host = normalizeHostname(hostname);
+    const pinned = pinnedHosts.get(host);
+    if (pinned) return pinned;
+    const baseResolver = opts.resolveAll ?? defaultResolveAll;
+    return baseResolver(host);
+  };
+  const lookup = createSafeLookup({
+    ...opts,
+    resolveAll: pinnedResolveAll,
+  });
+  const assertUrlAllowed = async (rawUrl: string, baseUrl?: URL): Promise<ValidatedDestination> => {
+    const candidate = resolveDestinationCandidate(rawUrl, baseUrl);
+    const validated = await assertDestinationAllowed(candidate, opts);
+    recordValidated(validated);
+    return validated;
+  };
+  return {
+    pinnedHosts,
+    lookup,
+    assertUrlAllowed,
   };
 }
 

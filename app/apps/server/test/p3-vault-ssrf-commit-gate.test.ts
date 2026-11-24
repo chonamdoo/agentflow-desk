@@ -16,14 +16,18 @@ import {
 } from "../src/mcp/tools/computer-commit-gate";
 import {
   assertDestinationAllowed,
+  createSafeEgressGuard,
   createSafeLookup,
   type DnsResolveAll,
   inetAtonIPv4,
   ipv4IntToString,
+  type SafeEgressGuard,
   SsrfBlockedError,
+  type ValidatedDestination,
 } from "../src/security/ssrf-policy";
 import {
   buildSafeWorkerEnv,
+  MIN_VAULT_SECRET_LENGTH,
   redactVaultSecrets,
   sealVaultValue,
   unsealVaultValue,
@@ -118,7 +122,33 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
         expect((error as ServiceError).status).toBe(400);
         expect((error as ServiceError).code).toBe("invalid_step_url");
       }
+      try {
+        computeBrowserTargetBinding({
+          action: "form_post",
+          url: "https://example.com/form",
+          formAction: badUrl,
+        });
+        expect.unreachable(`non-http(s) formAction must be rejected: ${badUrl}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(ServiceError);
+        expect((error as ServiceError).status).toBe(400);
+        expect((error as ServiceError).code).toBe("invalid_step_url");
+      }
     }
+
+    const relBinding = computeBrowserTargetBinding({
+      action: "form_post",
+      url: "https://example.com/cart/checkout",
+      formAction: "/submit",
+      args: { b: 2, a: 1 },
+    });
+    const absBinding = computeBrowserTargetBinding({
+      action: "form_post",
+      url: "https://example.com/cart/checkout",
+      formAction: "https://example.com/submit",
+      args: { a: 1, b: 2 },
+    });
+    expect(relBinding.targetHash).toBe(absBinding.targetHash);
   });
 
   it("blocks unapproved commit steps, allows single-use approved execution, and rejects replay/cross-session/denied/expired tokens", () => {
@@ -145,12 +175,21 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
     const req = gate.requestApproval(step, { sessionId: "sess-a", runId: "run-1" });
     const { approvalToken } = gate.approve(req.approvalId);
 
+    let unknownMsg = "";
+    try {
+      gate.assertAndConsumeApproval(step, { sessionId: "sess-a", approvalToken: "cba_unknown" });
+      expect.unreachable("unknown approval token must fail");
+    } catch (error) {
+      unknownMsg = (error as ServiceError).message;
+    }
+
     try {
       gate.assertAndConsumeApproval(step, { sessionId: "sess-b", approvalToken });
       expect.unreachable("cross-session approval token must fail");
     } catch (error) {
       expect((error as ServiceError).status).toBe(403);
       expect((error as ServiceError).code).toBe("invalid_approval_token");
+      expect((error as ServiceError).message).toBe(unknownMsg);
     }
 
     const consumed = gate.assertAndConsumeApproval(step, { sessionId: "sess-a", approvalToken });
@@ -307,6 +346,25 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
         gate.assertAndConsumeApproval(approvedStep, { sessionId: "sess-1", approvalToken }),
       ).toThrowError(ServiceError);
     }
+
+    for (const incompleteLive of [undefined, { origin: "https://bank.example" }]) {
+      const req = gate.requestApproval(approvedStep, { sessionId: "sess-1" });
+      const { approvalToken } = gate.approve(req.approvalId);
+      try {
+        gate.assertAndConsumeApproval(approvedStep, {
+          sessionId: "sess-1",
+          approvalToken,
+          liveTarget: incompleteLive,
+          requireLiveTarget: true,
+        });
+        expect.unreachable("missing liveTarget must fail closed when requireLiveTarget=true");
+      } catch (error) {
+        expect(error).toBeInstanceOf(ServiceError);
+        expect((error as ServiceError).status).toBe(409);
+        expect((error as ServiceError).code).toBe("browser_target_changed");
+      }
+      expect(gate.get(req.approvalId)?.status).toBe("invalidated");
+    }
   });
 });
 
@@ -374,14 +432,47 @@ describe("B4: AES-256-GCM AAD vault crypto, worker env scrubbing, and secret red
     expect(() => sealVaultValue(plaintext, Buffer.alloc(16), binding)).toThrowError(
       VaultCryptoError,
     );
+
+    expect(MIN_VAULT_SECRET_LENGTH).toBe(4);
+    for (const shortSecret of ["", "1", "123"]) {
+      try {
+        sealVaultValue(shortSecret, masterKey, binding);
+        expect.unreachable(`short secret must be rejected: ${shortSecret}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(VaultCryptoError);
+        expect((error as VaultCryptoError).status).toBe(400);
+        expect((error as VaultCryptoError).code).toBe("vault_secret_too_short");
+      }
+    }
+
+    for (const paddedBinding of [
+      { ...binding, hostId: " host-alpha " },
+      { ...binding, ownerId: "user-1 " },
+      { ...binding, vaultId: " vault-bank" },
+      { ...binding, purpose: " sign_in " },
+    ]) {
+      expect(() => sealVaultValue(plaintext, masterKey, paddedBinding)).toThrowError(
+        VaultCryptoError,
+      );
+    }
+
+    const nonCanonicalTag = `${env1.tag.slice(0, -1)}B`;
+    expect(() =>
+      unsealVaultValue({ ...env1, tag: nonCanonicalTag }, masterKey, binding),
+    ).toThrowError(VaultCryptoError);
+    expect(() =>
+      unsealVaultValue({ ...env1, ciphertext: `${env1.ciphertext}!` }, masterKey, binding),
+    ).toThrowError(VaultCryptoError);
   });
 
   it("strips host secrets from worker env and rejects sensitive extraSafe injections", () => {
+    const knownSecret = "vault-secret-value-xyz";
     const safe = buildSafeWorkerEnv(
       {
         PATH: "/usr/bin:/bin",
         HOME: "/Users/test",
         LANG: "en_US.UTF-8",
+        TMPDIR: `/tmp/${knownSecret}`,
         ANTHROPIC_API_KEY: "sk-ant-123",
         OPENAI_API_KEY: "sk-openai-123",
         CODEDEN_HOME: "/tmp/codeden",
@@ -396,6 +487,7 @@ describe("B4: AES-256-GCM AAD vault crypto, worker env scrubbing, and secret red
         UNLISTED_VAR: "ignored",
       },
       { PLAYWRIGHT_BROWSERS_PATH: "/opt/browsers" },
+      [knownSecret],
     );
 
     expect(safe).toEqual({
@@ -406,6 +498,16 @@ describe("B4: AES-256-GCM AAD vault crypto, worker env scrubbing, and secret red
     });
 
     for (const badKey of [
+      "PATH",
+      "HOME",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "NODE_TLS_REJECT_UNAUTHORIZED",
+      "BASH_ENV",
+      "PYTHONSTARTUP",
+      "PGPASSWORD",
+      "APIKEY",
+      "DATABASE_URL",
       "ANTHROPIC_API_KEY",
       "CODEDEN_SECRET",
       "AFDESK_MASTER",
@@ -416,21 +518,62 @@ describe("B4: AES-256-GCM AAD vault crypto, worker env scrubbing, and secret red
     ]) {
       expect(() => buildSafeWorkerEnv({}, { [badKey]: "val" })).toThrowError(VaultCryptoError);
     }
+
+    expect(() =>
+      buildSafeWorkerEnv({}, { PLAYWRIGHT_BROWSERS_PATH: knownSecret }, [knownSecret]),
+    ).toThrowError(VaultCryptoError);
+    expect(() =>
+      buildSafeWorkerEnv({}, { PLAYWRIGHT_BROWSERS_PATH: `/opt/${knownSecret}/bin` }, [
+        knownSecret,
+      ]),
+    ).toThrowError(VaultCryptoError);
   });
 
-  it("redacts raw, base64, base64url, and URL-encoded vault secrets", () => {
-    const secret = "s3cr3t+value/with=chars&more";
+  it("redacts raw, base64, base64url, URL, form, JSON, HTML, and hex encoded vault secrets", () => {
+    const secret = `pa"ss\\word hunter two!<'&>`;
     const b64 = Buffer.from(secret, "utf8").toString("base64");
     const b64url = Buffer.from(secret, "utf8").toString("base64url");
+    const hexLower = Buffer.from(secret, "utf8").toString("hex");
+    const hexUpper = hexLower.toUpperCase();
     const urlEnc = encodeURIComponent(secret);
-    const leaked = `raw=${secret} b64=${b64} b64url=${b64url} url=${urlEnc}`;
+    const formEnc = new URLSearchParams([["v", secret]]).toString().slice(2);
+    const jsonEsc = JSON.stringify(secret).slice(1, -1);
+    const htmlEsc39 = secret
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+    const htmlEscX27 = htmlEsc39.replaceAll("&#39;", "&#x27;");
+    const leaked = [
+      `raw=${secret}`,
+      `b64=${b64}`,
+      `b64url=${b64url}`,
+      `hex=${hexLower}`,
+      `HEX=${hexUpper}`,
+      `url=${urlEnc}`,
+      `form=${formEnc}`,
+      `json=${jsonEsc}`,
+      `html1=${htmlEsc39}`,
+      `html2=${htmlEscX27}`,
+    ].join(" ");
     const scrubbed = redactVaultSecrets(leaked, [secret]);
-    expect(scrubbed).not.toContain(secret);
-    expect(scrubbed).not.toContain(b64);
-    expect(scrubbed).not.toContain(b64url);
-    expect(scrubbed).not.toContain(urlEnc);
+    for (const variant of [
+      secret,
+      b64,
+      b64url,
+      hexLower,
+      hexUpper,
+      urlEnc,
+      formEnc,
+      jsonEsc,
+      htmlEsc39,
+      htmlEscX27,
+    ]) {
+      expect(scrubbed).not.toContain(variant);
+    }
     expect(scrubbed).toBe(
-      "raw=[vault-redacted] b64=[vault-redacted] b64url=[vault-redacted] url=[vault-redacted]",
+      "raw=[vault-redacted] b64=[vault-redacted] b64url=[vault-redacted] hex=[vault-redacted] HEX=[vault-redacted] url=[vault-redacted] form=[vault-redacted] json=[vault-redacted] html1=[vault-redacted] html2=[vault-redacted]",
     );
   });
 });
@@ -481,6 +624,12 @@ describe("B5 + B12a: hardened SSRF destination policy and live lookup guard", ()
       "http://[fe80::1%eth0]/",
       "http://[2002:7f00:1::]/",
       "http://[2001::1]/",
+      "http://[2001:2::1]/",
+      "http://[2001:10::1]/",
+      "http://[2001:20::1]/",
+      "http://[3fff::1]/",
+      "http://[5f00::1]/",
+      "http://example%2ecom/",
       "http://metadata.google.internal/computeMetadata/v1/",
       "http://metadata.google.internal./computeMetadata/v1/",
       "http://instance-data.ec2.internal/",
@@ -504,6 +653,14 @@ describe("B5 + B12a: hardened SSRF destination policy and live lookup guard", ()
     });
     expect(ok.hostname).toBe("example.com");
     expect(ok.addresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+    try {
+      await assertDestinationAllowed("http://example%2ecom/", { resolveAll: PUBLIC_DNS });
+      expect.unreachable("percent-encoded hostname must be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SsrfBlockedError);
+      expect((error as SsrfBlockedError).reason).toBe("percent_encoded_hostname");
+    }
   });
 
   it("has no ALLOW_ALL env escape hatch and blocks mixed DNS-rebinding records", async () => {
@@ -572,6 +729,35 @@ describe("B5 + B12a: hardened SSRF destination policy and live lookup guard", ()
 
       expect(requestErr).toBeInstanceOf(SsrfBlockedError);
       expect(hits).toBe(0);
+
+      let dnsCalls = 0;
+      const rebindResolver: DnsResolveAll = async (hostname) => {
+        dnsCalls += 1;
+        if (hostname === "flip.example" && dnsCalls === 1) {
+          return [{ address: "93.184.216.34", family: 4 }];
+        }
+        return [{ address: "127.0.0.1", family: 4 }];
+      };
+      const initialDest = await assertDestinationAllowed("https://flip.example/start", {
+        resolveAll: rebindResolver,
+      });
+      const guard = createSafeEgressGuard([initialDest], { resolveAll: rebindResolver });
+      const pinnedAddr = await new Promise<{ address: string; family: number }>(
+        (resolve, reject) => {
+          guard.lookup("flip.example", { family: 4 }, (err, address, family) => {
+            if (err) reject(err);
+            else resolve({ address: String(address), family: family ?? 0 });
+          });
+        },
+      );
+      expect(pinnedAddr).toEqual({ address: "93.184.216.34", family: 4 });
+      await expect(
+        guard.assertUrlAllowed("https://redirect-rebind.example/secret", initialDest.url),
+      ).rejects.toThrowError(SsrfBlockedError);
+      await expect(
+        guard.assertUrlAllowed(`http://127.0.0.1:${port}/api/status`, initialDest.url),
+      ).rejects.toThrowError(SsrfBlockedError);
+      expect(hits).toBe(0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -583,12 +769,17 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
     const gate = new ComputerCommitGate();
     const secret = "vault-live-token-xyz-987654";
     let dispatches = 0;
+    let lastFormActionDest: ValidatedDestination | undefined;
+    let lastEgress: SafeEgressGuard | undefined;
     const tool = createComputerCommitTool({
       gate,
       ssrf: { resolveAll: PUBLIC_DNS },
       getKnownSecrets: () => [secret],
-      dispatchStep: async ({ step }) => {
+      readLiveTarget: async ({ step }) => computeBrowserTargetBinding(step),
+      dispatchStep: async ({ step, formActionDestination, egress }) => {
         dispatches += 1;
+        lastFormActionDest = formActionDestination;
+        lastEgress = egress;
         if (step.args?.throwSecret === true) {
           throw new Error(`upstream failed with ${secret}`);
         }
@@ -678,7 +869,40 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
     );
     expect(approvedRes.isError).toBe(false);
     expect(approvedRes.text).toBe("ok:form_post:[vault-redacted]");
+    expect(lastEgress?.pinnedHosts.get("example.com")).toEqual([
+      { address: "93.184.216.34", family: 4 },
+    ]);
     expect(dispatches).toBe(2);
+
+    const relFormStep: ComputerBrowserStep = {
+      action: "form_post",
+      url: "https://example.com/cart",
+      formAction: "/checkout/confirm",
+    };
+    const relReq = gate.requestApproval(relFormStep, { sessionId: "sess-1" });
+    const relApproved = gate.approve(relReq.approvalId);
+    const relRes = await registry.call(
+      "computer_browser_step",
+      { step: relFormStep, approvalToken: relApproved.approvalToken },
+      makeCaller("agent", "sess-1"),
+    );
+    expect(relRes.isError).toBe(false);
+    expect(lastFormActionDest?.url.toString()).toBe("https://example.com/checkout/confirm");
+    expect(dispatches).toBe(3);
+
+    const protoRelSsrfStep: ComputerBrowserStep = {
+      action: "form_post",
+      url: "https://example.com/cart",
+      formAction: "//169.254.169.254/latest/meta-data/",
+    };
+    const protoRelRes = await registry.call(
+      "computer_browser_step",
+      { step: protoRelSsrfStep },
+      makeCaller("agent", "sess-1"),
+    );
+    expect(protoRelRes.isError).toBe(true);
+    expect(protoRelRes.text).toContain("SSRF");
+    expect(dispatches).toBe(3);
 
     const errStep: ComputerBrowserStep = {
       action: "snapshot",
@@ -693,6 +917,7 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
     expect(errRes.isError).toBe(true);
     expect(errRes.text).toBe("upstream failed with [vault-redacted]");
     expect(errRes.text).not.toContain(secret);
+    expect(dispatches).toBe(4);
 
     const benignReq = gate.requestApproval(commitStep, { sessionId: "sess-1" });
     const benignApproved = gate.approve(benignReq.approvalId);
@@ -706,7 +931,7 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
       makeCaller("agent", "sess-1"),
     );
     expect(spoofedRes.isError).toBe(true);
-    expect(dispatches).toBe(3);
+    expect(dispatches).toBe(4);
 
     let driftedLiveTarget: Partial<BrowserTargetBinding> | undefined;
     const liveCheckedTool = createComputerCommitTool({
@@ -730,7 +955,20 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
     expect(driftRes.isError).toBe(true);
     expect(driftRes.text).toContain("changed before dispatch");
     expect(gate.get(driftReq.approvalId)?.status).toBe("invalidated");
-    expect(dispatches).toBe(3);
+    expect(dispatches).toBe(4);
+
+    const missingLiveReq = gate.requestApproval(commitStep, { sessionId: "sess-1" });
+    const missingLiveApproved = gate.approve(missingLiveReq.approvalId);
+    driftedLiveTarget = undefined;
+    const missingLiveRes = await liveRegistry.call(
+      "computer_browser_step",
+      { step: commitStep, approvalToken: missingLiveApproved.approvalToken },
+      makeCaller("agent", "sess-1"),
+    );
+    expect(missingLiveRes.isError).toBe(true);
+    expect(missingLiveRes.text).toContain("changed before dispatch");
+    expect(gate.get(missingLiveReq.approvalId)?.status).toBe("invalidated");
+    expect(dispatches).toBe(4);
   });
 });
 
@@ -928,5 +1166,59 @@ describe("B10: single-use vault_uses ledger with abort and crash recovery -> unc
     const postAbortRecords = transientStore.listForRun("run-abort-io");
     expect(postAbortRecords).toHaveLength(1);
     expect(postAbortRecords[0]?.status).toBe("uncertain");
+
+    const syncedDirs: string[] = [];
+    const fsyncDir = makeTempDir("afdesk-vault-uses-fsync-");
+    const fsyncFile = join(fsyncDir, "uses.json");
+    const fsyncStore = new VaultUseStore({
+      storeFile: fsyncFile,
+      bootEpoch: "boot-5",
+      syncDirectory: (dirPath) => {
+        syncedDirs.push(dirPath);
+      },
+    });
+    let receivedSignal: AbortSignal | undefined;
+    const signalController = new AbortController();
+    await fsyncStore.executeWithClaim(
+      {
+        vaultId: "v-fsync",
+        runId: "run-fsync",
+        sessionId: "sess-fsync",
+        origin: "https://bank.example",
+        actionHash: "hash-fsync",
+      },
+      async (_claim, signal) => {
+        receivedSignal = signal;
+        return "ok";
+      },
+      signalController.signal,
+    );
+    expect(receivedSignal).toBe(signalController.signal);
+    expect(syncedDirs).toEqual([fsyncDir, fsyncDir]);
+
+    const commitFailDir = makeTempDir("afdesk-vault-uses-commit-io-");
+    const commitFailFile = join(commitFailDir, "uses.json");
+    const commitFailStore = new VaultUseStore({
+      storeFile: commitFailFile,
+      bootEpoch: "boot-6",
+    });
+    await expect(
+      commitFailStore.executeWithClaim(
+        {
+          vaultId: "v-commit-fail",
+          runId: "run-commit-fail",
+          sessionId: "sess-commit-fail",
+          origin: "https://bank.example",
+          actionHash: "hash-commit-fail",
+        },
+        async () => {
+          rmSync(commitFailFile, { force: true });
+          mkdirSync(commitFailFile);
+          return "dispatched";
+        },
+      ),
+    ).rejects.toThrow(/EISDIR|EEXIST|EPERM|ENOTEMPTY/i);
+    rmSync(commitFailFile, { recursive: true, force: true });
+    expect(commitFailStore.listForRun("run-commit-fail")[0]?.status).toBe("claimed");
   });
 });

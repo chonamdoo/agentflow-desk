@@ -43,6 +43,7 @@ export interface VaultUseStoreOptions {
   readonly storeFile?: string;
   readonly bootEpoch?: string;
   readonly now?: () => number;
+  readonly syncDirectory?: (dirPath: string) => void;
 }
 
 export class VaultPreDispatchError extends Error {
@@ -120,8 +121,23 @@ function parseStoredRecords(raw: string): VaultUseRecord[] {
   return out;
 }
 
-function writeAtomicJson(filePath: string, records: readonly VaultUseRecord[]): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+function defaultSyncDirectory(dirPath: string): void {
+  if (process.platform === "win32") return;
+  const dirFd = openSync(dirPath, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+function writeAtomicJson(
+  filePath: string,
+  records: readonly VaultUseRecord[],
+  syncDirectory: (dirPath: string) => void,
+): void {
+  const parentDir = dirname(filePath);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const flags =
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
@@ -148,18 +164,21 @@ function writeAtomicJson(filePath: string, records: readonly VaultUseRecord[]): 
     } catch {}
     throw error;
   }
+  syncDirectory(parentDir);
 }
 
 export class VaultUseStore {
   private readonly storeFile: string | undefined;
   private readonly bootEpoch: string;
   private readonly now: () => number;
+  private readonly syncDirectory: (dirPath: string) => void;
   private readonly byId = new Map<string, VaultUseRecord>();
 
   constructor(opts: VaultUseStoreOptions = {}) {
     this.storeFile = opts.storeFile;
     this.bootEpoch = opts.bootEpoch ?? randomUUID();
     this.now = opts.now ?? Date.now;
+    this.syncDirectory = opts.syncDirectory ?? defaultSyncDirectory;
     this.loadFromDisk();
   }
 
@@ -186,7 +205,7 @@ export class VaultUseStore {
 
   private persistSnapshot(records: readonly VaultUseRecord[]): void {
     if (!this.storeFile) return;
-    writeAtomicJson(this.storeFile, records);
+    writeAtomicJson(this.storeFile, records, this.syncDirectory);
   }
 
   get(useId: string): VaultUseRecord | undefined {
@@ -311,7 +330,7 @@ export class VaultUseStore {
 
   async executeWithClaim<T>(
     input: ClaimVaultUseInput,
-    dispatch: (claim: VaultUseRecord) => Promise<T>,
+    dispatch: (claim: VaultUseRecord, signal?: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<{ claim: VaultUseRecord; result: T }> {
     if (signal?.aborted) {
@@ -327,10 +346,12 @@ export class VaultUseStore {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const result = await dispatch(claim);
+      const result = await dispatch(claim, signal);
       if (this.byId.get(claim.useId)?.status === "uncertain" || signal?.aborted) {
         if (this.byId.get(claim.useId)?.status === "claimed") {
-          this.markUncertain(claim.useId, "signal_aborted");
+          try {
+            this.markUncertain(claim.useId, "signal_aborted");
+          } catch {}
         }
         throw conflict("Vault use became uncertain during abort", "vault_use_uncertain_no_retry");
       }
@@ -339,14 +360,16 @@ export class VaultUseStore {
     } catch (error) {
       const current = this.byId.get(claim.useId);
       if (current?.status === "claimed") {
-        if (error instanceof VaultPreDispatchError && !signal?.aborted) {
-          this.markFailed(claim.useId, error.message);
-        } else {
-          this.markUncertain(
-            claim.useId,
-            signal?.aborted ? "signal_aborted" : "dispatch_outcome_uncertain",
-          );
-        }
+        try {
+          if (error instanceof VaultPreDispatchError && !signal?.aborted) {
+            this.markFailed(claim.useId, error.message);
+          } else {
+            this.markUncertain(
+              claim.useId,
+              signal?.aborted ? "signal_aborted" : "dispatch_outcome_uncertain",
+            );
+          }
+        } catch {}
       }
       throw error;
     } finally {
