@@ -298,7 +298,7 @@ function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit:
       while (sep < limit && (value[sep] === " " || value[sep] === "\t")) {
         sep += 1;
       }
-      if (sep === inlineCursor || sep >= limit) break;
+      if ((inlineCursor > cursor && sep === inlineCursor) || sep >= limit) break;
       let tokEnd = sep;
       while (tokEnd < limit && isBase64CharCode(value.charCodeAt(tokEnd))) {
         tokEnd += 1;
@@ -306,16 +306,10 @@ function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit:
       const tokLen = tokEnd - sep;
       const hasPadding = tokEnd > sep && value[tokEnd - 1] === "=";
       if (tokLen < 16 && !(inlineCursor > cursor && hasPadding && tokLen >= 2)) break;
-      if (
-        tokEnd < limit &&
-        value[tokEnd] !== " " &&
-        value[tokEnd] !== "\t" &&
-        value[tokEnd] !== "\r" &&
-        value[tokEnd] !== "\n"
-      ) {
+      inlineCursor = tokEnd;
+      if (tokEnd < limit && value[tokEnd] !== " " && value[tokEnd] !== "\t") {
         break;
       }
-      inlineCursor = tokEnd;
     }
     return inlineCursor;
   }

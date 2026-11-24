@@ -120,6 +120,20 @@ describe("P0-A2 secret-ingress-guard", () => {
     expect(singleLineRes.allowed).toBe(false);
     expect(singleLineRes.redactedText).not.toContain("MARKER");
     expect(singleLineRes.redactedText).toContain("safe");
+
+    const punctuatedInlineCases = [
+      { raw: "-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890.", tail: "." },
+      { raw: '"-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890"', tail: '"' },
+      { raw: "(-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890)", tail: ")" },
+      { raw: "-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890, ok", tail: ", ok" },
+      { raw: "-----BEGIN PRIVATE KEY-----MIIEpINLINEBODY1234567890 safe", tail: " safe" },
+    ];
+    for (const c of punctuatedInlineCases) {
+      const r = scanIngressForSecrets({ text: c.raw });
+      expect(r.allowed).toBe(false);
+      expect(r.redactedText).not.toContain("MIIEpINLINEBODY");
+      expect(r.redactedText).toContain(c.tail);
+    }
   });
 
   it("catches UTF-16LE attachments, invisible Unicode variation/tag/filler obfuscation, and attachment-name secrets without leaking them", () => {
