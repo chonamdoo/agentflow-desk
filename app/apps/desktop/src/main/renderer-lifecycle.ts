@@ -1,8 +1,16 @@
 import {
-  DEFAULT_ANTI_THRASH_COOLDOWN_MS,
-  DEFAULT_IDLE_RECYCLE_MS,
   DEFAULT_SCHEDULER,
   freezeWindowBounds,
+  SAFE_GUARD_ID_RE,
+  sanitizeInternalRoute,
+  sanitizeSessionId,
+  validateBoundedInt,
+  validateLifecycleCallbacks,
+} from "./renderer-lifecycle-helpers";
+import {
+  DEFAULT_ANTI_THRASH_COOLDOWN_MS,
+  DEFAULT_IDLE_RECYCLE_MS,
+  DEFAULT_RETRY_BACKOFF_MS,
   type LifecycleTimerScheduler,
   MAX_ANTI_THRASH_COOLDOWN_MS,
   MAX_IDLE_RECYCLE_MS,
@@ -16,16 +24,14 @@ import {
   type RendererStateSnapshot,
   type RendererUiState,
   type RendererWindowHandle,
-  SAFE_GUARD_ID_RE,
-  sanitizeInternalRoute,
-  sanitizeSessionId,
-  validateBoundedInt,
+  type SnapshotReason,
   type WakeReason,
 } from "./renderer-lifecycle-types";
 
 export {
   DEFAULT_ANTI_THRASH_COOLDOWN_MS,
   DEFAULT_IDLE_RECYCLE_MS,
+  DEFAULT_RETRY_BACKOFF_MS,
   type LifecycleTimerScheduler,
   MAX_ANTI_THRASH_COOLDOWN_MS,
   MAX_IDLE_RECYCLE_MS,
@@ -38,13 +44,16 @@ export {
   type RendererLifecycleOptions,
   type RendererStateSnapshot,
   type RendererUiState,
+  type RendererWindowBounds,
   type RendererWindowHandle,
+  type SnapshotReason,
   type WakeReason,
 } from "./renderer-lifecycle-types";
 
 export class RendererLifecycleController {
   private readonly idleRecycleMs: number;
   private readonly antiThrashCooldownMs: number;
+  private readonly retryBackoffMs: number;
   private readonly scheduler: LifecycleTimerScheduler;
   private readonly opts: RendererLifecycleOptions;
   private window: RendererWindowHandle | null = null;
@@ -55,7 +64,7 @@ export class RendererLifecycleController {
   private lastSnapshot: RendererStateSnapshot | null = null;
   private lastKnownRoute: string | null = null;
   private lastKnownSessionId: string | null = null;
-  private readonly activeGuards = new Set<string>();
+  private readonly activeGuardTokens = new Map<symbol, string>();
   private paused = false;
   private quitting = false;
   private disposed = false;
@@ -66,12 +75,7 @@ export class RendererLifecycleController {
   private wakeCount = 0;
 
   constructor(opts: RendererLifecycleOptions) {
-    if (typeof opts.createWindow !== "function") {
-      throw new RendererLifecycleError(
-        "invalid_lifecycle_config",
-        "createWindow must be a function",
-      );
-    }
+    validateLifecycleCallbacks(opts);
     this.idleRecycleMs = validateBoundedInt(
       opts.idleRecycleMs,
       DEFAULT_IDLE_RECYCLE_MS,
@@ -86,6 +90,13 @@ export class RendererLifecycleController {
       MAX_ANTI_THRASH_COOLDOWN_MS,
       "antiThrashCooldownMs",
     );
+    this.retryBackoffMs = validateBoundedInt(
+      opts.retryBackoffMs,
+      Math.min(this.idleRecycleMs, DEFAULT_RETRY_BACKOFF_MS),
+      MIN_IDLE_RECYCLE_MS,
+      MAX_IDLE_RECYCLE_MS,
+      "retryBackoffMs",
+    );
     this.scheduler = opts.scheduler ?? DEFAULT_SCHEDULER;
     this.opts = opts;
   }
@@ -95,6 +106,18 @@ export class RendererLifecycleController {
       throw new RendererLifecycleError(
         "lifecycle_inactive",
         "Cannot attach window after quit or disposal",
+      );
+    }
+    if (this.inFlightWake !== null) {
+      throw new RendererLifecycleError(
+        "wake_in_flight",
+        "Cannot attach window while wake is in flight",
+      );
+    }
+    if (this.window && this.window !== window && !this.window.isDestroyed()) {
+      throw new RendererLifecycleError(
+        "window_already_attached",
+        "A live window is already attached; close or recycle it first",
       );
     }
     this.window = window;
@@ -112,6 +135,9 @@ export class RendererLifecycleController {
   }
 
   acquireGuard(guardId: string): () => void {
+    if (typeof guardId !== "string") {
+      throw new RendererLifecycleError("invalid_guard_id", "Guard identifier must be a string");
+    }
     const trimmed = guardId.trim();
     if (!SAFE_GUARD_ID_RE.test(trimmed)) {
       throw new RendererLifecycleError(
@@ -119,14 +145,15 @@ export class RendererLifecycleController {
         `Guard identifier must match ${SAFE_GUARD_ID_RE.source}`,
       );
     }
-    this.activeGuards.add(trimmed);
+    const token = Symbol(trimmed);
+    this.activeGuardTokens.set(token, trimmed);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      this.activeGuards.delete(trimmed);
-      if (this.activeGuards.size === 0 && this.hiddenSinceMs !== null) {
-        this.scheduleIdleRecycle();
+      if (!this.activeGuardTokens.delete(token)) return;
+      if (this.activeGuardTokens.size === 0 && this.hiddenSinceMs !== null) {
+        this.scheduleIdleRecycle(0);
       }
     };
   }
@@ -140,7 +167,7 @@ export class RendererLifecycleController {
     if (this.disposed || this.quitting) return;
     this.paused = false;
     if (this.hiddenSinceMs !== null) {
-      this.scheduleIdleRecycle();
+      this.scheduleIdleRecycle(0);
     }
   }
 
@@ -150,8 +177,8 @@ export class RendererLifecycleController {
     if (this.hiddenSinceMs === null) {
       this.hiddenSinceMs = this.scheduler.nowMs();
     }
-    if (!this.paused) {
-      this.scheduleIdleRecycle();
+    if (!this.paused && this.activeGuardTokens.size === 0) {
+      this.scheduleIdleRecycle(0);
     }
   }
 
@@ -180,37 +207,19 @@ export class RendererLifecycleController {
   async wake(reason: WakeReason, override?: RendererUiState): Promise<RendererWindowHandle | null> {
     this.hiddenSinceMs = null;
     this.cancelPendingTimer();
-
     if (this.disposed || this.quitting) return null;
-
     if (override) {
       this.mergePendingOverride(override);
     }
-
-    if (this.window && !this.window.isDestroyed()) {
-      const live = this.window;
-      const effectiveOverride = this.consumePendingOverride();
-      this.lastWakeAtMs = this.scheduler.nowMs();
-      this.wakeCount += 1;
-      if (effectiveOverride && this.opts.restoreUiState) {
-        const currentSnapshot = this.buildSnapshot(live, "force_hidden", effectiveOverride);
-        await this.opts.restoreUiState(live, currentSnapshot);
-      }
-      if (!live.isDestroyed()) {
-        if (live.isMinimized()) live.restore();
-        live.show();
-        live.focus();
-        this.opts.onRestored?.(live, this.lastSnapshot, reason);
-      }
-      return live.isDestroyed() ? null : live;
-    }
-
     if (this.inFlightWake !== null) {
       return this.inFlightWake;
     }
 
     const generation = this.lifecycleGeneration;
-    const wakePromise = this.recreateWindowSingleFlight(reason, generation);
+    const wakePromise =
+      this.window && !this.window.isDestroyed()
+        ? this.wakeLiveWindow(this.window, reason, generation)
+        : this.recreateWindowSingleFlight(reason, generation);
     this.inFlightWake = wakePromise;
     try {
       return await wakePromise;
@@ -226,7 +235,7 @@ export class RendererLifecycleController {
     this.lifecycleGeneration += 1;
     this.hiddenSinceMs = null;
     this.cancelPendingTimer();
-    this.activeGuards.clear();
+    this.activeGuardTokens.clear();
   }
 
   dispose(): void {
@@ -235,7 +244,7 @@ export class RendererLifecycleController {
     this.lifecycleGeneration += 1;
     this.hiddenSinceMs = null;
     this.cancelPendingTimer();
-    this.activeGuards.clear();
+    this.activeGuardTokens.clear();
   }
 
   getDiagnostics(): RendererLifecycleDiagnostics {
@@ -260,7 +269,8 @@ export class RendererLifecycleController {
       isPaused: this.paused,
       isQuitting: this.quitting,
       isDisposed: this.disposed,
-      activeGuards: Object.freeze([...this.activeGuards].sort()),
+      activeGuards: Object.freeze(Array.from(new Set(this.activeGuardTokens.values())).sort()),
+      activeGuardHolders: this.activeGuardTokens.size,
       recycleCount: this.recycleCount,
       wakeCount: this.wakeCount,
       pendingRecycleAtMs: this.pendingRecycleAtMs,
@@ -283,56 +293,74 @@ export class RendererLifecycleController {
     };
   }
 
-  private consumePendingOverride(): RendererUiState | null {
-    const current = this.pendingWakeOverride;
+  private isGenerationStale(generation: number): boolean {
+    return this.disposed || this.quitting || this.lifecycleGeneration !== generation;
+  }
+
+  private async wakeLiveWindow(
+    live: RendererWindowHandle,
+    reason: WakeReason,
+    generation: number,
+  ): Promise<RendererWindowHandle | null> {
+    const override = this.pendingWakeOverride;
+    const appliedSnapshot = override ? this.buildSnapshot(live, "live_wake", override) : null;
+    if (appliedSnapshot && this.opts.restoreUiState) {
+      await this.opts.restoreUiState(live, appliedSnapshot);
+      if (this.isGenerationStale(generation) || live.isDestroyed()) {
+        return null;
+      }
+    }
     this.pendingWakeOverride = null;
-    return current;
+    this.lastWakeAtMs = this.scheduler.nowMs();
+    this.wakeCount += 1;
+    if (!live.isDestroyed()) {
+      if (live.isMinimized()) live.restore();
+      live.show();
+      live.focus();
+      this.notifyRestoredSafely(live, appliedSnapshot ?? this.lastSnapshot, reason);
+      return live;
+    }
+    return null;
   }
 
   private async recreateWindowSingleFlight(
     reason: WakeReason,
     generation: number,
   ): Promise<RendererWindowHandle | null> {
-    const initialSnapshot = this.buildEffectiveRestoreSnapshot(this.consumePendingOverride());
+    const initialSnapshot = this.buildEffectiveRestoreSnapshot(this.pendingWakeOverride);
     const created = await this.opts.createWindow(initialSnapshot, reason);
 
-    if (this.disposed || this.quitting || this.lifecycleGeneration !== generation) {
-      if (!created.isDestroyed()) {
-        created.destroy();
-      }
+    if (this.isGenerationStale(generation)) {
+      if (!created.isDestroyed()) created.destroy();
       return null;
     }
 
-    this.window = created;
-    this.lastWakeAtMs = this.scheduler.nowMs();
-    this.hiddenSinceMs = null;
-    this.wakeCount += 1;
-
-    const lateOverride = this.consumePendingOverride();
-    const restoreSnapshot = lateOverride
-      ? this.buildEffectiveRestoreSnapshot(lateOverride)
-      : initialSnapshot;
-
+    const restoreSnapshot = this.buildEffectiveRestoreSnapshot(this.pendingWakeOverride);
     if (restoreSnapshot && this.opts.restoreUiState) {
-      await this.opts.restoreUiState(created, restoreSnapshot);
-      if (this.disposed || this.quitting || this.lifecycleGeneration !== generation) {
-        if (!created.isDestroyed()) {
-          created.destroy();
-        }
-        this.window = null;
+      try {
+        await this.opts.restoreUiState(created, restoreSnapshot);
+      } catch (err) {
+        if (!created.isDestroyed()) created.destroy();
+        if (this.isGenerationStale(generation)) return null;
+        throw err;
+      }
+      if (this.isGenerationStale(generation)) {
+        if (!created.isDestroyed()) created.destroy();
         return null;
       }
     }
 
-    if (!created.isDestroyed()) {
-      if (created.isMinimized()) created.restore();
-      created.show();
-      created.focus();
-      this.opts.onRestored?.(created, restoreSnapshot, reason);
-      return created;
-    }
-    this.window = null;
-    return null;
+    if (created.isDestroyed()) return null;
+    this.pendingWakeOverride = null;
+    this.window = created;
+    this.lastWakeAtMs = this.scheduler.nowMs();
+    this.hiddenSinceMs = null;
+    this.wakeCount += 1;
+    if (created.isMinimized()) created.restore();
+    created.show();
+    created.focus();
+    this.notifyRestoredSafely(created, restoreSnapshot, reason);
+    return created;
   }
 
   private buildEffectiveRestoreSnapshot(
@@ -352,16 +380,12 @@ export class RendererLifecycleController {
       return Object.freeze({
         route,
         activeSessionId,
-        bounds: Object.freeze({ x: 0, y: 0, width: 1440, height: 900, maximized: false }),
+        bounds: null,
         capturedAtMs: this.scheduler.nowMs(),
-        reason: "force_hidden",
+        reason: "cold_wake_override",
       });
     }
-    return Object.freeze({
-      ...base,
-      route,
-      activeSessionId,
-    });
+    return Object.freeze({ ...base, route, activeSessionId });
   }
 
   private evaluateRecycleSafety(reason: RecycleReason): RecycleBlockedReason | null {
@@ -374,7 +398,7 @@ export class RendererLifecycleController {
     if (this.window.isVisible()) return "window_visible";
     if (this.window.isFocused()) return "window_focused";
     if (this.window.isDevToolsOpened()) return "devtools_open";
-    if (this.activeGuards.size > 0) return "active_guard";
+    if (this.activeGuardTokens.size > 0) return "active_guard";
     if (this.opts.canRecycle) {
       let allowed = false;
       try {
@@ -399,24 +423,18 @@ export class RendererLifecycleController {
   private attemptRecycle(reason: RecycleReason): RecycleAttemptResult {
     const blockedBy = this.evaluateRecycleSafety(reason);
     if (blockedBy !== null) {
-      if (
-        reason === "idle_timeout" &&
-        this.hiddenSinceMs !== null &&
-        (blockedBy === "devtools_open" ||
-          blockedBy === "active_guard" ||
-          blockedBy === "external_guard_active" ||
-          blockedBy === "idle_threshold_not_met" ||
-          blockedBy === "anti_thrash_cooldown")
-      ) {
-        this.scheduleIdleRecycle();
+      if (reason === "idle_timeout" && this.hiddenSinceMs !== null) {
+        if (blockedBy === "devtools_open" || blockedBy === "external_guard_active") {
+          this.scheduleIdleRecycle(this.retryBackoffMs);
+        } else if (blockedBy === "idle_threshold_not_met" || blockedBy === "anti_thrash_cooldown") {
+          this.scheduleIdleRecycle(0);
+        }
       }
       return { recycled: false, blockedBy };
     }
 
     const target = this.window;
-    if (!target) {
-      return { recycled: false, blockedBy: "no_window" };
-    }
+    if (!target) return { recycled: false, blockedBy: "no_window" };
 
     const snapshot = this.buildSnapshot(target, reason, null);
     this.lastSnapshot = snapshot;
@@ -427,15 +445,23 @@ export class RendererLifecycleController {
     this.cancelPendingTimer();
     this.recycleCount += 1;
 
-    target.destroy();
-    this.opts.log?.(`renderer-lifecycle: recycled hidden renderer (${reason})`);
-    this.opts.onRecycled?.(snapshot);
+    try {
+      target.destroy();
+    } catch (err) {
+      this.safeLog(`renderer-lifecycle: destroy threw: ${String(err)}`);
+    }
+    this.safeLog(`renderer-lifecycle: recycled hidden renderer (${reason})`);
+    try {
+      this.opts.onRecycled?.(snapshot);
+    } catch (err) {
+      this.safeLog(`renderer-lifecycle: onRecycled threw: ${String(err)}`);
+    }
     return { recycled: true, snapshot };
   }
 
   private buildSnapshot(
     win: RendererWindowHandle,
-    reason: RecycleReason,
+    reason: SnapshotReason,
     override: RendererUiState | null,
   ): RendererStateSnapshot {
     let captured: RendererUiState | null | undefined;
@@ -443,7 +469,7 @@ export class RendererLifecycleController {
       try {
         captured = this.opts.captureUiState();
       } catch (err) {
-        this.opts.log?.(`renderer-lifecycle: captureUiState failed: ${String(err)}`);
+        this.safeLog(`renderer-lifecycle: captureUiState failed: ${String(err)}`);
       }
     }
     const route =
@@ -468,7 +494,7 @@ export class RendererLifecycleController {
     });
   }
 
-  private scheduleIdleRecycle(): void {
+  private scheduleIdleRecycle(minDelayMs: number): void {
     this.cancelPendingTimer();
     if (this.disposed || this.quitting || this.paused) return;
     if (!this.window || this.window.isDestroyed() || this.hiddenSinceMs === null) return;
@@ -479,7 +505,7 @@ export class RendererLifecycleController {
       this.lastWakeAtMs !== null
         ? Math.max(0, this.lastWakeAtMs + this.antiThrashCooldownMs - nowMs)
         : 0;
-    const delayMs = Math.max(1, idleRemainingMs, cooldownRemainingMs);
+    const delayMs = Math.max(1, minDelayMs, idleRemainingMs, cooldownRemainingMs);
 
     this.pendingRecycleAtMs = nowMs + delayMs;
     const generation = this.lifecycleGeneration;
@@ -487,7 +513,11 @@ export class RendererLifecycleController {
       this.pendingTimer = null;
       this.pendingRecycleAtMs = null;
       if (this.lifecycleGeneration !== generation) return;
-      this.attemptRecycle("idle_timeout");
+      try {
+        this.attemptRecycle("idle_timeout");
+      } catch (err) {
+        this.safeLog(`renderer-lifecycle: idle timer recycle error: ${String(err)}`);
+      }
     }, delayMs);
   }
 
@@ -497,5 +527,23 @@ export class RendererLifecycleController {
       this.pendingTimer = null;
     }
     this.pendingRecycleAtMs = null;
+  }
+
+  private notifyRestoredSafely(
+    win: RendererWindowHandle,
+    snapshot: RendererStateSnapshot | null,
+    reason: WakeReason,
+  ): void {
+    try {
+      this.opts.onRestored?.(win, snapshot, reason);
+    } catch (err) {
+      this.safeLog(`renderer-lifecycle: onRestored threw: ${String(err)}`);
+    }
+  }
+
+  private safeLog(message: string): void {
+    try {
+      this.opts.log?.(message);
+    } catch {}
   }
 }

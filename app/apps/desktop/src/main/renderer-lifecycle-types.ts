@@ -2,6 +2,8 @@ import type { Rect } from "./window-state";
 
 export type RecycleReason = "idle_timeout" | "force_hidden";
 
+export type SnapshotReason = RecycleReason | "live_wake" | "cold_wake_override";
+
 export type WakeReason =
   | "tray_activate"
   | "dock_click"
@@ -56,15 +58,17 @@ export interface RendererUiState {
   readonly activeSessionId?: string | null;
 }
 
+export interface RendererWindowBounds extends Rect {
+  readonly maximized: boolean;
+  readonly zoomFactor?: number;
+}
+
 export interface RendererStateSnapshot {
   readonly route: string | null;
   readonly activeSessionId: string | null;
-  readonly bounds: Rect & {
-    readonly maximized: boolean;
-    readonly zoomFactor?: number;
-  };
+  readonly bounds: RendererWindowBounds | null;
   readonly capturedAtMs: number;
-  readonly reason: RecycleReason;
+  readonly reason: SnapshotReason;
 }
 
 export interface LifecycleTimerScheduler {
@@ -76,6 +80,7 @@ export interface LifecycleTimerScheduler {
 export interface RendererLifecycleOptions {
   readonly idleRecycleMs?: number;
   readonly antiThrashCooldownMs?: number;
+  readonly retryBackoffMs?: number;
   readonly scheduler?: LifecycleTimerScheduler;
   readonly createWindow: (
     snapshot: RendererStateSnapshot | null,
@@ -108,6 +113,7 @@ export interface RendererLifecycleDiagnostics {
   readonly isQuitting: boolean;
   readonly isDisposed: boolean;
   readonly activeGuards: readonly string[];
+  readonly activeGuardHolders: number;
   readonly recycleCount: number;
   readonly wakeCount: number;
   readonly pendingRecycleAtMs: number | null;
@@ -119,82 +125,4 @@ export const MIN_IDLE_RECYCLE_MS = 1_000;
 export const MAX_IDLE_RECYCLE_MS = 24 * 60 * 60_000;
 export const DEFAULT_ANTI_THRASH_COOLDOWN_MS = 60_000;
 export const MAX_ANTI_THRASH_COOLDOWN_MS = 60 * 60_000;
-
-export const SAFE_GUARD_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-const CONTROL_CHAR_RE = /[\0\r\n\u2028\u2029\p{Cc}\p{Cf}]/u;
-const PROTOCOL_RELATIVE_RE = /^\/\//;
-
-export const DEFAULT_SCHEDULER: LifecycleTimerScheduler = {
-  nowMs: () => Date.now(),
-  setTimeout: (callback, delayMs) => {
-    const handle = globalThis.setTimeout(callback, delayMs);
-    if (typeof handle === "object" && handle !== null && "unref" in handle) {
-      (handle as NodeJS.Timeout).unref?.();
-    }
-    return handle;
-  },
-  clearTimeout: (handle) => {
-    globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>);
-  },
-};
-
-export function validateBoundedInt(
-  raw: number | undefined,
-  defaultValue: number,
-  minValue: number,
-  maxValue: number,
-  name: string,
-): number {
-  const value = raw === undefined ? defaultValue : raw;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < minValue ||
-    value > maxValue
-  ) {
-    throw new RendererLifecycleError(
-      "invalid_lifecycle_config",
-      `${name} must be an integer between ${minValue} and ${maxValue}`,
-    );
-  }
-  return value;
-}
-
-export function sanitizeInternalRoute(raw: string | null | undefined): string | null {
-  if (raw === null || raw === undefined || typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (
-    trimmed.length === 0 ||
-    trimmed.length > 512 ||
-    !trimmed.startsWith("/") ||
-    PROTOCOL_RELATIVE_RE.test(trimmed) ||
-    trimmed.includes("\\") ||
-    CONTROL_CHAR_RE.test(trimmed)
-  ) {
-    return null;
-  }
-  return trimmed;
-}
-
-export function sanitizeSessionId(raw: string | null | undefined): string | null {
-  if (raw === null || raw === undefined || typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 128 || CONTROL_CHAR_RE.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
-}
-
-export function freezeWindowBounds(win: RendererWindowHandle): RendererStateSnapshot["bounds"] {
-  const maximized = win.isMaximized();
-  const rect = maximized ? win.getNormalBounds() : win.getBounds();
-  const zoomFactor = win.getZoomFactor?.();
-  return Object.freeze({
-    x: Number.isFinite(rect.x) ? Math.round(rect.x) : 0,
-    y: Number.isFinite(rect.y) ? Math.round(rect.y) : 0,
-    width: Number.isFinite(rect.width) ? Math.max(1, Math.round(rect.width)) : 1440,
-    height: Number.isFinite(rect.height) ? Math.max(1, Math.round(rect.height)) : 900,
-    maximized,
-    ...(typeof zoomFactor === "number" && Number.isFinite(zoomFactor) ? { zoomFactor } : {}),
-  });
-}
+export const DEFAULT_RETRY_BACKOFF_MS = 60_000;

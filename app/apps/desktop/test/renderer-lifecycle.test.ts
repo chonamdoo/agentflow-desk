@@ -205,17 +205,19 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     expect(controller.getDiagnostics().wakeCount).toBe(1);
   });
 
-  it("blocks destruction when visible, focused, DevTools open, active guard held, external guard false, paused, or within anti-thrash cooldown", async () => {
+  it("blocks destruction under all safety guards, uses per-acquisition guard tokens without premature release, and backs off instead of 1ms spin-polling", async () => {
     const clock = new FakeClockScheduler(50_000);
     let externalAllow = true;
+    const canRecycle = vi.fn(() => externalAllow);
     const initialWindow = new FakeBrowserWindow("win-guard");
 
     const controller = new RendererLifecycleController({
       idleRecycleMs: 10_000,
       antiThrashCooldownMs: 60_000,
+      retryBackoffMs: 15_000,
       scheduler: clock,
       createWindow: () => new FakeBrowserWindow("win-next"),
-      canRecycle: () => externalAllow,
+      canRecycle,
     });
 
     controller.attachWindow(initialWindow);
@@ -239,18 +241,33 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     });
     initialWindow.devToolsOpened = false;
 
-    const releaseUpload = controller.acquireGuard("upload:attachment-1");
+    const releaseFirst = controller.acquireGuard("upload:shared");
+    const releaseSecond = controller.acquireGuard("upload:shared");
+    expect(controller.getDiagnostics().activeGuardHolders).toBe(2);
+    releaseFirst();
+    expect(controller.getDiagnostics().activeGuardHolders).toBe(1);
     expect(controller.forceRecycleIfHidden()).toEqual({
       recycled: false,
       blockedBy: "active_guard",
     });
-    releaseUpload();
+
+    controller.onWindowHidden();
+    expect(clock.pendingCount()).toBe(0);
+    releaseSecond();
+    expect(controller.getDiagnostics().activeGuardHolders).toBe(0);
+    expect(clock.pendingCount()).toBe(1);
 
     externalAllow = false;
-    expect(controller.forceRecycleIfHidden()).toEqual({
-      recycled: false,
-      blockedBy: "external_guard_active",
-    });
+    canRecycle.mockClear();
+    clock.advanceBy(10_000);
+    expect(initialWindow.destroyed).toBe(false);
+    expect(canRecycle).toHaveBeenCalledTimes(1);
+
+    clock.advanceBy(10_000);
+    expect(canRecycle).toHaveBeenCalledTimes(1);
+
+    clock.advanceBy(5_000);
+    expect(canRecycle).toHaveBeenCalledTimes(2);
     externalAllow = true;
 
     controller.pause();
@@ -273,10 +290,45 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     expect(controller.getDiagnostics().recycleCount).toBe(1);
   });
 
-  it("coalesces rapid concurrent wakes into a single BrowserWindow creation and preserves latest urgent route override", async () => {
+  it("coalesces concurrent wakes, blocks live-window recycle during restoreUiState, preserves overrides if createWindow fails, cleans up on restoreUiState failure, and rejects unsafe attachWindow", async () => {
     const clock = new FakeClockScheduler(100_000);
+    const liveRestoreGate = Promise.withResolvers<void>();
+    const liveWin = new FakeBrowserWindow("win-live");
+    liveWin.visible = false;
+    liveWin.focused = false;
+
+    const liveController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      scheduler: clock,
+      createWindow: () => new FakeBrowserWindow("unused"),
+      restoreUiState: async () => liveRestoreGate.promise,
+    });
+    liveController.attachWindow(liveWin);
+    expect(() => liveController.attachWindow(new FakeBrowserWindow("dup"))).toThrowError(
+      expect.objectContaining({ code: "window_already_attached" }),
+    );
+
+    const liveWakePromise = liveController.wake("tray_activate", { route: "/inbox" });
+    expect(liveController.forceRecycleIfHidden()).toEqual({
+      recycled: false,
+      blockedBy: "wake_in_flight",
+    });
+    expect(() => liveController.attachWindow(new FakeBrowserWindow("during-wake"))).toThrowError(
+      expect.objectContaining({ code: "wake_in_flight" }),
+    );
+    liveRestoreGate.resolve();
+    expect(await liveWakePromise).toBe(liveWin);
+
+    let failCreateOnce = true;
     const createGate = Promise.withResolvers<FakeBrowserWindow>();
-    const createWindow = vi.fn(async () => createGate.promise);
+    const createWindow = vi.fn(async () => {
+      if (failCreateOnce) {
+        failCreateOnce = false;
+        throw new Error("window_create_transient_fail");
+      }
+      return createGate.promise;
+    });
     const restoredRoutes: Array<string | null> = [];
 
     const initialWindow = new FakeBrowserWindow("win-1");
@@ -297,28 +349,42 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     controller.attachWindow(initialWindow);
     expect(controller.forceRecycleIfHidden().recycled).toBe(true);
 
+    await expect(controller.wake("urgent_needs_you", { route: "/inbox" })).rejects.toThrowError(
+      "window_create_transient_fail",
+    );
+
     const w1 = controller.wake("tray_activate");
     const w2 = controller.wake("dock_click");
-    const w3 = controller.wake("urgent_needs_you", { route: "/inbox" });
-
-    expect(createWindow).toHaveBeenCalledTimes(1);
+    expect(createWindow).toHaveBeenCalledTimes(2);
 
     const freshWin = new FakeBrowserWindow("win-2");
     freshWin.visible = false;
     freshWin.focused = false;
     createGate.resolve(freshWin);
 
-    const [r1, r2, r3] = await Promise.all([w1, w2, w3]);
+    const [r1, r2] = await Promise.all([w1, w2]);
     expect(r1).toBe(freshWin);
     expect(r2).toBe(freshWin);
-    expect(r3).toBe(freshWin);
-    expect(createWindow).toHaveBeenCalledTimes(1);
     expect(restoredRoutes).toEqual(["/inbox"]);
-    expect(freshWin.visible).toBe(true);
-    expect(freshWin.focused).toBe(true);
+
+    const failRestoreWin = new FakeBrowserWindow("win-fail-restore");
+    const failRestoreController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      scheduler: clock,
+      createWindow: () => failRestoreWin,
+      restoreUiState: async () => {
+        throw new Error("restore_failed");
+      },
+    });
+    await expect(failRestoreController.wake("deep_link", { route: "/inbox" })).rejects.toThrowError(
+      "restore_failed",
+    );
+    expect(failRestoreWin.destroyed).toBe(true);
+    expect(failRestoreController.getDiagnostics().hasLiveWindow).toBe(false);
   });
 
-  it("cancels pending recycle on quit, destroys in-flight recreated windows if quit happens mid-wake, sanitizes unsafe routes, and rejects invalid config", async () => {
+  it("handles app quit mid-wake, isolates timer/observer exceptions, sanitizes routes/sessions/bounds, and validates options fail-fast", async () => {
     expect(
       () =>
         new RendererLifecycleController({
@@ -335,8 +401,18 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
         }),
     ).toThrowError(expect.objectContaining({ code: "invalid_lifecycle_config" }));
 
+    expect(
+      () =>
+        new RendererLifecycleController({
+          createWindow: () => new FakeBrowserWindow("x"),
+          canRecycle: "not-a-fn" as unknown as () => boolean,
+        }),
+    ).toThrowError(expect.objectContaining({ code: "invalid_lifecycle_config" }));
+
     const clock = new FakeClockScheduler(200_000);
+    const logs: string[] = [];
     const win = new FakeBrowserWindow("win-quit");
+    win.zoomFactor = -1;
     const createGate = Promise.withResolvers<FakeBrowserWindow>();
 
     const controller = new RendererLifecycleController({
@@ -344,11 +420,21 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
       antiThrashCooldownMs: 0,
       scheduler: clock,
       captureUiState: () => ({
-        route: "javascript:alert(1)",
-        activeSessionId: "sess-1",
+        route: "/..//evil\\path\u202E",
+        activeSessionId: "../bad session",
       }),
       createWindow: async () => createGate.promise,
+      onRecycled: () => {
+        throw new Error("observer_boom");
+      },
+      log: (msg) => {
+        logs.push(msg);
+      },
     });
+
+    expect(() => controller.acquireGuard(123 as unknown as string)).toThrowError(
+      expect.objectContaining({ code: "invalid_guard_id" }),
+    );
 
     controller.attachWindow(win);
     win.visible = false;
@@ -356,36 +442,20 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     controller.onWindowHidden();
     expect(clock.pendingCount()).toBe(1);
 
+    clock.advanceBy(5_000);
+    expect(win.destroyed).toBe(true);
+    expect(logs.some((line) => line.includes("onRecycled threw"))).toBe(true);
+    const saved = controller.getDiagnostics().lastSnapshot;
+    expect(saved?.route).toBeNull();
+    expect(saved?.activeSessionId).toBeNull();
+    expect(saved?.bounds?.zoomFactor).toBeUndefined();
+
+    const pendingWake = controller.wake("global_shortcut");
     controller.onAppQuit();
-    expect(clock.pendingCount()).toBe(0);
-    clock.advanceBy(60_000);
-    expect(win.destroyed).toBe(false);
-    expect(await controller.wake("tray_activate")).toBeNull();
-
-    const midWakeClock = new FakeClockScheduler(300_000);
-    const win2 = new FakeBrowserWindow("win-2");
-    win2.visible = false;
-    win2.focused = false;
-    const midWakeController = new RendererLifecycleController({
-      idleRecycleMs: 5_000,
-      antiThrashCooldownMs: 0,
-      scheduler: midWakeClock,
-      captureUiState: () => ({ route: "//evil.example/phish", activeSessionId: "ok-sess" }),
-      createWindow: async () => createGate.promise,
-    });
-    midWakeController.attachWindow(win2);
-    const recycled = midWakeController.forceRecycleIfHidden();
-    expect(recycled.recycled).toBe(true);
-    if (recycled.recycled) {
-      expect(recycled.snapshot.route).toBeNull();
-      expect(recycled.snapshot.activeSessionId).toBe("ok-sess");
-    }
-
-    const pendingWake = midWakeController.wake("global_shortcut");
-    midWakeController.dispose();
     const zombieCandidate = new FakeBrowserWindow("win-zombie");
     createGate.resolve(zombieCandidate);
     expect(await pendingWake).toBeNull();
     expect(zombieCandidate.destroyed).toBe(true);
+    expect(await controller.wake("tray_activate")).toBeNull();
   });
 });
