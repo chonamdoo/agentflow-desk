@@ -72,7 +72,7 @@ pub fn passed(run: &Run) -> Vec<String> {
         })
         .map(id)
         .collect();
-    out.sort();
+    af_core::sort::ord(&mut out);
     out.dedup();
     out
 }
@@ -108,7 +108,7 @@ pub fn closure_unchanged(
             .filter(|entry| !head_blobs.contains(entry))
             .map(|(p, _)| p.clone()),
     );
-    changed.sort();
+    af_core::sort::ord(&mut changed);
     changed.dedup();
     if changed.is_empty() {
         Ok(())

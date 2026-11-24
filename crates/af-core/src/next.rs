@@ -487,7 +487,7 @@ impl State {
                     id: entered.invocation.clone(),
                     path: entered.path.clone(),
                     entered: record.seq,
-                    inputs: entered.inputs.clone().into_iter().collect(),
+                    inputs: entered.inputs.clone(),
                     via: None,
                 };
                 match graph::instance_path(&entered.path) {
@@ -502,7 +502,7 @@ impl State {
                     id: edge.to_invocation.clone(),
                     path: edge.to_path.clone(),
                     entered: record.seq,
-                    inputs: edge.inputs.clone().into_iter().collect(),
+                    inputs: edge.inputs.clone(),
                     via: Some(edge.class),
                 };
                 match graph::instance_path(&edge.to_path) {
@@ -1046,7 +1046,7 @@ impl State {
     /// count at or past `max_revisions`, at most `max_revision_acks`.
     fn revision_acks_used(&self, limits: &Limits) -> u64 {
         let mut counts: Vec<u64> = self.revision_acks.iter().map(|(c, _)| *c).collect();
-        counts.sort_unstable();
+        crate::sort::ord(&mut counts);
         counts.dedup();
         let max = u64::from(limits.max_revisions);
         (counts.iter().filter(|c| **c >= max).count() as u64)
@@ -1384,7 +1384,7 @@ impl State {
                 let mut sections: Vec<(u64, &str)> =
                     vec![(e.prefix_bytes, "prefix"), (e.suffix_bytes, "suffix")];
                 sections.retain(|(b, _)| *b > 0);
-                sections.sort_by_key(|s| core::cmp::Reverse(s.0));
+                crate::sort::by_key(&mut sections, |s| core::cmp::Reverse(s.0));
                 return Step::Block(Blocked::RenderOverflow {
                     sections: sections.into_iter().map(|(_, s)| s.to_owned()).collect(),
                     est_tokens: e.est_tokens,
@@ -2313,7 +2313,7 @@ impl State {
         if !missing.is_empty() {
             return Step::Block(Blocked::DoneUnmet { missing });
         }
-        adopted.sort();
+        crate::sort::ord(&mut adopted);
         adopted.dedup();
         Step::Need(
             Decision::Done,
@@ -2412,7 +2412,7 @@ impl State {
         if !missing.is_empty() {
             return Step::Block(Blocked::DoneUnmet { missing });
         }
-        adopted.sort();
+        crate::sort::ord(&mut adopted);
         adopted.dedup();
         Step::Need(
             Decision::Done,
@@ -2880,7 +2880,7 @@ impl State {
             return None;
         };
         let mut tasks: Vec<String> = p.tasks.iter().map(|t| t.task_id.clone()).collect();
-        tasks.sort();
+        crate::sort::ord(&mut tasks);
         tasks.dedup();
         Some((seq, tasks))
     }
@@ -4109,7 +4109,7 @@ pub fn recorded_edge(record: &Record, from_path: &str) -> Option<EdgePlan> {
         collector: e.collector.clone(),
         round: e.round,
         revision: e.revision,
-        inputs: e.inputs.clone().into_iter().collect(),
+        inputs: e.inputs.clone(),
         task: record.task.clone(),
     })
 }

@@ -79,7 +79,9 @@ use Severity::{Info, Warning};
 
 /// The output body: sorted rows, the summary, the warning messages, rc.
 pub fn body(installed: bool, conformance: Vec<Value>, mut checks: Vec<Check>) -> (Value, u8) {
-    checks.sort_by(|a, b| (a.id, &a.subject, &a.message).cmp(&(b.id, &b.subject, &b.message)));
+    af_core::sort::by(&mut checks, &mut |a, b| {
+        (a.id, &a.subject, &a.message).cmp(&(b.id, &b.subject, &b.message))
+    });
     checks.dedup();
     let warnings: Vec<&str> = checks
         .iter()
@@ -360,7 +362,7 @@ fn names(value: &Value) -> Vec<String> {
 pub fn registered_hosts(record: &KitRecord) -> Vec<String> {
     let mut hosts = names(&record.value["hooks"]["hosts"]);
     hosts.extend(names(&record.value["host_registrations"]));
-    hosts.sort();
+    af_core::sort::ord(&mut hosts);
     hosts.dedup();
     hosts
 }
@@ -1094,17 +1096,14 @@ fn skill_checks(out: &mut Vec<Check>) -> Option<(String, serde_json::Map<String,
 fn placed_names(
     placements: &serde_json::Map<String, Value>,
 ) -> BTreeMap<String, Vec<(String, String)>> {
-    placements
-        .iter()
-        .filter_map(|(node, list)| {
-            let names: Vec<(String, String)> = list
-                .as_array()?
-                .iter()
-                .filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned())))
-                .collect();
-            (!names.is_empty()).then(|| (node.clone(), names))
-        })
-        .collect()
+    af_core::sort::btree_map(placements.iter().filter_map(|(node, list)| {
+        let names: Vec<(String, String)> = list
+            .as_array()?
+            .iter()
+            .filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned())))
+            .collect();
+        (!names.is_empty()).then(|| (node.clone(), names))
+    }))
 }
 
 fn run_pin_checks(
@@ -1135,16 +1134,13 @@ fn run_pin_checks(
         }
         if let Some((composition, placements)) = skills {
             let key = format!("{}@{}", bundle.graph.id, bundle.graph.version);
-            let pinned: serde_json::Map<String, Value> = bundle
-                .skills_placements
-                .iter()
-                .map(|(node, list)| {
+            let pinned: serde_json::Map<String, Value> =
+                af_core::sort::json_map(bundle.skills_placements.iter().map(|(node, list)| {
                     (
                         node.clone(),
                         Value::Array(list.iter().map(|(n, sha, _, _)| json!([n, sha])).collect()),
                     )
-                })
-                .collect();
+                }));
             if key == *composition && placed_names(&pinned) != placed_names(placements) {
                 out.push(check(
                     "skill.run_pin",
@@ -1181,7 +1177,7 @@ fn active_runs(layout: &Layout) -> Vec<(String, Vec<Record>)> {
             .filter_map(|v| Some((v.run, v.records?)))
             .filter(|(_, records)| !crate::runsel::ended(records))
             .collect();
-    runs.sort_by(|a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut runs, &mut |a, b| a.0.cmp(&b.0));
     runs
 }
 
@@ -1597,7 +1593,7 @@ fn collect_gate_openers(common: &Path, checks: &mut Vec<Check>) -> Vec<Value> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !n.starts_with('.'))
         .collect();
-    names.sort();
+    af_core::sort::ord(&mut names);
     let gates: Vec<_> = names
         .iter()
         .map(|run| runs_dir.join(run).join("commit.gate"))

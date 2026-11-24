@@ -1105,7 +1105,9 @@ fn filter_unregistered_populated_scopes(
             "populated": true,
         }));
     }
-    out.sort_by(|a, b| a["run"].as_str().cmp(&b["run"].as_str()));
+    af_core::sort::by(&mut out, &mut |a, b| {
+        a["run"].as_str().cmp(&b["run"].as_str())
+    });
     out
 }
 

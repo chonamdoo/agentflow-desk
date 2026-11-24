@@ -961,7 +961,9 @@ fn classify_gradle<'a>(dir: &'a Dir, walked: &Walked<'a>, roots: &mut BTreeMap<S
 /// The candidates and skipped entries of `tree` under the built-in rules.
 pub fn detect(tree: &Tree, max_depth: u32) -> Report {
     let mut dirs: Vec<&Dir> = tree.dirs.iter().collect();
-    dirs.sort_by(|a, b| (a.depth, &a.path).cmp(&(b.depth, &b.path)));
+    crate::sort::by(&mut dirs, &mut |a, b| {
+        (a.depth, &a.path).cmp(&(b.depth, &b.path))
+    });
 
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut walked: Walked = BTreeMap::new();
@@ -1046,9 +1048,12 @@ pub fn detect(tree: &Tree, max_depth: u32) -> Report {
         }
     }
     let root_key = |root: &str| (root != ".", root.as_bytes().to_vec());
-    candidates
-        .sort_by(|a, b| (root_key(&a.root), &a.profile).cmp(&(root_key(&b.root), &b.profile)));
-    skipped.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    crate::sort::by(&mut candidates, &mut |a, b| {
+        (root_key(&a.root), &a.profile).cmp(&(root_key(&b.root), &b.profile))
+    });
+    crate::sort::by(&mut skipped, &mut |a, b| {
+        a.path.as_bytes().cmp(b.path.as_bytes())
+    });
 
     Report {
         candidates,

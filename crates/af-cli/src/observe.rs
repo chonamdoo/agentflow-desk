@@ -145,11 +145,10 @@ pub fn head_drift(
     if taken.is_empty() {
         return Ok(None);
     }
-    let run: std::collections::BTreeSet<String> = ctl
-        .rev_list(leader, &format!("{base}..{branch}"))
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .collect();
+    let run: std::collections::BTreeSet<String> = af_core::sort::btree_set(
+        ctl.rev_list(leader, &format!("{base}..{branch}"))
+            .map_err(|e| e.to_string())?,
+    );
     Ok(taken
         .iter()
         .any(|c| run.contains(c))

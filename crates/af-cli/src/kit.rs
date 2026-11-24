@@ -531,7 +531,7 @@ pub fn unfinished_runs(common: &Path, leader: &Path) -> Result<Vec<String>, (Str
         Ok(None) => {}
         Err(e) => return Err((format!("cannot read control ledger: {e}"), 1)),
     }
-    unfinished.sort();
+    af_core::sort::ord(&mut unfinished);
     unfinished.dedup();
     Ok(unfinished)
 }

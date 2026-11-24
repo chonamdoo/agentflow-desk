@@ -23,7 +23,7 @@ use crate::record::{Actor, Envelope, Payload, SCHEMA, Seq, parse_payload};
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// One validated record.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Record {
     pub seq: Seq,
     pub ts: String,
@@ -33,6 +33,22 @@ pub struct Record {
     pub actor: Actor,
     pub payload: Payload,
     pub hash: String,
+}
+
+impl Clone for Record {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            seq: self.seq,
+            ts: self.ts.clone(),
+            kind: self.kind.clone(),
+            task: self.task.clone(),
+            attempt: self.attempt,
+            actor: self.actor.clone(),
+            payload: self.payload.clone(),
+            hash: self.hash.clone(),
+        }
+    }
 }
 
 /// The valid records of one run, in order.
@@ -70,6 +86,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Lowercase hex sha256.
+#[inline(never)]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha256_bytes(bytes))
 }
@@ -95,6 +112,7 @@ impl StreamHasher {
 
 /// Canonical JSON bytes of a value (keys sorted: `serde_json::Map` is
 /// ordered, compact output).
+#[inline(never)]
 pub fn canonical(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("a JSON value always serialises")
 }

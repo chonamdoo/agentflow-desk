@@ -359,7 +359,7 @@ impl World {
         let common = canonical(&common);
         let mut ids = names(&leader.join(".agent-flow").join("runs"));
         ids.extend(names(&common.join("agent-flow").join("runs")));
-        ids.sort();
+        af_core::sort::ord(&mut ids);
         ids.dedup();
         let runs = ids
             .iter()
@@ -372,7 +372,9 @@ impl World {
             bindings.extend(rep.bindings.iter().cloned());
             binding_reports.push((id.clone(), rep));
         }
-        bindings.sort_by(|a, b| (&a.run, a.seq).cmp(&(&b.run, b.seq)));
+        af_core::sort::by(&mut bindings, &mut |a, b| {
+            (&a.run, a.seq).cmp(&(&b.run, b.seq))
+        });
         let checkouts = repo::checkouts(&leader, &common);
         Ok(World {
             record,
@@ -506,7 +508,7 @@ impl World {
                 ..DiagSpec::default()
             };
         }
-        matching.sort_by(|a, b| {
+        af_core::sort::by(&mut matching, &mut |a, b| {
             (
                 std::cmp::Reverse(a.attempt),
                 std::cmp::Reverse(a.seq),

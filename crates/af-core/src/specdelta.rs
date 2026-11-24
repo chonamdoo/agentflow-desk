@@ -31,7 +31,8 @@ pub fn validate_confirmation_limits(
     latest: &[SpecItem],
     changes: &[SpecDeltaItem],
 ) -> Result<(), ConfirmationLimit> {
-    let mut ids: BTreeSet<&str> = latest.iter().map(|item| item.spec_id.as_str()).collect();
+    let mut ids: BTreeSet<&str> =
+        crate::sort::btree_set(latest.iter().map(|item| item.spec_id.as_str()));
     for change in changes {
         if change.kind == DeltaKind::Deleted {
             ids.remove(change.spec_id.as_str());
@@ -92,7 +93,7 @@ pub fn delta(latest: &[SpecItem], artifact: &[SpecItem]) -> Vec<SpecDeltaItem> {
             });
         }
     }
-    out.sort_by(|a, b| a.spec_id.cmp(&b.spec_id));
+    crate::sort::by(&mut out, &mut |a, b| a.spec_id.cmp(&b.spec_id));
     out
 }
 

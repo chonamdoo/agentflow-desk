@@ -724,7 +724,7 @@ pub fn list(leader: &Path, common: &Path) -> Vec<(String, Found)> {
             (run, found)
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut out, &mut |a, b| a.0.cmp(&b.0));
     out
 }
 

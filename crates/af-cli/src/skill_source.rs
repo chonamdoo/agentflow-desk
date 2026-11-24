@@ -1400,7 +1400,7 @@ fn plan_materialize(
         }
         let mut dirs = dirs;
         dirs.retain(|d| d != &rel);
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+        af_core::sort::by_depth_desc(&mut dirs);
         plan.prune.extend(dirs);
         plan.rows.push(json!({
             "name": name, "path": rel, "digest": rec["digest"], "files": tree.len(),
@@ -1423,7 +1423,7 @@ fn plan_materialize(
                 backup: true,
             });
         }
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+        af_core::sort::by_depth_desc(&mut dirs);
         plan.prune.extend(dirs);
         plan.rows
             .push(json!({"name": name, "path": rel, "digest": null, "status": "removed"}));
@@ -1468,7 +1468,7 @@ pub(crate) fn removal(
     leader: &Path,
     name: &str,
 ) -> Result<(Vec<Change>, Vec<String>), String> {
-    let remove: BTreeSet<String> = std::iter::once(name.to_owned()).collect();
+    let remove: BTreeSet<String> = af_core::sort::btree_set([name.to_owned()]);
     let plan = plan_materialize(root, leader, &BTreeMap::new(), &remove)?;
     Ok((plan.changes, plan.prune))
 }
@@ -1567,11 +1567,9 @@ impl<'a> Job<'a> {
                 team,
                 skills_local: decls.skills_local_bytes.clone(),
                 skills_staging: staged.clone(),
-                team_trees: self
-                    .trees
-                    .iter()
-                    .map(|(n, (t, _))| (n.clone(), t.clone()))
-                    .collect(),
+                team_trees: af_core::sort::btree_map(
+                    self.trees.iter().map(|(n, (t, _))| (n.clone(), t.clone())),
+                ),
                 stacks: None,
             };
             match start::declarations_with(&h.leader, &h.common, Some(&over)) {
@@ -1742,12 +1740,9 @@ impl<'a> Job<'a> {
         let mut fields = Map::new();
         fields.insert(
             "warnings".into(),
-            json!(
-                self.warnings
-                    .iter()
-                    .map(|w| w.code)
-                    .collect::<BTreeSet<_>>()
-            ),
+            json!(af_core::sort::btree_set(
+                self.warnings.iter().map(|w| w.code)
+            )),
         );
         fields.insert("fetched".into(), json!(self.fetched));
         let by = json!({"principal": self.r.principal.kind(), "channel": "cli", "run": null, "session_id": null});
@@ -2291,7 +2286,8 @@ fn sync(refresh: bool, dry_run: bool) -> Outcome {
         }
     };
     let all = sources(&decls);
-    let declared: BTreeSet<String> = pins(&decls).into_iter().map(|p| p.name).collect();
+    let declared: BTreeSet<String> =
+        af_core::sort::btree_set(pins(&decls).into_iter().map(|p| p.name));
     for pin in pins(&decls) {
         let Some(src) = all.iter().find(|s| s.id == pin.source) else {
             continue;
@@ -2508,7 +2504,8 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
         None => all_pins.clone(),
     };
     let srcs = sources(&decls);
-    let by_source: BTreeSet<String> = selected.iter().map(|p| p.source.clone()).collect();
+    let by_source: BTreeSet<String> =
+        af_core::sort::btree_set(selected.iter().map(|p| p.source.clone()));
     for id in by_source {
         let Some(src) = srcs.iter().find(|s| s.id == id) else {
             continue;
@@ -2676,7 +2673,7 @@ fn kit_names() -> Vec<String> {
             (!rest.contains('/')).then(|| rest.to_owned())
         })
         .collect();
-    out.sort();
+    af_core::sort::ord(&mut out);
     out
 }
 
@@ -2752,7 +2749,7 @@ fn search(term: Option<&str>, names: bool, nodes: bool, as_json: bool) -> Outcom
             .filter(|n| n.starts_with(prefix))
             .map(str::to_owned)
             .collect();
-        out.sort();
+        af_core::sort::ord(&mut out);
         out.dedup();
         return Ok((out.iter().map(|n| format!("{n}\n")).collect(), 0));
     }
@@ -2872,7 +2869,7 @@ fn pick() -> Outcome {
             .map(|(n, _, _)| n)
             .chain(kit_names())
             .collect();
-    names.sort();
+    af_core::sort::ord(&mut names);
     names.dedup();
     let attached: Vec<String> = set
         .nodes

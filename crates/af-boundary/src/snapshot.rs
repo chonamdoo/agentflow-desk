@@ -598,7 +598,7 @@ pub fn security_digest(common: &Path) -> String {
     ] {
         files.push(common.join(file));
     }
-    files.sort();
+    af_core::sort::ord(&mut files);
     let mut listing = String::new();
     for include in config_includes(&common.join("config"), 0) {
         listing.push_str(&format!(
@@ -955,7 +955,7 @@ pub fn compare(
     if let (Some(a), Some(b)) = (&bound.status, &now.status)
         && a != b
     {
-        let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        let keys: BTreeSet<&String> = af_core::sort::btree_set(a.keys().chain(b.keys()));
         let changed: Vec<String> = keys
             .into_iter()
             .filter(|k| a.get(*k) != b.get(*k))
@@ -970,7 +970,8 @@ pub fn compare(
         );
     }
     if bound.surface != now.surface {
-        let keys: BTreeSet<&String> = bound.surface.keys().chain(now.surface.keys()).collect();
+        let keys: BTreeSet<&String> =
+            af_core::sort::btree_set(bound.surface.keys().chain(now.surface.keys()));
         let changed: Vec<String> = keys
             .into_iter()
             .filter(|k| bound.surface.get(*k) != now.surface.get(*k))

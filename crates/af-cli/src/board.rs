@@ -415,7 +415,7 @@ fn inspect_run_scope_ro(
             return view;
         }
     };
-    leaves.sort_by(|a, b| a.name().cmp(b.name()));
+    af_core::sort::by(&mut leaves, &mut |a, b| a.name().cmp(b.name()));
     for leaf in leaves {
         let name = leaf.name().to_owned();
         let members = match leaf.members() {
@@ -1226,14 +1226,15 @@ pub fn pending_run_cleanups_ro_with_budget(
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return (out, false);
         }
-        n.sort();
+        af_core::sort::ord(&mut n);
         n
     };
     let views: BTreeMap<String, Vec<Record>> = if deadline.is_none() {
-        runsel::all_quiet(leader, common)
-            .into_iter()
-            .filter_map(|v| Some((v.run, v.records?)))
-            .collect()
+        af_core::sort::btree_map(
+            runsel::all_quiet(leader, common)
+                .into_iter()
+                .filter_map(|v| Some((v.run, v.records?))),
+        )
     } else {
         BTreeMap::new()
     };
@@ -1387,7 +1388,7 @@ fn build_prs_view(ctl: &ControlState) -> Vec<Value> {
             })
         })
         .collect();
-    prs.sort_by(|a, b| {
+    af_core::sort::by(&mut prs, &mut |a, b| {
         a["run"]
             .as_str()
             .unwrap_or("")
@@ -1529,10 +1530,11 @@ pub fn build_board_for_repo_with_self(
         return Err((format!("no such run: {target}"), 2));
     }
 
-    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
-        .into_iter()
-        .filter_map(|v| Some((v.run, v.records?)))
-        .collect();
+    let views_by_run: BTreeMap<String, Vec<Record>> = af_core::sort::btree_map(
+        runsel::all_quiet(leader, common)
+            .into_iter()
+            .filter_map(|v| Some((v.run, v.records?))),
+    );
 
     project_board_with_self(
         leader,
@@ -1541,7 +1543,7 @@ pub fn build_board_for_repo_with_self(
         &all_run_ids,
         &ctl_state,
         self_info,
-        |run_id| {
+        &|run_id| {
             let probe = probe_genesis_ro(common, run_id);
             let records = if probe == GenesisProbe::Present {
                 views_by_run.get(run_id).map(Vec::as_slice)
@@ -1570,10 +1572,12 @@ pub(crate) fn project_board<'a>(
         all_run_ids,
         ctl_state,
         &self_info,
-        records_for_run,
+        &records_for_run,
     )
     .expect("project_board_with_self")
 }
+
+type BoardRecordsFn<'a, 'b> = &'b dyn Fn(&str) -> (GenesisProbe, Option<&'a [Record]>);
 
 fn project_board_with_self<'a>(
     leader: &Path,
@@ -1582,7 +1586,7 @@ fn project_board_with_self<'a>(
     all_run_ids: &[String],
     ctl_state: &ControlState,
     self_info: &Value,
-    records_for_run: impl Fn(&str) -> (GenesisProbe, Option<&'a [Record]>),
+    records_for_run: BoardRecordsFn<'a, '_>,
 ) -> Result<Value, (String, u8)> {
     // Compute card states for ALL runs before applying `--run` filter to `runs[]` so `cards[]`
     // never drops or misclassifies sibling runs.
@@ -2179,10 +2183,11 @@ pub(crate) fn count_capacity_runs(
     exclude_run: Option<&str>,
 ) -> u64 {
     let all_run_ids = collect_all_run_ids(common).unwrap_or_default();
-    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
-        .into_iter()
-        .filter_map(|v| Some((v.run, v.records?)))
-        .collect();
+    let views_by_run: BTreeMap<String, Vec<Record>> = af_core::sort::btree_map(
+        runsel::all_quiet(leader, common)
+            .into_iter()
+            .filter_map(|v| Some((v.run, v.records?))),
+    );
     let mut counted = 0u64;
     for run_id in &all_run_ids {
         if exclude_run == Some(run_id.as_str()) {

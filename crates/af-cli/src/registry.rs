@@ -238,9 +238,8 @@ fn resolve_registrations_inner(
     recovery: bool,
 ) -> RegistrationResults {
     let mut replaced = BTreeSet::new();
-    let mut resolved: BTreeMap<_, _> = projects
-        .iter()
-        .map(|(id, project)| {
+    let mut resolved: BTreeMap<_, _> =
+        af_core::sort::btree_map(projects.iter().map(|(id, project)| {
             let registration = project.locate_registration(state_root, recovery);
             if let Ok(Some(registration)) = &registration {
                 replaced.extend(registration.replaces.iter().cloned());
@@ -249,8 +248,7 @@ fn resolve_registrations_inner(
                 id.clone(),
                 registration.map_err(|error| project.path_error(error)),
             )
-        })
-        .collect();
+        }));
     for id in replaced {
         if !matches!(
             resolved.get(&id),
@@ -260,10 +258,11 @@ fn resolve_registrations_inner(
             resolved.remove(&id);
         }
     }
-    resolved
-        .into_iter()
-        .map(|(id, result)| (id, result.map(|reg| reg.map(|reg| reg.common))))
-        .collect()
+    af_core::sort::btree_map(
+        resolved
+            .into_iter()
+            .map(|(id, result)| (id, result.map(|reg| reg.map(|reg| reg.common)))),
+    )
 }
 
 pub(crate) fn pin_registered(
@@ -2000,10 +1999,11 @@ fn registration_roots<'a>(
     state_root: &Path,
     pins: impl IntoIterator<Item = &'a ProjectJson>,
 ) -> BTreeSet<PathBuf> {
-    pins.into_iter()
-        .map(|pin| canonical_or_original(&pin.state_root))
-        .chain(std::iter::once(canonical_or_original(state_root)))
-        .collect()
+    af_core::sort::btree_set(
+        pins.into_iter()
+            .map(|pin| canonical_or_original(&pin.state_root))
+            .chain(std::iter::once(canonical_or_original(state_root))),
+    )
 }
 
 fn same_registration(left: &ProjectJson, right: &ProjectJson) -> bool {

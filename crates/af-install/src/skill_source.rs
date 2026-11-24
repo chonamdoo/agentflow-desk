@@ -207,7 +207,7 @@ pub fn skill_dirs(entries: &[Entry]) -> Vec<String> {
             }
         })
         .collect();
-    out.sort();
+    af_core::sort::ord(&mut out);
     out.dedup();
     out
 }
@@ -424,7 +424,7 @@ pub fn dir_entries(base: &Path, rel: &str) -> Result<Option<Vec<Entry>>, String>
                     .map_err(|_| format!("{rel}/{dir}: a name that is not UTF-8"))?,
             );
         }
-        names.sort();
+        af_core::sort::ord(&mut names);
         for name in names {
             let child = if dir.is_empty() {
                 name.clone()

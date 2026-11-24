@@ -69,7 +69,7 @@ pub fn base(
     for (key, value) in set {
         put(&mut out, key, value);
     }
-    out.sort();
+    af_core::sort::ord(&mut out);
     out
 }
 
@@ -77,7 +77,7 @@ pub fn base(
 pub fn put(env: &mut Vec<(String, String)>, key: &str, value: String) {
     env.retain(|(k, _)| k != key);
     env.push((key.to_owned(), value));
-    env.sort();
+    af_core::sort::ord(env);
 }
 
 #[cfg(test)]

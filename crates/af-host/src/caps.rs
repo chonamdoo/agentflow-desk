@@ -435,7 +435,7 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
         usage: d.usage,
         inject_render: d.inject,
         degraded_delta: d.delta,
-        provider_error_kinds: error_kinds(host).iter().copied().collect(),
+        provider_error_kinds: af_core::sort::btree_map(error_kinds(host).iter().copied()),
         response_start_events: response_start_events(host).to_vec(),
         limits: Limits {
             payload_bytes: MAX_PAYLOAD_BYTES,

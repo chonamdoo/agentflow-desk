@@ -81,7 +81,7 @@ fn abort_only_json() -> String {
 /// Every `blocked` reason (af-core's closed enum), sorted.
 fn blocked_reasons_json() -> String {
     let mut reasons = af_core::decision::BLOCKED_REASONS.to_vec();
-    reasons.sort_unstable();
+    af_core::sort::ord(&mut reasons);
     json_string_array(&reasons)
 }
 
@@ -105,7 +105,7 @@ pub fn dump_constants_json() -> String {
 /// Every `wait.on` value (af-core's closed enum), sorted (§35 r1).
 fn wait_states_json() -> String {
     let mut states = af_core::decision::WAIT_ON.to_vec();
-    states.sort_unstable();
+    af_core::sort::ord(&mut states);
     json_string_array(&states)
 }
 

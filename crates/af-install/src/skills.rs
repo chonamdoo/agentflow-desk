@@ -45,7 +45,7 @@ pub fn build(leader: &Path, kit_names: &[String]) -> Value {
             .filter_map(|e| e.file_name().to_str().map(str::to_owned))
             .filter(|n| !n.starts_with('.'))
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         for name in names {
             let rel = format!("{dir}/{name}");
             if tier == "kit" && !kit_names.contains(&name) {

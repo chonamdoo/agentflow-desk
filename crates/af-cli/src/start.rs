@@ -997,7 +997,7 @@ fn kit_compositions_from<'a>(
         }
     }
     for versions in out.values_mut() {
-        versions.sort_unstable();
+        af_core::sort::ord(versions);
     }
     out
 }
@@ -1160,7 +1160,7 @@ fn explicit_stack(value: &str) -> R<Chosen> {
 fn apply_staging(base: &[Chosen], entries: &[Value]) -> Vec<Chosen> {
     let mut out = base.to_vec();
     let mut sorted: Vec<&Value> = entries.iter().collect();
-    sorted.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    af_core::sort::by_key(&mut sorted, |e| e["seq"].as_u64().unwrap_or(0));
     for entry in sorted {
         let id = entry["id"].as_str().unwrap_or("").to_owned();
         match entry["op"].as_str() {
@@ -1331,7 +1331,7 @@ fn declared_selection(
         if out.is_empty() {
             return Err(no_stacks());
         }
-        ignored.sort();
+        af_core::sort::ord(&mut ignored);
         return Ok(Some(Selection {
             stacks: out,
             ignored,
@@ -1925,7 +1925,8 @@ pub(crate) fn build_tool_conflict(
                 found.push((tool, rel));
             }
         }
-        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
+        let tools: std::collections::BTreeSet<&str> =
+            af_core::sort::btree_set(found.iter().map(|(t, _)| *t));
         if tools.len() > 1 {
             return Err(refuse(
                 "build_tool_conflict",
@@ -2026,13 +2027,11 @@ fn models_table() -> (Vec<String>, BTreeMap<String, String>) {
                 .push(name.clone());
         }
     }
-    let aliases = families
-        .into_iter()
-        .filter_map(|(family, mut full)| {
-            full.sort();
+    let aliases =
+        af_core::sort::btree_map(families.into_iter().filter_map(|(family, mut full)| {
+            af_core::sort::ord(&mut full);
             full.pop().map(|latest| (family, latest))
-        })
-        .collect();
+        }));
     (names, aliases)
 }
 
@@ -2099,7 +2098,9 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
         };
         out.push(json!({"role": role, "model": full}));
     }
-    out.sort_by(|a, b| a["role"].as_str().cmp(&b["role"].as_str()));
+    af_core::sort::by(&mut out, &mut |a, b| {
+        a["role"].as_str().cmp(&b["role"].as_str())
+    });
     Ok(out)
 }
 
@@ -4211,11 +4212,12 @@ fn plan(
         return Err(r);
     }
     closure_declared(&loaded, &pinned)?;
-    let prompts: Map<String, Value> = loaded
-        .prompts
-        .iter()
-        .map(|(r, b)| (r.clone(), json!(af_core::ledger::sha256_hex(b))))
-        .collect();
+    let prompts: Map<String, Value> = af_core::sort::json_map(
+        loaded
+            .prompts
+            .iter()
+            .map(|(r, b)| (r.clone(), json!(af_core::ledger::sha256_hex(b)))),
+    );
 
     // The state root and the workspace path.
     let state = state_root()?;
@@ -6923,16 +6925,12 @@ fn write_journaled(
                 .collect()
         })
         .unwrap_or_default();
-    j.carried_digests = j
-        .carried
-        .iter()
-        .filter_map(|rel| {
-            af_install::fsutil::read_regular(&plan.ws_path.join(rel))
-                .ok()
-                .flatten()
-                .map(|b| (rel.clone(), af_core::ledger::sha256_hex(&b)))
-        })
-        .collect();
+    j.carried_digests = af_core::sort::btree_map(j.carried.iter().filter_map(|rel| {
+        af_install::fsutil::read_regular(&plan.ws_path.join(rel))
+            .ok()
+            .flatten()
+            .map(|b| (rel.clone(), af_core::ledger::sha256_hex(&b)))
+    }));
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     if fault("fail_after_carry") {
         return Err(injected("fail_after_carry"));

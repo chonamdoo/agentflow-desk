@@ -158,11 +158,8 @@ impl Git {
                 ));
             }
         }
-        let listed: std::collections::BTreeSet<&[u8]> = output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .collect();
+        let listed: std::collections::BTreeSet<&[u8]> =
+            af_core::sort::btree_set(output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()));
         Ok(quoted
             .iter()
             .map(|p| listed.contains(p.as_slice()))
@@ -220,7 +217,7 @@ fn scan(top: &Path, max_depth: u32, git: &Git) -> Result<Tree, String> {
                     .map_err(|e| format!("{}: {e}", entry.path().display()))?;
                 entries.push((entry.file_name().into_vec(), kind));
             }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            af_core::sort::by(&mut entries, &mut |a, b| a.0.cmp(&b.0));
             for (name, kind) in entries {
                 if name == RULES.nested_checkout.as_bytes() {
                     continue;

@@ -92,7 +92,7 @@ pub fn derive(name: &str, skill_md: &[u8], omp: bool) -> Result<Derived, String>
     if plain != body {
         stripped.push(SUBSTITUTION.to_owned());
     }
-    stripped.sort();
+    af_core::sort::ord(&mut stripped);
     let description = description
         .unwrap_or_else(|| format!("agent-flow skill {name} (explicit invocation only)"));
     let flag = if omp {

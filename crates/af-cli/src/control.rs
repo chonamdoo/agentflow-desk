@@ -850,6 +850,33 @@ fn write_control_atomic(
     before_rename: impl FnOnce() -> io::Result<()>,
     after_rename: impl FnOnce(bool),
 ) -> io::Result<()> {
+    let mut before = Some(before_rename);
+    let mut after = Some(after_rename);
+    write_control_atomic_inner(
+        dir_fd,
+        name,
+        bytes,
+        replace,
+        &mut || match before.take() {
+            Some(f) => f(),
+            None => Ok(()),
+        },
+        &mut |committed| {
+            if let Some(f) = after.take() {
+                f(committed);
+            }
+        },
+    )
+}
+
+fn write_control_atomic_inner(
+    dir_fd: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    replace: bool,
+    before_rename: &mut dyn FnMut() -> io::Result<()>,
+    after_rename: &mut dyn FnMut(bool),
+) -> io::Result<()> {
     let pid = std::process::id();
     let (tmp_name, tmp_fd) = loop {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -992,11 +1019,38 @@ pub fn append_under_lock(
 
 pub(crate) fn append_under_lock_observing_rename(
     common: &Path,
-    _lock: &TimedLock,
+    lock: &TimedLock,
     kind: &str,
     payload: Value,
     before_rename: impl FnOnce() -> io::Result<()>,
     after_rename: impl FnOnce(bool),
+) -> Result<ControlState, ControlError> {
+    let mut before = Some(before_rename);
+    let mut after = Some(after_rename);
+    append_under_lock_observing_rename_inner(
+        common,
+        lock,
+        kind,
+        payload,
+        &mut || match before.take() {
+            Some(f) => f(),
+            None => Ok(()),
+        },
+        &mut |committed| {
+            if let Some(f) = after.take() {
+                f(committed);
+            }
+        },
+    )
+}
+
+fn append_under_lock_observing_rename_inner(
+    common: &Path,
+    _lock: &TimedLock,
+    kind: &str,
+    payload: Value,
+    before_rename: &mut dyn FnMut() -> io::Result<()>,
+    after_rename: &mut dyn FnMut(bool),
 ) -> Result<ControlState, ControlError> {
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
@@ -1025,7 +1079,7 @@ pub(crate) fn append_under_lock_observing_rename(
     out.extend_from_slice(&rec_line);
 
     let parsed = parse_control_bytes(&out)?;
-    write_control_atomic(
+    write_control_atomic_inner(
         &dir_fd,
         CONTROL_LEDGER,
         &out,
@@ -4500,10 +4554,8 @@ fn discover_tombstoned_requests<'a>(
             .into_iter()
             .map(|why| (None, "start_scope".to_owned(), why)),
     );
-    let mut requests: BTreeMap<_, _> = scoped
-        .into_iter()
-        .map(|req| (req.request_id.as_str(), req))
-        .collect();
+    let mut requests: BTreeMap<_, _> =
+        af_core::sort::btree_map(scoped.into_iter().map(|req| (req.request_id.as_str(), req)));
     match fs::read_dir(crate::journal::dir(common)) {
         Ok(entries) => {
             for entry in entries {

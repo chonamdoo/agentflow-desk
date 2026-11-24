@@ -460,7 +460,7 @@ fn key_shapes(map: &Map<String, Value>) -> Vec<KeyShape> {
             }
         })
         .collect();
-    keys.sort_by(|a, b| {
+    af_core::sort::by(&mut keys, &mut |a, b| {
         (a.name.is_none(), a.name, a.kind, a.size).cmp(&(b.name.is_none(), b.name, b.kind, b.size))
     });
     keys

@@ -126,7 +126,7 @@ fn matches_worktree(ws: &str, path: &Path, selector: &str) -> bool {
 pub(crate) fn directory_ids(common: &Path) -> io::Result<Vec<String>> {
     let mut ids = Vec::new();
     visit_directory_ids(common, None, |id| ids.push(id.to_owned()))?;
-    ids.sort_unstable();
+    af_core::sort::ord(&mut ids);
     Ok(ids)
 }
 
@@ -277,7 +277,7 @@ pub fn by_checkout<'a>(runs: &'a [RunView], top: &Path) -> Option<&'a RunView> {
     if let Some(open) = on.iter().find(|r| !is_ended(r)) {
         return Some(open);
     }
-    on.sort_by(|a, b| a.run.cmp(&b.run));
+    af_core::sort::by(&mut on, &mut |a, b| a.run.cmp(&b.run));
     on.pop()
 }
 

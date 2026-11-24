@@ -147,7 +147,7 @@ pub fn green(
             .filter(|(p, _)| !closure_blobs.iter().any(|(q, _)| q == p))
             .map(|(p, _)| p.clone()),
     );
-    changed.sort();
+    af_core::sort::ord(&mut changed);
     changed.dedup();
     if !changed.is_empty() {
         return Err(Missing::ClosureChanged(changed));

@@ -25,6 +25,7 @@ pub mod recovery;
 pub mod render;
 pub mod replay;
 pub mod secret;
+pub mod sort;
 pub mod specdelta;
 pub mod stacks;
 pub mod taxonomy;

@@ -468,7 +468,7 @@ pub fn managed_projection_for(spec: &Spec, settings: &Value, binary: &Path) -> V
             }
         }
     }
-    out.sort_by_key(af_core::ledger::canonical);
+    af_core::sort::by_key(&mut out, af_core::ledger::canonical);
     out
 }
 
@@ -495,7 +495,7 @@ pub fn expected_projection_for(spec: &Spec, binary: &Path, enabled: bool) -> Vec
             }
         }
     }
-    out.sort_by_key(af_core::ledger::canonical);
+    af_core::sort::by_key(&mut out, af_core::ledger::canonical);
     out
 }
 

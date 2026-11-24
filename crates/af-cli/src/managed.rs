@@ -3595,7 +3595,7 @@ fn schedule(cx: &Context, provider: &str, scoped: bool) -> Outcome {
         )));
     }
     retry.extend(tasks.into_iter().take(room));
-    retry.sort_unstable();
+    af_core::sort::ord(&mut retry);
     let exe = std::env::current_exe().map_err(io_fail)?;
     let mut children = Vec::new();
     for task in &retry {

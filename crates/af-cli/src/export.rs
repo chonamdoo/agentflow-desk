@@ -1212,7 +1212,7 @@ fn write_out(path: &Path, bytes: &[u8]) -> Result<(), (String, u8)> {
 /// The kit record without any path (§32.x `--support`).
 fn strip_paths(value: &Value) -> Value {
     match value {
-        Value::Object(map) => Value::Object(
+        Value::Object(map) => Value::Object(af_core::sort::json_map(
             map.iter()
                 .filter(|(k, _)| {
                     !matches!(
@@ -1220,9 +1220,8 @@ fn strip_paths(value: &Value) -> Value {
                         "path" | "links" | "leader" | "common_dir" | "root"
                     )
                 })
-                .map(|(k, v)| (k.clone(), strip_paths(v)))
-                .collect(),
-        ),
+                .map(|(k, v)| (k.clone(), strip_paths(v))),
+        )),
         Value::Array(items) => Value::Array(items.iter().map(strip_paths).collect()),
         Value::String(s) if s.starts_with('/') => Value::Null,
         other => other.clone(),
@@ -1250,23 +1249,20 @@ fn kit_projection(record: &Map<String, Value>) -> Value {
         }
     }
     let pick = |v: Option<&Value>, keys: &[&str]| match v.and_then(Value::as_object) {
-        Some(map) => Value::Object(
-            keys.iter()
-                .map(|k| {
-                    (
-                        (*k).to_owned(),
-                        strip_paths(map.get(*k).unwrap_or(&Value::Null)),
-                    )
-                })
-                .collect(),
-        ),
+        Some(map) => Value::Object(af_core::sort::json_map(keys.iter().map(|k| {
+            (
+                (*k).to_owned(),
+                strip_paths(map.get(*k).unwrap_or(&Value::Null)),
+            )
+        }))),
         None => Value::Null,
     };
     if let Some(tools) = record.get("toolchain").and_then(Value::as_object) {
-        let tools: Map<String, Value> = tools
-            .iter()
-            .map(|(tool, v)| (tool.clone(), pick(Some(v), &["version", "sha256"])))
-            .collect();
+        let tools: Map<String, Value> = af_core::sort::json_map(
+            tools
+                .iter()
+                .map(|(tool, v)| (tool.clone(), pick(Some(v), &["version", "sha256"]))),
+        );
         out.insert("toolchain".into(), Value::Object(tools));
     }
     out.insert(
@@ -1616,7 +1612,7 @@ fn read_archive(path: &str) -> Result<Vec<u8>, (String, u8)> {
 pub(crate) fn replay_export(path: &str) -> Outcome {
     let bytes = read_archive(path)?;
     let bad = |why: String| (format!("--export {path}: {why}"), 2);
-    let members: BTreeMap<String, Vec<u8>> = untar(&bytes).map_err(bad)?.into_iter().collect();
+    let members: BTreeMap<String, Vec<u8>> = af_core::sort::btree_map(untar(&bytes).map_err(bad)?);
     let manifest: Value = members
         .get(MANIFEST)
         .and_then(|m| serde_json::from_slice(m).ok())

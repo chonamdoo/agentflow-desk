@@ -1143,7 +1143,7 @@ fn line_seq(line: &[u8]) -> u64 {
 fn build_rotated_stream(
     lines: &[Vec<u8>],
     spec: &RotateSpec<'_>,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
 ) -> Option<(Vec<u8>, u64, u64, u64, usize)> {
     let mut head: Vec<Vec<u8>> = Vec::new();
     let mut existing_gap: Option<(u64, u64, u64)> = None;
@@ -1228,7 +1228,7 @@ fn rotate_unassociated_bytes(
     stream: &str,
     prior_gap_unknown: bool,
     ts: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
 ) -> Option<(Vec<u8>, u64, u64, u64, usize)> {
     let mut non_gap: Vec<&Vec<u8>> = Vec::new();
     let mut min_seq: Option<u64> = None;
@@ -1334,7 +1334,7 @@ fn recover_entry_meta_and_gap(
     io_ctx: &BatchIo<'_>,
     scan: &mut WriteStreamState,
     meta: &mut Meta,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
     outcome: &mut WriteOutcome,
 ) -> Option<StreamMeta> {
     if let Some(hit) = meta.streams.get(ctx.stream).cloned() {
@@ -1418,21 +1418,21 @@ fn recover_entry_meta_and_gap(
     }
 }
 
-struct RotateEvent<'a, F: Fn() -> String> {
+struct RotateEvent<'a> {
     meta: &'a mut Meta,
     rollback_meta: Meta,
     entry: &'a mut StreamMeta,
     scan: &'a mut WriteStreamState,
     line: &'a [u8],
     assigned: u64,
-    corr_fn: &'a F,
+    corr_fn: &'a dyn Fn() -> String,
     outcome: &'a mut WriteOutcome,
 }
 
-fn commit_rotated_event<F: Fn() -> String>(
+fn commit_rotated_event(
     ctx: &WriteBatchCtx<'_>,
     io_ctx: &BatchIo<'_>,
-    ev: RotateEvent<'_, F>,
+    ev: RotateEvent<'_>,
 ) -> bool {
     let existing_lines = match ev.scan.valid_lines.take() {
         Some(v) => v,
@@ -1533,7 +1533,7 @@ fn commit_rotated_event<F: Fn() -> String>(
 pub fn write_hook_or_cli_batch(
     ctx: &WriteBatchCtx<'_>,
     events: &mut [Value],
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
 ) -> WriteOutcome {
     let mut outcome = WriteOutcome::default();
     if diag_disabled() || events.is_empty() {
@@ -1788,7 +1788,7 @@ fn collect_all_streams(diag_dir: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut out, &mut |a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -1942,7 +1942,7 @@ fn evict_expired_unassociated(
     meta: &mut Meta,
     now_secs: i64,
     ts_now: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
     deadline: Instant,
 ) {
     let mut kept = Vec::new();
@@ -2022,7 +2022,7 @@ fn evict_stage1_retention(
     meta: &mut Meta,
     now_secs: i64,
     ts_now: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
     deadline: Instant,
 ) {
     for st in load_evict_states(diag_dir, common) {
@@ -2046,7 +2046,7 @@ fn evict_stage2_ended_runs(diag_dir: &Path, common: &Path, meta: &mut Meta, dead
         .into_iter()
         .filter(|s| s.ended)
         .collect();
-    ended.sort_by_key(|s| s.last_ts);
+    af_core::sort::by_key(&mut ended, |s| s.last_ts);
     for st in ended {
         if check_budget(deadline).is_err() || !global_over_budget(diag_dir, meta).0 {
             break;
@@ -2059,7 +2059,7 @@ fn evict_stage3_unassociated(
     diag_dir: &Path,
     meta: &mut Meta,
     ts_now: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
     deadline: Instant,
 ) {
     let u_path = diag_dir.join("unassociated.jsonl");
@@ -2087,17 +2087,17 @@ fn evict_stage3_unassociated(
     }
 }
 
-struct ShrinkRunOpts<'a, F: Fn() -> String> {
+struct ShrinkRunOpts<'a> {
     diag_dir: &'a Path,
     st: &'a EvictStreamState,
     q: u64,
     b_run: u64,
     ts_now: &'a str,
-    corr_fn: &'a F,
+    corr_fn: &'a dyn Fn() -> String,
     deadline: Instant,
 }
 
-fn shrink_unfinished_run<F: Fn() -> String>(opts: &ShrinkRunOpts<'_, F>, meta: &mut Meta) {
+fn shrink_unfinished_run(opts: &ShrinkRunOpts<'_>, meta: &mut Meta) {
     if opts.q < 3 {
         delete_unfinished_stream(opts.diag_dir, &opts.st.name, &opts.st.scan, meta);
         return;
@@ -2168,12 +2168,12 @@ fn evict_stage4_unfinished_runs(
     common: &Path,
     meta: &mut Meta,
     ts_now: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
     deadline: Instant,
 ) {
     let mut states = load_evict_states(diag_dir, common);
     states.retain(|s| s.name != UNASSOCIATED_STREAM && !s.ended);
-    states.sort_by_key(|s| s.last_ts);
+    af_core::sort::by_key(&mut states, |s| s.last_ts);
     let u_scan = scan_stream_file(&diag_dir.join("unassociated.jsonl"));
     let e_unassoc = u_scan.lines.len() as u64;
     let b_unassoc = u_scan.bytes;
@@ -2216,7 +2216,7 @@ fn evict_stage4_unfinished_runs(
         if rem.is_empty() {
             break;
         }
-        rem.sort_by_key(|s| s.last_ts);
+        af_core::sort::by_key(&mut rem, |s| s.last_ts);
         let mut progressed = false;
         for candidate in &rem {
             let removed = if candidate.name == UNASSOCIATED_STREAM {
@@ -2239,7 +2239,7 @@ pub fn evict_global_on_write_exit(
     common: &Path,
     now_secs: i64,
     ts_now: &str,
-    corr_fn: &impl Fn() -> String,
+    corr_fn: &dyn Fn() -> String,
 ) {
     if diag_disabled() {
         return;
