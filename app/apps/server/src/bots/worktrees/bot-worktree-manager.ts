@@ -25,6 +25,7 @@ export interface InspectionWorktreeRunnerPort {
     botId: string;
     mirrorRepoPath: string;
     checkoutPath: string;
+    expectedBaseCommitSha: string;
   }): Promise<{ removed: boolean; inspection: DirtyInspectionResult }>;
   previewMergeConflicts(params: {
     mirrorRepoPath: string;
@@ -158,11 +159,11 @@ export class BotWorktreeManager {
           "Runner returned checkout or mirror path inside source coding repository",
         );
       }
-      return this.store.transitionWorktreeStatus(allocated.worktreeId, "ACTIVE");
+      return this.store.transitionWorktreeStatus(allocated.worktreeId, ["PREPARING"], "ACTIVE");
     } catch (err) {
-      try {
-        this.store.transitionWorktreeStatus(allocated.worktreeId, "FAILED");
-      } catch {}
+      if (this.store.getWorktree(allocated.worktreeId)?.status === "PREPARING") {
+        this.store.transitionWorktreeStatus(allocated.worktreeId, ["PREPARING"], "FAILED");
+      }
       throw err;
     }
   }
@@ -204,15 +205,28 @@ export class BotWorktreeManager {
       );
     }
 
-    this.store.transitionWorktreeStatus(worktreeId, "RELEASING");
-    const outcome = await this.runner.removeLockedCheckout({
-      deskHome: this.deskHome,
-      botId: record.botId,
-      mirrorRepoPath: record.mirrorRepoPath,
-      checkoutPath: record.canonicalPath,
-    });
+    this.store.transitionWorktreeStatus(
+      worktreeId,
+      ["ACTIVE", "RESTORE_QUARANTINE", "FAILED"],
+      "RELEASING",
+    );
+
+    let outcome: { removed: boolean; inspection: DirtyInspectionResult };
+    try {
+      outcome = await this.runner.removeLockedCheckout({
+        deskHome: this.deskHome,
+        botId: record.botId,
+        mirrorRepoPath: record.mirrorRepoPath,
+        checkoutPath: record.canonicalPath,
+        expectedBaseCommitSha: record.commitSha,
+      });
+    } catch (err) {
+      this.store.transitionWorktreeStatus(worktreeId, ["RELEASING"], "RESTORE_QUARANTINE");
+      throw err;
+    }
+
     if (!outcome.removed || !outcome.inspection.safeToRemove) {
-      this.store.transitionWorktreeStatus(worktreeId, "RESTORE_QUARANTINE");
+      this.store.transitionWorktreeStatus(worktreeId, ["RELEASING"], "RESTORE_QUARANTINE");
       return {
         retired: false,
         inspection: outcome.inspection,

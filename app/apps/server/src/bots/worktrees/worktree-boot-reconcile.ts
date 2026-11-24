@@ -12,6 +12,7 @@ export interface BootReconcileAction {
     | "retired_missing_path"
     | "quarantined_dirty"
     | "quarantined_foreign_path"
+    | "quarantined_error"
     | "kept_quarantined";
   reason: string;
   inspection?: DirtyInspectionResult;
@@ -65,7 +66,7 @@ export async function reconcileWorktreesOnBoot(params: {
     }
 
     if (!isStrictlyInsideBotCheckoutsRoot(params.deskHome, row.botId, row.canonicalPath)) {
-      params.store.transitionWorktreeStatus(row.worktreeId, "RESTORE_QUARANTINE");
+      params.store.transitionWorktreeStatus(row.worktreeId, [row.status], "RESTORE_QUARANTINE");
       quarantinedCount += 1;
       actions.push({
         worktreeId: row.worktreeId,
@@ -91,35 +92,47 @@ export async function reconcileWorktreesOnBoot(params: {
       continue;
     }
 
-    const removal = await params.runner.removeLockedCheckout({
-      deskHome: params.deskHome,
-      botId: row.botId,
-      mirrorRepoPath: row.mirrorRepoPath,
-      checkoutPath: row.canonicalPath,
-    });
-
-    if (removal.removed && removal.inspection.safeToRemove) {
-      params.store.retireWorktree(
-        row.worktreeId,
-        `boot_reconcile_clean_${row.status.toLowerCase()}`,
-      );
-      retiredCount += 1;
-      actions.push({
-        worktreeId: row.worktreeId,
-        previousStatus: row.status,
-        outcome: "retired_clean",
-        reason: "Interrupted checkout verified clean, removed, and tombstoned",
-        inspection: removal.inspection,
+    try {
+      const removal = await params.runner.removeLockedCheckout({
+        deskHome: params.deskHome,
+        botId: row.botId,
+        mirrorRepoPath: row.mirrorRepoPath,
+        checkoutPath: row.canonicalPath,
+        expectedBaseCommitSha: row.commitSha,
       });
-    } else {
-      params.store.transitionWorktreeStatus(row.worktreeId, "RESTORE_QUARANTINE");
+
+      if (removal.removed && removal.inspection.safeToRemove) {
+        params.store.retireWorktree(
+          row.worktreeId,
+          `boot_reconcile_clean_${row.status.toLowerCase()}`,
+        );
+        retiredCount += 1;
+        actions.push({
+          worktreeId: row.worktreeId,
+          previousStatus: row.status,
+          outcome: "retired_clean",
+          reason: "Interrupted checkout verified clean, removed, and tombstoned",
+          inspection: removal.inspection,
+        });
+      } else {
+        params.store.transitionWorktreeStatus(row.worktreeId, [row.status], "RESTORE_QUARANTINE");
+        quarantinedCount += 1;
+        actions.push({
+          worktreeId: row.worktreeId,
+          previousStatus: row.status,
+          outcome: "quarantined_dirty",
+          reason: `Preserved dirty/mutated checkout (${removal.inspection.reason})`,
+          inspection: removal.inspection,
+        });
+      }
+    } catch (err) {
+      params.store.transitionWorktreeStatus(row.worktreeId, [row.status], "RESTORE_QUARANTINE");
       quarantinedCount += 1;
       actions.push({
         worktreeId: row.worktreeId,
         previousStatus: row.status,
-        outcome: "quarantined_dirty",
-        reason: `Preserved dirty/mutated checkout (${removal.inspection.reason})`,
-        inspection: removal.inspection,
+        outcome: "quarantined_error",
+        reason: `Runner inspection failed: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }

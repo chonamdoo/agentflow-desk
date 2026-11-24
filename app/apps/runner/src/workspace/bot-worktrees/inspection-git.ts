@@ -5,8 +5,10 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   type DirtyInspectionResult,
+  GitCommitShaSchema,
   type InspectionGitCommand,
   InspectionGitCommandSchema,
+  SafeIdentifierSchema,
 } from "../../../../../packages/contracts/src/p45-worktrees";
 
 const execFileAsync = promisify(execFile);
@@ -62,6 +64,7 @@ export function buildHardenedGitEnv(): NodeJS.ProcessEnv {
   return {
     PATH: safePath,
     HOME: "/nonexistent",
+    GIT_OPTIONAL_LOCKS: "0",
     GIT_TERMINAL_PROMPT: "0",
     GIT_NO_LAZY_FETCH: "1",
     GIT_CONFIG_NOSYSTEM: "1",
@@ -106,11 +109,13 @@ function isSameOrDescendant(parentDir: string, candidatePath: string): boolean {
 }
 
 export function deskInspectionReposRoot(deskHome: string, botId: string): string {
-  return join(canonicalizeIfExists(deskHome), "bots", botId, "inspection-repos");
+  const safeBotId = SafeIdentifierSchema.parse(botId);
+  return join(canonicalizeIfExists(deskHome), "bots", safeBotId, "inspection-repos");
 }
 
 export function deskInspectionCheckoutsRoot(deskHome: string, botId: string): string {
-  return join(canonicalizeIfExists(deskHome), "bots", botId, "inspection-checkouts");
+  const safeBotId = SafeIdentifierSchema.parse(botId);
+  return join(canonicalizeIfExists(deskHome), "bots", safeBotId, "inspection-checkouts");
 }
 
 export function assertInsideDeskPrivateRoot(
@@ -119,10 +124,11 @@ export function assertInsideDeskPrivateRoot(
   kind: "repos" | "checkouts",
   candidatePath: string,
 ): string {
+  const safeBotId = SafeIdentifierSchema.parse(botId);
   const root =
     kind === "repos"
-      ? deskInspectionReposRoot(deskHome, botId)
-      : deskInspectionCheckoutsRoot(deskHome, botId);
+      ? deskInspectionReposRoot(deskHome, safeBotId)
+      : deskInspectionCheckoutsRoot(deskHome, safeBotId);
   if (!isAbsolute(candidatePath) || !isStrictDescendant(root, candidatePath)) {
     throw new InspectionGitError(
       "E_OUTSIDE_DESK_PRIVATE_ROOT",
@@ -260,12 +266,53 @@ export async function checkGitVersion(): Promise<{
   return parseGitVersion(stdout);
 }
 
+export function verifyWorktreeGitdirInsideMirror(
+  worktreePath: string,
+  mirrorRepoPath: string,
+): { ok: true; worktreeGitDir: string; mirrorConfigPath: string } | { ok: false; reason: string } {
+  const absWt = canonicalizeIfExists(worktreePath);
+  const absMirror = canonicalizeIfExists(mirrorRepoPath);
+  const dotGitPath = join(absWt, ".git");
+  if (!existsSync(dotGitPath)) {
+    return { ok: false, reason: "Missing .git pointer file in inspection checkout" };
+  }
+  const st = lstatSync(dotGitPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { ok: false, reason: "Inspection checkout .git must be a regular pointer file" };
+  }
+  const content = readFileSync(dotGitPath, "utf8").trim();
+  const match = /^gitdir:\s*(.+)$/.exec(content);
+  if (!match?.[1]) {
+    return { ok: false, reason: "Malformed .git gitdir pointer file" };
+  }
+  const rawGitDir = resolve(absWt, match[1].trim());
+  if (!existsSync(rawGitDir)) {
+    return { ok: false, reason: "Resolved gitdir target does not exist" };
+  }
+  const worktreeGitDir = realpathSync.native(rawGitDir);
+  const expectedWorktreesDir = join(absMirror, "worktrees");
+  if (!isStrictDescendant(expectedWorktreesDir, worktreeGitDir)) {
+    return {
+      ok: false,
+      reason: `Untrusted gitdir "${worktreeGitDir}" points outside mirror worktrees "${expectedWorktreesDir}"`,
+    };
+  }
+  const mirrorConfigPath = join(absMirror, "config");
+  if (!existsSync(mirrorConfigPath)) {
+    return { ok: false, reason: "Mirror config file missing" };
+  }
+  return { ok: true, worktreeGitDir, mirrorConfigPath };
+}
+
 export function resolveGitConfigPath(repoOrWorktreeDir: string): string | null {
   const absDir = canonicalizeIfExists(repoOrWorktreeDir);
   const directConfig = join(absDir, "config");
   const dotGit = join(absDir, ".git");
   if (existsSync(dotGit)) {
     const st = lstatSync(dotGit);
+    if (st.isSymbolicLink()) {
+      return null;
+    }
     if (st.isDirectory()) {
       const cfg = join(dotGit, "config");
       return existsSync(cfg) ? cfg : null;
@@ -292,17 +339,33 @@ export function resolveGitConfigPath(repoOrWorktreeDir: string): string | null {
   return existsSync(directConfig) ? directConfig : null;
 }
 
+export function hashGitConfigFiles(paths: readonly string[]): string | null {
+  const hash = createHash("sha256");
+  let hashedCount = 0;
+  for (const cfgPath of paths) {
+    if (!existsSync(cfgPath)) {
+      continue;
+    }
+    try {
+      const bytes = readFileSync(cfgPath);
+      hash.update(cfgPath);
+      hash.update("\0");
+      hash.update(bytes);
+      hash.update("\0");
+      hashedCount += 1;
+    } catch {
+      return null;
+    }
+  }
+  return hashedCount > 0 ? hash.digest("hex") : null;
+}
+
 export function hashGitConfigFile(repoOrWorktreeDir: string): string | null {
   const cfgPath = resolveGitConfigPath(repoOrWorktreeDir);
   if (!cfgPath) {
     return null;
   }
-  try {
-    const bytes = readFileSync(cfgPath);
-    return createHash("sha256").update(bytes).digest("hex");
-  } catch {
-    return null;
-  }
+  return hashGitConfigFiles([cfgPath]);
 }
 
 export interface RunInspectionGitOptions {
@@ -316,6 +379,7 @@ export async function runInspectionGitCommand(
   rawCmd: InspectionGitCommand,
   options: RunInspectionGitOptions,
 ): Promise<GitCommandExecutionResult> {
+  const safeBotId = SafeIdentifierSchema.parse(options.botId);
   const parsed = InspectionGitCommandSchema.safeParse(rawCmd);
   if (!parsed.success) {
     throw new InspectionGitError(
@@ -326,7 +390,7 @@ export async function runInspectionGitCommand(
   const cmd = parsed.data;
   const safeMirrorDir = assertInsideDeskPrivateRoot(
     options.deskHome,
-    options.botId,
+    safeBotId,
     "repos",
     mirrorRepoDir,
   );
@@ -364,7 +428,7 @@ export async function runInspectionGitCommand(
     case "worktree_add_locked_detached": {
       const safeWt = assertInsideDeskPrivateRoot(
         options.deskHome,
-        options.botId,
+        safeBotId,
         "checkouts",
         cmd.worktreePath,
       );
@@ -386,7 +450,7 @@ export async function runInspectionGitCommand(
     case "worktree_unlock_remove": {
       const safeWt = assertInsideDeskPrivateRoot(
         options.deskHome,
-        options.botId,
+        safeBotId,
         "checkouts",
         cmd.worktreePath,
       );
@@ -405,15 +469,27 @@ export async function runInspectionGitCommand(
     case "worktree_prune_expire_now":
       return execHardenedGit(["-C", safeMirrorDir, "worktree", "prune", "--expire=now"]);
 
-    case "status_porcelain":
-      return execHardenedGit([
-        "-C",
+    case "status_porcelain": {
+      const safeWt = assertInsideDeskPrivateRoot(
+        options.deskHome,
+        safeBotId,
+        "checkouts",
         cmd.worktreePath,
+      );
+      assertNotCodingCommonRepo(safeWt, options.forbiddenCodingRepoRoots);
+      const verified = verifyWorktreeGitdirInsideMirror(safeWt, safeMirrorDir);
+      if (!verified.ok) {
+        throw new InspectionGitError("E_GIT_EXEC_FAILED", verified.reason);
+      }
+      return execHardenedGit([
+        `--git-dir=${verified.worktreeGitDir}`,
+        `--work-tree=${safeWt}`,
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
         "--ignore-submodules=dirty",
       ]);
+    }
 
     case "merge_tree_preview":
       return execHardenedGit(
@@ -429,11 +505,29 @@ export async function runInspectionGitCommand(
         { allowNonZeroExit: true },
       );
 
-    case "rev_list_ahead_count":
+    case "rev_list_ahead_count": {
+      const safeWt = assertInsideDeskPrivateRoot(
+        options.deskHome,
+        safeBotId,
+        "checkouts",
+        cmd.worktreePath,
+      );
+      assertNotCodingCommonRepo(safeWt, options.forbiddenCodingRepoRoots);
+      const verified = verifyWorktreeGitdirInsideMirror(safeWt, safeMirrorDir);
+      if (!verified.ok) {
+        throw new InspectionGitError("E_GIT_EXEC_FAILED", verified.reason);
+      }
       return execHardenedGit(
-        ["-C", cmd.worktreePath, "rev-list", "--count", `${cmd.upstreamRef}..HEAD`],
+        [
+          `--git-dir=${verified.worktreeGitDir}`,
+          `--work-tree=${safeWt}`,
+          "rev-list",
+          "--count",
+          `${cmd.upstreamRef}..HEAD`,
+        ],
         { allowNonZeroExit: true },
       );
+    }
 
     case "diff_unified":
       return execHardenedGit([
@@ -443,8 +537,7 @@ export async function runInspectionGitCommand(
         "--unified=3",
         "--no-ext-diff",
         "--no-textconv",
-        cmd.baseCommitSha,
-        cmd.headCommitSha,
+        `${cmd.baseCommitSha}...${cmd.headCommitSha}`,
       ]);
 
     case "branch_cleanup_squash_safe": {
@@ -484,10 +577,12 @@ export function registerMidScanTestHook(
 export async function inspectDirtyState(
   worktreePath: string,
   options: {
+    mirrorRepoPath: string;
+    expectedBaseCommitSha?: string;
     gitVersionOverride?: string;
     upstreamRef?: string;
     testHookCarrier?: { [MID_SCAN_TEST_HOOK]?: object };
-  } = {},
+  },
 ): Promise<DirtyInspectionResult> {
   const versionInfo =
     options.gitVersionOverride !== undefined && process.env.VITEST === "true"
@@ -508,7 +603,26 @@ export async function inspectDirtyState(
     };
   }
 
-  const configSha256Before = hashGitConfigFile(worktreePath);
+  const verifiedGitdir = verifyWorktreeGitdirInsideMirror(worktreePath, options.mirrorRepoPath);
+  if (!verifiedGitdir.ok) {
+    return {
+      safeToRemove: false,
+      reason: "gitdir_tampered",
+      untrackedFiles: [],
+      modifiedFiles: [],
+      unpushedCommitCount: 0,
+      submoduleDirty: false,
+      configSha256Before: null,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const configPaths = [
+    verifiedGitdir.mirrorConfigPath,
+    join(verifiedGitdir.worktreeGitDir, "config"),
+  ];
+  const configSha256Before = hashGitConfigFiles(configPaths);
   if (!configSha256Before) {
     return {
       safeToRemove: false,
@@ -523,18 +637,21 @@ export async function inspectDirtyState(
     };
   }
 
+  const gitPrefix = [
+    `--git-dir=${verifiedGitdir.worktreeGitDir}`,
+    `--work-tree=${canonicalizeIfExists(worktreePath)}`,
+  ];
+
   const statusRes = await execHardenedGit([
-    "-C",
-    worktreePath,
+    ...gitPrefix,
     "status",
     "--porcelain=v1",
     "--untracked-files=all",
     "--ignore-submodules=dirty",
   ]);
-  const subStatusRes = await execHardenedGit(
-    ["-C", worktreePath, "submodule", "status", "--recursive"],
-    { allowNonZeroExit: true },
-  );
+  const subStatusRes = await execHardenedGit([...gitPrefix, "submodule", "status", "--recursive"], {
+    allowNonZeroExit: true,
+  });
 
   const untrackedFiles: string[] = [];
   const modifiedFiles: string[] = [];
@@ -558,15 +675,42 @@ export async function inspectDirtyState(
       .some((line) => line.startsWith("+") || line.startsWith("-") || line.startsWith("U"));
 
   let unpushedCommitCount = 0;
-  const upstreamRef = options.upstreamRef ?? "@{upstream}";
-  const aheadRes = await execHardenedGit(
-    ["-C", worktreePath, "rev-list", "--count", `${upstreamRef}..HEAD`],
-    { allowNonZeroExit: true },
-  );
-  if (aheadRes.exitCode === 0) {
-    const parsedCount = Number.parseInt(aheadRes.stdout.trim(), 10);
-    if (Number.isInteger(parsedCount) && parsedCount > 0) {
-      unpushedCommitCount = parsedCount;
+  let commitHistoryDiverged = false;
+  if (options.expectedBaseCommitSha) {
+    const safeBase = GitCommitShaSchema.parse(options.expectedBaseCommitSha);
+    const headRes = await execHardenedGit([...gitPrefix, "rev-parse", "HEAD"], {
+      allowNonZeroExit: true,
+    });
+    const aheadRes = await execHardenedGit(
+      [...gitPrefix, "rev-list", "--count", `${safeBase}..HEAD`],
+      { allowNonZeroExit: true },
+    );
+    if (headRes.exitCode !== 0 || aheadRes.exitCode !== 0) {
+      commitHistoryDiverged = true;
+      unpushedCommitCount = 1;
+    } else {
+      const parsedCount = Number.parseInt(aheadRes.stdout.trim(), 10);
+      const currentHead = headRes.stdout.trim();
+      if (!Number.isInteger(parsedCount) || parsedCount > 0 || currentHead !== safeBase) {
+        commitHistoryDiverged = true;
+        unpushedCommitCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+      }
+    }
+  } else {
+    const upstreamRef = options.upstreamRef ?? "@{upstream}";
+    const aheadRes = await execHardenedGit(
+      [...gitPrefix, "rev-list", "--count", `${upstreamRef}..HEAD`],
+      { allowNonZeroExit: true },
+    );
+    if (aheadRes.exitCode !== 0) {
+      commitHistoryDiverged = true;
+      unpushedCommitCount = 1;
+    } else {
+      const parsedCount = Number.parseInt(aheadRes.stdout.trim(), 10);
+      if (!Number.isInteger(parsedCount) || parsedCount > 0) {
+        commitHistoryDiverged = true;
+        unpushedCommitCount = Number.isInteger(parsedCount) && parsedCount > 0 ? parsedCount : 1;
+      }
     }
   }
 
@@ -577,7 +721,22 @@ export async function inspectDirtyState(
     }
   }
 
-  const configSha256After = hashGitConfigFile(worktreePath);
+  const recheckGitdir = verifyWorktreeGitdirInsideMirror(worktreePath, options.mirrorRepoPath);
+  if (!recheckGitdir.ok || recheckGitdir.worktreeGitDir !== verifiedGitdir.worktreeGitDir) {
+    return {
+      safeToRemove: false,
+      reason: "gitdir_tampered",
+      untrackedFiles,
+      modifiedFiles,
+      unpushedCommitCount,
+      submoduleDirty,
+      configSha256Before,
+      configSha256After: null,
+      gitVersion: versionInfo.raw,
+    };
+  }
+
+  const configSha256After = hashGitConfigFiles(configPaths);
   if (!configSha256After || configSha256Before !== configSha256After) {
     return {
       safeToRemove: false,
@@ -620,7 +779,7 @@ export async function inspectDirtyState(
     };
   }
 
-  if (unpushedCommitCount > 0) {
+  if (commitHistoryDiverged || unpushedCommitCount > 0) {
     return {
       safeToRemove: false,
       reason: "unpushed_commits",
@@ -639,7 +798,7 @@ export async function inspectDirtyState(
     reason: "clean",
     untrackedFiles,
     modifiedFiles,
-    unpushedCommitCount,
+    unpushedCommitCount: 0,
     submoduleDirty,
     configSha256Before,
     configSha256After,

@@ -2,21 +2,50 @@ import { createHash } from "node:crypto";
 import {
   type ConflictPreviewFile,
   type ConflictPreviewResult,
+  ConflictPreviewResultSchema,
   GitCommitShaSchema,
+  MAX_CONFLICT_PREVIEW_FILES,
+  MAX_CONFLICT_PREVIEW_HUNKS,
   type WalkthroughDiffHunk,
 } from "../../../../../packages/contracts/src/p45-worktrees";
-import { type RunInspectionGitOptions, runInspectionGitCommand } from "./inspection-git";
+import {
+  InspectionGitError,
+  type RunInspectionGitOptions,
+  runInspectionGitCommand,
+} from "./inspection-git";
 
 const MAX_HUNK_SNIPPET_CHARS = 3_500;
 
+function extractConflictPathFromMessage(line: string): string | null {
+  const modifyDelete =
+    /^CONFLICT\s*\((?:modify\/delete|rename\/delete)\):\s+(.+?)\s+(?:deleted|modified)\s+in\s+/i.exec(
+      line,
+    );
+  if (modifyDelete?.[1]) {
+    return modifyDelete[1].trim();
+  }
+  const mergeConflictIn = /^CONFLICT\s*\([^)]*\):\s+.*?\bin\s+([^\s].*)$/i.exec(line);
+  if (mergeConflictIn?.[1]) {
+    return mergeConflictIn[1].trim();
+  }
+  return null;
+}
+
 function parseMergeTreeOutput(
   stdout: string,
+  stderr: string,
   exitCode: number,
 ): {
   hasConflicts: boolean;
   treeSha: string | null;
   conflictingPaths: string[];
 } {
+  if (exitCode !== 0 && exitCode !== 1) {
+    throw new InspectionGitError(
+      "E_GIT_EXEC_FAILED",
+      `git merge-tree failed with exit code ${exitCode}: ${stderr.trim() || stdout.trim()}`,
+    );
+  }
   const lines = stdout.split(/\r?\n/);
   const firstLine = (lines[0] ?? "").trim();
   const treeSha = /^[0-9a-f]{40}$/.test(firstLine) ? firstLine : null;
@@ -29,14 +58,14 @@ function parseMergeTreeOutput(
       conflictSet.add(stageMatch[1].trim());
       continue;
     }
-    const msgMatch = /^CONFLICT\s*\([^)]*\):\s+.*?\s+in\s+(.+)$/.exec(line);
-    if (msgMatch?.[1]) {
-      conflictSet.add(msgMatch[1].trim());
+    const msgPath = extractConflictPathFromMessage(line);
+    if (msgPath) {
+      conflictSet.add(msgPath);
     }
   }
 
   return {
-    hasConflicts: exitCode !== 0 || conflictSet.size > 0,
+    hasConflicts: exitCode === 1 || conflictSet.size > 0,
     treeSha,
     conflictingPaths: Array.from(conflictSet).sort((a, b) => a.localeCompare(b)),
   };
@@ -45,9 +74,16 @@ function parseMergeTreeOutput(
 function parseUnifiedDiff(
   diffText: string,
   conflictingSet: ReadonlySet<string>,
-): { files: ConflictPreviewFile[]; hunks: WalkthroughDiffHunk[] } {
+): {
+  files: ConflictPreviewFile[];
+  hunks: WalkthroughDiffHunk[];
+  truncatedFiles: boolean;
+  truncatedHunks: boolean;
+} {
   const files: ConflictPreviewFile[] = [];
   const hunks: WalkthroughDiffHunk[] = [];
+  let truncatedFiles = false;
+  let truncatedHunks = false;
   const lines = diffText.split(/\r?\n/);
 
   let currentFile: string | null = null;
@@ -63,19 +99,23 @@ function parseUnifiedDiff(
     if (!currentFile || !hunkHeader) {
       return;
     }
-    const snippet = hunkLines.join("\n").slice(0, MAX_HUNK_SNIPPET_CHARS);
-    const hunkId = createHash("sha256")
-      .update(`${currentFile}\0${hunkHeader}\0${hunks.length}`)
-      .digest("hex")
-      .slice(0, 16);
-    hunks.push({
-      hunkId,
-      filePath: currentFile,
-      header: hunkHeader.slice(0, 256),
-      additions: hunkAdditions,
-      deletions: hunkDeletions,
-      snippet,
-    });
+    if (hunks.length >= MAX_CONFLICT_PREVIEW_HUNKS) {
+      truncatedHunks = true;
+    } else {
+      const snippet = hunkLines.join("\n").slice(0, MAX_HUNK_SNIPPET_CHARS);
+      const hunkId = createHash("sha256")
+        .update(`${currentFile}\0${hunkHeader}\0${hunks.length}`)
+        .digest("hex")
+        .slice(0, 16);
+      hunks.push({
+        hunkId,
+        filePath: currentFile,
+        header: hunkHeader.slice(0, 256),
+        additions: hunkAdditions,
+        deletions: hunkDeletions,
+        snippet,
+      });
+    }
     hunkHeader = null;
     hunkLines = [];
     hunkAdditions = 0;
@@ -87,14 +127,18 @@ function parseUnifiedDiff(
     if (!currentFile) {
       return;
     }
-    const status = conflictingSet.has(currentFile) ? "conflicted" : currentStatus;
-    files.push({
-      filePath: currentFile,
-      status,
-      additions: fileAdditions,
-      deletions: fileDeletions,
-      summary: `${status} (${fileAdditions}+ / ${fileDeletions}-)`,
-    });
+    if (files.length >= MAX_CONFLICT_PREVIEW_FILES) {
+      truncatedFiles = true;
+    } else {
+      const status = conflictingSet.has(currentFile) ? "conflicted" : currentStatus;
+      files.push({
+        filePath: currentFile,
+        status,
+        additions: fileAdditions,
+        deletions: fileDeletions,
+        summary: `${status} (${fileAdditions}+ / ${fileDeletions}-)`,
+      });
+    }
     currentFile = null;
     currentStatus = "modified";
     fileAdditions = 0;
@@ -138,17 +182,21 @@ function parseUnifiedDiff(
 
   for (const conflictPath of conflictingSet) {
     if (!files.some((f) => f.filePath === conflictPath)) {
-      files.push({
-        filePath: conflictPath,
-        status: "conflicted",
-        additions: 0,
-        deletions: 0,
-        summary: "conflicted (0+ / 0-)",
-      });
+      if (files.length >= MAX_CONFLICT_PREVIEW_FILES) {
+        truncatedFiles = true;
+      } else {
+        files.push({
+          filePath: conflictPath,
+          status: "conflicted",
+          additions: 0,
+          deletions: 0,
+          summary: "conflicted (0+ / 0-)",
+        });
+      }
     }
   }
 
-  return { files, hunks };
+  return { files, hunks, truncatedFiles, truncatedHunks };
 }
 
 export async function previewMergeConflicts(params: {
@@ -169,7 +217,7 @@ export async function previewMergeConflicts(params: {
     },
     params.gitOptions,
   );
-  const parsedMerge = parseMergeTreeOutput(mergeRes.stdout, mergeRes.exitCode);
+  const parsedMerge = parseMergeTreeOutput(mergeRes.stdout, mergeRes.stderr, mergeRes.exitCode);
 
   const diffRes = await runInspectionGitCommand(
     params.mirrorRepoPath,
@@ -180,9 +228,12 @@ export async function previewMergeConflicts(params: {
     },
     params.gitOptions,
   );
-  const { files, hunks } = parseUnifiedDiff(diffRes.stdout, new Set(parsedMerge.conflictingPaths));
+  const { files, hunks, truncatedFiles, truncatedHunks } = parseUnifiedDiff(
+    diffRes.stdout,
+    new Set(parsedMerge.conflictingPaths),
+  );
 
-  return {
+  return ConflictPreviewResultSchema.parse({
     baseCommitSha,
     headCommitSha,
     hasConflicts: parsedMerge.hasConflicts,
@@ -190,5 +241,7 @@ export async function previewMergeConflicts(params: {
     conflictingPaths: parsedMerge.conflictingPaths,
     files,
     hunks,
-  };
+    truncatedFiles,
+    truncatedHunks,
+  });
 }

@@ -166,7 +166,21 @@ export function WorktreeCockpitPanel({
       </section>
 
       <section aria-label="Diff hunks" className="rounded border p-3">
-        <h3 className="mb-2 text-xs font-semibold">Diff Hunks ({filteredHunks.length})</h3>
+        <div className="mb-2 flex items-center justify-between text-xs">
+          <h3 className="font-semibold">
+            Diff Hunks ({Math.min(filteredHunks.length, MAX_COCKPIT_VISIBLE_FILES)} shown /{" "}
+            {filteredHunks.length} total)
+          </h3>
+          {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES ||
+          snapshot.conflictPreview?.truncatedHunks ? (
+            <span
+              data-testid="hunk-overflow-badge"
+              className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+            >
+              +{Math.max(0, filteredHunks.length - MAX_COCKPIT_VISIBLE_FILES)} more hunks
+            </span>
+          ) : null}
+        </div>
         <div data-testid="cockpit-hunk-list" className="flex flex-col gap-2">
           {filteredHunks.slice(0, MAX_COCKPIT_VISIBLE_FILES).map((hunk) => (
             <article

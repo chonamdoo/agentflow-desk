@@ -21,6 +21,8 @@ export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
 export const MAX_FOLLOW_UPS_PER_WORKTREE = 16;
 export const MAX_WALKTHROUGH_VISIBLE_NODES = 50;
 export const MAX_COCKPIT_VISIBLE_FILES = 50;
+export const MAX_CONFLICT_PREVIEW_FILES = 500;
+export const MAX_CONFLICT_PREVIEW_HUNKS = 500;
 export const CODING_STATUS_PROBE_TIMEOUT_MS = 1_500;
 export const SHADOW_CHECKPOINT_LARGE_FILE_BYTES = 50 * 1024 * 1024;
 export const NESTED_REPO_MAX_DEPTH = 12;
@@ -137,6 +139,7 @@ export const DirtyInspectionReasonSchema = z.enum([
   "untracked_or_modified_files",
   "unpushed_commits",
   "dirty_submodules",
+  "gitdir_tampered",
   "config_mutated_mid_scan",
   "git_version_unsupported",
   "config_unreadable",
@@ -181,8 +184,10 @@ export const ConflictPreviewResultSchema = z.object({
   hasConflicts: z.boolean(),
   treeSha: GitCommitShaSchema.nullable(),
   conflictingPaths: z.array(z.string()),
-  files: z.array(ConflictPreviewFileSchema),
-  hunks: z.array(WalkthroughDiffHunkSchema),
+  files: z.array(ConflictPreviewFileSchema).max(MAX_CONFLICT_PREVIEW_FILES),
+  hunks: z.array(WalkthroughDiffHunkSchema).max(MAX_CONFLICT_PREVIEW_HUNKS),
+  truncatedFiles: z.boolean().optional(),
+  truncatedHunks: z.boolean().optional(),
 });
 export type ConflictPreviewResult = z.infer<typeof ConflictPreviewResultSchema>;
 
@@ -277,7 +282,7 @@ export const FollowUpItemSchema = z.object({
   briefSha256: Sha256HexSchema,
   taint: z.union([z.literal(0), z.literal(1)]),
   approvalId: z.string().min(1).max(128).nullable(),
-  status: z.enum(["queued", "dispatched", "cancelled"]),
+  status: z.enum(["queued", "dispatching", "dispatched", "cancelled"]),
   delegatedRequestId: z.string().uuid().nullable(),
   createdAt: z.number().int().nonnegative(),
   dispatchedAt: z.number().int().nonnegative().nullable(),

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   GitCommitShaSchema,
   SafeIdentifierSchema,
@@ -41,10 +41,10 @@ export class ShadowGitCheckpointer {
     this.runId = SafeIdentifierSchema.parse(options.runId);
     const realHome = existsSync(options.deskHome)
       ? realpathSync.native(options.deskHome)
-      : options.deskHome;
+      : resolve(options.deskHome);
     this.scratchDir = existsSync(options.scratchDir)
       ? realpathSync.native(options.scratchDir)
-      : options.scratchDir;
+      : resolve(options.scratchDir);
     this.shadowGitDir = join(realHome, "bots", this.botId, "runs", this.runId, "shadow.git");
     this.maxFileBytes = options.maxFileBytes ?? SHADOW_CHECKPOINT_LARGE_FILE_BYTES;
     if (!Number.isInteger(this.maxFileBytes) || this.maxFileBytes < 1) {
@@ -58,17 +58,28 @@ export class ShadowGitCheckpointer {
   }
 
   private assertScratchHasNoCodingMetadata(): void {
-    for (const marker of PROTECTED_METADATA_NAMES) {
-      if (existsSync(join(this.scratchDir, marker))) {
-        throw new InspectionGitError(
-          "E_CODING_COMMON_MUTATION_FORBIDDEN",
-          `ShadowGitCheckpointer refuses scratch directory containing "${marker}"`,
-        );
+    let cursor = existsSync(this.scratchDir)
+      ? realpathSync.native(this.scratchDir)
+      : resolve(this.scratchDir);
+    while (true) {
+      for (const marker of PROTECTED_METADATA_NAMES) {
+        if (existsSync(join(cursor, marker))) {
+          throw new InspectionGitError(
+            "E_CODING_COMMON_MUTATION_FORBIDDEN",
+            `ShadowGitCheckpointer refuses scratch directory inside repository containing "${marker}" at "${cursor}"`,
+          );
+        }
       }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        break;
+      }
+      cursor = parent;
     }
   }
 
   private async ensureShadowRepo(): Promise<void> {
+    this.assertScratchHasNoCodingMetadata();
     if (!existsSync(this.scratchDir)) {
       mkdirSync(this.scratchDir, { recursive: true });
     }
@@ -174,14 +185,49 @@ export class ShadowGitCheckpointer {
     const safeCommit = GitCommitShaSchema.parse(commitSha);
     await this.ensureShadowRepo();
     const gitPrefix = [`--git-dir=${this.shadowGitDir}`, `--work-tree=${this.scratchDir}`];
+
+    const trackedRes = await execHardenedGit([
+      ...gitPrefix,
+      "ls-tree",
+      "-r",
+      "--name-only",
+      safeCommit,
+    ]);
+    const trackedInTarget = new Set(
+      trackedRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0),
+    );
+    const preRestoreScan = this.scanScratchFiles();
+    const largePathSet = new Set(preRestoreScan.skippedLargeFiles.map((f) => f.relativePath));
+
     await execHardenedGit([...gitPrefix, "read-tree", "--reset", "-u", safeCommit]);
     await execHardenedGit([...gitPrefix, "update-ref", "HEAD", safeCommit]);
+
+    for (const relPath of preRestoreScan.stageable) {
+      if (!trackedInTarget.has(relPath) && !largePathSet.has(relPath)) {
+        rmSync(join(this.scratchDir, relPath), { force: true });
+      }
+    }
+
     const priorReceipt = this.receipts.get(safeCommit);
-    const skippedLargeFiles = priorReceipt?.skippedLargeFiles ?? [];
+    const combinedLarge = new Map<string, SkippedLargeFile>();
+    for (const item of priorReceipt?.skippedLargeFiles ?? []) {
+      combinedLarge.set(item.relativePath, item);
+    }
+    for (const item of preRestoreScan.skippedLargeFiles) {
+      combinedLarge.set(item.relativePath, item);
+    }
+    const skippedLargeFiles = Array.from(combinedLarge.values()).sort((a, b) =>
+      a.relativePath.localeCompare(b.relativePath),
+    );
+
     return {
       restoredCommitSha: safeCommit,
-      completeUndoGuaranteed: priorReceipt ? priorReceipt.completeUndoGuaranteed : false,
-      skippedLargeFiles: [...skippedLargeFiles],
+      completeUndoGuaranteed:
+        Boolean(priorReceipt?.completeUndoGuaranteed) && skippedLargeFiles.length === 0,
+      skippedLargeFiles,
     };
   }
 }

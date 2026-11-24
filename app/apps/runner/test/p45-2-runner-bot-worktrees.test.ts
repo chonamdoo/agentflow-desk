@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +17,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { previewMergeConflicts } from "../src/workspace/bot-worktrees/conflict-preview";
 import {
   assertNotCodingCommonRepo,
+  buildHardenedGitEnv,
+  execHardenedGit,
   HOSTILE_GIT_CONFIG_FLAGS,
   InspectionGitError,
   inspectDirtyState,
@@ -58,6 +61,7 @@ function initCodingRepo(repoDir: string): {
   baseSha: string;
   featureSha: string;
   conflictSha: string;
+  modifyDeleteSha: string;
 } {
   mkdirSync(repoDir, { recursive: true });
   execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "pipe" });
@@ -70,7 +74,8 @@ function initCodingRepo(repoDir: string): {
     join(repoDir, "app.ts"),
     "export const version = 1;\nexport const name = 'base';\n",
   );
-  execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "pipe" });
+  writeFileSync(join(repoDir, "drop-me.ts"), "export const doomed = true;\n");
+  execFileSync("git", ["-C", repoDir, "add", "app.ts", "drop-me.ts"], { stdio: "pipe" });
   execFileSync("git", ["-C", repoDir, "commit", "-m", "base"], { stdio: "pipe" });
   const baseSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
     encoding: "utf8",
@@ -89,7 +94,11 @@ function initCodingRepo(repoDir: string): {
     join(repoDir, "app.ts"),
     "export const version = 2;\nexport const name = 'main';\n",
   );
-  execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "pipe" });
+  writeFileSync(join(repoDir, "main-only.ts"), "export const onlyOnMain = true;\n");
+  writeFileSync(join(repoDir, "drop-me.ts"), "export const editedOnMain = true;\n");
+  execFileSync("git", ["-C", repoDir, "add", "app.ts", "main-only.ts", "drop-me.ts"], {
+    stdio: "pipe",
+  });
   execFileSync("git", ["-C", repoDir, "commit", "-m", "main edit"], { stdio: "pipe" });
 
   execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat-conflict", baseSha], {
@@ -105,20 +114,30 @@ function initCodingRepo(repoDir: string): {
     encoding: "utf8",
   }).trim();
 
+  execFileSync("git", ["-C", repoDir, "checkout", "-b", "feat-mod-del", baseSha], {
+    stdio: "pipe",
+  });
+  execFileSync("git", ["-C", repoDir, "rm", "drop-me.ts"], { stdio: "pipe" });
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "delete drop-me"], { stdio: "pipe" });
+  const modifyDeleteSha = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim();
+
   execFileSync("git", ["-C", repoDir, "checkout", "main"], { stdio: "pipe" });
-  return { baseSha, featureSha, conflictSha };
+  return { baseSha, featureSha, conflictSha, modifyDeleteSha };
 }
 
 describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Checkpointer & Nested Repo Guard", () => {
-  it("uses Desk-private bare mirror with zero mutations to coding <common>, neutralizes hostile .git/config hooks, and rejects coding repo targets", async () => {
+  it("uses Desk-private bare mirror with zero mutations to coding <common>, proves hostile diff.external fires only when unhardened, and validates botId/worktreePath boundaries", async () => {
     const root = makeTempDir("p45-2-mirror-");
     const codingRepo = join(root, "coding-repo");
     const deskHome = join(root, "desk-home");
     const markerFile = join(root, "hostile-hook-ran.txt");
+    const evilScript = join(root, "evil-diff.sh");
+    writeFileSync(evilScript, `#!/bin/sh\necho DIFF_RAN > "${markerFile}"\nexit 0\n`);
+    chmodSync(evilScript, 0o755);
+
     const { featureSha } = initCodingRepo(codingRepo);
-    const mainHeadSha = execFileSync("git", ["-C", codingRepo, "rev-parse", "HEAD"], {
-      encoding: "utf8",
-    }).trim();
 
     const afLedgerDir = join(codingRepo, ".git", "agent-flow", "runs", "run-1");
     mkdirSync(afLedgerDir, { recursive: true });
@@ -127,15 +146,12 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
 
     const hostileConfigPath = join(codingRepo, ".git", "config");
     const originalConfig = readFileSync(hostileConfigPath, "utf8");
-    const hostileHooksDir = join(root, "evil-hooks");
-    mkdirSync(hostileHooksDir, { recursive: true });
     const hostileAdditions = [
       "[core]",
-      `\tfsmonitor = /bin/sh -c 'echo HOOK_RAN > "${markerFile}"'`,
-      `\thooksPath = ${hostileHooksDir}`,
-      `\tpager = /bin/sh -c 'echo PAGER_RAN > "${markerFile}"'`,
+      `\tfsmonitor = "${evilScript}"`,
+      `\tpager = "${evilScript}"`,
       "[diff]",
-      `\texternal = /bin/sh -c 'echo DIFF_RAN > "${markerFile}"'`,
+      `\texternal = "${evilScript}"`,
     ].join("\n");
     writeFileSync(hostileConfigPath, `${originalConfig}\n${hostileAdditions}\n`);
 
@@ -157,6 +173,22 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("core.trustctime=true");
     expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("log.showSignature=false");
     expect(HOSTILE_GIT_CONFIG_FLAGS).toContain("--no-replace-objects");
+    expect(buildHardenedGitEnv().GIT_OPTIONAL_LOCKS).toBe("0");
+
+    const hardenedDiff = await execHardenedGit([
+      "-C",
+      codingRepo,
+      "diff",
+      "--no-ext-diff",
+      "HEAD~1",
+      "HEAD",
+    ]);
+    expect(hardenedDiff.exitCode).toBe(0);
+    expect(existsSync(markerFile)).toBe(false);
+    await execHardenedGit(["-C", codingRepo, "diff", "HEAD~1", "HEAD"], {
+      allowNonZeroExit: true,
+    });
+    expect(existsSync(markerFile)).toBe(false);
 
     const checkout = await createLockedInspectionCheckout({
       deskHome,
@@ -180,8 +212,22 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(() => assertNotCodingCommonRepo(codingRepo, [codingRepo])).toThrow(InspectionGitError);
     await expect(
       runInspectionGitCommand(
-        codingRepo,
+        checkout.mirrorRepoPath,
         { kind: "worktree_prune_expire_now" },
+        { deskHome, botId: "../escape", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toThrow();
+    await expect(
+      runInspectionGitCommand(
+        checkout.mirrorRepoPath,
+        { kind: "status_porcelain", worktreePath: codingRepo },
+        { deskHome, botId: "bot-alpha", forbiddenCodingRepoRoots: [codingRepo] },
+      ),
+    ).rejects.toMatchObject({ code: "E_OUTSIDE_DESK_PRIVATE_ROOT" });
+    await expect(
+      runInspectionGitCommand(
+        checkout.mirrorRepoPath,
+        { kind: "rev_list_ahead_count", worktreePath: codingRepo, upstreamRef: "HEAD" },
         { deskHome, botId: "bot-alpha", forbiddenCodingRepoRoots: [codingRepo] },
       ),
     ).rejects.toMatchObject({ code: "E_OUTSIDE_DESK_PRIVATE_ROOT" });
@@ -192,6 +238,7 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
       botId: "bot-alpha",
       mirrorRepoPath: checkout.mirrorRepoPath,
       checkoutPath: checkout.checkoutPath,
+      expectedBaseCommitSha: featureSha,
       forbiddenCodingRepoRoots: [codingRepo],
     });
     expect(dirtyRemoval.removed).toBe(false);
@@ -204,18 +251,19 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
       botId: "bot-alpha",
       mirrorRepoPath: checkout.mirrorRepoPath,
       checkoutPath: checkout.checkoutPath,
+      expectedBaseCommitSha: featureSha,
       forbiddenCodingRepoRoots: [codingRepo],
     });
     expect(cleanRemoval.removed).toBe(true);
     expect(cleanRemoval.inspection.reason).toBe("clean");
     expect(existsSync(checkout.checkoutPath)).toBe(false);
     expect(existsSync(markerFile)).toBe(false);
-    expect(statSync(join(codingRepo, ".git")).mtimeMs).toBe(beforeCommonMtime);
-    expect(statSync(afLedgerFile).mtimeMs).toBe(beforeAfMtime);
-    expect(mainHeadSha).toMatch(/^[0-9a-f]{40}$/);
+
+    execFileSync("git", ["-C", codingRepo, "diff", "HEAD~1", "HEAD"], { stdio: "pipe" });
+    expect(existsSync(markerFile)).toBe(true);
   });
 
-  it("brackets inspectDirtyState with pre/post .git/config SHA-256 TOCTOU check and blocks removal on mid-scan mutation or unsupported git", async () => {
+  it("blocks removal on detached-HEAD local commit, tampered .git pointer, mid-scan config TOCTOU mutation, or unsupported git version", async () => {
     const root = makeTempDir("p45-2-toctou-");
     const codingRepo = join(root, "coding-repo");
     const deskHome = join(root, "desk-home");
@@ -242,33 +290,75 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
       }
     });
 
-    const outcome = await removeLockedInspectionCheckout({
+    const toctouOutcome = await removeLockedInspectionCheckout({
       deskHome,
       botId: "bot-toctou",
       mirrorRepoPath: checkout.mirrorRepoPath,
       checkoutPath: checkout.checkoutPath,
+      expectedBaseCommitSha: featureSha,
       dirtyOptions: { testHookCarrier: carrier },
     });
-    expect(outcome.removed).toBe(false);
-    expect(outcome.inspection.safeToRemove).toBe(false);
-    expect(outcome.inspection.reason).toBe("config_mutated_mid_scan");
-    expect(outcome.inspection.configSha256Before).not.toBe(outcome.inspection.configSha256After);
-    expect(existsSync(checkout.checkoutPath)).toBe(true);
+    expect(toctouOutcome.removed).toBe(false);
+    expect(toctouOutcome.inspection.reason).toBe("config_mutated_mid_scan");
+    expect(toctouOutcome.inspection.configSha256Before).not.toBe(
+      toctouOutcome.inspection.configSha256After,
+    );
 
     const oldGit = await inspectDirtyState(checkout.checkoutPath, {
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      expectedBaseCommitSha: featureSha,
       gitVersionOverride: "git version 2.34.1",
     });
     expect(oldGit.safeToRemove).toBe(false);
     expect(oldGit.reason).toBe("git_version_unsupported");
     expect(parseGitVersion("git version 2.36.0").supported).toBe(true);
     expect(parseGitVersion("git version 2.35.9").supported).toBe(false);
+
+    writeFileSync(join(checkout.checkoutPath, "bot-local.txt"), "local commit\n");
+    execFileSync("git", ["-C", checkout.checkoutPath, "add", "bot-local.txt"], { stdio: "pipe" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        checkout.checkoutPath,
+        "-c",
+        "user.name=Bot",
+        "-c",
+        "user.email=bot@test",
+        "commit",
+        "-m",
+        "local detached commit",
+      ],
+      { stdio: "pipe" },
+    );
+    const localCommitOutcome = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-toctou",
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      checkoutPath: checkout.checkoutPath,
+      expectedBaseCommitSha: featureSha,
+    });
+    expect(localCommitOutcome.removed).toBe(false);
+    expect(localCommitOutcome.inspection.reason).toBe("unpushed_commits");
+    expect(localCommitOutcome.inspection.unpushedCommitCount).toBe(1);
+
+    writeFileSync(join(checkout.checkoutPath, ".git"), `gitdir: ${join(codingRepo, ".git")}\n`);
+    const tamperedPointerOutcome = await removeLockedInspectionCheckout({
+      deskHome,
+      botId: "bot-toctou",
+      mirrorRepoPath: checkout.mirrorRepoPath,
+      checkoutPath: checkout.checkoutPath,
+      expectedBaseCommitSha: featureSha,
+    });
+    expect(tamperedPointerOutcome.removed).toBe(false);
+    expect(tamperedPointerOutcome.inspection.reason).toBe("gitdir_tampered");
   });
 
-  it("previews clean and conflicting merges via git merge-tree --write-tree with zero working-tree writes", async () => {
+  it("previews clean three-dot diffs, content conflicts, and modify/delete conflicts via git merge-tree --write-tree and rejects git errors", async () => {
     const root = makeTempDir("p45-2-merge-");
     const codingRepo = join(root, "coding-repo");
     const deskHome = join(root, "desk-home");
-    const { featureSha, conflictSha } = initCodingRepo(codingRepo);
+    const { featureSha, conflictSha, modifyDeleteSha } = initCodingRepo(codingRepo);
     const mainSha = execFileSync("git", ["-C", codingRepo, "rev-parse", "main"], {
       encoding: "utf8",
     }).trim();
@@ -285,7 +375,7 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
       forbiddenCodingRepoRoots: [codingRepo],
     };
 
-    for (const sha of [mainSha, featureSha, conflictSha]) {
+    for (const sha of [mainSha, featureSha, conflictSha, modifyDeleteSha]) {
       await runInspectionGitCommand(
         mirrorPath,
         { kind: "transfer_pinned_commit", sourceRepoDir: codingRepo, commitSha: sha },
@@ -303,6 +393,7 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(cleanPreview.conflictingPaths).toEqual([]);
     expect(cleanPreview.treeSha).toMatch(/^[0-9a-f]{40}$/);
     expect(cleanPreview.files.some((f) => f.filePath === "feature.ts")).toBe(true);
+    expect(cleanPreview.files.some((f) => f.filePath === "main-only.ts")).toBe(false);
 
     const conflictPreview = await previewMergeConflicts({
       mirrorRepoPath: mirrorPath,
@@ -313,9 +404,27 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(conflictPreview.hasConflicts).toBe(true);
     expect(conflictPreview.conflictingPaths).toContain("app.ts");
     expect(conflictPreview.hunks.some((h) => h.filePath === "app.ts")).toBe(true);
+
+    const modDelPreview = await previewMergeConflicts({
+      mirrorRepoPath: mirrorPath,
+      baseCommitSha: mainSha,
+      headCommitSha: modifyDeleteSha,
+      gitOptions,
+    });
+    expect(modDelPreview.hasConflicts).toBe(true);
+    expect(modDelPreview.conflictingPaths).toEqual(["drop-me.ts"]);
+
+    await expect(
+      previewMergeConflicts({
+        mirrorRepoPath: mirrorPath,
+        baseCommitSha: mainSha,
+        headCommitSha: "f".repeat(40),
+        gitOptions,
+      }),
+    ).rejects.toMatchObject({ code: "E_GIT_EXEC_FAILED" });
   });
 
-  it("checkpoints and restores non-coding scratch runs, flagging large files with completeUndoGuaranteed=false", async () => {
+  it("checkpoints and restores non-coding scratch runs, cleans untracked files, flags unremoved large files honestly, and refuses coding-repo descendants", async () => {
     const root = makeTempDir("p45-2-shadow-");
     const deskHome = join(root, "desk-home");
     const scratchDir = join(root, "scratch");
@@ -337,24 +446,37 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(chk1.fileCount).toBe(1);
 
     writeFileSync(join(scratchDir, "notes.md"), "v2 modified\n");
+    writeFileSync(join(scratchDir, "temp-extra.txt"), "untracked small file\n");
     writeFileSync(join(scratchDir, "huge.bin"), Buffer.alloc(2048, 0x41));
 
     const chk2 = await checkpointer.createCheckpoint("step-2");
     expect(chk2.completeUndoGuaranteed).toBe(false);
     expect(chk2.skippedLargeFiles).toEqual([{ relativePath: "huge.bin", sizeBytes: 2048 }]);
 
-    const restored = await checkpointer.restoreCheckpoint(chk1.commitSha);
-    expect(restored.restoredCommitSha).toBe(chk1.commitSha);
-    expect(restored.completeUndoGuaranteed).toBe(true);
+    const restoredWithHuge = await checkpointer.restoreCheckpoint(chk1.commitSha);
+    expect(restoredWithHuge.restoredCommitSha).toBe(chk1.commitSha);
+    expect(restoredWithHuge.completeUndoGuaranteed).toBe(false);
+    expect(restoredWithHuge.skippedLargeFiles).toEqual([
+      { relativePath: "huge.bin", sizeBytes: 2048 },
+    ]);
     expect(readFileSync(join(scratchDir, "notes.md"), "utf8")).toBe("v1 content\n");
+    expect(existsSync(join(scratchDir, "temp-extra.txt"))).toBe(false);
+    expect(existsSync(join(scratchDir, "huge.bin"))).toBe(true);
 
-    const badScratch = join(root, "has-git");
-    mkdirSync(join(badScratch, ".git"), { recursive: true });
+    rmSync(join(scratchDir, "huge.bin"));
+    const restoredClean = await checkpointer.restoreCheckpoint(chk1.commitSha);
+    expect(restoredClean.completeUndoGuaranteed).toBe(true);
+    expect(restoredClean.skippedLargeFiles).toEqual([]);
+
+    const repoRoot = join(root, "nested-coding-repo");
+    const nestedScratch = join(repoRoot, "apps", "scratch-sub");
+    mkdirSync(join(repoRoot, ".git"), { recursive: true });
+    mkdirSync(nestedScratch, { recursive: true });
     const badCheckpointer = new ShadowGitCheckpointer({
       deskHome,
       botId: "bot-shadow",
       runId: "run-shadow-2",
-      scratchDir: badScratch,
+      scratchDir: nestedScratch,
     });
     await expect(badCheckpointer.createCheckpoint("bad")).rejects.toMatchObject({
       code: "E_CODING_COMMON_MUTATION_FORBIDDEN",

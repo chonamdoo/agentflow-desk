@@ -95,8 +95,8 @@ function makeMockRunner(
   };
 }
 
-describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconcile & FollowUpRouter", () => {
-  it("enforces W9 permanent tombstone immutability and blocks slug/path reuse even after deleting bot_worktrees rows", () => {
+describe("P4.5-2 Server WorktreeStore Permanent Tombstones, CAS FSM, Boot Reconcile & FollowUpRouter", () => {
+  it("enforces W9 permanent tombstone immutability, blocks slug/path reuse after deletion, and enforces strict CAS transitions", () => {
     const db = makeDb();
     let now = 1_700_000_000_000;
     const store = new WorktreeStore(db, { clock: () => now });
@@ -113,8 +113,12 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
     });
     expect(wt.status).toBe("PREPARING");
 
-    const active = store.transitionWorktreeStatus(wt.worktreeId, "ACTIVE");
+    const active = store.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "ACTIVE");
     expect(active.status).toBe("ACTIVE");
+
+    expect(() =>
+      store.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "FAILED"),
+    ).toThrowError(expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }));
 
     now += 1000;
     const tombstone = store.retireWorktree(wt.worktreeId, "completed_inspection");
@@ -130,9 +134,9 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       /E_RETIRED_TOMBSTONE_IMMUTABLE/,
     );
 
-    expect(() => store.transitionWorktreeStatus(wt.worktreeId, "ACTIVE")).toThrowError(
-      expect.objectContaining({ code: "E_RETIRED_SLUG_OR_PATH_REUSE" }),
-    );
+    expect(() =>
+      store.transitionWorktreeStatus(wt.worktreeId, ["RELEASED"], "ACTIVE"),
+    ).toThrowError(expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }));
 
     db.prepare("DELETE FROM bot_worktrees WHERE worktree_id = ?").run(wt.worktreeId);
 
@@ -178,13 +182,32 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
         .run(wt2.worktreeId),
     ).toThrow(/E_RETIRED_SLUG_OR_PATH_REUSE/);
 
+    store.transitionWorktreeStatus(wt2.worktreeId, ["PREPARING"], "FAILED");
+    expect(() => store.transitionWorktreeStatus(wt2.worktreeId, ["FAILED"], "ACTIVE")).toThrowError(
+      expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }),
+    );
+
+    const wt3 = store.allocateWorktree({
+      botId: "bot_1",
+      runId: "run_5",
+      repoId: "repo_1",
+      slug: "wt_delta",
+      canonicalPath: "/desk/bots/bot_1/inspection-checkouts/wt_delta",
+      mirrorRepoPath: "/desk/bots/bot_1/inspection-repos/repo_1.git",
+      commitSha: "d".repeat(40),
+      lockReason: "tx",
+    });
     db.exec("BEGIN IMMEDIATE");
-    const insideTx = store.transitionWorktreeStatus(wt2.worktreeId, "ACTIVE");
+    const insideTx = store.transitionWorktreeStatus(wt3.worktreeId, ["PREPARING"], "ACTIVE");
     expect(insideTx.status).toBe("ACTIVE");
+    store.transitionWorktreeStatus(wt3.worktreeId, ["ACTIVE"], "RESTORE_QUARANTINE");
+    expect(() =>
+      store.transitionWorktreeStatus(wt3.worktreeId, ["RESTORE_QUARANTINE"], "ACTIVE"),
+    ).toThrowError(expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }));
     db.exec("COMMIT");
   });
 
-  it("allocates Desk-private worktrees, blocks coding-repo overlap and dirty retirement, and reconciles interrupted/quarantined leases on boot", async () => {
+  it("blocks retiring PREPARING worktrees, isolates runner throws during boot reconcile, and preserves foreign/dirty paths", async () => {
     const db = makeDb();
     const store = new WorktreeStore(db);
     const cleanRunner = makeMockRunner();
@@ -205,6 +228,20 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
         lockReason: "overlap",
       }),
     ).rejects.toMatchObject({ code: "E_CODING_COMMON_FORBIDDEN" });
+
+    const preparingRow = store.allocateWorktree({
+      botId: "bot_1",
+      runId: "run_prep",
+      repoId: "repo_1",
+      slug: "wt_prep_only",
+      canonicalPath: "/desk/bots/bot_1/inspection-checkouts/wt_prep_only",
+      mirrorRepoPath: "/desk/bots/bot_1/inspection-repos/repo_1.git",
+      commitSha: "a".repeat(40),
+      lockReason: "prep",
+    });
+    await expect(
+      manager.retireInspectionWorktree(preparingRow.worktreeId, "too_early"),
+    ).rejects.toMatchObject({ code: "E_INVALID_STATE_TRANSITION" });
 
     const created = await manager.createInspectionWorktree({
       botId: "bot_1",
@@ -242,15 +279,15 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       commitSha: "b".repeat(40),
       lockReason: "foreign",
     });
-    const missingRow = store.allocateWorktree({
+    const throwingRow = store.allocateWorktree({
       botId: "bot_1",
-      runId: "run_missing",
+      runId: "run_throw",
       repoId: "repo_1",
-      slug: "wt_missing",
-      canonicalPath: "/desk/bots/bot_1/inspection-checkouts/wt_missing",
+      slug: "wt_throws",
+      canonicalPath: "/desk/bots/bot_1/inspection-checkouts/wt_throws",
       mirrorRepoPath: "/desk/bots/bot_1/inspection-repos/repo_1.git",
       commitSha: "c".repeat(40),
-      lockReason: "missing",
+      lockReason: "throw",
     });
     const interruptedClean = store.allocateWorktree({
       botId: "bot_1",
@@ -262,24 +299,37 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       commitSha: "d".repeat(40),
       lockReason: "interrupted",
     });
-    store.transitionWorktreeStatus(interruptedClean.worktreeId, "RELEASING");
+    store.transitionWorktreeStatus(interruptedClean.worktreeId, ["PREPARING"], "RELEASING");
+
+    const perRowRunner = makeMockRunner({
+      removeLockedCheckout: vi.fn(async (p) => {
+        if (p.checkoutPath === throwingRow.canonicalPath) {
+          throw new Error("Simulated EIO on one row");
+        }
+        return { removed: true, inspection: makeCleanInspection() };
+      }),
+    });
 
     const bootReport = await reconcileWorktreesOnBoot({
       deskHome: "/desk",
       store,
-      runner: cleanRunner,
-      pathExists: (p) => p !== missingRow.canonicalPath,
+      runner: perRowRunner,
+      pathExists: (p) => p !== preparingRow.canonicalPath,
     });
     expect(bootReport.retiredCount).toBe(2);
-    expect(bootReport.quarantinedCount).toBe(2);
+    expect(bootReport.quarantinedCount).toBe(3);
     expect(store.getWorktree(foreignRow.worktreeId)?.status).toBe("RESTORE_QUARANTINE");
-    expect(store.isSlugOrPathRetired("wt_missing", missingRow.canonicalPath)).toBe(true);
+    expect(store.getWorktree(throwingRow.worktreeId)?.status).toBe("RESTORE_QUARANTINE");
     expect(store.isSlugOrPathRetired("wt_interrupted", interruptedClean.canonicalPath)).toBe(true);
-    expect(cleanRunner.removeLockedCheckout).toHaveBeenCalledTimes(1);
+    expect(
+      bootReport.actions.some(
+        (a) => a.worktreeId === throwingRow.worktreeId && a.outcome === "quarantined_error",
+      ),
+    ).toBe(true);
     expect(BotWorktreeManagerError).toBeDefined();
   });
 
-  it("enforces 1,500ms non-blocking probe timeout, <=16 queue cap, taint CAS gate, post-terminal UUIDv5 requestId, and read-only PTY viewer lifecycle", async () => {
+  it("enforces 1,500ms probe timeout, approval-preserving queue cap, submit rollback on failure, UUIDv5 retry, and fail-closed PTY viewer", async () => {
     vi.useFakeTimers();
     const db = makeDb();
     let now = 2_000_000;
@@ -294,16 +344,21 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       commitSha: "a".repeat(40),
       lockReason: "router",
     });
-    store.transitionWorktreeStatus(wt.worktreeId, "ACTIVE");
+    store.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "ACTIVE");
 
     let nextStatus: ControlBridgeRunStatus | "hang" = {
       afRunId: "af_run_1",
       state: "running",
       terminal: false,
     };
+    let failSubmitOnce = true;
     const submitted: Array<{ requestId: string; rawTask: string; rawAcceptance: string }> = [];
+    const consumeSpy = vi.fn(async (p: { approvalId: string }) => p.approvalId === "appr_valid");
     let sessionAlive = true;
     let sessionGeneration = 1;
+    const terminateSpy = vi.fn(() => {
+      sessionAlive = false;
+    });
 
     const router = new FollowUpRouter({
       store,
@@ -316,10 +371,14 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
         }),
       },
       approvalConsume: {
-        consumeFollowUpApproval: vi.fn(async (p) => p.approvalId === "appr_valid"),
+        consumeFollowUpApproval: consumeSpy,
       },
       delegationSubmit: {
         submitNewRun: vi.fn(async (p) => {
+          if (failSubmitOnce) {
+            failSubmitOnce = false;
+            throw new Error("Simulated transient af submit error");
+          }
           submitted.push({
             requestId: p.requestId,
             rawTask: p.rawTask,
@@ -382,6 +441,7 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       approvalId: "appr_valid",
     });
     expect(taintedOk.deduplicated).toBe(false);
+    const consumeCountBeforeDedup = consumeSpy.mock.calls.length;
 
     const dedup = await router.enqueueBotFollowUp({
       worktreeId: wt.worktreeId,
@@ -389,9 +449,11 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       repoId: "repo_1",
       rawTask: "Fix Tainted Bug",
       rawAcceptance: "pnpm test",
-      taint: 0,
+      taint: 1,
+      approvalId: "appr_valid",
     });
     expect(dedup.deduplicated).toBe(true);
+    expect(consumeSpy).toHaveBeenCalledTimes(consumeCountBeforeDedup);
 
     expect(computeLosslessBriefSha256("repo_1", "Fix Bug", "test")).not.toBe(
       computeLosslessBriefSha256("repo_1", "fix bug", "test"),
@@ -407,6 +469,7 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
         taint: 0,
       });
     }
+    const consumeCountBeforeFull = consumeSpy.mock.calls.length;
     await expect(
       router.enqueueBotFollowUp({
         worktreeId: wt.worktreeId,
@@ -414,9 +477,11 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
         repoId: "repo_1",
         rawTask: "Task overflow 17",
         rawAcceptance: "Check 17",
-        taint: 0,
+        taint: 1,
+        approvalId: "appr_valid",
       }),
     ).rejects.toBeInstanceOf(WorktreeStoreError);
+    expect(consumeSpy).toHaveBeenCalledTimes(consumeCountBeforeFull);
 
     nextStatus = { afRunId: "af_run_1", state: "running", terminal: false };
     await expect(
@@ -432,6 +497,14 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       terminal: true,
       runDoneEventSha256: "f".repeat(64),
     };
+    await expect(
+      router.drainNextFollowUpForNewDelegation({
+        worktreeId: wt.worktreeId,
+        priorAfRunId: "af_run_1",
+      }),
+    ).rejects.toThrow("Simulated transient af submit error");
+    expect(store.listQueuedFollowUps(wt.worktreeId)[0]?.followUpId).toBe(taintedOk.item.followUpId);
+
     const drained = await router.drainNextFollowUpForNewDelegation({
       worktreeId: wt.worktreeId,
       priorAfRunId: "af_run_1",
@@ -455,7 +528,7 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
     expect(router.validateReadOnlyPtyViewer(viewer.viewerToken).generation).toBe(1);
 
     expect(router.detachReadOnlyPtyViewer(viewer.viewerToken)).toBe(true);
-    expect(sessionAlive).toBe(true);
+    expect(terminateSpy).not.toHaveBeenCalled();
     expect(() => router.validateReadOnlyPtyViewer(viewer.viewerToken)).toThrowError(
       expect.objectContaining({ code: "E_PTY_VIEWER_EXPIRED" }),
     );
@@ -464,13 +537,25 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, Manager, Boot Reconc
       sessionId: "pty_sess_1",
       generation: 1,
     });
+    expect(router.validateReadOnlyPtyViewer(viewer2.viewerToken).sessionId).toBe("pty_sess_1");
+
     sessionGeneration = 2;
     expect(() => router.validateReadOnlyPtyViewer(viewer2.viewerToken)).toThrow(
       FollowUpRouterError,
     );
-    sessionAlive = false;
+    terminateSpy();
     expect(() =>
       router.createReadOnlyPtyViewDescriptor({ sessionId: "pty_sess_1", generation: 2 }),
+    ).toThrowError(expect.objectContaining({ code: "E_PTY_SESSION_MISMATCH" }));
+
+    const noRegistryRouter = new FollowUpRouter({
+      store,
+      controlBridge: { readRunStatus: vi.fn() },
+      approvalConsume: { consumeFollowUpApproval: vi.fn() },
+      delegationSubmit: { submitNewRun: vi.fn() },
+    });
+    expect(() =>
+      noRegistryRouter.createReadOnlyPtyViewDescriptor({ sessionId: "pty_sess_1", generation: 1 }),
     ).toThrowError(expect.objectContaining({ code: "E_PTY_SESSION_MISMATCH" }));
   });
 });

@@ -39,8 +39,12 @@ export interface RemoveLockedCheckoutInput {
   botId: string;
   mirrorRepoPath: string;
   checkoutPath: string;
+  expectedBaseCommitSha: string;
   forbiddenCodingRepoRoots?: readonly string[];
-  dirtyOptions?: Parameters<typeof inspectDirtyState>[1];
+  dirtyOptions?: Omit<
+    Parameters<typeof inspectDirtyState>[1],
+    "mirrorRepoPath" | "expectedBaseCommitSha"
+  >;
 }
 
 export interface RemoveLockedCheckoutOutcome {
@@ -168,7 +172,11 @@ export async function removeLockedInspectionCheckout(
   assertNotCodingCommonRepo(safeMirror, input.forbiddenCodingRepoRoots);
   assertNotCodingCommonRepo(safeCheckout, input.forbiddenCodingRepoRoots);
 
-  const inspection = await inspectDirtyState(safeCheckout, input.dirtyOptions);
+  const inspection = await inspectDirtyState(safeCheckout, {
+    ...input.dirtyOptions,
+    mirrorRepoPath: safeMirror,
+    expectedBaseCommitSha: GitCommitShaSchema.parse(input.expectedBaseCommitSha),
+  });
   if (!inspection.safeToRemove) {
     return { removed: false, inspection };
   }

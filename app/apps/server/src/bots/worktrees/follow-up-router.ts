@@ -4,11 +4,12 @@ import {
   type CodingStatusProbeResult,
   CodingStatusProbeResultSchema,
   type FollowUpItem,
+  MAX_FOLLOW_UPS_PER_WORKTREE,
   type ReadOnlyPtyViewDescriptor,
   ReadOnlyPtyViewDescriptorSchema,
   SafeIdentifierSchema,
 } from "../../../../../packages/contracts/src/p45-worktrees";
-import type { WorktreeStore } from "./worktree-store";
+import { type WorktreeStore, WorktreeStoreError } from "./worktree-store";
 
 const UUIDV5_NAMESPACE_BYTES = Buffer.from("6ba7b8109dad11d180b400c04fd430c8", "hex");
 
@@ -197,6 +198,17 @@ export class FollowUpRouter {
       params.rawAcceptance,
     );
 
+    const preCheck = this.store.checkFollowUpEnqueue(params.worktreeId, briefSha256);
+    if (preCheck.status === "duplicate") {
+      return { item: preCheck.existing, deduplicated: true };
+    }
+    if (preCheck.status === "full") {
+      throw new WorktreeStoreError(
+        "E_FOLLOWUP_QUEUE_FULL",
+        `Follow-up queue cap (${MAX_FOLLOW_UPS_PER_WORKTREE}) exceeded for worktree "${params.worktreeId}"`,
+      );
+    }
+
     if (params.taint === 1) {
       if (!params.approvalId || params.approvalId.trim().length === 0) {
         throw new FollowUpRouterError(
@@ -255,20 +267,26 @@ export class FollowUpRouter {
       );
     }
 
-    const requestId = computeDeterministicDelegationRequestId(
-      next.repoId,
-      next.rawTask,
-      next.rawAcceptance,
-    );
-    const dispatched = this.store.markFollowUpDispatched(next.followUpId, requestId);
-    const submission = await this.delegationSubmit.submitNewRun({
-      requestId,
-      botId: next.botId,
-      repoId: next.repoId,
-      rawTask: next.rawTask,
-      rawAcceptance: next.rawAcceptance,
-    });
+    const requestId =
+      next.delegatedRequestId ??
+      computeDeterministicDelegationRequestId(next.repoId, next.rawTask, next.rawAcceptance);
 
+    this.store.beginDispatchFollowUp(next.followUpId, requestId);
+    let submission: { afRunId: string };
+    try {
+      submission = await this.delegationSubmit.submitNewRun({
+        requestId,
+        botId: next.botId,
+        repoId: next.repoId,
+        rawTask: next.rawTask,
+        rawAcceptance: next.rawAcceptance,
+      });
+    } catch (err) {
+      this.store.rollbackDispatchFollowUp(next.followUpId);
+      throw err;
+    }
+
+    const dispatched = this.store.completeDispatchFollowUp(next.followUpId);
     return {
       followUp: dispatched,
       requestId,
@@ -281,14 +299,18 @@ export class FollowUpRouter {
     generation: number;
   }): ReadOnlyPtyViewDescriptor {
     const safeSessionId = SafeIdentifierSchema.parse(params.sessionId);
-    if (this.ptyRegistry) {
-      const live = this.ptyRegistry.getLiveSession(safeSessionId);
-      if (!live?.alive || live.generation !== params.generation) {
-        throw new FollowUpRouterError(
-          "E_PTY_SESSION_MISMATCH",
-          `Live PTY session "${safeSessionId}" generation ${params.generation} mismatch`,
-        );
-      }
+    if (!this.ptyRegistry) {
+      throw new FollowUpRouterError(
+        "E_PTY_SESSION_MISMATCH",
+        "PTY session registry is required to issue a verified read-only viewer token",
+      );
+    }
+    const live = this.ptyRegistry.getLiveSession(safeSessionId);
+    if (!live?.alive || live.generation !== params.generation) {
+      throw new FollowUpRouterError(
+        "E_PTY_SESSION_MISMATCH",
+        `Live PTY session "${safeSessionId}" generation ${params.generation} mismatch`,
+      );
     }
     const now = this.clock();
     const descriptor = ReadOnlyPtyViewDescriptorSchema.parse({
@@ -316,14 +338,18 @@ export class FollowUpRouter {
       this.ptyViewers.delete(viewerToken);
       throw new FollowUpRouterError("E_PTY_VIEWER_EXPIRED", "PTY viewer token expired");
     }
-    if (this.ptyRegistry) {
-      const live = this.ptyRegistry.getLiveSession(found.sessionId);
-      if (!live?.alive || live.generation !== found.generation) {
-        throw new FollowUpRouterError(
-          "E_PTY_SESSION_MISMATCH",
-          `PTY session "${found.sessionId}" generation invalidated`,
-        );
-      }
+    if (!this.ptyRegistry) {
+      throw new FollowUpRouterError(
+        "E_PTY_SESSION_MISMATCH",
+        "PTY session registry unavailable for viewer validation",
+      );
+    }
+    const live = this.ptyRegistry.getLiveSession(found.sessionId);
+    if (!live?.alive || live.generation !== found.generation) {
+      throw new FollowUpRouterError(
+        "E_PTY_SESSION_MISMATCH",
+        `PTY session "${found.sessionId}" generation invalidated`,
+      );
     }
     return { ...found };
   }

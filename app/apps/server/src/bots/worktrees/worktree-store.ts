@@ -20,6 +20,7 @@ export class WorktreeStoreError extends Error {
     | "E_RETIRED_TOMBSTONE_IMMUTABLE"
     | "E_WORKTREE_NOT_FOUND"
     | "E_WORKTREE_DUPLICATE"
+    | "E_INVALID_STATE_TRANSITION"
     | "E_FOLLOWUP_QUEUE_FULL"
     | "E_FOLLOWUP_NOT_FOUND";
 
@@ -29,6 +30,7 @@ export class WorktreeStoreError extends Error {
       | "E_RETIRED_TOMBSTONE_IMMUTABLE"
       | "E_WORKTREE_NOT_FOUND"
       | "E_WORKTREE_DUPLICATE"
+      | "E_INVALID_STATE_TRANSITION"
       | "E_FOLLOWUP_QUEUE_FULL"
       | "E_FOLLOWUP_NOT_FOUND",
     message: string,
@@ -38,6 +40,15 @@ export class WorktreeStoreError extends Error {
     this.code = code;
   }
 }
+
+const LEGAL_WORKTREE_TRANSITIONS: Record<BotWorktreeStatus, ReadonlySet<BotWorktreeStatus>> = {
+  PREPARING: new Set(["ACTIVE", "FAILED", "RELEASING", "RESTORE_QUARANTINE"]),
+  ACTIVE: new Set(["RELEASING", "RESTORE_QUARANTINE"]),
+  RELEASING: new Set(["RELEASED", "RESTORE_QUARANTINE"]),
+  RESTORE_QUARANTINE: new Set(["RELEASING"]),
+  FAILED: new Set(["RELEASING", "RESTORE_QUARANTINE"]),
+  RELEASED: new Set([]),
+};
 
 export interface AllocateWorktreeInput {
   worktreeId?: string;
@@ -181,9 +192,9 @@ export class WorktreeStore {
         this.db.exec("COMMIT");
         return result;
       } catch (err) {
-        try {
+        if (this.db.isTransaction) {
           this.db.exec("ROLLBACK");
-        } catch {}
+        }
         throw err;
       }
     }
@@ -193,10 +204,10 @@ export class WorktreeStore {
       this.db.exec(`RELEASE SAVEPOINT ${sp}`);
       return result;
     } catch (err) {
-      try {
+      if (this.db.isTransaction) {
         this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {}
+      }
       throw err;
     }
   }
@@ -268,7 +279,7 @@ export class WorktreeStore {
         brief_sha256 TEXT NOT NULL CHECK (length(brief_sha256) = 64),
         taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
         approval_id TEXT,
-        status TEXT NOT NULL CHECK (status IN ('queued','dispatched','cancelled')),
+        status TEXT NOT NULL CHECK (status IN ('queued','dispatching','dispatched','cancelled')),
         delegated_request_id TEXT,
         created_at INTEGER NOT NULL,
         dispatched_at INTEGER,
@@ -358,18 +369,54 @@ export class WorktreeStore {
     return rows.map(mapWorktreeRow);
   }
 
-  transitionWorktreeStatus(worktreeId: string, nextStatus: BotWorktreeStatus): BotWorktreeRecord {
-    const validatedStatus = BotWorktreeStatusSchema.parse(nextStatus);
+  transitionWorktreeStatus(
+    worktreeId: string,
+    expectedFromStatuses: readonly BotWorktreeStatus[],
+    nextStatus: BotWorktreeStatus,
+  ): BotWorktreeRecord {
+    const validatedNext = BotWorktreeStatusSchema.parse(nextStatus);
+    if (expectedFromStatuses.length === 0) {
+      throw new WorktreeStoreError(
+        "E_INVALID_STATE_TRANSITION",
+        "expectedFromStatuses must not be empty",
+      );
+    }
+    const allowedFrom: BotWorktreeStatus[] = [];
+    for (const from of expectedFromStatuses) {
+      const parsedFrom = BotWorktreeStatusSchema.parse(from);
+      if (LEGAL_WORKTREE_TRANSITIONS[parsedFrom].has(validatedNext)) {
+        allowedFrom.push(parsedFrom);
+      }
+    }
+    if (allowedFrom.length === 0) {
+      throw new WorktreeStoreError(
+        "E_INVALID_STATE_TRANSITION",
+        `Illegal state transition to "${validatedNext}" from [${expectedFromStatuses.join(", ")}]`,
+      );
+    }
+
     const now = this.clock();
+    const placeholders = allowedFrom.map(() => "?").join(", ");
     try {
       return this.runInSavepoint(() => {
         const res = this.db
-          .prepare("UPDATE bot_worktrees SET status = ?, updated_at = ? WHERE worktree_id = ?")
-          .run(validatedStatus, now, worktreeId);
+          .prepare(
+            `UPDATE bot_worktrees
+             SET status = ?, updated_at = ?
+             WHERE worktree_id = ? AND status IN (${placeholders})`,
+          )
+          .run(validatedNext, now, worktreeId, ...allowedFrom);
         if (res.changes === 0) {
+          const existing = this.getWorktree(worktreeId);
+          if (!existing) {
+            throw new WorktreeStoreError(
+              "E_WORKTREE_NOT_FOUND",
+              `Worktree "${worktreeId}" not found`,
+            );
+          }
           throw new WorktreeStoreError(
-            "E_WORKTREE_NOT_FOUND",
-            `Worktree "${worktreeId}" not found`,
+            "E_INVALID_STATE_TRANSITION",
+            `CAS transition failed for "${worktreeId}": current status "${existing.status}" cannot transition to "${validatedNext}"`,
           );
         }
         const updated = this.getWorktree(worktreeId);
@@ -397,11 +444,19 @@ export class WorktreeStore {
             `Worktree "${worktreeId}" not found`,
           );
         }
-        this.db
+        const res = this.db
           .prepare(
-            "UPDATE bot_worktrees SET status = 'RELEASED', updated_at = ? WHERE worktree_id = ?",
+            `UPDATE bot_worktrees
+             SET status = 'RELEASED', updated_at = ?
+             WHERE worktree_id = ? AND status IN ('PREPARING', 'ACTIVE', 'RELEASING', 'RESTORE_QUARANTINE', 'FAILED')`,
           )
           .run(now, worktreeId);
+        if (res.changes === 0) {
+          throw new WorktreeStoreError(
+            "E_RETIRED_SLUG_OR_PATH_REUSE",
+            `Worktree "${worktreeId}" is already retired`,
+          );
+        }
         const tombstone = RetiredWorktreeSlugSchema.parse({
           slug: existing.slug,
           canonicalPath: existing.canonicalPath,
@@ -456,31 +511,42 @@ export class WorktreeStore {
     });
   }
 
+  checkFollowUpEnqueue(
+    worktreeId: string,
+    briefSha256: string,
+  ): { status: "ok" } | { status: "duplicate"; existing: FollowUpItem } | { status: "full" } {
+    const worktree = this.getWorktree(worktreeId);
+    if (!worktree) {
+      throw new WorktreeStoreError("E_WORKTREE_NOT_FOUND", `Worktree "${worktreeId}" not found`);
+    }
+    const existing = this.db
+      .prepare("SELECT * FROM bot_worktree_followups WHERE worktree_id = ? AND brief_sha256 = ?")
+      .get(worktreeId, briefSha256) as FollowUpRow | undefined;
+    if (existing) {
+      return { status: "duplicate", existing: mapFollowUpRow(existing) };
+    }
+    const countRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM bot_worktree_followups WHERE worktree_id = ? AND status IN ('queued', 'dispatching')",
+      )
+      .get(worktreeId) as { cnt: number };
+    if ((countRow?.cnt ?? 0) >= MAX_FOLLOW_UPS_PER_WORKTREE) {
+      return { status: "full" };
+    }
+    return { status: "ok" };
+  }
+
   enqueueFollowUp(input: EnqueueFollowUpRecordInput): {
     item: FollowUpItem;
     deduplicated: boolean;
   } {
     const now = this.clock();
     return this.runInSavepoint(() => {
-      const worktree = this.getWorktree(input.worktreeId);
-      if (!worktree) {
-        throw new WorktreeStoreError(
-          "E_WORKTREE_NOT_FOUND",
-          `Worktree "${input.worktreeId}" not found`,
-        );
+      const check = this.checkFollowUpEnqueue(input.worktreeId, input.briefSha256);
+      if (check.status === "duplicate") {
+        return { item: check.existing, deduplicated: true };
       }
-      const existing = this.db
-        .prepare("SELECT * FROM bot_worktree_followups WHERE worktree_id = ? AND brief_sha256 = ?")
-        .get(input.worktreeId, input.briefSha256) as FollowUpRow | undefined;
-      if (existing) {
-        return { item: mapFollowUpRow(existing), deduplicated: true };
-      }
-      const countRow = this.db
-        .prepare(
-          "SELECT COUNT(*) AS cnt FROM bot_worktree_followups WHERE worktree_id = ? AND status = 'queued'",
-        )
-        .get(input.worktreeId) as { cnt: number };
-      if ((countRow?.cnt ?? 0) >= MAX_FOLLOW_UPS_PER_WORKTREE) {
+      if (check.status === "full") {
         throw new WorktreeStoreError(
           "E_FOLLOWUP_QUEUE_FULL",
           `Follow-up queue cap (${MAX_FOLLOW_UPS_PER_WORKTREE}) exceeded for worktree "${input.worktreeId}"`,
@@ -536,20 +602,70 @@ export class WorktreeStore {
     return rows.map(mapFollowUpRow);
   }
 
-  markFollowUpDispatched(followUpId: string, delegatedRequestId: string): FollowUpItem {
+  beginDispatchFollowUp(followUpId: string, delegatedRequestId: string): FollowUpItem {
+    return this.runInSavepoint(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE bot_worktree_followups
+           SET status = 'dispatching', delegated_request_id = ?
+           WHERE follow_up_id = ? AND status = 'queued'`,
+        )
+        .run(delegatedRequestId, followUpId);
+      if (res.changes === 0) {
+        throw new WorktreeStoreError(
+          "E_FOLLOWUP_NOT_FOUND",
+          `Queued follow-up "${followUpId}" not found for dispatch`,
+        );
+      }
+      const row = this.db
+        .prepare("SELECT * FROM bot_worktree_followups WHERE follow_up_id = ?")
+        .get(followUpId) as FollowUpRow | undefined;
+      if (!row) {
+        throw new WorktreeStoreError("E_FOLLOWUP_NOT_FOUND", `Follow-up "${followUpId}" not found`);
+      }
+      return mapFollowUpRow(row);
+    });
+  }
+
+  completeDispatchFollowUp(followUpId: string): FollowUpItem {
     const now = this.clock();
     return this.runInSavepoint(() => {
       const res = this.db
         .prepare(
           `UPDATE bot_worktree_followups
-           SET status = 'dispatched', delegated_request_id = ?, dispatched_at = ?
-           WHERE follow_up_id = ? AND status = 'queued'`,
+           SET status = 'dispatched', dispatched_at = ?
+           WHERE follow_up_id = ? AND status = 'dispatching'`,
         )
-        .run(delegatedRequestId, now, followUpId);
+        .run(now, followUpId);
       if (res.changes === 0) {
         throw new WorktreeStoreError(
           "E_FOLLOWUP_NOT_FOUND",
-          `Queued follow-up "${followUpId}" not found`,
+          `Dispatching follow-up "${followUpId}" not found`,
+        );
+      }
+      const row = this.db
+        .prepare("SELECT * FROM bot_worktree_followups WHERE follow_up_id = ?")
+        .get(followUpId) as FollowUpRow | undefined;
+      if (!row) {
+        throw new WorktreeStoreError("E_FOLLOWUP_NOT_FOUND", `Follow-up "${followUpId}" not found`);
+      }
+      return mapFollowUpRow(row);
+    });
+  }
+
+  rollbackDispatchFollowUp(followUpId: string): FollowUpItem {
+    return this.runInSavepoint(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE bot_worktree_followups
+           SET status = 'queued'
+           WHERE follow_up_id = ? AND status = 'dispatching'`,
+        )
+        .run(followUpId);
+      if (res.changes === 0) {
+        throw new WorktreeStoreError(
+          "E_FOLLOWUP_NOT_FOUND",
+          `Dispatching follow-up "${followUpId}" not found for rollback`,
         );
       }
       const row = this.db
