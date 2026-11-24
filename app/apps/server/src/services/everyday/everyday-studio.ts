@@ -1,12 +1,17 @@
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   constants,
   fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
+  renameSync,
+  type Stats,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
@@ -105,18 +110,136 @@ function assertNotSymlink(targetPath: string, code: string): void {
   }
 }
 
+function sameInode(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+interface PinnedDir {
+  readonly fd: number | null;
+  readonly path: string;
+  readonly stat: Stats;
+}
+
+function isSymlinkOpenError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ELOOP" || code === "ENOTDIR";
+}
+
+function openDirHandleNoFollow(targetPath: string, code: string): number {
+  const flags = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  try {
+    return openSync(targetPath, flags);
+  } catch (error) {
+    if (isSymlinkOpenError(error)) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+    throw error;
+  }
+}
+
+function openPinnedRoot(rootPath: string, code: string): PinnedDir {
+  const realRoot = realpathSync(rootPath);
+  if (process.platform === "win32") {
+    const stat = lstatSync(realRoot);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw badRequest("Invalid target directory", code);
+    }
+    return { fd: null, path: realRoot, stat };
+  }
+  const fd = openDirHandleNoFollow(realRoot, code);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isDirectory()) {
+      throw badRequest("Invalid target directory", code);
+    }
+    return { fd, path: realRoot, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function openContainedDirectory(parent: PinnedDir, childName: string, code: string): PinnedDir {
+  const target = join(parent.path, childName);
+  if (process.platform === "win32") {
+    assertNotSymlink(target, code);
+    try {
+      mkdirSync(target, { mode: 0o700, recursive: false });
+    } catch (mkdirErr) {
+      if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+    }
+    assertNotSymlink(target, code);
+    const resolved = realpathSync(target);
+    if (resolved !== target) {
+      throw badRequest("Invalid target directory", code);
+    }
+    const stat = lstatSync(resolved);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw badRequest("Invalid target directory", code);
+    }
+    return { fd: null, path: resolved, stat };
+  }
+  let fd: number;
+  try {
+    fd = openDirHandleNoFollow(target, code);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    try {
+      mkdirSync(target, { mode: 0o700 });
+    } catch (mkdirErr) {
+      if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+    }
+    fd = openDirHandleNoFollow(target, code);
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isDirectory()) {
+      throw badRequest("Invalid target directory", code);
+    }
+    try {
+      fchmodSync(fd, 0o700);
+    } catch {}
+    const currentParentStat = lstatSync(parent.path);
+    if (!sameInode(currentParentStat, parent.stat)) {
+      throw badRequest("Invalid target directory", code);
+    }
+    const linkStat = lstatSync(target);
+    if (
+      linkStat.isSymbolicLink() ||
+      !sameInode(linkStat, stat) ||
+      realpathSync(target) !== target
+    ) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+    return { fd, path: target, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function closePinnedDir(dir: PinnedDir | null): void {
+  if (dir?.fd !== null && dir?.fd !== undefined) {
+    closeSync(dir.fd);
+  }
+}
+
 export function ensureEverydayWorkspace(home: string): string {
   const dir = everydayWorkspaceDir(home);
   assertNotSymlink(dir, "invalid_workspace");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  assertNotSymlink(dir, "invalid_workspace");
-  const expectedReal = join(realpathSync(home), "everyday-workspace");
-  if (realpathSync(dir) !== expectedReal) {
-    throw badRequest("Everyday workspace escapes home directory", "invalid_workspace");
-  }
+  const root = openPinnedRoot(home, "invalid_workspace");
+  let ws: PinnedDir | null = null;
   try {
-    chmodSync(dir, 0o700);
-  } catch {}
+    ws = openContainedDirectory(root, "everyday-workspace", "invalid_workspace");
+    if (process.platform === "win32") {
+      try {
+        chmodSync(ws.path, 0o700);
+      } catch {}
+    }
+  } finally {
+    closePinnedDir(ws);
+    closePinnedDir(root);
+  }
   return dir;
 }
 
@@ -230,49 +353,112 @@ function assertSafeFilename(raw: string): string {
   return trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
 }
 
+function assertDestinationSafe(fullPath: string): void {
+  try {
+    const existing = lstatSync(fullPath);
+    if (existing.isSymbolicLink()) {
+      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+    }
+    if (existing.isDirectory()) {
+      throw badRequest("Invalid filename", "invalid_filename");
+    }
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function assertChainIntact(homeDir: PinnedDir, wsDir: PinnedDir, subDir: PinnedDir): void {
+  if (process.platform === "win32") {
+    if (realpathSync(subDir.path) !== subDir.path) {
+      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+    }
+    return;
+  }
+  const homeStat = lstatSync(homeDir.path);
+  const wsStat = lstatSync(wsDir.path);
+  const subStat = lstatSync(subDir.path);
+  if (
+    homeStat.isSymbolicLink() ||
+    wsStat.isSymbolicLink() ||
+    subStat.isSymbolicLink() ||
+    !sameInode(homeStat, homeDir.stat) ||
+    !sameInode(wsStat, wsDir.stat) ||
+    !sameInode(subStat, subDir.stat)
+  ) {
+    throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+  }
+}
+
 function writeContainedMarkdown(
-  workspaceRoot: string,
+  home: string,
   subdir: "notes" | "prds",
   fileName: string,
   markdown: string,
 ): string {
-  assertNotSymlink(workspaceRoot, "invalid_filename");
-  const realRoot = realpathSync(workspaceRoot);
-  const dir = join(realRoot, subdir);
-  assertNotSymlink(dir, "invalid_filename");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  assertNotSymlink(dir, "invalid_filename");
-  const resolvedDir = realpathSync(dir);
-  if (resolvedDir !== join(realRoot, subdir)) {
-    throw badRequest("Invalid target directory", "invalid_filename");
-  }
+  const homeDir = openPinnedRoot(home, "invalid_filename");
+  let wsDir: PinnedDir | null = null;
+  let subDir: PinnedDir | null = null;
+  let tempPath: string | null = null;
   try {
-    chmodSync(resolvedDir, 0o700);
-  } catch {}
-  const fullPath = resolve(resolvedDir, fileName);
-  if (!fullPath.startsWith(`${resolvedDir}${sep}`)) {
-    throw badRequest("Invalid filename", "invalid_filename");
-  }
-  const flags =
-    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
-  let fd: number;
-  try {
-    fd = openSync(fullPath, flags, 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
-      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+    wsDir = openContainedDirectory(homeDir, "everyday-workspace", "invalid_filename");
+    subDir = openContainedDirectory(wsDir, subdir, "invalid_filename");
+    const fullPath = resolve(subDir.path, fileName);
+    if (!fullPath.startsWith(`${subDir.path}${sep}`)) {
+      throw badRequest("Invalid filename", "invalid_filename");
     }
-    throw error;
-  }
-  try {
-    writeFileSync(fd, markdown, "utf8");
+    assertDestinationSafe(fullPath);
+
+    const tempName = `.promote-${randomBytes(12).toString("hex")}.tmp`;
+    const candidateTempPath = join(subDir.path, tempName);
+    const flags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    let fd: number;
     try {
-      fchmodSync(fd, 0o600);
-    } catch {}
+      fd = openSync(candidateTempPath, flags, 0o600);
+    } catch (error) {
+      if (isSymlinkOpenError(error)) {
+        throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+      }
+      throw error;
+    }
+    tempPath = candidateTempPath;
+    let tempStat: Stats;
+    try {
+      tempStat = fstatSync(fd);
+      if (!tempStat.isFile() || tempStat.nlink !== 1) {
+        throw badRequest("Invalid filename", "invalid_filename");
+      }
+      assertChainIntact(homeDir, wsDir, subDir);
+      writeFileSync(fd, markdown, "utf8");
+      try {
+        fchmodSync(fd, 0o600);
+      } catch {}
+    } finally {
+      closeSync(fd);
+    }
+
+    assertChainIntact(homeDir, wsDir, subDir);
+    if (process.platform !== "win32") {
+      const currentTempStat = lstatSync(candidateTempPath);
+      if (currentTempStat.isSymbolicLink() || !sameInode(currentTempStat, tempStat)) {
+        throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+      }
+    }
+    assertDestinationSafe(fullPath);
+    renameSync(candidateTempPath, fullPath);
+    tempPath = null;
+    return fullPath;
   } finally {
-    closeSync(fd);
+    if (tempPath !== null) {
+      try {
+        unlinkSync(tempPath);
+      } catch {}
+    }
+    closePinnedDir(subDir);
+    closePinnedDir(wsDir);
+    closePinnedDir(homeDir);
   }
-  return fullPath;
 }
 
 interface ConversationMessage {
@@ -420,7 +606,7 @@ export async function promoteEverydaySession(
   if (req.target === "note") {
     const fileName = req.filename ? assertSafeFilename(req.filename) : `${slug}-${dateStr}.md`;
     const markdown = renderNoteMarkdown(session, title, messages, now);
-    const fullPath = writeContainedMarkdown(workspaceRoot, "notes", fileName, markdown);
+    const fullPath = writeContainedMarkdown(deps.home, "notes", fileName, markdown);
     return { target: "note", path: fullPath, fileName, markdown };
   }
 
@@ -428,7 +614,7 @@ export async function promoteEverydaySession(
   const prdMarkdown = renderPrdMarkdown(session, title, fallbackPurpose, messages, now);
 
   if (req.target === "prd") {
-    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
+    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
     return { target: "prd", path: prdPath, fileName: prdFileName, markdown: prdMarkdown };
   }
 
@@ -451,7 +637,7 @@ export async function promoteEverydaySession(
     }
     const parsed = parseProjectAddOutput(result);
     const projectId = parsed.ok ? parsed.project.id : null;
-    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
+    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
     return {
       target: "project",
       action: "registered_project",
@@ -470,7 +656,7 @@ export async function promoteEverydaySession(
 
   if (req.projectId) {
     const project = deps.projects.get(req.projectId);
-    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
+    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
     return {
       target: "project",
       action: "draft_card",
@@ -487,7 +673,7 @@ export async function promoteEverydaySession(
     };
   }
 
-  const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
+  const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
   return {
     target: "project",
     action: "draft_card",

@@ -112,7 +112,14 @@ export class TailscaleMobileManager {
   private exchangeTimestamps: number[] = [];
   private readonly wsTickets = new Map<string, WsTicketEntry>();
   private healthTimer: NodeJS.Timeout | undefined;
-  private transitionInFlight: Promise<unknown> | null = null;
+  private transitionQueue: Promise<void> = Promise.resolve();
+  private activeTransitions = 0;
+  private activeDisablePromise: Promise<TailscaleStatus> | null = null;
+  private pendingServeCleanup: {
+    readonly magicDnsName: string;
+    readonly servePort: number;
+    readonly targetPort: number;
+  } | null = null;
 
   constructor(opts: TailscaleMobileManagerOptions) {
     this.store = opts.store;
@@ -197,32 +204,43 @@ export class TailscaleMobileManager {
     if (!this.featureEnabled) {
       throw featureDisabledError("tailscaleMobile", "Tailscale mobile access is disabled.");
     }
-    if (this.transitionInFlight !== null || this.state === "checking") {
+    if (this.activeTransitions > 0 || this.state === "checking") {
       throw conflict(
         "Tailscale mobile ingress transition is already in progress.",
         "tailscale_busy",
       );
     }
-    if (this.enabled && this.servePort === servePort) {
+    if (this.enabled && this.servePort === servePort && this.pendingServeCleanup === null) {
       return this.status();
     }
-    const run = this.runEnable(servePort);
-    this.transitionInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (this.transitionInFlight === run) {
-        this.transitionInFlight = null;
+    this.activeTransitions += 1;
+    const prev = this.transitionQueue;
+    const run = (async () => {
+      await prev.catch(() => {});
+      try {
+        return await this.runEnable(servePort);
+      } finally {
+        this.activeTransitions -= 1;
       }
-    }
+    })();
+    this.transitionQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async runEnable(servePort: number): Promise<TailscaleStatus> {
-    if (this.enabled || this.tsListener.port > 0) {
+    if (this.enabled || this.tsListener.port > 0 || this.pendingServeCleanup !== null) {
       await this.performDisable();
     }
     this.state = "checking";
     this.lastError = null;
+    let probeTarget: {
+      readonly magicDnsName: string;
+      readonly servePort: number;
+      readonly targetPort: number;
+    } | null = null;
     try {
       const info = await this.adapter.preflight();
       const targetPort = await this.tsListener.listen(0, "127.0.0.1");
@@ -238,6 +256,11 @@ export class TailscaleMobileManager {
       this.servePort = servePort;
       this.baseUrl = formatTailscaleBaseUrl(info.magicDnsName, servePort);
       const hostId = await this.resolveHostId();
+      probeTarget = {
+        magicDnsName: info.magicDnsName,
+        servePort,
+        targetPort,
+      };
       const { magicDnsName, baseUrl } = await this.adapter.configureAndProbeServe({
         magicDnsName: info.magicDnsName,
         servePort,
@@ -256,6 +279,9 @@ export class TailscaleMobileManager {
       this.state = "disabled";
       this.magicDnsName = null;
       this.baseUrl = null;
+      if (error instanceof TailscaleCliError && error.cleanupIncomplete && probeTarget !== null) {
+        this.pendingServeCleanup = probeTarget;
+      }
       const code = error instanceof TailscaleCliError ? error.code : "tailscale_enable_failed";
       const message =
         error instanceof TailscaleCliError ? error.message : "Failed to enable Tailscale Serve.";
@@ -265,19 +291,27 @@ export class TailscaleMobileManager {
   }
 
   async disable(): Promise<TailscaleStatus> {
-    const inFlight = this.transitionInFlight;
-    if (inFlight !== null) {
-      await inFlight.catch(() => {});
+    if (this.activeDisablePromise !== null) {
+      return this.activeDisablePromise;
     }
-    const run = this.performDisable();
-    this.transitionInFlight = run;
-    try {
-      return await run;
-    } finally {
-      if (this.transitionInFlight === run) {
-        this.transitionInFlight = null;
-      }
-    }
+    this.activeTransitions += 1;
+    const prev = this.transitionQueue;
+    let run: Promise<TailscaleStatus>;
+    run = prev
+      .catch(() => {})
+      .then(() => this.performDisable())
+      .finally(() => {
+        if (this.activeDisablePromise === run) {
+          this.activeDisablePromise = null;
+        }
+        this.activeTransitions -= 1;
+      });
+    this.activeDisablePromise = run;
+    this.transitionQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async performDisable(): Promise<TailscaleStatus> {
@@ -289,21 +323,44 @@ export class TailscaleMobileManager {
     const prevDns = this.magicDnsName;
     const prevServePort = this.servePort;
     const prevTargetPort = this.tsListener.port;
+    if (prevDns && prevTargetPort > 0) {
+      this.pendingServeCleanup = {
+        magicDnsName: prevDns,
+        servePort: prevServePort,
+        targetPort: prevTargetPort,
+      };
+    }
     this.state = "disabled";
     this.magicDnsName = null;
     this.baseUrl = null;
     this.tsListener.dropAll();
     await this.tsListener.close();
-    if (prevDns && prevTargetPort > 0) {
-      await this.adapter
-        .disableServe({
-          magicDnsName: prevDns,
-          servePort: prevServePort,
-          targetPort: prevTargetPort,
-        })
-        .catch(() => {});
-    }
+    await this.flushPendingServeCleanup();
     return this.status();
+  }
+
+  private async flushPendingServeCleanup(): Promise<void> {
+    const target = this.pendingServeCleanup;
+    if (!target) return;
+    let removed = false;
+    try {
+      removed = await this.adapter.disableServe(target);
+    } catch {
+      removed = false;
+    }
+    if (!removed) {
+      const message =
+        "Failed to remove Tailscale Serve route; retry disabling Tailscale mobile access.";
+      this.lastError = {
+        code: "tailscale_disable_serve_failed",
+        message,
+      };
+      throw new TailscaleCliError("tailscale_disable_serve_failed", message, "unknown");
+    }
+    this.pendingServeCleanup = null;
+    if (this.lastError?.code === "tailscale_disable_serve_failed") {
+      this.lastError = null;
+    }
   }
 
   async openPairing(opts: { scope?: MobileScope } = {}): Promise<TailscalePairResponse> {
@@ -531,7 +588,11 @@ export class TailscaleMobileManager {
   }
 
   async close(): Promise<void> {
-    await this.disable();
+    await this.disable().catch((err) => {
+      this.log(
+        `tailscale mobile close cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
   }
 
   private async resolveHostId(): Promise<string> {

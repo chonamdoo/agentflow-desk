@@ -94,12 +94,19 @@ export function classifyTailscaleStderr(stderr: string): TailscaleStderrDiagnost
 export class TailscaleCliError extends Error {
   readonly code: string;
   readonly stderrDiagnostic: TailscaleStderrDiagnostic;
+  readonly cleanupIncomplete: boolean;
 
-  constructor(code: string, message: string, stderrDiagnostic: TailscaleStderrDiagnostic) {
+  constructor(
+    code: string,
+    message: string,
+    stderrDiagnostic: TailscaleStderrDiagnostic,
+    cleanupIncomplete = false,
+  ) {
     super(message);
     this.name = "TailscaleCliError";
     this.code = code;
     this.stderrDiagnostic = stderrDiagnostic;
+    this.cleanupIncomplete = cleanupIncomplete;
   }
 }
 
@@ -131,8 +138,11 @@ export class TailscaleServeCollisionError extends TailscaleCliError {
 }
 
 export class TailscaleProbeMismatchError extends TailscaleCliError {
-  constructor(message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.") {
-    super("tailscale_probe_mismatch", message, "unknown");
+  constructor(
+    message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.",
+    cleanupIncomplete = false,
+  ) {
+    super("tailscale_probe_mismatch", message, "unknown", cleanupIncomplete);
     this.name = "TailscaleProbeMismatchError";
   }
 }
@@ -438,10 +448,20 @@ export class TailscaleServeAdapter {
     );
     if (serveRes.timedOut || serveRes.code !== 0) {
       const diag = classifyTailscaleStderr(serveRes.stderr);
+      let cleanupIncomplete = false;
+      if (serveRes.timedOut) {
+        const cleaned = await this.disableServe({
+          magicDnsName: opts.magicDnsName,
+          servePort: opts.servePort,
+          targetPort: opts.targetPort,
+        }).catch(() => false);
+        cleanupIncomplete = !cleaned;
+      }
       throw new TailscaleCliError(
         "tailscale_serve_failed",
         `Tailscale serve configuration failed (${diag}).`,
         diag,
+        cleanupIncomplete,
       );
     }
 
@@ -451,12 +471,12 @@ export class TailscaleServeAdapter {
     });
     const parsed = probe.ok ? TailscaleEnvironmentInfo.safeParse(probe.body) : undefined;
     if (!parsed?.success || parsed.data.environmentId !== opts.expectedEnvironmentId) {
-      await this.disableServe({
+      const cleaned = await this.disableServe({
         magicDnsName: opts.magicDnsName,
         servePort: opts.servePort,
         targetPort: opts.targetPort,
-      }).catch(() => {});
-      throw new TailscaleProbeMismatchError();
+      }).catch(() => false);
+      throw new TailscaleProbeMismatchError(undefined, !cleaned);
     }
     return { magicDnsName: opts.magicDnsName, baseUrl };
   }
@@ -489,7 +509,8 @@ export class TailscaleServeAdapter {
     targetPort: number;
   }): Promise<boolean> {
     const holder = await this.checkRootHolder(opts);
-    if (holder !== "ours") return false;
+    if (holder === "unreadable") return false;
+    if (holder !== "ours") return true;
     const res = await this.runCommand(
       ["serve", `--https=${opts.servePort}`, "--set-path=/", "off"],
       { timeoutMs: this.commandTimeoutMs },

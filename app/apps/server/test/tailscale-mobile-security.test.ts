@@ -592,10 +592,23 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
         })
       ).status,
     ).toBe(200);
+    expect(
+      (
+        await rawHttpRequest({
+          port: tsPort,
+          method: "POST",
+          path: "/api/sessions/nonexistent-session-id/diff",
+          headers: roAuth,
+          body: { kind: "session" },
+        })
+      ).status,
+    ).toBe(404);
 
     for (const [method, path, body] of [
       ["POST", "/api/af/hold-global", { mode: "pause" }],
       ["PATCH", "/api/settings", {}],
+      ["POST", "/api/sessions/nonexistent-session-id/diff/extra", {}],
+      ["POST", "/api/sessions/nonexistent-session-id/messages", { input: { text: "hi" } }],
       ["DELETE", `/api/network/devices/${stdSession.sessionId}`, undefined],
     ] as const) {
       const denied = await rawHttpRequest({ port: tsPort, method, path, headers: roAuth, body });
@@ -1085,5 +1098,231 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     expect(firstRes.status, firstRes.text).toBe(200);
     expect(raceServer.tailscale.enabled).toBe(true);
     expect(raceServer.tailscale.tsIngressPort).toBeGreaterThan(0);
+  });
+
+  it("retains pending serve cleanup on disableServe failure, retries cleanly, and serializes overlapping disable calls", async () => {
+    let failOff = true;
+    const baseFailHarness = createFakeTailscaleHarness();
+    const flakyOffAdapter = {
+      ...baseFailHarness.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "serve" && args.at(-1) === "off" && failOff) {
+          return { code: 1, stdout: "", stderr: "tailscaled unavailable", timedOut: false };
+        }
+        return baseFailHarness.adapter.runCommand(args, opts);
+      },
+    };
+    const { server: failServer } = await startTailscaleServer({
+      harness: { ...baseFailHarness, adapter: flakyOffAdapter },
+    });
+    const localHeaders = {
+      host: `127.0.0.1:${failServer.port}`,
+      authorization: `Bearer ${TOKEN}`,
+    };
+
+    const en1 = await rawHttpRequest({
+      port: failServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: localHeaders,
+      body: {},
+    });
+    expect(en1.status, en1.text).toBe(200);
+    expect(baseFailHarness.getActiveServeTargetPort()).toBeGreaterThan(0);
+
+    const disFail = await rawHttpRequest({
+      port: failServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: localHeaders,
+      body: {},
+    });
+    expect(disFail.status, disFail.text).toBe(502);
+    expect(JSON.parse(disFail.text).error.code).toBe("tailscale_disable_serve_failed");
+    expect(failServer.tailscale.enabled).toBe(false);
+    expect(failServer.tailscale.tsIngressPort).toBeNull();
+    expect(baseFailHarness.getActiveServeTargetPort()).toBeGreaterThan(0);
+
+    const statusAfterFail = await rawHttpRequest({
+      port: failServer.port,
+      method: "GET",
+      path: "/api/network/tailscale",
+      headers: localHeaders,
+    });
+    expect(statusAfterFail.status).toBe(200);
+    expect((JSON.parse(statusAfterFail.text) as TailscaleStatus).lastError?.code).toBe(
+      "tailscale_disable_serve_failed",
+    );
+
+    const enBlocked = await rawHttpRequest({
+      port: failServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: localHeaders,
+      body: {},
+    });
+    expect(enBlocked.status, enBlocked.text).toBe(502);
+    expect(JSON.parse(enBlocked.text).error.code).toBe("tailscale_disable_serve_failed");
+
+    failOff = false;
+    const disRetry = await rawHttpRequest({
+      port: failServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: localHeaders,
+      body: {},
+    });
+    expect(disRetry.status, disRetry.text).toBe(200);
+    expect((JSON.parse(disRetry.text) as TailscaleStatus).lastError).toBeNull();
+    expect(baseFailHarness.getActiveServeTargetPort()).toBeNull();
+
+    const enRecovered = await rawHttpRequest({
+      port: failServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: localHeaders,
+      body: {},
+    });
+    expect(enRecovered.status, enRecovered.text).toBe(200);
+    expect(failServer.tailscale.enabled).toBe(true);
+
+    let releasePreflight!: () => void;
+    let releaseOff!: () => void;
+    let notifyOffStarted!: () => void;
+    const preflightGate = new Promise<void>((resolve) => {
+      releasePreflight = resolve;
+    });
+    const offGate = new Promise<void>((resolve) => {
+      releaseOff = resolve;
+    });
+    const offStarted = new Promise<void>((resolve) => {
+      notifyOffStarted = resolve;
+    });
+    let offCount = 0;
+    const raceBase = createFakeTailscaleHarness();
+    let gateFirstStatus = true;
+    const raceAdapter = {
+      ...raceBase.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "status" && args[1] === "--json" && gateFirstStatus) {
+          gateFirstStatus = false;
+          await preflightGate;
+        }
+        if (args[0] === "serve" && args.at(-1) === "off") {
+          offCount += 1;
+          notifyOffStarted();
+          await offGate;
+        }
+        return raceBase.adapter.runCommand(args, opts);
+      },
+    };
+    const { server: queueServer } = await startTailscaleServer({
+      harness: { ...raceBase, adapter: raceAdapter },
+    });
+    const qHeaders = {
+      host: `127.0.0.1:${queueServer.port}`,
+      authorization: `Bearer ${TOKEN}`,
+    };
+
+    const enableInFlight = rawHttpRequest({
+      port: queueServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: qHeaders,
+      body: {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const disable1 = rawHttpRequest({
+      port: queueServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: qHeaders,
+      body: {},
+    });
+    const disable2 = rawHttpRequest({
+      port: queueServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: qHeaders,
+      body: {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    releasePreflight();
+    await enableInFlight;
+    await offStarted;
+
+    const overlappingEnable = await rawHttpRequest({
+      port: queueServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: qHeaders,
+      body: {},
+    });
+    expect(overlappingEnable.status, overlappingEnable.text).toBe(409);
+    expect(JSON.parse(overlappingEnable.text).error.code).toBe("tailscale_busy");
+    expect(offCount).toBe(1);
+
+    releaseOff();
+    const [d1Res, d2Res] = await Promise.all([disable1, disable2]);
+    expect(d1Res.status, d1Res.text).toBe(200);
+    expect(d2Res.status, d2Res.text).toBe(200);
+    expect(offCount).toBe(1);
+    expect(raceBase.getActiveServeTargetPort()).toBeNull();
+
+    const enableAfterQueue = await rawHttpRequest({
+      port: queueServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: qHeaders,
+      body: {},
+    });
+    expect(enableAfterQueue.status, enableAfterQueue.text).toBe(200);
+    expect(queueServer.tailscale.enabled).toBe(true);
+
+    let timeoutOffFails = true;
+    const timeoutBase = createFakeTailscaleHarness();
+    const timeoutAdapter = {
+      ...timeoutBase.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "serve" && args[1] === "--bg") {
+          await timeoutBase.adapter.runCommand(args, opts);
+          return { code: null, stdout: "", stderr: "", timedOut: true };
+        }
+        if (args[0] === "serve" && args.at(-1) === "off" && timeoutOffFails) {
+          return { code: 1, stdout: "", stderr: "tailscaled busy", timedOut: false };
+        }
+        return timeoutBase.adapter.runCommand(args, opts);
+      },
+    };
+    const { server: timeoutServer } = await startTailscaleServer({
+      harness: { ...timeoutBase, adapter: timeoutAdapter },
+    });
+    const tHeaders = {
+      host: `127.0.0.1:${timeoutServer.port}`,
+      authorization: `Bearer ${TOKEN}`,
+    };
+    const timedOutEnable = await rawHttpRequest({
+      port: timeoutServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: tHeaders,
+      body: {},
+    });
+    expect(timedOutEnable.status).toBe(502);
+    expect(JSON.parse(timedOutEnable.text).error.code).toBe("tailscale_serve_failed");
+    expect(timeoutBase.getActiveServeTargetPort()).toBeGreaterThan(0);
+
+    timeoutOffFails = false;
+    const cleanedTimeout = await rawHttpRequest({
+      port: timeoutServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: tHeaders,
+      body: {},
+    });
+    expect(cleanedTimeout.status, cleanedTimeout.text).toBe(200);
+    expect(timeoutBase.getActiveServeTargetPort()).toBeNull();
   });
 });

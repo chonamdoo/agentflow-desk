@@ -162,8 +162,12 @@ export function networkRoutes(ctx: NetworkRouteContext) {
     .post("/tailscale/disable", tailscaleGuard, async (c) => {
       requireLocal(c);
       setNoStore(c);
-      const status = await requireTailscale(ctx).disable();
-      return c.json(status);
+      try {
+        const status = await requireTailscale(ctx).disable();
+        return c.json(status);
+      } catch (error) {
+        return mapTailscaleError(error, c);
+      }
     })
     .post("/tailscale/pair", tailscaleGuard, async (c) => {
       requireLocal(c);
