@@ -40,6 +40,16 @@ const SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
   a: 0x07,
 };
 
+export function basenameOf(filePath: string): string {
+  const idx = filePath.lastIndexOf("/");
+  return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+}
+
+export function dirnameOf(filePath: string): string {
+  const idx = filePath.lastIndexOf("/");
+  return idx >= 0 ? filePath.slice(0, idx) : "";
+}
+
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -75,9 +85,7 @@ export function unquoteGitPath(raw: string): string {
         continue;
       }
     }
-    for (const b of Buffer.from(ch ?? "", "utf8")) {
-      bytes.push(b);
-    }
+    for (const b of Buffer.from(ch ?? "", "utf8")) bytes.push(b);
   }
   return Buffer.from(bytes).toString("utf8");
 }
@@ -88,9 +96,7 @@ export function normalizeRepoPath(
 ): { readonly ok: true; readonly path: string } | { readonly ok: false } {
   const withoutTimestamp = rawPath.split("\t", 1)[0] ?? "";
   const unquoted = unquoteGitPath(withoutTimestamp).normalize("NFC");
-  if (unquoted.length === 0 || hasControlChars(unquoted)) {
-    return { ok: false };
-  }
+  if (unquoted.length === 0 || hasControlChars(unquoted)) return { ok: false };
   const slashed = unquoted.replaceAll("\\", "/");
   const stripped =
     stripDiffPrefix && (slashed.startsWith("a/") || slashed.startsWith("b/"))
@@ -106,59 +112,64 @@ export function normalizeRepoPath(
     }
     stack.push(part);
   }
-  return stack.length > 0 ? { ok: true, path: stack.join("/") } : { ok: false };
+  if (stack.length === 0 || unquoted.startsWith("/") || /^[A-Za-z]:\//.test(slashed)) {
+    return { ok: false };
+  }
+  return { ok: true, path: stack.join("/") };
 }
 
-function readQuotedToken(text: string, start: number): { token: string; end: number } | null {
-  if (text[start] !== '"') return null;
+function readQuotedToken(text: string, start: number): { token: string; nextIndex: number } | null {
   let i = start + 1;
   while (i < text.length) {
     if (text[i] === "\\") {
       i += 2;
       continue;
     }
-    if (text[i] === '"') return { token: text.slice(start, i + 1), end: i + 1 };
+    if (text[i] === '"') return { token: text.slice(start, i + 1), nextIndex: i + 1 };
     i += 1;
   }
   return null;
 }
 
-function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | null {
+export function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | null {
   const rest = line.slice("diff --git ".length).trim();
   if (rest.length === 0) return null;
   if (rest.startsWith('"')) {
     const first = readQuotedToken(rest, 0);
     if (!first) return null;
-    let idx = first.end;
-    while (idx < rest.length && rest[idx] === " ") idx += 1;
-    if (idx >= rest.length) return null;
-    if (rest[idx] === '"') {
-      const second = readQuotedToken(rest, idx);
-      return second ? { oldPath: first.token, newPath: second.token } : null;
+    const after = rest.slice(first.nextIndex).trimStart();
+    if (after.length === 0) return null;
+    if (after.startsWith('"')) {
+      const second = readQuotedToken(after, 0);
+      if (!second || after.slice(second.nextIndex).trim().length > 0) return null;
+      return { oldPath: first.token, newPath: second.token };
     }
-    return { oldPath: first.token, newPath: rest.slice(idx) };
+    return { oldPath: first.token, newPath: after };
   }
-  const candidates: Array<{ oldPath: string; newPath: string }> = [];
-  let searchFrom = 0;
-  while (searchFrom < rest.length) {
-    const sepIdx = rest.indexOf(" b/", searchFrom);
-    if (sepIdx === -1) break;
-    const oldPath = rest.slice(0, sepIdx);
-    const newPath = rest.slice(sepIdx + 1);
-    if (oldPath.length > 0 && newPath.length > 0) {
-      if (oldPath.startsWith("a/") && oldPath.slice(2) === newPath.slice(2)) {
-        return { oldPath, newPath };
-      }
-      candidates.push({ oldPath, newPath });
+  const quotedSecondIdx = rest.indexOf(' "b/');
+  if (quotedSecondIdx > 0) {
+    const second = readQuotedToken(rest, quotedSecondIdx + 1);
+    if (second && rest.slice(second.nextIndex).trim().length === 0) {
+      return { oldPath: rest.slice(0, quotedSecondIdx), newPath: second.token };
     }
-    searchFrom = sepIdx + 3;
   }
-  if (candidates[0]) return candidates[0];
-  const spaceIdx = rest.indexOf(" ");
-  if (spaceIdx > 0 && spaceIdx < rest.length - 1) {
-    return { oldPath: rest.slice(0, spaceIdx), newPath: rest.slice(spaceIdx + 1).trim() };
+  const splitMatches = [...rest.matchAll(/ (b\/)/g)];
+  if (splitMatches.length === 1 && splitMatches[0]?.index !== undefined) {
+    const idx = splitMatches[0].index;
+    return { oldPath: rest.slice(0, idx), newPath: rest.slice(idx + 1) };
   }
-  return null;
+  for (const m of splitMatches) {
+    if (m.index === undefined) continue;
+    const left = rest.slice(0, m.index);
+    const right = rest.slice(m.index + 1);
+    if (left.startsWith("a/") && left.slice(2) === right.slice(2)) {
+      return { oldPath: left, newPath: right };
+    }
+  }
+  const parts = rest.split(/\s+/);
+  return parts.length === 2 && parts[0] && parts[1]
+    ? { oldPath: parts[0], newPath: parts[1] }
+    : null;
 }
 
 function newFileRecord(path: string, previousPath?: string, renamed = false): ParsedDiffFile {
@@ -189,22 +200,14 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
     hunkContext.push(text);
     if (hunkContext.length > 16) hunkContext.shift();
   };
-  const addIssue = (
-    ruleId: DiffParseIssue["ruleId"],
-    file: string,
-    line: number,
-    message: string,
-  ) => {
+  const fail = (ruleId: DiffParseIssue["ruleId"], file: string, line: number, message: string) => {
     issues.push({ ruleId, file, line, message });
   };
 
-  const lines = unifiedDiff.split(/\r?\n/);
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const rawLine = lines[idx] ?? "";
-
+  for (const rawLine of unifiedDiff.split(/\r?\n/)) {
     if (oldRemaining > 0 || newRemaining > 0) {
       if (rawLine.startsWith("diff --git ")) {
-        addIssue(
+        fail(
           "invalid_diff_format",
           current?.path ?? "<diff>",
           currentNewLine || 1,
@@ -213,14 +216,15 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
         oldRemaining = 0;
         newRemaining = 0;
       } else if (rawLine.startsWith("+")) {
+        const text = rawLine.slice(1);
         if (current) {
           current.addedLines.push({
             line: currentNewLine,
-            content: rawLine.slice(1),
+            content: text,
             contextBefore: [...hunkContext],
           });
         }
-        pushContext(rawLine.slice(1));
+        pushContext(text);
         currentNewLine += 1;
         newRemaining = Math.max(0, newRemaining - 1);
         continue;
@@ -237,7 +241,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       } else if (rawLine.startsWith("\\")) {
         continue;
       } else {
-        addIssue(
+        fail(
           "invalid_diff_format",
           current?.path ?? "<diff>",
           currentNewLine || 1,
@@ -255,14 +259,14 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       const header = parseDiffGitHeader(rawLine);
       if (!header) {
         current = null;
-        addIssue("invalid_diff_path", "<diff>", 1, "Malformed diff --git header");
+        fail("invalid_diff_path", "<diff>", 1, "Malformed diff --git header");
         continue;
       }
       const oldNorm = normalizeRepoPath(header.oldPath, true);
       const newNorm = normalizeRepoPath(header.newPath, true);
       if (!oldNorm.ok || !newNorm.ok) {
         current = null;
-        addIssue(
+        fail(
           "invalid_diff_path",
           header.newPath,
           1,
@@ -306,7 +310,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       const raw = rawLine.slice(isFrom ? 12 : 10);
       const norm = normalizeRepoPath(raw, false);
       if (!norm.ok) {
-        addIssue(
+        fail(
           "invalid_diff_path",
           raw.trim(),
           1,
@@ -333,7 +337,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       }
       const norm = normalizeRepoPath(target, true);
       if (!norm.ok) {
-        addIssue(
+        fail(
           "invalid_diff_path",
           target,
           1,
@@ -353,9 +357,8 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       }
       continue;
     }
-
     if (rawLine.startsWith("@@@ ")) {
-      addIssue(
+      fail(
         "invalid_diff_format",
         current?.path ?? "<diff>",
         1,
@@ -375,7 +378,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
     }
 
     if (sawHunk && rawLine.startsWith("+") && !rawLine.startsWith("+++ ")) {
-      addIssue(
+      fail(
         "invalid_diff_format",
         current?.path ?? "<diff>",
         currentNewLine || 1,
@@ -393,7 +396,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
   }
 
   if (unifiedDiff.trim().length > 0 && files.length === 0 && issues.length === 0) {
-    addIssue(
+    fail(
       "invalid_diff_format",
       "<diff>",
       1,

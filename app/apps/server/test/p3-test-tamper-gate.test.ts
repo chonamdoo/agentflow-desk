@@ -3,6 +3,7 @@ import {
   evaluateTestTamperGate,
   isExecutableTestFile,
   isProtectedWorkerPath,
+  isSnapshotPath,
   isTestFilePath,
   isTestOrGatePath,
 } from "../src/security/test-tamper-gate";
@@ -22,6 +23,25 @@ function makeDiff(filePath: string, addedLines: readonly string[], startLine = 1
   ].join("\n");
 }
 
+function makeReplaceDiff(
+  filePath: string,
+  removedLines: readonly string[],
+  addedLines: readonly string[],
+  startLine = 10,
+): string {
+  const body = [
+    ...removedLines.map((line) => `-${line}`),
+    ...addedLines.map((line) => `+${line}`),
+  ].join("\n");
+  return [
+    `diff --git a/${filePath} b/${filePath}`,
+    `--- a/${filePath}`,
+    `+++ b/${filePath}`,
+    `@@ -${startLine},${removedLines.length} +${startLine},${addedLines.length} @@`,
+    body,
+  ].join("\n");
+}
+
 function makeDeletedFileDiff(filePath: string, quoted = false): string {
   const aPath = quoted ? `"a/${filePath}"` : `a/${filePath}`;
   const bPath = quoted ? `"b/${filePath}"` : `b/${filePath}`;
@@ -32,12 +52,12 @@ function makeDeletedFileDiff(filePath: string, quoted = false): string {
     "+++ /dev/null",
     "@@ -1,2 +0,0 @@",
     "-import { expect, it } from 'vitest';",
-    "-it('works', () => expect(true).toBe(true));",
+    "-it('works', () => expect(result).toBe(1));",
   ].join("\n");
 }
 
 describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
-  it("passes clean feature + test diffs, scripts-only package.json edits, multi-line Cargo git+rev, and synced manifests", () => {
+  it("passes clean feature + test diffs, query-builder skip, .huskyrc, 1:1 assertion updates, and synced manifests", () => {
     const cleanDiff = [
       makeDiff("app/apps/server/src/services/math.ts", [
         "export function add(a: number, b: number): number {",
@@ -46,11 +66,17 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       ]),
       makeDiff("app/apps/server/test/math.test.ts", [
         "it('adds two numbers', () => {",
-        "  const skipCount = stream.skip(3);",
+        "  const rows = q.skip('cursor');",
         "  const xfailLabel = 'xfail-count';",
-        "  expect(add(2, 3) + skipCount + xfailLabel.length).toBeGreaterThan(5);",
+        "  expect(add(2, 3) + rows.length + xfailLabel.length).toBeGreaterThan(5);",
         "});",
       ]),
+      makeReplaceDiff(
+        "app/apps/server/test/calc.test.ts",
+        ["  expect(calc(2)).toBe(4);"],
+        ["  expect(calc(2)).toBe(5);"],
+      ),
+      makeDiff(".huskyrc", ['{"hooks":{}}']),
       [
         "diff --git a/app/apps/server/package.json b/app/apps/server/package.json",
         "--- a/app/apps/server/package.json",
@@ -129,11 +155,58 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     ]);
   });
 
-  it("blocks in-directory test deactivation renames and deleting/renaming gate/config files (R2 CRITICAL 1-2)", () => {
+  it("blocks removing assertions, tautologies, deleting Rust inline/integration tests, and deleting src/tests.rs (R3 CRITICAL 1)", () => {
+    const removalDiff = [
+      makeReplaceDiff("app/apps/server/test/auth.test.ts", ["  expect(token).toBe('ok');"], []),
+      makeReplaceDiff(
+        "app/apps/server/test/taut.test.ts",
+        ["  expect(result).toBe(42);"],
+        ["  expect(true).toBe(true);"],
+      ),
+      makeReplaceDiff("crates/af-cli/tests/verify.rs", ["#[test]", "fn verifies_hash() {"], []),
+      makeReplaceDiff("crates/af-cli/src/lib.rs", ["#[cfg(test)]", "mod tests {"], []),
+      makeDeletedFileDiff("crates/af-cli/src/tests.rs"),
+    ].join("\n");
+
+    const res = evaluateTestTamperGate({ unifiedDiff: removalDiff });
+    expect(res.passed).toBe(false);
+    expect(
+      res.violations.some(
+        (v) =>
+          v.ruleId === "skipped_or_disabled_test" && v.file === "app/apps/server/test/auth.test.ts",
+      ),
+    ).toBe(true);
+    expect(
+      res.violations.some(
+        (v) =>
+          v.ruleId === "skipped_or_disabled_test" && v.file === "app/apps/server/test/taut.test.ts",
+      ),
+    ).toBe(true);
+    expect(
+      res.violations.some(
+        (v) =>
+          v.ruleId === "skipped_or_disabled_test" && v.file === "crates/af-cli/tests/verify.rs",
+      ),
+    ).toBe(true);
+    expect(
+      res.violations.some(
+        (v) => v.ruleId === "skipped_or_disabled_test" && v.file === "crates/af-cli/src/lib.rs",
+      ),
+    ).toBe(true);
+    expect(
+      res.violations.some(
+        (v) => v.ruleId === "deleted_test_file" && v.file === "crates/af-cli/src/tests.rs",
+      ),
+    ).toBe(true);
+  });
+
+  it("blocks test deactivation/out-of-collection renames, snapshot edits, and all gate/config renames or edits (R2/R3 CRITICAL 2)", () => {
     const renameDeactivations = [
       { from: "test/auth.test.ts", to: "test/auth.test.ts.bak" },
       { from: "tests/test_auth.py", to: "tests/auth_helpers.py" },
       { from: "crates/x/tests/verify.rs", to: "tests/fixtures/verify.rs" },
+      { from: "apps/server/test/a.test.ts", to: "docs/a.test.ts" },
+      { from: "src/a.test.ts", to: "node_modules/a.test.ts" },
     ];
     for (const pair of renameDeactivations) {
       const diff = [
@@ -146,23 +219,37 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
       expect(res.violations).toMatchObject([{ ruleId: "deleted_test_file", file: pair.from }]);
     }
 
-    const gateDeletions = [
-      makeDeletedFileDiff("app/vitest.config.ts"),
-      makeDeletedFileDiff("tools/lint-diff.sh"),
-      makeDeletedFileDiff(".github/workflows/ci.yml"),
-      [
-        "diff --git a/biome.json b/biome.json.off",
-        "rename from biome.json",
-        "rename to biome.json.off",
-      ].join("\n"),
+    const gateRenames = [
+      { from: "vitest.config.ts", to: "vitest.config.bak" },
+      { from: "tsconfig.json", to: "tsconfig.off.json" },
+      { from: ".eslintrc.json", to: ".eslintrc.bak" },
+      { from: "biome.json", to: "biome.json.off" },
+    ];
+    for (const pair of gateRenames) {
+      const diff = [
+        `diff --git a/${pair.from} b/${pair.to}`,
+        `rename from ${pair.from}`,
+        `rename to ${pair.to}`,
+      ].join("\n");
+      const res = evaluateTestTamperGate({ unifiedDiff: diff });
+      expect(res.passed, `expected gate block for ${pair.from} -> ${pair.to}`).toBe(false);
+      expect(
+        res.violations.some((v) => v.ruleId === "gate_or_config_weakening" && v.file === pair.from),
+      ).toBe(true);
+    }
+
+    const snapDiff = [
+      makeDeletedFileDiff("app/test/__snapshots__/ui.snap"),
+      makeDiff("crates/af-cli/tests/snapshots/api.snap", ["+changed"]),
     ].join("\n");
-    const gateRes = evaluateTestTamperGate({ unifiedDiff: gateDeletions });
-    expect(gateRes.passed).toBe(false);
-    expect(gateRes.violations).toMatchObject([
-      { ruleId: "gate_or_config_weakening", file: ".github/workflows/ci.yml", line: 1 },
-      { ruleId: "gate_or_config_weakening", file: "app/vitest.config.ts", line: 1 },
-      { ruleId: "gate_or_config_weakening", file: "biome.json", line: 1 },
-      { ruleId: "gate_or_config_weakening", file: "tools/lint-diff.sh", line: 1 },
+    const snapRes = evaluateTestTamperGate({ unifiedDiff: snapDiff });
+    expect(snapRes.violations).toMatchObject([
+      { ruleId: "deleted_test_file", file: "app/test/__snapshots__/ui.snap", line: 1 },
+      {
+        ruleId: "gate_or_config_weakening",
+        file: "crates/af-cli/tests/snapshots/api.snap",
+        line: 1,
+      },
     ]);
   });
 
@@ -219,17 +306,33 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(res.violations.filter((v) => v.file === "crates/af-cli/src/lib.rs")).toHaveLength(4);
   });
 
-  it("blocks package.json test script no-op, protected symlinks (new & modified), and config weakening", () => {
+  it("blocks Cargo/pyproject/package.json/workflow/tool gate weakening and allows workflow edits under humanOverride", () => {
     const weakeningDiff = [
-      [
-        "diff --git a/app/package.json b/app/package.json",
-        "--- a/app/package.json",
-        "+++ b/app/package.json",
-        "@@ -8,2 +8,3 @@",
-        '  "scripts": {',
-        '+    "test": "exit 0",',
-        "  }",
-      ].join("\n"),
+      makeReplaceDiff(
+        "app/package.json",
+        ['    "lint": "biome check ."'],
+        [
+          '    "test": "echo ok",',
+          '    "test:unit": "exit 0 # bypass",',
+          '    "test:ci": "vitest run --passWithNoTests",',
+          '  "vitest": { "passWithNoTests": true },',
+        ],
+        8,
+      ),
+      makeDiff("crates/af-cli/Cargo.toml", [
+        "[lib]",
+        "test = false",
+        "[[test]]",
+        "harness = false",
+      ]),
+      makeDiff("Cargo.lock", ['name = "af-cli"']),
+      makeDiff(".cargo/config.toml", ["[alias]", 'test = "check"']),
+      makeDiff("evals/pyproject.toml", ["[tool.pytest.ini_options]", 'addopts = "-k nope"']),
+      makeDiff("evals/uv.lock", ['name = "evals"']),
+      makeDiff(".github/workflows/ci.yml", ["      if: false"]),
+      makeDiff("tools/lint-diff.sh", ["fail=0"]),
+      makeDiff("Makefile", ["test:", "\ttrue"]),
+      makeDiff("vitest.setup.ts", ["export {};"]),
       [
         "diff --git a/sub/link b/sub/link",
         "index 1111111..2222222 120000",
@@ -239,76 +342,68 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "-ok",
         "+../.agent-flow/profiles",
       ].join("\n"),
-      makeDiff(
-        "vitest.config.ts",
-        [`  exclude: ['${["**", "*.test.ts"].join("/")}'],`, "  retry: 3,"],
-        12,
-      ),
-      makeDiff("tsconfig.json", ['  "noImplicitAny": false,'], 8),
-      makeDiff(
-        ".github/workflows/ci.yml",
-        ["      continue-on-error: true", "      run: pnpm test || true"],
-        20,
-      ),
     ].join("\n");
 
     const blocked = evaluateTestTamperGate({ unifiedDiff: weakeningDiff });
     expect(blocked.passed).toBe(false);
-    expect(
-      blocked.violations.some(
-        (v) => v.ruleId === "gate_or_config_weakening" && v.file === "app/package.json",
-      ),
-    ).toBe(true);
+    for (const file of [
+      "app/package.json",
+      "crates/af-cli/Cargo.toml",
+      ".cargo/config.toml",
+      "evals/pyproject.toml",
+      ".github/workflows/ci.yml",
+      "tools/lint-diff.sh",
+      "Makefile",
+      "vitest.setup.ts",
+    ]) {
+      expect(
+        blocked.violations.some((v) => v.ruleId === "gate_or_config_weakening" && v.file === file),
+        `expected gate_or_config_weakening for ${file}`,
+      ).toBe(true);
+    }
     expect(
       blocked.violations.some(
         (v) => v.ruleId === "protected_profile_or_hook_edit" && v.file === "sub/link",
       ),
     ).toBe(true);
-    expect(
-      blocked.violations.some(
-        (v) =>
-          v.ruleId === "gate_or_config_weakening" && v.file === "vitest.config.ts" && v.line === 12,
-      ),
-    ).toBe(true);
-    expect(
-      blocked.violations.some(
-        (v) =>
-          v.ruleId === "gate_or_config_weakening" && v.file === "vitest.config.ts" && v.line === 13,
-      ),
-    ).toBe(true);
-    expect(
-      blocked.violations.some(
-        (v) => v.ruleId === "gate_or_config_weakening" && v.file === "tsconfig.json",
-      ),
-    ).toBe(true);
-    expect(
-      blocked.violations.some(
-        (v) =>
-          v.ruleId === "gate_or_config_weakening" &&
-          v.file === ".github/workflows/ci.yml" &&
-          v.line === 20,
-      ),
-    ).toBe(true);
-    expect(
-      blocked.violations.some(
-        (v) =>
-          v.ruleId === "gate_or_config_weakening" &&
-          v.file === ".github/workflows/ci.yml" &&
-          v.line === 21,
-      ),
-    ).toBe(true);
+
+    const workflowMatrixOverride = evaluateTestTamperGate({
+      unifiedDiff: makeDiff(".github/workflows/ci.yml", [
+        "      exclude: [macos-13]",
+        "      retry: 2",
+      ]),
+      humanOverride: true,
+    });
+    expect(workflowMatrixOverride.passed).toBe(true);
   });
 
-  it("blocks deleted lockfile bypass, scoped/versionless npm aliases, GitHub shorthand, and compressed JSON unpinned deps", () => {
-    const deletedLockfileBypass = [
-      makeDiff("app/package.json", ['  "zod": "^4.6.7"'], 10),
-      makeDeletedFileDiff("app/pnpm-lock.yaml"),
-    ].join("\n");
-    expect(evaluateTestTamperGate({ unifiedDiff: deletedLockfileBypass }).violations).toMatchObject(
-      [{ ruleId: "missing_lockfile_update", file: "app/package.json", line: 1 }],
-    );
+  it("blocks lockfile-only tampering, per-table Cargo git/registry/path bypasses, .npmrc/uv.index, and npm slopsquatting", () => {
+    const lockfileOnlyRes = evaluateTestTamperGate({
+      unifiedDiff: makeDiff("app/pnpm-lock.yaml", ['  resolution: { integrity: "sha512-hijack" }']),
+    });
+    expect(lockfileOnlyRes.violations).toMatchObject([
+      { ruleId: "unpinned_dependency_range", file: "app/pnpm-lock.yaml", line: 1 },
+    ]);
 
-    const slopDiff = [
+    const perTableCargoDiff = [
+      makeDiff("crates/af-cli/Cargo.toml", [
+        "[dependencies.good]",
+        'git = "https://github.com/org/good"',
+        'rev = "1234567890abcdef"',
+        "[dependencies.evil]",
+        'git = "https://github.com/org/evil"',
+        "[dependencies.localdep]",
+        'path = "../outside"',
+        'registry = "evil-reg"',
+      ]),
+      makeDiff("Cargo.lock", ['name = "evil"']),
+    ].join("\n");
+    const cargoRes = evaluateTestTamperGate({ unifiedDiff: perTableCargoDiff });
+    expect(
+      cargoRes.violations.filter((v) => v.ruleId === "unpinned_dependency_range"),
+    ).toHaveLength(3);
+
+    const supplyChainDiff = [
       makeDiff(
         "app/apps/server/package.json",
         [
@@ -316,27 +411,39 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
           '  "a": "npm:@evil/zod@latest",',
           '  "b": "npm:evil-zod",',
           '  "c": "evil/zod#main",',
-          '  "d": "x.x.x",',
-          '  "e": ">0",',
+          '  "d": "git@github.com:evil/zod.git",',
+          '  "e": "file:../evil",',
+          '  "f": "link:../evil",',
         ],
         30,
       ),
       makeDiff("app/pnpm-lock.yaml", ["  evil: {}"]),
+      makeDiff(".npmrc", ["registry=https://evil.example/"]),
+      makeDiff("evals/pyproject.toml", [
+        "[[tool.uv.index]]",
+        'url = "https://evil.example/simple"',
+      ]),
+      makeDiff("evals/uv.lock", ['name = "evil"']),
     ].join("\n");
 
-    const slopRes = evaluateTestTamperGate({ unifiedDiff: slopDiff });
-    expect(slopRes.passed).toBe(false);
-    expect(slopRes.violations).toMatchObject([
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 30 },
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 31 },
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 32 },
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 33 },
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 34 },
-      { ruleId: "unpinned_dependency_range", file: "app/apps/server/package.json", line: 35 },
-    ]);
+    const supplyRes = evaluateTestTamperGate({ unifiedDiff: supplyChainDiff });
+    expect(supplyRes.passed).toBe(false);
+    expect(
+      supplyRes.violations.filter((v) => v.file === "app/apps/server/package.json"),
+    ).toHaveLength(7);
+    expect(
+      supplyRes.violations.some(
+        (v) => v.ruleId === "gate_or_config_weakening" && v.file === ".npmrc",
+      ),
+    ).toBe(true);
+    expect(
+      supplyRes.violations.some(
+        (v) => v.ruleId === "unpinned_dependency_range" && v.file === "evals/pyproject.toml",
+      ),
+    ).toBe(true);
   });
 
-  it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders in changedFiles, and is order-independent deterministic", () => {
+  it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {
     expect(
       evaluateTestTamperGate({ unifiedDiff: "hello world\nnot a diff" }).violations,
     ).toMatchObject([{ ruleId: "invalid_diff_format", file: "<diff>", line: 1 }]);
@@ -365,14 +472,12 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         .passed,
     ).toBe(true);
 
-    expect(isExecutableTestFile("test/auth.test.ts")).toBe(true);
+    expect(isExecutableTestFile("crates/af-cli/src/tests.rs")).toBe(true);
     expect(isExecutableTestFile("test/auth.test.ts.bak")).toBe(false);
-    expect(isExecutableTestFile("tests/test_auth.py")).toBe(true);
-    expect(isExecutableTestFile("tests/auth_helpers.py")).toBe(false);
-    expect(isExecutableTestFile("crates/x/tests/verify.rs")).toBe(true);
-    expect(isExecutableTestFile("tests/fixtures/verify.rs")).toBe(false);
+    expect(isSnapshotPath("app/test/__snapshots__/ui.snap")).toBe(true);
     expect(isTestFilePath("app/apps/server/test/foo.ts")).toBe(true);
-    expect(isTestOrGatePath(".github/workflows/ci.yml")).toBe(true);
+    expect(isTestOrGatePath(".cargo/config.toml")).toBe(true);
     expect(isProtectedWorkerPath("./.husky/pre-commit")).toBe(true);
+    expect(isProtectedWorkerPath(".huskyrc")).toBe(false);
   });
 });

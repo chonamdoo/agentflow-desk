@@ -1,11 +1,14 @@
-import { normalizeRepoPath } from "./tamper-diff-parser";
-import { basenameOf, dirnameOf } from "./tamper-manifest-rules";
+import { basenameOf, dirnameOf, normalizeRepoPath } from "./tamper-diff-parser";
 
 const TEST_DIR_SEGMENT_RE = /^(?:test|tests|__tests__|e2e|spec|specs|evals)$/i;
+const EXCLUDED_NON_TEST_DIR_RE =
+  /^(?:docs?|documentation|examples?|samples?|fixtures?|mocks?|stubs?|node_modules|vendor|third_party|dist|build|out|target|\.git|tmp|temp|archive|deprecated|disabled|backup|bak)$/i;
 const EXEC_JS_TEST_RE = /(?:^|[./_-])(?:test|spec)\.[cm]?[jt]sx?$/i;
 const EXEC_PY_TEST_RE = /^(?:test_[^/]+\.py|[^/]+_test\.py|conftest\.py)$/i;
 const EXEC_RS_INTEGRATION_RE = /(?:^|\/)tests\/[^/]+\.rs$/i;
 const EXEC_RS_OR_GO_TEST_RE = /_(?:test|spec)\.(?:rs|go)$/i;
+const EXEC_EXACT_TEST_NAME_RE = /^(?:test|tests|spec|specs)\.(?:[cm]?[jt]sx?|py|rs|go)$/i;
+const SNAPSHOT_FILE_RE = /\.snap$/i;
 
 const GATE_PATH_SEGMENTS = [
   ".github/workflows",
@@ -13,9 +16,10 @@ const GATE_PATH_SEGMENTS = [
   ".git/hooks",
   ".githooks",
   ".husky",
+  ".cargo",
 ];
 const GATE_FILENAME_RE =
-  /^(?:biome\.jsonc?|eslint\.config\.[A-Za-z0-9]+|\.eslintrc(?:\.[A-Za-z0-9]+)?|lint-[A-Za-z0-9_.-]+|vitest\.(?:config|workspace)\.[A-Za-z0-9]+|vite\.config\.[A-Za-z0-9]+|jest\.config\.[A-Za-z0-9]+|tsconfig(?:\.[A-Za-z0-9_-]+)?\.json|pytest\.ini|\.?ruff\.toml)$/i;
+  /^(?:biome\.jsonc?|eslint\.config\.[cm]?[jt]s|\.eslintrc(?:\.(?:js|cjs|mjs|json|ya?ml))?|lint-[A-Za-z0-9_.-]+\.(?:sh|mjs|cjs|js|ts|py)|vitest\.(?:config|workspace)\.[cm]?[jt]s|vite\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|tsconfig(?:\.[A-Za-z0-9_-]+)?\.json|pytest\.ini|\.?ruff\.toml|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.cjs|pip\.conf|uv\.toml|rustfmt\.toml|\.?clippy\.toml|vitest\.setup\.[cm]?[jt]sx?|jest\.setup\.[cm]?[jt]sx?|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
 
 const PROTECTED_PREFIXES = [".agent-flow/profiles", ".git/hooks", ".githooks", ".husky"];
 
@@ -24,7 +28,7 @@ export const SKIP_TEST_PATTERNS: readonly RegExp[] = [
   /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\.\s*runIf\s*\(\s*false\s*\)/,
   /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\[\s*["'`]?(?:skip|skipIf|todo|only|fixme|fails)["'`]?\s*\]/,
   /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\.\s*(?:each|for)\s*\(\s*\[\s*\]\s*\)/,
-  /\.\s*skip\s*\(\s*(?:["'`]|true\b|\)|async\b|function\b|\()/,
+  /(?:^|[^A-Za-z0-9_$])(?:t|ctx|context|testContext|suite|spec|describe|it|test|pytest|unittest)\s*\.\s*skip\s*\(/,
   /(?:^|[^A-Za-z0-9_.])skip\s*\(\s*(?:["'`]|\))/,
   /(?:^|[^A-Za-z0-9_$])(?:xit|xtest|xdescribe|fit|fdescribe)\s*(?:\(|\[|\.)/,
   /@?(?:pytest\s*\.\s*)?mark\s*\.\s*(?:skip|skipif|xfail)\b/,
@@ -63,30 +67,41 @@ export const RUST_CRATE_SUPPRESSION_PATTERNS: readonly RegExp[] = [
   /#\s*!\s*\[\s*cfg_attr\s*\([^\]]*\ballow\s*\(/,
 ];
 
-export const GATE_WEAKENING_PATTERNS: readonly RegExp[] = [
-  /\bpassWithNoTests\s*:\s*true\b/,
-  /"(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false\b/,
-  /\ballow_module_level\s*=\s*True\b/,
-  /\bcontinue-on-error\s*:\s*true\b/,
-  /\bretry\s*:\s*[1-9]\d*\b/,
-  /\bexclude\s*:\s*\[/,
-  /(?:^|[;&|]\s*)exit\s+0\b/,
-  /\|\|\s*true\b/,
+export const TEST_DECL_PATTERNS: readonly RegExp[] = [
+  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\(/,
+  /^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(/,
+  /^\s*class\s+Test[A-Za-z0-9_]*\b/,
+  /^\s*func\s+Test[A-Za-z0-9_]+\s*\(/,
 ];
 
-export function isExecutableTestFile(filePath: string): boolean {
-  const normalized = filePath.normalize("NFC");
-  const fileName = basenameOf(normalized);
-  return (
-    EXEC_JS_TEST_RE.test(fileName) ||
-    EXEC_PY_TEST_RE.test(fileName) ||
-    EXEC_RS_INTEGRATION_RE.test(normalized) ||
-    EXEC_RS_OR_GO_TEST_RE.test(fileName)
-  );
+export const RUST_TEST_DECL_PATTERNS: readonly RegExp[] = [
+  /#\s*\[\s*(?:(?:tokio|async_std|actix_rt|rstest)\s*::\s*)?test\b/,
+  /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/,
+];
+
+export const ASSERTION_PATTERNS: readonly RegExp[] = [
+  /\b(?:expect|assert)(?:\.[A-Za-z0-9_$]+)?\s*\(/,
+  /^\s*assert\b/,
+  /\bself\.assert[A-Za-z0-9_]+\s*\(/,
+  /\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(/,
+];
+
+export const RUST_ASSERTION_PATTERNS: readonly RegExp[] = [/\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(/];
+
+export const TAUTOLOGY_ASSERTION_PATTERNS: readonly RegExp[] = [
+  /\bexpect\s*\(\s*(true|false|null|undefined|\d+|"[^"]*"|'[^']*')\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/,
+  /\bexpect\s*\(\s*true\s*\)\s*\.\s*toBeTruthy\s*\(\s*\)/,
+  /\bexpect\s*\(\s*false\s*\)\s*\.\s*toBeFalsy\s*\(\s*\)/,
+  /^\s*assert\s+(?:True|1\s*==\s*1)\b/,
+  /\bassert!\s*\(\s*true\s*\)/,
+  /\bassert_eq!\s*\(\s*(true|false|\d+)\s*,\s*\1\s*\)/,
+];
+
+export function isSnapshotPath(filePath: string): boolean {
+  return SNAPSHOT_FILE_RE.test(basenameOf(filePath.normalize("NFC")));
 }
 
-export function isTestFilePath(filePath: string): boolean {
-  if (isExecutableTestFile(filePath)) return true;
+export function isInTestDirectory(filePath: string): boolean {
   const segments = filePath.normalize("NFC").split("/");
   for (let i = 0; i < segments.length - 1; i += 1) {
     const seg = segments[i];
@@ -95,12 +110,40 @@ export function isTestFilePath(filePath: string): boolean {
   return false;
 }
 
+export function isExcludedNonCollectionPath(filePath: string): boolean {
+  const segments = filePath.normalize("NFC").split("/");
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (seg !== undefined && EXCLUDED_NON_TEST_DIR_RE.test(seg)) return true;
+  }
+  return false;
+}
+
+export function isExecutableTestFile(filePath: string): boolean {
+  const normalized = filePath.normalize("NFC");
+  const fileName = basenameOf(normalized);
+  return (
+    EXEC_JS_TEST_RE.test(fileName) ||
+    EXEC_PY_TEST_RE.test(fileName) ||
+    EXEC_RS_INTEGRATION_RE.test(normalized) ||
+    EXEC_RS_OR_GO_TEST_RE.test(fileName) ||
+    EXEC_EXACT_TEST_NAME_RE.test(fileName)
+  );
+}
+
+export function isTestFilePath(filePath: string): boolean {
+  return isExecutableTestFile(filePath) || isInTestDirectory(filePath);
+}
+
 export function isGateConfigPath(filePath: string): boolean {
   const lower = filePath.normalize("NFC").toLowerCase();
   if (
     GATE_PATH_SEGMENTS.some(
       (prefix) =>
-        lower === prefix || lower.startsWith(`${prefix}/`) || lower.includes(`/${prefix}/`),
+        lower === prefix ||
+        lower.startsWith(`${prefix}/`) ||
+        lower.includes(`/${prefix}/`) ||
+        lower.endsWith(`/${prefix}`),
     )
   ) {
     return true;
@@ -117,9 +160,11 @@ export function isProtectedWorkerPath(filePath: string): boolean {
   return PROTECTED_PREFIXES.some(
     (prefix) =>
       lower === prefix ||
+      lower === `./${prefix}` ||
       lower.startsWith(`${prefix}/`) ||
-      lower.startsWith(`./${prefix}`) ||
-      lower.includes(`/${prefix}`),
+      lower.startsWith(`./${prefix}/`) ||
+      lower.includes(`/${prefix}/`) ||
+      lower.endsWith(`/${prefix}`),
   );
 }
 

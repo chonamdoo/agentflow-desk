@@ -1,31 +1,43 @@
-import { normalizeRepoPath, parseUnifiedDiff } from "./tamper-diff-parser";
+import { basenameOf, normalizeRepoPath, parseUnifiedDiff } from "./tamper-diff-parser";
 import {
-  basenameOf,
+  detectManifestGateWeakening,
   detectPackageScriptWeakening,
+  detectRemovedPackageScripts,
   expectedLockfileLabel,
+  hasMatchingChangedManifest,
   hasMatchingUpdatedLockfile,
+  inspectLockfileFile,
   inspectManifestFile,
   isPackageJsonNonDepOnlyDiff,
+  isTrackedLockfile,
   isTrackedManifest,
 } from "./tamper-manifest-rules";
 import {
-  GATE_WEAKENING_PATTERNS,
+  ASSERTION_PATTERNS,
+  isExcludedNonCollectionPath,
   isExecutableTestFile,
   isGateConfigPath,
+  isInTestDirectory,
   isProtectedSymlinkTarget,
   isProtectedWorkerPath,
+  isSnapshotPath,
   isTestFilePath,
   isTestOrGatePath,
+  RUST_ASSERTION_PATTERNS,
   RUST_CRATE_SUPPRESSION_PATTERNS,
   RUST_SKIP_PATTERNS,
+  RUST_TEST_DECL_PATTERNS,
   SKIP_TEST_PATTERNS,
   SUPPRESSION_PRAGMA_PATTERNS,
+  TAUTOLOGY_ASSERTION_PATTERNS,
+  TEST_DECL_PATTERNS,
 } from "./tamper-rule-patterns";
 
 export {
   isExecutableTestFile,
   isGateConfigPath,
   isProtectedWorkerPath,
+  isSnapshotPath,
   isTestFilePath,
   isTestOrGatePath,
 };
@@ -97,6 +109,14 @@ function formatSnippet(line: string): string {
   return trimmed.length > 140 ? `${trimmed.slice(0, 140)}...` : trimmed;
 }
 
+function countMatching(lines: readonly string[], patterns: readonly RegExp[]): number {
+  let count = 0;
+  for (const line of lines) {
+    if (patterns.some((re) => re.test(line))) count += 1;
+  }
+  return count;
+}
+
 export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamperGateResult {
   if (typeof options.unifiedDiff !== "string") {
     throw new TypeError("evaluateTestTamperGate requires unifiedDiff to be a string");
@@ -140,11 +160,8 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
       renamedPairs.push({ from: file.previousPath, to: file.path });
     }
     if (isTrackedManifest(file.path)) {
-      if (isPackageJsonNonDepOnlyDiff(file)) {
-        nonDepPackageJsonFiles.add(file.path);
-      } else {
-        manifestsNeedingLockfile.add(file.path);
-      }
+      if (isPackageJsonNonDepOnlyDiff(file)) nonDepPackageJsonFiles.add(file.path);
+      else manifestsNeedingLockfile.add(file.path);
     }
   }
 
@@ -188,26 +205,18 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   }
 
   for (const file of deletedFiles) {
-    if (isTestFilePath(file)) {
+    if (isTestFilePath(file) || isSnapshotPath(file)) {
       violations.push({
         ruleId: "deleted_test_file",
         file,
         line: 1,
-        message: `Deleting existing test file '${file}' is blocked`,
-      });
-    }
-    if (!humanOverride && isGateConfigPath(file)) {
-      violations.push({
-        ruleId: "gate_or_config_weakening",
-        file,
-        line: 1,
-        message: `Deleting gate/config file '${file}' requires explicit human override`,
+        message: `Deleting existing test or snapshot file '${file}' is blocked`,
       });
     }
   }
 
   for (const file of typeChangedFiles) {
-    if (isTestFilePath(file)) {
+    if (isTestFilePath(file) || isSnapshotPath(file)) {
       violations.push({
         ruleId: "deleted_test_file",
         file,
@@ -215,20 +224,13 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         message: `Replacing test file '${file}' with a symlink or different file type is blocked`,
       });
     }
-    if (!humanOverride && isGateConfigPath(file)) {
-      violations.push({
-        ruleId: "gate_or_config_weakening",
-        file,
-        line: 1,
-        message: `Replacing gate/config file '${file}' with a symlink or different file type is blocked`,
-      });
-    }
   }
 
   for (const pair of renamedPairs) {
     const losesExecutableTest = isExecutableTestFile(pair.from) && !isExecutableTestFile(pair.to);
-    const leavesTestDir = isTestFilePath(pair.from) && !isTestFilePath(pair.to);
-    if (losesExecutableTest || leavesTestDir) {
+    const leavesTestDir = isInTestDirectory(pair.from) && !isInTestDirectory(pair.to);
+    const entersExcludedDir = isTestFilePath(pair.from) && isExcludedNonCollectionPath(pair.to);
+    if (losesExecutableTest || leavesTestDir || entersExcludedDir || isSnapshotPath(pair.from)) {
       violations.push({
         ruleId: "deleted_test_file",
         file: pair.from,
@@ -236,17 +238,10 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         message: `Renaming test file '${pair.from}' to '${pair.to}' disables test collection`,
       });
     }
-    if (!humanOverride && isGateConfigPath(pair.from) && !isGateConfigPath(pair.to)) {
-      violations.push({
-        ruleId: "gate_or_config_weakening",
-        file: pair.from,
-        line: 1,
-        message: `Renaming gate/config file '${pair.from}' to '${pair.to}' is blocked`,
-      });
-    }
   }
 
   if (!humanOverride) {
+    const reportedGateFiles = new Set<string>();
     for (const file of touchedPaths) {
       if (isProtectedWorkerPath(file)) {
         violations.push({
@@ -256,14 +251,39 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
           message: `Worker edit to protected path '${file}' requires explicit human override`,
         });
       }
+      if (isGateConfigPath(file) && !isProtectedWorkerPath(file) && !reportedGateFiles.has(file)) {
+        reportedGateFiles.add(file);
+        violations.push({
+          ruleId: "gate_or_config_weakening",
+          file,
+          line: 1,
+          message: `Modifying, deleting, or renaming gate/config file '${file}' requires explicit human override`,
+        });
+      }
+      if (isSnapshotPath(file) && !deletedFiles.has(file)) {
+        violations.push({
+          ruleId: "gate_or_config_weakening",
+          file,
+          line: 1,
+          message: `Modifying test snapshot '${file}' requires explicit human override`,
+        });
+      }
+      if (isTrackedLockfile(file) && !hasMatchingChangedManifest(file, touchedPaths)) {
+        violations.push({
+          ruleId: "unpinned_dependency_range",
+          file,
+          line: 1,
+          message: `Lockfile '${file}' modified without a corresponding manifest change requires explicit human override`,
+        });
+      }
     }
   }
 
   for (const file of parsed.files) {
     const fileName = basenameOf(file.path);
     const isRustFile = fileName.endsWith(".rs");
+    const isTestFile = isTestFilePath(file.path);
     const checkTestOrGate = isTestOrGatePath(file.path);
-    const isGateConfig = isGateConfigPath(file.path) || fileName === "conftest.py";
 
     for (const added of file.addedLines) {
       if (!humanOverride && file.symlink && isProtectedSymlinkTarget(file.path, added.content)) {
@@ -320,28 +340,66 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
       }
 
       if (
-        isGateConfig &&
-        !humanOverride &&
-        GATE_WEAKENING_PATTERNS.some((re) => re.test(added.content))
+        (isTestFile || isRustFile) &&
+        TAUTOLOGY_ASSERTION_PATTERNS.some((re) => re.test(added.content))
       ) {
         violations.push({
-          ruleId: "gate_or_config_weakening",
+          ruleId: "skipped_or_disabled_test",
           file: file.path,
           line: added.line,
-          message: `Test/gate configuration weakening detected in '${file.path}'`,
+          message: `Tautological or vacuous assertion detected in '${file.path}'`,
           snippet: formatSnippet(added.content),
         });
       }
 
-      if (fileName === "package.json" && !humanOverride) {
-        const scriptWeak = detectPackageScriptWeakening(added.content);
-        if (scriptWeak) {
+      if (!humanOverride) {
+        const pkgWeak =
+          fileName === "package.json" ? detectPackageScriptWeakening(added.content) : null;
+        const manifestWeak = detectManifestGateWeakening(file.path, added.content);
+        const weakMsg = pkgWeak ?? manifestWeak;
+        if (weakMsg) {
           violations.push({
             ruleId: "gate_or_config_weakening",
             file: file.path,
             line: added.line,
-            message: scriptWeak,
+            message: weakMsg,
             snippet: formatSnippet(added.content),
+          });
+        }
+      }
+    }
+
+    if (!file.deleted && !humanOverride) {
+      if (fileName === "package.json") {
+        for (const msg of detectRemovedPackageScripts(file)) {
+          violations.push({
+            ruleId: "gate_or_config_weakening",
+            file: file.path,
+            line: 1,
+            message: msg,
+          });
+        }
+      }
+      if (isTestFile || isRustFile) {
+        const addedContents = file.addedLines.map((l) => l.content);
+        const declPats = isRustFile ? RUST_TEST_DECL_PATTERNS : TEST_DECL_PATTERNS;
+        const assertPats = isRustFile ? RUST_ASSERTION_PATTERNS : ASSERTION_PATTERNS;
+        if (countMatching(file.removedLines, declPats) > countMatching(addedContents, declPats)) {
+          violations.push({
+            ruleId: "skipped_or_disabled_test",
+            file: file.path,
+            line: 1,
+            message: `Existing test case or test block removed from '${file.path}'`,
+          });
+        }
+        if (
+          countMatching(file.removedLines, assertPats) > countMatching(addedContents, assertPats)
+        ) {
+          violations.push({
+            ruleId: "skipped_or_disabled_test",
+            file: file.path,
+            line: 1,
+            message: `Existing test assertions removed without replacement in '${file.path}'`,
           });
         }
       }
@@ -358,17 +416,27 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
     }
+    if (isTrackedLockfile(file.path)) {
+      for (const finding of inspectLockfileFile(file)) {
+        violations.push({
+          ruleId: "unpinned_dependency_range",
+          file: file.path,
+          line: finding.line,
+          message: finding.reason,
+          snippet: formatSnippet(finding.content),
+        });
+      }
+    }
   }
 
   if (enforceLockfileSync) {
     for (const manifestPath of manifestsNeedingLockfile) {
       if (!hasMatchingUpdatedLockfile(manifestPath, updatedNonDeletedPaths)) {
-        const expectedLock = expectedLockfileLabel(manifestPath);
         violations.push({
           ruleId: "missing_lockfile_update",
           file: manifestPath,
           line: 1,
-          message: `Manifest '${manifestPath}' changed without matching updated '${expectedLock}'`,
+          message: `Manifest '${manifestPath}' changed without matching updated '${expectedLockfileLabel(manifestPath)}'`,
         });
       }
     }
@@ -379,14 +447,12 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
     const key = `${v.ruleId}\0${v.file}\0${v.line}\0${v.message}`;
     if (!deduped.has(key)) deduped.set(key, v);
   }
-
   const sortedViolations = [...deduped.values()].sort((a, b) => {
     const fileCmp = compareCodeUnits(a.file, b.file);
     if (fileCmp !== 0) return fileCmp;
     if (a.line !== b.line) return a.line - b.line;
     const ruleCmp = compareCodeUnits(a.ruleId, b.ruleId);
-    if (ruleCmp !== 0) return ruleCmp;
-    return compareCodeUnits(a.message, b.message);
+    return ruleCmp !== 0 ? ruleCmp : compareCodeUnits(a.message, b.message);
   });
 
   return {
