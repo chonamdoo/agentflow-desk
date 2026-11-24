@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{
-    GateOutcome, Payload, ReadCoverage, ReceiptRef, ReviewCoverageState, ReviewVerdict,
-    VerifyResult,
+    AbortCause, EdgeClass, GateOutcome, Payload, PrincipalKind, ReadCoverage, ReceiptRef,
+    ReviewCoverageState, ReviewVerdict, VerifyResult,
 };
 use serde_json::{Map, Value, json};
 
+use crate::control::StartRequested;
 use crate::cost::{RunIndex, calls, snapshot};
 use crate::store::RunDir;
 use crate::{Outcome, line};
@@ -50,7 +52,23 @@ pub(crate) fn parse(args: &[&str]) -> Option<Opts> {
 struct RunSummary {
     run: String,
     composition: Option<String>,
+    treatment_digest: Option<String>,
+    host: String,
+    provider: String,
+    models_observed: Vec<String>,
+    exec_args_digest: Option<String>,
+    base_sha: String,
+    af_build: String,
     status: &'static str,
+    abort_cause: Option<&'static str>,
+    summary_reused: bool,
+    worker_claims: u64,
+    independent_verify_green: bool,
+    independent_review_approve: bool,
+    rework_edges: u64,
+    decisions_opened: u64,
+    decisions_answered: u64,
+    human_aborted: bool,
     verify_total: u64,
     verify_failed: u64,
     verify_error: u64,
@@ -73,11 +91,21 @@ struct RunSummary {
     budget_over_renders: u64,
 }
 
+struct NoGenesisStart {
+    request_id: String,
+    run: String,
+    origin: String,
+    cancelled: bool,
+}
+
 #[derive(Default)]
 struct RetroMetrics {
     done: u64,
     aborted: u64,
+    aborted_by_cause: BTreeMap<&'static str, u64>,
     active: u64,
+    unreadable: u64,
+    no_genesis_starts: Vec<NoGenesisStart>,
     blocked_events: u64,
     task_failures: u64,
     provider_errors: u64,
@@ -252,14 +280,37 @@ fn receipt_failed_gates(dir: &RunDir, seq: u64, expected: Option<&ReceiptRef>) -
     gates
 }
 
+#[cfg(test)]
 fn analyze_run(
     metrics: &mut RetroMetrics,
     run_id: &str,
     records: &[Record],
     run_dir: Option<&RunDir>,
 ) -> Result<(), (String, u8)> {
+    analyze_run_with_request(metrics, run_id, records, run_dir, None)
+}
+
+fn analyze_run_with_request(
+    metrics: &mut RetroMetrics,
+    run_id: &str,
+    records: &[Record],
+    run_dir: Option<&RunDir>,
+    start_req: Option<&StartRequested>,
+) -> Result<(), (String, u8)> {
     let mut per_run = RunSummary {
         run: run_id.to_owned(),
+        host: start_req
+            .and_then(|r| r.host.clone())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        provider: start_req
+            .and_then(|r| r.provider.clone())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        exec_args_digest: start_req
+            .and_then(|r| r.exec_args.as_ref())
+            .filter(|args| !args.is_empty())
+            .map(|args| sha256_hex(&af_core::ledger::canonical(&json!(args)))),
+        base_sha: "unknown".to_owned(),
+        af_build: "unknown".to_owned(),
         status: "active",
         ..RunSummary::default()
     };
@@ -270,11 +321,43 @@ fn analyze_run(
 
     for record in records {
         match &record.payload {
+            Payload::RunCreated(rc) => {
+                if !rc.host_compat.host.trim().is_empty() {
+                    per_run.host = rc.host_compat.host.clone();
+                }
+                if !rc.integration_base_oid.trim().is_empty() {
+                    per_run.base_sha = rc.integration_base_oid.clone();
+                }
+                if !rc.kit_version.trim().is_empty() {
+                    per_run.af_build = rc.kit_version.clone();
+                }
+            }
             Payload::BundlePinned(b) => {
                 per_run.composition = Some(format!("{}@{}", b.graph.id, b.graph.version));
+                per_run.treatment_digest = Some(b.graph.treatment_digest.clone());
             }
             Payload::RunDone(_) => per_run.status = "done",
-            Payload::RunAborted(_) => per_run.status = "aborted",
+            Payload::RunAborted(a) => {
+                per_run.status = "aborted";
+                per_run.abort_cause = Some(match a.cause {
+                    Some(AbortCause::User) => "user",
+                    Some(AbortCause::Hold) => "hold",
+                    None => "unknown",
+                });
+                per_run.human_aborted = a.authorized_by.kind == PrincipalKind::Human;
+            }
+            Payload::DecisionOpened(_) => {
+                per_run.decisions_opened = per_run.decisions_opened.saturating_add(1);
+            }
+            Payload::ApprovalUserDecision(_) => {
+                per_run.decisions_answered = per_run.decisions_answered.saturating_add(1);
+            }
+            Payload::EdgeTaken(e) if e.class == EdgeClass::Rework => {
+                per_run.rework_edges = per_run.rework_edges.saturating_add(1);
+            }
+            Payload::HandoffWritten(h) if h.valid => {
+                per_run.worker_claims = per_run.worker_claims.saturating_add(1);
+            }
             Payload::RunBlocked(_) => {
                 metrics.blocked_events = metrics.blocked_events.saturating_add(1);
             }
@@ -295,6 +378,7 @@ fn analyze_run(
                 match v.result {
                     VerifyResult::Green => {
                         metrics.verify_green = metrics.verify_green.saturating_add(1);
+                        per_run.independent_verify_green = true;
                     }
                     VerifyResult::Fail => {
                         metrics.verify_failed = metrics.verify_failed.saturating_add(1);
@@ -355,6 +439,7 @@ fn analyze_run(
                 match rev.verdict {
                     ReviewVerdict::Approve => {
                         metrics.review_approve = metrics.review_approve.saturating_add(1);
+                        per_run.independent_review_approve = true;
                     }
                     ReviewVerdict::RequestChanges => {
                         metrics.review_request_changes =
@@ -472,6 +557,12 @@ fn analyze_run(
                 per_run.model_drift_calls = per_run.model_drift_calls.saturating_add(1);
             }
             let key = model_provider_key(obs);
+            if !per_run.models_observed.iter().any(|m| m == obs) {
+                per_run.models_observed.push(obs.to_owned());
+            }
+            if per_run.provider == "unknown" && key.0 != "unknown" {
+                per_run.provider = key.0.clone();
+            }
             match row["kind"].as_str() {
                 Some("worker" | "host") if !run_worker_models.contains(&key) => {
                     run_worker_models.push(key);
@@ -484,6 +575,17 @@ fn analyze_run(
         } else {
             metrics.model_missing = metrics.model_missing.saturating_add(1);
             per_run.model_missing = per_run.model_missing.saturating_add(1);
+        }
+    }
+    if per_run.models_observed.is_empty() {
+        per_run.models_observed.push("unknown".to_owned());
+    } else {
+        af_core::sort::ord(&mut per_run.models_observed);
+    }
+    if let Some(summary_card) = crate::summary::card_with_dir(run_id, records, run_dir) {
+        per_run.summary_reused = true;
+        if let Some(rework_n) = summary_card["summary"]["rework"].as_u64() {
+            per_run.rework_edges = per_run.rework_edges.max(rework_n);
         }
     }
     if !metrics.known_usd.is_finite() {
@@ -527,7 +629,11 @@ fn analyze_run(
 
     match per_run.status {
         "done" => metrics.done = metrics.done.saturating_add(1),
-        "aborted" => metrics.aborted = metrics.aborted.saturating_add(1),
+        "aborted" => {
+            metrics.aborted = metrics.aborted.saturating_add(1);
+            let cause = per_run.abort_cause.unwrap_or("unknown");
+            *metrics.aborted_by_cause.entry(cause).or_insert(0) += 1;
+        }
         _ => metrics.active = metrics.active.saturating_add(1),
     }
     metrics.max_verify_failed_per_run =
@@ -762,6 +868,288 @@ fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
     out
 }
 
+fn ratio_value(numerator: u64, denominator: u64) -> Value {
+    if denominator == 0 {
+        Value::Null
+    } else {
+        json!(numerator as f64 / denominator as f64)
+    }
+}
+
+#[derive(Default)]
+struct CohortAcc {
+    done: u64,
+    aborted: u64,
+    aborted_by_cause: BTreeMap<&'static str, u64>,
+    active: u64,
+    summary_reused: u64,
+    rework_runs: u64,
+    rework_renders: u64,
+    rework_edges: u64,
+    human_intervention_runs: u64,
+    decisions_opened: u64,
+    decisions_answered: u64,
+    human_aborts: u64,
+    worker_claim_runs: u64,
+    independent_verify_green_runs: u64,
+    independent_review_approve_runs: u64,
+    calls: u64,
+    known_usd: f64,
+    usd_missing: u64,
+}
+
+type CohortKey = (
+    String,
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    String,
+    String,
+);
+
+fn build_observations(metrics: &RetroMetrics) -> Value {
+    let confirmed_started = metrics
+        .done
+        .saturating_add(metrics.aborted)
+        .saturating_add(metrics.active);
+    let mut cohorts: BTreeMap<CohortKey, CohortAcc> = BTreeMap::new();
+    let mut rework_runs = 0u64;
+    let mut total_rework_edges = 0u64;
+    let mut human_intervention_runs = 0u64;
+    let mut decisions_opened = 0u64;
+    let mut decisions_answered = 0u64;
+    let mut human_aborts = 0u64;
+    let mut worker_claim_runs = 0u64;
+    let mut independent_verify_green_runs = 0u64;
+    let mut independent_review_approve_runs = 0u64;
+
+    for r in &metrics.runs {
+        let has_rework = r.rework_renders > 0 || r.rework_edges > 0;
+        let has_human = r.decisions_opened > 0 || r.decisions_answered > 0 || r.human_aborted;
+        if has_rework {
+            rework_runs = rework_runs.saturating_add(1);
+        }
+        total_rework_edges = total_rework_edges.saturating_add(r.rework_edges);
+        if has_human {
+            human_intervention_runs = human_intervention_runs.saturating_add(1);
+        }
+        decisions_opened = decisions_opened.saturating_add(r.decisions_opened);
+        decisions_answered = decisions_answered.saturating_add(r.decisions_answered);
+        if r.human_aborted {
+            human_aborts = human_aborts.saturating_add(1);
+        }
+        if r.worker_claims > 0 {
+            worker_claim_runs = worker_claim_runs.saturating_add(1);
+        }
+        if r.independent_verify_green {
+            independent_verify_green_runs = independent_verify_green_runs.saturating_add(1);
+        }
+        if r.independent_review_approve {
+            independent_review_approve_runs = independent_review_approve_runs.saturating_add(1);
+        }
+        let key: CohortKey = (
+            r.treatment_digest
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            r.host.clone(),
+            r.provider.clone(),
+            r.models_observed.clone(),
+            r.exec_args_digest.clone(),
+            r.base_sha.clone(),
+            r.af_build.clone(),
+        );
+        let acc = cohorts.entry(key).or_default();
+        match r.status {
+            "done" => acc.done = acc.done.saturating_add(1),
+            "aborted" => {
+                acc.aborted = acc.aborted.saturating_add(1);
+                let cause = r.abort_cause.unwrap_or("unknown");
+                *acc.aborted_by_cause.entry(cause).or_insert(0) += 1;
+            }
+            _ => acc.active = acc.active.saturating_add(1),
+        }
+        if r.summary_reused {
+            acc.summary_reused = acc.summary_reused.saturating_add(1);
+        }
+        if has_rework {
+            acc.rework_runs = acc.rework_runs.saturating_add(1);
+        }
+        acc.rework_renders = acc.rework_renders.saturating_add(r.rework_renders);
+        acc.rework_edges = acc.rework_edges.saturating_add(r.rework_edges);
+        if has_human {
+            acc.human_intervention_runs = acc.human_intervention_runs.saturating_add(1);
+        }
+        acc.decisions_opened = acc.decisions_opened.saturating_add(r.decisions_opened);
+        acc.decisions_answered = acc.decisions_answered.saturating_add(r.decisions_answered);
+        if r.human_aborted {
+            acc.human_aborts = acc.human_aborts.saturating_add(1);
+        }
+        if r.worker_claims > 0 {
+            acc.worker_claim_runs = acc.worker_claim_runs.saturating_add(1);
+        }
+        if r.independent_verify_green {
+            acc.independent_verify_green_runs = acc.independent_verify_green_runs.saturating_add(1);
+        }
+        if r.independent_review_approve {
+            acc.independent_review_approve_runs =
+                acc.independent_review_approve_runs.saturating_add(1);
+        }
+        acc.calls = acc.calls.saturating_add(r.calls);
+        acc.known_usd += r.known_usd;
+        acc.usd_missing = acc.usd_missing.saturating_add(r.usd_missing);
+    }
+
+    let cohort_rows: Vec<Value> = cohorts
+        .into_iter()
+        .map(
+            |(
+                (
+                    treatment_digest,
+                    host,
+                    provider,
+                    models_observed,
+                    exec_args_digest,
+                    base_sha,
+                    af_build,
+                ),
+                acc,
+            )| {
+                let started = acc
+                    .done
+                    .saturating_add(acc.aborted)
+                    .saturating_add(acc.active);
+                let cohort_usd = if acc.usd_missing == 0 {
+                    json!(acc.known_usd)
+                } else {
+                    Value::Null
+                };
+                json!({
+                    "treatment_digest": treatment_digest,
+                    "environment": {
+                        "host": host,
+                        "provider": provider,
+                        "models_observed": models_observed,
+                        "exec_args_digest": exec_args_digest,
+                        "base_sha": base_sha,
+                        "af_build": af_build,
+                    },
+                    "runs_started": started,
+                    "done": acc.done,
+                    "aborted": acc.aborted,
+                    "aborted_by_cause": acc.aborted_by_cause,
+                    "active": acc.active,
+                    "summary_cards_reused": acc.summary_reused,
+                    "completion": {
+                        "numerator": acc.done,
+                        "denominator": started,
+                        "missing": 0,
+                        "rate": ratio_value(acc.done, started),
+                    },
+                    "rework": {
+                        "numerator": acc.rework_runs,
+                        "denominator": started,
+                        "missing": 0,
+                        "total_renders": acc.rework_renders,
+                        "total_edges": acc.rework_edges,
+                    },
+                    "human_intervention": {
+                        "numerator": acc.human_intervention_runs,
+                        "denominator": started,
+                        "missing": 0,
+                        "decisions_opened": acc.decisions_opened,
+                        "decisions_answered": acc.decisions_answered,
+                        "human_aborts": acc.human_aborts,
+                    },
+                    "cost": {
+                        "calls": acc.calls,
+                        "observed_calls": acc.calls.saturating_sub(acc.usd_missing),
+                        "usd": cohort_usd,
+                        "known_usd": acc.known_usd,
+                        "usd_missing": acc.usd_missing,
+                    },
+                    "verdicts_vs_claims": {
+                        "worker_claim_runs": acc.worker_claim_runs,
+                        "independent_done_runs": acc.done,
+                        "independent_verify_green_runs": acc.independent_verify_green_runs,
+                        "independent_review_approve_runs": acc.independent_review_approve_runs,
+                        "ground_truth_available": false,
+                        "true_success_rate": Value::Null,
+                    },
+                })
+            },
+        )
+        .collect();
+
+    let no_genesis_rows: Vec<Value> = metrics
+        .no_genesis_starts
+        .iter()
+        .map(|ng| {
+            json!({
+                "request_id": ng.request_id,
+                "run": ng.run,
+                "origin": ng.origin,
+                "cancelled": ng.cancelled,
+                "exclusion_reason": "no_genesis",
+            })
+        })
+        .collect();
+
+    let total_usd = if metrics.usd_missing == 0 {
+        json!(metrics.known_usd)
+    } else {
+        Value::Null
+    };
+    json!({
+        "confirmed_started_runs": confirmed_started,
+        "unreadable_runs": metrics.unreadable,
+        "no_genesis_starts": no_genesis_rows,
+        "aborted_by_cause": metrics.aborted_by_cause,
+        "completion": {
+            "numerator": metrics.done,
+            "denominator": confirmed_started,
+            "missing": metrics.unreadable,
+            "rate": ratio_value(metrics.done, confirmed_started),
+        },
+        "rework": {
+            "numerator": rework_runs,
+            "denominator": confirmed_started,
+            "missing": metrics.unreadable,
+            "total_renders": metrics.rework_renders,
+            "total_edges": total_rework_edges,
+        },
+        "human_intervention": {
+            "numerator": human_intervention_runs,
+            "denominator": confirmed_started,
+            "missing": metrics.unreadable,
+            "decisions_opened": decisions_opened,
+            "decisions_answered": decisions_answered,
+            "human_aborts": human_aborts,
+        },
+        "cost": {
+            "calls": metrics.calls,
+            "observed_calls": metrics.calls.saturating_sub(metrics.usd_missing),
+            "usd": total_usd,
+            "known_usd": metrics.known_usd,
+            "usd_missing": metrics.usd_missing,
+        },
+        "verdicts_vs_claims": {
+            "worker_claim_runs": worker_claim_runs,
+            "independent_done_runs": metrics.done,
+            "independent_verify_green_runs": independent_verify_green_runs,
+            "independent_review_approve_runs": independent_review_approve_runs,
+            "ground_truth_available": false,
+            "true_success_rate": Value::Null,
+        },
+        "comparability": {
+            "status": "withheld",
+            "causal_claim": "not_declared",
+            "reason": "observational_p0_only",
+        },
+        "cohorts": cohort_rows,
+    })
+}
+
 fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Value {
     let usd = if metrics.usd_missing == 0 {
         json!(metrics.known_usd)
@@ -785,7 +1173,20 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             json!({
                 "run": r.run,
                 "composition": r.composition,
+                "treatment_digest": r.treatment_digest,
+                "host": r.host,
+                "provider": r.provider,
+                "models_observed": r.models_observed,
+                "exec_args_digest": r.exec_args_digest,
+                "base_sha": r.base_sha,
+                "af_build": r.af_build,
                 "status": r.status,
+                "abort_cause": r.abort_cause,
+                "summary_reused": r.summary_reused,
+                "worker_claims": r.worker_claims,
+                "rework_edges": r.rework_edges,
+                "decisions_opened": r.decisions_opened,
+                "decisions_answered": r.decisions_answered,
                 "verify_total": r.verify_total,
                 "verify_failed": r.verify_failed,
                 "verify_error": r.verify_error,
@@ -884,6 +1285,7 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             "duplicate_reads": metrics.duplicate_reads,
             "top_read_files": top_reads,
         },
+        "observations": build_observations(metrics),
         "runs": run_rows,
         "recommendations": rec_rows,
     })
@@ -990,12 +1392,28 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
         _ => Vec::new(),
     };
     af_core::sort::ord(&mut ids);
+    let ctl = crate::control::read(&common).ok().flatten();
     let mut metrics = RetroMetrics::default();
     for run_id in &ids {
         let records = snapshot(&common, run_id, "af retro")?;
         let run_dir = RunDir::open(&common, run_id)
             .map_err(|e| (format!("cannot open run {run_id}: {e}"), 2))?;
-        analyze_run(&mut metrics, run_id, &records, Some(&run_dir))?;
+        let start_req = ctl.as_ref().and_then(|c| c.request_for_run(run_id));
+        analyze_run_with_request(&mut metrics, run_id, &records, Some(&run_dir), start_req)?;
+    }
+    if opts.run.is_none()
+        && let Some(ctl_state) = &ctl
+    {
+        for (req_id, req) in &ctl_state.requests_by_id {
+            if !ids.iter().any(|id| id == &req.run) {
+                metrics.no_genesis_starts.push(NoGenesisStart {
+                    request_id: req_id.clone(),
+                    run: req.run.clone(),
+                    origin: req.origin.clone(),
+                    cancelled: ctl_state.cancellation(req_id).is_some(),
+                });
+            }
+        }
     }
     if let Some(index) = index {
         index

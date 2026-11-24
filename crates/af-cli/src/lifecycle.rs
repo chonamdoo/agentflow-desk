@@ -3392,7 +3392,8 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
     let (mut watch, mut events, mut summary, mut board, mut all) =
         (false, false, false, false, false);
-    let (mut after, mut max, mut timeout) = (None, None, None);
+    let (mut after, mut since, mut max, mut timeout) = (None, None, None, None);
+    let mut cursor: Option<String> = None;
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
         if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -3424,6 +3425,16 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
                 after = Some(number(args.get(i + 1), 0, u64::MAX)?);
                 i += 1;
             }
+            "--since-seq" if since.is_none() => {
+                since = Some(number(args.get(i + 1), 0, u64::MAX)?);
+                i += 1;
+            }
+            "--cursor" if cursor.is_none() => {
+                let raw = *args.get(i + 1)?;
+                crate::watch::parse_cursor(raw)?;
+                cursor = Some(raw.to_owned());
+                i += 1;
+            }
             "--max-events" if max.is_none() => {
                 max = Some(number(args.get(i + 1), 1, crate::watch::MAX_EVENTS_CAP)?);
                 i += 1;
@@ -3448,7 +3459,13 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     if !watch && (events || max.is_some() || timeout.is_some()) {
         return None;
     }
-    if !events && after.is_some() {
+    if !events && (after.is_some() || since.is_some() || cursor.is_some()) {
+        return None;
+    }
+    if cursor.is_some() && (!all || after.is_some() || since.is_some()) {
+        return None;
+    }
+    if after.is_some() && since.is_some() {
         return None;
     }
     Some(StatusOpts {
@@ -3459,8 +3476,10 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
+            since_seq: since.unwrap_or(0),
             max_events: max.unwrap_or(crate::watch::MAX_EVENTS_DEFAULT),
             timeout_s: timeout.unwrap_or(crate::watch::TIMEOUT_DEFAULT_S),
+            cursor,
         }),
     })
 }

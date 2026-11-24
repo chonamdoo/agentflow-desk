@@ -1558,6 +1558,8 @@ pub(crate) fn flag_takes_val(flag: &str) -> bool {
             | "--status-fd"
             | "--toolchain"
             | "--after-seq"
+            | "--since-seq"
+            | "--cursor"
             | "--attempt"
             | "--stdio"
             | "--af"

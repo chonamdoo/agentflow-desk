@@ -449,3 +449,97 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
         assert "worker_reviewer_same_model" not in neg_codes
 
     assert _snapshot_tree(tmp_path) == before_tree
+
+
+def test_retro_issue_181_cohorts_denominator_missing_cost_and_pending_abort_readonly(af_bin, tmp_path):
+    repo = gh.repo(af_bin, tmp_path)
+
+    def make_base(treatment_digest: str, *, host: str = "claude", kit_version: str = "2.10.0", base_sha: str = lf.SHA_A) -> list[dict]:
+        rows = lf.base_run()
+        for row in rows:
+            if row["type"] == "run.created":
+                row["payload"]["host_compat"]["host"] = host
+                row["payload"]["kit_version"] = kit_version
+                row["payload"]["integration_base_oid"] = base_sha
+            elif row["type"] == "bundle.pinned":
+                row["payload"]["graph"]["treatment_digest"] = treatment_digest
+        return rows
+
+    td_a = "1" * 64
+    td_b = "2" * 64
+    run_done_a = lf.run_id(30)
+    run_active_a = lf.run_id(31)
+    run_done_b = lf.run_id(32)
+    run_done_a_diff_env = lf.run_id(33)
+    run_aborted_hold = lf.run_id(34)
+
+    c_obs = lf.cost_call("ca1", kind="worker", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    c_obs["payload"].update(model_observed="claude-opus-5-5", usd=0.20, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    c_miss_cost = lf.cost_call("ca2", kind="worker", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    c_miss_cost["payload"].update(model_observed="claude-opus-5-5", usd=None, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    c_miss_model = lf.cost_call("cb1", kind="worker", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
+    c_miss_model["payload"].update(model_observed=None, usd=0.30, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+
+    lf.write_run(repo / ".git", run_done_a, make_base(td_a) + [lf.evidence_verify(lf.SHA_A, "green"), c_obs, lf.rec("run.done", {"sha": lf.SHA_A})])
+    p_active = lf.write_run(repo / ".git", run_active_a, make_base(td_a) + [c_miss_cost])
+    lf.write_run(repo / ".git", run_done_b, make_base(td_b) + [lf.evidence_verify(lf.SHA_A, "green"), c_miss_model, lf.rec("run.done", {"sha": lf.SHA_A})])
+    lf.write_run(repo / ".git", run_done_a_diff_env, make_base(td_a, host="codex", kit_version="2.11.0", base_sha=lf.SHA_B) + [lf.evidence_verify(lf.SHA_B, "green"), c_obs, lf.rec("run.done", {"sha": lf.SHA_B})])
+    lf.write_run(
+        repo / ".git",
+        run_aborted_hold,
+        make_base(td_b) + [lf.rec("run.aborted", {"authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED, "cause": "hold"})],
+    )
+
+    abort_intent = p_active.parent / "abort.intent"
+    abort_intent.write_text('{"schema":1,"cause":"user"}\n', encoding="utf-8")
+
+    before_tree = _snapshot_tree(tmp_path)
+    out1 = gh.af(af_bin, repo, "retro", "--json")
+    out2 = gh.af(af_bin, repo, "retro", "--json")
+    assert out1.returncode == 0 and out2.returncode == 0, out1.stderr + out2.stderr
+    assert out1.stdout.encode("utf-8") == out2.stdout.encode("utf-8")
+
+    body = json.loads(out1.stdout)
+    obs = body["observations"]
+    assert obs["confirmed_started_runs"] == 5
+    assert obs["completion"]["numerator"] == 3
+    assert obs["completion"]["denominator"] == 5
+    assert obs["completion"]["rate"] == pytest.approx(0.6)
+    assert obs["aborted_by_cause"]["hold"] == 1
+    assert obs["cost"]["usd"] is None
+    assert obs["cost"]["usd_missing"] == 1
+    assert obs["cost"]["known_usd"] == pytest.approx(0.70)
+    assert obs["verdicts_vs_claims"]["ground_truth_available"] is False
+    assert obs["verdicts_vs_claims"]["true_success_rate"] is None
+    assert obs["comparability"]["status"] == "withheld"
+    assert obs["comparability"]["causal_claim"] == "not_declared"
+
+    cohorts = obs["cohorts"]
+    assert len(cohorts) == 3
+    td_a_cohorts = [c for c in cohorts if c["treatment_digest"] == td_a]
+    td_b_cohorts = [c for c in cohorts if c["treatment_digest"] == td_b]
+    assert len(td_a_cohorts) == 2
+    assert len(td_b_cohorts) == 1
+    assert td_b_cohorts[0]["environment"]["models_observed"] == ["unknown"]
+    assert td_b_cohorts[0]["runs_started"] == 2
+    assert td_b_cohorts[0]["done"] == 1
+    assert td_b_cohorts[0]["aborted"] == 1
+    assert td_b_cohorts[0]["aborted_by_cause"] == {"hold": 1}
+    claude_a = [c for c in td_a_cohorts if c["environment"]["host"] == "claude"][0]
+    codex_a = [c for c in td_a_cohorts if c["environment"]["host"] == "codex"][0]
+    assert claude_a["runs_started"] == 2
+    assert claude_a["done"] == 1
+    assert claude_a["active"] == 1
+    assert claude_a["completion"]["denominator"] == 2
+    assert claude_a["completion"]["rate"] == pytest.approx(0.5)
+    assert claude_a["cost"]["usd"] is None
+    assert claude_a["cost"]["usd_missing"] == 1
+    assert codex_a["runs_started"] == 1
+    assert codex_a["environment"]["af_build"] == "2.11.0"
+    assert codex_a["environment"]["base_sha"] == lf.SHA_B
+
+    td_b_runs = [r for r in body["runs"] if r["treatment_digest"] == td_b]
+    assert any(r["models_observed"] == ["unknown"] for r in td_b_runs)
+    assert any(r["summary_reused"] is True for r in body["runs"])
+    assert not (p_active.parent / "lock").exists()
+    assert _snapshot_tree(tmp_path) == before_tree

@@ -28,13 +28,92 @@ pub const MAX_EVENTS_CAP: u64 = 100_000;
 pub const TIMEOUT_DEFAULT_S: u64 = 3600;
 pub const TIMEOUT_CAP_S: u64 = 86_400;
 const TICK: Duration = Duration::from_millis(500);
+const MAX_CURSOR_LEN: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchOpts {
     pub events: bool,
     pub after_seq: u64,
+    pub since_seq: u64,
     pub max_events: u64,
     pub timeout_s: u64,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalWatchCursor {
+    pub stream_seq: u64,
+    pub global_seq: u64,
+    pub runs: BTreeMap<(String, String), u64>,
+}
+
+fn parse_u64_digits(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn valid_cursor_project_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn parse_cursor(raw: &str) -> Option<GlobalWatchCursor> {
+    if raw.is_empty() || raw.len() > MAX_CURSOR_LEN {
+        return None;
+    }
+    let body = raw.strip_prefix("v1:")?;
+    let (head, runs_part) = match body.split_once(';') {
+        Some((h, r)) => (h, Some(r)),
+        None => (body, None),
+    };
+    let (stream_str, global_str) = head.split_once(':')?;
+    let stream_seq = parse_u64_digits(stream_str)?;
+    let global_seq = parse_u64_digits(global_str)?;
+    let mut runs = BTreeMap::new();
+    if let Some(entries) = runs_part
+        && !entries.is_empty()
+    {
+        for entry in entries.split(',') {
+            let (proj_run, seq_str) = entry.split_once('=')?;
+            let (project_id, run_id) = proj_run.split_once('/')?;
+            if !valid_cursor_project_id(project_id) || !runsel::is_uuidv7(run_id) {
+                return None;
+            }
+            let seq = parse_u64_digits(seq_str)?;
+            let key = (project_id.to_owned(), run_id.to_owned());
+            runs.entry(key)
+                .and_modify(|prev: &mut u64| *prev = (*prev).max(seq))
+                .or_insert(seq);
+        }
+    }
+    Some(GlobalWatchCursor {
+        stream_seq,
+        global_seq,
+        runs,
+    })
+}
+
+impl GlobalWatchCursor {
+    pub fn encode(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = format!("v1:{}:{}", self.stream_seq, self.global_seq);
+        if !self.runs.is_empty() {
+            out.push(';');
+            for (idx, ((project_id, run_id), seq)) in self.runs.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{project_id}/{run_id}={seq}");
+            }
+        }
+        out
+    }
 }
 
 type Fail = (String, u8);
@@ -138,7 +217,7 @@ pub fn run(sel: &Select, opts: &WatchOpts) -> Result<(String, u8), Fail> {
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
     let mut seen = None;
     let mut last: Option<Value> = None;
-    let mut after = opts.after_seq;
+    let mut after = opts.after_seq.max(opts.since_seq);
     let mut emitted: u64 = 0;
     let mut tail_seq: u64 = 0;
     loop {
@@ -260,12 +339,19 @@ struct WatchedRun {
 
 struct GlobalWatchState {
     seen_records: BTreeMap<(String, String), WatchedRun>,
+    initial_run_seqs: BTreeMap<(String, String), u64>,
     awaiting_pin: BTreeMap<String, PathBuf>,
     global_tail: Option<WatchedGlobalTail>,
+    initial_global_seq: Option<u64>,
 }
 
 impl GlobalWatchState {
+    #[cfg(test)]
     fn new(sr: &Path) -> Result<Self, Fail> {
+        Self::new_with_cursor(sr, None)
+    }
+
+    fn new_with_cursor(sr: &Path, cursor: Option<&GlobalWatchCursor>) -> Result<Self, Fail> {
         let mut awaiting_pin = BTreeMap::new();
         let initial = crate::registry::read_global_control_validated(sr)?;
         let global_tail = initial.as_ref().and_then(WatchedGlobalTail::from_ledger);
@@ -278,8 +364,10 @@ impl GlobalWatchState {
         }
         Ok(Self {
             seen_records: BTreeMap::new(),
+            initial_run_seqs: cursor.map_or_else(BTreeMap::new, |c| c.runs.clone()),
             awaiting_pin,
             global_tail,
+            initial_global_seq: cursor.map(|c| c.global_seq),
         })
     }
 
@@ -303,7 +391,10 @@ impl GlobalWatchState {
             prev.check_extension(&ledger)
                 .map_err(|why| (format!("status --watch: {why}"), 1))?;
         }
-        let prev_seq = self.global_tail.as_ref().map_or(0, |tail| tail.last_seq);
+        let prev_seq = match self.initial_global_seq.take() {
+            Some(seq) => seq,
+            None => self.global_tail.as_ref().map_or(0, |tail| tail.last_seq),
+        };
         let registrations = crate::registry::resolve_registrations(sr, &ledger.projects);
         let changes = ledger.changes.iter().filter(|change| change.seq > prev_seq);
         let last_removals: BTreeMap<_, _> = af_core::sort::btree_map(
@@ -411,9 +502,16 @@ impl GlobalWatchState {
                 let Some(tail) = records.last() else {
                     return Err(damaged("ledger is empty".to_owned()));
                 };
-                let last_seq = previous.map_or(opts.after_seq, |previous| {
-                    opts.after_seq.max(records[previous.record_count - 1].seq)
-                });
+                let last_seq = previous.map_or_else(
+                    || {
+                        self.initial_run_seqs
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(opts.after_seq)
+                    },
+                    |previous| opts.after_seq.max(records[previous.record_count - 1].seq),
+                );
                 self.seen_records.insert(
                     key,
                     WatchedRun {
@@ -470,36 +568,116 @@ pub fn run_all(opts: &WatchOpts) -> Result<(String, u8), Fail> {
     result
 }
 
-fn run_all_until_closed(opts: &WatchOpts) -> Result<(String, u8), Fail> {
+fn advance_cursor_for_event(cursor: &mut GlobalWatchCursor, event: &Value, global_seq: u64) {
+    cursor.global_seq = cursor.global_seq.max(global_seq);
+    if let (Some(project_id), Some(run_id), Some(seq)) = (
+        event.get("project").and_then(Value::as_str),
+        event
+            .get("attributes")
+            .and_then(|a| a.get("agent_flow.run_id"))
+            .and_then(Value::as_str),
+        event
+            .get("attributes")
+            .and_then(|a| a.get("agent_flow.seq"))
+            .and_then(Value::as_u64),
+    ) {
+        let key = (project_id.to_owned(), run_id.to_owned());
+        cursor
+            .runs
+            .entry(key)
+            .and_modify(|prev| *prev = (*prev).max(seq))
+            .or_insert(seq);
+    }
+}
+
+fn format_max_events_error(cursor: &GlobalWatchCursor) -> Fail {
+    let encoded = cursor.encode();
+    if encoded.len() <= MAX_CURSOR_LEN {
+        (
+            format!(
+                "status --watch: max events reached at watch_seq {} — resume with --since-seq {} or --cursor {}",
+                cursor.stream_seq, cursor.stream_seq, encoded
+            ),
+            1,
+        )
+    } else {
+        (
+            format!(
+                "status --watch: max events reached at watch_seq {} — resume with --since-seq {}",
+                cursor.stream_seq, cursor.stream_seq
+            ),
+            1,
+        )
+    }
+}
+
+fn run_all_with_sink(
+    sr: &Path,
+    opts: &WatchOpts,
+    mut sink: impl FnMut(&Value) -> io::Result<()>,
+) -> Result<(String, u8), Fail> {
     use af_sandbox::supervise::interrupted;
 
-    let env = af_install::state_root::Env::from_process();
-    let sr =
-        af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
+    let parsed_cursor = match opts.cursor.as_deref() {
+        Some(raw) => Some(
+            parse_cursor(raw).ok_or_else(|| ("status --watch: invalid --cursor".to_owned(), 2))?,
+        ),
+        None => None,
+    };
     let deadline = Instant::now() + Duration::from_secs(opts.timeout_s);
-    let max_events = || ("status --watch: max events reached".to_owned(), 1);
-    let mut emitted = 0;
-    if interrupted() || watch_stdout_closed() {
-        return Ok((String::new(), 0));
-    }
-    let mut state = GlobalWatchState::new(&sr)?;
+    let mut emitted: u64 = 0;
+    let mut state = GlobalWatchState::new_with_cursor(sr, parsed_cursor.as_ref())?;
+    let initial_global = state.global_tail.as_ref().map_or(0, |t| t.last_seq);
+    let mut cursor = parsed_cursor.clone().unwrap_or_else(|| GlobalWatchCursor {
+        stream_seq: 0,
+        global_seq: initial_global,
+        runs: BTreeMap::new(),
+    });
+    let mut stream_seq = cursor.stream_seq;
+    let skip_through = if parsed_cursor.is_none() {
+        opts.since_seq
+    } else {
+        0
+    };
 
     while !interrupted() && !watch_stdout_closed() {
         let mut output_closed = false;
-        let result = state.poll_once(&sr, opts, &mut |event| {
+        let mut max_reached = false;
+        let result = state.poll_once(sr, opts, &mut |event| {
             if interrupted() {
                 return Err((String::new(), 1));
             }
-            if emitted >= opts.max_events {
-                return Err(max_events());
+            let next_seq = stream_seq.saturating_add(1);
+            if skip_through > 0 && next_seq <= skip_through {
+                stream_seq = next_seq;
+                cursor.stream_seq = stream_seq;
+                advance_cursor_for_event(&mut cursor, event, 0);
+                return Ok(());
             }
-            if let Err(error) = emit(event) {
+            if emitted >= opts.max_events {
+                max_reached = true;
+                return Err((String::new(), 1));
+            }
+            stream_seq = next_seq;
+            let mut stamped = event.clone();
+            if let Some(obj) = stamped.as_object_mut() {
+                obj.insert("watch_seq".to_owned(), json!(stream_seq));
+            }
+            if let Err(error) = sink(&stamped) {
                 output_closed = error.kind() == io::ErrorKind::BrokenPipe;
                 return Err((error.to_string(), 1));
             }
+            cursor.stream_seq = stream_seq;
+            advance_cursor_for_event(&mut cursor, event, 0);
             emitted += 1;
             Ok(())
         });
+        if let Some(tail) = &state.global_tail {
+            cursor.global_seq = cursor.global_seq.max(tail.last_seq);
+        }
+        if max_reached {
+            return Err(format_max_events_error(&cursor));
+        }
         if interrupted() || output_closed {
             break;
         }
@@ -508,19 +686,34 @@ fn run_all_until_closed(opts: &WatchOpts) -> Result<(String, u8), Fail> {
             break;
         }
         if emitted >= opts.max_events {
-            return Err(max_events());
+            return Err(format_max_events_error(&cursor));
         }
 
         let now = Instant::now();
         if now >= deadline {
             return Err((
-                format!("status --watch: timeout after {}s", opts.timeout_s),
+                format!(
+                    "status --watch: timeout after {}s at watch_seq {}",
+                    opts.timeout_s, cursor.stream_seq
+                ),
                 1,
             ));
         }
         thread::sleep(Duration::from_millis(100).min(deadline - now));
     }
     Ok((String::new(), 0))
+}
+
+fn run_all_until_closed(opts: &WatchOpts) -> Result<(String, u8), Fail> {
+    use af_sandbox::supervise::interrupted;
+
+    let env = af_install::state_root::Env::from_process();
+    let sr =
+        af_install::state_root::state_root(&env).map_err(|e| (format!("state root: {e}"), 78))?;
+    if interrupted() || watch_stdout_closed() {
+        return Ok((String::new(), 0));
+    }
+    run_all_with_sink(&sr, opts, emit)
 }
 
 #[cfg(test)]
@@ -572,8 +765,10 @@ mod tests {
             WatchOpts {
                 events: false,
                 after_seq: 0,
+                since_seq: 0,
                 max_events: MAX_EVENTS_DEFAULT,
-                timeout_s: TIMEOUT_DEFAULT_S
+                timeout_s: TIMEOUT_DEFAULT_S,
+                cursor: None,
             }
         );
         let full = parse(&[
@@ -590,8 +785,35 @@ mod tests {
         .watch
         .unwrap();
         assert_eq!(
-            (full.events, full.after_seq, full.max_events, full.timeout_s),
-            (true, 7, 2, 5)
+            (
+                full.events,
+                full.after_seq,
+                full.since_seq,
+                full.max_events,
+                full.timeout_s,
+                full.cursor
+            ),
+            (true, 7, 0, 2, 5, None)
+        );
+        let with_since = parse(&["--all", "--watch", "--events", "--since-seq", "1000"])
+            .unwrap()
+            .watch
+            .unwrap();
+        assert_eq!(with_since.since_seq, 1000);
+        assert_eq!(with_since.after_seq, 0);
+        let with_cursor = parse(&[
+            "--all",
+            "--watch",
+            "--events",
+            "--cursor",
+            "v1:1000:2;0123456789ab/01a1dcbe-1912-7b48-862d-19996bdc1a78=25",
+        ])
+        .unwrap()
+        .watch
+        .unwrap();
+        assert_eq!(
+            with_cursor.cursor.as_deref(),
+            Some("v1:1000:2;0123456789ab/01a1dcbe-1912-7b48-862d-19996bdc1a78=25")
         );
         assert!(parse(&[]).unwrap().watch.is_none());
         for bad in [
@@ -599,6 +821,26 @@ mod tests {
             &["--timeout", "5"],
             &["--max-events", "1"],
             &["--watch", "--after-seq", "1"],
+            &["--watch", "--since-seq", "1"],
+            &[
+                "--watch",
+                "--events",
+                "--after-seq",
+                "1",
+                "--since-seq",
+                "2",
+            ],
+            &["--watch", "--events", "--cursor", "v1:0:0"],
+            &["--all", "--watch", "--events", "--cursor", "bad-cursor"],
+            &[
+                "--all",
+                "--watch",
+                "--events",
+                "--cursor",
+                "v1:1:1",
+                "--since-seq",
+                "1",
+            ],
             &["--watch", "--timeout", "0"],
             &["--watch", "--timeout", "86401"],
             &["--watch", "--max-events", "0"],
@@ -761,8 +1003,10 @@ mod tests {
         let opts = WatchOpts {
             events: true,
             after_seq: 0,
+            since_seq: 0,
             max_events: 1000,
             timeout_s: 10,
+            cursor: None,
         };
         let mut state = GlobalWatchState::new(&sr).unwrap();
         let mut emitted = Vec::new();
@@ -815,6 +1059,224 @@ mod tests {
             err.0.contains("global control ledger was truncated"),
             "{err:?}"
         );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn global_watch_resumes_past_1000_events_without_looping_via_since_seq_and_cursor() {
+        let base_raw = std::env::temp_dir().join(format!(
+            "af-watch-1000-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base_raw);
+        std::fs::create_dir_all(base_raw.join("repo/.git/objects")).unwrap();
+        std::fs::write(base_raw.join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(base_raw.join("sr")).unwrap();
+        let base = std::fs::canonicalize(&base_raw).unwrap();
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let sr = base.join("sr");
+        let id = crate::registry::project_id(&common).unwrap();
+
+        std::fs::create_dir_all(common.join("agent-flow/runs")).unwrap();
+        std::fs::write(
+            common.join("agent-flow/project.json"),
+            json!({"schema": 1, "id": id, "state_root": sr}).to_string(),
+        )
+        .unwrap();
+
+        let seal = |mut rec: Value| -> Value {
+            let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&rec));
+            rec["hash"] = json!(h);
+            rec
+        };
+        let g = seal(json!({
+            "seq": 1,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "control.created",
+            "prev_hash": af_core::ledger::GENESIS,
+            "payload": {"schema": 1, "scope": "global"}
+        }));
+        let add = seal(json!({
+            "seq": 2,
+            "ts": "2026-11-23T00:00:00Z",
+            "type": "project.added",
+            "prev_hash": g["hash"],
+            "payload": {"id": id, "path": leader, "by": "ci"}
+        }));
+        std::fs::write(sr.join("control.jsonl"), format!("{g}\n{add}\n")).unwrap();
+
+        let digest = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut expected_total: usize = 0;
+        for run_idx in 1..=25u32 {
+            let run_id = format!("0192f3a4-5b6c-7000-8000-{run_idx:012}");
+            let run_dir = common.join("agent-flow/runs").join(&run_id);
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let mut bytes = Vec::new();
+            let mk = |kind: &str, payload: Value| {
+                json!({
+                    "ts": "2026-11-24T00:00:00Z",
+                    "type": kind,
+                    "run": run_id,
+                    "schema": 1,
+                    "actor": {"kind": "controller"},
+                    "payload": payload,
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            };
+            bytes.extend_from_slice(
+                &af_core::ledger::seal_genesis(
+                    &run_id,
+                    mk(
+                        "run.created",
+                        json!({
+                            "kit_version": crate::VERSION,
+                            "render_format": "1",
+                            "pricing_digest": digest,
+                            "prompt_protocol_digest": digest,
+                            "providers": [],
+                            "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+                            "enforcement": "none",
+                            "integration_base_oid": sha,
+                            "cost": {"coverage": "none"}
+                        }),
+                    ),
+                )
+                .unwrap(),
+            );
+            for step in 1..=45u32 {
+                bytes.extend_from_slice(
+                    &af_core::ledger::seal_next(
+                        &bytes,
+                        &run_id,
+                        mk(
+                            "evidence.verify",
+                            json!({
+                                "sha": sha,
+                                "tree_hash": sha,
+                                "result": "green",
+                                "reason": null,
+                                "stack_id": format!("s{step}"),
+                                "flaky": false,
+                                "rerun_seq": null
+                            }),
+                        ),
+                    )
+                    .unwrap(),
+                );
+            }
+            bytes.extend_from_slice(
+                &af_core::ledger::seal_next(&bytes, &run_id, mk("run.done", json!({"sha": sha})))
+                    .unwrap(),
+            );
+            let parsed = af_core::read(&bytes, &run_id);
+            assert!(parsed.error.is_none(), "{:?}", parsed.error);
+            expected_total += events::derive(&run_id, &parsed.ledger.records).len();
+            std::fs::write(run_dir.join("ledger.jsonl"), &bytes).unwrap();
+        }
+        assert!(
+            expected_total > 1000,
+            "expected >1000 events, got {expected_total}"
+        );
+
+        let mut page1 = Vec::new();
+        let err1 = run_all_with_sink(
+            &sr,
+            &WatchOpts {
+                events: true,
+                after_seq: 0,
+                since_seq: 0,
+                max_events: MAX_EVENTS_DEFAULT,
+                timeout_s: 10,
+                cursor: None,
+            },
+            |ev| {
+                page1.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err1.1, 1);
+        assert_eq!(page1.len(), 1000);
+        assert_eq!(page1.first().unwrap()["watch_seq"], 1);
+        assert_eq!(page1.last().unwrap()["watch_seq"], 1000);
+        assert!(err1.0.contains("--since-seq 1000"), "{}", err1.0);
+        let cursor_token = err1
+            .0
+            .split("--cursor ")
+            .nth(1)
+            .expect("resume cursor in stderr")
+            .trim()
+            .to_owned();
+        assert!(parse_cursor(&cursor_token).is_some());
+
+        let mut page2_since = Vec::new();
+        let res_since = run_all_with_sink(
+            &sr,
+            &WatchOpts {
+                events: true,
+                after_seq: 0,
+                since_seq: 1000,
+                max_events: MAX_EVENTS_DEFAULT,
+                timeout_s: 10,
+                cursor: None,
+            },
+            |ev| {
+                page2_since.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(res_since.1, 0);
+        assert_eq!(page1.len() + page2_since.len(), expected_total);
+        assert_eq!(page2_since.first().unwrap()["watch_seq"], 1001);
+        assert_eq!(
+            page2_since.last().unwrap()["watch_seq"],
+            expected_total as u64
+        );
+
+        let mut page2_cursor = Vec::new();
+        let res_cursor = run_all_with_sink(
+            &sr,
+            &WatchOpts {
+                events: true,
+                after_seq: 0,
+                since_seq: 0,
+                max_events: MAX_EVENTS_DEFAULT,
+                timeout_s: 10,
+                cursor: Some(cursor_token),
+            },
+            |ev| {
+                page2_cursor.push(ev.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(res_cursor.1, 0);
+        assert_eq!(page2_cursor, page2_since);
+
+        let all_keys: BTreeSet<(String, u64)> = page1
+            .iter()
+            .chain(page2_cursor.iter())
+            .map(|ev| {
+                (
+                    ev["attributes"]["agent_flow.run_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    ev["attributes"]["agent_flow.seq"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(all_keys.len(), expected_total);
 
         std::fs::remove_dir_all(&base).unwrap();
     }
