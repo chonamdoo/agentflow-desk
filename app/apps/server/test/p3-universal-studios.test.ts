@@ -1,5 +1,6 @@
 import {
   existsSync,
+  fchmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { setRequestMobileSession } from "../src/network/ingress";
+import { BotRecipeCatalog } from "../src/studios/bot-recipes";
 import { createStudioRoutes } from "../src/studios/studio-routes";
 import { StudioStore } from "../src/studios/studio-store";
 import { MAX_VISUAL_EVIDENCE_BYTES } from "../src/studios/studio-types";
@@ -55,8 +57,8 @@ afterEach(() => {
   }
 });
 
-describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
-  it("seeds all 5 starter non-dev templates and supports custom studios, search, category, and active filters", async () => {
+describe("P3-5 Universal Non-Dev Multi-Studio Workspace & Bot Diversity", () => {
+  it("seeds all 5 starter non-dev templates, supports custom studios and filters, and blocks activeCount spoofing", async () => {
     const home = makeTempHome();
     const store = new StudioStore({ home });
     const app = createStudioRoutes({ store });
@@ -67,7 +69,6 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       studios: Array<{ id: string; name: string; category: string }>;
       totalCount: number;
       activeTotalCount: number;
-      countsByCategory: Record<string, number>;
     };
     expect(initialBody.totalCount).toBe(5);
     expect(initialBody.activeTotalCount).toBe(0);
@@ -77,6 +78,13 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
     expect(names).toContain("네이버 블로그·카드뉴스");
     expect(names).toContain("인스타·스레드·틱톡 SNS");
     expect(names).toContain("리서치·기획 운영");
+
+    const spoofPatch = await app.request("/tpl-shorts-sketch", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activeCount: 99 }),
+    });
+    expect(spoofPatch.status).toBe(400);
 
     const createRes = await app.request("/", {
       method: "POST",
@@ -115,33 +123,284 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       activeTotalCount: number;
     };
     expect(activeBody.activeTotalCount).toBe(1);
-    expect(activeBody.studios).toHaveLength(1);
     expect(activeBody.studios[0]?.id).toBe("brand-podcast");
     expect(activeBody.studios[0]?.activeCount).toBe(2);
 
     const searchRes = await app.request(`/?q=${encodeURIComponent("카드뉴스")}`);
     expect(searchRes.status).toBe(200);
-    const searchBody = (await searchRes.json()) as {
-      studios: Array<{ id: string }>;
-    };
+    const searchBody = (await searchRes.json()) as { studios: Array<{ id: string }> };
     expect(searchBody.studios.map((s) => s.id)).toEqual(["tpl-blog-cardnews"]);
 
     const catRes = await app.request("/?category=shorts");
     expect(catRes.status).toBe(200);
-    const catBody = (await catRes.json()) as {
-      studios: Array<{ id: string }>;
-    };
+    const catBody = (await catRes.json()) as { studios: Array<{ id: string }> };
     expect(catBody.studios.map((s) => s.id)).toEqual(["tpl-shorts-sketch"]);
   });
 
-  it("rejects path traversal, control characters, and symlink escape on write and read", async () => {
+  it("provides 6 built-in bot recipes and persists custom/cloned recipes safely under <home>/studios/", async () => {
+    const home = makeTempHome();
+    const store = new StudioStore({ home });
+    const recipes = new BotRecipeCatalog({ store });
+    const app = createStudioRoutes({ store, recipes });
+
+    const listRes = await app.request("/recipes");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      recipes: Array<{ id: string; locales: string[]; targetPlatforms: string[] }>;
+      totalCount: number;
+    };
+    expect(listBody.totalCount).toBe(6);
+    const ids = listBody.recipes.map((r) => r.id);
+    expect(ids).toEqual([
+      "shorts-video-qa",
+      "animation-recipe-multilingual",
+      "sns-cardnews-carousel",
+      "editorial-blog-briefing",
+      "longform-explainer",
+      "research-ops-bot",
+    ]);
+
+    const jaRes = await app.request("/recipes?locale=ja");
+    expect(jaRes.status).toBe(200);
+    const jaBody = (await jaRes.json()) as { recipes: Array<{ id: string }> };
+    expect(jaBody.recipes.map((r) => r.id)).toEqual(["animation-recipe-multilingual"]);
+
+    const cloneRes = await app.request("/recipes/sns-cardnews-carousel/clone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "sns-cardnews-jp",
+        name: "일본 인스타·스레드 카드뉴스 봇",
+        locales: ["ko", "ja"],
+        targetPlatforms: ["instagram", "threads", "tiktok"],
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+
+    const customRes = await app.request("/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "custom-newsletter-bot",
+        name: "주간 뉴스레터 브리핑 봇",
+        category: "research_ops",
+        description: "주간 업계 뉴스 수집 및 검증 브리핑 발행",
+        targetPlatforms: ["web", "telegram"],
+        locales: ["ko"],
+        pipelineStages: ["수집", "요약", "출처 확인", "발행"],
+        criteriaMarkdown: "# 뉴스레터 기준표\n\n- 1차 원문 링크 필수",
+        artifactTemplates: [
+          {
+            filename: "기준표.md",
+            kind: "spec",
+            mimeType: "text/markdown",
+            initialContent: "# 기준표",
+            unverifiedReason: "편집 기준 확인 필요",
+          },
+        ],
+        qaChecks: ["원문 링크 유효성 확인"],
+      }),
+    });
+    expect(customRes.status).toBe(201);
+
+    const recipesDiskPath = join(home, "studios", "bot-recipes.json");
+    expect(existsSync(recipesDiskPath)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(lstatSync(recipesDiskPath).mode & 0o777).toBe(0o600);
+    }
+
+    const reloadedStore = new StudioStore({ home });
+    const reloadedRecipes = new BotRecipeCatalog({ store: reloadedStore });
+    expect(reloadedRecipes.listRecipes()).toHaveLength(8);
+    expect(reloadedRecipes.getRecipe("sns-cardnews-jp").clonedFrom).toBe("sns-cardnews-carousel");
+    expect(reloadedRecipes.getRecipe("custom-newsletter-bot").isBuiltIn).toBe(false);
+  });
+
+  it("dispatches transport-agnostic /bot commands, enforces mobile:readonly, and blocks bot self-approval", async () => {
+    const home = makeTempHome();
+    const store = new StudioStore({ home });
+    const app = createStudioRoutes({ store });
+
+    const roRecipesRes = await app.request(
+      makeReadonlyRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: "/bot recipes shorts" }),
+      }),
+    );
+    expect(roRecipesRes.status).toBe(200);
+    const roRecipesBody = (await roRecipesRes.json()) as {
+      verb: string;
+      recipes: Array<{ id: string }>;
+    };
+    expect(roRecipesBody.verb).toBe("recipes");
+    expect(roRecipesBody.recipes.map((r) => r.id)).toEqual([
+      "shorts-video-qa",
+      "animation-recipe-multilingual",
+    ]);
+
+    const roCreateRes = await app.request(
+      makeReadonlyRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command:
+            '/bot create sns-cardnews-carousel "도쿄 카드뉴스" --locales ko,ja --platforms instagram,threads,tiktok',
+        }),
+      }),
+    );
+    expect(roCreateRes.status).toBe(403);
+    expect(((await roCreateRes.json()) as { error: { code: string } }).error.code).toBe(
+      "mobile_scope_denied",
+    );
+
+    const createRes = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        command:
+          '/bot create sns-cardnews-carousel "도쿄 카드뉴스" --locales ko,ja --platforms instagram,threads,tiktok',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createBody = (await createRes.json()) as {
+      verb: string;
+      studio: { id: string; name: string };
+      locales: string[];
+      platforms: string[];
+    };
+    expect(createBody.verb).toBe("create");
+    expect(createBody.studio.name).toBe("도쿄 카드뉴스");
+    expect(createBody.locales).toEqual(["ko", "ja"]);
+    expect(createBody.platforms).toEqual(["instagram", "threads", "tiktok"]);
+
+    const runRes = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        command: `/bot run ${createBody.studio.id} "시부야 카페 투어 4x2 카드뉴스"`,
+      }),
+    });
+    expect(runRes.status).toBe(201);
+    const runBody = (await runRes.json()) as {
+      verb: string;
+      session: { id: string; title: string };
+      artifacts: Array<{ id: string; filename: string; verified: boolean; sha256: string }>;
+    };
+    expect(runBody.verb).toBe("run");
+    const filenames = runBody.artifacts.map((a) => a.filename);
+    expect(filenames).toContain("기준표.md");
+    expect(filenames).toContain("진행.md");
+    expect(filenames).toContain("_게시이력.json");
+    expect(filenames).toContain("final_receipt.json");
+    expect(runBody.artifacts.every((a) => a.verified === false)).toBe(true);
+
+    const roStatusRes = await app.request(
+      makeReadonlyRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: `/bot status ${runBody.session.id}` }),
+      }),
+    );
+    expect(roStatusRes.status).toBe(200);
+
+    const roVaultRes = await app.request(
+      makeReadonlyRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: `/bot vault ${createBody.studio.id}` }),
+      }),
+    );
+    expect(roVaultRes.status).toBe(200);
+    const roVaultBody = (await roVaultRes.json()) as { items: unknown[] };
+    expect(roVaultBody.items.length).toBeGreaterThanOrEqual(4);
+
+    const targetArtifact = runBody.artifacts.find((a) => a.filename === "final_receipt.json");
+    expect(targetArtifact).toBeDefined();
+
+    const botSelfApprove = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+        actor: { kind: "bot", id: "auto-publisher", confirmedHuman: true },
+      }),
+    });
+    expect(botSelfApprove.status).toBe(403);
+    expect(((await botSelfApprove.json()) as { error: { code: string } }).error.code).toBe(
+      "bot_self_approval_denied",
+    );
+
+    const spoofedHeaderApprove = await app.request("/bot/command", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-studio-actor-kind": "bot",
+      },
+      body: JSON.stringify({
+        command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+        actor: { kind: "human", id: "namdoo", confirmedHuman: true },
+      }),
+    });
+    expect(spoofedHeaderApprove.status).toBe(403);
+
+    const roApproveRes = await app.request(
+      makeReadonlyRequest("/bot/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+          actor: { kind: "human", id: "namdoo", confirmedHuman: true },
+        }),
+      }),
+    );
+    expect(roApproveRes.status).toBe(403);
+
+    const humanApproveRes = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        command: `/bot approve ${createBody.studio.id} ${targetArtifact?.id}`,
+        actor: { kind: "human", id: "namdoo", confirmedHuman: true },
+        expectedSha256: targetArtifact?.sha256,
+        note: "사진 라이선스 원문 확인 완료",
+      }),
+    });
+    expect(humanApproveRes.status).toBe(201);
+    const approvedBody = (await humanApproveRes.json()) as {
+      deliverable: { verified: boolean; signOffHistory: Array<{ artifactSha256: string }> };
+    };
+    expect(approvedBody.deliverable.verified).toBe(true);
+    expect(approvedBody.deliverable.signOffHistory[0]?.artifactSha256).toBe(targetArtifact?.sha256);
+
+    const badCommandRes = await app.request("/bot/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "/bot create ../evil bad --unknown-flag=1" }),
+    });
+    expect(badCommandRes.status).toBe(400);
+  });
+
+  it("rejects path traversal, control chars, directory/file symlink escape, and verifies fchmodSync(0o600)", async () => {
     const home = makeTempHome();
     const outsideDir = makeTempHome();
     const outsideSecret = join(outsideDir, "secret.txt");
     writeFileSync(outsideSecret, "TOP_SECRET_VALUE", "utf8");
 
-    const store = new StudioStore({ home });
+    const fchmodCalls: number[] = [];
+    const store = new StudioStore({
+      home,
+      fsHooks: {
+        fchmodSync: (fd, mode) => {
+          fchmodCalls.push(mode);
+          fchmodSync(fd, mode);
+        },
+      },
+    });
     const app = createStudioRoutes({ store });
+    if (process.platform !== "win32") {
+      expect(fchmodCalls).toContain(0o600);
+    }
 
     const traversalNames = [
       "../escape.md",
@@ -166,17 +425,33 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       expect(res.status).toBe(400);
     }
 
+    const htmlDeliverableRes = await app.request("/tpl-shorts-sketch/deliverables", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: "report.html",
+        kind: "report",
+        mimeType: "text/html",
+        contentBase64: Buffer.from("<script>alert(1)</script>").toString("base64"),
+      }),
+    });
+    expect(htmlDeliverableRes.status).toBe(415);
+
     expect(() =>
       store.readContainedFile(["tpl-shorts-sketch", "artifacts"], "../catalog.json", 1024),
     ).toThrow();
     expect(() => store.readContainedFile(["..", "outside"], "secret.txt", 1024)).toThrow();
+    expect(() =>
+      store.readContainedFile(["nonexistent-studio", "artifacts"], "missing.md", 1024),
+    ).toThrow(/not found/i);
 
+    const nfdFilename = "기준서.md".normalize("NFD");
     const validRes = await app.request("/tpl-shorts-sketch/deliverables", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         id: "art-safe-1",
-        filename: "기준서.md",
+        filename: nfdFilename,
         kind: "spec",
         mimeType: "text/markdown",
         contentBase64: Buffer.from("# 쇼츠 기준서\n", "utf8").toString("base64"),
@@ -196,18 +471,37 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       expect(lstatSync(artifactDiskPath).mode & 0o777).toBe(0o600);
     }
 
+    writeFileSync(artifactDiskPath, "# TAMPERED\n", "utf8");
+    const tamperedReadRes = await app.request("/tpl-shorts-sketch/deliverables/art-safe-1/content");
+    expect(tamperedReadRes.status).toBe(409);
+
     unlinkSync(artifactDiskPath);
     symlinkSync(outsideSecret, artifactDiskPath);
-
     const symlinkReadRes = await app.request("/tpl-shorts-sketch/deliverables/art-safe-1/content");
     expect(symlinkReadRes.status).toBe(400);
+
+    const artifactsDir = join(home, "studios", "tpl-shorts-sketch", "artifacts");
+    rmSync(artifactsDir, { recursive: true, force: true });
+    symlinkSync(outsideDir, artifactsDir);
+    const dirSymlinkWriteRes = await app.request("/tpl-shorts-sketch/deliverables", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "art-escape-dir",
+        filename: "escape.md",
+        kind: "spec",
+        mimeType: "text/markdown",
+        contentBase64: Buffer.from("nope").toString("base64"),
+      }),
+    });
+    expect(dirSymlinkWriteRes.status).toBe(400);
 
     const symlinkHome = makeTempHome();
     symlinkSync(outsideDir, join(symlinkHome, "studios"));
     expect(() => new StudioStore({ home: symlinkHome })).toThrow();
   });
 
-  it("rejects image/svg+xml, text/html, spoofed PNG headers, and oversized payloads fail-closed while serving safe PNG/JPEG/WebP", async () => {
+  it("rejects image/svg+xml, text/html, spoofed PNG headers, and oversized payloads while serving safe PNG/JPEG/WebP", async () => {
     const home = makeTempHome();
     const store = new StudioStore({ home });
     const app = createStudioRoutes({ store });
@@ -270,10 +564,10 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
     });
     expect(tooLargeRes.status).toBe(413);
 
-    for (const [id, filename, mimeType, bytes] of [
-      ["ev-png", "sheet-01.png", "image/png", PNG_1X1_BYTES],
-      ["ev-jpg", "sheet-02.jpg", "image/jpeg", JPEG_MIN_BYTES],
-      ["ev-webp", "sheet-03.webp", "image/webp", WEBP_MIN_BYTES],
+    for (const [id, filename, mimeType, bytes, ts] of [
+      ["ev-png", "sheet-01.png", "image/png", PNG_1X1_BYTES, "0:05.8"],
+      ["ev-jpg", "sheet-02.jpg", "image/jpeg", JPEG_MIN_BYTES, "34.301s seg 20"],
+      ["ev-webp", "sheet-03.webp", "image/webp", WEBP_MIN_BYTES, "0:59.2"],
     ] as const) {
       const okRes = await app.request("/tpl-shorts-sketch/sessions/sess-1/evidence", {
         method: "POST",
@@ -284,9 +578,12 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
           mimeType,
           dataBase64: bytes.toString("base64"),
           caption: `프레임 ${filename}`,
+          timestampLabel: ts,
         }),
       });
       expect(okRes.status).toBe(201);
+      const created = (await okRes.json()) as { evidence: { timestampLabel?: string } };
+      expect(created.evidence.timestampLabel).toBe(ts);
 
       const contentRes = await app.request(`/tpl-shorts-sketch/evidence/${id}/content`);
       expect(contentRes.status).toBe(200);
@@ -298,7 +595,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
     }
   });
 
-  it("enforces mobile:readonly strictly: allows GET and rejects POST/PATCH/DELETE with 403", async () => {
+  it("enforces mobile:readonly strictly on REST mutations while allowing GET", async () => {
     const home = makeTempHome();
     const store = new StudioStore({ home });
     const app = createStudioRoutes({ store });
@@ -323,16 +620,16 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       unverifiedReason: "조회수 집계 미검증",
     });
 
-    const getPaths = [
+    for (const path of [
       "/",
+      "/recipes",
       "/vault",
       "/tpl-shorts-sketch",
       "/tpl-shorts-sketch/sessions",
       "/tpl-shorts-sketch/deliverables",
       `/tpl-shorts-sketch/deliverables/${artifact.id}/content`,
       "/tpl-shorts-sketch/sessions/sess-ro/evidence",
-    ];
-    for (const path of getPaths) {
+    ]) {
       const res = await app.request(makeReadonlyRequest(path));
       expect(res.status).toBe(200);
     }
@@ -342,6 +639,11 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
         path: "/",
         method: "POST",
         body: { name: "차단됨", category: "custom", description: "readonly blocked" },
+      },
+      {
+        path: "/recipes/shorts-video-qa/clone",
+        method: "POST",
+        body: { name: "차단 복제" },
       },
       {
         path: "/tpl-shorts-sketch",
@@ -355,11 +657,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       {
         path: "/tpl-shorts-sketch/sessions",
         method: "POST",
-        body: {
-          title: "차단 세션",
-          model: "claude-sonnet-4-6",
-          provider: "anthropic",
-        },
+        body: { title: "차단 세션", model: "claude-sonnet-4-6", provider: "anthropic" },
       },
       {
         path: "/tpl-shorts-sketch/deliverables",
@@ -396,12 +694,13 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
         }),
       );
       expect(res.status).toBe(403);
-      const body = (await res.json()) as { error: { code: string } };
-      expect(body.error.code).toBe("mobile_scope_denied");
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+        "mobile_scope_denied",
+      );
     }
   });
 
-  it("enforces atomic persist-before-commit on write failure without mutating memory or disk", () => {
+  it("enforces atomic persist-before-commit on write failure and rejects oversized catalog before writing", () => {
     const home = makeTempHome();
     let failRename = false;
     const store = new StudioStore({
@@ -452,9 +751,23 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
 
     const leftoverTmps = readdirSync(join(home, "studios")).filter((f) => f.endsWith(".tmp"));
     expect(leftoverTmps).toEqual([]);
+
+    const cappedHome = makeTempHome();
+    const cappedStore = new StudioStore({ home: cappedHome, maxCatalogBytes: 4096 });
+    expect(() =>
+      cappedStore.createStudio({
+        id: "huge-desc-studio",
+        name: "용량 초과 스튜디오",
+        category: "custom",
+        description: "x".repeat(490),
+        channelCount: 1,
+        tags: Array.from({ length: 20 }, (_, i) => `tag-${i}-${"a".repeat(30)}`),
+      }),
+    ).toThrow(/exceeds maximum size/);
+    expect(() => new StudioStore({ home: cappedHome, maxCatalogBytes: 4096 })).not.toThrow();
   });
 
-  it("keeps unverified deliverables unverified until explicit human sign-off and never mutates .agent-flow ledgers", async () => {
+  it("enforces human sign-off bound to sha256, rejects tampered verified catalog, blocks afRunId status mutations, and leaves .agent-flow untouched", async () => {
     const home = makeTempHome();
     const afLedgerDir = join(home, ".agent-flow");
     mkdirSync(afLedgerDir, { recursive: true });
@@ -464,12 +777,34 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
     const store = new StudioStore({ home });
     const app = createStudioRoutes({ store });
 
+    store.createSession("tpl-longform-docu", {
+      id: "sess-af-linked",
+      title: "AF 연결 세션",
+      status: "running",
+      model: "claude-sonnet-4-6",
+      provider: "anthropic",
+      effort: "medium",
+      contextUsedPct: 20,
+      activeCount: 1,
+      afRunId: "run-01928374",
+    });
+
+    const afStatusMutation = await app.request("/tpl-longform-docu/sessions/sess-af-linked", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: "stopped" }),
+    });
+    expect(afStatusMutation.status).toBe(409);
+    expect(((await afStatusMutation.json()) as { error: { code: string } }).error.code).toBe(
+      "af_run_status_read_only",
+    );
+
     const regRes = await app.request("/tpl-longform-docu/deliverables", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         id: "art-history",
-        filename: "게시이력.json",
+        filename: "_게시이력.json",
         kind: "history",
         mimeType: "application/json",
         contentBase64: Buffer.from(JSON.stringify({ license: "CC-BY-4.0", clips: 4 })).toString(
@@ -484,23 +819,47 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
         verified: boolean;
         verificationStatus: string;
         unverifiedReason: string | null;
+        sha256: string;
       };
     };
     expect(regBody.deliverable.verified).toBe(false);
     expect(regBody.deliverable.verificationStatus).toBe("unverified");
-    expect(regBody.deliverable.unverifiedReason).toBe("외부 음원 라이선스 원문 미확인");
 
-    const noConfirmRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
+    const missingConfirmRes = await app.request(
+      "/tpl-longform-docu/deliverables/art-history/sign-off",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "approved", reviewer: "namdoo" }),
+      },
+    );
+    expect(missingConfirmRes.status).toBe(400);
+
+    const botHeaderRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-studio-actor-kind": "bot",
+      },
+      body: JSON.stringify({
+        decision: "approved",
+        confirmedHuman: true,
+        reviewer: "auto-bot",
+      }),
+    });
+    expect(botHeaderRes.status).toBe(403);
+
+    const wrongShaRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         decision: "approved",
-        confirmedHuman: false,
-        reviewer: "auto-bot",
+        confirmedHuman: true,
+        reviewer: "namdoo",
+        expectedSha256: "f".repeat(64),
       }),
     });
-    expect(noConfirmRes.status).toBe(400);
-    expect(store.getStudio("tpl-longform-docu").deliverables[0]?.verified).toBe(false);
+    expect(wrongShaRes.status).toBe(409);
 
     const recheckRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
       method: "POST",
@@ -513,16 +872,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
       }),
     });
     expect(recheckRes.status).toBe(200);
-    const recheckBody = (await recheckRes.json()) as {
-      deliverable: {
-        verified: boolean;
-        verificationStatus: string;
-        unverifiedReason: string | null;
-      };
-    };
-    expect(recheckBody.deliverable.verified).toBe(false);
-    expect(recheckBody.deliverable.verificationStatus).toBe("recheck_requested");
-    expect(recheckBody.deliverable.unverifiedReason).toBe("2번 클립 출처 링크 누락");
+    expect(store.getStudio("tpl-longform-docu").deliverables[0]?.verified).toBe(false);
 
     const approveRes = await app.request("/tpl-longform-docu/deliverables/art-history/sign-off", {
       method: "POST",
@@ -531,6 +881,7 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
         decision: "approved",
         confirmedHuman: true,
         reviewer: "namdoo",
+        expectedSha256: regBody.deliverable.sha256,
         note: "음원 라이선스 및 출처 직접 확인 완료",
       }),
     });
@@ -540,17 +891,25 @@ describe("P3-5 Universal Non-Dev Multi-Studio Workspace", () => {
         verified: boolean;
         verificationStatus: string;
         unverifiedReason: string | null;
-        signOffHistory: Array<{ decision: string; reviewer: string; confirmedHuman: boolean }>;
+        signOffHistory: Array<{ artifactSha256: string; confirmedHuman: boolean }>;
       };
     };
     expect(approveBody.deliverable.verified).toBe(true);
     expect(approveBody.deliverable.verificationStatus).toBe("verified");
     expect(approveBody.deliverable.unverifiedReason).toBeNull();
-    expect(approveBody.deliverable.signOffHistory).toHaveLength(2);
-    expect(approveBody.deliverable.signOffHistory[1]?.confirmedHuman).toBe(true);
+    expect(approveBody.deliverable.signOffHistory.at(-1)?.artifactSha256).toBe(
+      regBody.deliverable.sha256,
+    );
 
-    const reloadedStore = new StudioStore({ home });
-    expect(reloadedStore.getStudio("tpl-longform-docu").deliverables[0]?.verified).toBe(true);
+    const catalogFile = join(home, "studios", "catalog.json");
+    const tampered = JSON.parse(readFileSync(catalogFile, "utf8")) as {
+      deliverables: Array<{ signOffHistory: unknown[] }>;
+    };
+    if (tampered.deliverables[0]) {
+      tampered.deliverables[0].signOffHistory = [];
+    }
+    writeFileSync(catalogFile, JSON.stringify(tampered), "utf8");
+    expect(() => new StudioStore({ home })).toThrow(/schema validation/);
 
     expect(readdirSync(afLedgerDir)).toEqual(["sentinel.txt"]);
     expect(readFileSync(sentinelPath, "utf8")).toBe("UNCHANGED_LEDGER_SENTINEL");

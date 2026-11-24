@@ -27,6 +27,7 @@ import {
   type CreateStudioSessionRequest,
   CreateStudioSessionRequestSchema,
   type DeliverableArtifact,
+  type DeliverableMime,
   type HumanSignOffRecord,
   type HumanSignOffRequest,
   HumanSignOffRequestSchema,
@@ -35,10 +36,12 @@ import {
   isSafeFilename,
   MAX_ARTIFACT_BYTES,
   MAX_ARTIFACTS_PER_STUDIO,
+  MAX_CATALOG_BYTES,
   MAX_EVIDENCE_PER_SESSION,
   MAX_SESSIONS_PER_STUDIO,
   MAX_SIGN_OFF_HISTORY,
   MAX_STUDIOS,
+  MAX_TOTAL_EVIDENCE,
   MAX_VISUAL_EVIDENCE_BYTES,
   matchesVisualMagicBytes,
   type RegisterDeliverableRequest,
@@ -50,6 +53,7 @@ import {
   type StudioDetailResult,
   StudioIdSchema,
   type StudioListResult,
+  type StudioPaletteKey,
   type StudioSession,
   type UpdateStudioRequest,
   UpdateStudioRequestSchema,
@@ -58,15 +62,26 @@ import {
   type VaultDeliverableEntry,
   type VerificationStatus,
   type VisualEvidenceItem,
+  type VisualEvidenceMime,
 } from "./studio-types";
 
 const STUDIOS_DIR_NAME = "studios";
 const CATALOG_FILENAME = "catalog.json";
 const ARTIFACTS_BUCKET = "artifacts";
 const EVIDENCE_BUCKET = "evidence";
-const MAX_CATALOG_BYTES = 16 * 1024 * 1024;
 const DEFAULT_UNVERIFIED_REASON =
   "자동 생성 산출물: 수치·라이선스·출처를 사람이 직접 확인해야 합니다.";
+
+const MIME_TO_DISK_EXT: Record<DeliverableMime | VisualEvidenceMime, string> = {
+  "text/markdown": ".md",
+  "text/plain": ".txt",
+  "application/json": ".json",
+  "text/csv": ".csv",
+  "application/pdf": ".pdf",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+};
 
 interface PinnedDir {
   readonly fd: number | null;
@@ -75,6 +90,7 @@ interface PinnedDir {
 }
 
 export interface StudioStoreFsHooks {
+  fchmodSync?: (fd: number, mode: number) => void;
   writeAllSync?: (fd: number, payload: Buffer) => void;
   fsyncSync?: (fd: number) => void;
   renameSync?: (oldPath: string, newPath: string) => void;
@@ -83,6 +99,7 @@ export interface StudioStoreFsHooks {
 export interface StudioStoreOptions {
   home: string;
   now?: () => Date;
+  maxCatalogBytes?: number;
   fsHooks?: StudioStoreFsHooks;
 }
 
@@ -91,7 +108,7 @@ interface StarterTemplateSeed {
   name: string;
   category: StudioCategory;
   description: string;
-  thumbnailPalette: string;
+  thumbnailPalette: StudioPaletteKey;
   channelCount: number;
   tags: string[];
 }
@@ -103,7 +120,7 @@ const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
     category: "shorts",
     description:
       "60초 세로형 스케치·상황극·유머 쇼츠 대본, 컷 리스트, 콘택트시트 검수 및 게시 이력 관리 스튜디오.",
-    thumbnailPalette: "from-rose-500/80 via-orange-500/70 to-amber-400/70",
+    thumbnailPalette: "sunset",
     channelCount: 3,
     tags: ["쇼츠", "스케치", "유머", "세로형"],
   },
@@ -113,7 +130,7 @@ const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
     category: "longform",
     description:
       "10~30분 롱폼 다큐멘터리·심층 해설 리서치, 팩트체크 기준서, 챕터 스토리보드 제작 워크스페이스.",
-    thumbnailPalette: "from-indigo-600/80 via-sky-500/70 to-cyan-400/70",
+    thumbnailPalette: "ocean",
     channelCount: 2,
     tags: ["롱폼", "다큐", "해설", "팩트체크"],
   },
@@ -123,7 +140,7 @@ const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
     category: "blog_cardnews",
     description:
       "검색 최적화 네이버 블로그 원고, 8~10장 카드뉴스 시안 검수 및 발행 체크리스트 운영 공간.",
-    thumbnailPalette: "from-emerald-600/80 via-teal-500/70 to-lime-400/70",
+    thumbnailPalette: "forest",
     channelCount: 4,
     tags: ["네이버블로그", "카드뉴스", "SEO", "콘텐츠"],
   },
@@ -133,7 +150,7 @@ const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
     category: "sns_marketing",
     description:
       "인스타그램 릴스·스레드·틱톡 멀티채널 캠페인 카피, 비주얼 에셋 및 게시 일정 통합 관리.",
-    thumbnailPalette: "from-fuchsia-600/80 via-pink-500/70 to-amber-400/70",
+    thumbnailPalette: "berry",
     channelCount: 5,
     tags: ["인스타", "스레드", "틱톡", "SNS"],
   },
@@ -143,7 +160,7 @@ const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
     category: "research_ops",
     description:
       "시장 조사, 경쟁사 분석, 기획안·운영 매뉴얼 작성과 근거 자료 검증을 위한 범용 운영 본부.",
-    thumbnailPalette: "from-slate-700/85 via-blue-600/70 to-teal-500/70",
+    thumbnailPalette: "slate",
     channelCount: 2,
     tags: ["리서치", "기획", "운영", "문서"],
   },
@@ -378,29 +395,26 @@ function makeScopedId(prefix: string): string {
   return `${prefix}-${randomBytes(6).toString("hex")}`;
 }
 
-function safeStorageKeyFor(id: string, filename: string): string {
-  const dotIdx = filename.lastIndexOf(".");
-  const rawExt = dotIdx > 0 ? filename.slice(dotIdx + 1).toLowerCase() : "";
-  const safeExt = /^[a-z0-9]{1,8}$/.test(rawExt) ? `.${rawExt}` : ".bin";
-  return `${id}${safeExt}`;
+function storageKeyForMime(id: string, mimeType: DeliverableMime | VisualEvidenceMime): string {
+  return `${id}${MIME_TO_DISK_EXT[mimeType]}`;
 }
 
-function defaultPaletteForCategory(category: StudioCategory): string {
+function defaultPaletteForCategory(category: StudioCategory): StudioPaletteKey {
   switch (category) {
     case "shorts":
-      return "from-rose-500/80 via-orange-500/70 to-amber-400/70";
+      return "sunset";
     case "longform":
-      return "from-indigo-600/80 via-sky-500/70 to-cyan-400/70";
+      return "ocean";
     case "blog_cardnews":
-      return "from-emerald-600/80 via-teal-500/70 to-lime-400/70";
+      return "forest";
     case "sns_marketing":
-      return "from-fuchsia-600/80 via-pink-500/70 to-amber-400/70";
+      return "berry";
     case "research_ops":
-      return "from-slate-700/85 via-blue-600/70 to-teal-500/70";
+      return "slate";
     case "development":
-      return "from-violet-600/80 via-blue-500/70 to-cyan-400/70";
+      return "violet";
     case "custom":
-      return "from-zinc-700/80 via-stone-600/70 to-amber-500/60";
+      return "stone";
   }
 }
 
@@ -411,6 +425,8 @@ function cloneCatalog(catalog: StudioCatalog): StudioCatalog {
 export class StudioStore {
   private readonly home: string;
   private readonly now: () => Date;
+  private readonly maxCatalogBytes: number;
+  private readonly fchmodFn: (fd: number, mode: number) => void;
   private readonly writeAllFn: (fd: number, payload: Buffer) => void;
   private readonly fsyncFn: (fd: number) => void;
   private readonly renameFn: (oldPath: string, newPath: string) => void;
@@ -419,6 +435,8 @@ export class StudioStore {
   constructor(options: StudioStoreOptions) {
     this.home = options.home;
     this.now = options.now ?? (() => new Date());
+    this.maxCatalogBytes = options.maxCatalogBytes ?? MAX_CATALOG_BYTES;
+    this.fchmodFn = options.fsHooks?.fchmodSync ?? fchmodSync;
     this.writeAllFn = options.fsHooks?.writeAllSync ?? defaultWriteAllSync;
     this.fsyncFn = options.fsHooks?.fsyncSync ?? fsyncSync;
     this.renameFn = options.fsHooks?.renameSync ?? renameSync;
@@ -461,11 +479,7 @@ export class StudioStore {
     }
   }
 
-  private writeContainedFileAtomic(
-    segments: readonly string[],
-    fileName: string,
-    payload: Buffer,
-  ): string {
+  writeContainedFileAtomic(segments: readonly string[], fileName: string, payload: Buffer): string {
     if (
       !fileName ||
       fileName.includes("/") ||
@@ -517,7 +531,7 @@ export class StudioStore {
         }
         assertChainIntact(chain, "invalid_studio_path");
         if (process.platform !== "win32") {
-          fchmodSync(fd, 0o600);
+          this.fchmodFn(fd, 0o600);
         }
         this.writeAllFn(fd, payload);
         this.fsyncFn(fd);
@@ -569,6 +583,31 @@ export class StudioStore {
     }
   }
 
+  private unlinkContainedFileBestEffort(segments: readonly string[], fileName: string): void {
+    let chain: PinnedDir[] = [];
+    try {
+      chain = this.openStudioChain(segments, false);
+      const studiosDir = chain[1];
+      const targetDir = chain.at(-1);
+      if (!studiosDir || !targetDir) return;
+      const fullPath = resolve(targetDir.path, fileName);
+      if (
+        !fullPath.startsWith(`${targetDir.path}${sep}`) ||
+        !fullPath.startsWith(`${studiosDir.path}${sep}`)
+      ) {
+        return;
+      }
+      if (!isChainIntact(chain)) return;
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (realpathSync(fullPath) !== fullPath) return;
+      unlinkSync(fullPath);
+    } catch {
+    } finally {
+      this.closeChain(chain);
+    }
+  }
+
   readContainedFile(segments: readonly string[], fileName: string, maxBytes: number): Buffer {
     if (
       !fileName ||
@@ -580,14 +619,14 @@ export class StudioStore {
     ) {
       throw badRequest("Invalid studio file name", "invalid_studio_path");
     }
-    const chain = this.openStudioChain(segments, false);
-    const studiosDir = chain[1];
-    const targetDir = chain.at(-1);
-    if (!studiosDir || !targetDir) {
-      this.closeChain(chain);
-      throw badRequest("Invalid studio containment chain", "invalid_studio_path");
-    }
+    let chain: PinnedDir[] = [];
     try {
+      chain = this.openStudioChain(segments, false);
+      const studiosDir = chain[1];
+      const targetDir = chain.at(-1);
+      if (!studiosDir || !targetDir) {
+        throw badRequest("Invalid studio containment chain", "invalid_studio_path");
+      }
       const fullPath = resolve(targetDir.path, fileName);
       if (
         !fullPath.startsWith(`${targetDir.path}${sep}`) ||
@@ -684,7 +723,7 @@ export class StudioStore {
       this.persistCatalog(seeded);
       return seeded;
     }
-    const rawBytes = this.readContainedFile([], CATALOG_FILENAME, MAX_CATALOG_BYTES);
+    const rawBytes = this.readContainedFile([], CATALOG_FILENAME, this.maxCatalogBytes);
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(rawBytes.toString("utf8"));
@@ -701,6 +740,13 @@ export class StudioStore {
   private persistCatalog(nextCatalog: StudioCatalog): void {
     const validated = StudioCatalogSchema.parse(nextCatalog);
     const payload = Buffer.from(`${JSON.stringify(validated, null, 2)}\n`, "utf8");
+    if (payload.length > this.maxCatalogBytes) {
+      throw new ServiceError(
+        413,
+        "catalog_size_limit_exceeded",
+        `Studio catalog exceeds maximum size of ${this.maxCatalogBytes} bytes`,
+      );
+    }
     this.writeContainedFileAtomic([], CATALOG_FILENAME, payload);
   }
 
@@ -841,7 +887,6 @@ export class StudioStore {
     if (input.category !== undefined) target.category = input.category;
     if (input.description !== undefined) target.description = input.description;
     if (input.channelCount !== undefined) target.channelCount = input.channelCount;
-    if (input.activeCount !== undefined) target.activeCount = input.activeCount;
     if (input.thumbnailDataUrl !== undefined) target.thumbnailDataUrl = input.thumbnailDataUrl;
     if (input.thumbnailPalette !== undefined) target.thumbnailPalette = input.thumbnailPalette;
     if (input.tags !== undefined) target.tags = [...input.tags];
@@ -918,6 +963,12 @@ export class StudioStore {
     if (!session) {
       throw notFound(`Session not found: ${sessionId}`, "studio_session_not_found");
     }
+    if (session.afRunId && input.status !== undefined) {
+      throw conflict(
+        "Session bound to an af run derives its lifecycle from af status, not studio metadata",
+        "af_run_status_read_only",
+      );
+    }
     const iso = this.now().toISOString();
     if (input.title !== undefined) session.title = input.title;
     if (input.status !== undefined) session.status = input.status;
@@ -991,12 +1042,8 @@ export class StudioStore {
     if (nextCatalog.deliverables.some((d) => d.id === artifactId)) {
       throw conflict(`Deliverable already exists: ${artifactId}`, "deliverable_already_exists");
     }
-    const storageKey = safeStorageKeyFor(artifactId, input.filename);
-    const writtenPath = this.writeContainedFileAtomic(
-      [validStudioId.data, ARTIFACTS_BUCKET],
-      storageKey,
-      bytes,
-    );
+    const storageKey = storageKeyForMime(artifactId, input.mimeType);
+    this.writeContainedFileAtomic([validStudioId.data, ARTIFACTS_BUCKET], storageKey, bytes);
 
     const iso = this.now().toISOString();
     const unverifiedReason = input.unverifiedReason ?? DEFAULT_UNVERIFIED_REASON;
@@ -1023,9 +1070,7 @@ export class StudioStore {
     try {
       this.commitCatalog(nextCatalog);
     } catch (error) {
-      try {
-        unlinkSync(writtenPath);
-      } catch {}
+      this.unlinkContainedFileBestEffort([validStudioId.data, ARTIFACTS_BUCKET], storageKey);
       throw error;
     }
     return structuredClone(deliverable);
@@ -1063,6 +1108,12 @@ export class StudioStore {
     studioId?: string;
     q?: string;
   }): VaultDeliverableEntry[] {
+    if (filter?.studioId !== undefined) {
+      const validStudioId = StudioIdSchema.safeParse(filter.studioId);
+      if (!validStudioId.success) {
+        throw badRequest("Invalid studio identifier", "invalid_studio_id");
+      }
+    }
     const studioMap = new Map<string, StudioChannel>();
     for (const studio of this.catalog.studios) {
       studioMap.set(studio.id, studio);
@@ -1121,16 +1172,29 @@ export class StudioStore {
     if (!deliverable) {
       throw notFound(`Deliverable not found: ${artifactId}`, "deliverable_not_found");
     }
+    if (input.expectedSha256 && input.expectedSha256 !== deliverable.sha256) {
+      throw conflict("Deliverable digest changed since review started", "artifact_digest_mismatch");
+    }
+    const onDiskBytes = this.readContainedFile(
+      [validStudioId.data, ARTIFACTS_BUCKET],
+      deliverable.storageKey,
+      MAX_ARTIFACT_BYTES,
+    );
+    if (sha256Hex(onDiskBytes) !== deliverable.sha256) {
+      throw conflict("Deliverable content failed SHA-256 integrity check", "integrity_mismatch");
+    }
     const iso = this.now().toISOString();
     const record: HumanSignOffRecord = {
       decision: input.decision,
       reviewer: input.reviewer,
       ...(input.note ? { note: input.note } : {}),
+      artifactSha256: deliverable.sha256,
       signedAt: iso,
       confirmedHuman: true,
     };
-    const nextHistory = [...deliverable.signOffHistory, record].slice(-MAX_SIGN_OFF_HISTORY);
-    deliverable.signOffHistory = nextHistory;
+    deliverable.signOffHistory = [...deliverable.signOffHistory, record].slice(
+      -MAX_SIGN_OFF_HISTORY,
+    );
     if (input.decision === "approved") {
       deliverable.verified = true;
       deliverable.verificationStatus = "verified";
@@ -1179,6 +1243,12 @@ export class StudioStore {
       throw badRequest("Unsafe visual evidence filename", "invalid_filename");
     }
     const input = AttachVisualEvidenceRequestSchema.parse(rawInput);
+    if (this.catalog.evidence.length >= MAX_TOTAL_EVIDENCE) {
+      throw conflict(
+        `Total visual evidence limit reached (${MAX_TOTAL_EVIDENCE})`,
+        "studio_evidence_limit_exceeded",
+      );
+    }
     const existingForSession = this.catalog.evidence.filter(
       (e) => e.studioId === validStudioId.data && e.sessionId === validSessionId.data,
     );
@@ -1214,12 +1284,8 @@ export class StudioStore {
     if (nextCatalog.evidence.some((e) => e.id === evidenceId)) {
       throw conflict(`Visual evidence already exists: ${evidenceId}`, "evidence_already_exists");
     }
-    const storageKey = safeStorageKeyFor(evidenceId, input.filename);
-    const writtenPath = this.writeContainedFileAtomic(
-      [validStudioId.data, EVIDENCE_BUCKET],
-      storageKey,
-      bytes,
-    );
+    const storageKey = storageKeyForMime(evidenceId, input.mimeType);
+    this.writeContainedFileAtomic([validStudioId.data, EVIDENCE_BUCKET], storageKey, bytes);
 
     const iso = this.now().toISOString();
     const item: VisualEvidenceItem = {
@@ -1231,6 +1297,7 @@ export class StudioStore {
       sizeBytes: bytes.length,
       sha256: sha256Hex(bytes),
       ...(input.caption ? { caption: input.caption } : {}),
+      ...(input.timestampLabel ? { timestampLabel: input.timestampLabel } : {}),
       gridPosition: input.gridPosition ?? existingForSession.length,
       storageKey,
       createdAt: iso,
@@ -1242,9 +1309,7 @@ export class StudioStore {
     try {
       this.commitCatalog(nextCatalog);
     } catch (error) {
-      try {
-        unlinkSync(writtenPath);
-      } catch {}
+      this.unlinkContainedFileBestEffort([validStudioId.data, EVIDENCE_BUCKET], storageKey);
       throw error;
     }
     return structuredClone(item);

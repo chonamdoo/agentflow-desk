@@ -22,13 +22,16 @@ export type StudioCategory =
   | "development"
   | "custom";
 
-export type StudioSessionStatus =
-  | "idle"
-  | "running"
-  | "needs_review"
-  | "completed"
-  | "stopped"
-  | "failed";
+export type StudioPaletteKey =
+  | "sunset"
+  | "ocean"
+  | "forest"
+  | "berry"
+  | "slate"
+  | "violet"
+  | "stone";
+
+export type StudioSessionStatus = "idle" | "running" | "needs_review" | "stopped" | "failed";
 
 export type StudioEffortLevel = "low" | "medium" | "high";
 
@@ -36,10 +39,19 @@ export type VerificationStatus = "verified" | "unverified" | "recheck_requested"
 
 export type StudioSignOffDecision = "approved" | "recheck_requested";
 
+export interface StudioSignOffPayload {
+  decision: StudioSignOffDecision;
+  reviewer: string;
+  note?: string;
+  expectedSha256: string;
+  confirmedHuman: true;
+}
+
 export interface StudioSignOffEntry {
   decision: StudioSignOffDecision;
   reviewer: string;
   note?: string;
+  artifactSha256: string;
   signedAt: string;
   confirmedHuman: true;
 }
@@ -52,6 +64,7 @@ export interface StudioVisualEvidenceItem {
   sha256: string;
   src: string;
   caption?: string;
+  timestampLabel?: string;
   gridPosition?: number;
   createdAt: string;
 }
@@ -98,17 +111,18 @@ export interface StudioSessionViewProps {
   evidence: readonly StudioVisualEvidenceItem[];
   deliverables: readonly StudioDeliverableItem[];
   availableModels?: readonly StudioModelOption[];
+  defaultReviewer?: string;
   readOnly?: boolean;
   onSendMessage?: (payload: { text: string; model: string; effort: StudioEffortLevel }) => void;
   onStopSession?: (sessionId: string) => void;
   onAttachImage?: (file: File) => void;
-  onSignOff?: (artifactId: string, decision: StudioSignOffDecision) => void;
+  onSignOff?: (artifactId: string, payload: StudioSignOffPayload) => void | Promise<void>;
   onSelectDeliverable?: (artifact: StudioDeliverableItem) => void;
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
-const SAFE_RELATIVE_URL_RE = /^\/(?!\/)[^\s"'<>]+$/;
+const SAFE_RELATIVE_URL_RE = /^\/(?![/\\])[^\s"'<>\\]+$/;
 
 export function isSafeVisualEvidenceSrc(mimeType: string, src: string): boolean {
   if (!ALLOWED_IMAGE_MIMES.has(mimeType)) return false;
@@ -142,10 +156,22 @@ const SESSION_STATUS_LABELS: Record<StudioSessionStatus, string> = {
   idle: "대기",
   running: "진행 중",
   needs_review: "검수 필요",
-  completed: "완료",
   stopped: "중지됨",
   failed: "오류",
 };
+
+const BOT_COMPOSER_HINTS: ReadonlyArray<{ label: string; template: string }> = [
+  { label: "/bot recipes", template: "/bot recipes" },
+  { label: "/bot run", template: "/bot run " },
+  { label: "/bot status", template: "/bot status" },
+  { label: "/bot vault", template: "/bot vault" },
+  { label: "/bot approve", template: "/bot approve " },
+];
+
+interface PendingSignOffDraft {
+  artifact: StudioDeliverableItem;
+  decision: StudioSignOffDecision;
+}
 
 export function StudioSessionView({
   studioName,
@@ -153,6 +179,7 @@ export function StudioSessionView({
   evidence,
   deliverables,
   availableModels = DEFAULT_MODELS,
+  defaultReviewer = "",
   readOnly = false,
   onSendMessage,
   onStopSession,
@@ -163,11 +190,16 @@ export function StudioSessionView({
   const [draft, setDraft] = useState("");
   const [selectedModel, setSelectedModel] = useState(session.model);
   const [selectedEffort, setSelectedEffort] = useState<StudioEffortLevel>(session.effort);
+  const [gridMode, setGridMode] = useState<"contact_sheet" | "cardnews_4x2">("contact_sheet");
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(
     deliverables[0]?.id ?? null,
   );
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [pendingSignOff, setPendingSignOff] = useState<PendingSignOffDraft | null>(null);
+  const [reviewerName, setReviewerName] = useState(defaultReviewer);
+  const [signOffNote, setSignOffNote] = useState("");
+  const [submittingSignOff, setSubmittingSignOff] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const unverifiedDeliverables = deliverables.filter((item) => !item.verified);
@@ -205,6 +237,33 @@ export function StudioSessionView({
     }
     setAttachmentError(null);
     onAttachImage?.(file);
+  };
+
+  const beginSignOff = (artifact: StudioDeliverableItem, decision: StudioSignOffDecision) => {
+    if (readOnly || submittingSignOff) return;
+    setPendingSignOff({ artifact, decision });
+    setSignOffNote("");
+  };
+
+  const confirmSignOff = async () => {
+    if (readOnly || !pendingSignOff || submittingSignOff) return;
+    const reviewer = reviewerName.trim();
+    if (!reviewer) return;
+    const note = signOffNote.trim();
+    setSubmittingSignOff(true);
+    try {
+      await onSignOff?.(pendingSignOff.artifact.id, {
+        decision: pendingSignOff.decision,
+        reviewer,
+        ...(note ? { note } : {}),
+        expectedSha256: pendingSignOff.artifact.sha256,
+        confirmedHuman: true,
+      });
+      setPendingSignOff(null);
+      setSignOffNote("");
+    } finally {
+      setSubmittingSignOff(false);
+    }
   };
 
   const modelChoices = availableModels.some((item) => item.id === selectedModel)
@@ -248,7 +307,8 @@ export function StudioSessionView({
 
       {unverifiedDeliverables.length > 0 && (
         <div
-          role="alert"
+          role="status"
+          aria-label="미검증 산출물 확인 필요"
           data-testid="unverified-warning-banner"
           className="flex flex-col gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-amber-950 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-100"
         >
@@ -258,7 +318,7 @@ export function StudioSessionView({
               <p className="text-sm font-semibold">미검증 / 확인 필요</p>
               <p className="text-xs opacity-90">
                 아래 산출물의 수치·라이선스·출처는 자동 확인되지 않았습니다. 게시 전 사람이 직접
-                확인 완료를 눌러야 검증됨으로 전환됩니다.
+                검수자 이름과 함께 확인 완료를 확정해야 검증됨으로 전환됩니다.
               </p>
             </div>
           </div>
@@ -279,8 +339,8 @@ export function StudioSessionView({
                     type="button"
                     size="xs"
                     variant="default"
-                    disabled={readOnly}
-                    onClick={() => onSignOff?.(item.id, "approved")}
+                    disabled={readOnly || submittingSignOff}
+                    onClick={() => beginSignOff(item, "approved")}
                   >
                     <CheckCircle2 className="size-3" />
                     확인 완료
@@ -289,8 +349,8 @@ export function StudioSessionView({
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={readOnly}
-                    onClick={() => onSignOff?.(item.id, "recheck_requested")}
+                    disabled={readOnly || submittingSignOff}
+                    onClick={() => beginSignOff(item, "recheck_requested")}
                   >
                     <RotateCcw className="size-3" />
                     재검수 요청
@@ -299,14 +359,105 @@ export function StudioSessionView({
               </li>
             ))}
           </ul>
+
+          {pendingSignOff && !readOnly && (
+            <div
+              data-testid="human-signoff-confirm-panel"
+              className="flex flex-col gap-2 rounded-md border border-border bg-background p-3 text-xs text-foreground"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold">
+                  {pendingSignOff.decision === "approved"
+                    ? `사람 확인 확정 — ${pendingSignOff.artifact.filename}`
+                    : `재검수 요청 확정 — ${pendingSignOff.artifact.filename}`}
+                </p>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  SHA-256: {pendingSignOff.artifact.sha256.slice(0, 16)}
+                </span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  aria-label="검수자 이름"
+                  value={reviewerName}
+                  onChange={(e) => setReviewerName(e.target.value)}
+                  disabled={submittingSignOff}
+                  placeholder="검수자 이름 (필수)"
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs outline-none focus-visible:border-ring"
+                />
+                <input
+                  type="text"
+                  aria-label="검수 메모"
+                  value={signOffNote}
+                  onChange={(e) => setSignOffNote(e.target.value)}
+                  disabled={submittingSignOff}
+                  placeholder={
+                    pendingSignOff.decision === "approved"
+                      ? "확인 메모 (선택)"
+                      : "재검수 사유 (권장)"
+                  }
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs outline-none focus-visible:border-ring"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={submittingSignOff}
+                  onClick={() => setPendingSignOff(null)}
+                >
+                  취소
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={submittingSignOff || reviewerName.trim().length === 0}
+                  onClick={() => {
+                    void confirmSignOff();
+                  }}
+                >
+                  {pendingSignOff.decision === "approved" ? "사람 확인 확정" : "재검수 확정"}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
             시각 근거 콘택트시트 ({evidence.length})
           </h3>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-pressed={gridMode === "contact_sheet"}
+              onClick={() => setGridMode("contact_sheet")}
+              className={cn(
+                "rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                gridMode === "contact_sheet"
+                  ? "border-primary bg-primary/10 text-foreground"
+                  : "border-border text-muted-foreground hover:text-foreground",
+              )}
+            >
+              프레임 QA 시트
+            </button>
+            <button
+              type="button"
+              aria-pressed={gridMode === "cardnews_4x2"}
+              onClick={() => setGridMode("cardnews_4x2")}
+              className={cn(
+                "rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                gridMode === "cardnews_4x2"
+                  ? "border-primary bg-primary/10 text-foreground"
+                  : "border-border text-muted-foreground hover:text-foreground",
+              )}
+            >
+              4x2 카드뉴스 그리드
+            </button>
+          </div>
         </div>
         {evidence.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
@@ -315,7 +466,13 @@ export function StudioSessionView({
         ) : (
           <div
             data-testid="visual-evidence-grid"
-            className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
+            data-grid-mode={gridMode}
+            className={cn(
+              "grid gap-3",
+              gridMode === "cardnews_4x2"
+                ? "grid-cols-2 sm:grid-cols-4"
+                : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4",
+            )}
           >
             {evidence.map((item) => {
               const safe = isSafeVisualEvidenceSrc(item.mimeType, item.src);
@@ -326,7 +483,7 @@ export function StudioSessionView({
                   type="button"
                   onClick={() => setSelectedEvidenceId(isSelected ? null : item.id)}
                   className={cn(
-                    "group flex flex-col overflow-hidden rounded-lg border text-left transition-colors",
+                    "group relative flex flex-col overflow-hidden rounded-lg border text-left transition-colors",
                     isSelected ? "border-primary ring-2 ring-primary/30" : "border-border",
                   )}
                 >
@@ -334,7 +491,10 @@ export function StudioSessionView({
                     <img
                       src={item.src}
                       alt={item.caption ?? item.filename}
-                      className="aspect-video w-full bg-muted object-cover"
+                      className={cn(
+                        "w-full bg-muted object-cover",
+                        gridMode === "cardnews_4x2" ? "aspect-[4/5]" : "aspect-video",
+                      )}
                     />
                   ) : (
                     <div
@@ -344,6 +504,14 @@ export function StudioSessionView({
                       <ShieldAlert className="size-4" />
                       <span>허용되지 않은 형식 차단됨</span>
                     </div>
+                  )}
+                  {item.timestampLabel && (
+                    <span
+                      data-testid={`evidence-timestamp-${item.id}`}
+                      className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white"
+                    >
+                      {item.timestampLabel}
+                    </span>
                   )}
                   <div className="flex flex-col gap-0.5 p-2">
                     <span className="truncate text-xs font-medium">{item.filename}</span>
@@ -360,7 +528,10 @@ export function StudioSessionView({
           isSafeVisualEvidenceSrc(selectedEvidence.mimeType, selectedEvidence.src) && (
             <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold">{selectedEvidence.filename}</span>
+                <span className="font-semibold">
+                  {selectedEvidence.filename}
+                  {selectedEvidence.timestampLabel ? ` (${selectedEvidence.timestampLabel})` : ""}
+                </span>
                 <span className="font-mono text-[11px] text-muted-foreground">
                   sha256: {selectedEvidence.sha256.slice(0, 16)}
                 </span>
@@ -374,7 +545,7 @@ export function StudioSessionView({
 
       <div className="flex flex-col gap-2">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          산출물 창고 ({deliverables.length})
+          파이프라인 산출물 창고 ({deliverables.length})
         </h3>
         <div data-testid="deliverable-chip-list" className="flex flex-wrap gap-2">
           {deliverables.map((artifact) => {
@@ -444,6 +615,24 @@ export function StudioSessionView({
         data-testid="studio-composer"
         className="flex flex-col gap-2.5 rounded-lg border border-border bg-background p-3"
       >
+        <div
+          data-testid="bot-command-hints"
+          className="flex flex-wrap items-center gap-1.5 text-[11px]"
+        >
+          <span className="text-muted-foreground">봇 명령:</span>
+          {BOT_COMPOSER_HINTS.map((hint) => (
+            <button
+              key={hint.label}
+              type="button"
+              disabled={readOnly}
+              onClick={() => setDraft(hint.template)}
+              className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {hint.label}
+            </button>
+          ))}
+        </div>
+
         <textarea
           aria-label="스튜디오 지시 입력"
           value={draft}
@@ -453,7 +642,7 @@ export function StudioSessionView({
           placeholder={
             readOnly
               ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
-              : "대본 수정, 컷 검수, 카드뉴스 시안 요청 등을 입력하세요..."
+              : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
           }
           className="w-full resize-none rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-60"
         />

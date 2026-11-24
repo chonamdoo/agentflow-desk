@@ -7,6 +7,7 @@ import {
   type StudioCategory,
   type StudioDeliverableItem,
   type StudioSignOffDecision,
+  type StudioSignOffPayload,
   type VerificationStatus,
 } from "./studio-session-view";
 
@@ -18,8 +19,13 @@ export interface StudioVaultEntry {
 
 export interface StudioVaultTabProps {
   entries: readonly StudioVaultEntry[];
+  defaultReviewer?: string;
   readOnly?: boolean;
-  onSignOff?: (studioId: string, artifactId: string, decision: StudioSignOffDecision) => void;
+  onSignOff?: (
+    studioId: string,
+    artifactId: string,
+    payload: StudioSignOffPayload,
+  ) => void | Promise<void>;
 }
 
 const VAULT_CATEGORY_FILTERS: ReadonlyArray<{ id: StudioCategory | "all"; label: string }> = [
@@ -40,11 +46,20 @@ const VERIFICATION_FILTERS: ReadonlyArray<{ id: VerificationStatus | "all"; labe
   { id: "recheck_requested", label: "재검수 요청" },
 ];
 
-export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioVaultTabProps) {
+export function StudioVaultTab({
+  entries,
+  defaultReviewer = "",
+  readOnly = false,
+  onSignOff,
+}: StudioVaultTabProps) {
   const [categoryFilter, setCategoryFilter] = useState<StudioCategory | "all">("all");
   const [verificationFilter, setVerificationFilter] = useState<VerificationStatus | "all">("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(entries[0]?.deliverable.id ?? null);
+  const [pendingDecision, setPendingDecision] = useState<StudioSignOffDecision | null>(null);
+  const [reviewerName, setReviewerName] = useState(defaultReviewer);
+  const [noteText, setNoteText] = useState("");
+  const [submitting, setSubmitting] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -73,6 +88,27 @@ export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioV
 
   const selectedEntry =
     filtered.find((entry) => entry.deliverable.id === selectedId) ?? filtered[0] ?? null;
+
+  const submitVaultSignOff = async () => {
+    if (!selectedEntry || !pendingDecision || readOnly || submitting) return;
+    const reviewer = reviewerName.trim();
+    if (!reviewer) return;
+    const note = noteText.trim();
+    setSubmitting(true);
+    try {
+      await onSignOff?.(selectedEntry.deliverable.studioId, selectedEntry.deliverable.id, {
+        decision: pendingDecision,
+        reviewer,
+        ...(note ? { note } : {}),
+        expectedSha256: selectedEntry.deliverable.sha256,
+        confirmedHuman: true,
+      });
+      setPendingDecision(null);
+      setNoteText("");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <section data-testid="studio-vault-tab" className="flex flex-col gap-4">
@@ -148,7 +184,10 @@ export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioV
                 <button
                   key={entry.deliverable.id}
                   type="button"
-                  onClick={() => setSelectedId(entry.deliverable.id)}
+                  onClick={() => {
+                    setSelectedId(entry.deliverable.id);
+                    setPendingDecision(null);
+                  }}
                   className={cn(
                     "flex items-center justify-between gap-3 rounded-xl border bg-card px-3.5 py-3 text-left transition-colors",
                     active
@@ -232,38 +271,71 @@ export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioV
               </dl>
 
               {!selectedEntry.deliverable.verified && onSignOff && (
-                <div className="flex items-center gap-2 border-t border-border pt-3">
-                  <Button
-                    type="button"
-                    size="xs"
-                    disabled={readOnly}
-                    onClick={() =>
-                      onSignOff(
-                        selectedEntry.deliverable.studioId,
-                        selectedEntry.deliverable.id,
-                        "approved",
-                      )
-                    }
-                  >
-                    <CheckCircle2 className="size-3" />
-                    확인 완료
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={readOnly}
-                    onClick={() =>
-                      onSignOff(
-                        selectedEntry.deliverable.studioId,
-                        selectedEntry.deliverable.id,
-                        "recheck_requested",
-                      )
-                    }
-                  >
-                    <RotateCcw className="size-3" />
-                    재검수 요청
-                  </Button>
+                <div className="flex flex-col gap-2 border-t border-border pt-3">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={readOnly || submitting}
+                      onClick={() => setPendingDecision("approved")}
+                    >
+                      <CheckCircle2 className="size-3" />
+                      확인 완료
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={readOnly || submitting}
+                      onClick={() => setPendingDecision("recheck_requested")}
+                    >
+                      <RotateCcw className="size-3" />
+                      재검수 요청
+                    </Button>
+                  </div>
+                  {pendingDecision && !readOnly && (
+                    <div className="flex flex-col gap-2 rounded-md border border-border bg-muted/30 p-2.5">
+                      <input
+                        type="text"
+                        aria-label="창고 검수자 이름"
+                        value={reviewerName}
+                        onChange={(e) => setReviewerName(e.target.value)}
+                        disabled={submitting}
+                        placeholder="검수자 이름 (필수)"
+                        className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                      />
+                      <input
+                        type="text"
+                        aria-label="창고 검수 메모"
+                        value={noteText}
+                        onChange={(e) => setNoteText(e.target.value)}
+                        disabled={submitting}
+                        placeholder="검수 메모 (선택)"
+                        className="h-7 rounded-md border border-border bg-background px-2 text-xs"
+                      />
+                      <div className="flex justify-end gap-1.5">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={submitting}
+                          onClick={() => setPendingDecision(null)}
+                        >
+                          취소
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          disabled={submitting || reviewerName.trim().length === 0}
+                          onClick={() => {
+                            void submitVaultSignOff();
+                          }}
+                        >
+                          {pendingDecision === "approved" ? "사람 확인 확정" : "재검수 확정"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -273,7 +345,7 @@ export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioV
                   <ul className="flex flex-col gap-1.5">
                     {selectedEntry.deliverable.signOffHistory.map((record) => (
                       <li
-                        key={`${record.signedAt}-${record.reviewer}-${record.decision}`}
+                        key={`${record.signedAt}-${record.reviewer}-${record.decision}-${record.artifactSha256}`}
                         className="rounded-md bg-muted/40 px-2.5 py-1.5"
                       >
                         <span className="font-medium">{record.reviewer}</span> ·{" "}

@@ -3,6 +3,13 @@ import { z } from "zod";
 import { getRequestMobileSession } from "../network/ingress";
 import { errorResponse, jsonBody, queryOf } from "../routes/validate";
 import { ServiceError } from "../services/errors";
+import { BotCommandRequestSchema, dispatchBotCommand } from "./bot-dispatcher";
+import {
+  BotRecipeCatalog,
+  CloneBotRecipeRequestSchema,
+  CreateBotRecipeRequestSchema,
+  ListRecipesQuerySchema,
+} from "./bot-recipes";
 import type { StudioStore } from "./studio-store";
 import {
   AttachVisualEvidenceRequestSchema,
@@ -20,11 +27,13 @@ import {
 
 export interface StudioRoutesDeps {
   store: StudioStore;
+  recipes?: BotRecipeCatalog;
   getMobileSession?: (c: Context) => { scope: string } | undefined;
   log?: (message: string) => void;
 }
 
 const READONLY_SAFE_METHODS = new Set(["GET", "HEAD"]);
+const BOT_COMMAND_PATHS = new Set(["/bot/command", "/api/studios/bot/command"]);
 
 function contentDispositionAttachment(filename: string): string {
   const asciiFallback = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
@@ -54,6 +63,7 @@ function parseStrict<S extends z.ZodType>(schema: S, value: unknown): z.output<S
 }
 
 export function createStudioRoutes(deps: StudioRoutesDeps) {
+  const recipes = deps.recipes ?? new BotRecipeCatalog({ store: deps.store });
   const resolveMobileSession =
     deps.getMobileSession ?? ((c: Context) => getRequestMobileSession(c.req.raw));
 
@@ -64,7 +74,12 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.use("*", async (c, next) => {
     const method = c.req.method.toUpperCase();
     const session = resolveMobileSession(c);
-    if (session?.scope === "mobile:readonly" && !READONLY_SAFE_METHODS.has(method)) {
+    const isBotCommandDispatch = method === "POST" && BOT_COMMAND_PATHS.has(c.req.path);
+    if (
+      session?.scope === "mobile:readonly" &&
+      !READONLY_SAFE_METHODS.has(method) &&
+      !isBotCommandDispatch
+    ) {
       return c.json(
         {
           error: {
@@ -91,6 +106,53 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.post("/", jsonBody(CreateStudioRequestSchema), (c) => {
     const created = deps.store.createStudio(c.req.valid("json"));
     return c.json({ studio: created }, 201);
+  });
+
+  app.get("/recipes", queryOf(ListRecipesQuerySchema), (c) => {
+    const q = c.req.valid("query");
+    const list = recipes.listRecipes({
+      ...(q.category ? { category: q.category } : {}),
+      ...(q.platform ? { platform: q.platform } : {}),
+      ...(q.locale ? { locale: q.locale } : {}),
+      ...(q.q !== undefined ? { q: q.q } : {}),
+    });
+    return c.json({ recipes: list, totalCount: list.length });
+  });
+
+  app.get("/recipes/:recipeId", (c) => {
+    const recipe = recipes.getRecipe(c.req.param("recipeId"));
+    return c.json({ recipe });
+  });
+
+  app.post("/recipes", jsonBody(CreateBotRecipeRequestSchema), (c) => {
+    const created = recipes.createCustomRecipe(c.req.valid("json"));
+    return c.json({ recipe: created }, 201);
+  });
+
+  app.post("/recipes/:recipeId/clone", jsonBody(CloneBotRecipeRequestSchema), (c) => {
+    const cloned = recipes.cloneRecipe(c.req.param("recipeId"), c.req.valid("json"));
+    return c.json({ recipe: cloned }, 201);
+  });
+
+  app.post("/bot/command", async (c) => {
+    const raw = await parseJsonObject(c);
+    const input = parseStrict(BotCommandRequestSchema, raw);
+    const actorHeader = c.req.header("x-studio-actor-kind")?.trim().toLowerCase();
+    const sanitizedInput =
+      actorHeader === "bot"
+        ? {
+            ...input,
+            actor: {
+              kind: "bot" as const,
+              id: input.actor?.id ?? "bot",
+              confirmedHuman: false,
+            },
+          }
+        : input;
+    const session = resolveMobileSession(c);
+    const readOnly = session?.scope === "mobile:readonly";
+    const result = dispatchBotCommand({ store: deps.store, recipes, readOnly }, sanitizedInput);
+    return c.json(result, result.mutating ? 201 : 200);
   });
 
   app.get("/vault", queryOf(ListVaultQuerySchema), (c) => {
@@ -174,6 +236,18 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.post("/:studioId/deliverables/:artifactId/sign-off", async (c) => {
+    const actorHeader = c.req.header("x-studio-actor-kind")?.trim().toLowerCase();
+    if (actorHeader === "bot") {
+      return c.json(
+        {
+          error: {
+            code: "bot_self_approval_denied",
+            message: "Bots cannot self-approve deliverable verification gates.",
+          },
+        },
+        403,
+      );
+    }
     const raw = await parseJsonObject(c);
     if (raw.confirmedHuman !== true) {
       return c.json(

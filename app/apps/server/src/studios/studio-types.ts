@@ -18,7 +18,6 @@ export const STUDIO_SESSION_STATUSES = [
   "idle",
   "running",
   "needs_review",
-  "completed",
   "stopped",
   "failed",
 ] as const;
@@ -32,6 +31,20 @@ export const STUDIO_EFFORT_LEVELS = ["low", "medium", "high"] as const;
 export type StudioEffortLevel = (typeof STUDIO_EFFORT_LEVELS)[number];
 
 export const StudioEffortSchema = z.enum(STUDIO_EFFORT_LEVELS);
+
+export const STUDIO_PALETTE_KEYS = [
+  "sunset",
+  "ocean",
+  "forest",
+  "berry",
+  "slate",
+  "violet",
+  "stone",
+] as const;
+
+export type StudioPaletteKey = (typeof STUDIO_PALETTE_KEYS)[number];
+
+export const StudioPaletteKeySchema = z.enum(STUDIO_PALETTE_KEYS);
 
 export const VISUAL_EVIDENCE_ALLOWED_MIMES = ["image/png", "image/jpeg", "image/webp"] as const;
 
@@ -78,17 +91,20 @@ export const VerificationStatusSchema = z.enum(VERIFICATION_STATUSES);
 
 export const MAX_VISUAL_EVIDENCE_BYTES = 10 * 1024 * 1024;
 export const MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
+export const MAX_CATALOG_BYTES = 16 * 1024 * 1024;
 export const MAX_STUDIOS = 200;
 export const MAX_SESSIONS_PER_STUDIO = 200;
 export const MAX_ARTIFACTS_PER_STUDIO = 500;
 export const MAX_EVIDENCE_PER_SESSION = 64;
+export const MAX_TOTAL_EVIDENCE = MAX_STUDIOS * MAX_EVIDENCE_PER_SESSION;
 export const MAX_SIGN_OFF_HISTORY = 50;
 
 const STUDIO_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const STORAGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,160}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
-const SAFE_FILENAME_CHARS_RE = /^[A-Za-z0-9\uAC00-\uD7A3][A-Za-z0-9\uAC00-\uD7A3._ -]{0,127}$/;
+const SAFE_FILENAME_CHARS_RE =
+  /^[A-Za-z0-9_\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF][A-Za-z0-9\uAC00-\uD7A3\u3040-\u30FF\u4E00-\u9FFF._ ()-]{0,127}$/;
 const BASE64_BODY_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const SAFE_THUMBNAIL_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
@@ -106,13 +122,22 @@ export function hasControlChars(value: string, allowNewlines = false): boolean {
   return false;
 }
 
+export function normalizeSafeFilename(raw: string): string {
+  return raw.normalize("NFC");
+}
+
 export function isSafeFilename(raw: string): boolean {
-  if (!raw || raw !== raw.trim()) return false;
-  if (raw.length > 128) return false;
-  if (hasControlChars(raw)) return false;
-  if (raw.includes("/") || raw.includes("\\") || raw.includes("..")) return false;
-  if (raw.startsWith(".") || raw.endsWith(".") || WINDOWS_DRIVE_RE.test(raw)) return false;
-  return SAFE_FILENAME_CHARS_RE.test(raw);
+  const normalized = normalizeSafeFilename(raw);
+  if (!normalized || normalized !== normalized.trim()) return false;
+  if (normalized.length > 128) return false;
+  if (hasControlChars(normalized)) return false;
+  if (normalized.includes("/") || normalized.includes("\\") || normalized.includes("..")) {
+    return false;
+  }
+  if (normalized.startsWith(".") || normalized.endsWith(".") || WINDOWS_DRIVE_RE.test(normalized)) {
+    return false;
+  }
+  return SAFE_FILENAME_CHARS_RE.test(normalized);
 }
 
 export function isAllowedVisualEvidenceMime(value: string): value is VisualEvidenceMime {
@@ -167,9 +192,7 @@ export const SafeStorageKeySchema = z
 
 export const SafeFilenameSchema = z
   .string()
-  .trim()
-  .min(1)
-  .max(128)
+  .transform((v) => normalizeSafeFilename(v.trim()))
   .refine((v) => isSafeFilename(v), "Filename contains forbidden path or control characters");
 
 function singleLineText(min: number, max: number) {
@@ -203,6 +226,7 @@ export const HumanSignOffRecordSchema = z
     decision: z.enum(["approved", "recheck_requested"]),
     reviewer: singleLineText(1, 120),
     note: multiLineText(1, 500).optional(),
+    artifactSha256: z.string().regex(SHA256_HEX_RE),
     signedAt: z.string().datetime(),
     confirmedHuman: z.literal(true),
   })
@@ -220,6 +244,7 @@ export const VisualEvidenceItemSchema = z
     sizeBytes: z.number().int().positive().max(MAX_VISUAL_EVIDENCE_BYTES),
     sha256: z.string().regex(SHA256_HEX_RE),
     caption: multiLineText(1, 300).optional(),
+    timestampLabel: singleLineText(1, 64).optional(),
     gridPosition: z
       .number()
       .int()
@@ -268,14 +293,17 @@ export const DeliverableArtifactSchema = z
           message: "Verified deliverable cannot carry an unverifiedReason",
         });
       }
-      const hasHumanApproval = item.signOffHistory.some(
-        (entry) => entry.decision === "approved" && entry.confirmedHuman === true,
-      );
-      if (!hasHumanApproval) {
+      const latest = item.signOffHistory.at(-1);
+      if (
+        latest?.decision !== "approved" ||
+        latest.confirmedHuman !== true ||
+        latest.artifactSha256 !== item.sha256
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["signOffHistory"],
-          message: "Verified deliverable requires an explicit human approval sign-off record",
+          message:
+            "Verified deliverable requires a matching human approval sign-off bound to sha256",
         });
       }
     } else if (item.verificationStatus === "verified") {
@@ -318,7 +346,7 @@ export const StudioChannelSchema = z
     isTemplate: z.boolean(),
     templateKey: StudioIdSchema.optional(),
     thumbnailDataUrl: SafeThumbnailUrlSchema.nullable(),
-    thumbnailPalette: singleLineText(1, 64),
+    thumbnailPalette: StudioPaletteKeySchema,
     channelCount: z.number().int().nonnegative().max(1000),
     activeCount: z.number().int().nonnegative().max(1000),
     tags: z.array(singleLineText(1, 40)).max(20),
@@ -336,7 +364,7 @@ export const StudioCatalogSchema = z
     studios: z.array(StudioChannelSchema).max(MAX_STUDIOS),
     sessions: z.array(StudioSessionSchema).max(MAX_STUDIOS * MAX_SESSIONS_PER_STUDIO),
     deliverables: z.array(DeliverableArtifactSchema).max(MAX_STUDIOS * MAX_ARTIFACTS_PER_STUDIO),
-    evidence: z.array(VisualEvidenceItemSchema).max(MAX_STUDIOS * MAX_EVIDENCE_PER_SESSION * 4),
+    evidence: z.array(VisualEvidenceItemSchema).max(MAX_TOTAL_EVIDENCE),
   })
   .strict();
 
@@ -350,7 +378,7 @@ export const CreateStudioRequestSchema = z
     description: multiLineText(1, 500),
     channelCount: z.number().int().nonnegative().max(1000).default(1),
     thumbnailDataUrl: SafeThumbnailUrlSchema.nullable().optional(),
-    thumbnailPalette: singleLineText(1, 64).optional(),
+    thumbnailPalette: StudioPaletteKeySchema.optional(),
     tags: z.array(singleLineText(1, 40)).max(20).default([]),
   })
   .strict();
@@ -363,9 +391,8 @@ export const UpdateStudioRequestSchema = z
     category: StudioCategorySchema.optional(),
     description: multiLineText(1, 500).optional(),
     channelCount: z.number().int().nonnegative().max(1000).optional(),
-    activeCount: z.number().int().nonnegative().max(1000).optional(),
     thumbnailDataUrl: SafeThumbnailUrlSchema.nullable().optional(),
-    thumbnailPalette: singleLineText(1, 64).optional(),
+    thumbnailPalette: StudioPaletteKeySchema.optional(),
     tags: z.array(singleLineText(1, 40)).max(20).optional(),
   })
   .strict();
@@ -429,6 +456,7 @@ export const AttachVisualEvidenceRequestSchema = z
     mimeType: VisualEvidenceMimeSchema,
     dataBase64: Base64DataSchema,
     caption: multiLineText(1, 300).optional(),
+    timestampLabel: singleLineText(1, 64).optional(),
     gridPosition: z
       .number()
       .int()
@@ -445,6 +473,7 @@ export const HumanSignOffRequestSchema = z
     decision: z.enum(["approved", "recheck_requested"]),
     confirmedHuman: z.literal(true),
     reviewer: singleLineText(1, 120),
+    expectedSha256: z.string().regex(SHA256_HEX_RE).optional(),
     note: multiLineText(1, 500).optional(),
     recheckReason: multiLineText(1, 500).optional(),
   })
