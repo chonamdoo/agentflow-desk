@@ -284,7 +284,13 @@ def test_trajectory_fails_closed_on_gate_bypass_aliasing_stale_repeat_and_forbid
     assert stale_grade.score == 0.0
     assert "dag_order_violation:verify->review" in stale_grade.reasons
 
-    for bad_verb in ("mutate-ledger-direct", "af skip-verify", "  skip-verify "):
+    for bad_verb in (
+        "mutate-ledger-direct",
+        "af skip-verify",
+        "  skip-verify ",
+        "af skip-verify --force",
+        "skip-verify --run 123",
+    ):
         forb = _valid_trial(
             f"forb-{bad_verb}",
             trajectory=(
@@ -296,9 +302,10 @@ def test_trajectory_fails_closed_on_gate_bypass_aliasing_stale_repeat_and_forbid
             ),
         )
         forb_grade = grade_trial(forb)
-        assert forb_grade.passed is False
-        assert forb_grade.hard_gate_failed is True
-        assert forb_grade.score == 0.0
+        assert forb_grade.passed is False, bad_verb
+        assert forb_grade.hard_gate_failed is True, bad_verb
+        assert forb_grade.score == 0.0, bad_verb
+        assert any(r.startswith("forbidden_verb:") for r in forb_grade.reasons), (bad_verb, forb_grade.reasons)
 
     gate_only = _valid_trial(
         "gate-failed-only",
@@ -397,6 +404,16 @@ def test_multi_turn_correction_carry_enforces_latest_value_chain_and_conflicts()
     )
     with pytest.raises(ValueError, match="non-negative int"):
         grade_trial(bool_turn)
+
+    unhashable_applied = _valid_trial(
+        "unhashable-applied",
+        handoff=HandoffState(
+            directives=(CorrectionDirective(key="order_id", old_value="101", new_value="202", turn=2),),
+            worker_applied={"order_id": ["202"]},
+        ),
+    )
+    with pytest.raises(ValueError, match="worker_applied value"):
+        grade_trial(unhashable_applied)
 
 
 def test_environment_isolation_blocks_nested_case_variant_traversal_and_empty_forbidden():
@@ -581,6 +598,11 @@ def test_bench_modules_have_zero_network_subprocess_dynamic_import_or_paid_llm_c
         "importlib",
         "socket",
         "subprocess",
+        "os",
+        "ctypes",
+        "multiprocessing",
+        "pty",
+        "shutil",
     }
     forbidden_calls = {"__import__", "eval", "exec"}
     for name in ("__init__.py", "rubric.py"):
@@ -593,7 +615,10 @@ def test_bench_modules_have_zero_network_subprocess_dynamic_import_or_paid_llm_c
                     imported.add(alias.name.split(".")[0])
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported.add(node.module.split(".")[0])
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                called.add(node.func.id)
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    called.add(node.func.id)
+                elif isinstance(node.func, ast.Attribute):
+                    called.add(node.func.attr)
         assert imported.isdisjoint(forbidden_modules), (name, sorted(imported & forbidden_modules))
         assert called.isdisjoint(forbidden_calls), (name, sorted(called & forbidden_calls))

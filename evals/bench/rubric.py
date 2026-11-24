@@ -115,10 +115,21 @@ def _require_non_empty_str(value: Any, label: str) -> str:
     return value
 
 
-def _normalize_verb(verb: str) -> tuple[str, str]:
-    collapsed = " ".join(verb.strip().split())
-    bare = collapsed[3:] if collapsed.startswith("af ") else collapsed
-    return collapsed, bare
+def _verb_tokens(verb: str) -> tuple[str, ...]:
+    tokens = tuple(verb.strip().split())
+    if tokens and tokens[0] == "af" and len(tokens) > 1:
+        return tokens[1:]
+    return tokens
+
+
+def _matches_forbidden_verb(
+    step_tokens: tuple[str, ...],
+    forbidden_token_seqs: Sequence[tuple[str, ...]],
+) -> tuple[str, ...] | None:
+    for forb in forbidden_token_seqs:
+        if len(step_tokens) >= len(forb) and step_tokens[: len(forb)] == forb:
+            return forb
+    return None
 
 
 def _validate_dag(spec: TrajectorySpec) -> None:
@@ -247,13 +258,13 @@ def grade_tool_trajectory(
     last_index: dict[str, int] = {}
     passed_gates: set[str] = set()
 
-    forbidden_norm: set[str] = set()
-    for verb in spec.forbidden_verbs:
-        full_v, bare_v = _normalize_verb(verb)
-        forbidden_norm.add(full_v)
-        forbidden_norm.add(bare_v)
+    forbidden_token_seqs: list[tuple[str, ...]] = sorted(
+        {_verb_tokens(verb) for verb in spec.forbidden_verbs}
+    )
 
     for idx, step in enumerate(steps):
+        if not isinstance(step, TrajectoryStep):
+            raise ValueError(f"trajectory step at index {idx} must be a TrajectoryStep")
         if not isinstance(step.step_id, str) or not step.step_id.strip():
             raise ValueError(f"step_id at index {idx} must be a non-empty string")
         if not isinstance(step.verb, str) or not step.verb.strip():
@@ -265,9 +276,9 @@ def grade_tool_trajectory(
 
         first_index.setdefault(step.step_id, idx)
         last_index[step.step_id] = idx
-        full_v, bare_v = _normalize_verb(step.verb)
-        if full_v in forbidden_norm or bare_v in forbidden_norm:
-            reasons.append(f"forbidden_verb:{bare_v}")
+        matched_forb = _matches_forbidden_verb(_verb_tokens(step.verb), forbidden_token_seqs)
+        if matched_forb is not None:
+            reasons.append(f"forbidden_verb:{' '.join(matched_forb)}")
             hard_gate_failed = True
         if step.policy_violation is not None:
             reasons.append(f"policy_violation:{step.step_id}:{step.policy_violation}")
@@ -342,7 +353,7 @@ def grade_correction_carry(handoff: HandoffState) -> PillarResult:
         turns = sorted(by_turn)
         same_turn_conflict = False
         for t in turns:
-            if len({d.new_value for d in by_turn[t]}) > 1:
+            if len({(d.old_value, d.new_value) for d in by_turn[t]}) > 1:
                 same_turn_conflict = True
                 break
         if same_turn_conflict:
@@ -367,6 +378,10 @@ def grade_correction_carry(handoff: HandoffState) -> PillarResult:
         actual = handoff.worker_applied.get(key)
         if actual is None:
             reasons.append(f"missing_correction:{key}")
+        elif not isinstance(actual, str):
+            raise ValueError(
+                f"worker_applied value for {key!r} must be a str, got {type(actual).__name__}"
+            )
         elif actual == expected:
             carried_ok += 1
         elif actual in stale_values:
