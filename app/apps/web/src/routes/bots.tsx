@@ -94,6 +94,7 @@ export function BotsPage({
   );
   const [activeBundle] = useState<CompiledPageBundle | null>(initialPageBundle);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -128,15 +129,29 @@ export function BotsPage({
 
   const handleDispatchTicket = (ticket: CardTicketDispatch) => {
     setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
-    void fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        cardId: ticket.cardId,
-        action: ticket.action,
-      }),
-    }).catch(() => {});
+    setDispatchError(null);
+    if (ticket.action === "take_control" || ticket.action === "hand_back") {
+      void fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "control",
+          action: ticket.action,
+        }),
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            const err = (await res.json().catch(() => null)) as {
+              error?: { message?: string };
+            } | null;
+            setDispatchError(err?.error?.message ?? `Dispatch failed (${res.status})`);
+          }
+        })
+        .catch(() => {
+          setDispatchError("Failed to reach Desk server");
+        });
+    }
     onTicketDispatched?.(ticket);
   };
 
@@ -151,6 +166,7 @@ export function BotsPage({
           <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
           <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
           {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+          {dispatchError ? <span className="text-destructive">{dispatchError}</span> : null}
         </div>
       ) : null}
       <BotWorkspace

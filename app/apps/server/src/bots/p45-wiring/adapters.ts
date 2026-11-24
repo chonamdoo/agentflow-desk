@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -15,11 +15,13 @@ import {
   type VaultAadBinding,
 } from "../../security/vault-crypto";
 import type { RunnerRouter } from "../../services/runner-port";
-import type {
-  AfFreshStatusRead,
-  AfSubmitResult,
-  ControlBridgePort,
-  TamperGatePort,
+import {
+  AfDelegationManager,
+  type AfFreshStatusRead,
+  type AfSubmitResult,
+  type ControlBridgePort,
+  SqliteAfDelegationStore,
+  type TamperGatePort,
 } from "../af-delegation/af-delegation";
 import { CredentialBroker } from "../box/credential-broker";
 import { SqliteEstopStore } from "../box/harness-gate";
@@ -32,6 +34,7 @@ import type {
 import { TakeoverController } from "../computer/takeover-fsm";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
+import { ActionTicketStore } from "../omnichannel/omnichannel-tickets";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import {
   type ArtifactVault,
@@ -249,9 +252,9 @@ export function createRealAfControlBridgeAdapter(opts: {
   const controlBridge: ControlBridgePort = {
     async submitRun(input): Promise<AfSubmitResult> {
       const cwd = opts.resolveRepoPath(input.repoId);
-      const rawStep = input.stepId?.trim() || input.requestId.replace(/[^A-Za-z0-9_-]/g, "");
+      const rawStep = input.stepId?.trim() ?? "";
       if (!ORIGIN_SEG_RE.test(rawStep)) {
-        throw new Error(`Invalid stepId for af --origin: "${rawStep}"`);
+        throw new Error(`Invalid or missing stepId for af --origin: "${rawStep}"`);
       }
       const origin = `bot:${rawStep}`;
       const res = await invokeAf(
@@ -583,7 +586,9 @@ export interface BotPlatformWiring {
   readonly arbiter: InputArbiter;
   readonly takeover: TakeoverController;
   readonly credentialBroker: CredentialBroker;
+  readonly ticketStore: ActionTicketStore;
   readonly afBridge: ReturnType<typeof createRealAfControlBridgeAdapter> | null;
+  readonly delegationManager: AfDelegationManager | null;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
   readonly scanWorkspaceNestedRepos: (params: {
     readonly workspaceRoot: string;
@@ -602,23 +607,42 @@ export function createBotPlatformWiring(opts: {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
   const arbiter = new InputArbiter();
   const takeover = new TakeoverController({ arbiter });
-  const credentialBroker = new CredentialBroker({
-    persistedEstop: new SqliteEstopStore(opts.db),
+  const persistedEstop = new SqliteEstopStore(opts.db);
+  const credentialBroker = new CredentialBroker({ persistedEstop });
+  const ticketStore = new ActionTicketStore({
+    signingKey: randomBytes(32),
+    db: opts.db,
   });
   const afBridge =
     opts.afInvoker && opts.resolveRepoPath
       ? createRealAfControlBridgeAdapter({
           invoker: opts.afInvoker,
           resolveRepoPath: opts.resolveRepoPath,
+          resolveRunRepoId: (afRunId) => {
+            const row = opts.db
+              .prepare("SELECT repo_id FROM af_delegations WHERE af_run_id = ? LIMIT 1")
+              .get(afRunId) as { repo_id?: string } | undefined;
+            return typeof row?.repo_id === "string" ? row.repo_id : undefined;
+          },
         })
       : null;
+  const delegationManager = afBridge
+    ? new AfDelegationManager({
+        controlBridge: afBridge.controlBridge,
+        tamperGate: afBridge.tamperGate,
+        store: new SqliteAfDelegationStore(opts.db),
+        persistedEstop,
+      })
+    : null;
 
   return {
     ports,
     arbiter,
     takeover,
     credentialBroker,
+    ticketStore,
     afBridge,
+    delegationManager,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
   };

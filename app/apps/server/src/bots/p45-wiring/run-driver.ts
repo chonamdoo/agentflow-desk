@@ -201,6 +201,14 @@ export class P45RunDriver {
     return rows.map((row) => row.run_id);
   }
 
+  advanceQueuedRunToPrecheck(runId: string): boolean {
+    if (this.estop.isEstopped()) return false;
+    const run = this.runRuntime.getRun(runId);
+    if (run?.state !== "QUEUED") return false;
+    this.runRuntime.transitionRun(runId, "PRECHECK", { reasonCode: "outbox_dispatched" });
+    return true;
+  }
+
   isClassBEnabled(): boolean {
     return process.env.AFDESK_B_OFF !== "1";
   }

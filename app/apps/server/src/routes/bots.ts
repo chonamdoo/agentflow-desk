@@ -9,8 +9,10 @@ import {
 } from "@codeden/contracts/bots";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
+import { TakeoverTransitionError } from "../bots/computer/takeover-fsm";
 import { consumeApprovalRecord } from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
+import { ActionTicketSchema } from "../bots/omnichannel/omnichannel-tickets";
 import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
@@ -37,12 +39,18 @@ const PreviewInstallBodySchema = z.object({
   gitCommit: z.string().optional(),
 });
 
-const TicketDispatchBodySchema = z.object({
-  cardId: z.string().trim().min(1).max(128),
-  action: z.enum(["approve", "reject", "take_control", "hand_back", "skip"]),
-  botId: z.string().trim().min(1).max(128).optional(),
-  note: z.string().max(512).optional(),
-});
+const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("control"),
+    action: z.enum(["take_control", "hand_back"]),
+    site: z.string().trim().min(1).max(255).optional(),
+  }),
+  z.object({
+    kind: z.literal("ticket"),
+    ticket: ActionTicketSchema,
+    biometricVerified: z.boolean().optional(),
+  }),
+]);
 
 const WorkspaceScanBodySchema = z.object({
   workspaceRoot: z.string().trim().min(1).max(1024),
@@ -452,8 +460,11 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       if (!actor) {
         return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
       }
-      if (!deps.db) {
-        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      if (!deps.botPlatform) {
+        return c.json(
+          { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
+          503,
+        );
       }
       const rawBody = (await c.req.json().catch(() => null)) as unknown;
       const parsed = TicketDispatchBodySchema.safeParse(rawBody);
@@ -468,42 +479,90 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      if (
-        (parsed.data.action === "take_control" || parsed.data.action === "hand_back") &&
-        actor.kind !== "desktop_owner"
-      ) {
-        return c.json(
-          {
-            error: {
-              code: "desktop_owner_required",
-              message: "Control handoff requires desktop owner",
+      if (parsed.data.kind === "control") {
+        if (actor.kind !== "desktop_owner") {
+          return c.json(
+            {
+              error: {
+                code: "desktop_owner_required",
+                message: "Control handoff requires desktop owner",
+              },
             },
-          },
-          403,
-        );
+            403,
+          );
+        }
+        if (deps.db && isEstopActive(deps.db)) {
+          return c.json(
+            {
+              error: { code: "E_ESTOP", message: "Control handoff blocked while estop is active" },
+            },
+            409,
+          );
+        }
+        try {
+          if (parsed.data.action === "take_control") {
+            deps.botPlatform.takeover.humanTake({
+              source: "desktop_local",
+              site: parsed.data.site,
+            });
+          } else {
+            deps.botPlatform.takeover.humanHandback();
+          }
+          return c.json({
+            dispatched: true as const,
+            kind: "control" as const,
+            action: parsed.data.action,
+            arbiterOwner: deps.botPlatform.arbiter.getOwner(),
+            takeoverState: deps.botPlatform.takeover.getState(),
+          });
+        } catch (err) {
+          if (err instanceof TakeoverTransitionError) {
+            return c.json({ error: { code: err.code, message: err.message } }, 409);
+          }
+          throw err;
+        }
       }
-      if (parsed.data.action === "take_control" && deps.botPlatform) {
-        deps.botPlatform.arbiter.setOwner("human");
-      } else if (parsed.data.action === "hand_back" && deps.botPlatform) {
-        deps.botPlatform.arbiter.setOwner("none");
+
+      const consumed = deps.botPlatform.ticketStore.consumeTicket(parsed.data.ticket, {
+        channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
+        deviceBinding: actor.id,
+        paired: true,
+        biometricVerified: parsed.data.biometricVerified === true,
+      });
+      if (!consumed.ok) {
+        const status =
+          consumed.code === "channel_tier_denied" ||
+          consumed.code === "biometric_required" ||
+          consumed.code === "invalid_mac" ||
+          consumed.code === "channel_mismatch" ||
+          consumed.code === "device_binding_mismatch"
+            ? 403
+            : 409;
+        return c.json({ error: { code: consumed.code, message: consumed.message } }, status);
       }
-      const now = Date.now();
-      const targetStatus =
-        parsed.data.action === "approve"
-          ? "consumed"
-          : parsed.data.action === "reject" || parsed.data.action === "skip"
-            ? "expired"
-            : "pending";
-      const res = deps.db
-        .prepare("UPDATE action_tickets SET status = ?, updated_at = ? WHERE ticket_id = ?")
-        .run(targetStatus, now, parsed.data.cardId);
       return c.json({
         dispatched: true as const,
-        cardId: parsed.data.cardId,
-        action: parsed.data.action,
-        updatedTickets: Number(res.changes),
-        arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
+        kind: "ticket" as const,
+        ticketId: parsed.data.ticket.ticketId,
+        cardId: consumed.cardId,
+        approvalId: consumed.approvalId,
+        action: consumed.action,
       });
+    })
+    .post("/delegations/:delegationId/verify", async (c) => {
+      const actor = requireActor(c);
+      if (!actor) {
+        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+      }
+      if (!deps.botPlatform?.delegationManager) {
+        return c.json(
+          { error: { code: "af_bridge_unavailable", message: "AF delegation bridge unavailable" } },
+          503,
+        );
+      }
+      const delegationId = c.req.param("delegationId");
+      const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
+      return c.json(result);
     })
     .post("/workspace/scan", async (c) => {
       const actor = requireDesktopOwner(c);

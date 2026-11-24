@@ -21,6 +21,7 @@ import {
 } from "../src/bots/core/bot-approvals-store";
 import { BotStore } from "../src/bots/core/bot-store";
 import {
+  createBotPlatformWiring,
   createDiskArtifactVault,
   createRealAfControlBridgeAdapter,
   createRealVaultOpaqueFillAdapter,
@@ -1007,6 +1008,172 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       );
       expect(forceDelRes.status).toBe(200);
       expect(wtStore.isSlugOrPathRetired("force-del-slug", wt.canonicalPath)).toBe(true);
+
+      const platformDir = mkdtempSync(join(tmpdir(), "af-union-platform-"));
+      try {
+        const scannedRoots: string[] = [];
+        const botPlatform = createBotPlatformWiring({
+          db: db.client,
+          homeDir: platformDir,
+          runners: {
+            home: () =>
+              ({
+                request: async (cmd: { workspaceRoot: string }) => {
+                  scannedRoots.push(cmd.workspaceRoot);
+                  return {
+                    workspaceRoot: cmd.workspaceRoot,
+                    nestedProtectedDirs: [],
+                    truncated: false,
+                  };
+                },
+              }) as never,
+            forSession: () => {
+              throw new Error("unused");
+            },
+            forRunnerId: () => {
+              throw new Error("unused");
+            },
+          },
+        });
+        const fullRoutes = createBotsRoutes({
+          db: db.client,
+          runDriver: driver,
+          botPlatform,
+          resolveActor: resolveBotRouteActor,
+        });
+
+        const takeControlRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "control",
+              action: "take_control",
+              site: "example.com",
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(takeControlRes.status).toBe(200);
+        expect(botPlatform.takeover.getState()).toBe("HUMAN_CONTROL");
+        expect(botPlatform.arbiter.getOwner()).toBe("human");
+
+        const handBackRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "control",
+              action: "hand_back",
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(handBackRes.status).toBe(200);
+        expect(botPlatform.takeover.getState()).toBe("HANDBACK_VERIFIED");
+        expect(botPlatform.arbiter.getOwner()).toBe("none");
+
+        const ticketPayloadSha = sha256Hex("approve-action-1");
+        botPlatform.ticketStore.registerApproval({
+          approvalId: "appr-tkt-1",
+          cardId: "card-tkt-1",
+          botId: "bot-disc-1",
+          payloadSha256: ticketPayloadSha,
+          policyEpoch: 1,
+          riskClass: "reversible_l2",
+        });
+        const signedTicket = botPlatform.ticketStore.issueTicket({
+          approvalId: "appr-tkt-1",
+          action: "approve",
+          channel: "desktop",
+          deviceBinding: "local-human",
+        });
+
+        const tamperedTicketRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "ticket",
+              ticket: { ...signedTicket, mac: "0".repeat(64) },
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(tamperedTicketRes.status).toBe(403);
+
+        const validTicketRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "ticket",
+              ticket: signedTicket,
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(validTicketRes.status).toBe(200);
+
+        const replayTicketRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "ticket",
+              ticket: signedTicket,
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(replayTicketRes.status).toBe(409);
+
+        const previewRes = await fullRoutes.request(
+          "/packs/preview",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              format: "grok_bot_prompt_json_v1",
+              files: [
+                {
+                  relPath: "pack.json",
+                  contentBase64: Buffer.from(
+                    JSON.stringify({
+                      packId: "daily-brief",
+                      title: "Daily Brief Bot",
+                      summary: "Summarizes inbox items safely",
+                      instructions: "Summarize unread items without sending.",
+                    }),
+                    "utf8",
+                  ).toString("base64"),
+                },
+              ],
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(previewRes.status).toBe(200);
+
+        const scanRes = await fullRoutes.request(
+          "/workspace/scan",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ workspaceRoot: platformDir }),
+          },
+          loopbackEnv,
+        );
+        expect(scanRes.status).toBe(200);
+        expect(scannedRoots).toEqual([platformDir]);
+      } finally {
+        rmSync(platformDir, { recursive: true, force: true });
+      }
     } finally {
       db.close();
     }

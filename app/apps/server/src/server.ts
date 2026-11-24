@@ -224,6 +224,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     secrets: botPlatform.ports.secrets,
     estop: botPlatform.ports.estop,
     vault: botPlatform.ports.vault,
+    onRunQueued: (runId) => {
+      botRunDriver.advanceQueuedRunToPrecheck(runId);
+    },
   });
   const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
