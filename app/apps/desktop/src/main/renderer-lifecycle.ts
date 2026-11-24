@@ -220,10 +220,7 @@ export class RendererLifecycleController {
     }
     if (this.inFlightRecycle !== null) {
       this.lifecycleGeneration += 1;
-      try {
-        await this.inFlightRecycle;
-      } catch {}
-      if (this.disposed || this.quitting) return null;
+      this.inFlightRecycle = null;
     }
     if (this.inFlightWake !== null) {
       return this.inFlightWake;
@@ -417,12 +414,15 @@ export class RendererLifecycleController {
     return Object.freeze({ ...base, route, activeSessionId });
   }
 
-  private evaluateRecycleSafety(reason: RecycleReason): RecycleBlockedReason | null {
+  private evaluateRecycleSafety(
+    reason: RecycleReason,
+    ignoreInFlightRecycle = false,
+  ): RecycleBlockedReason | null {
     if (this.disposed) return "disposed";
     if (this.quitting) return "quitting";
     if (this.paused) return "paused";
     if (this.inFlightWake !== null) return "wake_in_flight";
-    if (this.inFlightRecycle !== null) return "recycle_in_flight";
+    if (!ignoreInFlightRecycle && this.inFlightRecycle !== null) return "recycle_in_flight";
     if (!this.window) return "no_window";
     if (this.window.isDestroyed()) return "already_destroyed";
     if (this.window.isVisible()) return "window_visible";
@@ -466,19 +466,19 @@ export class RendererLifecycleController {
     const target = this.window;
     if (!target) return Promise.resolve({ recycled: false, blockedBy: "no_window" });
 
-    const snapshot = this.buildSnapshot(target, reason, null);
+    const preFlushSnapshot = this.buildSnapshot(target, reason, null);
     if (!this.opts.flushState) {
-      return Promise.resolve(this.completeDestroyAndCommit(target, snapshot, reason));
+      return Promise.resolve(this.completeDestroyAndCommit(target, preFlushSnapshot, reason));
     }
 
     const generation = this.lifecycleGeneration;
     const flushFn = this.opts.flushState;
     const recyclePromise = (async (): Promise<RecycleAttemptResult> => {
       try {
-        await flushFn(target, snapshot);
+        await flushFn(target, preFlushSnapshot);
       } catch (err) {
         this.safeLog(`renderer-lifecycle: flushState threw: ${String(err)}`);
-        if (reason === "idle_timeout" && this.hiddenSinceMs !== null && !target.isDestroyed()) {
+        if (this.hiddenSinceMs !== null && !target.isDestroyed()) {
           this.scheduleIdleRecycle(this.retryBackoffMs);
         }
         return { recycled: false, blockedBy: "flush_failed" };
@@ -496,7 +496,7 @@ export class RendererLifecycleController {
         return { recycled: false, blockedBy: "no_window" };
       }
 
-      const recheckBlocked = this.evaluateRecycleSafetyIgnoringInFlightRecycle(reason);
+      const recheckBlocked = this.evaluateRecycleSafety(reason, true);
       if (recheckBlocked !== null) {
         if (reason === "idle_timeout" && this.hiddenSinceMs !== null) {
           if (recheckBlocked === "devtools_open" || recheckBlocked === "external_guard_active") {
@@ -511,7 +511,8 @@ export class RendererLifecycleController {
         return { recycled: false, blockedBy: recheckBlocked };
       }
 
-      return this.completeDestroyAndCommit(target, snapshot, reason);
+      const finalSnapshot = this.buildSnapshot(target, reason, null);
+      return this.completeDestroyAndCommit(target, finalSnapshot, reason);
     })();
 
     this.inFlightRecycle = recyclePromise;
@@ -521,18 +522,6 @@ export class RendererLifecycleController {
       }
     });
     return recyclePromise;
-  }
-
-  private evaluateRecycleSafetyIgnoringInFlightRecycle(
-    reason: RecycleReason,
-  ): RecycleBlockedReason | null {
-    const saved = this.inFlightRecycle;
-    this.inFlightRecycle = null;
-    try {
-      return this.evaluateRecycleSafety(reason);
-    } finally {
-      this.inFlightRecycle = saved;
-    }
   }
 
   private completeDestroyAndCommit(
@@ -545,7 +534,7 @@ export class RendererLifecycleController {
       target.destroy();
     } catch (err) {
       this.safeLog(`renderer-lifecycle: destroy threw: ${String(err)}`);
-      if (reason === "idle_timeout" && this.hiddenSinceMs !== null && !target.isDestroyed()) {
+      if (this.hiddenSinceMs !== null && !target.isDestroyed()) {
         this.scheduleIdleRecycle(this.retryBackoffMs);
       }
       return { recycled: false, blockedBy: "destroy_failed" };

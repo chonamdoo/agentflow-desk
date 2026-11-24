@@ -543,11 +543,16 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
       origDestroy();
     };
 
+    const flushedCalls: Array<{
+      readonly win: RendererWindowHandle;
+      readonly snap: RendererStateSnapshot;
+    }> = [];
     const flushController = new RendererLifecycleController({
       idleRecycleMs: 5_000,
       antiThrashCooldownMs: 0,
       createWindow: () => new FakeBrowserWindow("win-recreated"),
-      flushState: async () => {
+      flushState: async (win, snap) => {
+        flushedCalls.push({ win, snap });
         events.push("flush:start");
         await flushGate.promise;
         events.push("flush:end");
@@ -557,47 +562,62 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
       },
     });
     flushController.attachWindow(flushWin);
+    flushController.updateUiState({ route: "/before-flush", activeSessionId: "s-before" });
     const recyclePromise = flushController.forceRecycleIfHidden();
     expect(events).toEqual(["flush:start"]);
+    expect(flushedCalls).toHaveLength(1);
+    expect(flushedCalls[0]?.win).toBe(flushWin);
+    expect(flushedCalls[0]?.snap.route).toBe("/before-flush");
     expect(flushWin.destroyed).toBe(false);
     expect(flushController.getDiagnostics().hasLiveWindow).toBe(true);
     expect(flushController.getDiagnostics().recycleCount).toBe(0);
+    expect(() => flushController.attachWindow(new FakeBrowserWindow("during-flush"))).toThrowError(
+      expect.objectContaining({ code: "recycle_in_flight" }),
+    );
     expect(await flushController.forceRecycleIfHidden()).toEqual({
       recycled: false,
       blockedBy: "recycle_in_flight",
     });
 
+    flushController.updateUiState({ route: "/updated-during-flush", activeSessionId: "s-after" });
     flushGate.resolve();
     const recycleResult = await recyclePromise;
     expect(recycleResult.recycled).toBe(true);
     expect(events).toEqual(["flush:start", "flush:end", "destroy", "onRecycled"]);
     expect(flushController.getDiagnostics().hasLiveWindow).toBe(false);
     expect(flushController.getDiagnostics().recycleCount).toBe(1);
+    expect(flushController.getDiagnostics().lastSnapshot?.route).toBe("/updated-during-flush");
+    expect(flushController.getDiagnostics().lastSnapshot?.activeSessionId).toBe("s-after");
 
-    const flushErrWin = new FakeBrowserWindow("win-flush-err");
-    flushErrWin.visible = false;
-    flushErrWin.focused = false;
+    const syncThrowWin = new FakeBrowserWindow("win-sync-flush-err");
+    syncThrowWin.visible = false;
+    syncThrowWin.focused = false;
+    const syncClock = new FakeClockScheduler(300_000);
     const onRecycledFlushErr = vi.fn();
     const flushErrController = new RendererLifecycleController({
       idleRecycleMs: 5_000,
       antiThrashCooldownMs: 0,
+      retryBackoffMs: 12_000,
+      scheduler: syncClock,
       createWindow: () => new FakeBrowserWindow("unused"),
-      flushState: async () => {
-        throw new Error("disk_flush_failed");
+      flushState: () => {
+        throw new Error("sync_disk_flush_failed");
       },
       onRecycled: onRecycledFlushErr,
     });
-    flushErrController.attachWindow(flushErrWin);
+    flushErrController.attachWindow(syncThrowWin);
+    flushErrController.onWindowHidden();
     expect(await flushErrController.forceRecycleIfHidden()).toEqual({
       recycled: false,
       blockedBy: "flush_failed",
     });
-    expect(flushErrWin.destroyed).toBe(false);
+    expect(syncThrowWin.destroyed).toBe(false);
     expect(flushErrController.getDiagnostics().hasLiveWindow).toBe(true);
     expect(flushErrController.getDiagnostics().recycleCount).toBe(0);
+    expect(flushErrController.getDiagnostics().pendingRecycleAtMs).toBe(syncClock.nowMs() + 12_000);
     expect(onRecycledFlushErr).not.toHaveBeenCalled();
 
-    const wakeRaceGate = Promise.withResolvers<void>();
+    const hungFlushGate = Promise.withResolvers<void>();
     const wakeRaceWin = new FakeBrowserWindow("win-wake-race");
     wakeRaceWin.visible = false;
     wakeRaceWin.focused = false;
@@ -606,17 +626,77 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
       antiThrashCooldownMs: 0,
       createWindow: () => new FakeBrowserWindow("must-not-create"),
       flushState: async () => {
-        await wakeRaceGate.promise;
+        await hungFlushGate.promise;
       },
     });
     wakeRaceController.attachWindow(wakeRaceWin);
     const pendingRecycle = wakeRaceController.forceRecycleIfHidden();
-    const wakeDuringFlush = wakeRaceController.wake("tray_activate");
-    wakeRaceGate.resolve();
+    const wokenImmediately = await wakeRaceController.wake("tray_activate");
+    expect(wokenImmediately).toBe(wakeRaceWin);
+    expect(wakeRaceWin.destroyed).toBe(false);
+    hungFlushGate.resolve();
     expect(await pendingRecycle).toEqual({ recycled: false, blockedBy: "wake_in_flight" });
-    expect(await wakeDuringFlush).toBe(wakeRaceWin);
     expect(wakeRaceWin.destroyed).toBe(false);
 
+    const guardMidFlushGate = Promise.withResolvers<void>();
+    const guardWin = new FakeBrowserWindow("win-guard-mid");
+    guardWin.visible = false;
+    guardWin.focused = false;
+    const guardController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      createWindow: () => new FakeBrowserWindow("unused"),
+      flushState: async () => {
+        await guardMidFlushGate.promise;
+      },
+    });
+    guardController.attachWindow(guardWin);
+    const guardRecycle = guardController.forceRecycleIfHidden();
+    const releaseGuard = guardController.acquireGuard("upload:mid-flush");
+    guardMidFlushGate.resolve();
+    expect(await guardRecycle).toEqual({ recycled: false, blockedBy: "active_guard" });
+    expect(guardWin.destroyed).toBe(false);
+    releaseGuard();
+
+    const quitMidFlushGate = Promise.withResolvers<void>();
+    const quitWin = new FakeBrowserWindow("win-quit-mid");
+    quitWin.visible = false;
+    quitWin.focused = false;
+    const quitController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      createWindow: () => new FakeBrowserWindow("unused"),
+      flushState: async () => {
+        await quitMidFlushGate.promise;
+      },
+    });
+    quitController.attachWindow(quitWin);
+    const quitRecycle = quitController.forceRecycleIfHidden();
+    quitController.onAppQuit();
+    quitMidFlushGate.resolve();
+    expect(await quitRecycle).toEqual({ recycled: false, blockedBy: "quitting" });
+    expect(quitWin.destroyed).toBe(false);
+
+    const disposeMidFlushGate = Promise.withResolvers<void>();
+    const disposeWin = new FakeBrowserWindow("win-dispose-mid");
+    disposeWin.visible = false;
+    disposeWin.focused = false;
+    const disposeController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      createWindow: () => new FakeBrowserWindow("unused"),
+      flushState: async () => {
+        await disposeMidFlushGate.promise;
+      },
+    });
+    disposeController.attachWindow(disposeWin);
+    const disposeRecycle = disposeController.forceRecycleIfHidden();
+    disposeController.dispose();
+    disposeMidFlushGate.resolve();
+    expect(await disposeRecycle).toEqual({ recycled: false, blockedBy: "disposed" });
+    expect(disposeWin.destroyed).toBe(false);
+
+    const throwClock = new FakeClockScheduler(400_000);
     const throwingWin = new FakeBrowserWindow("win-throw-destroy");
     throwingWin.visible = false;
     throwingWin.focused = false;
@@ -628,17 +708,21 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     const throwController = new RendererLifecycleController({
       idleRecycleMs: 5_000,
       antiThrashCooldownMs: 0,
+      retryBackoffMs: 9_000,
+      scheduler: throwClock,
       createWindow: createWindowThrow,
       onRecycled: onRecycledThrow,
     });
     throwController.attachWindow(throwingWin);
+    throwController.onWindowHidden();
     expect(await throwController.forceRecycleIfHidden()).toEqual({
       recycled: false,
       blockedBy: "destroy_failed",
     });
     expect(throwController.getDiagnostics().hasLiveWindow).toBe(true);
     expect(throwController.getDiagnostics().recycleCount).toBe(0);
-    expect(throwController.getDiagnostics().phase).toBe("live");
+    expect(throwController.getDiagnostics().lastSnapshot).toBeNull();
+    expect(throwController.getDiagnostics().pendingRecycleAtMs).toBe(throwClock.nowMs() + 9_000);
     expect(onRecycledThrow).not.toHaveBeenCalled();
     expect(await throwController.wake("tray_activate")).toBe(throwingWin);
     expect(createWindowThrow).not.toHaveBeenCalled();
