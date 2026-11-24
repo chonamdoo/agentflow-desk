@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   ArchiveSessionResponse,
@@ -290,6 +290,19 @@ describe("everyday / non-dev ideation studio", () => {
     expect((codeWithLens.body as { error: { code: string } }).error.code).toBe(
       "invalid_session_mode",
     );
+
+    const codeWithWorkspaceNone = await h.api("POST", "/sessions", {
+      projectId: h.projectId,
+      role: "agent",
+      sessionMode: "code",
+      workspace: { mode: "none" },
+      provider: "fake",
+      input: { text: "Refactor" },
+    });
+    expect(codeWithWorkspaceNone.status).toBe(400);
+    expect((codeWithWorkspaceNone.body as { error: { code: string } }).error.code).toBe(
+      "invalid_session_mode",
+    );
   });
 
   it("rejects af_run, afScope, worktree, untilChecksPass, projectId, and non-agent role in everyday mode", async () => {
@@ -435,6 +448,38 @@ describe("everyday / non-dev ideation studio", () => {
       expect(symlinkRes.status).toBe(400);
       expect((symlinkRes.body as { error: { code: string } }).error.code).toBe("invalid_filename");
       expect(existsSync(outsideTarget)).toBe(false);
+
+      const outsideDir = join(h.home, "outside-notes-dir");
+      mkdirSync(outsideDir, { recursive: true });
+      rmSync(notesDir, { recursive: true, force: true });
+      symlinkSync(outsideDir, notesDir);
+      try {
+        const dirSymlinkRes = await h.api("POST", `/sessions/${id}/promote`, {
+          target: "note",
+          filename: "escaped-via-dir.md",
+        });
+        expect(dirSymlinkRes.status).toBe(400);
+        expect((dirSymlinkRes.body as { error: { code: string } }).error.code).toBe(
+          "invalid_filename",
+        );
+        expect(existsSync(join(outsideDir, "escaped-via-dir.md"))).toBe(false);
+      } finally {
+        rmSync(notesDir, { force: true });
+      }
+
+      const secretTitle = `Plan with secret ${"d".repeat(64)}`;
+      const redactedRes = await h.api("POST", `/sessions/${id}/promote`, {
+        target: "note",
+        title: secretTitle,
+        filename: "redacted-title.md",
+      });
+      expect(redactedRes.status).toBe(200);
+      const redactedNote = PromoteSessionResponse.parse(redactedRes.body);
+      expect(redactedNote.target).toBe("note");
+      if (redactedNote.target === "note") {
+        expect(redactedNote.markdown).toContain("[redacted]");
+        expect(redactedNote.markdown).not.toContain("d".repeat(64));
+      }
     } finally {
       blockGit = false;
     }
@@ -487,14 +532,25 @@ describe("everyday / non-dev ideation studio", () => {
       expect(registered.projectId).toBe("proj-everyday-123");
       expect(registered.projectPath).toBe("/tmp/new-local-repo");
     }
+    const prdsDir = join(everydayWorkspaceDir(h.server.services.paths.home), "prds");
     const badProjectPath = await h.api("POST", `/sessions/${everydayStart.sessionId}/promote`, {
       target: "project",
       path: "--flag-injection",
+      filename: "should-not-write-flag.md",
     });
     expect(badProjectPath.status).toBe(400);
     expect((badProjectPath.body as { error: { code: string } }).error.code).toBe(
       "invalid_project_path",
     );
+    expect(existsSync(join(prdsDir, "should-not-write-flag.md"))).toBe(false);
+
+    const missingProject = await h.api("POST", `/sessions/${everydayStart.sessionId}/promote`, {
+      target: "project",
+      projectId: "nonexistent-project-id",
+      filename: "should-not-write-missing.md",
+    });
+    expect(missingProject.status).toBe(404);
+    expect(existsSync(join(prdsDir, "should-not-write-missing.md"))).toBe(false);
 
     expect(afWriteCalls).toEqual([
       expect.objectContaining({

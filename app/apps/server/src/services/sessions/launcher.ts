@@ -553,8 +553,15 @@ export class SessionLauncher {
     req: WorkspaceRequest,
     fork?: LaunchFork,
   ): Promise<PreparedWorkspace> {
-    if (isEverydaySession(session) || req.mode === "none") {
+    if (isEverydaySession(session)) {
       return plain(ensureEverydayWorkspace(this.deps.home));
+    }
+    if (req.mode === "none") {
+      throw new ServiceError(
+        400,
+        "invalid_session_mode",
+        "workspace mode none is only supported for everyday sessions",
+      );
     }
     if (!project) {
       mkdirSync(this.deps.orchestratorDir, { recursive: true });

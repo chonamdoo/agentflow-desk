@@ -1,4 +1,14 @@
-import { chmodSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import {
   type EverydayLens,
@@ -84,9 +94,26 @@ export function everydayWorkspaceDir(home: string): string {
   return join(home, "everyday-workspace");
 }
 
+function assertNotSymlink(targetPath: string, code: string): void {
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 export function ensureEverydayWorkspace(home: string): string {
   const dir = everydayWorkspaceDir(home);
+  assertNotSymlink(dir, "invalid_workspace");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertNotSymlink(dir, "invalid_workspace");
+  const expectedReal = join(realpathSync(home), "everyday-workspace");
+  if (realpathSync(dir) !== expectedReal) {
+    throw badRequest("Everyday workspace escapes home directory", "invalid_workspace");
+  }
   try {
     chmodSync(dir, 0o700);
   } catch {}
@@ -99,6 +126,12 @@ export function validateEverydayStartRequest(req: StartSessionRequest): void {
     if (req.lens !== undefined) {
       throw badRequest(
         "lens is only supported for everyday session modes (general, ideation, doc)",
+        "invalid_session_mode",
+      );
+    }
+    if (req.workspace?.mode === "none") {
+      throw badRequest(
+        "workspace mode none is only supported for everyday session modes",
         "invalid_session_mode",
       );
     }
@@ -197,28 +230,48 @@ function assertSafeFilename(raw: string): string {
   return trimmed.endsWith(".md") ? trimmed : `${trimmed}.md`;
 }
 
-function writeContainedMarkdown(dir: string, fileName: string, markdown: string): string {
+function writeContainedMarkdown(
+  workspaceRoot: string,
+  subdir: "notes" | "prds",
+  fileName: string,
+  markdown: string,
+): string {
+  assertNotSymlink(workspaceRoot, "invalid_filename");
+  const realRoot = realpathSync(workspaceRoot);
+  const dir = join(realRoot, subdir);
+  assertNotSymlink(dir, "invalid_filename");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {}
+  assertNotSymlink(dir, "invalid_filename");
   const resolvedDir = realpathSync(dir);
+  if (resolvedDir !== join(realRoot, subdir)) {
+    throw badRequest("Invalid target directory", "invalid_filename");
+  }
+  try {
+    chmodSync(resolvedDir, 0o700);
+  } catch {}
   const fullPath = resolve(resolvedDir, fileName);
   if (!fullPath.startsWith(`${resolvedDir}${sep}`)) {
     throw badRequest("Invalid filename", "invalid_filename");
   }
+  const flags =
+    constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+  let fd: number;
   try {
-    if (lstatSync(fullPath).isSymbolicLink()) {
+    fd = openSync(fullPath, flags, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
       throw badRequest("Refusing to write through symbolic link", "invalid_filename");
     }
-  } catch (error) {
-    if (error instanceof ServiceError) throw error;
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw error;
   }
-  writeFileSync(fullPath, markdown, { encoding: "utf8", mode: 0o600 });
   try {
-    chmodSync(fullPath, 0o600);
-  } catch {}
+    writeFileSync(fd, markdown, "utf8");
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {}
+  } finally {
+    closeSync(fd);
+  }
   return fullPath;
 }
 
@@ -283,13 +336,14 @@ function renderNoteMarkdown(
 function renderPrdMarkdown(
   session: Session,
   title: string,
+  fallbackPurpose: string,
   messages: readonly ConversationMessage[],
   now: Date,
 ): string {
   const dateStr = now.toISOString().slice(0, 10);
   const userPrompts = messages.filter((m) => m.role === "user").map((m) => m.text);
   const assistantReplies = messages.filter((m) => m.role === "assistant").map((m) => m.text);
-  const problem = userPrompts[0] ?? session.purpose;
+  const problem = userPrompts[0] ?? fallbackPurpose;
   const synthesis =
     assistantReplies.at(-1) ??
     (userPrompts.length > 1
@@ -355,23 +409,26 @@ export async function promoteEverydaySession(
   }
   const now = deps.now?.() ?? new Date();
   const dateStr = now.toISOString().slice(0, 10);
-  const title = (req.title ?? session.title ?? session.purpose).trim() || "Everyday Note";
+  const knownSecrets = deps.knownSecrets ?? [];
+  const rawTitle = (req.title ?? session.title ?? session.purpose).trim() || "Everyday Note";
+  const title = redactAndCount(rawTitle, { known: knownSecrets }).text;
+  const fallbackPurpose = redactAndCount(session.purpose, { known: knownSecrets }).text;
   const slug = slugifyTitle(title);
   const workspaceRoot = ensureEverydayWorkspace(deps.home);
-  const messages = loadConversationMessages(deps.db, sessionId, deps.knownSecrets ?? []);
+  const messages = loadConversationMessages(deps.db, sessionId, knownSecrets);
 
   if (req.target === "note") {
     const fileName = req.filename ? assertSafeFilename(req.filename) : `${slug}-${dateStr}.md`;
     const markdown = renderNoteMarkdown(session, title, messages, now);
-    const fullPath = writeContainedMarkdown(join(workspaceRoot, "notes"), fileName, markdown);
+    const fullPath = writeContainedMarkdown(workspaceRoot, "notes", fileName, markdown);
     return { target: "note", path: fullPath, fileName, markdown };
   }
 
   const prdFileName = req.filename ? assertSafeFilename(req.filename) : `${slug}.md`;
-  const prdMarkdown = renderPrdMarkdown(session, title, messages, now);
-  const prdPath = writeContainedMarkdown(join(workspaceRoot, "prds"), prdFileName, prdMarkdown);
+  const prdMarkdown = renderPrdMarkdown(session, title, fallbackPurpose, messages, now);
 
   if (req.target === "prd") {
+    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
     return { target: "prd", path: prdPath, fileName: prdFileName, markdown: prdMarkdown };
   }
 
@@ -394,6 +451,7 @@ export async function promoteEverydaySession(
     }
     const parsed = parseProjectAddOutput(result);
     const projectId = parsed.ok ? parsed.project.id : null;
+    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
     return {
       target: "project",
       action: "registered_project",
@@ -412,6 +470,7 @@ export async function promoteEverydaySession(
 
   if (req.projectId) {
     const project = deps.projects.get(req.projectId);
+    const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
     return {
       target: "project",
       action: "draft_card",
@@ -428,6 +487,7 @@ export async function promoteEverydaySession(
     };
   }
 
+  const prdPath = writeContainedMarkdown(workspaceRoot, "prds", prdFileName, prdMarkdown);
   return {
     target: "project",
     action: "draft_card",
