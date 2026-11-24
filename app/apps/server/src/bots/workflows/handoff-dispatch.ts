@@ -32,15 +32,12 @@ export type ConsumeHandoffResult =
   | { readonly ok: true; readonly record: WorkflowHandoffRecord }
   | {
       readonly ok: false;
-      readonly reason:
-        | "not_found"
-        | "generation_mismatch"
-        | "invalid_token"
-        | "expired"
-        | "invalid_state";
+      readonly reason: "invalid_credentials" | "expired" | "invalid_state";
+      readonly escalationCardId?: string | null;
     };
 
 export interface HandoffEscalationEvent {
+  readonly cardId: string;
   readonly handoffId: string;
   readonly workflowRunId: string;
   readonly stepIndex: number;
@@ -64,6 +61,13 @@ interface RawHandoffRow {
   result_json: string | null;
   created_at: number;
   updated_at: number;
+}
+
+const ZERO_SHA256 = "0".repeat(64);
+
+function buildDeterministicEscalationCardId(handoffId: string, generation: number): string {
+  const digest = sha256Hex(`${handoffId}:${generation}:expired`);
+  return `hoff_esc_${digest.slice(0, 20)}`;
 }
 
 export class HandoffDispatch {
@@ -103,7 +107,7 @@ export class HandoffDispatch {
            FROM workflow_handoffs
            WHERE workflow_run_id = ? AND step_index = ?`,
         )
-        .get(input.workflowRunId, input.stepIndex) as { max_gen: number };
+        .get(input.workflowRunId, input.stepIndex) as unknown as { max_gen: number };
 
       const generation = maxRow.max_gen + 1;
       const handoffId = `hoff_${randomUUID()}`;
@@ -159,33 +163,47 @@ export class HandoffDispatch {
     readonly rawToken: string;
     readonly result: unknown;
     readonly nowMs: number;
+    readonly onEscalationCard?: (event: HandoffEscalationEvent) => void;
   }): ConsumeHandoffResult {
     const providedSha256 = sha256Hex(input.rawToken);
     const resultJson = JSON.stringify(input.result ?? null);
 
-    return runInImmediateSavepoint(this.db, "hoff_cons", () => {
+    let pendingEscalation: HandoffEscalationEvent | null = null;
+
+    const outcome = runInImmediateSavepoint<ConsumeHandoffResult>(this.db, "hoff_cons", () => {
       const existing = this.getHandoff(input.handoffId);
-      if (!existing) {
-        return { ok: false, reason: "not_found" };
-      }
-      if (existing.generation !== input.generation) {
-        return { ok: false, reason: "generation_mismatch" };
-      }
-      if (!timingSafeHexEqual(providedSha256, existing.tokenSha256)) {
-        return { ok: false, reason: "invalid_token" };
+      const tokenMatches = timingSafeHexEqual(providedSha256, existing?.tokenSha256 ?? ZERO_SHA256);
+      if (!existing || existing.generation !== input.generation || !tokenMatches) {
+        return { ok: false, reason: "invalid_credentials" };
       }
       if (existing.state !== "dispatched") {
         return { ok: false, reason: "invalid_state" };
       }
       if (input.nowMs > existing.deadlineAt) {
+        const cardId =
+          existing.escalationCardId ??
+          buildDeterministicEscalationCardId(existing.handoffId, existing.generation);
+        const needNotify = existing.escalationCardId === null;
         this.db
           .prepare(
             `UPDATE workflow_handoffs
-             SET state = 'expired', updated_at = ?
+             SET state = 'expired', escalation_card_id = ?, updated_at = ?
              WHERE handoff_id = ? AND generation = ? AND state = 'dispatched'`,
           )
-          .run(input.nowMs, input.handoffId, input.generation);
-        return { ok: false, reason: "expired" };
+          .run(cardId, input.nowMs, input.handoffId, input.generation);
+        if (needNotify) {
+          pendingEscalation = {
+            cardId,
+            handoffId: existing.handoffId,
+            workflowRunId: existing.workflowRunId,
+            stepIndex: existing.stepIndex,
+            generation: existing.generation,
+            kind: existing.kind,
+            deadlineAt: existing.deadlineAt,
+            nowMs: input.nowMs,
+          };
+        }
+        return { ok: false, reason: "expired", escalationCardId: cardId };
       }
 
       const res = this.db
@@ -201,17 +219,24 @@ export class HandoffDispatch {
       }
       const updated = this.getHandoff(input.handoffId);
       if (!updated) {
-        return { ok: false, reason: "not_found" };
+        return { ok: false, reason: "invalid_credentials" };
       }
       return { ok: true, record: updated };
     });
+
+    if (pendingEscalation && input.onEscalationCard) {
+      input.onEscalationCard(pendingEscalation);
+    }
+    return outcome;
   }
 
   sweepExpiredHandoffs(
     nowMs: number,
-    onEscalationCard: (event: HandoffEscalationEvent) => string,
+    onEscalationCard: (event: HandoffEscalationEvent) => void,
   ): Array<{ readonly handoffId: string; readonly escalationCardId: string }> {
-    return runInImmediateSavepoint(this.db, "hoff_sweep", () => {
+    const eventsToNotify: HandoffEscalationEvent[] = [];
+
+    const escalated = runInImmediateSavepoint(this.db, "hoff_sweep", () => {
       const dueRows = this.db
         .prepare(
           `SELECT handoff_id, workflow_run_id, step_index, generation, kind,
@@ -223,20 +248,12 @@ export class HandoffDispatch {
         )
         .all(nowMs) as unknown as RawHandoffRow[];
 
-      const escalated: Array<{ readonly handoffId: string; readonly escalationCardId: string }> =
-        [];
+      const list: Array<{ readonly handoffId: string; readonly escalationCardId: string }> = [];
       for (const row of dueRows) {
         const cardId =
           row.escalation_card_id ??
-          onEscalationCard({
-            handoffId: row.handoff_id,
-            workflowRunId: row.workflow_run_id,
-            stepIndex: row.step_index,
-            generation: row.generation,
-            kind: row.kind,
-            deadlineAt: row.deadline_at,
-            nowMs,
-          });
+          buildDeterministicEscalationCardId(row.handoff_id, row.generation);
+        const newlyCreated = row.escalation_card_id === null;
         const res = this.db
           .prepare(
             `UPDATE workflow_handoffs
@@ -245,11 +262,28 @@ export class HandoffDispatch {
           )
           .run(cardId, nowMs, row.handoff_id, row.generation);
         if (res.changes === 1) {
-          escalated.push({ handoffId: row.handoff_id, escalationCardId: cardId });
+          list.push({ handoffId: row.handoff_id, escalationCardId: cardId });
+          if (newlyCreated) {
+            eventsToNotify.push({
+              cardId,
+              handoffId: row.handoff_id,
+              workflowRunId: row.workflow_run_id,
+              stepIndex: row.step_index,
+              generation: row.generation,
+              kind: row.kind,
+              deadlineAt: row.deadline_at,
+              nowMs,
+            });
+          }
         }
       }
-      return escalated;
+      return list;
     });
+
+    for (const ev of eventsToNotify) {
+      onEscalationCard(ev);
+    }
+    return escalated;
   }
 
   getHandoff(handoffId: string): WorkflowHandoffRecord | null {
@@ -260,7 +294,7 @@ export class HandoffDispatch {
                 result_json, created_at, updated_at
          FROM workflow_handoffs WHERE handoff_id = ?`,
       )
-      .get(handoffId) as RawHandoffRow | undefined;
+      .get(handoffId) as unknown as RawHandoffRow | undefined;
     return row ? mapHandoffRow(row) : null;
   }
 

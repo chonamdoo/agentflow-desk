@@ -2,6 +2,7 @@ import {
   P45_WORKFLOW_LIMITS,
   type PlaybookParameter,
   type PlaybookRecord,
+  PlaybookRecordSchema,
   type PlaybookStep,
   type PlaybookStructuralTarget,
   type RawTeachEvent,
@@ -35,38 +36,7 @@ const SECRET_PATTERNS: ReadonlyArray<{ readonly category: string; readonly patte
 ];
 
 const SENSITIVE_FIELD_NAME_RE =
-  /(password|passwd|secret|token|api[_-]?key|otp|pin|cvv|cvc|ssn|card|auth)/i;
-
-export const PLAYBOOK_TEST_GUARD_SYMBOL: unique symbol = Symbol("p45.playbook.testGuard");
-
-export interface PlaybookTestGuardOverrides {
-  disableSecretScrub?: boolean;
-}
-
-const vitestPlaybookGuards = new WeakMap<PlaybookSynthesizer, PlaybookTestGuardOverrides>();
-
-export function setPlaybookGuardOverrideForVitest(
-  synthesizer: PlaybookSynthesizer,
-  overrides: PlaybookTestGuardOverrides | null,
-): void {
-  if (process.env.VITEST !== "true") {
-    throw new Error("test_guard_forbidden_outside_vitest");
-  }
-  if (overrides === null) {
-    vitestPlaybookGuards.delete(synthesizer);
-    return;
-  }
-  vitestPlaybookGuards.set(synthesizer, overrides);
-}
-
-function getPlaybookGuardOverrides(
-  synthesizer: PlaybookSynthesizer,
-): PlaybookTestGuardOverrides | undefined {
-  if (process.env.VITEST !== "true") {
-    return undefined;
-  }
-  return vitestPlaybookGuards.get(synthesizer);
-}
+  /(password|passwd|passcode|secret|token|api[_-]?key|otp|totp|mfa|2fa|pin|cvv|cvc|ssn|iban|account|routing|card|auth|bearer|cookie|credential|private)/i;
 
 export function scrubSecretsAndPii(raw: string): {
   readonly scrubbed: string;
@@ -87,13 +57,33 @@ export function scrubSecretsAndPii(raw: string): {
   };
 }
 
-function toUrlPattern(rawUrl: string): string {
+function toSafeUrlPattern(rawUrl: string): {
+  readonly urlPattern: string;
+  readonly detectedCategories: string[];
+} {
+  const categories = new Set<string>();
   try {
     const parsed = new URL(rawUrl);
-    const sanitizedPath = parsed.pathname.replace(/\/[0-9a-f-]{8,}(?=\/|$)/gi, "/:id");
-    return `${parsed.origin}${sanitizedPath}`;
+    if (parsed.username || parsed.password) {
+      categories.add("url_credentials");
+    }
+    const scrubbedPath = scrubSecretsAndPii(parsed.pathname);
+    for (const cat of scrubbedPath.detectedCategories) {
+      categories.add(cat);
+    }
+    const sanitizedPath = scrubbedPath.scrubbed
+      .replace(/\/[0-9a-f-]{8,}(?=\/|$)/gi, "/:id")
+      .replace(/\/\d+(?=\/|$)/g, "/:num");
+    return {
+      urlPattern: `${parsed.origin}${sanitizedPath}`.slice(0, 512),
+      detectedCategories: Array.from(categories),
+    };
   } catch {
-    return rawUrl.split("?")[0]?.split("#")[0] ?? rawUrl;
+    categories.add("unparseable_url_redacted");
+    return {
+      urlPattern: "invalid-url://redacted",
+      detectedCategories: Array.from(categories),
+    };
   }
 }
 
@@ -123,6 +113,21 @@ function inferParameterKind(value: string): PlaybookParameter["kind"] {
   if (/^-?\d+(\.\d+)?$/.test(value.trim())) return "number";
   if (/^https?:\/\//i.test(value.trim())) return "url";
   return "string";
+}
+
+function syntheticPlaceholderForKind(kind: PlaybookParameter["kind"]): string {
+  switch (kind) {
+    case "date":
+      return "<date:YYYY-MM-DD>";
+    case "number":
+      return "<number>";
+    case "url":
+      return "<url>";
+    case "enum":
+      return "<enum>";
+    case "string":
+      return "<string>";
+  }
 }
 
 function sameStructuralTarget(a: PlaybookStructuralTarget, b: PlaybookStructuralTarget): boolean {
@@ -161,7 +166,6 @@ export interface PlaybookDryRunOutcome {
 }
 
 export class PlaybookSynthesizer {
-  readonly [PLAYBOOK_TEST_GUARD_SYMBOL] = true;
   private readonly store: PlaybookStore;
 
   constructor(store: PlaybookStore) {
@@ -178,7 +182,6 @@ export class PlaybookSynthesizer {
     if (input.rawEvents.length === 0) {
       throw new Error("E_PLAYBOOK_EMPTY_EVENTS");
     }
-    const guards = getPlaybookGuardOverrides(this);
     const parsedEvents = input.rawEvents.map((ev) => RawTeachEventSchema.parse(ev));
     const scrubbedCategories = new Set<string>();
     const parameters: PlaybookParameter[] = [];
@@ -192,28 +195,56 @@ export class PlaybookSynthesizer {
       sensitiveField: boolean;
       expectedPostcondition: string;
       coalescedCount: number;
+      lastTimestampMs: number;
     }
 
     const coalesced: CoalescedEntry[] = [];
 
     for (const ev of parsedEvents) {
+      const safeUrl = toSafeUrlPattern(ev.url);
+      for (const cat of safeUrl.detectedCategories) {
+        scrubbedCategories.add(cat);
+      }
+
+      let safeAriaName: string | undefined;
+      if (ev.ariaName) {
+        const scrubbedAria = scrubSecretsAndPii(ev.ariaName);
+        for (const cat of scrubbedAria.detectedCategories) {
+          scrubbedCategories.add(cat);
+        }
+        safeAriaName = scrubbedAria.scrubbed.slice(0, 160);
+      }
+
       const target: PlaybookStructuralTarget = {
         surface: ev.surface,
         role: ev.role,
-        ...(ev.ariaName ? { ariaName: ev.ariaName } : {}),
+        ...(safeAriaName ? { ariaName: safeAriaName } : {}),
         ...(ev.testId ? { testId: ev.testId } : {}),
-        urlPattern: toUrlPattern(ev.url),
+        urlPattern: safeUrl.urlPattern,
       };
+
       const isSensitive =
         ev.sensitiveField === true ||
         (ev.fieldName !== undefined && SENSITIVE_FIELD_NAME_RE.test(ev.fieldName)) ||
         (ev.ariaName !== undefined && SENSITIVE_FIELD_NAME_RE.test(ev.ariaName));
-      const postcondition =
+
+      const rawPostcondition =
         ev.expectedPostcondition ?? `${ev.action}:${ev.role}@${target.urlPattern}`;
+      const scrubbedPost = scrubSecretsAndPii(rawPostcondition);
+      for (const cat of scrubbedPost.detectedCategories) {
+        scrubbedCategories.add(cat);
+      }
+      const postcondition = scrubbedPost.scrubbed.slice(0, 256);
+
       const prev = coalesced[coalesced.length - 1];
+      const withinCoalesceWindow =
+        prev !== undefined &&
+        ev.timestampMs >= prev.lastTimestampMs &&
+        ev.timestampMs - prev.lastTimestampMs <= P45_WORKFLOW_LIMITS.maxPlaybookCoalesceWindowMs;
 
       if (
         prev &&
+        withinCoalesceWindow &&
         (ev.action === "type" || ev.action === "scroll") &&
         prev.action === ev.action &&
         sameStructuralTarget(prev.target, target)
@@ -222,6 +253,7 @@ export class PlaybookSynthesizer {
         prev.sensitiveField = prev.sensitiveField || isSensitive;
         prev.expectedPostcondition = postcondition;
         prev.coalescedCount += 1;
+        prev.lastTimestampMs = ev.timestampMs;
         continue;
       }
 
@@ -233,6 +265,7 @@ export class PlaybookSynthesizer {
         sensitiveField: isSensitive,
         expectedPostcondition: postcondition,
         coalescedCount: 1,
+        lastTimestampMs: ev.timestampMs,
       });
     }
 
@@ -250,64 +283,65 @@ export class PlaybookSynthesizer {
       let parameterName: string | undefined;
 
       if (entry.rawValue !== undefined) {
-        if (entry.sensitiveField && !guards?.disableSecretScrub) {
+        if (entry.sensitiveField) {
           scrubbedCategories.add("sensitive_field");
-          valueTemplate = "[REDACTED_CREDENTIAL_USE_VAULT_FILL]";
-        } else if (guards?.disableSecretScrub) {
-          valueTemplate = entry.rawValue;
+          if (entry.action === "type" || entry.action === "select") {
+            valueTemplate = "[REDACTED_CREDENTIAL_USE_VAULT_FILL]";
+          }
         } else {
           const scrubbedRes = scrubSecretsAndPii(entry.rawValue);
           for (const cat of scrubbedRes.detectedCategories) {
             scrubbedCategories.add(cat);
           }
           if (entry.action === "type" || entry.action === "select") {
+            if (parameters.length >= P45_WORKFLOW_LIMITS.maxPlaybookParameters) {
+              throw new Error("E_PLAYBOOK_MAX_PARAMETERS_EXCEEDED");
+            }
             const seed = entry.fieldName ?? entry.target.ariaName ?? entry.target.testId ?? "input";
             parameterName = normalizeParamName(seed, paramNames);
-            if (parameters.length < P45_WORKFLOW_LIMITS.maxPlaybookParameters) {
-              parameters.push({
-                name: parameterName,
-                kind: inferParameterKind(entry.rawValue),
-                required: true,
-                description: `Input for ${entry.target.ariaName ?? entry.target.role}`,
-                redactedExample:
-                  scrubbedRes.detectedCategories.length > 0
-                    ? scrubbedRes.scrubbed.slice(0, 128)
-                    : scrubbedRes.scrubbed.slice(0, 32),
-              });
-            }
+            const paramKind = inferParameterKind(entry.rawValue);
+            const safeDesc = scrubSecretsAndPii(
+              `Input for ${entry.target.ariaName ?? entry.target.role}`,
+            ).scrubbed.slice(0, 200);
+            parameters.push({
+              name: parameterName,
+              kind: paramKind,
+              required: true,
+              description: safeDesc,
+              redactedExample:
+                scrubbedRes.detectedCategories.length > 0
+                  ? "[REDACTED_PII]"
+                  : syntheticPlaceholderForKind(paramKind),
+            });
             valueTemplate = `{{${parameterName}}}`;
-          } else {
-            valueTemplate = scrubbedRes.scrubbed;
           }
         }
       }
-
-      const safePost = guards?.disableSecretScrub
-        ? entry.expectedPostcondition
-        : scrubSecretsAndPii(entry.expectedPostcondition).scrubbed;
 
       steps.push({
         stepIndex: i,
         action: entry.action,
         target: entry.target,
-        ...(valueTemplate !== undefined ? { valueTemplate } : {}),
+        ...(valueTemplate !== undefined ? { valueTemplate: valueTemplate.slice(0, 512) } : {}),
         ...(parameterName !== undefined ? { parameterName } : {}),
-        expectedPostcondition: safePost,
+        expectedPostcondition: entry.expectedPostcondition,
         coalescedCount: entry.coalescedCount,
       });
     }
 
-    const record = this.store.saveDraft({
+    const safeName = scrubSecretsAndPii(input.name).scrubbed.slice(0, 120);
+    const saved = this.store.saveDraft({
       playbookId: input.playbookId,
       botId: input.botId,
-      name: input.name,
+      name: safeName,
       parameters,
       steps,
       nowMs: input.nowMs,
     });
+    const validatedRecord = PlaybookRecordSchema.parse(saved);
 
     return {
-      record,
+      record: validatedRecord,
       scrubbedCategories: Array.from(scrubbedCategories).sort(),
       coalescedEventCount: parsedEvents.length - steps.length,
     };

@@ -31,7 +31,7 @@ describe("p45-1b contracts", () => {
     expect(P45ActionClassSchema.safeParse("af_coding").success).toBe(false);
   });
 
-  it("includes watch source and enforces watch, tabular, and static meta-tool bounds", () => {
+  it("includes watch source and enforces watch, tabular, and deep-frozen static meta-tool bounds", () => {
     expect(OccurrenceSourceSchema.parse("watch")).toBe("watch");
     expect(P45_WORKFLOW_LIMITS.maxWatchJsonDepth).toBe(64);
     expect(P45_WORKFLOW_LIMITS.maxWatchWatermarkItems).toBe(4_096);
@@ -66,9 +66,12 @@ describe("p45-1b contracts", () => {
       "catalog_load",
       "catalog_execute",
     ]);
+    expect(Object.isFrozen(STATIC_CATALOG_META_TOOLS)).toBe(true);
+    expect(Object.isFrozen(STATIC_CATALOG_META_TOOLS[0]?.inputSchema)).toBe(true);
+    expect(Object.isFrozen(STATIC_CATALOG_META_TOOLS[0]?.inputSchema.properties)).toBe(true);
   });
 
-  it("validates workflow definitions, raw teach events, and catalog execute requests strictly", () => {
+  it("validates workflow definitions, blocks out-of-bounds or check-skipping decide_rule jumps, and validates teach/catalog schemas", () => {
     const validWorkflow = WorkflowDefinitionSchema.safeParse({
       workflowId: "wf_1",
       version: 1,
@@ -90,10 +93,40 @@ describe("p45-1b contracts", () => {
 
     expect(
       WorkflowDefinitionSchema.safeParse({
-        workflowId: "wf_empty",
+        workflowId: "wf_oob",
         version: 1,
         botId: "bot_1",
-        steps: [],
+        steps: [
+          {
+            kind: "decide_rule",
+            stepName: "bad_jump",
+            predicate: { stateKey: "ok", op: "exists" },
+            thenNextIndex: 99,
+            elseNextIndex: 1,
+          },
+        ],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WorkflowDefinitionSchema.safeParse({
+        workflowId: "wf_skip_check",
+        version: 1,
+        botId: "bot_1",
+        steps: [
+          {
+            kind: "decide_rule",
+            stepName: "skip_guard",
+            predicate: { stateKey: "ok", op: "exists" },
+            thenNextIndex: 2,
+            elseNextIndex: 1,
+          },
+          {
+            kind: "check",
+            stepName: "must_run",
+            predicate: { stateKey: "ok", op: "equals", expected: true },
+          },
+        ],
       }).success,
     ).toBe(false);
 

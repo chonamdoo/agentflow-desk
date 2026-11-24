@@ -14,37 +14,6 @@ import {
   type StaticMetaTool,
 } from "../../../../../packages/contracts/src/p45-workflows.js";
 
-export const CATALOG_TEST_GUARD_SYMBOL: unique symbol = Symbol("p45.catalog.testGuard");
-
-export interface CatalogTestGuardOverrides {
-  disableGrantRecheck?: boolean;
-  disablePolicyRecheck?: boolean;
-  disableGroupFairness?: boolean;
-}
-
-const vitestCatalogGuards = new WeakMap<LazyToolCatalog, CatalogTestGuardOverrides>();
-
-export function setCatalogGuardOverrideForVitest(
-  catalog: LazyToolCatalog,
-  overrides: CatalogTestGuardOverrides | null,
-): void {
-  if (process.env.VITEST !== "true") {
-    throw new Error("test_guard_forbidden_outside_vitest");
-  }
-  if (overrides === null) {
-    vitestCatalogGuards.delete(catalog);
-    return;
-  }
-  vitestCatalogGuards.set(catalog, overrides);
-}
-
-function getCatalogGuardOverrides(catalog: LazyToolCatalog): CatalogTestGuardOverrides | undefined {
-  if (process.env.VITEST !== "true") {
-    return undefined;
-  }
-  return vitestCatalogGuards.get(catalog);
-}
-
 export interface CatalogToolGrantPort {
   isToolGranted: (botId: string, toolName: string) => boolean;
 }
@@ -60,6 +29,13 @@ export interface CatalogPolicyPort {
     readonly taint: 0 | 1;
     readonly policyEpoch: number;
   }) => { readonly kind: "allow" | "ask" | "deny"; readonly rule: string };
+}
+
+export interface CatalogSecurityContextPort {
+  getRunSecurityContext: (
+    botId: string,
+    runId: string,
+  ) => { readonly taint: 0 | 1; readonly policyEpoch: number } | null;
 }
 
 export interface RegisteredCatalogTool<
@@ -95,7 +71,7 @@ export interface CatalogLoadedSchemaEntry {
   readonly group: string;
   readonly description: string;
   readonly actionClass: P45ActionClass;
-  readonly inputJsonSchema: Record<string, unknown>;
+  readonly inputJsonSchema: Record<string, unknown> | null;
   readonly schemaBytes: number;
   readonly alreadyLoaded: boolean;
 }
@@ -124,7 +100,8 @@ export type CatalogExecuteResponse =
         | "E_TOOL_GRANT_REVOKED"
         | "E_TOOL_ARGS_INVALID"
         | "E_POLICY_DENIED"
-        | "E_APPROVAL_REQUIRED";
+        | "E_APPROVAL_REQUIRED"
+        | "E_SECURITY_CONTEXT_MISMATCH";
       readonly detail: string;
     };
 
@@ -143,7 +120,6 @@ function tokenizeQuery(text: string): string[] {
 }
 
 export class LazyToolCatalog {
-  readonly [CATALOG_TEST_GUARD_SYMBOL] = true;
   private readonly tools = new Map<string, RegisteredCatalogTool>();
   private readonly schemaBytesByTool = new Map<string, number>();
   private readonly loadedByRun = new Map<
@@ -152,23 +128,38 @@ export class LazyToolCatalog {
   >();
   private readonly grants: CatalogToolGrantPort;
   private readonly policy: CatalogPolicyPort;
+  private readonly securityContext?: CatalogSecurityContextPort;
   private readonly maxActiveBytes: number;
+  private readonly maxTrackedRuns: number;
 
   constructor(options: {
     readonly grants: CatalogToolGrantPort;
     readonly policy: CatalogPolicyPort;
+    readonly securityContext?: CatalogSecurityContextPort;
     readonly maxActiveBytes?: number;
+    readonly maxTrackedRuns?: number;
   }) {
     this.grants = options.grants;
     this.policy = options.policy;
+    this.securityContext = options.securityContext;
     this.maxActiveBytes = Math.min(
       Math.max(1_024, options.maxActiveBytes ?? P45_WORKFLOW_LIMITS.maxCatalogActiveBytes),
       P45_WORKFLOW_LIMITS.maxCatalogActiveBytes,
+    );
+    this.maxTrackedRuns = Math.min(
+      Math.max(1, options.maxTrackedRuns ?? P45_WORKFLOW_LIMITS.maxCatalogTrackedRuns),
+      1_024,
     );
   }
 
   registerTool<TInput extends Record<string, unknown>>(tool: RegisteredCatalogTool<TInput>): void {
     P45ActionClassSchema.parse(tool.actionClass);
+    if (tool.group.trim().length < 2) {
+      throw new Error("E_TOOL_GROUP_INVALID");
+    }
+    if (this.tools.has(tool.toolName)) {
+      throw new Error(`E_TOOL_ALREADY_REGISTERED:${tool.toolName}`);
+    }
     const descriptorPayload = JSON.stringify({
       toolName: tool.toolName,
       group: tool.group,
@@ -194,11 +185,14 @@ export class LazyToolCatalog {
     return state ? [...state.order] : [];
   }
 
+  clearRun(runId: string): void {
+    this.loadedByRun.delete(runId);
+  }
+
   search(rawReq: CatalogSearchRequest): CatalogSearchResponse {
     const req = CatalogSearchRequestSchema.parse(rawReq);
-    const guards = getCatalogGuardOverrides(this);
     const tokens = tokenizeQuery(req.query);
-    const queryLower = req.query.toLowerCase();
+    const tokenSet = new Set(tokens);
 
     const scored: CatalogSearchHit[] = [];
     for (const tool of this.tools.values()) {
@@ -236,8 +230,8 @@ export class LazyToolCatalog {
         break;
       }
       const groupLower = hit.group.toLowerCase();
-      const explicitlyNamedGroup = tokens.includes(groupLower) || queryLower.includes(groupLower);
-      if (!guards?.disableGroupFairness && !explicitlyNamedGroup) {
+      const explicitlyNamedGroup = tokenSet.has(groupLower);
+      if (!explicitlyNamedGroup) {
         const currentCount = perGroupCount.get(hit.group) ?? 0;
         if (currentCount >= req.maxPerGroup) {
           continue;
@@ -259,7 +253,16 @@ export class LazyToolCatalog {
     const req = CatalogLoadRequestSchema.parse(rawReq);
     let runState = this.loadedByRun.get(req.runId);
     if (!runState) {
+      if (this.loadedByRun.size >= this.maxTrackedRuns) {
+        const oldestKey = this.loadedByRun.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.loadedByRun.delete(oldestKey);
+        }
+      }
       runState = { order: [], set: new Set<string>(), bytesUsed: 0 };
+      this.loadedByRun.set(req.runId, runState);
+    } else {
+      this.loadedByRun.delete(req.runId);
       this.loadedByRun.set(req.runId, runState);
     }
 
@@ -282,8 +285,8 @@ export class LazyToolCatalog {
           group: tool.group,
           description: tool.description,
           actionClass: tool.actionClass,
-          inputJsonSchema: tool.inputJsonSchema,
-          schemaBytes,
+          inputJsonSchema: null,
+          schemaBytes: 0,
           alreadyLoaded: true,
         });
         continue;
@@ -316,7 +319,6 @@ export class LazyToolCatalog {
 
   async execute(rawReq: CatalogExecuteRequest): Promise<CatalogExecuteResponse> {
     const req = CatalogExecuteRequestSchema.parse(rawReq);
-    const guards = getCatalogGuardOverrides(this);
     const tool = this.tools.get(req.toolName);
     if (!tool) {
       return {
@@ -337,7 +339,7 @@ export class LazyToolCatalog {
       }
     }
 
-    if (!guards?.disableGrantRecheck && !this.grants.isToolGranted(req.botId, req.toolName)) {
+    if (!this.grants.isToolGranted(req.botId, req.toolName)) {
       return {
         status: "refused",
         code: "E_TOOL_GRANT_REVOKED",
@@ -354,34 +356,54 @@ export class LazyToolCatalog {
       };
     }
 
-    if (!guards?.disablePolicyRecheck) {
-      const payloadSha256 = createHash("sha256")
-        .update(JSON.stringify(parsedArgs.data), "utf8")
-        .digest("hex");
-      const decision = this.policy.decide({
-        botId: req.botId,
-        runId: req.runId,
-        toolName: req.toolName,
-        actionClass: tool.actionClass,
-        reversible: tool.reversible,
-        payloadSha256,
-        taint: req.taint,
-        policyEpoch: req.policyEpoch,
-      });
-      if (decision.kind === "deny") {
+    let effectiveTaint: 0 | 1 = req.taint;
+    let effectiveEpoch = req.policyEpoch;
+    if (this.securityContext) {
+      const serverCtx = this.securityContext.getRunSecurityContext(req.botId, req.runId);
+      if (!serverCtx) {
         return {
           status: "refused",
-          code: "E_POLICY_DENIED",
-          detail: decision.rule,
+          code: "E_SECURITY_CONTEXT_MISMATCH",
+          detail: "Server security context missing for run",
         };
       }
-      if (decision.kind === "ask") {
+      effectiveTaint = serverCtx.taint === 1 || req.taint === 1 ? 1 : 0;
+      if (req.policyEpoch !== serverCtx.policyEpoch) {
         return {
           status: "refused",
-          code: "E_APPROVAL_REQUIRED",
-          detail: decision.rule,
+          code: "E_SECURITY_CONTEXT_MISMATCH",
+          detail: "Stale policyEpoch does not match server security context",
         };
       }
+      effectiveEpoch = serverCtx.policyEpoch;
+    }
+
+    const payloadSha256 = createHash("sha256")
+      .update(JSON.stringify(parsedArgs.data), "utf8")
+      .digest("hex");
+    const decision = this.policy.decide({
+      botId: req.botId,
+      runId: req.runId,
+      toolName: req.toolName,
+      actionClass: tool.actionClass,
+      reversible: tool.reversible,
+      payloadSha256,
+      taint: effectiveTaint,
+      policyEpoch: effectiveEpoch,
+    });
+    if (decision.kind === "deny") {
+      return {
+        status: "refused",
+        code: "E_POLICY_DENIED",
+        detail: decision.rule,
+      };
+    }
+    if (decision.kind === "ask") {
+      return {
+        status: "refused",
+        code: "E_APPROVAL_REQUIRED",
+        detail: decision.rule,
+      };
     }
 
     const output = await tool.execute(parsedArgs.data);

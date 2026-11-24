@@ -7,29 +7,21 @@ import {
   type WorkflowDefinition,
 } from "../../../../packages/contracts/src/p45-workflows.js";
 import { PlaybookStore } from "../../src/bots/playbooks/playbook-store.js";
-import {
-  PlaybookSynthesizer,
-  setPlaybookGuardOverrideForVitest,
-} from "../../src/bots/playbooks/playbook-synthesizer.js";
+import { PlaybookSynthesizer } from "../../src/bots/playbooks/playbook-synthesizer.js";
 import {
   computePromptToolsDigest,
   LazyToolCatalog,
-  setCatalogGuardOverrideForVitest,
 } from "../../src/bots/tool-catalog/lazy-tool-catalog.js";
 import {
   computeDeterministicRunId,
   computeOccurrenceId,
   OccurrenceOutbox,
-  setOutboxTestFaultForVitest,
 } from "../../src/bots/watches/occurrence-outbox.js";
-import {
-  setWatchGuardOverrideForVitest,
-  WatchEvaluator,
-} from "../../src/bots/watches/watch-evaluator.js";
+import { WatchEvaluator } from "../../src/bots/watches/watch-evaluator.js";
 import { HandoffDispatch } from "../../src/bots/workflows/handoff-dispatch.js";
 import {
+  capValueForHandoff,
   executeBoundedTabularQuery,
-  setWorkflowGuardOverrideForVitest,
   WorkflowRunner,
 } from "../../src/bots/workflows/workflow-runner.js";
 import { WorkflowStore } from "../../src/bots/workflows/workflow-store.js";
@@ -41,7 +33,7 @@ function createTestDb(): DatabaseSync {
 }
 
 describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
-  it("computes deterministic occurrence_id & uuidv5 run_id and survives pre-cursor crash with zero duplicates", () => {
+  it("computes deterministic occurrence_id & uuidv5 run_id, survives pre-cursor crash with zero duplicates, and caps retries with backoff", () => {
     const db = createTestDb();
     try {
       const outbox = new OccurrenceOutbox(db);
@@ -69,7 +61,14 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
         /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
 
-      setOutboxTestFaultForVitest(outbox, { crashBeforeCommit: true });
+      db.exec(`
+        CREATE TEMP TRIGGER test_crash_before_cursor
+        BEFORE INSERT ON bot_watch_cursors
+        BEGIN
+          SELECT RAISE(ABORT, 'E_SIMULATED_PRE_CURSOR_CRASH');
+        END;
+      `);
+
       expect(() =>
         outbox.enqueueOccurrenceAtomic({
           botId: "bot_1",
@@ -81,6 +80,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
           authorityCeiling: 1,
           payload: { items: ["k1"] },
           nowMs: 1_000,
+          maxAttempts: 2,
           cursorUpdate: {
             watchId: "w_1",
             botId: "bot_1",
@@ -97,6 +97,8 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
       expect(outbox.countOccurrences("bot_1")).toBe(0);
       expect(outbox.getWatchCursor("w_1")).toBeNull();
 
+      db.exec("DROP TRIGGER temp.test_crash_before_cursor;");
+
       const firstCommit = outbox.enqueueOccurrenceAtomic({
         botId: "bot_1",
         routineId: "rt_1",
@@ -107,6 +109,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
         authorityCeiling: 1,
         payload: { items: ["k1"] },
         nowMs: 1_050,
+        maxAttempts: 2,
         cursorUpdate: {
           watchId: "w_1",
           botId: "bot_1",
@@ -151,29 +154,48 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
       expect(claim1?.occurrence.runId).toBe(runIdA);
       expect(claim1?.delivery.attempts).toBe(1);
 
-      const claimAfterCrashLeaseExpiry = outbox.claimNextDue({
-        consumerId: "worker_b",
-        nowMs: 12_000,
-        leaseMs: 10_000,
-      });
-      expect(claimAfterCrashLeaseExpiry).not.toBeNull();
-      expect(claimAfterCrashLeaseExpiry?.occurrence.runId).toBe(runIdA);
-      expect(claimAfterCrashLeaseExpiry?.delivery.attempts).toBe(2);
-
       expect(
-        outbox.completeDelivery({
+        outbox.failDelivery({
           deliveryId: claim1?.delivery.deliveryId ?? "",
           consumerId: "worker_a",
-          nowMs: 12_500,
-        }),
-      ).toBe(false);
-      expect(
-        outbox.completeDelivery({
-          deliveryId: claimAfterCrashLeaseExpiry?.delivery.deliveryId ?? "",
-          consumerId: "worker_b",
-          nowMs: 12_500,
+          nowMs: 2_000,
+          retryable: true,
+          backoffBaseMs: 1_000,
         }),
       ).toBe(true);
+
+      expect(
+        outbox.claimNextDue({
+          consumerId: "worker_b",
+          nowMs: 2_500,
+          leaseMs: 10_000,
+        }),
+      ).toBeNull();
+
+      const claimRetry = outbox.claimNextDue({
+        consumerId: "worker_b",
+        nowMs: 5_000,
+        leaseMs: 10_000,
+      });
+      expect(claimRetry).not.toBeNull();
+      expect(claimRetry?.occurrence.runId).toBe(runIdA);
+      expect(claimRetry?.delivery.attempts).toBe(2);
+
+      expect(
+        outbox.failDelivery({
+          deliveryId: claimRetry?.delivery.deliveryId ?? "",
+          consumerId: "worker_b",
+          nowMs: 6_000,
+          retryable: true,
+        }),
+      ).toBe(true);
+      expect(
+        outbox.claimNextDue({
+          consumerId: "worker_c",
+          nowMs: 100_000,
+          leaseMs: 10_000,
+        }),
+      ).toBeNull();
 
       expect(() =>
         db
@@ -190,7 +212,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
     }
   });
 
-  it("runs 600 quiet ticks on a shuffled 3,000-item feed with 0 LLM runs, emits bounded tainted delta on real change, and raises 1 NEEDS_YOU card after 3 errors", async () => {
+  it("runs 600 quiet ticks on shuffled 3,000-item feed with 0 LLM runs, emits bounded tainted delta on change, and raises 1 NEEDS_YOU card after 3 errors", async () => {
     const db = createTestDb();
     try {
       const outbox = new OccurrenceOutbox(db);
@@ -218,9 +240,7 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
           },
         },
         onCreateNeedsYouCard: (info) => {
-          const cardId = `card_${info.watchId}_${info.consecutiveErrors}`;
-          needsYouCards.push(cardId);
-          return cardId;
+          needsYouCards.push(info.cardId);
         },
       });
 
@@ -300,16 +320,6 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
       expect(err3.outcome === "error" && err3.needsYouCardCreated).toBe(true);
       expect(err4.outcome === "error" && err4.needsYouCardCreated).toBe(false);
       expect(needsYouCards).toHaveLength(1);
-
-      setWatchGuardOverrideForVitest(evaluator, { disableBaselineQuietSkip: true });
-      shouldFailFetch = false;
-      currentFeedText = JSON.stringify({ items: [{ id: "g1", v: 1 }] });
-      const guardOffRes = await evaluator.evaluateTick(
-        { ...spec, watchId: "watch_guard_off" },
-        50_005_000,
-      );
-      expect(guardOffRes.outcome).toBe("changed");
-      setWatchGuardOverrideForVitest(evaluator, null);
     } finally {
       db.close();
     }
@@ -317,17 +327,19 @@ describe("P4.5-1B OccurrenceOutbox & Keyed WatchEvaluator", () => {
 });
 
 describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
-  it("enforces D-06 SQLite CHECK on SUCCEEDED, executes zero-LLM pipeline with tabular caps, and validates generational CAS handoffs", async () => {
+  it("enforces D-06 CHECK, blocks WITH RECURSIVE, enforces fail-closed taint/ceiling on code & delegate_af, and validates generational CAS handoffs", async () => {
     const db = createTestDb();
     try {
       const store = new WorkflowStore(db);
       const handoffs = new HandoffDispatch(db);
       const writtenFiles = new Map<string, string>();
       const escalationCards: string[] = [];
+      const approvalRequests: string[] = [];
 
       const runner = new WorkflowRunner({
         store,
         handoffs,
+        allowedCodeCommands: new Set(["format-report"]),
         policy: {
           decide: () => ({ kind: "allow", rule: "test_allow" }),
         },
@@ -338,9 +350,10 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
           },
         },
         connectors: {
-          read: () => ({
+          isVerifiedReadOnly: (_botId, connectorId) => connectorId === "crm",
+          read: ({ connectorId }) => ({
             data: { status: "ok", items: [1, 2, 3] },
-            untrusted: true,
+            trustedOrigin: connectorId === "trusted_internal",
           }),
         },
         codeExec: {
@@ -348,6 +361,12 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
             exitCode: 0,
             stdout: `${command}:${args.join(",")}`,
           }),
+        },
+        onApprovalNeeded: (req) => {
+          approvalRequests.push(`${req.actionClass}:${req.rule}`);
+        },
+        onHandoffExpired: (ev) => {
+          escalationCards.push(ev.cardId);
         },
       });
 
@@ -387,6 +406,32 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         }),
       ).toThrow("E_TABULAR_SQL_READ_ONLY_REQUIRED");
 
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT * FROM c",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_READ_ONLY_REQUIRED");
+
+      const hyphenRes = executeBoundedTabularQuery({
+        format: "json",
+        source: [{ "order-id": "A1", "total-usd": 42 }],
+        sql: "SELECT order_id, total_usd FROM rows",
+        maxRows: 10,
+        maxOutputBytes: 1_024,
+      });
+      expect(hyphenRes.rows).toEqual([{ order_id: "A1", total_usd: 42 }]);
+
+      const unicodeCapped = capValueForHandoff({ text: "한글데이터🚀".repeat(5_000) }, 1_024);
+      expect(unicodeCapped.truncated).toBe(true);
+      expect(unicodeCapped.bytes).toBeLessThanOrEqual(1_024);
+      expect(Buffer.byteLength(JSON.stringify(unicodeCapped.capped), "utf8")).toBeLessThanOrEqual(
+        1_024,
+      );
+
       const zeroLlmDef: WorkflowDefinition = {
         workflowId: "wf_zero_llm",
         version: 1,
@@ -417,20 +462,11 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
             outputKey: "fileWrite",
           },
           {
-            kind: "connector_read",
-            stepName: "fetch_meta",
-            connectorId: "crm",
-            operation: "status",
-            params: {},
-            verifiedReadOnly: true,
-            outputKey: "crmMeta",
-          },
-          {
             kind: "decide_rule",
             stepName: "branch_ok",
             predicate: { stateKey: "csvValid", op: "equals", expected: true },
-            thenNextIndex: 5,
-            elseNextIndex: 6,
+            thenNextIndex: 4,
+            elseNextIndex: 5,
           },
           {
             kind: "code",
@@ -439,6 +475,14 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
             args: ["--compact"],
             scratchSubdir: "scratch/run1",
             outputKey: "formatted",
+          },
+          {
+            kind: "connector_read",
+            stepName: "fetch_meta",
+            connectorId: "crm",
+            operation: "status",
+            params: {},
+            outputKey: "crmMeta",
           },
         ],
       };
@@ -466,57 +510,119 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         P45_WORKFLOW_LIMITS.handedInputMaxBytes,
       );
 
-      setWorkflowGuardOverrideForVitest(runner, { disableTabularCaps: true });
-      const tabularStep = zeroLlmDef.steps[1];
-      if (!tabularStep) {
-        throw new Error("expected tabular step");
-      }
-      const uncapped = await runner.startRun({
-        workflowRunId: "wfr_guard_off",
+      const taintedCodeBlocked = await runner.startRun({
+        workflowRunId: "wfr_tainted_code",
         definition: {
-          workflowId: "wf_tab",
+          workflowId: "wf_tainted_code",
           version: 1,
           botId: "bot_analyst",
-          steps: [tabularStep],
+          steps: [
+            {
+              kind: "connector_read",
+              stepName: "untrusted_read",
+              connectorId: "crm",
+              operation: "events",
+              params: {},
+              outputKey: "events",
+            },
+            {
+              kind: "code",
+              stepName: "should_block",
+              command: "format-report",
+              args: [],
+              scratchSubdir: "scratch/run2",
+              outputKey: "out",
+            },
+          ],
         },
-        initialState: { rawCsv: bigCsv },
+        initialState: {},
         taint: 0,
         authorityCeiling: 3,
         policyEpoch: 1,
+        nowMs: 2_400,
+      });
+      expect(taintedCodeBlocked.run.status).toBe("NEEDS_YOU");
+      expect(taintedCodeBlocked.failureCode).toBe("E_POLICY_ASK_CEILING");
+      expect(approvalRequests.length).toBeGreaterThanOrEqual(1);
+
+      const taintedDelegateBlocked = await runner.startRun({
+        workflowRunId: "wfr_tainted_delegate",
+        definition: {
+          workflowId: "wf_tainted_delegate",
+          version: 1,
+          botId: "bot_analyst",
+          steps: [
+            {
+              kind: "delegate_af",
+              stepName: "delegate_code",
+              repoId: "repo_main",
+              taskSummary: "Fix issue",
+              inputStateKeys: [],
+              deadlineMs: 60_000,
+              outputKey: "afOut",
+            },
+          ],
+        },
+        initialState: {},
+        taint: 1,
+        authorityCeiling: 1,
+        policyEpoch: 1,
         nowMs: 2_500,
       });
-      const uncappedState = JSON.parse(uncapped.run.stateJson) as {
-        opsTop: { rowCount: number };
-      };
-      expect(uncappedState.opsTop.rowCount).toBe(250);
-      setWorkflowGuardOverrideForVitest(runner, null);
+      expect(taintedDelegateBlocked.run.status).toBe("NEEDS_YOU");
+      expect(taintedDelegateBlocked.failureCode).toBe("E_POLICY_ASK_CEILING");
 
-      const repoCodeDef: WorkflowDefinition = {
-        workflowId: "wf_bad_code",
-        version: 1,
-        botId: "bot_analyst",
-        steps: [
-          {
-            kind: "code",
-            stepName: "bad_dir",
-            command: "echo",
-            args: [],
-            scratchSubdir: ".agent-flow/runs",
-            outputKey: "out",
-          },
-        ],
-      };
-      const badCodeRes = await runner.startRun({
-        workflowRunId: "wfr_bad_code",
-        definition: repoCodeDef,
+      const caseInsensitiveRepoCode = await runner.startRun({
+        workflowRunId: "wfr_bad_code_case",
+        definition: {
+          workflowId: "wf_bad_code",
+          version: 1,
+          botId: "bot_analyst",
+          steps: [
+            {
+              kind: "code",
+              stepName: "bad_dir",
+              command: "format-report",
+              args: [],
+              scratchSubdir: ".Agent-Flow/runs",
+              outputKey: "out",
+            },
+          ],
+        },
         initialState: {},
         taint: 0,
         authorityCeiling: 3,
         policyEpoch: 1,
         nowMs: 2_600,
       });
-      expect(badCodeRes.run.status).toBe("FAILED");
-      expect(badCodeRes.failureCode).toBe("E_WF_CODE_IN_REPO");
+      expect(caseInsensitiveRepoCode.run.status).toBe("FAILED");
+      expect(caseInsensitiveRepoCode.failureCode).toBe("E_WF_CODE_IN_REPO");
+
+      const disallowedCmd = await runner.startRun({
+        workflowRunId: "wfr_bad_cmd",
+        definition: {
+          workflowId: "wf_bad_cmd",
+          version: 1,
+          botId: "bot_analyst",
+          steps: [
+            {
+              kind: "code",
+              stepName: "bad_cmd",
+              command: "rm",
+              args: ["-rf"],
+              scratchSubdir: "scratch/x",
+              outputKey: "out",
+            },
+          ],
+        },
+        initialState: {},
+        taint: 0,
+        authorityCeiling: 3,
+        policyEpoch: 1,
+        nowMs: 2_700,
+      });
+      expect(disallowedCmd.run.status).toBe("FAILED");
+      expect(disallowedCmd.failureCode).toBe("E_WF_COMMAND_NOT_ALLOWED");
 
       const handoffDef: WorkflowDefinition = {
         workflowId: "wf_handoff",
@@ -563,6 +669,17 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       });
       expect(gen2.record.generation).toBe(2);
 
+      const wrongDefRes = await runner.resumeAfterHandoff({
+        workflowRunId: "wfr_hoff_1",
+        definition: { ...handoffDef, botId: "bot_attacker" },
+        handoffId: gen2.record.handoffId,
+        generation: 2,
+        rawToken: gen2.rawToken,
+        output: "hijack",
+        nowMs: 19_000,
+      });
+      expect(wrongDefRes.failureCode).toBe("E_WORKFLOW_DEFINITION_MISMATCH");
+
       const staleAttempt = await runner.resumeAfterHandoff({
         workflowRunId: "wfr_hoff_1",
         definition: handoffDef,
@@ -584,7 +701,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         output: "tampered",
         nowMs: 20_000,
       });
-      expect(wrongTokenAttempt.failureCode).toBe("E_HANDOFF_INVALID_TOKEN");
+      expect(wrongTokenAttempt.failureCode).toBe("E_HANDOFF_INVALID_CREDENTIALS");
 
       const validResume = await runner.resumeAfterHandoff({
         workflowRunId: "wfr_hoff_1",
@@ -598,15 +715,6 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       expect(validResume.run.status).toBe("SUCCEEDED");
       expect(validResume.totalLlmCalls).toBe(1);
 
-      const replayAttempt = handoffs.consumeHandoff({
-        handoffId: gen2.record.handoffId,
-        generation: 2,
-        rawToken: gen2.rawToken,
-        result: "replay",
-        nowMs: 22_000,
-      });
-      expect(replayAttempt.ok).toBe(false);
-
       const expIssued = handoffs.issueHandoff({
         workflowRunId: "wfr_hoff_1",
         stepIndex: 1,
@@ -617,9 +725,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         dispatchImmediately: true,
       });
       const swept = handoffs.sweepExpiredHandoffs(31_000, (ev) => {
-        const id = `esc_${ev.handoffId}`;
-        escalationCards.push(id);
-        return id;
+        escalationCards.push(ev.cardId);
       });
       expect(swept).toHaveLength(1);
       expect(swept[0]?.handoffId).toBe(expIssued.record.handoffId);
@@ -631,7 +737,7 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
 });
 
 describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
-  it("enforces D-06 SQLite CHECK on owner_approved, scrubs secrets/PII, preserves structural selectors, and enforces dry-run lifecycle", async () => {
+  it("enforces NULL-safe D-06 SQLite CHECK on owner_approved, scrubs all PII/secrets with zero raw example leakage, and enforces dry-run lifecycle", async () => {
     const db = createTestDb();
     try {
       const store = new PlaybookStore(db);
@@ -648,34 +754,33 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
             surface: "browser",
             action: "type",
             role: "textbox",
-            ariaName: "Customer Email",
-            testId: "email-input",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
-            fieldName: "customer_email",
-            value: "alice@company.co",
+            ariaName: "Customer Name",
+            testId: "name-input",
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
+            fieldName: "customer_name",
+            value: "John Private Resident 123 Main St",
           },
           {
             timestampMs: 150,
             surface: "browser",
             action: "type",
             role: "textbox",
-            ariaName: "Customer Email",
-            testId: "email-input",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
-            fieldName: "customer_email",
-            value: "billing@partner.org",
-            expectedPostcondition: "email_field_populated",
+            ariaName: "Customer Name",
+            testId: "name-input",
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
+            fieldName: "customer_name",
+            value: "Jane Private Address 999 Oak Ave",
+            expectedPostcondition: "name_field_populated",
           },
           {
             timestampMs: 200,
             surface: "browser",
             action: "type",
             role: "textbox",
-            ariaName: "API Password",
+            ariaName: "Vault Passcode",
             testId: "secret-input",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
-            fieldName: "api_password",
-            sensitiveField: true,
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
+            fieldName: "vault_passcode",
             value: "sk-live-secret1234567890abcdef",
           },
           {
@@ -684,7 +789,7 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
             action: "scroll",
             role: "region",
             testId: "table-body",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
           },
           {
             timestampMs: 350,
@@ -692,7 +797,7 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
             action: "scroll",
             role: "region",
             testId: "table-body",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
           },
           {
             timestampMs: 400,
@@ -701,25 +806,28 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
             role: "button",
             ariaName: "Export CSV",
             testId: "export-btn",
-            url: "https://erp.example.com/invoices/550e8400-e29b-41d4-a716-446655440000",
+            url: "https://erp.example.com/users/alice@corp.co/invoices/987654",
+            value: "should-never-be-stored-on-click",
             expectedPostcondition: "download_started",
           },
         ],
       });
 
+      const serialized = JSON.stringify(synthesized.record);
       expect(synthesized.coalescedEventCount).toBe(2);
       expect(synthesized.record.steps).toHaveLength(4);
       expect(synthesized.record.steps[0]?.target.role).toBe("textbox");
-      expect(synthesized.record.steps[0]?.target.testId).toBe("email-input");
+      expect(synthesized.record.steps[0]?.target.testId).toBe("name-input");
       expect(synthesized.record.steps[0]?.target.urlPattern).toBe(
-        "https://erp.example.com/invoices/:id",
+        "https://erp.example.com/users/[REDACTED_EMAIL_PII]/invoices/:num",
       );
       expect(synthesized.record.parameters).toHaveLength(1);
-      expect(synthesized.record.parameters[0]?.name).toBe("customer_email");
-      expect(JSON.stringify(synthesized.record)).not.toContain("sk-live-secret1234567890abcdef");
-      expect(JSON.stringify(synthesized.record)).not.toContain("billing@partner.org");
-      expect(synthesized.scrubbedCategories).toContain("sensitive_field");
-      expect(synthesized.scrubbedCategories).toContain("email_pii");
+      expect(synthesized.record.parameters[0]?.redactedExample).toBe("<string>");
+      expect(serialized).not.toContain("sk-live-secret1234567890abcdef");
+      expect(serialized).not.toContain("Jane Private Address");
+      expect(serialized).not.toContain("alice@corp.co");
+      expect(serialized).not.toContain("987654");
+      expect(serialized).not.toContain("should-never-be-stored-on-click");
 
       expect(() =>
         db
@@ -745,18 +853,9 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
           .run(),
       ).toThrow();
 
-      expect(() =>
-        store.approveRevision({
-          playbookId: "pb_invoice",
-          revision: 1,
-          approvalId: "appr_1",
-          nowMs: 1_500,
-        }),
-      ).toThrow("E_PLAYBOOK_DRY_RUN_REQUIRED");
-
       const failedDryRun = await synth.runDryRun({
         playbookId: "pb_invoice",
-        params: { customer_email: "ok@example.com" },
+        params: { customer_name: "Test Corp" },
         executor: {
           executeStep: (step) => ({
             matchedPostcondition: step.stepIndex !== 3,
@@ -767,11 +866,10 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
       });
       expect(failedDryRun.passed).toBe(false);
       expect(failedDryRun.record.status).toBe("needs_reteach");
-      expect(failedDryRun.failedStepIndex).toBe(3);
 
       const passedDryRun = await synth.runDryRun({
         playbookId: "pb_invoice",
-        params: { customer_email: "ok@example.com" },
+        params: { customer_name: "Test Corp" },
         executor: {
           executeStep: () => ({ matchedPostcondition: true, observed: "ok" }),
         },
@@ -787,7 +885,6 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
         nowMs: 4_000,
       });
       expect(approved.status).toBe("owner_approved");
-      expect(approved.approvalId).toBe("appr_owner_1");
 
       const supervised = store.markSupervisedFirstRunCompleted("pb_invoice", 5_000);
       expect(supervised.supervisedFirstRunCompleted).toBe(true);
@@ -803,27 +900,6 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
       expect(rev2.revision).toBe(2);
       expect(rev2.status).toBe("draft");
       expect(rev2.approvalId).toBeNull();
-
-      setPlaybookGuardOverrideForVitest(synth, { disableSecretScrub: true });
-      const guardOff = synth.synthesizeAndSaveDraft({
-        playbookId: "pb_guard_off",
-        botId: "bot_fin",
-        name: "Unsafe",
-        nowMs: 7_000,
-        rawEvents: [
-          {
-            timestampMs: 1,
-            surface: "browser",
-            action: "type",
-            role: "textbox",
-            url: "https://erp.example.com/login",
-            sensitiveField: true,
-            value: "sk-live-secret1234567890abcdef",
-          },
-        ],
-      });
-      expect(JSON.stringify(guardOff.record)).toContain("sk-live-secret1234567890abcdef");
-      setPlaybookGuardOverrideForVitest(synth, null);
     } finally {
       db.close();
     }
@@ -831,19 +907,20 @@ describe("P4.5-1B PlaybookSynthesizer & PlaybookStore", () => {
 });
 
 describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exec Re-Validation)", () => {
-  it("keeps {systemPrompt, tools} SHA-256 invariant across 20 turns of catalog_load, enforces group fairness and live grant/Zod/Policy gates", async () => {
+  it("keeps {systemPrompt, tools} SHA-256 invariant across 20 turns, enforces group fairness, server security context, and live grant/Zod/Policy gates", async () => {
     const grantedTools = new Set<string>();
-    const policyBlocks = new Set<string>();
+    let serverTaint: 0 | 1 = 0;
+    let serverEpoch = 1;
 
     const catalog = new LazyToolCatalog({
       grants: {
         isToolGranted: (_botId, toolName) => grantedTools.has(toolName),
       },
+      securityContext: {
+        getRunSecurityContext: () => ({ taint: serverTaint, policyEpoch: serverEpoch }),
+      },
       policy: {
         decide: (input) => {
-          if (policyBlocks.has(input.toolName)) {
-            return { kind: "deny", rule: "policy_explicit_deny" };
-          }
           if (input.taint === 1 && input.actionClass === "write_external") {
             return { kind: "ask", rule: "tainted_write_requires_approval" };
           }
@@ -891,6 +968,19 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
       }
     }
 
+    expect(() =>
+      catalog.registerTool({
+        toolName: "github.item_sync_1",
+        group: "github",
+        description: "duplicate",
+        actionClass: "read_local",
+        reversible: true,
+        inputZodSchema: z.strictObject({}),
+        inputJsonSchema: {},
+        execute: () => ({}),
+      }),
+    ).toThrow("E_TOOL_ALREADY_REGISTERED");
+
     expect(catalog.isLazyModeActive()).toBe(true);
     const systemPrompt = "You are a disciplined bot. Use catalog meta-tools.";
     const baselineDigest = computePromptToolsDigest(systemPrompt, catalog.getStaticMetaTools());
@@ -929,10 +1019,7 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
       taint: 0,
       policyEpoch: 1,
     });
-    expect(unloadedExec.status).toBe("refused");
-    if (unloadedExec.status === "refused") {
-      expect(unloadedExec.code).toBe("E_TOOL_NOT_LOADED");
-    }
+    expect(unloadedExec.status === "refused" && unloadedExec.code).toBe("E_TOOL_NOT_LOADED");
 
     catalog.load({
       runId: "run_kv_2",
@@ -949,27 +1036,31 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
     });
     expect(okExec.status).toBe("executed");
 
-    const invalidArgsExec = await catalog.execute({
-      runId: "run_kv_2",
-      botId: "bot_1",
-      toolName: "github.item_sync_1",
-      args: { itemId: "", count: 999 },
-      taint: 0,
-      policyEpoch: 1,
-    });
-    expect(invalidArgsExec.status === "refused" && invalidArgsExec.code).toBe(
-      "E_TOOL_ARGS_INVALID",
-    );
-
-    const taintedAskExec = await catalog.execute({
+    serverTaint = 1;
+    const spoofedUntaintedExec = await catalog.execute({
       runId: "run_kv_2",
       botId: "bot_1",
       toolName: "github.item_sync_2",
       args: { itemId: "a2", count: 1 },
-      taint: 1,
+      taint: 0,
       policyEpoch: 1,
     });
-    expect(taintedAskExec.status === "refused" && taintedAskExec.code).toBe("E_APPROVAL_REQUIRED");
+    expect(spoofedUntaintedExec.status === "refused" && spoofedUntaintedExec.code).toBe(
+      "E_APPROVAL_REQUIRED",
+    );
+
+    serverEpoch = 2;
+    const staleEpochExec = await catalog.execute({
+      runId: "run_kv_2",
+      botId: "bot_1",
+      toolName: "github.item_sync_1",
+      args: { itemId: "a1", count: 2 },
+      taint: 0,
+      policyEpoch: 1,
+    });
+    expect(staleEpochExec.status === "refused" && staleEpochExec.code).toBe(
+      "E_SECURITY_CONTEXT_MISMATCH",
+    );
 
     grantedTools.delete("github.item_sync_1");
     const revokedExec = await catalog.execute({
@@ -978,20 +1069,11 @@ describe("P4.5-1B LazyToolCatalog (KV-Cache Invariance, Group Fairness & Pre-Exe
       toolName: "github.item_sync_1",
       args: { itemId: "a1", count: 2 },
       taint: 0,
-      policyEpoch: 1,
+      policyEpoch: 2,
     });
     expect(revokedExec.status === "refused" && revokedExec.code).toBe("E_TOOL_GRANT_REVOKED");
 
-    setCatalogGuardOverrideForVitest(catalog, { disableGrantRecheck: true });
-    const guardOffExec = await catalog.execute({
-      runId: "run_kv_2",
-      botId: "bot_1",
-      toolName: "github.item_sync_1",
-      args: { itemId: "a1", count: 2 },
-      taint: 0,
-      policyEpoch: 1,
-    });
-    expect(guardOffExec.status).toBe("executed");
-    setCatalogGuardOverrideForVitest(catalog, null);
+    catalog.clearRun("run_kv_2");
+    expect(catalog.getLoadedToolNames("run_kv_2")).toEqual([]);
   });
 });

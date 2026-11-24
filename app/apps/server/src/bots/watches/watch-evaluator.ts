@@ -6,40 +6,9 @@ import {
   type WatchSpec,
   WatchSpecSchema,
 } from "../../../../../packages/contracts/src/p45-workflows.js";
-import type { OccurrenceOutbox } from "./occurrence-outbox.js";
+import { type OccurrenceOutbox, runInImmediateSavepoint } from "./occurrence-outbox.js";
 
 const FORBIDDEN_POINTER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-export const WATCH_TEST_GUARD_SYMBOL: unique symbol = Symbol("p45.watch.testGuard");
-
-export interface WatchTestGuardOverrides {
-  disableBaselineQuietSkip?: boolean;
-  disableKeyedWatermark?: boolean;
-  disableDepthLimit?: boolean;
-}
-
-const vitestWatchGuards = new WeakMap<WatchEvaluator, WatchTestGuardOverrides>();
-
-export function setWatchGuardOverrideForVitest(
-  evaluator: WatchEvaluator,
-  overrides: WatchTestGuardOverrides | null,
-): void {
-  if (process.env.VITEST !== "true") {
-    throw new Error("test_guard_forbidden_outside_vitest");
-  }
-  if (overrides === null) {
-    vitestWatchGuards.delete(evaluator);
-    return;
-  }
-  vitestWatchGuards.set(evaluator, overrides);
-}
-
-function getWatchGuardOverrides(evaluator: WatchEvaluator): WatchTestGuardOverrides | undefined {
-  if (process.env.VITEST !== "true") {
-    return undefined;
-  }
-  return vitestWatchGuards.get(evaluator);
-}
 
 export class WatchDepthExceededError extends Error {
   readonly code = "E_WATCH_DEPTH_EXCEEDED" as const;
@@ -169,7 +138,7 @@ export function canonicalJsonIterative(root: unknown, maxDepth: number): string 
     }
     const record = val as Record<string, unknown>;
     const keys = Object.keys(record)
-      .filter((key) => record[key] !== undefined)
+      .filter((key) => !FORBIDDEN_POINTER_KEYS.has(key) && record[key] !== undefined)
       .sort();
     stack.push({ kind: "literal", text: "}" });
     for (let i = keys.length - 1; i >= 0; i -= 1) {
@@ -197,6 +166,7 @@ export interface WatchFetchPort {
 }
 
 export interface WatchNeedsYouCardInput {
+  readonly cardId: string;
   readonly watchId: string;
   readonly botId: string;
   readonly routineId: string;
@@ -208,26 +178,53 @@ export interface WatchNeedsYouCardInput {
 export interface WatchEvaluatorOptions {
   readonly outbox: OccurrenceOutbox;
   readonly fetcher: WatchFetchPort;
-  readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => string;
+  readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => void;
 }
 
-function capWatermark(
-  entries: ReadonlyMap<string, string>,
+function capWatermarkSafe(
+  currentItems: ReadonlyMap<string, string>,
+  priorWatermark: Readonly<Record<string, string>>,
   maxItems: number,
 ): Record<string, string> {
-  const keys = Array.from(entries.keys()).sort();
-  const capped = keys.length > maxItems ? keys.slice(keys.length - maxItems) : keys;
-  const result: Record<string, string> = {};
-  for (const key of capped) {
-    const hash = entries.get(key);
+  const result = Object.create(null) as Record<string, string>;
+  let count = 0;
+
+  const currentKeys = Array.from(currentItems.keys())
+    .filter((k) => !FORBIDDEN_POINTER_KEYS.has(k))
+    .sort();
+  for (const key of currentKeys) {
+    if (count >= maxItems) {
+      break;
+    }
+    const hash = currentItems.get(key);
     if (hash !== undefined) {
       result[key] = hash;
+      count += 1;
     }
   }
+
+  if (count < maxItems) {
+    const priorKeys = Object.keys(priorWatermark)
+      .filter((k) => !FORBIDDEN_POINTER_KEYS.has(k) && !Object.hasOwn(result, k))
+      .sort();
+    const keepStart = Math.max(0, priorKeys.length - (maxItems - count));
+    for (let i = keepStart; i < priorKeys.length; i += 1) {
+      const key = priorKeys[i];
+      if (!key) {
+        continue;
+      }
+      const hash = priorWatermark[key];
+      if (hash !== undefined) {
+        result[key] = hash;
+        count += 1;
+      }
+    }
+  }
+
   return result;
 }
 
-function buildBoundedDeltaPayload(
+function buildBoundedDeltaPayloadLinear(
   addedItems: ReadonlyArray<WatchItemDelta>,
   updatedItems: ReadonlyArray<WatchItemDelta>,
   maxDeltaBytes: number,
@@ -244,42 +241,46 @@ function buildBoundedDeltaPayload(
   const includedAdded: WatchItemDelta[] = [];
   const includedUpdated: WatchItemDelta[] = [];
   let truncatedCount = 0;
+  const overheadBytes = Buffer.byteLength(
+    '{"addedItems":[],"updatedItems":[],"truncatedCount":999999}',
+    "utf8",
+  );
+  let usedBytes = overheadBytes;
 
-  const baseEnvelope = () => ({
-    addedItems: includedAdded,
-    updatedItems: includedUpdated,
-    truncatedCount,
-  });
-
-  const tryPush = (target: WatchItemDelta[], entry: WatchItemDelta): void => {
-    target.push(entry);
-    const candidate = JSON.stringify(baseEnvelope());
-    if (Buffer.byteLength(candidate, "utf8") <= maxDeltaBytes) {
+  const tryAppend = (target: WatchItemDelta[], entry: WatchItemDelta): void => {
+    const commaBytes = target.length > 0 ? 1 : 0;
+    const fullBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + commaBytes;
+    if (usedBytes + fullBytes <= maxDeltaBytes) {
+      target.push(entry);
+      usedBytes += fullBytes;
       return;
     }
-    target.pop();
     const compactEntry: WatchItemDelta = {
       itemKey: entry.itemKey,
       itemSha256: entry.itemSha256,
       item: null,
     };
-    target.push(compactEntry);
-    const compactCandidate = JSON.stringify(baseEnvelope());
-    if (Buffer.byteLength(compactCandidate, "utf8") <= maxDeltaBytes) {
+    const compactBytes = Buffer.byteLength(JSON.stringify(compactEntry), "utf8") + commaBytes;
+    if (usedBytes + compactBytes <= maxDeltaBytes) {
+      target.push(compactEntry);
+      usedBytes += compactBytes;
       return;
     }
-    target.pop();
     truncatedCount += 1;
   };
 
   for (const entry of addedItems) {
-    tryPush(includedAdded, entry);
+    tryAppend(includedAdded, entry);
   }
   for (const entry of updatedItems) {
-    tryPush(includedUpdated, entry);
+    tryAppend(includedUpdated, entry);
   }
 
-  let payload = baseEnvelope();
+  let payload = {
+    addedItems: includedAdded,
+    updatedItems: includedUpdated,
+    truncatedCount,
+  };
   let serialized = JSON.stringify(payload);
   let bytes = Buffer.byteLength(serialized, "utf8");
   while (bytes > maxDeltaBytes && (includedUpdated.length > 0 || includedAdded.length > 0)) {
@@ -289,7 +290,11 @@ function buildBoundedDeltaPayload(
       includedAdded.pop();
     }
     truncatedCount += 1;
-    payload = baseEnvelope();
+    payload = {
+      addedItems: includedAdded,
+      updatedItems: includedUpdated,
+      truncatedCount,
+    };
     serialized = JSON.stringify(payload);
     bytes = Buffer.byteLength(serialized, "utf8");
   }
@@ -303,10 +308,9 @@ function buildBoundedDeltaPayload(
 }
 
 export class WatchEvaluator {
-  readonly [WATCH_TEST_GUARD_SYMBOL] = true;
   private readonly outbox: OccurrenceOutbox;
   private readonly fetcher: WatchFetchPort;
-  private readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => string;
+  private readonly onCreateNeedsYouCard: (input: WatchNeedsYouCardInput) => void;
 
   constructor(options: WatchEvaluatorOptions) {
     this.outbox = options.outbox;
@@ -316,90 +320,188 @@ export class WatchEvaluator {
 
   async evaluateTick(rawSpec: WatchSpec, nowMs: number): Promise<WatchEvaluationResult> {
     const spec = WatchSpecSchema.parse(rawSpec);
-    const guards = getWatchGuardOverrides(this);
-    const priorCursor = this.outbox.getWatchCursor(spec.watchId);
 
     let rawText: string;
     try {
       rawText = await this.fetcher.fetchText(spec.sourceUrl);
     } catch {
-      return this.handleError(spec, priorCursor, "E_WATCH_FETCH_FAILED", nowMs);
+      return this.handleError(spec, "E_WATCH_FETCH_FAILED", nowMs);
+    }
+
+    if (Buffer.byteLength(rawText, "utf8") > P45_WORKFLOW_LIMITS.maxWatchRawBytes) {
+      return this.handleError(spec, "E_WATCH_PAYLOAD_TOO_LARGE", nowMs);
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      return this.handleError(spec, priorCursor, "E_WATCH_PARSE_FAILED", nowMs);
+      return this.handleError(spec, "E_WATCH_PARSE_FAILED", nowMs);
     }
 
-    const effectiveMaxDepth = guards?.disableDepthLimit ? 10_000 : spec.maxDepth;
     let selected: unknown;
     try {
-      assertJsonDepthIterative(parsed, effectiveMaxDepth);
-      selected = resolveJsonPointerIterative(parsed, spec.jsonPointer, effectiveMaxDepth);
+      assertJsonDepthIterative(parsed, spec.maxDepth);
+      selected = resolveJsonPointerIterative(parsed, spec.jsonPointer, spec.maxDepth);
     } catch (error) {
       if (error instanceof WatchDepthExceededError) {
-        return this.handleError(spec, priorCursor, "E_WATCH_DEPTH_EXCEEDED", nowMs);
+        return this.handleError(spec, "E_WATCH_DEPTH_EXCEEDED", nowMs);
       }
-      return this.handleError(spec, priorCursor, "E_WATCH_PARSE_FAILED", nowMs);
+      return this.handleError(spec, "E_WATCH_PARSE_FAILED", nowMs);
     }
 
-    const useKeyedSet =
-      Boolean(spec.itemKeyPointer) && Array.isArray(selected) && !guards?.disableKeyedWatermark;
+    if (Array.isArray(selected) && selected.length > P45_WORKFLOW_LIMITS.maxWatchFeedItems) {
+      return this.handleError(spec, "E_WATCH_PAYLOAD_TOO_LARGE", nowMs);
+    }
 
-    const nextWatermarkMap = new Map<string, string>();
-    const addedItems: WatchItemDelta[] = [];
-    const updatedItems: WatchItemDelta[] = [];
+    const useKeyedSet = Boolean(spec.itemKeyPointer) && Array.isArray(selected);
+    const currentItemsMap = new Map<string, string>();
+    const currentEntriesByKey = new Map<string, unknown>();
     let digestSha256: string;
     let itemCount: number;
 
     if (useKeyedSet && Array.isArray(selected) && spec.itemKeyPointer) {
-      const priorWatermark = priorCursor?.watermark ?? {};
       const itemPairs: Array<[string, string]> = [];
       for (let i = 0; i < selected.length; i += 1) {
         const entry = selected[i];
-        const rawKey = resolveJsonPointerIterative(entry, spec.itemKeyPointer, effectiveMaxDepth);
+        const rawKey = resolveJsonPointerIterative(entry, spec.itemKeyPointer, spec.maxDepth);
         const keyStr =
           rawKey === undefined || rawKey === null ? `__idx_${i}` : String(rawKey).slice(0, 256);
-        const canonicalEntry = canonicalJsonIterative(entry, effectiveMaxDepth);
+        if (FORBIDDEN_POINTER_KEYS.has(keyStr)) {
+          continue;
+        }
+        const canonicalEntry = canonicalJsonIterative(entry, spec.maxDepth);
         const entrySha = sha256Hex(canonicalEntry);
-        nextWatermarkMap.set(keyStr, entrySha);
+        currentItemsMap.set(keyStr, entrySha);
+        currentEntriesByKey.set(keyStr, entry);
         itemPairs.push([keyStr, entrySha]);
+      }
+      itemPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      digestSha256 = sha256Hex(JSON.stringify(itemPairs));
+      itemCount = currentItemsMap.size;
+    } else {
+      const canonicalSelected = canonicalJsonIterative(selected, spec.maxDepth);
+      digestSha256 = sha256Hex(canonicalSelected);
+      currentItemsMap.set("__root__", digestSha256);
+      currentEntriesByKey.set("__root__", selected);
+      itemCount = Array.isArray(selected) ? selected.length : 1;
+    }
 
-        if (priorCursor?.baselineRecorded) {
+    return runInImmediateSavepoint(this.outbox.db, "watch_eval", () => {
+      const priorCursor = this.outbox.getWatchCursor(spec.watchId);
+      const priorWatermark =
+        priorCursor?.watermark ?? (Object.create(null) as Record<string, string>);
+      const cappedWatermark = capWatermarkSafe(
+        currentItemsMap,
+        priorWatermark,
+        spec.maxWatermarkItems,
+      );
+
+      if (!priorCursor?.baselineRecorded) {
+        this.outbox.recordWatchCursorOnly(
+          {
+            watchId: spec.watchId,
+            botId: spec.botId,
+            routineId: spec.routineId,
+            baselineRecorded: true,
+            lastDigestSha256: digestSha256,
+            watermark: cappedWatermark,
+            consecutiveErrors: 0,
+            needsYouCardId: null,
+          },
+          "baseline",
+          nowMs,
+        );
+        return {
+          outcome: "baseline_recorded",
+          watchId: spec.watchId,
+          tickResult: "quiet_skip",
+          itemCount,
+          digestSha256,
+          llmRunsTriggered: 0,
+        };
+      }
+
+      const addedItems: WatchItemDelta[] = [];
+      const updatedItems: WatchItemDelta[] = [];
+
+      if (useKeyedSet) {
+        for (const [keyStr, entrySha] of currentItemsMap.entries()) {
           const prevSha = Object.hasOwn(priorWatermark, keyStr)
             ? priorWatermark[keyStr]
             : undefined;
           if (prevSha === undefined) {
-            addedItems.push({ itemKey: keyStr, itemSha256: entrySha, item: entry });
+            addedItems.push({
+              itemKey: keyStr,
+              itemSha256: entrySha,
+              item: currentEntriesByKey.get(keyStr),
+            });
           } else if (prevSha !== entrySha) {
-            updatedItems.push({ itemKey: keyStr, itemSha256: entrySha, item: entry });
+            updatedItems.push({
+              itemKey: keyStr,
+              itemSha256: entrySha,
+              item: currentEntriesByKey.get(keyStr),
+            });
           }
         }
-      }
-      itemPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-      digestSha256 = sha256Hex(JSON.stringify(itemPairs));
-      itemCount = nextWatermarkMap.size;
-    } else {
-      const canonicalSelected = canonicalJsonIterative(selected, effectiveMaxDepth);
-      digestSha256 = sha256Hex(canonicalSelected);
-      nextWatermarkMap.set("__root__", digestSha256);
-      itemCount = Array.isArray(selected) ? selected.length : 1;
-      if (priorCursor?.baselineRecorded && priorCursor.lastDigestSha256 !== digestSha256) {
+      } else if (priorCursor.lastDigestSha256 !== digestSha256) {
         updatedItems.push({
           itemKey: "__root__",
           itemSha256: digestSha256,
           item: selected,
         });
       }
-    }
 
-    const cappedWatermark = capWatermark(nextWatermarkMap, spec.maxWatermarkItems);
+      if (addedItems.length === 0 && updatedItems.length === 0) {
+        this.outbox.recordWatchCursorOnly(
+          {
+            watchId: spec.watchId,
+            botId: spec.botId,
+            routineId: spec.routineId,
+            baselineRecorded: true,
+            lastDigestSha256: digestSha256,
+            watermark: cappedWatermark,
+            consecutiveErrors: 0,
+            needsYouCardId: null,
+          },
+          "quiet_skip",
+          nowMs,
+        );
+        return {
+          outcome: "quiet_skip",
+          watchId: spec.watchId,
+          tickResult: "quiet_skip",
+          itemCount,
+          digestSha256,
+          llmRunsTriggered: 0,
+        };
+      }
 
-    if (!priorCursor?.baselineRecorded && !guards?.disableBaselineQuietSkip) {
-      this.outbox.recordWatchCursorOnly(
-        {
+      addedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+      updatedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+
+      const bounded = buildBoundedDeltaPayloadLinear(addedItems, updatedItems, spec.maxDeltaBytes);
+      const deltaKey = sha256Hex(`${spec.watchId}:${digestSha256}:${bounded.serialized}`);
+      const clampedCeiling = Math.min(spec.authorityCeiling, 1);
+
+      const enqueued = this.outbox.enqueueOccurrenceAtomic({
+        botId: spec.botId,
+        routineId: spec.routineId,
+        routineRev: spec.routineRev,
+        source: "watch",
+        externalOccurrenceKey: deltaKey,
+        taint: 1,
+        authorityCeiling: clampedCeiling,
+        payload: {
+          watchId: spec.watchId,
+          source: "watch",
+          taint: 1,
+          authorityCeiling: clampedCeiling,
+          digestSha256,
+          delta: bounded.payload,
+        },
+        nowMs,
+        cursorUpdate: {
           watchId: spec.watchId,
           botId: spec.botId,
           routineId: spec.routineId,
@@ -409,145 +511,61 @@ export class WatchEvaluator {
           consecutiveErrors: 0,
           needsYouCardId: null,
         },
-        "baseline",
-        nowMs,
-      );
+      });
+
       return {
-        outcome: "baseline_recorded",
-        watchId: spec.watchId,
-        tickResult: "quiet_skip",
-        itemCount,
-        digestSha256,
-        llmRunsTriggered: 0,
-      };
-    }
-
-    const hasChange =
-      addedItems.length > 0 ||
-      updatedItems.length > 0 ||
-      (guards?.disableBaselineQuietSkip === true && !priorCursor?.baselineRecorded);
-
-    if (!hasChange) {
-      this.outbox.recordWatchCursorOnly(
-        {
-          watchId: spec.watchId,
-          botId: spec.botId,
-          routineId: spec.routineId,
-          baselineRecorded: true,
-          lastDigestSha256: digestSha256,
-          watermark: cappedWatermark,
-          consecutiveErrors: 0,
-          needsYouCardId: null,
-        },
-        "quiet_skip",
-        nowMs,
-      );
-      return {
-        outcome: "quiet_skip",
-        watchId: spec.watchId,
-        tickResult: "quiet_skip",
-        itemCount,
-        digestSha256,
-        llmRunsTriggered: 0,
-      };
-    }
-
-    addedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
-    updatedItems.sort((a, b) => (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
-
-    const bounded = buildBoundedDeltaPayload(addedItems, updatedItems, spec.maxDeltaBytes);
-    const deltaKey = sha256Hex(`${spec.watchId}:${digestSha256}:${bounded.serialized}`);
-    const clampedCeiling = Math.min(spec.authorityCeiling, 1);
-
-    const enqueued = this.outbox.enqueueOccurrenceAtomic({
-      botId: spec.botId,
-      routineId: spec.routineId,
-      routineRev: spec.routineRev,
-      source: "watch",
-      externalOccurrenceKey: deltaKey,
-      taint: 1,
-      authorityCeiling: clampedCeiling,
-      payload: {
+        outcome: "changed",
         watchId: spec.watchId,
         source: "watch",
         taint: 1,
         authorityCeiling: clampedCeiling,
-        digestSha256,
-        delta: bounded.payload,
-      },
-      nowMs,
-      cursorUpdate: {
-        watchId: spec.watchId,
-        botId: spec.botId,
-        routineId: spec.routineId,
-        baselineRecorded: true,
-        lastDigestSha256: digestSha256,
-        watermark: cappedWatermark,
-        consecutiveErrors: 0,
-        needsYouCardId: null,
-      },
+        occurrenceId: enqueued.occurrenceId,
+        runId: enqueued.runId,
+        deduplicated: enqueued.deduplicated,
+        addedCount: addedItems.length,
+        updatedCount: updatedItems.length,
+        deltaBytes: bounded.bytes,
+        truncated: bounded.truncated,
+      };
     });
-
-    return {
-      outcome: "changed",
-      watchId: spec.watchId,
-      source: "watch",
-      taint: 1,
-      authorityCeiling: clampedCeiling,
-      occurrenceId: enqueued.occurrenceId,
-      runId: enqueued.runId,
-      deduplicated: enqueued.deduplicated,
-      addedCount: addedItems.length,
-      updatedCount: updatedItems.length,
-      deltaBytes: bounded.bytes,
-      truncated: bounded.truncated,
-    };
   }
 
   private handleError(
     spec: WatchSpec,
-    priorCursor: ReturnType<OccurrenceOutbox["getWatchCursor"]>,
-    code: "E_WATCH_FETCH_FAILED" | "E_WATCH_PARSE_FAILED" | "E_WATCH_DEPTH_EXCEEDED",
+    code:
+      | "E_WATCH_FETCH_FAILED"
+      | "E_WATCH_PARSE_FAILED"
+      | "E_WATCH_DEPTH_EXCEEDED"
+      | "E_WATCH_PAYLOAD_TOO_LARGE",
     nowMs: number,
   ): WatchEvaluationResult {
-    const nextErrors = (priorCursor?.consecutiveErrors ?? 0) + 1;
-    let needsYouCardId = priorCursor?.needsYouCardId ?? null;
-    let needsYouCardCreated = false;
+    const errRes = this.outbox.recordWatchErrorAtomic({
+      watchId: spec.watchId,
+      botId: spec.botId,
+      routineId: spec.routineId,
+      errorThreshold: P45_WORKFLOW_LIMITS.maxWatchConsecutiveErrors,
+      nowMs,
+    });
 
-    if (nextErrors >= P45_WORKFLOW_LIMITS.maxWatchConsecutiveErrors && needsYouCardId === null) {
-      needsYouCardId = this.onCreateNeedsYouCard({
+    if (errRes.needsYouCardCreated && errRes.needsYouCardId !== null) {
+      this.onCreateNeedsYouCard({
+        cardId: errRes.needsYouCardId,
         watchId: spec.watchId,
         botId: spec.botId,
         routineId: spec.routineId,
-        consecutiveErrors: nextErrors,
+        consecutiveErrors: errRes.consecutiveErrors,
         lastErrorCode: code,
         nowMs,
       });
-      needsYouCardCreated = true;
     }
-
-    this.outbox.recordWatchCursorOnly(
-      {
-        watchId: spec.watchId,
-        botId: spec.botId,
-        routineId: spec.routineId,
-        baselineRecorded: priorCursor?.baselineRecorded ?? false,
-        lastDigestSha256: priorCursor?.lastDigestSha256 ?? null,
-        watermark: priorCursor?.watermark ?? {},
-        consecutiveErrors: nextErrors,
-        needsYouCardId,
-      },
-      "error",
-      nowMs,
-    );
 
     return {
       outcome: "error",
       watchId: spec.watchId,
       code,
-      consecutiveErrors: nextErrors,
-      needsYouCardCreated,
-      needsYouCardId,
+      consecutiveErrors: errRes.consecutiveErrors,
+      needsYouCardCreated: errRes.needsYouCardCreated,
+      needsYouCardId: errRes.needsYouCardId,
     };
   }
 }

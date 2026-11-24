@@ -10,38 +10,9 @@ import {
   type WatchCursorRecord,
 } from "../../../../../packages/contracts/src/p45-workflows.js";
 
-const P45_OCCURRENCE_NAMESPACE_BYTES = Buffer.from("6ba7b8109dad11d180b400c04fd430c8", "hex");
+const P45_OCCURRENCE_NAMESPACE_BYTES = Buffer.from("a74f9c2e81b450d39e2a7c410b6d5e91", "hex");
 
 let outboxSavepointSeq = 0;
-
-export const OUTBOX_TEST_FAULT_SYMBOL: unique symbol = Symbol("p45.outbox.testFault");
-
-export interface OutboxTestFaultConfig {
-  crashBeforeCommit?: boolean;
-}
-
-const vitestOutboxFaults = new WeakMap<OccurrenceOutbox, OutboxTestFaultConfig>();
-
-export function setOutboxTestFaultForVitest(
-  outbox: OccurrenceOutbox,
-  fault: OutboxTestFaultConfig | null,
-): void {
-  if (process.env.VITEST !== "true") {
-    throw new Error("test_fault_forbidden_outside_vitest");
-  }
-  if (fault === null) {
-    vitestOutboxFaults.delete(outbox);
-    return;
-  }
-  vitestOutboxFaults.set(outbox, fault);
-}
-
-function getOutboxFault(outbox: OccurrenceOutbox): OutboxTestFaultConfig | undefined {
-  if (process.env.VITEST !== "true") {
-    return undefined;
-  }
-  return vitestOutboxFaults.get(outbox);
-}
 
 export function runInImmediateSavepoint<T>(db: DatabaseSync, prefix: string, fn: () => T): T {
   outboxSavepointSeq += 1;
@@ -138,7 +109,9 @@ export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
       occurrence_id TEXT NOT NULL UNIQUE REFERENCES bot_occurrences(occurrence_id),
       consumer_lease_owner TEXT,
       lease_until INTEGER CHECK (lease_until IS NULL OR lease_until >= 0),
+      next_attempt_at INTEGER NOT NULL DEFAULT 0 CHECK (next_attempt_at >= 0),
       attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+      max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
       state TEXT NOT NULL CHECK (state IN ('pending','claimed','completed','failed')),
       created_at INTEGER NOT NULL CHECK (created_at >= 0),
       updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
@@ -175,6 +148,7 @@ export interface EnqueueOccurrenceInput {
   readonly authorityCeiling: number;
   readonly payload: unknown;
   readonly nowMs: number;
+  readonly maxAttempts?: number;
   readonly cursorUpdate?: WatchCursorUpdate;
 }
 
@@ -211,7 +185,9 @@ interface RawDeliveryRow {
   occurrence_id: string;
   consumer_lease_owner: string | null;
   lease_until: number | null;
+  next_attempt_at: number;
   attempts: number;
+  max_attempts: number;
   state: OutboxDeliveryState;
   created_at: number;
   updated_at: number;
@@ -253,16 +229,31 @@ function mapDeliveryRow(row: RawDeliveryRow): OutboxDeliveryRecord {
     occurrenceId: row.occurrence_id,
     consumerLeaseOwner: row.consumer_lease_owner,
     leaseUntil: row.lease_until,
+    nextAttemptAt: row.next_attempt_at,
     attempts: row.attempts,
+    maxAttempts: row.max_attempts,
     state: row.state,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
+function parseSafeWatermarkObject(json: string): Record<string, string> {
+  const raw = JSON.parse(json) as Record<string, unknown>;
+  const safe = Object.create(null) as Record<string, string>;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") {
+      continue;
+    }
+    if (typeof v === "string") {
+      safe[k] = v;
+    }
+  }
+  return safe;
+}
+
 export class OccurrenceOutbox {
-  readonly [OUTBOX_TEST_FAULT_SYMBOL] = true;
-  private readonly db: DatabaseSync;
+  readonly db: DatabaseSync;
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -304,18 +295,17 @@ export class OccurrenceOutbox {
                 watermark_json, consecutive_errors, needs_you_card_id, updated_at
          FROM bot_watch_cursors WHERE watch_id = ?`,
       )
-      .get(watchId) as RawCursorRow | undefined;
+      .get(watchId) as unknown as RawCursorRow | undefined;
     if (!row) {
       return null;
     }
-    const parsedWatermark = JSON.parse(row.watermark_json) as Record<string, string>;
     return {
       watchId: row.watch_id,
       botId: row.bot_id,
       routineId: row.routine_id,
       baselineRecorded: row.baseline_recorded === 1,
       lastDigestSha256: row.last_digest_sha256,
-      watermark: parsedWatermark,
+      watermark: parseSafeWatermarkObject(row.watermark_json),
       consecutiveErrors: row.consecutive_errors,
       needsYouCardId: row.needs_you_card_id,
       updatedAt: row.updated_at,
@@ -338,10 +328,64 @@ export class OccurrenceOutbox {
     });
   }
 
+  recordWatchErrorAtomic(input: {
+    readonly watchId: string;
+    readonly botId: string;
+    readonly routineId: string;
+    readonly errorThreshold: number;
+    readonly nowMs: number;
+  }): {
+    readonly consecutiveErrors: number;
+    readonly needsYouCardCreated: boolean;
+    readonly needsYouCardId: string | null;
+  } {
+    return runInImmediateSavepoint(this.db, "watch_err", () => {
+      const prior = this.getWatchCursor(input.watchId);
+      const nextErrors = (prior?.consecutiveErrors ?? 0) + 1;
+      let needsYouCardId = prior?.needsYouCardId ?? null;
+      let needsYouCardCreated = false;
+      if (nextErrors >= input.errorThreshold && needsYouCardId === null) {
+        const digest = createHash("sha256")
+          .update(`${input.watchId}:${input.nowMs}:${nextErrors}`, "utf8")
+          .digest("hex");
+        needsYouCardId = `watch_card_${digest.slice(0, 20)}`;
+        needsYouCardCreated = true;
+      }
+      this.upsertCursorInTx(
+        {
+          watchId: input.watchId,
+          botId: input.botId,
+          routineId: input.routineId,
+          baselineRecorded: prior?.baselineRecorded ?? false,
+          lastDigestSha256: prior?.lastDigestSha256 ?? null,
+          watermark: prior?.watermark ?? Object.create(null),
+          consecutiveErrors: nextErrors,
+          needsYouCardId,
+        },
+        input.nowMs,
+      );
+      this.db
+        .prepare(
+          `INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at)
+           VALUES (?, ?, ?, NULL, 'error', ?)`,
+        )
+        .run(`tick_${randomUUID()}`, input.botId, input.routineId, input.nowMs);
+      return {
+        consecutiveErrors: nextErrors,
+        needsYouCardCreated,
+        needsYouCardId,
+      };
+    });
+  }
+
   enqueueOccurrenceAtomic(input: EnqueueOccurrenceInput): EnqueueOccurrenceResult {
     const effectiveTaint: 0 | 1 = input.source === "watch" ? 1 : input.taint;
     const effectiveCeiling =
       effectiveTaint === 1 ? Math.min(input.authorityCeiling, 1) : input.authorityCeiling;
+    const maxAttempts = Math.min(
+      Math.max(1, input.maxAttempts ?? P45_WORKFLOW_LIMITS.maxOutboxAttempts),
+      20,
+    );
     const occurrenceId = computeOccurrenceId({
       botId: input.botId,
       routineId: input.routineId,
@@ -360,7 +404,7 @@ export class OccurrenceOutbox {
            JOIN bot_outbox_deliveries d ON d.occurrence_id = o.occurrence_id
            WHERE o.occurrence_id = ?`,
         )
-        .get(occurrenceId) as { run_id: string; delivery_id: string } | undefined;
+        .get(occurrenceId) as unknown as { run_id: string; delivery_id: string } | undefined;
 
       if (existing) {
         if (input.cursorUpdate) {
@@ -407,16 +451,10 @@ export class OccurrenceOutbox {
         .prepare(
           `INSERT INTO bot_outbox_deliveries (
             delivery_id, occurrence_id, consumer_lease_owner, lease_until,
-            attempts, state, created_at, updated_at
-          ) VALUES (?, ?, NULL, NULL, 0, 'pending', ?, ?)`,
+            next_attempt_at, attempts, max_attempts, state, created_at, updated_at
+          ) VALUES (?, ?, NULL, NULL, ?, 0, ?, 'pending', ?, ?)`,
         )
-        .run(deliveryId, occurrenceId, input.nowMs, input.nowMs);
-
-      const fault = getOutboxFault(this);
-      if (fault?.crashBeforeCommit) {
-        fault.crashBeforeCommit = false;
-        throw new Error("E_SIMULATED_PRE_CURSOR_CRASH");
-      }
+        .run(deliveryId, occurrenceId, input.nowMs, maxAttempts, input.nowMs, input.nowMs);
 
       if (input.cursorUpdate) {
         this.upsertCursorInTx(input.cursorUpdate, input.nowMs);
@@ -450,15 +488,40 @@ export class OccurrenceOutbox {
     const leaseUntil = input.nowMs + leaseMs;
 
     return runInImmediateSavepoint(this.db, "outbox_claim", () => {
+      const exhausted = this.db
+        .prepare(
+          `SELECT delivery_id, occurrence_id FROM bot_outbox_deliveries
+           WHERE state = 'claimed' AND lease_until <= ? AND attempts >= max_attempts`,
+        )
+        .all(input.nowMs) as unknown as Array<{ delivery_id: string; occurrence_id: string }>;
+
+      for (const row of exhausted) {
+        this.db
+          .prepare(
+            `UPDATE bot_outbox_deliveries
+             SET state = 'failed', consumer_lease_owner = NULL, lease_until = NULL, updated_at = ?
+             WHERE delivery_id = ?`,
+          )
+          .run(input.nowMs, row.delivery_id);
+        this.db
+          .prepare(
+            `UPDATE bot_occurrences SET state = 'failed', updated_at = ? WHERE occurrence_id = ?`,
+          )
+          .run(input.nowMs, row.occurrence_id);
+      }
+
       const candidate = this.db
         .prepare(
           `SELECT delivery_id, occurrence_id
            FROM bot_outbox_deliveries
-           WHERE state = 'pending' OR (state = 'claimed' AND lease_until <= ?)
+           WHERE attempts < max_attempts
+             AND ((state = 'pending' AND next_attempt_at <= ?) OR (state = 'claimed' AND lease_until <= ?))
            ORDER BY created_at ASC, delivery_id ASC
            LIMIT 1`,
         )
-        .get(input.nowMs) as { delivery_id: string; occurrence_id: string } | undefined;
+        .get(input.nowMs, input.nowMs) as unknown as
+        | { delivery_id: string; occurrence_id: string }
+        | undefined;
 
       if (!candidate) {
         return null;
@@ -473,9 +536,17 @@ export class OccurrenceOutbox {
                attempts = attempts + 1,
                updated_at = ?
            WHERE delivery_id = ?
-             AND (state = 'pending' OR (state = 'claimed' AND lease_until <= ?))`,
+             AND attempts < max_attempts
+             AND ((state = 'pending' AND next_attempt_at <= ?) OR (state = 'claimed' AND lease_until <= ?))`,
         )
-        .run(input.consumerId, leaseUntil, input.nowMs, candidate.delivery_id, input.nowMs);
+        .run(
+          input.consumerId,
+          leaseUntil,
+          input.nowMs,
+          candidate.delivery_id,
+          input.nowMs,
+          input.nowMs,
+        );
 
       if (updateResult.changes !== 1) {
         return null;
@@ -492,7 +563,7 @@ export class OccurrenceOutbox {
       const deliveryRow = this.db
         .prepare(
           `SELECT delivery_id, occurrence_id, consumer_lease_owner, lease_until,
-                  attempts, state, created_at, updated_at
+                  next_attempt_at, attempts, max_attempts, state, created_at, updated_at
            FROM bot_outbox_deliveries WHERE delivery_id = ?`,
         )
         .get(candidate.delivery_id) as unknown as RawDeliveryRow | undefined;
@@ -527,7 +598,9 @@ export class OccurrenceOutbox {
           `SELECT occurrence_id FROM bot_outbox_deliveries
            WHERE delivery_id = ? AND state = 'claimed' AND consumer_lease_owner = ?`,
         )
-        .get(input.deliveryId, input.consumerId) as { occurrence_id: string } | undefined;
+        .get(input.deliveryId, input.consumerId) as unknown as
+        | { occurrence_id: string }
+        | undefined;
       if (!row) {
         return false;
       }
@@ -555,26 +628,33 @@ export class OccurrenceOutbox {
     readonly consumerId: string;
     readonly nowMs: number;
     readonly retryable: boolean;
+    readonly backoffBaseMs?: number;
   }): boolean {
     return runInImmediateSavepoint(this.db, "outbox_fail", () => {
       const row = this.db
         .prepare(
-          `SELECT occurrence_id FROM bot_outbox_deliveries
+          `SELECT occurrence_id, attempts, max_attempts FROM bot_outbox_deliveries
            WHERE delivery_id = ? AND state = 'claimed' AND consumer_lease_owner = ?`,
         )
-        .get(input.deliveryId, input.consumerId) as { occurrence_id: string } | undefined;
+        .get(input.deliveryId, input.consumerId) as unknown as
+        | { occurrence_id: string; attempts: number; max_attempts: number }
+        | undefined;
       if (!row) {
         return false;
       }
-      const nextDeliveryState: OutboxDeliveryState = input.retryable ? "pending" : "failed";
-      const nextOccurrenceState: OccurrenceState = input.retryable ? "pending" : "failed";
+      const canRetry = input.retryable && row.attempts < row.max_attempts;
+      const nextDeliveryState: OutboxDeliveryState = canRetry ? "pending" : "failed";
+      const nextOccurrenceState: OccurrenceState = canRetry ? "pending" : "failed";
+      const baseMs = Math.max(100, input.backoffBaseMs ?? 1_000);
+      const backoffMs = Math.min(300_000, baseMs * 2 ** Math.min(row.attempts, 10));
+      const nextAttemptAt = canRetry ? input.nowMs + backoffMs : input.nowMs;
       const res = this.db
         .prepare(
           `UPDATE bot_outbox_deliveries
-           SET state = ?, consumer_lease_owner = NULL, lease_until = NULL, updated_at = ?
+           SET state = ?, consumer_lease_owner = NULL, lease_until = NULL, next_attempt_at = ?, updated_at = ?
            WHERE delivery_id = ? AND state = 'claimed' AND consumer_lease_owner = ?`,
         )
-        .run(nextDeliveryState, input.nowMs, input.deliveryId, input.consumerId);
+        .run(nextDeliveryState, nextAttemptAt, input.nowMs, input.deliveryId, input.consumerId);
       if (res.changes !== 1) {
         return false;
       }
@@ -589,10 +669,10 @@ export class OccurrenceOutbox {
     if (botId) {
       const row = this.db
         .prepare("SELECT COUNT(*) AS cnt FROM bot_occurrences WHERE bot_id = ?")
-        .get(botId) as { cnt: number };
+        .get(botId) as unknown as { cnt: number };
       return row.cnt;
     }
-    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM bot_occurrences").get() as {
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM bot_occurrences").get() as unknown as {
       cnt: number;
     };
     return row.cnt;
@@ -604,7 +684,11 @@ export class OccurrenceOutbox {
         `SELECT result, at, occurrence_id FROM bot_occurrence_ticks
          WHERE routine_id = ? ORDER BY at ASC, tick_id ASC`,
       )
-      .all(routineId) as Array<{ result: string; at: number; occurrence_id: string | null }>;
+      .all(routineId) as unknown as Array<{
+      result: string;
+      at: number;
+      occurrence_id: string | null;
+    }>;
     return rows.map((row) => ({
       result: row.result,
       at: row.at,

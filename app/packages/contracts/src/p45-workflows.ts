@@ -20,20 +20,25 @@ export const P45ActionClassSchema = z.enum(P45_CANONICAL_ACTION_CLASSES);
 export type P45ActionClass = z.infer<typeof P45ActionClassSchema>;
 
 export const P45_WORKFLOW_LIMITS = {
+  maxWatchRawBytes: 4_194_304,
+  maxWatchFeedItems: 10_000,
   maxWatchJsonDepth: 64,
   maxWatchWatermarkItems: 4_096,
   maxWatchDeltaBytes: 16_384,
   maxWatchConsecutiveErrors: 3,
+  maxOutboxAttempts: 5,
+  maxOutboxLeaseMs: 300_000,
   maxWorkflowSteps: 64,
   maxTabularRows: 50,
   handedInputMaxBytes: 8_192,
   maxCatalogAutoLoadTools: 20,
   maxCatalogActiveBytes: 65_536,
+  maxCatalogTrackedRuns: 256,
   defaultCatalogTopK: 12,
   defaultCatalogMaxPerGroup: 4,
   maxPlaybookSteps: 64,
   maxPlaybookParameters: 24,
-  maxOutboxLeaseMs: 300_000,
+  maxPlaybookCoalesceWindowMs: 5_000,
 } as const;
 
 export const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -89,7 +94,9 @@ export const OutboxDeliveryRecordSchema = z.strictObject({
   occurrenceId: Sha256HexSchema,
   consumerLeaseOwner: z.string().min(1).max(128).nullable(),
   leaseUntil: z.number().int().min(0).nullable(),
+  nextAttemptAt: z.number().int().min(0),
   attempts: z.number().int().min(0),
+  maxAttempts: z.number().int().min(1),
   state: OutboxDeliveryStateSchema,
   createdAt: z.number().int().min(0),
   updatedAt: z.number().int().min(0),
@@ -179,7 +186,12 @@ export const WatchEvaluationResultSchema = z.discriminatedUnion("outcome", [
   z.strictObject({
     outcome: z.literal("error"),
     watchId: NonEmptyIdSchema,
-    code: z.enum(["E_WATCH_FETCH_FAILED", "E_WATCH_PARSE_FAILED", "E_WATCH_DEPTH_EXCEEDED"]),
+    code: z.enum([
+      "E_WATCH_FETCH_FAILED",
+      "E_WATCH_PARSE_FAILED",
+      "E_WATCH_DEPTH_EXCEEDED",
+      "E_WATCH_PAYLOAD_TOO_LARGE",
+    ]),
     consecutiveErrors: z.number().int().min(1),
     needsYouCardCreated: z.boolean(),
     needsYouCardId: NonEmptyIdSchema.nullable(),
@@ -288,20 +300,19 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
     connectorId: NonEmptyIdSchema,
     operation: NonEmptyIdSchema,
     params: z.record(z.string(), z.unknown()).default({}),
-    verifiedReadOnly: z.boolean().default(false),
     outputKey: z.string().min(1).max(128),
   }),
   z.strictObject({
     kind: z.literal("decide_rule"),
     stepName: NonEmptyIdSchema,
     predicate: WorkflowPredicateSchema,
-    thenNextIndex: z.number().int().min(0),
-    elseNextIndex: z.number().int().min(0),
+    thenNextIndex: z.number().int().min(1),
+    elseNextIndex: z.number().int().min(1),
   }),
   z.strictObject({
     kind: z.literal("code"),
     stepName: NonEmptyIdSchema,
-    command: NonEmptyIdSchema,
+    command: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
     args: z.array(z.string().max(512)).max(32).default([]),
     scratchSubdir: z
       .string()
@@ -347,12 +358,46 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
 
 export type WorkflowStepSpec = z.infer<typeof WorkflowStepSpecSchema>;
 
-export const WorkflowDefinitionSchema = z.strictObject({
-  workflowId: NonEmptyIdSchema,
-  version: z.number().int().min(1),
-  botId: NonEmptyIdSchema,
-  steps: z.array(WorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
-});
+export const WorkflowDefinitionSchema = z
+  .strictObject({
+    workflowId: NonEmptyIdSchema,
+    version: z.number().int().min(1),
+    botId: NonEmptyIdSchema,
+    steps: z.array(WorkflowStepSpecSchema).min(1).max(P45_WORKFLOW_LIMITS.maxWorkflowSteps),
+  })
+  .superRefine((def, ctx) => {
+    const stepCount = def.steps.length;
+    for (let i = 0; i < stepCount; i += 1) {
+      const step = def.steps[i];
+      if (step?.kind !== "decide_rule") {
+        continue;
+      }
+      if (step.thenNextIndex <= i || step.thenNextIndex > stepCount) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["steps", i, "thenNextIndex"],
+          message: "decide_rule thenNextIndex must point strictly forward within workflow bounds",
+        });
+      }
+      if (step.elseNextIndex <= i || step.elseNextIndex > stepCount) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["steps", i, "elseNextIndex"],
+          message: "decide_rule elseNextIndex must point strictly forward within workflow bounds",
+        });
+      }
+      const maxJump = Math.max(step.thenNextIndex, step.elseNextIndex);
+      for (let skipped = i + 1; skipped < maxJump && skipped < stepCount; skipped += 1) {
+        if (def.steps[skipped]?.kind === "check") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["steps", i],
+            message: "decide_rule may not jump over a mandatory check step",
+          });
+        }
+      }
+    }
+  });
 
 export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
 
@@ -495,11 +540,23 @@ export const StaticMetaToolSchema = z.strictObject({
 
 export type StaticMetaTool = z.infer<typeof StaticMetaToolSchema>;
 
-export const STATIC_CATALOG_META_TOOLS: ReadonlyArray<StaticMetaTool> = Object.freeze([
-  Object.freeze({
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    Object.freeze(value);
+    for (const prop of Object.values(value as Record<string, unknown>)) {
+      if (prop !== null && typeof prop === "object" && !Object.isFrozen(prop)) {
+        deepFreeze(prop);
+      }
+    }
+  }
+  return value;
+}
+
+export const STATIC_CATALOG_META_TOOLS: ReadonlyArray<StaticMetaTool> = deepFreeze([
+  {
     name: "catalog_search",
     description: "Search registered bot tools with group fairness without mutating tool schemas.",
-    inputSchema: Object.freeze({
+    inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["query"],
@@ -508,12 +565,12 @@ export const STATIC_CATALOG_META_TOOLS: ReadonlyArray<StaticMetaTool> = Object.f
         topK: { type: "integer", minimum: 1, maximum: 24 },
         maxPerGroup: { type: "integer", minimum: 1, maximum: 12 },
       },
-    }),
-  }),
-  Object.freeze({
+    },
+  },
+  {
     name: "catalog_load",
     description: "Load exact tool JSON schemas into tool output (append-only, KV-cache safe).",
-    inputSchema: Object.freeze({
+    inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["toolNames"],
@@ -525,13 +582,13 @@ export const STATIC_CATALOG_META_TOOLS: ReadonlyArray<StaticMetaTool> = Object.f
           items: { type: "string", minLength: 1, maxLength: 128 },
         },
       },
-    }),
-  }),
-  Object.freeze({
+    },
+  },
+  {
     name: "catalog_execute",
     description:
       "Execute a loaded tool after live grant, Zod schema, and PolicyPort re-validation.",
-    inputSchema: Object.freeze({
+    inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["toolName", "args"],
@@ -539,8 +596,8 @@ export const STATIC_CATALOG_META_TOOLS: ReadonlyArray<StaticMetaTool> = Object.f
         toolName: { type: "string", minLength: 1, maxLength: 128 },
         args: { type: "object" },
       },
-    }),
-  }),
+    },
+  },
 ]);
 
 export const CatalogSearchRequestSchema = z.strictObject({

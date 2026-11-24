@@ -18,7 +18,7 @@ export function ensureWorkflowSchema(db: DatabaseSync): void {
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       status TEXT NOT NULL CHECK (status IN ('PENDING','RUNNING','WAITING_HANDOFF','SUCCEEDED','FAILED','CANCELLED','NEEDS_YOU')),
       step_count INTEGER NOT NULL CHECK (step_count >= 1),
-      completed_steps INTEGER NOT NULL DEFAULT 0 CHECK (completed_steps >= 0),
+      completed_steps INTEGER NOT NULL DEFAULT 0 CHECK (completed_steps >= 0 AND completed_steps <= step_count),
       current_step_index INTEGER NOT NULL DEFAULT 0 CHECK (current_step_index >= 0),
       state_seq INTEGER NOT NULL DEFAULT 0 CHECK (state_seq >= 0),
       state_json TEXT NOT NULL CHECK (json_valid(state_json)),
@@ -205,12 +205,13 @@ export class WorkflowStore {
                 authority_ceiling, policy_epoch, created_at, updated_at
          FROM workflow_runs WHERE workflow_run_id = ?`,
       )
-      .get(workflowRunId) as RawWorkflowRunRow | undefined;
+      .get(workflowRunId) as unknown as RawWorkflowRunRow | undefined;
     return row ? mapRunRow(row) : null;
   }
 
   updateRunProgress(input: {
     readonly workflowRunId: string;
+    readonly expectedStateSeq: number;
     readonly status: WorkflowRunStatus;
     readonly completedSteps: number;
     readonly currentStepIndex: number;
@@ -219,11 +220,9 @@ export class WorkflowStore {
     readonly authorityCeiling: number;
     readonly nowMs: number;
   }): WorkflowRunRecord {
-    const effectiveCeiling =
-      input.taint === 1 ? Math.min(input.authorityCeiling, 1) : input.authorityCeiling;
     const { json, sha256 } = hashJsonPayload(input.state);
     return runInImmediateSavepoint(this.db, "wf_prog", () => {
-      this.db
+      const res = this.db
         .prepare(
           `UPDATE workflow_runs
            SET status = ?,
@@ -232,10 +231,15 @@ export class WorkflowStore {
                state_seq = state_seq + 1,
                state_json = ?,
                state_sha256 = ?,
-               taint = ?,
-               authority_ceiling = ?,
+               taint = MAX(taint, ?),
+               authority_ceiling = CASE
+                 WHEN MAX(taint, ?) = 1 THEN MIN(authority_ceiling, ?, 1)
+                 ELSE MIN(authority_ceiling, ?)
+               END,
                updated_at = ?
-           WHERE workflow_run_id = ?`,
+           WHERE workflow_run_id = ?
+             AND state_seq = ?
+             AND status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')`,
         )
         .run(
           input.status,
@@ -244,10 +248,16 @@ export class WorkflowStore {
           json,
           sha256,
           input.taint,
-          effectiveCeiling,
+          input.taint,
+          input.authorityCeiling,
+          input.authorityCeiling,
           input.nowMs,
           input.workflowRunId,
+          input.expectedStateSeq,
         );
+      if (res.changes !== 1) {
+        throw new Error("E_WORKFLOW_STATE_CAS_CONFLICT");
+      }
       const updated = this.getRun(input.workflowRunId);
       if (!updated) {
         throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
@@ -276,7 +286,7 @@ export class WorkflowStore {
            FROM workflow_step_executions
            WHERE workflow_run_id = ? AND step_index = ?`,
         )
-        .get(input.workflowRunId, input.stepIndex) as { max_attempt: number };
+        .get(input.workflowRunId, input.stepIndex) as unknown as { max_attempt: number };
       const attempt = prev.max_attempt + 1;
       this.db
         .prepare(
@@ -307,7 +317,7 @@ export class WorkflowStore {
       .prepare(
         "SELECT COALESCE(SUM(llm_calls), 0) AS total FROM workflow_step_executions WHERE workflow_run_id = ?",
       )
-      .get(workflowRunId) as { total: number };
+      .get(workflowRunId) as unknown as { total: number };
     return row.total;
   }
 
@@ -325,7 +335,7 @@ export class WorkflowStore {
          WHERE workflow_run_id = ?
          ORDER BY step_index ASC, attempt ASC`,
       )
-      .all(workflowRunId) as Array<{
+      .all(workflowRunId) as unknown as Array<{
       step_index: number;
       attempt: number;
       kind: WorkflowStepKind;

@@ -10,42 +10,24 @@ import {
   type WorkflowRunRecord,
   type WorkflowStepSpec,
 } from "../../../../../packages/contracts/src/p45-workflows.js";
-import type { HandoffDispatch } from "./handoff-dispatch.js";
+import type { HandoffDispatch, HandoffEscalationEvent } from "./handoff-dispatch.js";
 import type { WorkflowStore } from "./workflow-store.js";
 
-const FORBIDDEN_PATH_SEGMENTS = new Set([".git", ".agent-flow", "agent-flow", ".."]);
+const FORBIDDEN_PATH_SEGMENTS_LOWER = new Set([".git", ".agent-flow", "agent-flow", ".."]);
 
 const FORBIDDEN_SQL_TOKENS_RE =
-  /\b(insert|update|delete|drop|create|alter|attach|detach|pragma|vacuum|reindex|replace|trigger|load_extension)\b/i;
+  /\b(insert|update|delete|drop|create|alter|attach|detach|pragma|vacuum|reindex|replace|trigger|load_extension|recursive)\b/i;
 
-export const WORKFLOW_TEST_GUARD_SYMBOL: unique symbol = Symbol("p45.workflow.testGuard");
-
-export interface WorkflowTestGuardOverrides {
-  disableTabularCaps?: boolean;
-}
-
-const vitestWorkflowGuards = new WeakMap<WorkflowRunner, WorkflowTestGuardOverrides>();
-
-export function setWorkflowGuardOverrideForVitest(
-  runner: WorkflowRunner,
-  overrides: WorkflowTestGuardOverrides | null,
-): void {
-  if (process.env.VITEST !== "true") {
-    throw new Error("test_guard_forbidden_outside_vitest");
-  }
-  if (overrides === null) {
-    vitestWorkflowGuards.delete(runner);
-    return;
-  }
-  vitestWorkflowGuards.set(runner, overrides);
-}
-
-function getWorkflowGuardOverrides(runner: WorkflowRunner): WorkflowTestGuardOverrides | undefined {
-  if (process.env.VITEST !== "true") {
-    return undefined;
-  }
-  return vitestWorkflowGuards.get(runner);
-}
+const ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING = new Set<P45ActionClass>([
+  "write_scoped",
+  "write_external",
+  "send",
+  "financial",
+  "destructive",
+  "bot_contact",
+  "credential_fill",
+  "af_delegate",
+]);
 
 export interface WorkflowPolicyPort {
   decide: (input: {
@@ -57,6 +39,7 @@ export interface WorkflowPolicyPort {
     readonly target: string;
     readonly payloadSha256: string;
     readonly taint: 0 | 1;
+    readonly authorityCeiling: number;
     readonly policyEpoch: number;
   }) => { readonly kind: "allow" | "ask" | "deny"; readonly rule: string };
 }
@@ -67,17 +50,15 @@ export interface JailedScratchFilePort {
 }
 
 export interface ConnectorReadPort {
+  isVerifiedReadOnly?: (botId: string, connectorId: string) => boolean;
   read: (input: {
     readonly botId: string;
     readonly connectorId: string;
     readonly operation: string;
     readonly params: Record<string, unknown>;
   }) =>
-    | Promise<{ readonly data: unknown; readonly untrusted?: boolean }>
-    | {
-        readonly data: unknown;
-        readonly untrusted?: boolean;
-      };
+    | Promise<{ readonly data: unknown; readonly trustedOrigin?: boolean }>
+    | { readonly data: unknown; readonly trustedOrigin?: boolean };
 }
 
 export interface JailCodeExecPort {
@@ -89,10 +70,17 @@ export interface JailCodeExecPort {
     readonly shell: false;
   }) =>
     | Promise<{ readonly exitCode: number; readonly stdout: string }>
-    | {
-        readonly exitCode: number;
-        readonly stdout: string;
-      };
+    | { readonly exitCode: number; readonly stdout: string };
+}
+
+export interface WorkflowApprovalRequest {
+  readonly workflowRunId: string;
+  readonly botId: string;
+  readonly stepIndex: number;
+  readonly actionClass: P45ActionClass;
+  readonly rule: string;
+  readonly taint: 0 | 1;
+  readonly authorityCeiling: number;
 }
 
 export interface WorkflowRunnerOptions {
@@ -102,6 +90,9 @@ export interface WorkflowRunnerOptions {
   readonly files: JailedScratchFilePort;
   readonly connectors: ConnectorReadPort;
   readonly codeExec: JailCodeExecPort;
+  readonly allowedCodeCommands: ReadonlySet<string>;
+  readonly onApprovalNeeded?: (req: WorkflowApprovalRequest) => void;
+  readonly onHandoffExpired?: (ev: HandoffEscalationEvent) => void;
 }
 
 export interface WorkflowExecutionOutcome {
@@ -125,7 +116,7 @@ function assertSafeScratchRelativePath(relPath: string): void {
     throw new Error("E_WF_UNSAFE_PATH");
   }
   for (const segment of segments) {
-    if (FORBIDDEN_PATH_SEGMENTS.has(segment)) {
+    if (FORBIDDEN_PATH_SEGMENTS_LOWER.has(segment.toLowerCase())) {
       throw new Error("E_WF_CODE_IN_REPO");
     }
   }
@@ -255,7 +246,7 @@ function assertReadOnlyTabularSql(sql: string): string {
   if (trimmed.includes(";")) {
     throw new Error("E_TABULAR_SQL_MULTI_STATEMENT");
   }
-  if (!/^(select|with)\b/i.test(trimmed)) {
+  if (!/^select\b/i.test(trimmed)) {
     throw new Error("E_TABULAR_SQL_READ_ONLY_REQUIRED");
   }
   if (FORBIDDEN_SQL_TOKENS_RE.test(trimmed)) {
@@ -270,7 +261,6 @@ export function executeBoundedTabularQuery(input: {
   readonly sql: string;
   readonly maxRows: number;
   readonly maxOutputBytes: number;
-  readonly disableCaps?: boolean;
 }): {
   readonly rows: Array<Record<string, unknown>>;
   readonly rowCount: number;
@@ -295,29 +285,29 @@ export function executeBoundedTabularQuery(input: {
     );
   }
 
-  const colSet = new Set<string>();
+  const colMap = new Map<string, string>();
   for (const rec of records) {
-    for (const key of Object.keys(rec)) {
-      const sanitized = key.replace(/[^a-zA-Z0-9_]/g, "_");
-      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sanitized)) {
-        colSet.add(sanitized);
+    for (const origKey of Object.keys(rec)) {
+      const sanitized = origKey.replace(/[^a-zA-Z0-9_]/g, "_");
+      if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(sanitized) && !colMap.has(sanitized)) {
+        colMap.set(sanitized, origKey);
       }
     }
   }
 
-  const columns = Array.from(colSet);
+  const columns = Array.from(colMap.entries());
   const memDb = new DatabaseSync(":memory:");
   try {
     if (columns.length === 0) {
       memDb.exec("CREATE TABLE rows (__empty TEXT)");
     } else {
-      const colDefs = columns.map((c) => `"${c}"`).join(", ");
+      const colDefs = columns.map(([sanitized]) => `"${sanitized}"`).join(", ");
       memDb.exec(`CREATE TABLE rows (${colDefs})`);
       const placeholders = columns.map(() => "?").join(", ");
       const insertStmt = memDb.prepare(`INSERT INTO rows (${colDefs}) VALUES (${placeholders})`);
       for (const rec of records) {
-        const vals = columns.map((c) => {
-          const val = rec[c];
+        const vals = columns.map(([, origKey]) => {
+          const val = rec[origKey];
           if (val === undefined || val === null) return null;
           if (typeof val === "string" || typeof val === "number") return val;
           if (typeof val === "boolean") return val ? 1 : 0;
@@ -327,21 +317,26 @@ export function executeBoundedTabularQuery(input: {
       }
     }
 
-    const rawRows = memDb.prepare(safeSql).all() as Array<Record<string, unknown>>;
-    const effectiveMaxRows = input.disableCaps
-      ? rawRows.length
-      : Math.min(input.maxRows, P45_WORKFLOW_LIMITS.maxTabularRows);
-    const effectiveMaxBytes = input.disableCaps
-      ? Number.MAX_SAFE_INTEGER
-      : Math.min(input.maxOutputBytes, P45_WORKFLOW_LIMITS.handedInputMaxBytes);
+    const effectiveMaxRows = Math.min(
+      Math.max(1, input.maxRows),
+      P45_WORKFLOW_LIMITS.maxTabularRows,
+    );
+    const effectiveMaxBytes = Math.min(
+      Math.max(64, input.maxOutputBytes),
+      P45_WORKFLOW_LIMITS.handedInputMaxBytes,
+    );
 
+    const wrappedSql = `SELECT * FROM (${safeSql}) LIMIT ${effectiveMaxRows + 1}`;
+    const stmt = memDb.prepare(wrappedSql);
     const boundedRows: Array<Record<string, unknown>> = [];
-    let truncated = rawRows.length > effectiveMaxRows;
+    let truncated = false;
+    let seenCount = 0;
 
-    for (let i = 0; i < Math.min(rawRows.length, effectiveMaxRows); i += 1) {
-      const row = rawRows[i];
-      if (!row) {
-        continue;
+    for (const row of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+      seenCount += 1;
+      if (seenCount > effectiveMaxRows) {
+        truncated = true;
+        break;
       }
       boundedRows.push(row);
       const bytes = Buffer.byteLength(JSON.stringify(boundedRows), "utf8");
@@ -364,7 +359,7 @@ export function executeBoundedTabularQuery(input: {
   }
 }
 
-function capValueForHandoff(
+export function capValueForHandoff(
   value: unknown,
   maxBytes: number,
 ): {
@@ -377,8 +372,25 @@ function capValueForHandoff(
   if (bytes <= maxBytes) {
     return { capped: value, bytes, truncated: false };
   }
-  const truncatedStr = serialized.slice(0, Math.max(0, maxBytes - 64));
-  const envelope = { truncated: true, preview: truncatedStr };
+  const chars = Array.from(serialized);
+  let low = 0;
+  let high = chars.length;
+  let bestPreview = "";
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidatePreview = chars.slice(0, mid).join("");
+    const candidateBytes = Buffer.byteLength(
+      JSON.stringify({ truncated: true, preview: candidatePreview }),
+      "utf8",
+    );
+    if (candidateBytes <= maxBytes) {
+      bestPreview = candidatePreview;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const envelope = { truncated: true, preview: bestPreview };
   const envBytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
   return { capped: envelope, bytes: envBytes, truncated: true };
 }
@@ -400,14 +412,28 @@ function isHandoffStep(
   );
 }
 
+function actionClassForHandoff(kind: HandoffKind): P45ActionClass {
+  switch (kind) {
+    case "delegate_af":
+      return "af_delegate";
+    case "ai":
+    case "review":
+      return "read_remote";
+    case "ask_owner":
+      return "read_local";
+  }
+}
+
 export class WorkflowRunner {
-  readonly [WORKFLOW_TEST_GUARD_SYMBOL] = true;
   private readonly store: WorkflowStore;
   private readonly handoffs: HandoffDispatch;
   private readonly policy: WorkflowPolicyPort;
   private readonly files: JailedScratchFilePort;
   private readonly connectors: ConnectorReadPort;
   private readonly codeExec: JailCodeExecPort;
+  private readonly allowedCodeCommands: ReadonlySet<string>;
+  private readonly onApprovalNeeded?: (req: WorkflowApprovalRequest) => void;
+  private readonly onHandoffExpired?: (ev: HandoffEscalationEvent) => void;
 
   constructor(options: WorkflowRunnerOptions) {
     this.store = options.store;
@@ -416,6 +442,93 @@ export class WorkflowRunner {
     this.files = options.files;
     this.connectors = options.connectors;
     this.codeExec = options.codeExec;
+    this.allowedCodeCommands = new Set(options.allowedCodeCommands);
+    this.onApprovalNeeded = options.onApprovalNeeded;
+    this.onHandoffExpired = options.onHandoffExpired;
+  }
+
+  private enforcePolicyAndCeiling(input: {
+    readonly botId: string;
+    readonly workflowRunId: string;
+    readonly stepIndex: number;
+    readonly tool: string;
+    readonly actionClass: P45ActionClass;
+    readonly reversible: boolean;
+    readonly target: string;
+    readonly payload: unknown;
+    readonly taint: 0 | 1;
+    readonly authorityCeiling: number;
+    readonly policyEpoch: number;
+  }):
+    | { readonly allowed: true }
+    | {
+        readonly allowed: false;
+        readonly status: "NEEDS_YOU" | "FAILED";
+        readonly code: string;
+        readonly rule: string;
+      } {
+    if (
+      (input.taint === 1 || input.authorityCeiling <= 1) &&
+      ELEVATED_CLASSES_BLOCKED_ON_LOW_CEILING.has(input.actionClass)
+    ) {
+      const rule =
+        input.taint === 1 ? "tainted_chain_ceiling_ask" : "authority_ceiling_requires_approval";
+      this.onApprovalNeeded?.({
+        workflowRunId: input.workflowRunId,
+        botId: input.botId,
+        stepIndex: input.stepIndex,
+        actionClass: input.actionClass,
+        rule,
+        taint: input.taint,
+        authorityCeiling: input.authorityCeiling,
+      });
+      return {
+        allowed: false,
+        status: "NEEDS_YOU",
+        code: "E_POLICY_ASK_CEILING",
+        rule,
+      };
+    }
+
+    const decision = this.policy.decide({
+      botId: input.botId,
+      runId: input.workflowRunId,
+      tool: input.tool,
+      actionClass: input.actionClass,
+      reversible: input.reversible,
+      target: input.target,
+      payloadSha256: sha256Hex(input.payload),
+      taint: input.taint,
+      authorityCeiling: input.authorityCeiling,
+      policyEpoch: input.policyEpoch,
+    });
+
+    if (decision.kind === "allow") {
+      return { allowed: true };
+    }
+    if (decision.kind === "ask") {
+      this.onApprovalNeeded?.({
+        workflowRunId: input.workflowRunId,
+        botId: input.botId,
+        stepIndex: input.stepIndex,
+        actionClass: input.actionClass,
+        rule: decision.rule,
+        taint: input.taint,
+        authorityCeiling: input.authorityCeiling,
+      });
+      return {
+        allowed: false,
+        status: "NEEDS_YOU",
+        code: "E_POLICY_ASK",
+        rule: decision.rule,
+      };
+    }
+    return {
+      allowed: false,
+      status: "FAILED",
+      code: "E_POLICY_DENY",
+      rule: decision.rule,
+    };
   }
 
   async startRun(input: {
@@ -456,6 +569,17 @@ export class WorkflowRunner {
     if (!run) {
       throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
     }
+    if (
+      def.workflowId !== run.workflowId ||
+      def.botId !== run.botId ||
+      def.steps.length !== run.stepCount
+    ) {
+      return {
+        run,
+        totalLlmCalls: this.store.getTotalLlmCalls(run.workflowRunId),
+        failureCode: "E_WORKFLOW_DEFINITION_MISMATCH",
+      };
+    }
     if (run.status !== "WAITING_HANDOFF") {
       return {
         run,
@@ -470,6 +594,7 @@ export class WorkflowRunner {
       rawToken: input.rawToken,
       result: input.output,
       nowMs: input.nowMs,
+      onEscalationCard: this.onHandoffExpired,
     });
 
     if (!consumed.ok) {
@@ -518,12 +643,13 @@ export class WorkflowRunner {
 
     const nextIndex = run.currentStepIndex + 1;
     const nextCompleted = run.completedSteps + 1;
-    const finished = nextIndex >= def.steps.length;
+    const finished = nextIndex >= def.steps.length && nextCompleted === def.steps.length;
 
     const updated = this.store.updateRunProgress({
       workflowRunId: run.workflowRunId,
+      expectedStateSeq: run.stateSeq,
       status: finished ? "SUCCEEDED" : "RUNNING",
-      completedSteps: finished ? def.steps.length : nextCompleted,
+      completedSteps: nextCompleted,
       currentStepIndex: nextIndex,
       state,
       taint: run.taint,
@@ -545,28 +671,51 @@ export class WorkflowRunner {
     def: WorkflowDefinition,
     nowMs: number,
   ): Promise<WorkflowExecutionOutcome> {
-    const guards = getWorkflowGuardOverrides(this);
-    let iterations = 0;
-    const maxIterations = def.steps.length * 2;
+    const maxCumulativeTransitions = def.steps.length * 4;
 
-    while (iterations < maxIterations) {
-      iterations += 1;
+    while (true) {
       const run = this.store.getRun(workflowRunId);
       if (!run) {
         throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
       }
-      if (run.currentStepIndex >= def.steps.length) {
-        const done = this.store.updateRunProgress({
+      if (run.stateSeq >= maxCumulativeTransitions) {
+        const failedLoop = this.store.updateRunProgress({
           workflowRunId,
-          status: "SUCCEEDED",
-          completedSteps: def.steps.length,
-          currentStepIndex: def.steps.length,
+          expectedStateSeq: run.stateSeq,
+          status: "FAILED",
+          completedSteps: run.completedSteps,
+          currentStepIndex: run.currentStepIndex,
           state: JSON.parse(run.stateJson) as Record<string, unknown>,
           taint: run.taint,
           authorityCeiling: run.authorityCeiling,
           nowMs,
         });
-        return { run: done, totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId) };
+        return {
+          run: failedLoop,
+          totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId),
+          failureCode: "E_WORKFLOW_MAX_ITERATIONS",
+        };
+      }
+      if (run.currentStepIndex >= def.steps.length) {
+        if (run.completedSteps !== def.steps.length) {
+          const failedIncomplete = this.store.updateRunProgress({
+            workflowRunId,
+            expectedStateSeq: run.stateSeq,
+            status: "FAILED",
+            completedSteps: run.completedSteps,
+            currentStepIndex: run.currentStepIndex,
+            state: JSON.parse(run.stateJson) as Record<string, unknown>,
+            taint: run.taint,
+            authorityCeiling: run.authorityCeiling,
+            nowMs,
+          });
+          return {
+            run: failedIncomplete,
+            totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId),
+            failureCode: "E_WORKFLOW_INCOMPLETE_STEPS",
+          };
+        }
+        return { run, totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId) };
       }
 
       const step = def.steps[run.currentStepIndex];
@@ -579,6 +728,50 @@ export class WorkflowRunner {
       let nextCeiling = run.authorityCeiling;
 
       if (isHandoffStep(step)) {
+        const policyCheck = this.enforcePolicyAndCeiling({
+          botId: run.botId,
+          workflowRunId,
+          stepIndex: run.currentStepIndex,
+          tool: `workflow.handoff.${step.kind}`,
+          actionClass: actionClassForHandoff(step.kind),
+          reversible: step.kind !== "delegate_af",
+          target: step.kind === "delegate_af" ? step.repoId : step.stepName,
+          payload: step,
+          taint: nextTaint,
+          authorityCeiling: nextCeiling,
+          policyEpoch: run.policyEpoch,
+        });
+
+        if (!policyCheck.allowed) {
+          this.store.recordStepExecution({
+            workflowRunId,
+            stepIndex: run.currentStepIndex,
+            kind: step.kind,
+            status: "failed",
+            inputPayload: { stepName: step.stepName },
+            outputPayload: { error: policyCheck.code, rule: policyCheck.rule },
+            llmCalls: 0,
+            startedAt: nowMs,
+            endedAt: nowMs,
+          });
+          const blocked = this.store.updateRunProgress({
+            workflowRunId,
+            expectedStateSeq: run.stateSeq,
+            status: policyCheck.status,
+            completedSteps: run.completedSteps,
+            currentStepIndex: run.currentStepIndex,
+            state,
+            taint: nextTaint,
+            authorityCeiling: nextCeiling,
+            nowMs,
+          });
+          return {
+            run: blocked,
+            totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId),
+            failureCode: policyCheck.code,
+          };
+        }
+
         const pickedInputs: Record<string, unknown> = {};
         for (const key of step.inputStateKeys) {
           if (Object.hasOwn(state, key)) {
@@ -633,6 +826,7 @@ export class WorkflowRunner {
 
         const waiting = this.store.updateRunProgress({
           workflowRunId,
+          expectedStateSeq: run.stateSeq,
           status: "WAITING_HANDOFF",
           completedSteps: run.completedSteps,
           currentStepIndex: run.currentStepIndex,
@@ -656,6 +850,7 @@ export class WorkflowRunner {
 
       let nextStepIndex = run.currentStepIndex + 1;
       let stepOutput: unknown = null;
+      let skippedCount = 0;
 
       try {
         if (step.kind === "check") {
@@ -678,6 +873,7 @@ export class WorkflowRunner {
             });
             const failed = this.store.updateRunProgress({
               workflowRunId,
+              expectedStateSeq: run.stateSeq,
               status: "FAILED",
               completedSteps: run.completedSteps,
               currentStepIndex: run.currentStepIndex,
@@ -695,29 +891,31 @@ export class WorkflowRunner {
         } else if (step.kind === "file") {
           assertSafeScratchRelativePath(step.relPath);
           const actionClass: P45ActionClass = step.mode === "read" ? "read_local" : "write_scoped";
-          const decision = this.policy.decide({
-            botId: def.botId,
-            runId: workflowRunId,
+          const policyCheck = this.enforcePolicyAndCeiling({
+            botId: run.botId,
+            workflowRunId,
+            stepIndex: run.currentStepIndex,
             tool: `workflow.file.${step.mode}`,
             actionClass,
             reversible: true,
             target: step.relPath,
-            payloadSha256: sha256Hex({ relPath: step.relPath, mode: step.mode }),
+            payload: { relPath: step.relPath, mode: step.mode },
             taint: nextTaint,
+            authorityCeiling: nextCeiling,
             policyEpoch: run.policyEpoch,
           });
-          if (decision.kind !== "allow") {
-            throw new Error(`E_POLICY_${decision.kind.toUpperCase()}`);
+          if (!policyCheck.allowed) {
+            throw new Error(policyCheck.code);
           }
           if (step.mode === "read") {
-            const rawContent = await this.files.readFile(def.botId, step.relPath);
+            const rawContent = await this.files.readFile(run.botId, step.relPath);
             const bounded = capValueForHandoff(rawContent, P45_WORKFLOW_LIMITS.handedInputMaxBytes);
             state[step.outputKey] = bounded.capped;
             stepOutput = { bytes: bounded.bytes, truncated: bounded.truncated };
           } else {
             const val = step.contentFromStateKey ? state[step.contentFromStateKey] : "";
             const content = typeof val === "string" ? val : JSON.stringify(val ?? "");
-            await this.files.writeFile(def.botId, step.relPath, content);
+            await this.files.writeFile(run.botId, step.relPath, content);
             state[step.outputKey] = { written: true, bytes: Buffer.byteLength(content, "utf8") };
             stepOutput = state[step.outputKey];
           }
@@ -729,7 +927,6 @@ export class WorkflowRunner {
             sql: step.sql,
             maxRows: step.maxRows,
             maxOutputBytes: step.maxOutputBytes,
-            disableCaps: guards?.disableTabularCaps,
           });
           state[step.outputKey] = queryResult;
           stepOutput = {
@@ -738,30 +935,34 @@ export class WorkflowRunner {
             truncated: queryResult.truncated,
           };
         } else if (step.kind === "connector_read") {
-          const actionClass: P45ActionClass = step.verifiedReadOnly
+          const serverVerifiedReadOnly =
+            this.connectors.isVerifiedReadOnly?.(run.botId, step.connectorId) === true;
+          const actionClass: P45ActionClass = serverVerifiedReadOnly
             ? "read_remote_verified"
             : "read_remote";
-          const decision = this.policy.decide({
-            botId: def.botId,
-            runId: workflowRunId,
+          const policyCheck = this.enforcePolicyAndCeiling({
+            botId: run.botId,
+            workflowRunId,
+            stepIndex: run.currentStepIndex,
             tool: `connector.${step.connectorId}.${step.operation}`,
             actionClass,
             reversible: true,
             target: step.connectorId,
-            payloadSha256: sha256Hex(step.params),
+            payload: step.params,
             taint: nextTaint,
+            authorityCeiling: nextCeiling,
             policyEpoch: run.policyEpoch,
           });
-          if (decision.kind !== "allow") {
-            throw new Error(`E_POLICY_${decision.kind.toUpperCase()}`);
+          if (!policyCheck.allowed) {
+            throw new Error(policyCheck.code);
           }
           const readResult = await this.connectors.read({
-            botId: def.botId,
+            botId: run.botId,
             connectorId: step.connectorId,
             operation: step.operation,
             params: step.params,
           });
-          if (readResult.untrusted) {
+          if (readResult.trustedOrigin !== true) {
             nextTaint = 1;
             nextCeiling = Math.min(nextCeiling, 1);
           }
@@ -778,25 +979,55 @@ export class WorkflowRunner {
         } else if (step.kind === "decide_rule") {
           const matched = evaluatePredicate(state, step.predicate);
           nextStepIndex = matched ? step.thenNextIndex : step.elseNextIndex;
-          stepOutput = { matched, nextStepIndex };
+          for (
+            let skippedIdx = run.currentStepIndex + 1;
+            skippedIdx < nextStepIndex;
+            skippedIdx += 1
+          ) {
+            const skippedStep = def.steps[skippedIdx];
+            if (!skippedStep) {
+              throw new Error("E_WORKFLOW_STEP_OUT_OF_RANGE");
+            }
+            if (skippedStep.kind === "check") {
+              throw new Error("E_WORKFLOW_CANNOT_SKIP_CHECK");
+            }
+            this.store.recordStepExecution({
+              workflowRunId,
+              stepIndex: skippedIdx,
+              kind: skippedStep.kind,
+              status: "skipped",
+              inputPayload: { skippedBy: step.stepName },
+              outputPayload: { skipped: true },
+              llmCalls: 0,
+              startedAt: nowMs,
+              endedAt: nowMs,
+            });
+            skippedCount += 1;
+          }
+          stepOutput = { matched, nextStepIndex, skippedCount };
         } else if (step.kind === "code") {
           assertSafeScratchRelativePath(step.scratchSubdir);
-          const decision = this.policy.decide({
-            botId: def.botId,
-            runId: workflowRunId,
+          if (!this.allowedCodeCommands.has(step.command)) {
+            throw new Error("E_WF_COMMAND_NOT_ALLOWED");
+          }
+          const policyCheck = this.enforcePolicyAndCeiling({
+            botId: run.botId,
+            workflowRunId,
+            stepIndex: run.currentStepIndex,
             tool: `workflow.code.${step.command}`,
             actionClass: "write_scoped",
-            reversible: true,
+            reversible: false,
             target: step.scratchSubdir,
-            payloadSha256: sha256Hex({ command: step.command, args: step.args }),
+            payload: { command: step.command, args: step.args },
             taint: nextTaint,
+            authorityCeiling: nextCeiling,
             policyEpoch: run.policyEpoch,
           });
-          if (decision.kind !== "allow") {
-            throw new Error(`E_POLICY_${decision.kind.toUpperCase()}`);
+          if (!policyCheck.allowed) {
+            throw new Error(policyCheck.code);
           }
           const execResult = await this.codeExec.run({
-            botId: def.botId,
+            botId: run.botId,
             scratchSubdir: step.scratchSubdir,
             command: step.command,
             args: step.args,
@@ -827,6 +1058,7 @@ export class WorkflowRunner {
         });
         const failed = this.store.updateRunProgress({
           workflowRunId,
+          expectedStateSeq: run.stateSeq,
           status: code.startsWith("E_POLICY_ASK") ? "NEEDS_YOU" : "FAILED",
           completedSteps: run.completedSteps,
           currentStepIndex: run.currentStepIndex,
@@ -854,14 +1086,19 @@ export class WorkflowRunner {
         endedAt: nowMs,
       });
 
+      const nextCompleted = run.completedSteps + 1 + skippedCount;
       const reachedEnd = nextStepIndex >= def.steps.length;
-      const nextCompleted = reachedEnd
-        ? def.steps.length
-        : Math.min(def.steps.length, Math.max(run.completedSteps + 1, nextStepIndex));
+      const nextStatus =
+        reachedEnd && nextCompleted === def.steps.length
+          ? "SUCCEEDED"
+          : reachedEnd
+            ? "FAILED"
+            : "RUNNING";
 
       const progressed = this.store.updateRunProgress({
         workflowRunId,
-        status: reachedEnd ? "SUCCEEDED" : "RUNNING",
+        expectedStateSeq: run.stateSeq,
+        status: nextStatus,
         completedSteps: nextCompleted,
         currentStepIndex: nextStepIndex,
         state,
@@ -874,28 +1111,9 @@ export class WorkflowRunner {
         return {
           run: progressed,
           totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId),
+          ...(nextStatus === "FAILED" ? { failureCode: "E_WORKFLOW_INCOMPLETE_STEPS" } : {}),
         };
       }
     }
-
-    const stalled = this.store.getRun(workflowRunId);
-    if (!stalled) {
-      throw new Error("E_WORKFLOW_RUN_NOT_FOUND");
-    }
-    const failedLoop = this.store.updateRunProgress({
-      workflowRunId,
-      status: "FAILED",
-      completedSteps: stalled.completedSteps,
-      currentStepIndex: stalled.currentStepIndex,
-      state: JSON.parse(stalled.stateJson) as Record<string, unknown>,
-      taint: stalled.taint,
-      authorityCeiling: stalled.authorityCeiling,
-      nowMs,
-    });
-    return {
-      run: failedLoop,
-      totalLlmCalls: this.store.getTotalLlmCalls(workflowRunId),
-      failureCode: "E_WORKFLOW_MAX_ITERATIONS",
-    };
   }
 }
