@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FactoryLimits, type Project, Settings } from "@codeden/contracts";
@@ -121,27 +121,29 @@ describe("non-blocking config reloads", () => {
     }
   });
 
-  it("reads .codeden/project.json asynchronously with mtime/size invalidation", async () => {
+  it("reads .codeden/project.json asynchronously without returning stale values on same-length same-mtime edits", async () => {
     const repo = join(dir, "proj");
     mkdirSync(join(repo, ".codeden"), { recursive: true });
     const cfgFile = join(repo, ".codeden", "project.json");
 
     expect(await readProjectConfigAsync(repo)).toBeNull();
 
-    writeFileSync(cfgFile, JSON.stringify({ defaultProvider: "codex", checks: ["pnpm test"] }));
+    const firstContent = JSON.stringify({ defaultProvider: "codex", checks: ["pnpm test"] });
+    const secondContent = JSON.stringify({ defaultProvider: "codex", checks: ["pnpm lint"] });
+    expect(secondContent.length).toBe(firstContent.length);
+
+    writeFileSync(cfgFile, firstContent);
+    const pinnedMtime = statSync(cfgFile).mtime;
     const [a, b] = await Promise.all([readProjectConfigAsync(repo), readProjectConfigAsync(repo)]);
     expect(a).toEqual({ defaultProvider: "codex", checks: ["pnpm test"], setup: [] });
     expect(b).toEqual(a);
 
-    writeFileSync(cfgFile, JSON.stringify({ defaultProvider: "claude", checks: ["pnpm lint"] }));
-    const future = new Date(Date.now() + 5_000);
-    utimesSync(cfgFile, future, future);
+    writeFileSync(cfgFile, secondContent);
+    utimesSync(cfgFile, pinnedMtime, pinnedMtime);
     const updated = await readProjectConfigAsync(repo);
-    expect(updated).toEqual({ defaultProvider: "claude", checks: ["pnpm lint"], setup: [] });
+    expect(updated).toEqual({ defaultProvider: "codex", checks: ["pnpm lint"], setup: [] });
 
     writeFileSync(cfgFile, "{ broken json");
-    const later = new Date(Date.now() + 10_000);
-    utimesSync(cfgFile, later, later);
     expect(await readProjectConfigAsync(repo)).toBeNull();
 
     rmSync(cfgFile);

@@ -8,6 +8,7 @@ import { ProcessSupervisor } from "../src/process/supervisor";
 import {
   pendingPrunesFile,
   readPendingPrunes,
+  recordPendingPrune,
   retryPendingPrunes,
 } from "../src/workspace/pending-prunes";
 import { pruneWorktrees, removeWorkspace } from "../src/workspace/removal";
@@ -117,6 +118,64 @@ describe("worktree metadata prune durability (#41386)", () => {
     );
     expect(await readPendingPrunes(first.home)).toEqual([]);
     expect(sh(first.repo, "worktree", "list", "--porcelain")).not.toContain("sess");
+  });
+
+  it("serializes concurrent recordPendingPrune calls without losing entries", async () => {
+    const home = tempDir("codeden-prune-concurrent-home-");
+    dirs.push(home);
+    homes.push(home);
+    const repos = Array.from({ length: 10 }, (_, idx) => {
+      const repo = makeRepo({ "README.md": `repo-${idx}\n` });
+      dirs.push(repo);
+      return resolve(repo);
+    });
+
+    await Promise.all(repos.map((repo) => recordPendingPrune(home, repo)));
+    const stored = await readPendingPrunes(home);
+    expect(stored.sort()).toEqual([...repos].sort());
+  });
+
+  it("preserves concurrent recordPendingPrune additions made while retryPendingPrunes is running", async () => {
+    const home = tempDir("codeden-prune-race-home-");
+    dirs.push(home);
+    homes.push(home);
+    const repoA = resolve(makeRepo({ "a.txt": "a\n" }));
+    const repoB = resolve(makeRepo({ "b.txt": "b\n" }));
+    const repoC = resolve(makeRepo({ "c.txt": "c\n" }));
+    dirs.push(repoA, repoB, repoC);
+
+    await recordPendingPrune(home, repoA);
+    await recordPendingPrune(home, repoB);
+
+    let enteredPruneA!: () => void;
+    const pruneAEntered = new Promise<void>((resolveReady) => {
+      enteredPruneA = resolveReady;
+    });
+    let releasePruneA!: () => void;
+    const pruneARelease = new Promise<void>((resolveDone) => {
+      releasePruneA = resolveDone;
+    });
+
+    const retryPromise = retryPendingPrunes(home, {
+      runPrune: async (repo) => {
+        if (repo === repoA) {
+          enteredPruneA();
+          await pruneARelease;
+          return;
+        }
+        return;
+      },
+    });
+
+    await pruneAEntered;
+    await recordPendingPrune(home, repoC);
+    await recordPendingPrune(home, repoA);
+    releasePruneA();
+
+    const result = await retryPromise;
+    expect(result.pruned.sort()).toEqual([repoA, repoB].sort());
+    expect(result.remaining.sort()).toEqual([repoA, repoC].sort());
+    expect((await readPendingPrunes(home)).sort()).toEqual([repoA, repoC].sort());
   });
 });
 

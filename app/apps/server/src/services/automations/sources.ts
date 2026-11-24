@@ -51,7 +51,82 @@ const FILE_SOURCES = ["global_file", "project_file"] as const;
 /** Repo-relative folder of project automation files. */
 export const PROJECT_AUTOMATIONS_DIR = join(".codeden", "automations");
 
-/** The definition fields that, when changed in a file, update the stored automation. */
+function toFileAutomation(
+  parsed: ParsedAutomationFile,
+  base: Pick<Automation, "id" | "source" | "target">,
+  now: string,
+): Automation {
+  return {
+    ...base,
+    name: parsed.frontmatter.name,
+    description: parsed.frontmatter.description ?? null,
+    enabled: false,
+    templateId: parsed.id,
+    trigger: parsed.frontmatter.trigger,
+    action: parsed.action,
+    guards: parsed.guards,
+    workKey: parsed.workKey,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function collectLoadedSources(
+  globalDir: string,
+  global: {
+    files: { path: string; parsed: ParsedAutomationFile }[];
+    errors: AutomationFileError[];
+  },
+  projectResults: Array<{
+    project: Project;
+    dir: string;
+    result: {
+      files: { path: string; parsed: ParsedAutomationFile }[];
+      errors: AutomationFileError[];
+    };
+  }>,
+  now: string,
+): {
+  errors: AutomationFileError[];
+  found: Automation[];
+  paths: Map<string, string>;
+  globalTemplates: AutomationTemplate[];
+  dirs: string[];
+} {
+  const errors: AutomationFileError[] = [...global.errors];
+  const found: Automation[] = [];
+  const paths = new Map<string, string>();
+  const add = (
+    file: { path: string; parsed: ParsedAutomationFile },
+    base: Pick<Automation, "id" | "source" | "target">,
+  ) => {
+    found.push(toFileAutomation(file.parsed, base, now));
+    paths.set(base.id, file.path);
+  };
+
+  const globalTemplates = global.files.map((f) => toTemplate(f, "global_file"));
+  for (const file of global.files) {
+    add(file, {
+      id: `global:${file.parsed.id}`,
+      source: "global_file",
+      target: { type: "all_projects" },
+    });
+  }
+  const dirs = [globalDir];
+  for (const { project, dir, result } of projectResults) {
+    dirs.push(dir);
+    errors.push(...result.errors);
+    for (const file of result.files) {
+      add(file, {
+        id: `project:${project.id}:${file.parsed.id}`,
+        source: "project_file",
+        target: { type: "project", projectId: project.id },
+      });
+    }
+  }
+  return { errors, found, paths, globalTemplates, dirs };
+}
+
 function definitionKey(a: Automation): string {
   return JSON.stringify([
     a.name,
@@ -181,53 +256,10 @@ export class AutomationSources {
     ]);
     if (this.stopped) return false;
 
-    const errors: AutomationFileError[] = [...global.errors];
-    const found: Automation[] = [];
-    const paths = new Map<string, string>();
-    const add = (
-      file: { path: string; parsed: ParsedAutomationFile },
-      base: Pick<Automation, "id" | "source" | "target">,
-    ) => {
-      const { parsed } = file;
-      found.push({
-        ...base,
-        name: parsed.frontmatter.name,
-        description: parsed.frontmatter.description ?? null,
-        enabled: false,
-        templateId: parsed.id,
-        trigger: parsed.frontmatter.trigger,
-        action: parsed.action,
-        guards: parsed.guards,
-        workKey: parsed.workKey,
-        createdAt: now,
-        updatedAt: now,
-      });
-      paths.set(base.id, file.path);
-    };
-
-    this.globalTemplates = global.files.map((f) => toTemplate(f, "global_file"));
-    for (const file of global.files) {
-      add(file, {
-        id: `global:${file.parsed.id}`,
-        source: "global_file",
-        target: { type: "all_projects" },
-      });
-    }
-    const dirs = [this.deps.globalDir];
-    for (const { project, dir, result } of projectResults) {
-      dirs.push(dir);
-      errors.push(...result.errors);
-      for (const file of result.files) {
-        add(file, {
-          id: `project:${project.id}:${file.parsed.id}`,
-          source: "project_file",
-          target: { type: "project", projectId: project.id },
-        });
-      }
-    }
+    const collected = collectLoadedSources(this.deps.globalDir, global, projectResults, now);
     const existingDirs = (
       await Promise.all(
-        dirs.map(async (dir) => {
+        collected.dirs.map(async (dir) => {
           try {
             await access(dir);
             return dir;
@@ -239,70 +271,31 @@ export class AutomationSources {
     ).filter((dir): dir is string => dir !== null);
     if (this.stopped) return false;
 
-    this.errors = errors;
+    this.globalTemplates = collected.globalTemplates;
+    this.errors = collected.errors;
     this.paths.clear();
-    for (const [k, v] of paths) this.paths.set(k, v);
+    for (const [k, v] of collected.paths) this.paths.set(k, v);
     this.updateWatchers(new Set(existingDirs));
-    return this.sync(found, now);
+    return this.sync(collected.found, now);
   }
 
-  /** Re-read every folder and sync the projection. Returns true when anything changed. */
   reload(): boolean {
     const now = new Date().toISOString();
-    const errors: AutomationFileError[] = [];
-    const found: Automation[] = [];
-    const paths = new Map<string, string>();
-    const add = (
-      file: { path: string; parsed: ParsedAutomationFile },
-      base: Pick<Automation, "id" | "source" | "target">,
-    ) => {
-      const { parsed } = file;
-      found.push({
-        ...base,
-        name: parsed.frontmatter.name,
-        description: parsed.frontmatter.description ?? null,
-        enabled: false,
-        templateId: parsed.id,
-        trigger: parsed.frontmatter.trigger,
-        action: parsed.action,
-        guards: parsed.guards,
-        workKey: parsed.workKey,
-        createdAt: now,
-        updatedAt: now,
-      });
-      paths.set(base.id, file.path);
-    };
-
     const global = readAutomationDir(this.deps.globalDir);
-    errors.push(...global.errors);
-    this.globalTemplates = global.files.map((f) => toTemplate(f, "global_file"));
-    for (const file of global.files) {
-      add(file, {
-        id: `global:${file.parsed.id}`,
-        source: "global_file",
-        target: { type: "all_projects" },
+    const projectResults = this.deps.projects
+      .list()
+      .filter((project) => !project.archivedAt)
+      .map((project) => {
+        const dir = join(project.path, PROJECT_AUTOMATIONS_DIR);
+        return { project, dir, result: readAutomationDir(dir) };
       });
-    }
-    const dirs = [this.deps.globalDir];
-    for (const project of this.deps.projects.list()) {
-      if (project.archivedAt) continue;
-      const dir = join(project.path, PROJECT_AUTOMATIONS_DIR);
-      dirs.push(dir);
-      const local = readAutomationDir(dir);
-      errors.push(...local.errors);
-      for (const file of local.files) {
-        add(file, {
-          id: `project:${project.id}:${file.parsed.id}`,
-          source: "project_file",
-          target: { type: "project", projectId: project.id },
-        });
-      }
-    }
-    this.errors = errors;
+    const collected = collectLoadedSources(this.deps.globalDir, global, projectResults, now);
+    this.globalTemplates = collected.globalTemplates;
+    this.errors = collected.errors;
     this.paths.clear();
-    for (const [k, v] of paths) this.paths.set(k, v);
-    this.watchDirs(dirs);
-    return this.sync(found, now);
+    for (const [k, v] of collected.paths) this.paths.set(k, v);
+    this.watchDirs(collected.dirs);
+    return this.sync(collected.found, now);
   }
 
   /**
