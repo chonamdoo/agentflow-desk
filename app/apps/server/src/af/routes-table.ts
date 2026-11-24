@@ -165,7 +165,7 @@ function buildStartS2Args(input: StartInput | PmStartInput): string[] {
   return args;
 }
 
-function isValidArgv(argv: unknown): argv is readonly string[] {
+export function isValidArgv(argv: unknown): argv is readonly string[] {
   return (
     Array.isArray(argv) &&
     argv.length > 0 &&
