@@ -99,11 +99,12 @@ describe("P0-A2 secret-ingress-guard", () => {
     expect(overlap.redactedText).not.toContain("bbbb");
 
     const truncatedPem =
-      "-----BEGIN PRIVATE KEY-----\nMIIEpSECRETBODYxyz1234567890\nSECONDLINE9876543210ABCDEF\n\nregular note";
+      "-----BEGIN PRIVATE KEY----- \t\nMIIEpSECRETBODYxyz1234567890\nSECONDLINE9876543210ABCDEF\nZw==\n\nregular note";
     const pemRes = scanIngressForSecrets({ text: truncatedPem });
     expect(pemRes.allowed).toBe(false);
     expect(pemRes.redactedText).not.toContain("MIIEpSECRETBODY");
     expect(pemRes.redactedText).not.toContain("SECONDLINE");
+    expect(pemRes.redactedText).not.toContain("Zw==");
     expect(pemRes.redactedText).toContain("regular note");
 
     const truncatedPgp =
@@ -113,11 +114,11 @@ describe("P0-A2 secret-ingress-guard", () => {
     expect(pgpRes.redactedText).not.toContain("lQOYBGTruncatedSecretBody");
     expect(pgpRes.redactedText).toContain("safe tail");
 
-    const singleLinePem =
-      "-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890 ABCD12345678901234== safe";
+    const longInlineChunk = `${"A".repeat(5_200)}MARKER==`;
+    const singleLinePem = `-----BEGIN PRIVATE KEY----- ${longInlineChunk} ABCD12345678901234== safe`;
     const singleLineRes = scanIngressForSecrets({ text: singleLinePem });
     expect(singleLineRes.allowed).toBe(false);
-    expect(singleLineRes.redactedText).not.toContain("MIIEpINLINEBODY");
+    expect(singleLineRes.redactedText).not.toContain("MARKER");
     expect(singleLineRes.redactedText).toContain("safe");
   });
 
@@ -131,6 +132,7 @@ describe("P0-A2 secret-ingress-guard", () => {
       `${ghp.slice(0, 8)}\u{E0041}${ghp.slice(8)}`,
       `${ghp.slice(0, 8)}\u3164${ghp.slice(8)}`,
       `${ghp.slice(0, 8)}\u034F${ghp.slice(8)}`,
+      `${ghp.slice(0, 8)}\u2800${ghp.slice(8)}`,
     ];
 
     for (const variant of obfuscatedVariants) {
@@ -401,5 +403,17 @@ describe("P1-A7 diff-walkthrough", () => {
     });
     expect(fwd.graphDigest).toBe(rev.graphDigest);
     expect(JSON.stringify(fwd)).toBe(JSON.stringify(rev));
+
+    const massiveImports = buildDiffWalkthrough({
+      numstat: "200000\t0\tcrates/big/src/lib.rs\n200000\t0\tscripts/big.py",
+      fileContents: {
+        "crates/big/src/lib.rs": "use serde::Serialize;\n".repeat(200_000),
+        "scripts/big.py": "import json\n".repeat(200_000),
+      },
+    });
+    expect(massiveImports.edges).toEqual([
+      { from: "crates/big/src/lib.rs", to: "serde", specifier: "serde", kind: "external" },
+      { from: "scripts/big.py", to: "json", specifier: "json", kind: "external" },
+    ]);
   });
 });

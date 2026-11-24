@@ -126,7 +126,7 @@ const PEM_END_RE = /-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
 const PEM_ARMOR_HEADER_RE =
   /^[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*[ \t]*$/;
 const PEM_BASE64_LINE_RE = /^[ \t]*(?:[A-Za-z0-9+/=]{8,}|=[A-Za-z0-9+/]{4})[ \t]*$/;
-const PEM_INLINE_TOKEN_RE = /^[ \t]+([A-Za-z0-9+/=]{16,})/;
+const PEM_SHORT_PADDED_TAIL_RE = /^[ \t]*[A-Za-z0-9+/]{1,7}={1,2}[ \t]*$/;
 const INVISIBLE_PROPERTY_RE = /^(?:\p{Cf}|\p{Mn})$/u;
 
 function isInvisibleCodePoint(cp: number, unit: string): boolean {
@@ -137,6 +137,7 @@ function isInvisibleCodePoint(cp: number, unit: string): boolean {
     cp === 0x17b4 ||
     cp === 0x17b5 ||
     cp === 0x180e ||
+    cp === 0x2800 ||
     cp === 0x3164 ||
     cp === 0xffa0 ||
     (cp >= 0xe0000 && cp <= 0xe01ef)
@@ -273,16 +274,52 @@ function buildNormalizedView(value: string): NormalizedView {
   };
 }
 
+function isBase64CharCode(c: number): boolean {
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 43 ||
+    c === 47 ||
+    c === 61
+  );
+}
+
 function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit: number): number {
   let cursor = startAfterHeader;
-  if (cursor < limit && value[cursor] !== "\r" && value[cursor] !== "\n") {
-    while (cursor < limit) {
-      const m = PEM_INLINE_TOKEN_RE.exec(value.slice(cursor, Math.min(limit, cursor + 4096)));
-      if (!m) break;
-      cursor += m[0].length;
-    }
-    return cursor;
+  let wsEnd = cursor;
+  while (wsEnd < limit && (value[wsEnd] === " " || value[wsEnd] === "\t")) {
+    wsEnd += 1;
   }
+  if (wsEnd < limit && value[wsEnd] !== "\r" && value[wsEnd] !== "\n") {
+    let inlineCursor = cursor;
+    while (inlineCursor < limit) {
+      let sep = inlineCursor;
+      while (sep < limit && (value[sep] === " " || value[sep] === "\t")) {
+        sep += 1;
+      }
+      if (sep === inlineCursor || sep >= limit) break;
+      let tokEnd = sep;
+      while (tokEnd < limit && isBase64CharCode(value.charCodeAt(tokEnd))) {
+        tokEnd += 1;
+      }
+      const tokLen = tokEnd - sep;
+      const hasPadding = tokEnd > sep && value[tokEnd - 1] === "=";
+      if (tokLen < 16 && !(inlineCursor > cursor && hasPadding && tokLen >= 2)) break;
+      if (
+        tokEnd < limit &&
+        value[tokEnd] !== " " &&
+        value[tokEnd] !== "\t" &&
+        value[tokEnd] !== "\r" &&
+        value[tokEnd] !== "\n"
+      ) {
+        break;
+      }
+      inlineCursor = tokEnd;
+    }
+    return inlineCursor;
+  }
+  cursor = wsEnd;
   if (cursor < limit && value[cursor] === "\r") cursor += 1;
   if (cursor < limit && value[cursor] === "\n") cursor += 1;
 
@@ -306,7 +343,10 @@ function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit:
       cursor = lineEnd < limit ? lineEnd + 1 : limit;
       continue;
     }
-    if (PEM_BASE64_LINE_RE.test(lineContent)) {
+    if (
+      PEM_BASE64_LINE_RE.test(lineContent) ||
+      (seenBody && PEM_SHORT_PADDED_TAIL_RE.test(lineContent))
+    ) {
       seenBody = true;
       cursor = lineEnd < limit ? lineEnd + 1 : limit;
       continue;

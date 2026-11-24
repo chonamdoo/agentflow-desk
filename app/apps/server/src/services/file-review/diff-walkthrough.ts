@@ -871,9 +871,13 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
         rawEdges.push({ from: entry.path, to: r.to, specifier: spec, kind: r.kind });
       }
     } else if (ext === ".rs") {
-      rawEdges.push(...extractRustEdges(entry.path, content, changedSet, knownSet));
+      for (const edge of extractRustEdges(entry.path, content, changedSet, knownSet)) {
+        rawEdges.push(edge);
+      }
     } else if (ext === ".py") {
-      rawEdges.push(...extractPythonEdges(entry.path, content, changedSet, knownSet));
+      for (const edge of extractPythonEdges(entry.path, content, changedSet, knownSet)) {
+        rawEdges.push(edge);
+      }
     }
   }
 
