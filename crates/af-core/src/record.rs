@@ -1020,6 +1020,8 @@ pub enum FindingsUnbound {
     TooLarge,
     NotUtf8,
     SecretShaped,
+    UnresolvedPlaceholder,
+    SpecMissing,
 }
 
 impl FindingsUnbound {
@@ -1031,6 +1033,8 @@ impl FindingsUnbound {
             FindingsUnbound::TooLarge => "too_large",
             FindingsUnbound::NotUtf8 => "not_utf8",
             FindingsUnbound::SecretShaped => "secret_shaped",
+            FindingsUnbound::UnresolvedPlaceholder => "unresolved_placeholder",
+            FindingsUnbound::SpecMissing => "spec_missing",
         }
     }
 }
@@ -1521,6 +1525,16 @@ pub struct BundlePinned {
     /// index (value `index`); absent nodes are `inline`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub skills_form: Map<String>,
+    /// Skills skipped per node by manifest `skip_when` guards at `start`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub skills_skipped: Map<Vec<SkippedSkill>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedSkill {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1623,6 +1637,12 @@ pub struct SkillPin {
     /// Companion files left out (`{path, reason}`, `W-SKILL-FILES`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedFile>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub required_read: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1772,6 +1792,9 @@ pub struct RenderEmitted {
     pub worker_notes: Option<WorkerNotes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_config_sha256: Option<String>,
+    /// Skills skipped on this node by `skip_when` applicability guards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_skills: Vec<SkippedSkill>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]

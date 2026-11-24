@@ -363,6 +363,29 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_doc_stage1_asset_is_the_builtin_graph_and_validates() {
+        let bytes =
+            af_install::asset_bytes("compositions/opt-in/doc-stage1/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("doc-stage1", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("doc-stage1", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        assert_eq!(loaded.prompts.len(), 1);
+        assert_eq!(loaded.prompts[0].0, "prompts/work.md");
+        assert!(crate::start::opt_in("doc-stage1", 1));
+        assert!(!crate::start::kit_compositions().contains_key("doc-stage1"));
+        assert!(
+            !loaded
+                .expanded
+                .graph
+                .nodes
+                .iter()
+                .any(|n| n.kind == graph::Kind::TestFirst),
+            "doc-stage1 must not coerce test_first"
+        );
+    }
+
+    #[test]
     fn reserved_judge_rules_prompt_ref_is_rejected() {
         let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
         let limits = af_decl::policy::kit_defaults();

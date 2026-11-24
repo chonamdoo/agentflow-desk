@@ -1,0 +1,15 @@
+# Backend service engineering playbook (Hexagonal/DDD + API contract + security audit)
+schema: 1
+architecture: hexagonal
+skills:
+  - {name: code-generation-discipline, source: kit, lock: true}
+  - {name: ddd-architecture, source: kit}
+  - {name: code-review, source: kit}
+  - {name: solid-architecture-review, source: kit}
+  - {name: security-audit, source: kit}
+attach:
+  core-stage1@1:
+    work: [code-generation-discipline, ddd-architecture]
+    review:correctness: [code-review]
+    review:architecture: [solid-architecture-review, ddd-architecture]
+    review:io-safety: [security-audit]

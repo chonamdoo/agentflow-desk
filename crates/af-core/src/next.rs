@@ -778,8 +778,10 @@ impl State {
             Step::Need(..) if node.kind == Kind::Plan && pending => withheld(),
             // §35 5 (review M3): the same for an open blocking decision.
             Step::Need(..) if node.kind == Kind::Plan && deciding => undecided(),
-            Step::Wait(WaitOn::HandoffPending) if pending => withheld(),
-            Step::Wait(WaitOn::HandoffPending) if deciding => undecided(),
+            Step::Wait(WaitOn::HandoffPending | WaitOn::SkillReadPending) if pending => withheld(),
+            Step::Wait(WaitOn::HandoffPending | WaitOn::SkillReadPending) if deciding => {
+                undecided()
+            }
             Step::Need(..) | Step::Wait(_) if fan_pending => withheld(),
             // Waiting for running workers or for the confirmation itself is
             // the pending wait (F9: never an abort-only cap while it lasts).
@@ -1789,6 +1791,9 @@ impl State {
                     return Step::Wait(WaitOn::HandoffPending);
                 }
             }
+            if !self.missing_required_skill_reads(inv).is_empty() {
+                return Step::Wait(WaitOn::SkillReadPending);
+            }
             return Step::Emit {
                 key: "exited",
                 facts: vec![tree_seq],
@@ -1797,6 +1802,65 @@ impl State {
             };
         }
         self.render_step(policy, inv, Some((latest.task.clone(), latest.attempt)))
+    }
+
+    /// Required `index`-mode skill files (`SKILL.md` and manifest `inject[]`)
+    /// that lack a matching full `skill.read` record for `inv`. Inline nodes
+    /// are auto-satisfied and return an empty list.
+    pub fn missing_required_skill_reads(&self, inv: &Invocation) -> Vec<(String, String)> {
+        let Some(bundle) = self.records.iter().find_map(|r| match &r.payload {
+            Payload::BundlePinned(b) => Some(b),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        if bundle.skills_form.get(&inv.path).map(String::as_str) != Some("index") {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        for (name, sha, _, _) in bundle
+            .skills_placements
+            .get(&inv.path)
+            .into_iter()
+            .flatten()
+        {
+            let Some(pin) = bundle.skills.get(name) else {
+                continue;
+            };
+            if !(pin.required_read || pin.locked) {
+                continue;
+            }
+            let files = core::iter::once(("SKILL.md", sha.as_str())).chain(
+                pin.inject
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.sha256.as_str())),
+            );
+            for (rel, want_sha) in files {
+                let satisfied = self.records.iter().any(|r| {
+                    matches!(
+                        &r.payload,
+                        Payload::SkillRead(sr)
+                            if sr.invocation == inv.id
+                                && sr.skill == *name
+                                && sr.file == rel
+                                && sr.sha256 == want_sha
+                                && sr.coverage == crate::record::ReadCoverage::Full
+                    )
+                });
+                if !satisfied {
+                    missing.push((name.clone(), rel.to_owned()));
+                }
+            }
+        }
+        missing
+    }
+
+    /// Missing required skill reads for the currently active invocation (if any).
+    pub fn missing_required_skill_reads_current(&self) -> Vec<(String, String)> {
+        let Some(inv) = self.active() else {
+            return Vec::new();
+        };
+        self.missing_required_skill_reads(inv)
     }
 
     /// The latest `evidence.tree`, if it is clean and names its own target:
@@ -5032,6 +5096,177 @@ mod tests {
         let (again, r2) = drive(r.clone());
         assert_eq!(again.decision, step.decision);
         assert_eq!(r2.len(), r.len());
+    }
+
+    #[test]
+    fn required_read_blocks_index_mode_until_full_skill_read_and_passes_inline() {
+        let skill_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let wrong_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let task_rec = |kind: &str, payload: Value| {
+            let mut r = rec(kind, payload);
+            r.insert("task".into(), json!("t1"));
+            r.insert("attempt".into(), json!(1));
+            r
+        };
+        let build_ledger = |index_mode: bool,
+                            required_read: bool,
+                            skill_reads: Vec<Map<String, Value>>| {
+            let digest = graph::expand(&graph::core_stage1()).digest();
+            let mut bundle_payload = json!({
+                "graph": {"id": "core-stage1", "version": 1, "digest_source": "d", "digest_expanded": digest,
+                          "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
+                          "loader_format": "1", "source": null, "eval_status": "candidate", "selected_by": "explicit"},
+                "team": null,
+                "skills": {
+                    "guard-skill": {
+                        "sha256": skill_sha, "tier": "kit", "bytes": 5000, "inject": [],
+                        "available": [], "source": {"kind": "kit"}, "eval_status": "candidate",
+                        "shadows": [], "host_delivery": "offered",
+                        "attached_to": [{"path": "work", "cause": "attached:team"}],
+                        "locked": false, "shadowable": false, "required_read": required_read
+                    }
+                },
+                "skills_placements": {
+                    "work": [["guard-skill", skill_sha, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", null]]
+                },
+                "skills_skipped": {
+                    "work": [{"name": "clean-architecture-core", "reason": "architecture:compiler"}]
+                },
+                "profile": {"stacks": [], "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                            "detect_rules_digest": "d", "stacks_declaration_digest": "d", "effective_digest": "d"}
+            });
+            if index_mode {
+                bundle_payload["skills_form"] = json!({"work": "index"});
+            }
+            let created = rec(
+                "run.created",
+                json!({
+                    "kit_version": "x", "render_format": "r", "pricing_digest": "d", "prompt_protocol_digest": "d",
+                    "providers": [], "host_compat": {"host": "claude", "registered": true, "roles": []},
+                    "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
+                    "security_digest": "S"
+                }),
+            );
+            let limits = rec(
+                "policy.pinned",
+                json!({
+                    "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3, "max_plan_submissions": 5,
+                    "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+                    "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 1},
+                    "changed_paths_max": 10
+                }),
+            );
+            let mut list = vec![
+                limits,
+                rec("bundle.pinned", bundle_payload),
+                observed(1, "h1", "R1", "S", None),
+                rec(
+                    "node.entered",
+                    json!({"invocation": "work#1", "path": "work", "kind": "agent_step", "scope": "task", "cause": "start", "inputs": {}}),
+                ),
+                task_rec(
+                    "attempt.reserved",
+                    json!({"task": "t1", "attempt": 1, "nonce": "n", "cause": "initial"}),
+                ),
+                task_rec(
+                    "evidence.tree",
+                    json!({"sha": "c1", "clean": true, "diff": {"base_oid": "a", "target_oid": "c1"},
+                           "changed_paths": ["src/lib.rs"], "changed_paths_digest": "d",
+                           "changed_paths_truncated": false, "tree_hash": "c1"}),
+                ),
+            ];
+            list.extend(skill_reads);
+            let mut bytes = seal_genesis(RUN, created).unwrap();
+            for r in list {
+                let line = seal_next(&bytes, RUN, r).unwrap();
+                bytes.extend_from_slice(&line);
+            }
+            let parsed = read(&bytes, RUN);
+            let state = fold(&parsed.ledger.records);
+            (bytes, state)
+        };
+
+        // 1. Index mode + required_read + NO skill.read -> fail-closed Wait(SkillReadPending).
+        let (bytes_unread, state_unread) = build_ledger(true, true, Vec::new());
+        assert_eq!(
+            next(&bytes_unread, RUN),
+            Decision::Wait {
+                on: WaitOn::SkillReadPending
+            }
+        );
+        assert_eq!(
+            state_unread.missing_required_skill_reads_current(),
+            vec![("guard-skill".to_owned(), "SKILL.md".to_owned())]
+        );
+
+        // 2. Partial read or wrong sha256 still fails closed on SkillReadPending.
+        let (bytes_partial, _) = build_ledger(
+            true,
+            true,
+            vec![rec(
+                "skill.read",
+                json!({"invocation": "work#1", "attempt": 1, "skill": "guard-skill",
+                       "file": "SKILL.md", "sha256": skill_sha, "offset": 1, "limit": 10,
+                       "coverage": "partial", "line": 0}),
+            )],
+        );
+        assert_eq!(
+            next(&bytes_partial, RUN),
+            Decision::Wait {
+                on: WaitOn::SkillReadPending
+            }
+        );
+
+        let (bytes_wrong_sha, _) = build_ledger(
+            true,
+            true,
+            vec![rec(
+                "skill.read",
+                json!({"invocation": "work#1", "attempt": 1, "skill": "guard-skill",
+                       "file": "SKILL.md", "sha256": wrong_sha, "offset": null, "limit": null,
+                       "coverage": "full", "line": 0}),
+            )],
+        );
+        assert_eq!(
+            next(&bytes_wrong_sha, RUN),
+            Decision::Wait {
+                on: WaitOn::SkillReadPending
+            }
+        );
+
+        // 3. Full read matching pinned sha256 unlocks transition to verify.
+        let (bytes_full, state_full) = build_ledger(
+            true,
+            true,
+            vec![rec(
+                "skill.read",
+                json!({"invocation": "work#1", "attempt": 1, "skill": "guard-skill",
+                       "file": "SKILL.md", "sha256": skill_sha, "offset": null, "limit": null,
+                       "coverage": "full", "line": 0}),
+            )],
+        );
+        assert!(
+            matches!(next(&bytes_full, RUN), Decision::Advance { .. }),
+            "expected Advance, got {:?}",
+            next(&bytes_full, RUN)
+        );
+        assert!(state_full.missing_required_skill_reads_current().is_empty());
+
+        // 4. Inline mode auto-satisfies required_read without any skill.read.
+        let (bytes_inline, _) = build_ledger(false, true, Vec::new());
+        assert!(
+            matches!(next(&bytes_inline, RUN), Decision::Advance { .. }),
+            "expected Advance, got {:?}",
+            next(&bytes_inline, RUN)
+        );
+
+        // 5. Kill-switch mutation proof: disabling required_read on index-mode stops blocking.
+        let (bytes_unrequired, _) = build_ledger(true, false, Vec::new());
+        assert!(
+            matches!(next(&bytes_unrequired, RUN), Decision::Advance { .. }),
+            "expected Advance, got {:?}",
+            next(&bytes_unrequired, RUN)
+        );
     }
 }
 

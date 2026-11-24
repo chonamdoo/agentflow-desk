@@ -108,6 +108,7 @@ pub enum Verb {
     /// Team sources, sync/update, search, completion, the picker (§32.x
     /// `feat/1b-skill-sources`).
     Source(crate::skill_source::Verb),
+    Preset(crate::playbook::PresetVerb),
     Help,
 }
 
@@ -351,6 +352,7 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
             }
             Ok(Verb::Check { composition })
         }
+        "preset" => Ok(Verb::Preset(crate::playbook::parse_preset(rest)?)),
         other => Err(format!("unknown verb {other:?}")),
     }
 }
@@ -806,7 +808,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                         // a symlinked parent (out of the checkout or into a host
                         // skill root) is refused (PR 16 review).
                         match crate::skillset::injected(&h.leader, subject, path) {
-                            Ok((bytes, _, _)) => {
+                            Ok((bytes, _, _, _, _)) => {
                                 if let Some(node) = node.as_deref()
                                     && let Some(cause) = effective(&before, node, subject)
                                 {
@@ -1534,6 +1536,17 @@ pub fn run(args: &[String]) -> Outcome {
         ),
         Verb::Apply(v) => crate::skill_apply::run(v),
         Verb::Source(v) => crate::skill_source::run(v),
+        Verb::Preset(v) => crate::playbook::run_preset(match v {
+            crate::playbook::PresetVerb::List { json } => {
+                crate::playbook::PresetVerb::List { json: *json }
+            }
+            crate::playbook::PresetVerb::Show { name, dry_run } => {
+                crate::playbook::PresetVerb::Show {
+                    name: name.clone(),
+                    dry_run: *dry_run,
+                }
+            }
+        }),
         Verb::Show { name } => show(name),
         Verb::Check { composition } => check(composition.as_deref()),
         Verb::Help => Ok((format!("{USAGE}\n"), 0)),
@@ -1688,5 +1701,37 @@ mod tests {
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn preset_subcommand_parses_list_and_apply_flags() {
+        assert_eq!(
+            parse(&words(&["preset", "list"])),
+            Ok(Verb::Preset(crate::playbook::PresetVerb::List {
+                json: false
+            }))
+        );
+        assert_eq!(
+            parse(&words(&["preset", "list", "--json"])),
+            Ok(Verb::Preset(crate::playbook::PresetVerb::List {
+                json: true
+            }))
+        );
+        assert_eq!(
+            parse(&words(&["preset", "doc-agent", "--dry-run"])),
+            Ok(Verb::Preset(crate::playbook::PresetVerb::Show {
+                name: "doc-agent".into(),
+                dry_run: true,
+            }))
+        );
+        assert_eq!(
+            parse(&words(&["preset", "general-assistant"])),
+            Ok(Verb::Preset(crate::playbook::PresetVerb::Show {
+                name: "general-assistant".into(),
+                dry_run: false,
+            }))
+        );
+        assert!(parse(&words(&["preset"])).is_err());
+        assert!(parse(&words(&["preset", "doc-agent", "--unknown"])).is_err());
     }
 }

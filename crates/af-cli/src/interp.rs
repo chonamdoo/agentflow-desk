@@ -1886,6 +1886,33 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
             }),
         })
         .collect();
+    let mut exp_files: Vec<(String, String, Option<u64>)> = Vec::new();
+    let exp_dir = root.join("bundle").join("experience");
+    if let Ok(entries) = std::fs::read_dir(&exp_dir) {
+        let mut domains: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let meta = std::fs::symlink_metadata(e.path()).ok()?;
+                meta.file_type()
+                    .is_dir()
+                    .then(|| e.file_name().to_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        domains.sort();
+        for domain in domains {
+            for rel in ["INDEX.md", "EXPERIENCE.md"] {
+                if let Ok(Some(bytes)) = dir.read_in(&format!("bundle/experience/{domain}"), rel) {
+                    let abs = exp_dir.join(&domain).join(rel);
+                    exp_files.push((
+                        abs.to_string_lossy().into_owned(),
+                        sha256_hex(&bytes),
+                        Some(bytes.len() as u64),
+                    ));
+                }
+            }
+        }
+    }
     let inputs = Inputs {
         run,
         prompt: match (&prompt_ref, &prompt) {
@@ -1894,7 +1921,7 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         },
         skills,
         gates: crate::verify::gate_lines(dir, state.records()),
-        files: Vec::new(),
+        files: exp_files,
         plan: plan_copy(state.records(), dir, root),
         handoff: handoff_excerpt(state.records(), dir),
         delivery: "offered",
@@ -2095,6 +2122,13 @@ fn emit_render(
     // §34 r1 11: seqs and counts only — no key when the render has none.
     if let Some(meta) = &r.rework {
         payload["rework_reasons"] = serde_json::to_value(meta).expect("serialises");
+    }
+    if let Some(skipped) = bundle
+        .as_ref()
+        .and_then(|b| b.skills_skipped.get(&inv_path))
+        .filter(|s| !s.is_empty())
+    {
+        payload["skipped_skills"] = serde_json::to_value(skipped).expect("serialises");
     }
     l.push(rec(
         "render.emitted",
@@ -2623,5 +2657,47 @@ mod member_tests {
         );
         assert!(rolled_back2.get());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_emitted_records_skipped_skills_and_roundtrips() {
+        let skipped = vec![
+            af_core::record::SkippedSkill {
+                name: "clean-architecture-core".to_owned(),
+                reason: "mode:doc".to_owned(),
+            },
+            af_core::record::SkippedSkill {
+                name: "ddd-architecture".to_owned(),
+                reason: "mode:doc".to_owned(),
+            },
+            af_core::record::SkippedSkill {
+                name: "app-shell-error-contract".to_owned(),
+                reason: "mode:doc".to_owned(),
+            },
+        ];
+        let payload = json!({
+            "invocation": "work#1",
+            "attempt": 1,
+            "role": "worker",
+            "render_digest": "a".repeat(64),
+            "prefix_digest": "b".repeat(64),
+            "suffix_digest": "c".repeat(64),
+            "prefix_bytes": 100,
+            "suffix_bytes": 50,
+            "est_tokens": 38,
+            "placement": "system_append",
+            "delivery": "offered",
+            "channel": "argv",
+            "suffix_delivery": "guaranteed",
+            "render_ref": {"path": "runs/r/render/1.md", "sha256": "a".repeat(64)},
+            "prompt_ref": {"ref": "work.md", "sha256": "d".repeat(64)},
+            "skills": [],
+            "budget": {"per_node_max": 131072, "used": 0, "over": false},
+            "truncated": [],
+            "kit_version": "test",
+            "skipped_skills": skipped,
+        });
+        let decoded: af_core::record::RenderEmitted = serde_json::from_value(payload).unwrap();
+        assert_eq!(decoded.skipped_skills, skipped);
     }
 }

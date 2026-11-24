@@ -1260,7 +1260,15 @@ fn launch(
         return Err(fail("managed render_overflow; no worker launched"));
     }
     let (placement, channel, delivery, _) = af_review::launch::delivery(provider);
-    launch_facts.push(rec("render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n));
+    let mut render_payload = json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION});
+    if let Some(skipped) = bundle
+        .skills_skipped
+        .get(&inv_path)
+        .filter(|s| !s.is_empty())
+    {
+        render_payload["skipped_skills"] = serde_json::to_value(skipped).expect("serialises");
+    }
+    launch_facts.push(rec("render.emitted", render_payload, &task, n));
     if provider == "codex"
         && let Err(why) = af_review::launch::validate_codex_exec_argv(&args)
     {

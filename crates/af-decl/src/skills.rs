@@ -421,9 +421,25 @@ pub fn local(cx: &Cx, node: &Node) -> R<J> {
     Ok(json!({"skills": skills, "attach": attach, "detach": detach}))
 }
 
-/// The keys of a skill `manifest.yaml` (R14 §2.8). 1a reads `inject[]` and
-/// `requires_skills[]`; the other keys are checked for presence only (their
-/// stages own their meaning).
+/// Valid `skip_when.mode` values (`code`, `doc`, `general`).
+pub const SKIP_MODES: &[&str] = &["code", "doc", "general"];
+
+/// Valid project `architecture` values shared between `team.yaml` and
+/// skill `manifest.yaml` `skip_when.architecture`.
+pub const ARCHITECTURES: &[&str] = &[
+    "none",
+    "custom",
+    "clean",
+    "hexagonal",
+    "fsd",
+    "feature",
+    "compiler",
+    "cli",
+    "library",
+];
+
+const SKIP_WHEN_KEYS: &[&str] = &["mode", "architecture", "stacks_any", "stacks_none"];
+
 const MANIFEST_KEYS: &[&str] = &[
     "name",
     "version",
@@ -438,10 +454,49 @@ const MANIFEST_KEYS: &[&str] = &[
     "hosts",
     "routing",
     "skip_when",
+    "required_read",
 ];
 
+/// Validate a skill manifest's `skip_when` object (closed schema: unknown
+/// sub-keys fail V28).
+pub fn parse_skip_when(cx: &Cx, node: &Node) -> R<J> {
+    let o = obj(cx, node, "skip_when", SKIP_WHEN_KEYS)?;
+    let mut mode = Vec::new();
+    if let Some(n) = o.get("mode") {
+        for (i, item) in seq(cx, n, "skip_when.mode")?.iter().enumerate() {
+            let v = one_of(cx, item, &index("skip_when.mode", i), SKIP_MODES)?;
+            if !mode.iter().any(|x| x == v) {
+                mode.push(v.to_owned());
+            }
+        }
+    }
+    let mut architecture = Vec::new();
+    if let Some(n) = o.get("architecture") {
+        for (i, item) in seq(cx, n, "skip_when.architecture")?.iter().enumerate() {
+            let v = one_of(cx, item, &index("skip_when.architecture", i), ARCHITECTURES)?;
+            if !architecture.iter().any(|x| x == v) {
+                architecture.push(v.to_owned());
+            }
+        }
+    }
+    let stacks_any = match o.get("stacks_any") {
+        Some(n) => names(cx, n, "skip_when.stacks_any")?,
+        None => Vec::new(),
+    };
+    let stacks_none = match o.get("stacks_none") {
+        Some(n) => names(cx, n, "skip_when.stacks_none")?,
+        None => Vec::new(),
+    };
+    Ok(json!({
+        "mode": mode,
+        "architecture": architecture,
+        "stacks_any": stacks_any,
+        "stacks_none": stacks_none,
+    }))
+}
+
 /// A skill's `manifest.yaml` (strict: unknown keys are errors, V28):
-/// `{requires_skills: [names], inject: [rel paths] | null}`.
+/// `{requires_skills: [names], inject: [rel paths] | null, skip_when: obj | null, required_read: bool}`.
 pub fn manifest(cx: &Cx, node: &Node) -> R<J> {
     let o = obj(cx, node, "", MANIFEST_KEYS)?;
     let requires = match o.get("requires_skills") {
@@ -458,13 +513,26 @@ pub fn manifest(cx: &Cx, node: &Node) -> R<J> {
         }
         None => J::Null,
     };
+    let skip_when = match o.get("skip_when") {
+        Some(n) => parse_skip_when(cx, n)?,
+        None => J::Null,
+    };
+    let required_read = match o.get("required_read") {
+        Some(n) => boolean(cx, n, "required_read")?,
+        None => false,
+    };
     if let Some(n) = o.get("name") {
         name(cx, n, "name")?;
     }
     if let Some(n) = o.get("host_delivery") {
         one_of(cx, n, "host_delivery", &["explicit", "implicit", "none"])?;
     }
-    Ok(json!({"requires_skills": requires, "inject": inject}))
+    Ok(json!({
+        "requires_skills": requires,
+        "inject": inject,
+        "skip_when": skip_when,
+        "required_read": required_read,
+    }))
 }
 
 /// The skills declaration digest (R14 `declaration_digests`; the staging CAS
@@ -488,5 +556,51 @@ mod tests {
         assert!(is_attach_target("review:correctness"));
         assert!(!is_attach_target("review:"));
         assert!(!is_attach_target("review:a:b"));
+    }
+
+    #[test]
+    fn manifest_parses_skip_when_and_required_read_strictly() {
+        let parse = |yaml_src: &str| {
+            let mut cx = Cx::new();
+            let src = cx.add("manifest.yaml");
+            let node = crate::yaml::load(yaml_src.as_bytes(), "manifest.yaml", src).unwrap();
+            manifest(&cx, &node)
+        };
+        let ok = parse(
+            r#"name: clean-architecture-core
+required_read: true
+skip_when:
+  mode: [doc, general]
+  architecture: [none, custom, compiler]
+  stacks_any: [rust]
+  stacks_none: [android, kotlin]
+"#,
+        )
+        .expect("valid manifest");
+        assert_eq!(ok["required_read"], json!(true));
+        assert_eq!(ok["skip_when"]["mode"], json!(["doc", "general"]));
+        assert_eq!(
+            ok["skip_when"]["architecture"],
+            json!(["none", "custom", "compiler"])
+        );
+        assert_eq!(ok["skip_when"]["stacks_any"], json!(["rust"]));
+        assert_eq!(ok["skip_when"]["stacks_none"], json!(["android", "kotlin"]));
+
+        assert!(
+            parse("name: x\nskip_when:\n  unknown_key: [a]\n").is_err(),
+            "unknown skip_when sub-key must fail V28"
+        );
+        assert!(
+            parse("name: x\nskip_when:\n  mode: [invalid]\n").is_err(),
+            "unknown mode must fail V28"
+        );
+        assert!(
+            parse("name: x\nskip_when:\n  architecture: [monolith]\n").is_err(),
+            "unknown architecture must fail V28"
+        );
+        assert!(
+            parse("name: x\nrequired_read: \"yes\"\n").is_err(),
+            "non-boolean required_read must fail V28"
+        );
     }
 }
