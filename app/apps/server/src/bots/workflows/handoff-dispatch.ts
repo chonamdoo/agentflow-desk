@@ -1,0 +1,280 @@
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  HandoffKind,
+  WorkflowHandoffRecord,
+} from "../../../../../packages/contracts/src/p45-workflows.js";
+import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
+import { ensureWorkflowSchema, mapHandoffRow } from "./workflow-store.js";
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function timingSafeHexEqual(aHex: string, bHex: string): boolean {
+  if (aHex.length !== bHex.length || aHex.length % 2 !== 0) {
+    return false;
+  }
+  const aBuf = Buffer.from(aHex, "hex");
+  const bBuf = Buffer.from(bHex, "hex");
+  if (aBuf.length !== bBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(aBuf, bBuf);
+}
+
+export interface IssuedHandoff {
+  readonly record: WorkflowHandoffRecord;
+  readonly rawToken: string;
+}
+
+export type ConsumeHandoffResult =
+  | { readonly ok: true; readonly record: WorkflowHandoffRecord }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "not_found"
+        | "generation_mismatch"
+        | "invalid_token"
+        | "expired"
+        | "invalid_state";
+    };
+
+export interface HandoffEscalationEvent {
+  readonly handoffId: string;
+  readonly workflowRunId: string;
+  readonly stepIndex: number;
+  readonly generation: number;
+  readonly kind: HandoffKind;
+  readonly deadlineAt: number;
+  readonly nowMs: number;
+}
+
+interface RawHandoffRow {
+  handoff_id: string;
+  workflow_run_id: string;
+  step_index: number;
+  generation: number;
+  kind: HandoffKind;
+  token_sha256: string;
+  goal_json: string;
+  deadline_at: number;
+  state: "queued" | "dispatched" | "consumed" | "superseded" | "expired";
+  escalation_card_id: string | null;
+  result_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export class HandoffDispatch {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+    ensureWorkflowSchema(db);
+  }
+
+  issueHandoff(input: {
+    readonly workflowRunId: string;
+    readonly stepIndex: number;
+    readonly kind: HandoffKind;
+    readonly goal: Record<string, unknown>;
+    readonly deadlineAt: number;
+    readonly nowMs: number;
+    readonly dispatchImmediately?: boolean;
+  }): IssuedHandoff {
+    const rawToken = `af_hoff_${randomBytes(24).toString("hex")}`;
+    const tokenSha256 = sha256Hex(rawToken);
+    const goalJson = JSON.stringify(input.goal);
+    const initialState = input.dispatchImmediately ? "dispatched" : "queued";
+
+    const record = runInImmediateSavepoint(this.db, "hoff_issue", () => {
+      this.db
+        .prepare(
+          `UPDATE workflow_handoffs
+           SET state = 'superseded', updated_at = ?
+           WHERE workflow_run_id = ? AND step_index = ? AND state IN ('queued','dispatched')`,
+        )
+        .run(input.nowMs, input.workflowRunId, input.stepIndex);
+
+      const maxRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(generation), 0) AS max_gen
+           FROM workflow_handoffs
+           WHERE workflow_run_id = ? AND step_index = ?`,
+        )
+        .get(input.workflowRunId, input.stepIndex) as { max_gen: number };
+
+      const generation = maxRow.max_gen + 1;
+      const handoffId = `hoff_${randomUUID()}`;
+
+      this.db
+        .prepare(
+          `INSERT INTO workflow_handoffs (
+            handoff_id, workflow_run_id, step_index, generation, kind,
+            token_sha256, goal_json, deadline_at, state, escalation_card_id,
+            result_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          handoffId,
+          input.workflowRunId,
+          input.stepIndex,
+          generation,
+          input.kind,
+          tokenSha256,
+          goalJson,
+          input.deadlineAt,
+          initialState,
+          input.nowMs,
+          input.nowMs,
+        );
+
+      const inserted = this.getHandoff(handoffId);
+      if (!inserted) {
+        throw new Error("E_HANDOFF_INSERT_FAILED");
+      }
+      return inserted;
+    });
+
+    return { record, rawToken };
+  }
+
+  dispatchHandoff(handoffId: string, generation: number, nowMs: number): boolean {
+    return runInImmediateSavepoint(this.db, "hoff_disp", () => {
+      const res = this.db
+        .prepare(
+          `UPDATE workflow_handoffs
+           SET state = 'dispatched', updated_at = ?
+           WHERE handoff_id = ? AND generation = ? AND state = 'queued' AND deadline_at > ?`,
+        )
+        .run(nowMs, handoffId, generation, nowMs);
+      return res.changes === 1;
+    });
+  }
+
+  consumeHandoff(input: {
+    readonly handoffId: string;
+    readonly generation: number;
+    readonly rawToken: string;
+    readonly result: unknown;
+    readonly nowMs: number;
+  }): ConsumeHandoffResult {
+    const providedSha256 = sha256Hex(input.rawToken);
+    const resultJson = JSON.stringify(input.result ?? null);
+
+    return runInImmediateSavepoint(this.db, "hoff_cons", () => {
+      const existing = this.getHandoff(input.handoffId);
+      if (!existing) {
+        return { ok: false, reason: "not_found" };
+      }
+      if (existing.generation !== input.generation) {
+        return { ok: false, reason: "generation_mismatch" };
+      }
+      if (!timingSafeHexEqual(providedSha256, existing.tokenSha256)) {
+        return { ok: false, reason: "invalid_token" };
+      }
+      if (existing.state !== "dispatched") {
+        return { ok: false, reason: "invalid_state" };
+      }
+      if (input.nowMs > existing.deadlineAt) {
+        this.db
+          .prepare(
+            `UPDATE workflow_handoffs
+             SET state = 'expired', updated_at = ?
+             WHERE handoff_id = ? AND generation = ? AND state = 'dispatched'`,
+          )
+          .run(input.nowMs, input.handoffId, input.generation);
+        return { ok: false, reason: "expired" };
+      }
+
+      const res = this.db
+        .prepare(
+          `UPDATE workflow_handoffs
+           SET state = 'consumed', result_json = ?, updated_at = ?
+           WHERE handoff_id = ? AND generation = ? AND state = 'dispatched'`,
+        )
+        .run(resultJson, input.nowMs, input.handoffId, input.generation);
+
+      if (res.changes !== 1) {
+        return { ok: false, reason: "invalid_state" };
+      }
+      const updated = this.getHandoff(input.handoffId);
+      if (!updated) {
+        return { ok: false, reason: "not_found" };
+      }
+      return { ok: true, record: updated };
+    });
+  }
+
+  sweepExpiredHandoffs(
+    nowMs: number,
+    onEscalationCard: (event: HandoffEscalationEvent) => string,
+  ): Array<{ readonly handoffId: string; readonly escalationCardId: string }> {
+    return runInImmediateSavepoint(this.db, "hoff_sweep", () => {
+      const dueRows = this.db
+        .prepare(
+          `SELECT handoff_id, workflow_run_id, step_index, generation, kind,
+                  token_sha256, goal_json, deadline_at, state, escalation_card_id,
+                  result_json, created_at, updated_at
+           FROM workflow_handoffs
+           WHERE state IN ('queued','dispatched') AND deadline_at <= ?
+           ORDER BY deadline_at ASC, handoff_id ASC`,
+        )
+        .all(nowMs) as unknown as RawHandoffRow[];
+
+      const escalated: Array<{ readonly handoffId: string; readonly escalationCardId: string }> =
+        [];
+      for (const row of dueRows) {
+        const cardId =
+          row.escalation_card_id ??
+          onEscalationCard({
+            handoffId: row.handoff_id,
+            workflowRunId: row.workflow_run_id,
+            stepIndex: row.step_index,
+            generation: row.generation,
+            kind: row.kind,
+            deadlineAt: row.deadline_at,
+            nowMs,
+          });
+        const res = this.db
+          .prepare(
+            `UPDATE workflow_handoffs
+             SET state = 'expired', escalation_card_id = ?, updated_at = ?
+             WHERE handoff_id = ? AND generation = ? AND state IN ('queued','dispatched')`,
+          )
+          .run(cardId, nowMs, row.handoff_id, row.generation);
+        if (res.changes === 1) {
+          escalated.push({ handoffId: row.handoff_id, escalationCardId: cardId });
+        }
+      }
+      return escalated;
+    });
+  }
+
+  getHandoff(handoffId: string): WorkflowHandoffRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT handoff_id, workflow_run_id, step_index, generation, kind,
+                token_sha256, goal_json, deadline_at, state, escalation_card_id,
+                result_json, created_at, updated_at
+         FROM workflow_handoffs WHERE handoff_id = ?`,
+      )
+      .get(handoffId) as RawHandoffRow | undefined;
+    return row ? mapHandoffRow(row) : null;
+  }
+
+  listHandoffsForRun(workflowRunId: string): WorkflowHandoffRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT handoff_id, workflow_run_id, step_index, generation, kind,
+                token_sha256, goal_json, deadline_at, state, escalation_card_id,
+                result_json, created_at, updated_at
+         FROM workflow_handoffs
+         WHERE workflow_run_id = ?
+         ORDER BY step_index ASC, generation ASC`,
+      )
+      .all(workflowRunId) as unknown as RawHandoffRow[];
+    return rows.map(mapHandoffRow);
+  }
+}
