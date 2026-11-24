@@ -8,7 +8,13 @@ import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { resolveDraftChoice } from "@/lib/new-session";
-import { useProject, useProjectChecks, useSnapshot, useSnapshotData } from "@/lib/queries";
+import {
+  useEnabledProviders,
+  useProject,
+  useProjectChecks,
+  useSnapshot,
+  useSnapshotData,
+} from "@/lib/queries";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
@@ -20,7 +26,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 export function NewSessionPage({ projectId }: { projectId: string }) {
   const loaded = useSnapshot().data !== undefined;
   const project = useProject(projectId);
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "auto",

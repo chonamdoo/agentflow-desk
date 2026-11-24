@@ -522,9 +522,9 @@
   - **반영 완료 (`fix/codeden-651-654-provider-bugs`)**:
     - **`#651` (OPEN)**: OpenCode 2.4.x `opencode serve --stdio`가 `{"url":...}` 출력 직후 `/api/model`을 비동기 로드해 초기 빈 배열 `[]`을 반환하는 문제. `packages/providers/src/opencode/probe.ts`에 유계 폴링(`OPENCODE_MODEL_WAIT_MS = 5_000`, `OPENCODE_MODEL_POLL_INTERVAL_MS = 200`, `server.exited`/`AbortSignal` 즉시 해제, 모델 도착 시 `/api/provider`·`/api/model/default` 1회 재조회)과 `opencode-detect.test.ts` 회귀 시험 추가.
     - **`#654` (OPEN)**: Codex 세션이 Details → Autonomy에 `Full`을 표시하면서도 초기/재개 턴에서 `sandbox_mode: read-only`로 실행되던 문제. `packages/providers/src/codex/session.ts`의 `send()`가 `autonomyChanged` 여부에 관계없이 모든 `turn/start`에 `approvalPolicy`·`sandboxPolicy`(`policyOverride()`)를 항상 전달하도록 수정하고, Codex가 `thread/settings/updated`로 `readOnly` 강제를 통지할 때 경고 `notice`(`sandbox_mismatch`)를 표면화하는 가드 및 `codex-autonomy.test.ts`·`read-only-level.test.ts` 회귀 시험 추가.
-  - **후속 PR 예정 (`feat/codeden-652-653-provider-disable-timestamps`)**:
-    - **`#652` (OPEN)**: 프로바이더 비활성화/제거 설정, API·UI 토글, 자동 선택/기본 라우팅/새 세션 선택기 제외 및 기존 세션 안전 처리.
-    - **`#653` (OPEN)**: PM / Orchestrator 채팅 스레드 메시지 타임스탬프 표시.
+  - **반영 완료 (`feat/codeden-652-653-provider-disable-timestamps`)**:
+    - **`#652` (OPEN)**: `Settings.providers.disabled` (`settings.json`, SQLite 마이그레이션 없음), `PATCH /api/providers/:id` 및 `PATCH /api/settings` 토글, `Settings → Providers` 프로바이더별 스위치, 자동 선택·기본 라우팅·역할 세션 폴백·유틸리티 모델·새 세션/프로젝트/핸드오프/리뷰 선택기 제외 및 기존 세션 유지.
+    - **`#653` (OPEN)**: PM / Orchestrator 채팅 스레드 행(`UserMessage`, `SenderMessage`, `WakeLine`, `AssistantMessage`)에 기존 `ItemRecord.createdAt` / `TurnState` 타임스탬프와 `messageTimestamp()` 포맷터 표시.
 
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)

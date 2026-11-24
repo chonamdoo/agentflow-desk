@@ -24,7 +24,7 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useRecheckSetup, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders, useRecheckSetup, useSession, useSetupStatus } from "@/lib/queries";
 import { useHandoffBlocked, useHandoffSession } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 
@@ -108,7 +108,7 @@ function HandoffForm({
   asked: string | null;
   onDone: () => void;
 }) {
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
   // Until the user picks, the default follows the setup checks as they arrive.
   const [picked, setPicked] = useState<ModelChoice | null>(null);

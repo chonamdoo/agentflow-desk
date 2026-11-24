@@ -7,6 +7,7 @@ import {
   type HideProviderHistoryResponse,
   LoginToolId,
   type ProviderHistoryResponse,
+  ProviderId,
   type RefreshModelsResponse,
   SecretKey,
   type SecretsStatus,
@@ -50,6 +51,22 @@ export function setupRoutes(s: AppServices) {
  */
 export function providerRoutes(s: AppServices) {
   return new Hono()
+    .patch("/:id", jsonBody(z.object({ enabled: z.boolean() })), (c) => {
+      const parsedId = ProviderId.safeParse(c.req.param("id"));
+      if (!parsedId.success) throw badRequest("Unknown provider", "unknown_provider");
+      const id = parsedId.data;
+      const { enabled } = c.req.valid("json");
+      const before = s.settings.get().providers;
+      const nextDisabled = enabled
+        ? before.disabled.filter((entry) => entry !== id)
+        : before.disabled.includes(id)
+          ? before.disabled
+          : [...before.disabled, id];
+      const settings = s.settings.update({ providers: { disabled: nextDisabled } });
+      s.store.append([{ type: "settings.updated", sessionId: null, payload: { settings } }]);
+      void s.orchestration.roles.applyProviderSettings(before);
+      return c.json({ id, enabled, disabled: settings.providers.disabled });
+    })
     .post("/:id/refresh-models", async (c) => {
       const body: RefreshModelsResponse = await refreshProviderModels(s.runner, c.req.param("id"));
       return c.json(body);

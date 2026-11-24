@@ -1,9 +1,14 @@
-import { defaultSettings, type Settings, type SettingsPatch } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import {
+  defaultSettings,
+  type Settings,
+  type SettingsPatch,
+  type Snapshot,
+} from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
-import { useSnapshotData } from "@/lib/queries";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 const fallback = defaultSettings();
@@ -11,9 +16,13 @@ const fallback = defaultSettings();
 /** Current settings plus a patch function (validated server-side by re-parsing). */
 export function useSettings(): { settings: Settings; update: (patch: SettingsPatch) => void } {
   const client = useClient();
+  const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
   const m = useMutation({
     mutationFn: (patch: SettingsPatch) => client.updateSettings(patch),
+    onSuccess: (next) => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings: next } : s));
+    },
     onError: (e) => toast.error("Setting not saved", { description: e.message }),
   });
   return { settings, update: (patch) => m.mutate(patch) };

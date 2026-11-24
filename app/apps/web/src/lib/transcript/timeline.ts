@@ -13,8 +13,14 @@ export type WorkStep = WorkEntry | HookRun;
 
 /** A row in the rendered transcript. Pure data so it can be virtualised and tested. */
 export type TimelineRow =
-  | { key: string; type: "user"; item: ItemOf<"user_message"> }
-  | { key: string; type: "assistant"; item: ItemOf<"assistant_message">; streaming: boolean }
+  | { key: string; type: "user"; item: ItemOf<"user_message">; timestamp?: string }
+  | {
+      key: string;
+      type: "assistant";
+      item: ItemOf<"assistant_message">;
+      streaming: boolean;
+      timestamp?: string;
+    }
   | { key: string; type: "work"; turnId: string; entries: WorkStep[]; live: boolean }
   /** A hook run that failed or blocked, on a row of its own so it stands out. */
   | { key: string; type: "hook"; item: HookRun }
@@ -130,15 +136,20 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       continue;
     }
     flush();
-    if (item.kind === "user_message") rows.push({ key: item.id, type: "user", item });
-    else if (item.kind === "assistant_message")
+    if (item.kind === "user_message") {
+      const timestamp = entry.createdAt ?? state.turns[turnId]?.startedAt;
+      rows.push({ key: item.id, type: "user", item, ...(timestamp ? { timestamp } : {}) });
+    } else if (item.kind === "assistant_message") {
+      const timestamp =
+        entry.createdAt ?? state.turns[turnId]?.completedAt ?? state.turns[turnId]?.startedAt;
       rows.push({
         key: item.id,
         type: "assistant",
         item,
         streaming: item.status === "in_progress",
+        ...(timestamp ? { timestamp } : {}),
       });
-    else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
+    } else if (CARD_KINDS.has(item.kind)) rows.push({ key: item.id, type: "card", item });
   }
   flush();
   lastTurnRows(currentTurn);

@@ -144,6 +144,10 @@ export const Settings = z.object({
        * other. Agent sessions aren't moved; they wait for the reset (`sessions.autoRetry`).
        */
       autoSwitchOnLimit: z.boolean().default(true),
+      disabled: z
+        .array(ProviderId)
+        .default([])
+        .transform((ids) => [...new Set(ids)]),
     })
     .prefault({}),
   /** Small, cheap model for side jobs (§7.4). */

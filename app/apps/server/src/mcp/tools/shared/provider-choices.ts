@@ -56,6 +56,9 @@ export async function assertProviderLoaded(
   id: string | null | undefined,
 ): Promise<void> {
   if (!id) return;
+  if (services.settings.get().providers.disabled.includes(id)) {
+    throw new ToolError(`Provider ${id} is disabled in Settings → Providers.`);
+  }
   const choices = await services.factory.providerChoices();
   if (choices.length === 0 || choices.some((c) => c.id === id)) return;
   throw new ToolError(
@@ -74,8 +77,13 @@ export async function fallbackProvider(
   services: AppServices,
   project: Pick<Project, "defaultProvider" | "path">,
 ): Promise<string | undefined> {
-  const choices = await services.factory.providerChoices();
-  if (choices.length === 0) return undefined;
+  const disabled = new Set(services.settings.get().providers.disabled);
+  const allChoices = await services.factory.providerChoices();
+  if (allChoices.length === 0) return undefined;
+  const choices = allChoices.filter((c) => !disabled.has(c.id));
+  if (choices.length === 0) {
+    throw new ToolError("All providers are disabled in Settings → Providers.");
+  }
   const byId = new Map(choices.map((c) => [c.id, c]));
   const projectDefault = projectDefaultProvider(project);
   const roleDefault = services.settings.get().providers.agent.provider;

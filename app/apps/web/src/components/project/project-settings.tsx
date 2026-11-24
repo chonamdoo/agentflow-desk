@@ -6,7 +6,7 @@ import { Segmented, SettingRow, SettingsSection } from "@/components/settings/se
 import { ProjectTokenSaverRow } from "@/components/settings/token-saver";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
 import { useProjectActions } from "@/lib/project-actions";
-import { useSnapshotData } from "@/lib/queries";
+import { useEnabledProviders, useSnapshotData } from "@/lib/queries";
 import { SessionsKeepingLevel } from "./sessions-keeping-level";
 
 const SETTINGS_DEFAULT = "default";
@@ -19,7 +19,7 @@ const SETTINGS_DEFAULT = "default";
  * applies the project's level to them (`SessionsKeepingLevel`).
  */
 export function ProjectSettings({ project }: { project: Project }) {
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders();
   const globalAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
     "supervised",

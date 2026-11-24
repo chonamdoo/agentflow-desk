@@ -1,6 +1,7 @@
 import type {
   Project,
   ProjectCheck,
+  ProviderInfo,
   Session,
   SessionSnapshot,
   Snapshot,
@@ -36,9 +37,22 @@ export function useSnapshot() {
  * loads, so a view that would say "nothing here" or "none" from an empty fallback reads
  * `useSnapshot().data` instead and shows a loading state while it is undefined (#400).
  */
+const EMPTY_PROVIDERS: ProviderInfo[] = [];
+const EMPTY_DISABLED: string[] = [];
+
 export function useSnapshotData<T>(select: (s: Snapshot) => T, fallback: T): T {
   const { data } = useSnapshot();
   return data ? select(data) : fallback;
+}
+
+export function useEnabledProviders(keepId?: string): ProviderInfo[] {
+  const providers = useSnapshotData((s) => s.runner.providers, EMPTY_PROVIDERS);
+  const disabled = useSnapshotData((s) => s.settings.providers.disabled, EMPTY_DISABLED);
+  return useMemo(() => {
+    if (disabled.length === 0) return providers;
+    const off = new Set(disabled);
+    return providers.filter((p) => p.id === keepId || !off.has(p.id));
+  }, [providers, disabled, keepId]);
 }
 
 export const setupKey = ["setup"] as const;

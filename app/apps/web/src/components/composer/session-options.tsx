@@ -5,7 +5,7 @@ import { useRef } from "react";
 import { toast } from "sonner";
 import { AUTONOMY, supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
-import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
@@ -57,7 +57,7 @@ export function SessionOptions({ session, running }: { session: Session; running
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const providers = useEnabledProviders(session.provider);
   const providerInfo = providers.find((p) => p.id === session.provider);
   const liveAutonomy = providerInfo?.capabilities.liveAutonomy ?? false;
   const setHandoff = useUiStore((s) => s.setHandoff);
