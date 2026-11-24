@@ -40,30 +40,47 @@ const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
 const NANODOLLARS_PER_USD = 1_000_000_000;
 const MAX_RAW_EXCERPT_SCAN_CHARS = 65_536;
 const FAILURE_TRUNCATION_SUFFIX = "...[truncated]";
+const EMPTY_FAILURE_EXCERPT_PLACEHOLDER = "(no output captured)";
 const MAX_GATE_ID_BYTES = 128;
 const MAX_RULE_ID_BYTES = 128;
 const MAX_FILE_PATH_BYTES = 384;
 const MAX_RUN_ID_BYTES = 128;
 const MAX_RECORDED_AT_BYTES = 64;
 
+const SECRET_KEY_NAMES =
+  "(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|pwd|token|secret|authorization|x-api-key|cookie)";
 const PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
-const GITHUB_TOKEN_RE = /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g;
-const GITHUB_FINE_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g;
-const SK_TOKEN_RE = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g;
-const XAI_TOKEN_RE = /\bxai-[A-Za-z0-9_-]{16,}\b/g;
-const SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
-const AWS_KEY_ID_RE = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b/g;
-const CHANNEL_TOKEN_RE = /\bcdc_[A-Za-z0-9_-]{16,}\b/g;
-const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{35}\b/g;
-const WEBHOOK_SECRET_RE = /\bwhsec_[A-Za-z0-9_-]{16,}\b/g;
-const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)/gi;
+const GITHUB_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,256}(?![A-Za-z0-9_-])/g;
+const GITHUB_FINE_PAT_RE = /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,256}(?![A-Za-z0-9_-])/g;
+const GITLAB_PAT_RE = /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const NPM_TOKEN_RE = /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{20,256}(?![A-Za-z0-9_-])/g;
+const SK_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])(?:sk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const XAI_TOKEN_RE = /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const SLACK_TOKEN_RE = /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,256}(?![A-Za-z0-9_-])/g;
+const AWS_KEY_ID_RE =
+  /(?<![A-Za-z0-9_-])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/g;
+const CHANNEL_TOKEN_RE = /(?<![A-Za-z0-9_-])cdc_[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const GOOGLE_API_KEY_RE = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g;
+const WEBHOOK_SECRET_RE = /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9_-]{16,256}(?![A-Za-z0-9_-])/g;
+const JWT_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,512}(?![A-Za-z0-9_-])/g;
+const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,512}/gi;
 const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@]{1,128}):([^/\s@]{1,256})@/gi;
-const QUOTED_SECRET_KV_RE =
-  /((?:["']?)\b[a-z0-9_-]{0,40}(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|pwd|token|secret|authorization|x-api-key|cookie)(?:["']?)\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n]){1,512}\2/gi;
-const UNQUOTED_SECRET_KV_RE =
-  /((?:\b[a-z0-9_-]{0,40}(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|pwd|token|secret|authorization|x-api-key|cookie))\s*[:=]\s*)(?!\[REDACTED\])([^\s"',;&}\])]{1,512})/gi;
+const QUOTED_SECRET_KV_RE = new RegExp(
+  `((?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}(?:["']?)\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n]){1,512}\\2`,
+  "gi",
+);
+const UNQUOTED_SECRET_KV_RE = new RegExp(
+  `((?:["']?)(?<![A-Za-z0-9_-])[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}(?:["']?)\\s*[:=]\\s*)(?!\\[REDACTED\\])([^\\s"',;&}\\]\\)]{1,512})`,
+  "gi",
+);
+const CLI_SECRET_FLAG_RE = new RegExp(
+  `((?<![A-Za-z0-9_-])--?[a-z0-9_-]{0,40}${SECRET_KEY_NAMES}\\s+)(?!\\[REDACTED\\])(?:"(?:\\\\.|[^"\\\\\\r\\n]){1,512}"|'(?:\\\\.|[^'\\\\\\r\\n]){1,512}'|[^\\s"',;&}\\]\\)]{1,512})`,
+  "gi",
+);
 const UNICODE_FORMAT_RE = /\p{Cf}/gu;
 
 interface ActiveReservation {
@@ -85,7 +102,10 @@ function fromNanodollars(nanos: number): number {
 
 function isStrictlyBetterKpiValue(kpi: GoalKpiSpec, candidate: number, bestValue: number): boolean {
   if (!Number.isFinite(candidate) || !Number.isFinite(bestValue)) return false;
-  return kpi.direction === "minimize" ? candidate < bestValue : candidate > bestValue;
+  const delta = kpi.direction === "minimize" ? bestValue - candidate : candidate - bestValue;
+  const span = Math.abs(kpi.targetValue - kpi.baselineValue);
+  const minDelta = Math.max(kpi.tolerance, span > 0 ? span * 1e-6 : 1e-9, 1e-9);
+  return delta > minDelta;
 }
 
 function sliceScanWindow(text: string, maxChars: number): string {
@@ -106,12 +126,23 @@ function stripControlAndAnsiChars(text: string, preserveMultiline: boolean): str
     if (code === 0x1b && i + 1 < normalized.length) {
       const next = normalized.charCodeAt(i + 1);
       if (next === 0x5b) {
-        i += 2;
-        while (i < normalized.length) {
-          const ch = normalized.charCodeAt(i);
-          i += 1;
-          if (ch >= 0x40 && ch <= 0x7e) break;
+        let j = i + 2;
+        while (j < normalized.length) {
+          const ch = normalized.charCodeAt(j);
+          if ((ch >= 0x30 && ch <= 0x3f) || (ch >= 0x20 && ch <= 0x2f)) {
+            j += 1;
+            continue;
+          }
+          break;
         }
+        if (j < normalized.length) {
+          const finalCh = normalized.charCodeAt(j);
+          if (finalCh >= 0x40 && finalCh <= 0x7e) {
+            i = j + 1;
+            continue;
+          }
+        }
+        i += 1;
         continue;
       }
       if (next === 0x5d) {
@@ -174,6 +205,8 @@ function redactSecrets(text: string): string {
     .replace(PEM_PRIVATE_KEY_RE, "[REDACTED]")
     .replace(GITHUB_TOKEN_RE, "[REDACTED]")
     .replace(GITHUB_FINE_PAT_RE, "[REDACTED]")
+    .replace(GITLAB_PAT_RE, "[REDACTED]")
+    .replace(NPM_TOKEN_RE, "[REDACTED]")
     .replace(SK_TOKEN_RE, "[REDACTED]")
     .replace(XAI_TOKEN_RE, "[REDACTED]")
     .replace(SLACK_TOKEN_RE, "[REDACTED]")
@@ -185,7 +218,8 @@ function redactSecrets(text: string): string {
     .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
     .replace(URL_CREDENTIALS_RE, "$1$2:[REDACTED]@")
     .replace(QUOTED_SECRET_KV_RE, "$1$2[REDACTED]$2")
-    .replace(UNQUOTED_SECRET_KV_RE, "$1[REDACTED]");
+    .replace(UNQUOTED_SECRET_KV_RE, "$1[REDACTED]")
+    .replace(CLI_SECRET_FLAG_RE, "$1[REDACTED]");
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): string {
@@ -206,9 +240,8 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
 }
 
 function sanitizeSingleLineField(raw: string, maxBytes: number): string {
-  const cleaned = stripControlAndAnsiChars(sliceScanWindow(raw, 4096), false)
-    .replace(/\s+/g, " ")
-    .trim();
+  const preRedacted = redactSecrets(sliceScanWindow(raw, 4096));
+  const cleaned = stripControlAndAnsiChars(preRedacted, false).replace(/\s+/g, " ").trim();
   return truncateUtf8Bytes(redactSecrets(cleaned), maxBytes).trim();
 }
 
@@ -263,19 +296,18 @@ export function sanitizeGateFailureEvidence(
       ? recordedAtRaw
       : sanitizeSingleLineField(nowIso, MAX_RECORDED_AT_BYTES);
 
-  const cleanedExcerpt = redactSecrets(
-    stripControlAndAnsiChars(sliceScanWindow(parsed.excerpt, MAX_RAW_EXCERPT_SCAN_CHARS), true),
-  ).trim();
-  if (cleanedExcerpt.length === 0) {
-    throw new Error("Failure evidence excerpt must contain visible characters");
-  }
+  const preRedactedExcerpt = redactSecrets(
+    sliceScanWindow(parsed.excerpt, MAX_RAW_EXCERPT_SCAN_CHARS),
+  );
+  const cleanedExcerpt = redactSecrets(stripControlAndAnsiChars(preRedactedExcerpt, true)).trim();
+  const excerpt = cleanedExcerpt.length > 0 ? cleanedExcerpt : EMPTY_FAILURE_EXCERPT_PLACEHOLDER;
 
   const assembled: GoalGateFailureEvidence = {
     gateId,
     ...(ruleId.length > 0 ? { ruleId } : {}),
     ...(filePath.length > 0 ? { filePath } : {}),
     ...(parsed.line !== undefined ? { line: parsed.line } : {}),
-    excerpt: cleanedExcerpt,
+    excerpt,
     ...(runId.length > 0 ? { runId } : {}),
     recordedAt,
   };
@@ -309,7 +341,8 @@ export class GoalLoopEngine {
   private nextReservationSeq = 1;
   private readonly recordedCallIds = new Set<string>();
   private readonly dispatchedRunIds = new Set<string>();
-  private readonly consumedProgressRunIds = new Set<string>();
+  private readonly consumedVerifiedRunIds = new Set<string>();
+  private readonly failedRunIds = new Set<string>();
   private readonly activeReservations = new Map<string, ActiveReservation>();
   private readonly measurements: GoalMeasurement[] = [];
   private readonly pendingEscalations = new Map<string, GoalEscalationRecord>();
@@ -438,19 +471,19 @@ export class GoalLoopEngine {
 
     if (sanitized.runId) {
       this.releaseRunReservation(sanitized.runId);
+      this.failedRunIds.add(sanitized.runId);
     }
 
-    if (this.status === "needs_you" || this.pendingEscalations.size > 0) {
-      const existingCb = this.getActiveCircuitBreakerEscalation();
+    const existingCb = this.getActiveCircuitBreakerEscalation();
+    if (existingCb !== undefined) {
       return {
         status: this.status,
-        circuitBreakerTripped: existingCb !== undefined,
+        circuitBreakerTripped: true,
         consecutiveFailures: this.consecutiveFailures,
         maxConsecutiveFailures,
-        reasonCode:
-          existingCb !== undefined ? "consecutive_failure_cap" : "pending_escalation_unresolved",
+        reasonCode: "consecutive_failure_cap",
         lastFailureEvidence: this.lastFailureEvidence,
-        ...(existingCb ? { escalation: existingCb } : {}),
+        escalation: existingCb,
       };
     }
 
@@ -468,7 +501,7 @@ export class GoalLoopEngine {
         reasonCode: "consecutive_failure_cap",
         triggeredByPaths: Object.freeze(sanitized.filePath ? [sanitized.filePath] : []),
         cardState: "NEEDS_YOU",
-        escalatedAt: sanitized.recordedAt,
+        escalatedAt: nowIso,
         failureEvidence: sanitized,
       });
       this.pendingEscalations.set(actionId, escalation);
@@ -512,7 +545,9 @@ export class GoalLoopEngine {
       evidence !== undefined &&
       evidence.hasRunDoneEvent === true &&
       COMPLETED_CARD_STATES.has(evidence.cardState) &&
-      this.dispatchedRunIds.has(evidence.runId);
+      this.dispatchedRunIds.has(evidence.runId) &&
+      !this.consumedVerifiedRunIds.has(evidence.runId) &&
+      !this.failedRunIds.has(evidence.runId);
 
     if (completionVerified && evidence) {
       this.releaseRunReservation(evidence.runId);
@@ -573,17 +608,15 @@ export class GoalLoopEngine {
       };
     }
 
-    const hasVerifiedFreshRun =
-      completionVerified &&
-      evidence !== undefined &&
-      !this.consumedProgressRunIds.has(evidence.runId);
-    const madeProgress =
-      kpiMet || isStrictlyBetterKpiValue(this.definition.kpi, input.value, this.bestVerifiedValue);
-
-    if (hasVerifiedFreshRun && madeProgress && evidence) {
-      this.consecutiveFailures = 0;
-      this.bestVerifiedValue = input.value;
-      this.consumedProgressRunIds.add(evidence.runId);
+    if (completionVerified && evidence) {
+      this.consumedVerifiedRunIds.add(evidence.runId);
+      const madeProgress =
+        kpiMet ||
+        isStrictlyBetterKpiValue(this.definition.kpi, input.value, this.bestVerifiedValue);
+      if (madeProgress) {
+        this.consecutiveFailures = 0;
+        this.bestVerifiedValue = input.value;
+      }
     }
 
     if (kpiMet) {

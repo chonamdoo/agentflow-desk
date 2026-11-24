@@ -89,7 +89,14 @@ export type CostCallV2Sample = z.infer<typeof CostCallV2SampleSchema>;
 
 export const GoalProposedActionSchema = z
   .object({
-    id: z.string().trim().min(1).max(128),
+    id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((id) => !id.startsWith("circuit_breaker_"), {
+        message: "Action id must not use reserved circuit_breaker_ prefix",
+      }),
     summary: z.string().trim().min(1).max(500),
     riskCategory: z.enum(GOAL_RISK_CATEGORIES),
     touchesPaths: z.array(z.string().trim().min(1)).default([]),
@@ -124,7 +131,7 @@ export const GoalGateFailureEvidenceSchema = z.object({
   ruleId: z.string().trim().min(1).max(128).optional(),
   filePath: z.string().trim().min(1).max(512).optional(),
   line: z.number().int().positive().max(10_000_000).optional(),
-  excerpt: z.string().trim().min(1),
+  excerpt: z.string().default(""),
   runId: z.string().trim().min(1).max(128).optional(),
   recordedAt: z.string().trim().min(1).max(64).optional(),
 });

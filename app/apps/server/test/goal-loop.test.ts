@@ -920,7 +920,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(engine.buildStatusReport().pendingEscalations).toHaveLength(1);
   });
 
-  it("resets consecutive failure streak only on fresh verified run.done progress and never on unverified self-reports or non-progress", async () => {
+  it("resets consecutive failure streak only on fresh verified run.done progress beyond tolerance and blocks replayed/failed runIds from resetting or achieving", async () => {
     const engine = new GoalLoopEngine({
       id: "goal-cb-reset",
       projectId: "proj-core",
@@ -931,7 +931,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
         direction: "minimize",
         baselineValue: 10,
         targetValue: 0,
-        tolerance: 0,
+        tolerance: 0.5,
       },
       budget: {
         maxCostUsd: 20,
@@ -947,19 +947,35 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
     };
 
-    await engine.stepAction(
-      {
-        id: "step-1",
-        summary: "Run fix 1",
-        riskCategory: "unit_test",
-        touchesPaths: ["apps/server/src/services/search/index.ts"],
-        estimatedCostUsd: 0.1,
-      },
-      dispatcher,
-    );
+    for (const id of ["step-1", "step-2", "step-3", "step-4", "step-5"]) {
+      await engine.stepAction(
+        {
+          id,
+          summary: `Run ${id}`,
+          riskCategory: "unit_test",
+          touchesPaths: ["apps/server/src/services/search/index.ts"],
+          estimatedCostUsd: 0.1,
+        },
+        dispatcher,
+      );
+    }
 
-    engine.recordFailure({ gateId: "vitest", excerpt: "Failure 1" });
+    engine.recordFailure({ gateId: "vitest", runId: "run-step-5", excerpt: "Failure on step-5" });
     engine.recordFailure({ gateId: "vitest", excerpt: "Failure 2" });
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const failedRunReplay = engine.recordMeasurement({
+      value: 0,
+      note: "Attempt to achieve goal using failed run-step-5",
+      completionEvidence: {
+        runId: "run-step-5",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(failedRunReplay.completionVerified).toBe(false);
+    expect(failedRunReplay.reasonCode).toBe("unverified_run_completion");
+    expect(engine.getStatus()).toBe("running");
     expect(engine.getConsecutiveFailures()).toBe(2);
 
     const selfReportNoRunDone = engine.recordMeasurement({
@@ -998,11 +1014,23 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(flatVerified.completionVerified).toBe(true);
     expect(engine.getConsecutiveFailures()).toBe(2);
 
+    const subToleranceVerified = engine.recordMeasurement({
+      value: 9.7,
+      note: "Improvement within tolerance (0.3 <= 0.5) must not reset failure streak",
+      completionEvidence: {
+        runId: "run-step-2",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(subToleranceVerified.completionVerified).toBe(true);
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
     const verifiedProgress = engine.recordMeasurement({
       value: 6,
-      note: "Verified run.done with strict KPI improvement",
+      note: "Verified run.done with KPI improvement exceeding tolerance",
       completionEvidence: {
-        runId: "run-step-1",
+        runId: "run-step-3",
         hasRunDoneEvent: true,
         cardState: "DONE",
       },
@@ -1015,16 +1043,18 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     engine.recordFailure({ gateId: "vitest", excerpt: "Post-reset failure 2" });
     expect(engine.getConsecutiveFailures()).toBe(2);
 
-    const replayedRunId = engine.recordMeasurement({
-      value: 5,
-      note: "Attempt to replay already-consumed run-step-1",
+    const replayedRunIdAchieve = engine.recordMeasurement({
+      value: 0,
+      note: "Attempt to replay already-consumed run-step-3 to achieve goal",
       completionEvidence: {
-        runId: "run-step-1",
+        runId: "run-step-3",
         hasRunDoneEvent: true,
         cardState: "DONE",
       },
     });
-    expect(replayedRunId.completionVerified).toBe(true);
+    expect(replayedRunIdAchieve.completionVerified).toBe(false);
+    expect(replayedRunIdAchieve.reasonCode).toBe("unverified_run_completion");
+    expect(engine.getStatus()).toBe("running");
     expect(engine.getConsecutiveFailures()).toBe(2);
 
     const tripped = engine.recordFailure({ gateId: "vitest", excerpt: "Post-reset failure 3" });
@@ -1032,20 +1062,10 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(tripped.status).toBe("needs_you");
     expect(tripped.reasonCode).toBe("consecutive_failure_cap");
 
-    await engine.stepAction(
-      {
-        id: "step-blocked",
-        summary: "Blocked while circuit breaker escalation open",
-        riskCategory: "unit_test",
-        touchesPaths: ["apps/server/src/services/search/index.ts"],
-        estimatedCostUsd: 0.1,
-      },
-      dispatcher,
-    );
     const lateProgressWhilePaused = engine.recordMeasurement({
       value: 1,
       completionEvidence: {
-        runId: "run-step-1",
+        runId: "run-step-4",
         hasRunDoneEvent: true,
         cardState: "DONE",
       },
@@ -1053,9 +1073,50 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(lateProgressWhilePaused.reasonCode).toBe("consecutive_failure_cap");
     expect(engine.getStatus()).toBe("needs_you");
     expect(engine.getConsecutiveFailures()).toBe(3);
+
+    const epsilonEngine = new GoalLoopEngine({
+      id: "goal-cb-epsilon",
+      projectId: "proj-core",
+      title: "Reject infinitesimal 1e-12 epsilon resets",
+      kpi: {
+        name: "latency",
+        unit: "ms",
+        direction: "minimize",
+        baselineValue: 100,
+        targetValue: 50,
+        tolerance: 0,
+      },
+      budget: {
+        maxCostUsd: 10,
+        warnAtRatio: 0.8,
+        maxIterations: 10,
+        maxConsecutiveFailures: 2,
+      },
+      reportIntervalMinutes: 60,
+    });
+    await epsilonEngine.stepAction(
+      {
+        id: "eps-1",
+        summary: "Run eps-1",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    epsilonEngine.recordFailure({ gateId: "vitest", excerpt: "fail 1" });
+    epsilonEngine.recordMeasurement({
+      value: 100 - 1e-12,
+      completionEvidence: { runId: "run-eps-1", hasRunDoneEvent: true, cardState: "DONE" },
+    });
+    expect(epsilonEngine.getConsecutiveFailures()).toBe(1);
+    const epsTrip = epsilonEngine.recordFailure({ gateId: "vitest", excerpt: "fail 2" });
+    expect(epsTrip.circuitBreakerTripped).toBe(true);
+    expect(epsTrip.status).toBe("needs_you");
   });
 
-  it("enforces maxConsecutiveFailures bounds (1..10), escalation approve/reject resume semantics, and terminal state immutability", async () => {
+  it("enforces maxConsecutiveFailures bounds (1..10), rejects reserved circuit_breaker_ action ids, counts empty/ANSI failures, tracks failures during high-risk escalations, and uses engine clock for escalatedAt", async () => {
+    let clockMs = Date.parse("2026-11-24T06:00:00.000Z");
     const baseDefinition = {
       id: "goal-cb-bounds",
       projectId: "proj-core",
@@ -1085,10 +1146,23 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       ).toThrow();
     }
 
-    const customEngine = new GoalLoopEngine({
-      ...baseDefinition,
-      budget: { ...baseDefinition.budget, maxConsecutiveFailures: 2 },
-    });
+    expect(() =>
+      GoalProposedActionSchema.parse({
+        id: "circuit_breaker_1",
+        summary: "Attempt to collide with reserved circuit breaker escalation id",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      }),
+    ).toThrow(/reserved circuit_breaker_ prefix/);
+
+    const customEngine = new GoalLoopEngine(
+      {
+        ...baseDefinition,
+        budget: { ...baseDefinition.budget, maxConsecutiveFailures: 2 },
+      },
+      { now: () => clockMs },
+    );
     expect(customEngine.definition.budget.maxConsecutiveFailures).toBe(2);
 
     const dispatcher: GoalAfDispatcher = {
@@ -1096,12 +1170,25 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
     };
 
-    expect(
-      customEngine.recordFailure({ gateId: "lint", excerpt: "fail 1" }).circuitBreakerTripped,
-    ).toBe(false);
-    const trip1 = customEngine.recordFailure({ gateId: "lint", excerpt: "fail 2" });
-    expect(trip1.circuitBreakerTripped).toBe(true);
-    expect(trip1.escalation?.actionId).toBe("circuit_breaker_1");
+    const emptyFail1 = customEngine.recordFailure({
+      gateId: "oom-gate",
+      excerpt: "",
+      recordedAt: "1999-01-01 forged",
+    });
+    expect(emptyFail1.circuitBreakerTripped).toBe(false);
+    expect(emptyFail1.consecutiveFailures).toBe(1);
+    expect(emptyFail1.lastFailureEvidence?.excerpt).toBe("(no output captured)");
+
+    clockMs += 5_000;
+    const ansiOnlyTrip = customEngine.recordFailure({
+      gateId: "oom-gate",
+      excerpt: "\u001b[31m\u001b[0m\u200b",
+      recordedAt: "1999-01-01 forged",
+    });
+    expect(ansiOnlyTrip.circuitBreakerTripped).toBe(true);
+    expect(ansiOnlyTrip.escalation?.actionId).toBe("circuit_breaker_1");
+    expect(ansiOnlyTrip.escalation?.escalatedAt).toBe("2026-11-24T06:00:05.000Z");
+    expect(ansiOnlyTrip.escalation?.failureEvidence?.excerpt).toBe("(no output captured)");
     expect(customEngine.getStatus()).toBe("needs_you");
 
     expect(customEngine.resolveEscalation("circuit_breaker_1", "approved")).toBe(true);
@@ -1120,10 +1207,38 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     );
     expect(resumedStep.dispatched).toBe(true);
 
-    customEngine.recordFailure({ gateId: "lint", excerpt: "second streak 1" });
-    const trip2 = customEngine.recordFailure({ gateId: "lint", excerpt: "second streak 2" });
-    expect(trip2.circuitBreakerTripped).toBe(true);
-    expect(trip2.escalation?.actionId).toBe("circuit_breaker_2");
+    const highRiskEsc = await customEngine.stepAction(
+      {
+        id: "act-high-risk",
+        summary: "Touch auth path",
+        riskCategory: "unit_test",
+        touchesPaths: ["src/auth/login.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    expect(highRiskEsc.evaluation.decision).toBe("needs_you");
+    expect(customEngine.getStatus()).toBe("needs_you");
+
+    const failureDuringHighRisk = customEngine.recordFailure({
+      gateId: "vitest",
+      runId: "run-act-resumed",
+      excerpt: "In-flight run failed while high-risk escalation is pending",
+    });
+    expect(failureDuringHighRisk.consecutiveFailures).toBe(1);
+    expect(failureDuringHighRisk.lastFailureEvidence?.gateId).toBe("vitest");
+    expect(failureDuringHighRisk.circuitBreakerTripped).toBe(false);
+
+    const tripDuringHighRisk = customEngine.recordFailure({
+      gateId: "vitest",
+      excerpt: "Second failure trips circuit breaker alongside high-risk escalation",
+    });
+    expect(tripDuringHighRisk.circuitBreakerTripped).toBe(true);
+    expect(tripDuringHighRisk.escalation?.actionId).toBe("circuit_breaker_2");
+    expect(customEngine.buildStatusReport().pendingEscalations).toHaveLength(2);
+
+    expect(customEngine.resolveEscalation("act-high-risk", "approved")).toBe(true);
+    expect(customEngine.getStatus()).toBe("needs_you");
 
     expect(customEngine.resolveEscalation("circuit_breaker_2", "rejected")).toBe(true);
     expect(customEngine.getStatus()).toBe("stopped");
@@ -1164,22 +1279,29 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(achievedEngine.getStatus()).toBe("achieved");
   });
 
-  it("redacts secrets across all evidence fields, strips ANSI/control/bidi characters, and bounds evidence strictly to <= 2 KiB UTF-8", () => {
+  it("redacts secrets across all evidence fields, strips ANSI/control/bidi characters safely, prevents ReDoS, and bounds evidence strictly to <= 2 KiB UTF-8", () => {
     const secretPayload = [
       "ghp_1234567890abcdef1234567890abcdef1234",
       "github_pat_11ABCDEFG_0123456789abcdefghijklmnopqrstuvwxyz",
+      "glpat-abcdef1234567890abcdef",
+      "npm_1234567890abcdef1234567890abcdef",
       "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+      "sk_live_51H7xK2eZvKYlo2C0abcdefghijkl",
       "xai-abcdefghijklmnopqrstuvwxyz123456",
       "AKIAIOSFODNN7EXAMPLE",
+      "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
       "cdc_1234567890abcdef1234567890abcdef",
       "whsec_1234567890abcdef1234567890abcdef",
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
       "Authorization: Bearer top_secret_bearer_value_999",
       "postgres://dbadmin:Sup3rS3cretPwd@db.internal:5432/app",
       'OPENAI_API_KEY="my-quoted-openai-key"',
+      '{"password":hunter2xyz}',
+      "cli --password cli_secret_pw_999 --token cli_tok_888",
       "DATABASE_PASSWORD=plain_secret_password_123",
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenBodySecretData\n-----END RSA PRIVATE KEY-----",
       "\u001b[31mFAIL\u001b[0m \u202eghp_\u200b999988887777666655554444\u0000",
+      "\u001b[ghp_88887777666655554444333322221111aaaa",
     ].join("\n");
 
     const redacted = sanitizeGateFailureEvidence(
@@ -1207,23 +1329,43 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     for (const rawSecret of [
       "ghp_1234567890abcdef1234567890abcdef1234",
       "github_pat_11ABCDEFG_0123456789abcdefghijklmnopqrstuvwxyz",
+      "glpat-abcdef1234567890abcdef",
+      "npm_1234567890abcdef1234567890abcdef",
       "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+      "sk_live_51H7xK2eZvKYlo2C0abcdefghijkl",
       "xai-abcdefghijklmnopqrstuvwxyz123456",
       "AKIAIOSFODNN7EXAMPLE",
+      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
       "cdc_1234567890abcdef1234567890abcdef",
       "whsec_1234567890abcdef1234567890abcdef",
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
       "top_secret_bearer_value_999",
       "Sup3rS3cretPwd",
       "my-quoted-openai-key",
+      "hunter2xyz",
+      "cli_secret_pw_999",
+      "cli_tok_888",
       "plain_secret_password_123",
       "MIIEowIBAAKCAQEAtokenBodySecretData",
       "999988887777666655554444",
+      "88887777666655554444333322221111aaaa",
+      "hp_888877776666",
       "leaked_rule_token_12345",
       "s3cr3tPass",
     ]) {
       expect(serialized).not.toContain(rawSecret);
     }
+
+    const redosStart = performance.now();
+    const redosEvidence = sanitizeGateFailureEvidence({
+      gateId: "redos-guard",
+      excerpt: `${"eyJ-".repeat(16_384)} ${"sk-".repeat(16_384)}`,
+    });
+    const redosElapsedMs = performance.now() - redosStart;
+    expect(redosElapsedMs).toBeLessThan(200);
+    expect(Buffer.byteLength(JSON.stringify(redosEvidence), "utf8")).toBeLessThanOrEqual(
+      MAX_FAILURE_EVIDENCE_BYTES,
+    );
 
     const boundarySecretPrefix = "A".repeat(1900);
     const oversizedWithBoundarySecret = sanitizeGateFailureEvidence(
@@ -1255,12 +1397,12 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       }),
     ).toThrow(/gateId/);
 
-    expect(() =>
+    expect(
       sanitizeGateFailureEvidence({
         gateId: "lint",
         excerpt: "\u001b[31m\u001b[0m\u200b",
-      }),
-    ).toThrow(/excerpt/);
+      }).excerpt,
+    ).toBe("(no output captured)");
 
     expect(() =>
       sanitizeGateFailureEvidence({
