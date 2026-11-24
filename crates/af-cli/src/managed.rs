@@ -1261,6 +1261,11 @@ fn launch(
     }
     let (placement, channel, delivery, _) = af_review::launch::delivery(provider);
     launch_facts.push(rec("render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n));
+    if provider == "codex"
+        && let Err(why) = af_review::launch::validate_codex_exec_argv(&args)
+    {
+        return Err(fail(format!("invalid codex worker argv: {why}")));
+    }
     if af_core::secret::argv_secret(&args).is_some() {
         return Err(fail("secret_shaped managed argv rejected before launch"));
     }
@@ -1313,6 +1318,13 @@ fn launch(
         if let Ok(value) = std::env::var(key) {
             profile.env.push(((*key).into(), value));
         }
+    }
+    if provider == "codex" {
+        profile.env.extend(
+            af_review::launch::CODEX_TELEMETRY_ENV
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
     }
     let mut argv: Vec<OsString> = vec![provider_path.clone().into()];
     argv.extend(args.iter().map(OsString::from));

@@ -1955,6 +1955,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             &af_sandbox::system_view(),
                         );
                         profile.env.extend(handed_env);
+                        if slot.reviewer.provider == "codex" {
+                            profile.env.extend(
+                                launch::CODEX_TELEMETRY_ENV
+                                    .iter()
+                                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+                            );
+                        }
                         let mut argv: Vec<OsString> = vec![slot.pin.path.clone().into_os_string()];
                         if let Some(s) = session {
                             // Before `-p`: the variadic option ends at the next flag.
@@ -1969,17 +1976,20 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                                 OsString::from(format!("{cap:.6}")),
                             ]);
                         }
-                        argv.extend(
-                            launch::argv_with_exec_args(
-                                &slot.reviewer,
-                                &checkout.to_string_lossy(),
-                                &prefix_file.to_string_lossy(),
-                                &suffix_file.to_string_lossy(),
-                                reviewer_exec_args(req_meta.as_ref(), &slot.reviewer.provider),
-                            )
-                            .into_iter()
-                            .map(OsString::from),
+                        let built_args = launch::argv_with_exec_args(
+                            &slot.reviewer,
+                            &checkout.to_string_lossy(),
+                            &prefix_file.to_string_lossy(),
+                            &suffix_file.to_string_lossy(),
+                            reviewer_exec_args(req_meta.as_ref(), &slot.reviewer.provider),
                         );
+                        if slot.reviewer.provider == "codex"
+                            && let Err(why) = launch::validate_codex_exec_argv(&built_args)
+                        {
+                            refused = Some((format!("invalid codex reviewer argv: {why}"), 1));
+                            break;
+                        }
+                        argv.extend(built_args.into_iter().map(OsString::from));
                         let limits = Limits {
                             timeout: TIMEOUT,
                             grace: af_sandbox::KILL_GRACE,

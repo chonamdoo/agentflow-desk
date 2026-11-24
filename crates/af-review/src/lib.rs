@@ -22,4 +22,5 @@ pub mod grounding;
 pub mod launch;
 pub mod parse;
 pub mod prompt;
+pub mod schema;
 pub mod usage;
