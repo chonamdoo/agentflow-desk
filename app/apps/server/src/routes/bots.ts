@@ -1,6 +1,15 @@
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { CommitInstallRequestSchema } from "@codeden/contracts/bots";
 import { type Context, Hono } from "hono";
+import { consumeApprovalRecord } from "../bots/core/bot-approvals-store";
+import { BotStore } from "../bots/core/bot-store";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { ScenarioImporter } from "../bots/scenarios/scenario-importer";
+import { ScenarioStore } from "../bots/scenarios/scenario-store";
+import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
+import { normalizeSkillRelPath } from "../bots/scenarios/skill-tree-verify";
+import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner";
@@ -39,23 +48,24 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     return actor;
   };
 
+  const isEstopActive = (db: DatabaseSync): boolean => {
+    try {
+      const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      return row?.value === "1";
+    } catch {
+      return true;
+    }
+  };
+
   return new Hono()
     .get("/status", (c) => {
       const actor = requireActor(c);
       if (!actor) {
         return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
       }
-      let estop = false;
-      if (deps.db) {
-        try {
-          const row = deps.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-            | { value?: string }
-            | undefined;
-          estop = row?.value === "1";
-        } catch {
-          estop = true;
-        }
-      }
+      const estop = deps.db ? isEstopActive(deps.db) : false;
       return c.json({
         estop,
         runDriverRunning: deps.runDriver?.isRunning() ?? false,
@@ -134,36 +144,204 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     .post("/packs/commit", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
-      const body = (await c.req.json().catch(() => null)) as { intentId?: string } | null;
-      if (!body || typeof body.intentId !== "string" || !body.intentId.trim()) {
-        return c.json({ error: { code: "invalid_intent", message: "intentId is required" } }, 400);
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
       }
-      return c.json({ accepted: true as const, intentId: body.intentId.trim(), actor: actor.id });
+      const rawBody = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!rawBody || typeof rawBody !== "object") {
+        return c.json({ error: { code: "invalid_request", message: "JSON body required" } }, 400);
+      }
+      const parsed = CommitInstallRequestSchema.safeParse({
+        ...rawBody,
+        ownerId: actor.id,
+      });
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_commit_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid pack commit payload",
+            },
+          },
+          400,
+        );
+      }
+      const db = deps.db;
+      const scenarioStore = new ScenarioStore(db, { skipSchemaInit: true });
+      const botStore = new BotStore(db);
+      const importer = new ScenarioImporter({
+        db,
+        store: scenarioStore,
+        approvals: {
+          consume(req) {
+            const res = consumeApprovalRecord(db, {
+              approvalId: req.approvalId,
+              botId: req.botId,
+              payloadSha256: req.payloadSha256,
+              policyEpoch: req.policyEpoch,
+              nowMs: req.nowMs,
+            });
+            return res.consumed ? { ok: true } : { ok: false, code: res.reason };
+          },
+        },
+        provision: {
+          provisionFromPack(req) {
+            const packRec = scenarioStore.getPackBySha256(req.packSha256);
+            if (!packRec) {
+              throw new Error(`Scenario pack not found: ${req.packSha256}`);
+            }
+            const botId = `bot_${randomUUID().slice(0, 12)}`;
+            const bindingId = `bind_${botId}`;
+            botStore.upsertProviderBinding({
+              bindingId,
+              harness: "claude-code",
+              model: "claude-sonnet-4-6",
+              authMode: "host_cli_login",
+              vaultRef: null,
+              endpoint: null,
+            });
+            const slugBase = packRec.pack.packId.slice(0, 24).replace(/[^a-z0-9-]/gi, "-");
+            const uniqueSlug = `${slugBase}-${botId.slice(-6)}`.toLowerCase();
+            const soulSha256 = createHash("sha256")
+              .update(packRec.pack.instructionsMd || packRec.pack.title, "utf8")
+              .digest("hex");
+            const created = botStore.createBot({
+              botId,
+              slug: uniqueSlug,
+              displayName: packRec.pack.title.slice(0, 64),
+              kind: "specialist",
+              role: packRec.pack.category,
+              soulSha256,
+              autonomyLevel: 0,
+              execTier: 1,
+              bindingId,
+            });
+            return { botId: created.bot.botId, replayed: false };
+          },
+          listConnectorSlots() {
+            const rows = db
+              .prepare("SELECT DISTINCT kind FROM bot_connections WHERE state = 'active'")
+              .all() as unknown as Array<{ readonly kind: string }>;
+            return rows.map((row) => ({ slot: row.kind, credentialed: true }));
+          },
+        },
+        estop: { isEstopped: () => isEstopActive(db) },
+        clock: { nowMs: () => Date.now() },
+      });
+      const result = importer.commitInstall(parsed.data);
+      if (result.status === "rejected") {
+        const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
+        return c.json(
+          { error: { code: result.code, message: `Pack commit rejected: ${result.code}` } },
+          status,
+        );
+      }
+      return c.json(result);
     })
     .post("/:botId/skills/:skillId/approve-script", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
-      const body = (await c.req.json().catch(() => null)) as { relPath?: string } | null;
-      if (!body || typeof body.relPath !== "string" || !body.relPath.startsWith("scripts/")) {
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const body = (await c.req.json().catch(() => null)) as {
+        relPath?: string;
+        approvalId?: string;
+      } | null;
+      if (
+        !body ||
+        typeof body.relPath !== "string" ||
+        typeof body.approvalId !== "string" ||
+        !body.approvalId.trim()
+      ) {
+        return c.json(
+          { error: { code: "invalid_request", message: "relPath and approvalId are required" } },
+          400,
+        );
+      }
+      let normalizedRelPath: string;
+      try {
+        normalizedRelPath = normalizeSkillRelPath(body.relPath);
+      } catch {
+        return c.json(
+          { error: { code: "invalid_script_path", message: "Invalid or escaping script path" } },
+          400,
+        );
+      }
+      if (!normalizedRelPath.startsWith("scripts/")) {
         return c.json(
           { error: { code: "invalid_script_path", message: "relPath must start with scripts/" } },
           400,
         );
       }
-      return c.json({
-        accepted: true as const,
-        botId: c.req.param("botId"),
-        skillId: c.req.param("skillId"),
-        relPath: body.relPath,
+      const botId = c.req.param("botId");
+      const skillId = c.req.param("skillId");
+      const skillStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
+      const skill = skillStore.getSkill(botId, skillId);
+      if (!skill) {
+        return c.json(
+          { error: { code: "skill_not_found", message: "Pinned skill not found" } },
+          404,
+        );
+      }
+      const entry = skill.manifest.find(
+        (m) => m.relPath === normalizedRelPath && m.role === "script",
+      );
+      if (!entry) {
+        return c.json(
+          {
+            error: {
+              code: "script_not_in_manifest",
+              message: "Script not found in pinned skill manifest",
+            },
+          },
+          404,
+        );
+      }
+      const approval = skillStore.recordScriptApproval({
+        botId,
+        skillId,
+        relPath: normalizedRelPath,
+        treeSha256: skill.treeSha256,
+        scriptSha256: entry.sha256,
+        approvalId: body.approvalId.trim(),
+        approvedAt: Date.now(),
       });
+      return c.json({ approved: true as const, approval });
     })
     .post("/:botId/worktrees/:worktreeId/force-delete", (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
-      return c.json({
-        accepted: true as const,
-        botId: c.req.param("botId"),
-        worktreeId: c.req.param("worktreeId"),
-      });
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const botId = c.req.param("botId");
+      const worktreeId = c.req.param("worktreeId");
+      const store = new WorktreeStore(deps.db);
+      const existing = store.getWorktree(worktreeId);
+      if (!existing || existing.botId !== botId) {
+        return c.json(
+          { error: { code: "worktree_not_found", message: "Worktree not found" } },
+          404,
+        );
+      }
+      if (existing.status === "RELEASED") {
+        return c.json(
+          { error: { code: "worktree_already_retired", message: "Worktree is already retired" } },
+          409,
+        );
+      }
+      try {
+        if (existing.status !== "RELEASING") {
+          store.transitionWorktreeStatus(worktreeId, [existing.status], "RELEASING");
+        }
+        const tombstone = store.retireWorktree(worktreeId, "owner_force_delete");
+        return c.json({ retired: true as const, worktreeId, tombstone });
+      } catch (err) {
+        if (err instanceof WorktreeStoreError) {
+          return c.json({ error: { code: err.code, message: err.message } }, 409);
+        }
+        throw err;
+      }
     });
 }

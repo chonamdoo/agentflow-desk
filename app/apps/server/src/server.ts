@@ -7,7 +7,7 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
-import { recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
+import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
@@ -49,8 +49,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const log = opts.log ?? (() => {});
   const paths = ensureHome(opts.dataDir);
   const database = openDatabase(paths.db, opts.migrationsDir);
-  recoverBotPlatformOnBoot({ db: database.client });
-  const botRunDriver = new P45RunDriver({ db: database.client });
   const store = new EventStore(database.db);
   const settings = new SettingsStore(paths.settings);
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
@@ -197,6 +195,32 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           }
         : undefined,
     log,
+  });
+  const botPlatform = createBotPlatformWiring({
+    db: database.client,
+    homeDir: paths.home,
+    runners,
+    afInvoker,
+    resolveRepoPath: (repoId) => {
+      const matched = services.projects
+        .list({ includeArchived: true })
+        .find((project) => project.id === repoId || project.name === repoId);
+      return matched?.path ?? paths.home;
+    },
+  });
+  recoverBotPlatformOnBoot({
+    db: database.client,
+    homeDir: paths.home,
+    arbiter: botPlatform.arbiter,
+    takeover: botPlatform.takeover,
+  });
+  const botRunDriver = new P45RunDriver({
+    db: database.client,
+    approvals: botPlatform.ports.approvals,
+    policy: botPlatform.ports.policy,
+    secrets: botPlatform.ports.secrets,
+    estop: botPlatform.ports.estop,
+    vault: botPlatform.ports.vault,
   });
   const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.

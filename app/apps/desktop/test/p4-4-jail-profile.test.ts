@@ -994,4 +994,54 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       }),
     ).toThrow(JailProfileError);
   });
+
+  it("rejects mountPlan readOnlySubpaths and blockedSubpaths outside workspace on bwrap and Seatbelt", () => {
+    const { pin, fsOps } = makeVirtualPin("/usr/local/bin/bot-tool");
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "b1",
+        workspacesRoot: "/tmp/bot-root",
+        workspaceDir: "/tmp/bot-root/ws1",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/af/proxy.sock",
+        executable: pin,
+        args: [],
+        fsOps,
+        mountPlan: { readOnlySubpaths: ["/Users/victim/.ssh"] },
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      buildSeatbeltProfile({
+        platform: "darwin",
+        botId: "b1",
+        workspacesRoot: "/tmp/bot-root",
+        workspaceDir: "/tmp/bot-root/ws1",
+        proxyPort: 18443,
+        executable: pin,
+        args: [],
+        fsOps,
+        mountPlan: { blockedSubpaths: ["/etc/passwd"] },
+      }),
+    ).toThrow(JailProfileError);
+
+    const bwrapOk = buildBwrapCommand({
+      platform: "linux",
+      botId: "b1",
+      workspacesRoot: "/tmp/bot-root",
+      workspaceDir: "/tmp/bot-root/ws1",
+      proxyPort: 18443,
+      proxyUnixSocketPath: "/run/af/proxy.sock",
+      executable: pin,
+      args: [],
+      fsOps,
+      mountPlan: {
+        readOnlySubpaths: ["/tmp/bot-root/ws1/skills"],
+        blockedSubpaths: ["/tmp/bot-root/ws1/secrets"],
+      },
+    });
+    expect(bwrapOk.args).toContain("/tmp/bot-root/ws1/skills");
+    expect(bwrapOk.args).toContain("/tmp/bot-root/ws1/secrets");
+  });
 });

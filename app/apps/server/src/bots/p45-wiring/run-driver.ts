@@ -3,12 +3,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { PROGRESSIVE_SKILL_META_TOOLS, stableStringify } from "@codeden/contracts/bots";
+import { consumeApprovalRecord } from "../core/bot-approvals-store";
+import type { ArtifactVault } from "../receipts/receipt-validators";
+import { BotRunRuntime } from "../runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../scenarios/progressive-skill-loader";
-import type { ClockPort, EstopPort, SkillTreeFsPort } from "../scenarios/scenario-ports";
+import type {
+  ApprovalsPort,
+  ClockPort,
+  EstopPort,
+  PolicyPort,
+  SecretScanPort,
+  SkillTreeFsPort,
+} from "../scenarios/scenario-ports";
 import { SkillCatalogStore } from "../scenarios/skill-catalog-store";
 import { LazyToolCatalog, type RegisteredCatalogTool } from "../tool-catalog/lazy-tool-catalog";
-import { OccurrenceOutbox } from "../watches/occurrence-outbox";
+import { type ClaimedOutboxItem, OccurrenceOutbox } from "../watches/occurrence-outbox";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
+
+export type OccurrenceDispatchOutcome = "completed" | "retry" | "failed";
 
 export interface RunDriverTurnContext {
   readonly runId: string;
@@ -26,11 +38,18 @@ export interface P45RunDriverOptions {
   readonly db: DatabaseSync;
   readonly estop?: EstopPort;
   readonly clock?: ClockPort;
+  readonly approvals?: ApprovalsPort;
+  readonly policy?: PolicyPort;
+  readonly secrets?: SecretScanPort;
+  readonly vault?: ArtifactVault;
   readonly skillTreeFs?: SkillTreeFsPort;
   readonly scratchRoot?: string;
   readonly catalogTools?: readonly RegisteredCatalogTool[];
   readonly pollIntervalMs?: number;
   readonly consumerOwnerId?: string;
+  readonly onOccurrenceClaimed?: (
+    item: ClaimedOutboxItem,
+  ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
 }
 
 export class P45RunDriver {
@@ -40,13 +59,18 @@ export class P45RunDriver {
   private readonly skillStore: SkillCatalogStore;
   private readonly skillLoader: ProgressiveSkillLoader;
   private readonly toolCatalog: LazyToolCatalog;
+  private readonly runRuntime: BotRunRuntime;
   private readonly estop: EstopPort;
   private readonly clock: ClockPort;
   private readonly pollIntervalMs: number;
   private readonly consumerOwnerId: string;
+  private readonly onOccurrenceClaimed?: (
+    item: ClaimedOutboxItem,
+  ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
   private readonly runPrefixes = new Map<string, RunDriverTurnContext>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
+  private draining = false;
 
   constructor(opts: P45RunDriverOptions) {
     this.db = opts.db;
@@ -66,38 +90,89 @@ export class P45RunDriver {
     this.outbox = new OccurrenceOutbox(this.db);
     this.handoffDispatch = new HandoffDispatch(this.db);
     this.skillStore = new SkillCatalogStore(this.db, { skipSchemaInit: true });
+    this.runRuntime = new BotRunRuntime(this.db, {
+      vault: opts.vault ?? { get: () => null },
+      now: () => this.clock.nowMs(),
+      skipSchemaInit: true,
+      approvalConsumer: {
+        consume(req) {
+          const res = consumeApprovalRecord(opts.db, {
+            approvalId: req.approvalId,
+            botId: req.botId,
+            payloadSha256: req.payloadSha256,
+            policyEpoch: req.policyEpoch,
+            nowMs: req.nowMs,
+          });
+          return res.consumed ? { consumed: true } : { consumed: false, reason: res.reason };
+        },
+      },
+    });
     const fallbackFs: SkillTreeFsPort = {
       resolveSkillRoot: () => null,
       verifyTree: () => ({ ok: false, reason: "skill_fs_unconfigured" }),
       readFileNoFollow: () => ({ ok: false, code: "not_found" }),
     };
+    const approvalsPort: ApprovalsPort = opts.approvals ?? {
+      consume(req) {
+        const res = consumeApprovalRecord(opts.db, {
+          approvalId: req.approvalId,
+          botId: req.botId,
+          payloadSha256: req.payloadSha256,
+          policyEpoch: req.policyEpoch,
+          nowMs: req.nowMs,
+        });
+        return res.consumed ? { ok: true } : { ok: false, code: res.reason };
+      },
+    };
+    const policyPort: PolicyPort = opts.policy ?? {
+      decide: (req) => ({
+        verdict: "deny",
+        policyEpoch: req.policyEpoch,
+        reason: "policy_unconfigured",
+      }),
+    };
     this.skillLoader = new ProgressiveSkillLoader({
       store: this.skillStore,
       fs: opts.skillTreeFs ?? fallbackFs,
       scratchRoot: opts.scratchRoot ?? join(tmpdir(), "afdesk-skill-scratch"),
-      approvals: { consume: () => ({ ok: false, code: "approval_unconfigured" }) },
-      policy: {
-        decide: (req) => ({
-          verdict: "deny",
-          policyEpoch: req.policyEpoch,
-          reason: "unconfigured",
-        }),
-      },
+      approvals: approvalsPort,
+      policy: policyPort,
       jail: {
         run: async () => ({ exitCode: 1, stdoutRef: "", closed: true, timedOut: false }),
       },
       estop: this.estop,
       clock: this.clock,
+      secretScanner: opts.secrets,
     });
     this.toolCatalog = new LazyToolCatalog({
       grants: { isToolGranted: () => false },
-      policy: { decide: () => ({ kind: "deny", rule: "unconfigured" }) },
+      policy: {
+        decide: (req) => {
+          const res = policyPort.decide({
+            botId: req.botId,
+            runId: req.runId,
+            actionClass: req.actionClass,
+            target: req.toolName,
+            taint: req.taint,
+            policyEpoch: req.policyEpoch,
+            payloadSha256: createHash("sha256").update(req.toolName, "utf8").digest("hex"),
+          });
+          if (res.verdict === "allow") return { kind: "allow", rule: "p45_policy_allow" };
+          if (res.verdict === "ask") return { kind: "ask", rule: res.reason ?? "p45_policy_ask" };
+          return { kind: "deny", rule: res.reason ?? "p45_policy_deny" };
+        },
+      },
       securityContext: {
-        getRunSecurityContext: () => ({
-          taint: 1,
-          authorityCeiling: 0,
-          policyEpoch: 1,
-        }),
+        getRunSecurityContext: (runId) => {
+          const run = this.runRuntime.getRun(runId);
+          return run
+            ? {
+                taint: run.taint ? 1 : 0,
+                authorityCeiling: run.authorityCeiling,
+                policyEpoch: run.policyEpoch,
+              }
+            : { taint: 1, authorityCeiling: 0, policyEpoch: 1 };
+        },
       },
     });
     for (const tool of opts.catalogTools ?? []) {
@@ -105,6 +180,15 @@ export class P45RunDriver {
     }
     this.pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     this.consumerOwnerId = opts.consumerOwnerId ?? "desk-run-driver";
+    this.onOccurrenceClaimed = opts.onOccurrenceClaimed;
+  }
+
+  getSkillLoader(): ProgressiveSkillLoader {
+    return this.skillLoader;
+  }
+
+  getToolCatalog(): LazyToolCatalog {
+    return this.toolCatalog;
   }
 
   isClassBEnabled(): boolean {
@@ -115,7 +199,7 @@ export class P45RunDriver {
     if (this.started) return;
     this.started = true;
     this.timer = setInterval(() => {
-      this.drainOnce();
+      void this.drainOnce();
     }, this.pollIntervalMs);
     this.timer.unref?.();
   }
@@ -134,24 +218,94 @@ export class P45RunDriver {
     return this.started;
   }
 
-  drainOnce(): { readonly claimedDeliveries: number; readonly expiredHandoffs: number } {
-    if (this.estop.isEstopped()) {
-      return { claimedDeliveries: 0, expiredHandoffs: 0 };
+  private dispatchClaimedOccurrenceDefault(item: ClaimedOutboxItem): OccurrenceDispatchOutcome {
+    const occ = item.occurrence;
+    if (this.runRuntime.getRun(occ.runId)) {
+      return "completed";
     }
-    const nowMs = this.clock.nowMs();
-    const delivery = this.outbox.claimNextDue({
-      consumerId: this.consumerOwnerId,
-      leaseMs: 30_000,
-      nowMs,
+    const botRow = this.db
+      .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
+      .get(occ.botId) as { policy_epoch?: number; state?: string } | undefined;
+    if (!botRow || botRow.state === "archived") {
+      return "failed";
+    }
+    this.runRuntime.createRun({
+      runId: occ.runId,
+      botId: occ.botId,
+      domain: "custom",
+      chainId: occ.occurrenceId,
+      routineId: occ.routineId,
+      rootPrincipal: occ.source,
+      taint: occ.taint === 1,
+      authorityCeiling: occ.authorityCeiling,
+      policyEpoch: typeof botRow.policy_epoch === "number" ? botRow.policy_epoch : 1,
     });
-    let expiredCount = 0;
-    this.handoffDispatch.sweepExpiredHandoffs(nowMs, () => {
-      expiredCount += 1;
-    });
-    return {
-      claimedDeliveries: delivery ? 1 : 0,
-      expiredHandoffs: expiredCount,
-    };
+    return "completed";
+  }
+
+  async drainOnce(): Promise<{
+    readonly claimedDeliveries: number;
+    readonly completedDeliveries: number;
+    readonly expiredHandoffs: number;
+  }> {
+    if (this.draining || this.estop.isEstopped()) {
+      return { claimedDeliveries: 0, completedDeliveries: 0, expiredHandoffs: 0 };
+    }
+    this.draining = true;
+    try {
+      const nowMs = this.clock.nowMs();
+      let expiredCount = 0;
+      this.handoffDispatch.sweepExpiredHandoffs(nowMs, () => {
+        expiredCount += 1;
+      });
+
+      const claimed = this.outbox.claimNextDue({
+        consumerId: this.consumerOwnerId,
+        leaseMs: 30_000,
+        nowMs,
+      });
+      if (!claimed) {
+        return {
+          claimedDeliveries: 0,
+          completedDeliveries: 0,
+          expiredHandoffs: expiredCount,
+        };
+      }
+
+      let outcome: OccurrenceDispatchOutcome;
+      try {
+        outcome = this.onOccurrenceClaimed
+          ? await this.onOccurrenceClaimed(claimed)
+          : this.dispatchClaimedOccurrenceDefault(claimed);
+      } catch {
+        outcome = "retry";
+      }
+
+      let completedDeliveries = 0;
+      if (outcome === "completed") {
+        const acked = this.outbox.completeDelivery({
+          deliveryId: claimed.delivery.deliveryId,
+          consumerId: this.consumerOwnerId,
+          nowMs: this.clock.nowMs(),
+        });
+        if (acked) completedDeliveries = 1;
+      } else {
+        this.outbox.failDelivery({
+          deliveryId: claimed.delivery.deliveryId,
+          consumerId: this.consumerOwnerId,
+          nowMs: this.clock.nowMs(),
+          retryable: outcome === "retry",
+        });
+      }
+
+      return {
+        claimedDeliveries: 1,
+        completedDeliveries,
+        expiredHandoffs: expiredCount,
+      };
+    } finally {
+      this.draining = false;
+    }
   }
 
   assembleTurnContext(opts: {

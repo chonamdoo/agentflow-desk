@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import type {
   McpLinkResponse,
   RunnerBackendId,
@@ -304,14 +305,23 @@ async function executeCommandInner(core: RunnerCore, command: RunnerCommand): Pr
       return core.files.execute(command);
 
     case "botWorkspace.scanNestedRepos": {
-      const normalizedTarget = resolve(command.workspaceRoot);
+      const resolveRealOrNormalized = (rawPath: string): string => {
+        const abs = resolve(rawPath);
+        try {
+          return realpathSync(abs);
+        } catch {
+          return abs;
+        }
+      };
+      const isSameOrInside = (parentPath: string, childPath: string): boolean => {
+        const rel = relative(parentPath, childPath);
+        return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+      };
+      const normalizedTarget = resolveRealOrNormalized(command.workspaceRoot);
       const blocked = command.forbiddenCodingRoots ?? [];
       for (const root of blocked) {
-        const normalizedBlocked = resolve(root);
-        if (
-          normalizedTarget === normalizedBlocked ||
-          normalizedTarget.startsWith(`${normalizedBlocked}/`)
-        ) {
+        const normalizedBlocked = resolveRealOrNormalized(root);
+        if (isSameOrInside(normalizedBlocked, normalizedTarget)) {
           throw new CommandError(
             "invalid",
             "botWorkspace command refused: target overlaps forbidden coding common root",

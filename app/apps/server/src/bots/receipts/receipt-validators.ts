@@ -1,25 +1,11 @@
 import { createHash } from "node:crypto";
 import { inflateRawSync, inflateSync } from "node:zlib";
-import { CompiledPageBundleSchema } from "@codeden/contracts/bots";
+import { CompiledPageBundleSchema, P45_DELIVERABLE_TYPES } from "@codeden/contracts/bots";
 import { z } from "zod";
 import { IcsCalendarValidator } from "../content/artifact-export";
 import { verifyCompiledPageBundle } from "../pages/sandboxed-page-compiler";
 
-export const DELIVERABLE_TYPES = [
-  "csv",
-  "pdf",
-  "media",
-  "image_set",
-  "email_draft",
-  "post_draft",
-  "research_report",
-  "ledger_entry",
-  "skill_patch",
-  "external_effect",
-  "af_run",
-  "bot_page",
-  "calendar_ics",
-] as const;
+export const DELIVERABLE_TYPES = P45_DELIVERABLE_TYPES;
 
 export type DeliverableType = (typeof DELIVERABLE_TYPES)[number];
 

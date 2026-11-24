@@ -506,7 +506,7 @@ export class CredentialBroker {
 
   async forward(
     request: BrokerForwardRequest,
-    upstreamFetch: UpstreamFetcher,
+    upstreamFetch: UpstreamFetcher = createPinnedSafeUpstreamFetcher(),
   ): Promise<BrokerForwardResult> {
     this.syncPersistedEstop();
     if (this.estopped) {
@@ -796,9 +796,21 @@ export class CredentialBroker {
   }
 }
 
+const DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_UPSTREAM_TOTAL_TIMEOUT_MS = 30_000;
+
 export function createPinnedSafeUpstreamFetcher(
   ssrfOptions: SsrfPolicyOptions = {},
+  limits: {
+    readonly maxResponseBytes?: number;
+    readonly totalTimeoutMs?: number;
+  } = {},
 ): UpstreamFetcher {
+  const maxResponseBytes = Math.max(
+    1024,
+    limits.maxResponseBytes ?? DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES,
+  );
+  const totalTimeoutMs = Math.max(1000, limits.totalTimeoutMs ?? DEFAULT_UPSTREAM_TOTAL_TIMEOUT_MS);
   return async (call: UpstreamFetchCall): Promise<UpstreamFetchResponse> => {
     const validated = await assertDestinationAllowed(call.url, ssrfOptions);
     const guard = createSafeEgressGuard([validated], ssrfOptions);
@@ -806,24 +818,58 @@ export function createPinnedSafeUpstreamFetcher(
       throw new Error("Pinned safe upstream fetcher requires https:");
     }
     return new Promise<UpstreamFetchResponse>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const deadlineTimer = setTimeout(() => {
+        if (settled) return;
+        req.destroy(new Error("Upstream request exceeded total deadline"));
+      }, totalTimeoutMs);
+      deadlineTimer.unref?.();
+
+      const finishResolve = (value: UpstreamFetchResponse) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        resolvePromise(value);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        rejectPromise(err);
+      };
+
       const req = httpsRequest(
         validated.url,
         {
           method: call.method,
           headers: call.headers,
           lookup: guard.lookup,
-          timeout: 30_000,
+          timeout: totalTimeoutMs,
         },
         (res) => {
           const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          let totalBytes = 0;
+          res.on("data", (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > maxResponseBytes) {
+              const limitErr = new Error(
+                `Upstream response exceeded maxResponseBytes (${maxResponseBytes})`,
+              );
+              res.destroy(limitErr);
+              req.destroy(limitErr);
+              finishReject(limitErr);
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("error", finishReject);
           res.on("end", () => {
             const headers: Record<string, string> = {};
             for (const [k, v] of Object.entries(res.headers)) {
               if (typeof v === "string") headers[k] = v;
               else if (Array.isArray(v)) headers[k] = v.join(", ");
             }
-            resolvePromise({
+            finishResolve({
               status: res.statusCode ?? 502,
               headers,
               body: Buffer.concat(chunks).toString("utf8"),
@@ -831,7 +877,7 @@ export function createPinnedSafeUpstreamFetcher(
           });
         },
       );
-      req.on("error", rejectPromise);
+      req.on("error", finishReject);
       req.on("timeout", () => {
         req.destroy(new Error("Upstream request timed out"));
       });

@@ -47,7 +47,7 @@ import { afRetroRoutes } from "./af-retro";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
-import { createBotsRoutes } from "./bots";
+import { type BotRouteActor, createBotsRoutes } from "./bots";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
 import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
@@ -68,6 +68,19 @@ import { usageRoutes } from "./usage";
 import { errorResponse, queryOf } from "./validate";
 import { speechRoutes, voiceRoutes } from "./voice";
 import { utilityRoutes, workbenchRoutes } from "./workbench";
+
+export function resolveBotRouteActor(
+  c: Parameters<typeof isRemoteRequest>[0],
+): BotRouteActor | undefined {
+  const mobile = getRequestMobileSession(c.req.raw);
+  if (mobile) {
+    return mobile.scope === "mobile:readonly"
+      ? undefined
+      : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
+  }
+  if (isRemoteRequest(c)) return undefined;
+  return { kind: "desktop_owner", id: "local-human" };
+}
 
 export interface ApiContext {
   services: AppServices;
@@ -355,16 +368,7 @@ export function createApi(ctx: ApiContext) {
         createBotsRoutes({
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
-          resolveActor: (c) => {
-            const mobile = getRequestMobileSession(c.req.raw);
-            if (mobile) {
-              return mobile.scope === "mobile:readonly"
-                ? undefined
-                : { kind: "mobile_owner", id: mobile.id ?? "mobile-human" };
-            }
-            if (isRemoteRequest(c)) return undefined;
-            return { kind: "desktop_owner", id: "local-human" };
-          },
+          resolveActor: resolveBotRouteActor,
         }),
       )
       .route(

@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   AfDelegationManager,
   SqliteAfDelegationStore,
@@ -33,7 +34,11 @@ import {
 } from "../src/bots/receipts/receipt-validators";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../src/bots/runtime/run-fsm";
 import { SkillCatalogStore } from "../src/bots/scenarios/skill-catalog-store";
+import { OccurrenceOutbox } from "../src/bots/watches/occurrence-outbox";
+import { WorktreeStore } from "../src/bots/worktrees/worktree-store";
 import { openDatabase } from "../src/db/client";
+import { setRequestMobileSession } from "../src/network/ingress";
+import { resolveBotRouteActor } from "../src/routes/api";
 import { createBotsRoutes } from "../src/routes/bots";
 import { buildVaultAad, sealVaultValue, type VaultAadBinding } from "../src/security/vault-crypto";
 
@@ -67,17 +72,27 @@ function seedPrimaryBot(db: DatabaseSync, botId = "bot-union-1", slug = "union-b
 }
 
 describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
-  it("(a) round-trips real AfDelegationManager through P4-2 receipt-validators and verifies non-destructive W-7 registry composition", async () => {
+  it("(a) round-trips real AfDelegationManager through P4-2 receipt-validators, rejects missing run.done evidence, and resolves repo cwd", async () => {
     const headCommit = "1".repeat(40);
     const scopeSha = "2".repeat(64);
     const diffSnapshot = "diff --git a/src/ok.ts b/src/ok.ts\n+export const unionOk = true;\n";
+    const expectedRepoPath = "/tmp/af-union-repo-path";
+    const seenStatusCwds: string[] = [];
+    let emitRunDoneEvent = true;
+    let includeScopeSha = true;
+
     const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
-      resolveRepoPath: () => process.cwd(),
+      resolveRepoPath: (repoId) => (repoId === "repo-union" ? expectedRepoPath : "/tmp/other"),
       invoker: {
         af: async (call) => {
           if (call.argv[0] === "start") {
-            return { code: 0, stdout: JSON.stringify({ run_id: "af-union-run-1" }), stderr: "" };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ run_id: `af-union-run-${call.argv.join("-")}` }),
+              stderr: "",
+            };
           }
+          seenStatusCwds.push(call.cwd);
           if (call.argv[0] === "status" && call.argv.includes("--summary")) {
             return {
               code: 0,
@@ -87,14 +102,18 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
                 head_commit: headCommit,
                 diff_snapshot: diffSnapshot,
                 diff_summary: "1 file changed",
-                scope_exec_output_sha256: scopeSha,
+                ...(includeScopeSha ? { scope_exec_output_sha256: scopeSha } : {}),
               }),
               stderr: "",
             };
           }
           return {
             code: 0,
-            stdout: JSON.stringify([{ event: "run.done", commit: headCommit }]),
+            stdout: JSON.stringify(
+              emitRunDoneEvent
+                ? [{ event: "run.done", commit: headCommit }]
+                : [{ event: "run.step", step: 1 }],
+            ),
             stderr: "",
           };
         },
@@ -127,7 +146,52 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
 
       const observed = await manager.verifyCompletion(submitted.delegation.delegationId);
       expect(observed.status).toBe("DONE_VERIFIED");
+      expect(seenStatusCwds.length).toBeGreaterThanOrEqual(2);
+      expect(seenStatusCwds.every((cwd) => cwd === expectedRepoPath)).toBe(true);
       if (observed.status !== "DONE_VERIFIED") return;
+
+      emitRunDoneEvent = false;
+      const missingRunDone = await manager.delegate({
+        botId: "bot-1",
+        runId: "run-2",
+        stepId: "step-af-2",
+        repoId: "repo-union",
+        allowedRepoIds: ["repo-union"],
+        task: "Implement feature B",
+        acceptance: "Tests pass B",
+        taint: 0,
+        autonomyLevel: 2,
+      });
+      expect(missingRunDone.outcome).toBe("submitted");
+      if (missingRunDone.outcome !== "submitted") return;
+      const rejectedNoEvent = await manager.verifyCompletion(
+        missingRunDone.delegation.delegationId,
+      );
+      expect(rejectedNoEvent.status).toBe("FAILED");
+      if (rejectedNoEvent.status === "FAILED") {
+        expect(rejectedNoEvent.reason).toBe("missing_run_done_evidence");
+      }
+
+      emitRunDoneEvent = true;
+      includeScopeSha = false;
+      const missingScope = await manager.delegate({
+        botId: "bot-1",
+        runId: "run-3",
+        stepId: "step-af-3",
+        repoId: "repo-union",
+        allowedRepoIds: ["repo-union"],
+        task: "Implement feature C",
+        acceptance: "Tests pass C",
+        taint: 0,
+        autonomyLevel: 2,
+      });
+      expect(missingScope.outcome).toBe("submitted");
+      if (missingScope.outcome !== "submitted") return;
+      const rejectedNoScope = await manager.verifyCompletion(missingScope.delegation.delegationId);
+      expect(rejectedNoScope.status).toBe("FAILED");
+      if (rejectedNoScope.status === "FAILED") {
+        expect(rejectedNoScope.reason).toBe("missing_run_done_evidence");
+      }
 
       const validatorPayload = toAfRunValidatorPayload(observed.receipt);
       const bytes = Buffer.from(JSON.stringify(validatorPayload), "utf8");
@@ -318,7 +382,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
     }
   });
 
-  it("(c) decrypts real P3-2 VaultCrypto envelopes through the P4-4 OpaqueFill single-process adapter with AAD enforcement", async () => {
+  it("(c) decrypts real P3-2 VaultCrypto envelopes through P4-4 OpaqueFill with AAD enforcement and verifies atomic disk vault integrity", async () => {
     const masterKey = randomBytes(32);
     const binding: VaultAadBinding = {
       hostId: "host-union-1",
@@ -359,56 +423,138 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
     await expect(
       adapter.vault.decrypt(binding.vaultId, buildVaultAad(wrongOriginBinding), wrongOriginBinding),
     ).rejects.toThrow();
+
+    const dir = mkdtempSync(join(tmpdir(), "af-vault-check-"));
+    try {
+      const diskVault = createDiskArtifactVault(dir);
+      const stored = diskVault.put("immutable-artifact");
+      expect(diskVault.get(stored.vaultRef)?.sha256).toBe(stored.sha256);
+      writeFileSync(join(dir, "deliverables", "sha256", stored.sha256), "tampered-bytes");
+      expect(diskVault.get(stored.vaultRef)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
-  it("(d) enforces boot recovery of persisted desk_flags.estop, InputArbiter none, and TakeoverController BLOCKED_RECOVERY", () => {
+  it("(d) recovers runs through BotRunRuntime FSM with hash-chained events and dispatches outbox occurrences in P45RunDriver", async () => {
     const db = openDatabase(":memory:");
     try {
       seedPrimaryBot(db.client, "bot-boot-1", "boot-bot");
       const now = 1_700_000_000_000;
+      const runtime = new BotRunRuntime(db.client, {
+        vault: new MemoryArtifactVault(),
+        now: () => now,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+
+      runtime.createRun({
+        runId: "run-boot-running",
+        botId: "bot-boot-1",
+        domain: "browser_ops",
+        chainId: "chain-boot-1",
+        rootPrincipal: "owner",
+        taint: true,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+        tokenBudget: 5000,
+      });
+      runtime.transitionRun("run-boot-running", "RUNNING");
+      const step = runtime.planStep({
+        stepId: "step-boot-se",
+        runId: "run-boot-running",
+        kind: "tool",
+        actionClass: "write_external",
+        sideEffect: true,
+      });
+      runtime.startStep(step.stepId);
+
+      runtime.createRun({
+        runId: "run-boot-deleg",
+        botId: "bot-boot-1",
+        domain: "custom",
+        chainId: "chain-boot-2",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+        tokenBudget: 5000,
+      });
+      runtime.transitionRun("run-boot-deleg", "RUNNING");
+      runtime.transitionRun("run-boot-deleg", "WAITING_DELEGATION");
+
+      const nonEstopReport = recoverBotPlatformOnBoot({
+        db: db.client,
+        arbiter: new InputArbiter({ initialOwner: "bot" }),
+        takeover: new TakeoverController({ arbiter: new InputArbiter() }),
+        nowMs: now + 500,
+      });
+      expect(nonEstopReport.estopActive).toBe(false);
+      expect(nonEstopReport.markedUncertainSteps).toBe(1);
+      expect(runtime.getStep("step-boot-se")?.state).toBe("uncertain");
+      expect(runtime.getRun("run-boot-running")?.state).toBe("NEEDS_YOU");
+      expect(runtime.getRun("run-boot-deleg")?.state).toBe("WAITING_DELEGATION");
+      expect(runtime.verifyRunEventChain("run-boot-running").valid).toBe(true);
+
+      runtime.createRun({
+        runId: "run-boot-queued",
+        botId: "bot-boot-1",
+        domain: "inbox",
+        chainId: "chain-boot-3",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+        tokenBudget: 5000,
+      });
       db.client
         .prepare("UPDATE desk_flags SET value = '1', updated_at = ? WHERE key = 'estop'")
-        .run(now);
-      db.client
-        .prepare(
-          `INSERT INTO bot_runs (
-            run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling,
-            policy_epoch, state, token_budget, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          "run-boot-1",
-          "bot-boot-1",
-          "browser_ops",
-          "chain-boot-1",
-          "owner",
-          1,
-          1,
-          1,
-          "RUNNING",
-          5000,
-          now,
-          now,
-        );
+        .run(now + 1000);
 
       const arbiter = new InputArbiter({ initialOwner: "bot" });
       const takeover = new TakeoverController({ arbiter });
-      const report = recoverBotPlatformOnBoot({
+      const estopReport = recoverBotPlatformOnBoot({
         db: db.client,
         arbiter,
         takeover,
-        nowMs: now + 1000,
+        nowMs: now + 1500,
       });
+      expect(estopReport.estopActive).toBe(true);
+      expect(estopReport.arbiterOwner).toBe("none");
+      expect(estopReport.takeoverState).toBe("ESTOPPED");
+      expect(runtime.getRun("run-boot-queued")?.state).toBe("ESTOPPED");
+      expect(runtime.getRun("run-boot-deleg")?.state).toBe("ESTOPPED");
+      expect(runtime.getRun("run-boot-running")?.state).toBe("ESTOPPED");
+      expect(runtime.verifyRunEventChain("run-boot-queued").valid).toBe(true);
+      expect(runtime.verifyRunEventChain("run-boot-deleg").valid).toBe(true);
 
-      expect(report.estopActive).toBe(true);
-      expect(report.recoveredRuns).toBe(1);
-      expect(report.arbiterOwner).toBe("none");
-      expect(report.takeoverState).toBe("BLOCKED_RECOVERY");
-
-      const row = db.client
-        .prepare("SELECT state, taint FROM bot_runs WHERE run_id = 'run-boot-1'")
-        .get() as { state: string; taint: number };
-      expect(row).toEqual({ state: "ESTOPPED", taint: 1 });
+      db.client
+        .prepare("UPDATE desk_flags SET value = '0', updated_at = ? WHERE key = 'estop'")
+        .run(now + 2000);
+      const outbox = new OccurrenceOutbox(db.client);
+      const recorded = outbox.enqueueOccurrenceAtomic({
+        botId: "bot-boot-1",
+        routineId: "rt-union-1",
+        routineRev: 1,
+        source: "schedule",
+        externalOccurrenceKey: "tick-union-001",
+        taint: 0,
+        authorityCeiling: 1,
+        payload: { slot: 1 },
+        nowMs: now + 2100,
+      });
+      const driver = new P45RunDriver({
+        db: db.client,
+        clock: { nowMs: () => now + 2200 },
+      });
+      const drained = await driver.drainOnce();
+      expect(drained.claimedDeliveries).toBe(1);
+      expect(drained.completedDeliveries).toBe(1);
+      expect(runtime.getRun(recorded.runId)?.state).toBe("QUEUED");
+      const delRow = db.client
+        .prepare("SELECT state FROM bot_outbox_deliveries WHERE delivery_id = ?")
+        .get(recorded.deliveryId) as { state: string };
+      expect(delRow.state).toBe("completed");
     } finally {
       db.close();
     }
@@ -553,12 +699,13 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
     }
   });
 
-  it("(f) enforces 150-skill Discovery <= 32 KiB and 20-turn KV-cache prefix invariance across P45RunDriver + mobile route blocking", async () => {
+  it("(f) enforces falsifiable 150-skill Discovery <= 32 KiB, 20-turn KV-cache prefix invariance, real api.ts mobile blocking, and persisted POST routes", async () => {
     const db = openDatabase(":memory:");
     try {
       seedPrimaryBot(db.client, "bot-disc-1", "disc-bot");
       const skillStore = new SkillCatalogStore(db.client, { skipSchemaInit: true });
       const now = 1_700_000_000_000;
+      const scriptSha = sha256Hex("#!/bin/sh\necho ok\n");
       for (let i = 0; i < 150; i += 1) {
         const id = `skill-${String(i + 1).padStart(3, "0")}`;
         skillStore.pinSkillMetadata({
@@ -579,6 +726,17 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
               bytes: 12_288,
               inert: false,
             },
+            ...(i === 0
+              ? [
+                  {
+                    relPath: "scripts/check.sh",
+                    role: "script" as const,
+                    sha256: scriptSha,
+                    bytes: 18,
+                    inert: true,
+                  },
+                ]
+              : []),
           ],
           instructionsBytes: 12_288,
           origin: "owner",
@@ -586,7 +744,21 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         });
       }
 
-      const driver = new P45RunDriver({ db: db.client });
+      const driver = new P45RunDriver({
+        db: db.client,
+        catalogTools: [
+          {
+            toolName: "crm.list_contacts",
+            group: "crm",
+            description: "List CRM contacts",
+            actionClass: "read_local",
+            reversible: true,
+            inputZodSchema: z.object({}),
+            inputJsonSchema: { type: "object", properties: {} },
+            execute: async () => ({ contacts: [] }),
+          },
+        ],
+      });
       const firstTurn = driver.assembleTurnContext({
         runId: "run-kv-1",
         botId: "bot-disc-1",
@@ -604,37 +776,142 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         "catalog_execute",
       ]);
 
+      const skillLoader = driver.getSkillLoader();
+      const toolCatalog = driver.getToolCatalog();
       for (let turn = 1; turn < 20; turn += 1) {
-        const ctx = driver.assembleTurnContext({
-          runId: "run-kv-1",
-          botId: "bot-disc-1",
-          baseSystemPrompt: "SOUL: Primary Bot",
-        });
-        expect(ctx.prefixSha256).toBe(firstTurn.prefixSha256);
+        skillLoader.searchSkills("bot-disc-1", `Skill ${turn}`, 3);
+        const freshDiscovery = skillLoader.buildDiscoveryIndex("bot-disc-1");
+        const freshMetaNames = toolCatalog.getStaticMetaTools().map((d) => d.name);
+        expect(freshDiscovery.indexSha256).toBe(firstTurn.discoveryIndexSha256);
+        expect(freshMetaNames).toEqual(["catalog_search", "catalog_load", "catalog_execute"]);
       }
-      driver.closeRun("run-kv-1");
 
-      const mobileRoutes = createBotsRoutes({
+      skillStore.pinSkillMetadata({
+        botId: "bot-disc-1",
+        skillId: "skill-151",
+        gitCommit: "e".repeat(40),
+        treeSha256: sha256Hex("tree:skill-151"),
+        name: "Skill 151",
+        description: "Extra skill proving falsifiability",
+        triggers: ["extra"],
+        allowedTools: [],
+        version: "1.0.0",
+        manifest: [
+          {
+            relPath: "SKILL.md",
+            role: "skill_md",
+            sha256: sha256Hex("md:skill-151"),
+            bytes: 128,
+            inert: false,
+          },
+        ],
+        instructionsBytes: 128,
+        origin: "owner",
+        pinnedAt: now + 1,
+      });
+      const newRunTurn = driver.assembleTurnContext({
+        runId: "run-kv-2",
+        botId: "bot-disc-1",
+        baseSystemPrompt: "SOUL: Primary Bot",
+      });
+      expect(newRunTurn.prefixSha256).not.toBe(firstTurn.prefixSha256);
+      driver.closeRun("run-kv-1");
+      driver.closeRun("run-kv-2");
+
+      const routes = createBotsRoutes({
         db: db.client,
         runDriver: driver,
-        resolveActor: () => ({ kind: "mobile_owner", id: "mobile-1" }),
+        resolveActor: resolveBotRouteActor,
       });
-      const mobileCommitRes = await mobileRoutes.request("/packs/commit", {
+
+      const roReq = new Request("http://127.0.0.1/status");
+      setRequestMobileSession(roReq, { id: "mob-ro-1", scope: "mobile:readonly" });
+      expect((await routes.request(roReq)).status).toBe(401);
+
+      const mobGetReq = new Request("http://127.0.0.1/");
+      setRequestMobileSession(mobGetReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      expect((await routes.request(mobGetReq)).status).toBe(200);
+
+      const mobCommitReq = new Request("http://127.0.0.1/packs/commit", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ intentId: "intent-1" }),
       });
-      expect(mobileCommitRes.status).toBe(403);
+      setRequestMobileSession(mobCommitReq, { id: "mob-owner-1", scope: "mobile:standard" });
+      expect((await routes.request(mobCommitReq)).status).toBe(403);
 
-      const desktopRoutes = createBotsRoutes({
-        db: db.client,
-        runDriver: driver,
-        resolveActor: () => ({ kind: "desktop_owner", id: "desktop-1" }),
+      const loopbackEnv = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+
+      const unauthRemoteRes = await routes.request("/bot-disc-1/skills/skill-001/approve-script", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ relPath: "scripts/check.sh", approvalId: "appr-unauth" }),
       });
-      const desktopBotsRes = await desktopRoutes.request("/");
-      expect(desktopBotsRes.status).toBe(200);
-      const desktopBotsJson = (await desktopBotsRes.json()) as { bots: Array<{ botId: string }> };
-      expect(desktopBotsJson.bots.some((b) => b.botId === "bot-disc-1")).toBe(true);
+      expect(unauthRemoteRes.status).toBe(401);
+
+      const escapeScriptRes = await routes.request(
+        "/bot-disc-1/skills/skill-001/approve-script",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ relPath: "scripts/../evil.sh", approvalId: "appr-bad-1" }),
+        },
+        loopbackEnv,
+      );
+      expect(escapeScriptRes.status).toBe(400);
+
+      const validScriptRes = await routes.request(
+        "/bot-disc-1/skills/skill-001/approve-script",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ relPath: "scripts/check.sh", approvalId: "appr-script-1" }),
+        },
+        loopbackEnv,
+      );
+      expect(validScriptRes.status).toBe(200);
+      expect(
+        skillStore.getScriptApproval("bot-disc-1", "skill-001", "scripts/check.sh")?.approvalId,
+      ).toBe("appr-script-1");
+
+      const wtRuntime = new BotRunRuntime(db.client, {
+        vault: new MemoryArtifactVault(),
+        now: () => now,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      wtRuntime.createRun({
+        runId: "run-wt-1",
+        botId: "bot-disc-1",
+        domain: "custom",
+        chainId: "chain-wt-1",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch: 1,
+        tokenBudget: 5000,
+      });
+      const wtStore = new WorktreeStore(db.client);
+      const wt = wtStore.allocateWorktree({
+        worktreeId: "wt-force-1",
+        botId: "bot-disc-1",
+        runId: "run-wt-1",
+        repoId: "repo-1",
+        slug: "force-del-slug",
+        canonicalPath: "/tmp/desk/bots/bot-disc-1/inspection-checkouts/force-del-slug",
+        mirrorRepoPath: "/tmp/desk/bots/bot-disc-1/inspection-repos/repo-1.git",
+        commitSha: "f".repeat(40),
+        lockReason: "inspect",
+      });
+      const forceDelRes = await routes.request(
+        `/bot-disc-1/worktrees/${wt.worktreeId}/force-delete`,
+        {
+          method: "POST",
+        },
+        loopbackEnv,
+      );
+      expect(forceDelRes.status).toBe(200);
+      expect(wtStore.isSlugOrPathRetired("force-del-slug", wt.canonicalPath)).toBe(true);
     } finally {
       db.close();
     }

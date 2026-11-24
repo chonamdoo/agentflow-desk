@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import type { RunnerCommandResult } from "@codeden/contracts";
 import type {
   P45ActionClass,
   P45ArtifactVault,
@@ -13,19 +14,22 @@ import {
   unsealVaultValue,
   type VaultAadBinding,
 } from "../../security/vault-crypto";
+import type { RunnerRouter } from "../../services/runner-port";
 import type {
   AfFreshStatusRead,
   AfSubmitResult,
   ControlBridgePort,
   TamperGatePort,
 } from "../af-delegation/af-delegation";
-import type { InputArbiter } from "../computer/input-arbiter";
+import { CredentialBroker } from "../box/credential-broker";
+import { SqliteEstopStore } from "../box/harness-gate";
+import { InputArbiter } from "../computer/input-arbiter";
 import type {
   ApprovalConsumePort,
   OpaqueFillExecutorPort,
   VaultPort,
 } from "../computer/opaque-fill";
-import type { TakeoverController } from "../computer/takeover-fsm";
+import { TakeoverController } from "../computer/takeover-fsm";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
@@ -34,6 +38,7 @@ import {
   type ArtifactVaultBlob,
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
+import { BotRunRuntime } from "../runtime/run-fsm";
 import {
   type ApprovalsPort,
   defaultP45SecretScanner,
@@ -52,10 +57,12 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
   const baseDir = resolve(homeDir, "deliverables", "sha256");
   mkdirSync(baseDir, { recursive: true });
 
-  const filePathFor = (vaultRef: string): string | null => {
-    const clean = vaultRef.trim().replace(/^sha256:/, "");
-    if (!SHA256_RE.test(clean)) return null;
-    return join(baseDir, clean);
+  const parseExpectedSha = (vaultRef: string): string | null => {
+    const clean = vaultRef
+      .trim()
+      .replace(/^sha256:/, "")
+      .toLowerCase();
+    return SHA256_RE.test(clean) ? clean : null;
   };
 
   const put = (content: Buffer | string): ArtifactVaultBlob => {
@@ -63,16 +70,28 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const target = join(baseDir, sha256);
     if (!existsSync(target)) {
-      writeFileSync(target, bytes);
+      const tmpPath = join(baseDir, `.tmp-${sha256}-${randomUUID()}`);
+      try {
+        writeFileSync(tmpPath, bytes, { mode: 0o600 });
+        renameSync(tmpPath, target);
+      } catch (err) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {}
+        throw err;
+      }
     }
     return { vaultRef: `sha256:${sha256}`, bytes: Buffer.from(bytes), sha256 };
   };
 
   const get = (vaultRef: string): (ArtifactVaultBlob & P45ArtifactVaultBlob) | null => {
-    const target = filePathFor(vaultRef);
-    if (!target || !existsSync(target)) return null;
+    const expectedSha = parseExpectedSha(vaultRef);
+    if (!expectedSha) return null;
+    const target = join(baseDir, expectedSha);
+    if (!existsSync(target)) return null;
     const bytes = readFileSync(target);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (sha256 !== expectedSha) return null;
     return { vaultRef, bytes, sha256 };
   };
 
@@ -164,6 +183,72 @@ function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
   }
 }
 
+function parseAfEventsStream(raw: string): Record<string, unknown>[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (item): item is Record<string, unknown> =>
+          item !== null && typeof item === "object" && !Array.isArray(item),
+      );
+    }
+    if (parsed !== null && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      if (Array.isArray(obj.events)) {
+        return obj.events.filter(
+          (item): item is Record<string, unknown> =>
+            item !== null && typeof item === "object" && !Array.isArray(item),
+        );
+      }
+      return [obj];
+    }
+  } catch {}
+  const events: Record<string, unknown>[] = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean) continue;
+    const obj = parseJsonObjectSafe(clean);
+    if (obj) events.push(obj);
+  }
+  return events;
+}
+
+function findRunDoneEvent(
+  events: readonly Record<string, unknown>[],
+): Record<string, unknown> | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev) continue;
+    const tag =
+      typeof ev.type === "string"
+        ? ev.type
+        : typeof ev.event === "string"
+          ? ev.event
+          : typeof ev.kind === "string"
+            ? ev.kind
+            : "";
+    if (tag === "run.done") return ev;
+  }
+  return null;
+}
+
+function extractSha256Field(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const lower = val.trim().toLowerCase();
+      if (SHA256_RE.test(lower)) return lower;
+    }
+  }
+  return undefined;
+}
+
 export interface AfCommandBridgeCall {
   readonly kind: "read" | "write";
   readonly argv: string[];
@@ -177,23 +262,30 @@ export interface AfCommandBridgeResult {
   readonly stderr: string;
 }
 
-export interface AfCommandBridge {
-  readonly af: (call: AfCommandBridgeCall) => Promise<AfCommandBridgeResult>;
-}
+export type AfCommandBridge =
+  | ((call: AfCommandBridgeCall) => Promise<AfCommandBridgeResult>)
+  | {
+      readonly af: (call: AfCommandBridgeCall) => Promise<AfCommandBridgeResult>;
+    };
 
 export function createRealAfControlBridgeAdapter(opts: {
   readonly invoker: AfCommandBridge;
   readonly resolveRepoPath: (repoId: string) => string;
+  readonly resolveRunRepoId?: (afRunId: string) => string | undefined;
+  readonly defaultCwd?: string;
 }): {
   readonly controlBridge: ControlBridgePort;
   readonly tamperGate: TamperGatePort;
 } {
+  const runRepoByAfRunId = new Map<string, string>();
   const invokeAf = async (
     kind: "read" | "write",
     argv: readonly string[],
     cwd: string,
-  ): Promise<AfCommandBridgeResult> =>
-    opts.invoker.af({ kind, argv: [...argv], cwd, timeoutMs: 30_000 });
+  ): Promise<AfCommandBridgeResult> => {
+    const call: AfCommandBridgeCall = { kind, argv: [...argv], cwd, timeoutMs: 30_000 };
+    return typeof opts.invoker === "function" ? opts.invoker(call) : opts.invoker.af(call);
+  };
 
   const controlBridge: ControlBridgePort = {
     async submitRun(input): Promise<AfSubmitResult> {
@@ -227,14 +319,19 @@ export function createRealAfControlBridgeAdapter(opts: {
       if (!afRunId) {
         throw new Error("af start did not return a run_id");
       }
+      runRepoByAfRunId.set(afRunId, input.repoId);
       return { afRunId };
     },
 
     async readRunStatus(afRunId: string): Promise<AfFreshStatusRead> {
+      const mappedRepoId = runRepoByAfRunId.get(afRunId) ?? opts.resolveRunRepoId?.(afRunId);
+      const cwd = mappedRepoId
+        ? opts.resolveRepoPath(mappedRepoId)
+        : (opts.defaultCwd ?? process.cwd());
       const summaryRes = await invokeAf(
         "read",
         ["status", "--summary", "--json", "--run", afRunId],
-        process.cwd(),
+        cwd,
       );
       if (summaryRes.code !== 0) {
         throw new Error(`af status --summary failed (exit=${String(summaryRes.code)})`);
@@ -242,7 +339,7 @@ export function createRealAfControlBridgeAdapter(opts: {
       const eventsRes = await invokeAf(
         "read",
         ["status", "--events", "--json", "--run", afRunId],
-        process.cwd(),
+        cwd,
       );
       if (eventsRes.code !== 0) {
         throw new Error(`af status --events failed (exit=${String(eventsRes.code)})`);
@@ -256,29 +353,43 @@ export function createRealAfControlBridgeAdapter(opts: {
         stateRaw === "cancelled"
           ? stateRaw
           : "running";
-      const runDoneEventSha256 = createHash("sha256")
-        .update(eventsRes.stdout, "utf8")
-        .digest("hex");
+      const events = parseAfEventsStream(eventsRes.stdout);
+      const runDoneEvent = findRunDoneEvent(events);
+      const runDoneEventSha256 = runDoneEvent
+        ? (extractSha256Field(runDoneEvent, ["event_sha256", "sha256", "run_done_event_sha256"]) ??
+          createHash("sha256").update(JSON.stringify(runDoneEvent), "utf8").digest("hex"))
+        : undefined;
+      const scopeExecOutputSha256 =
+        extractSha256Field(summary, ["scope_exec_output_sha256", "scopeExecOutputSha256"]) ??
+        extractSha256Field(runDoneEvent, ["scope_exec_output_sha256", "scopeExecOutputSha256"]);
       const headCommitSha =
         typeof summary.head_commit === "string"
           ? summary.head_commit
           : typeof summary.headCommitSha === "string"
             ? summary.headCommitSha
-            : undefined;
+            : typeof runDoneEvent?.commit === "string"
+              ? runDoneEvent.commit
+              : undefined;
+      const fresh =
+        summaryRes.code === 0 &&
+        eventsRes.code === 0 &&
+        summary.stale !== true &&
+        summary.fresh !== false;
+      const resolvedRepoId =
+        typeof summary.repo_id === "string" && summary.repo_id.trim()
+          ? summary.repo_id
+          : (mappedRepoId ?? "");
       return {
         afRunId,
-        repoId: typeof summary.repo_id === "string" ? summary.repo_id : "",
-        fresh: true,
+        repoId: resolvedRepoId,
+        fresh,
         state,
         headCommitSha,
         runDoneEventSha256,
         diffSnapshot: typeof summary.diff_snapshot === "string" ? summary.diff_snapshot : "",
         evidence: {
           diffSummary: typeof summary.diff_summary === "string" ? summary.diff_summary : "",
-          scopeExecOutputSha256:
-            typeof summary.scope_exec_output_sha256 === "string"
-              ? summary.scope_exec_output_sha256
-              : createHash("sha256").update(summaryRes.stdout, "utf8").digest("hex"),
+          scopeExecOutputSha256: scopeExecOutputSha256 ?? "",
         },
       };
     },
@@ -414,14 +525,82 @@ export function createP45PortAdapters(opts: {
   return { approvals, policy, secrets, estop, vault };
 }
 
+export async function scanBotWorkspaceNestedRepos(
+  runners: RunnerRouter,
+  params: {
+    readonly workspaceRoot: string;
+    readonly forbiddenCodingRoots?: readonly string[];
+    readonly maxDepth?: number;
+  },
+): Promise<RunnerCommandResult<"botWorkspace.scanNestedRepos">> {
+  return runners.home().request({
+    name: "botWorkspace.scanNestedRepos",
+    workspaceRoot: params.workspaceRoot,
+    forbiddenCodingRoots: params.forbiddenCodingRoots
+      ? [...params.forbiddenCodingRoots]
+      : undefined,
+    maxDepth: params.maxDepth,
+  });
+}
+
+export interface BotPlatformWiring {
+  readonly ports: ReturnType<typeof createP45PortAdapters>;
+  readonly arbiter: InputArbiter;
+  readonly takeover: TakeoverController;
+  readonly credentialBroker: CredentialBroker;
+  readonly afBridge: ReturnType<typeof createRealAfControlBridgeAdapter> | null;
+  readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
+  readonly scanWorkspaceNestedRepos: (params: {
+    readonly workspaceRoot: string;
+    readonly forbiddenCodingRoots?: readonly string[];
+    readonly maxDepth?: number;
+  }) => Promise<RunnerCommandResult<"botWorkspace.scanNestedRepos">>;
+}
+
+export function createBotPlatformWiring(opts: {
+  readonly db: DatabaseSync;
+  readonly homeDir: string;
+  readonly runners: RunnerRouter;
+  readonly afInvoker?: AfCommandBridge;
+  readonly resolveRepoPath?: (repoId: string) => string;
+}): BotPlatformWiring {
+  const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
+  const arbiter = new InputArbiter();
+  const takeover = new TakeoverController({ arbiter });
+  const credentialBroker = new CredentialBroker({
+    persistedEstop: new SqliteEstopStore(opts.db),
+  });
+  const afBridge =
+    opts.afInvoker && opts.resolveRepoPath
+      ? createRealAfControlBridgeAdapter({
+          invoker: opts.afInvoker,
+          resolveRepoPath: opts.resolveRepoPath,
+          defaultCwd: opts.homeDir,
+        })
+      : null;
+
+  return {
+    ports,
+    arbiter,
+    takeover,
+    credentialBroker,
+    afBridge,
+    createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
+    scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
+  };
+}
+
 export function recoverBotPlatformOnBoot(opts: {
   readonly db: DatabaseSync;
+  readonly homeDir?: string;
   readonly arbiter?: InputArbiter;
   readonly takeover?: TakeoverController;
   readonly nowMs?: number;
 }): {
   readonly estopActive: boolean;
   readonly recoveredRuns: number;
+  readonly markedUncertainSteps: number;
+  readonly requeuedSteps: number;
   readonly arbiterOwner: string | null;
   readonly takeoverState: string | null;
 } {
@@ -431,22 +610,91 @@ export function recoverBotPlatformOnBoot(opts: {
     | undefined;
   const estopActive = estopRow?.value === "1";
 
+  const hasBotRunsTable = Boolean(
+    opts.db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bot_runs'")
+      .get(),
+  );
+
   let recoveredRuns = 0;
-  try {
-    const res = opts.db
-      .prepare(
-        "UPDATE bot_runs SET state = ?, updated_at = ? WHERE state IN ('RUNNING', 'PRECHECK', 'VERIFYING', 'WAITING_DELEGATION')",
-      )
-      .run(estopActive ? "ESTOPPED" : "NEEDS_YOU", now);
-    recoveredRuns = Number(res.changes);
-  } catch {}
+  let markedUncertainSteps = 0;
+  let requeuedSteps = 0;
+
+  if (hasBotRunsTable) {
+    const vault: ArtifactVault = opts.homeDir
+      ? createDiskArtifactVault(opts.homeDir)
+      : { get: () => null };
+    const runtime = new BotRunRuntime(opts.db, {
+      vault,
+      now: () => now,
+      skipSchemaInit: true,
+      approvalConsumer: {
+        consume(req) {
+          const res = consumeApprovalRecord(opts.db, {
+            approvalId: req.approvalId,
+            botId: req.botId,
+            payloadSha256: req.payloadSha256,
+            policyEpoch: req.policyEpoch,
+            nowMs: req.nowMs,
+          });
+          return res.consumed ? { consumed: true } : { consumed: false, reason: res.reason };
+        },
+      },
+    });
+
+    const crashReport = runtime.recoverAfterCrash();
+    markedUncertainSteps = crashReport.markedUncertainStepIds.length;
+    requeuedSteps = crashReport.requeuedStepIds.length;
+    const transitionedIds = new Set<string>(crashReport.escalatedRunIds);
+
+    if (estopActive) {
+      const nonTerminalRows = opts.db
+        .prepare(
+          `SELECT run_id FROM bot_runs
+           WHERE state NOT IN ('DONE','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')
+           ORDER BY created_at ASC`,
+        )
+        .all() as unknown as Array<{ readonly run_id: string }>;
+      for (const row of nonTerminalRows) {
+        runtime.transitionRun(row.run_id, "ESTOPPED", { reasonCode: "boot_estop_active" });
+        transitionedIds.add(row.run_id);
+      }
+    } else {
+      const interruptedRows = opts.db
+        .prepare(
+          `SELECT run_id FROM bot_runs
+           WHERE state IN ('RUNNING', 'PRECHECK', 'VERIFYING')
+           ORDER BY created_at ASC`,
+        )
+        .all() as unknown as Array<{ readonly run_id: string }>;
+      for (const row of interruptedRows) {
+        runtime.transitionRun(row.run_id, "NEEDS_YOU", { reasonCode: "boot_interrupted" });
+        transitionedIds.add(row.run_id);
+      }
+    }
+    recoveredRuns = transitionedIds.size;
+  }
 
   let arbiterOwner: string | null = null;
   if (opts.arbiter) {
     opts.arbiter.setOwner("none");
     arbiterOwner = opts.arbiter.getOwner();
   }
+  if (opts.takeover && estopActive) {
+    if (opts.takeover.getState() === "BLOCKED_RECOVERY") {
+      opts.takeover.recoverToAutonomous({ persistedEstopped: true });
+    } else if (opts.takeover.getState() !== "ESTOPPED") {
+      opts.takeover.estop();
+    }
+  }
   const takeoverState = opts.takeover ? opts.takeover.getState() : null;
 
-  return { estopActive, recoveredRuns, arbiterOwner, takeoverState };
+  return {
+    estopActive,
+    recoveredRuns,
+    markedUncertainSteps,
+    requeuedSteps,
+    arbiterOwner,
+    takeoverState,
+  };
 }

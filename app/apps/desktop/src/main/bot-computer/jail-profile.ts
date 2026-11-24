@@ -491,6 +491,50 @@ export function verifyPinnedExecutable(
   }
 }
 
+function resolveContainedMountSubpath(
+  rawPath: string,
+  workspace: string,
+  platform: JailPlatform,
+  fsOps: PinFsOps,
+): string {
+  if (!rawPath || /[\0\r\n]/.test(rawPath)) {
+    throw new JailProfileError("E_INVALID_WORKSPACE", `Invalid mountPlan path: "${rawPath}"`);
+  }
+  const normalizedWs =
+    platform === "win32"
+      ? workspace.replace(/\\/g, "/").replace(/\/+$/, "")
+      : posix.resolve(workspace);
+  let candidate =
+    platform === "win32" ? rawPath.replace(/\\/g, "/").replace(/\/+$/, "") : posix.resolve(rawPath);
+  if (platform !== "win32" && !isAbsolute(rawPath)) {
+    throw new JailProfileError(
+      "E_INVALID_WORKSPACE",
+      `mountPlan subpath must be absolute: "${rawPath}"`,
+    );
+  }
+  if (fsOps.existsSync?.(candidate)) {
+    try {
+      const real = fsOps.realpathSync(candidate);
+      candidate =
+        platform === "win32" ? real.replace(/\\/g, "/").replace(/\/+$/, "") : posix.resolve(real);
+    } catch {
+      throw new JailProfileError(
+        "E_INVALID_WORKSPACE",
+        `Failed to resolve mountPlan subpath: "${rawPath}"`,
+      );
+    }
+  }
+  const cmpWs = platform === "win32" ? normalizedWs.toLowerCase() : normalizedWs;
+  const cmpCand = platform === "win32" ? candidate.toLowerCase() : candidate;
+  if (cmpCand === cmpWs || !cmpCand.startsWith(`${cmpWs}/`)) {
+    throw new JailProfileError(
+      "E_INVALID_WORKSPACE",
+      `mountPlan subpath escapes workspace "${workspace}": "${rawPath}"`,
+    );
+  }
+  return candidate;
+}
+
 export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec {
   const fsOps = opts.fsOps ?? defaultFsOps();
   assertSafeBotId(opts.botId);
@@ -499,6 +543,12 @@ export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec
   const env = buildCleanEnv(opts.allowedEnv);
   verifyPinnedExecutable(opts.executable, fsOps);
   assertExecutableOutsideWorkspace(opts.executable.realpath, workspace, "darwin");
+  const safeReadOnlySubpaths = (opts.mountPlan?.readOnlySubpaths ?? []).map((sub) =>
+    resolveContainedMountSubpath(sub, workspace, "darwin", fsOps),
+  );
+  const safeBlockedSubpaths = (opts.mountPlan?.blockedSubpaths ?? []).map((sub) =>
+    resolveContainedMountSubpath(sub, workspace, "darwin", fsOps),
+  );
 
   const escapedWorkspace = escapeSeatbeltString(workspace);
   const escapedExec = escapeSeatbeltString(opts.executable.realpath);
@@ -515,17 +565,17 @@ export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec
     '(deny file-read* (regex #"/\\.agent-flow(/|$)"))',
     '(deny file-read* (regex #"/agent-flow(/|$)"))',
     '(deny file-read* (regex #"/\\.git(/|$)"))',
-    ...(opts.mountPlan?.blockedSubpaths ?? []).map(
+    ...safeBlockedSubpaths.map(
       (sub) => `(deny file-read* (subpath "${escapeSeatbeltString(sub)}"))`,
     ),
     `(allow file-write* (subpath "${escapedWorkspace}"))`,
     '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
     '(deny file-write* (regex #"/agent-flow(/|$)"))',
     '(deny file-write* (regex #"/\\.git(/|$)"))',
-    ...(opts.mountPlan?.readOnlySubpaths ?? []).map(
+    ...safeReadOnlySubpaths.map(
       (sub) => `(deny file-write* (subpath "${escapeSeatbeltString(sub)}"))`,
     ),
-    ...(opts.mountPlan?.blockedSubpaths ?? []).map(
+    ...safeBlockedSubpaths.map(
       (sub) => `(deny file-write* (subpath "${escapeSeatbeltString(sub)}"))`,
     ),
     "(deny network*)",
@@ -584,15 +634,20 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
       nestedMountArgs.push("--ro-bind", "/dev/null", target.path);
     }
   }
+  const readOnlyMountArgs: string[] = [];
   for (const roPath of opts.mountPlan?.readOnlySubpaths ?? []) {
-    if (isAbsolute(roPath) && !/[\0\r\n]/.test(roPath)) {
-      nestedMountArgs.push("--ro-bind-try", roPath, roPath);
+    const safeRo = resolveContainedMountSubpath(roPath, workspace, "linux", fsOps);
+    if (PROTECTED_PATH_SEGMENT_RE.test(safeRo)) {
+      throw new JailProfileError(
+        "E_INVALID_WORKSPACE",
+        `mountPlan readOnlySubpath must not target protected path: "${roPath}"`,
+      );
     }
+    readOnlyMountArgs.push("--ro-bind-try", safeRo, safeRo);
   }
   for (const blockedPath of opts.mountPlan?.blockedSubpaths ?? []) {
-    if (isAbsolute(blockedPath) && !/[\0\r\n]/.test(blockedPath)) {
-      nestedMountArgs.push("--tmpfs", blockedPath);
-    }
+    const safeBlocked = resolveContainedMountSubpath(blockedPath, workspace, "linux", fsOps);
+    nestedMountArgs.push("--tmpfs", safeBlocked);
   }
   const args: string[] = [
     "--unshare-all",
@@ -624,6 +679,7 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     "--bind",
     workspace,
     workspace,
+    ...readOnlyMountArgs,
     ...topLevelAfMount,
     ...topLevelGitMount,
     ...nestedMountArgs,
@@ -664,6 +720,12 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
       "Windows AppContainer requires a \\\\.\\pipe\\ proxy path",
     );
   }
+  const safeWinBlocked = (opts.mountPlan?.blockedSubpaths ?? []).map((sub) =>
+    resolveContainedMountSubpath(sub, workspace, "win32", fsOps),
+  );
+  for (const roPath of opts.mountPlan?.readOnlySubpaths ?? []) {
+    resolveContainedMountSubpath(roPath, workspace, "win32", fsOps);
+  }
   const spec: WindowsAppContainerSpec = {
     platform: "win32",
     executablePath: opts.executable.realpath,
@@ -675,7 +737,7 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
       capabilities: [],
       internetClientEnabled: false,
       workspaceWritablePath: workspace,
-      denySubpaths: [".agent-flow", ".git"],
+      denySubpaths: [".agent-flow", "agent-flow", ".git", ...safeWinBlocked],
       namedPipeProxy: pipePath,
     },
     jobObject: {
@@ -856,6 +918,16 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         flag === "--ro-bind" &&
         src === "/dev/null" &&
         (dst.endsWith("/.git") || dst.endsWith("/.agent-flow"))
+      ) {
+        continue;
+      }
+      if (
+        flag === "--ro-bind-try" &&
+        src === dst &&
+        i < afMountIdx &&
+        i < gitMountIdx &&
+        dst.startsWith(`${boundWorkspaceTarget}/`) &&
+        !PROTECTED_PATH_SEGMENT_RE.test(dst)
       ) {
         continue;
       }

@@ -1410,7 +1410,7 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
       if (tables.has("workflow_runs")) {
         db.prepare(
-          "UPDATE workflow_runs SET status = 'NEEDS_YOU', updated_at = ? WHERE status IN ('RUNNING', 'WAITING_HANDOFF')",
+          "UPDATE workflow_runs SET status = 'NEEDS_YOU', updated_at = ? WHERE status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
         ).run(nowMs);
       }
       if (tables.has("bot_pages")) {
@@ -1815,6 +1815,74 @@ async function sanitizeAndVerifyRestoredDeskDb(
       ).cnt;
       if (scriptApprovals !== 0) {
         throw new Error("Post-restore verification failed: bot_skill_script_approvals remain");
+      }
+    }
+    if (tables.has("workflow_runs")) {
+      const openWorkflowRuns = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM workflow_runs WHERE status IN ('PENDING', 'RUNNING', 'WAITING_HANDOFF')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openWorkflowRuns !== 0) {
+        throw new Error("Post-restore verification failed: active workflow_runs remain");
+      }
+    }
+    if (tables.has("bot_occurrences")) {
+      const openOccurrences = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_occurrences WHERE state IN ('pending', 'claimed')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openOccurrences !== 0) {
+        throw new Error("Post-restore verification failed: active bot_occurrences remain");
+      }
+    }
+    if (tables.has("bot_outbox_deliveries")) {
+      const openDeliveries = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_outbox_deliveries WHERE state IN ('pending', 'claimed')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (openDeliveries !== 0) {
+        throw new Error("Post-restore verification failed: active bot_outbox_deliveries remain");
+      }
+    }
+    if (tables.has("p45_install_intents")) {
+      const previewedIntents = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM p45_install_intents WHERE state = 'previewed'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (previewedIntents !== 0) {
+        throw new Error("Post-restore verification failed: previewed p45_install_intents remain");
+      }
+    }
+    if (tables.has("bot_worktree_followups")) {
+      const activeFollowups = (
+        verifyDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM bot_worktree_followups WHERE status IN ('queued', 'dispatching')",
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeFollowups !== 0) {
+        throw new Error("Post-restore verification failed: active bot_worktree_followups remain");
+      }
+    }
+    if (tables.has("bot_watch_cursors")) {
+      const enabledWatches = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM bot_watch_cursors WHERE watch_disabled != 1")
+          .get() as { cnt: number }
+      ).cnt;
+      if (enabledWatches !== 0) {
+        throw new Error("Post-restore verification failed: enabled bot_watch_cursors remain");
       }
     }
 
