@@ -33,6 +33,7 @@ import {
   MemoryArtifactVault,
 } from "../src/bots/receipts/receipt-validators";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../src/bots/runtime/run-fsm";
+import { computeScriptApprovalPayloadSha256 } from "../src/bots/scenarios/progressive-skill-loader";
 import { SkillCatalogStore } from "../src/bots/scenarios/skill-catalog-store";
 import { OccurrenceOutbox } from "../src/bots/watches/occurrence-outbox";
 import { WorktreeStore } from "../src/bots/worktrees/worktree-store";
@@ -72,50 +73,83 @@ function seedPrimaryBot(db: DatabaseSync, botId = "bot-union-1", slug = "union-b
 }
 
 describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
-  it("(a) round-trips real AfDelegationManager through P4-2 receipt-validators, rejects missing run.done evidence, and resolves repo cwd", async () => {
+  it("(a) round-trips real AfDelegationManager through CONTRACTS §26.2 board/summary/watch-events(--after-seq) and P4-2 receipt-validators", async () => {
     const headCommit = "1".repeat(40);
-    const scopeSha = "2".repeat(64);
+    const verifyPayload = [{ step: "test", exitCode: 0, passed: true }];
+    const expectedScopeSha = sha256Hex(JSON.stringify(verifyPayload));
+    const rawRunDoneLine = `{"type":"run.done","seq":1001,"commit":"${headCommit}"}`;
+    const expectedRunDoneSha = sha256Hex(rawRunDoneLine);
     const diffSnapshot = "diff --git a/src/ok.ts b/src/ok.ts\n+export const unionOk = true;\n";
     const expectedRepoPath = "/tmp/af-union-repo-path";
     const seenStatusCwds: string[] = [];
+    const seenStartOrigins: string[] = [];
     let emitRunDoneEvent = true;
-    let includeScopeSha = true;
+    let includeVerifyArray = true;
+    let paginateWatchEvents = true;
 
     const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
-      resolveRepoPath: (repoId) => (repoId === "repo-union" ? expectedRepoPath : "/tmp/other"),
+      resolveRepoPath: (repoId) => {
+        if (repoId === "repo-union") return expectedRepoPath;
+        throw new Error(`Unknown repoId ${repoId}`);
+      },
       invoker: {
         af: async (call) => {
           if (call.argv[0] === "start") {
+            const originIdx = call.argv.indexOf("--origin");
+            if (originIdx >= 0 && call.argv[originIdx + 1]) {
+              seenStartOrigins.push(call.argv[originIdx + 1] as string);
+            }
+            const reqIdx = call.argv.indexOf("--request-id");
+            const reqId = reqIdx >= 0 ? call.argv[reqIdx + 1] : "r1";
             return {
               code: 0,
-              stdout: JSON.stringify({ run_id: `af-union-run-${call.argv.join("-")}` }),
+              stdout: JSON.stringify({ run_id: `af-union-${reqId}` }),
               stderr: "",
             };
           }
           seenStatusCwds.push(call.cwd);
-          if (call.argv[0] === "status" && call.argv.includes("--summary")) {
+          const runIdx = call.argv.indexOf("--run");
+          const afRunId = runIdx >= 0 ? (call.argv[runIdx + 1] as string) : "";
+          if (call.argv.includes("--board")) {
             return {
               code: 0,
               stdout: JSON.stringify({
-                state: "done",
-                repo_id: "repo-union",
-                head_commit: headCommit,
-                diff_snapshot: diffSnapshot,
-                diff_summary: "1 file changed",
-                ...(includeScopeSha ? { scope_exec_output_sha256: scopeSha } : {}),
+                project: { id: "repo-union" },
+                runs: [{ run: afRunId, desired: "done" }],
               }),
               stderr: "",
             };
           }
-          return {
-            code: 0,
-            stdout: JSON.stringify(
-              emitRunDoneEvent
-                ? [{ event: "run.done", commit: headCommit }]
-                : [{ event: "run.step", step: 1 }],
-            ),
-            stderr: "",
-          };
+          if (call.argv.includes("--summary")) {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                summary: {
+                  sha: headCommit,
+                  ...(includeVerifyArray ? { verify: verifyPayload } : {}),
+                  diff_snapshot: diffSnapshot,
+                  diff_summary: "1 file changed",
+                },
+              }),
+              stderr: "",
+            };
+          }
+          if (call.argv.includes("--watch") && call.argv.includes("--events")) {
+            const afterIdx = call.argv.indexOf("--after-seq");
+            if (paginateWatchEvents && afterIdx < 0) {
+              return {
+                code: 1,
+                stdout: '{"type":"run.step","seq":1000}\n',
+                stderr: "max events reached; resume with --after-seq 1000\n",
+              };
+            }
+            return {
+              code: 0,
+              stdout: emitRunDoneEvent ? `${rawRunDoneLine}\n` : '{"type":"run.step","seq":1001}\n',
+              stderr: "",
+            };
+          }
+          return { code: 1, stdout: "", stderr: "unexpected command" };
         },
       },
     });
@@ -142,15 +176,19 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         autonomyLevel: 2,
       });
       expect(submitted.outcome).toBe("submitted");
+      expect(seenStartOrigins).toContain("bot:step-af-1");
       if (submitted.outcome !== "submitted") return;
 
       const observed = await manager.verifyCompletion(submitted.delegation.delegationId);
       expect(observed.status).toBe("DONE_VERIFIED");
-      expect(seenStatusCwds.length).toBeGreaterThanOrEqual(2);
+      expect(seenStatusCwds.length).toBeGreaterThanOrEqual(4);
       expect(seenStatusCwds.every((cwd) => cwd === expectedRepoPath)).toBe(true);
       if (observed.status !== "DONE_VERIFIED") return;
+      expect(observed.receipt.runDoneEventSha256).toBe(expectedRunDoneSha);
+      expect(observed.receipt.scopeExecOutputSha256).toBe(expectedScopeSha);
 
       emitRunDoneEvent = false;
+      paginateWatchEvents = false;
       const missingRunDone = await manager.delegate({
         botId: "bot-1",
         runId: "run-2",
@@ -173,7 +211,7 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       }
 
       emitRunDoneEvent = true;
-      includeScopeSha = false;
+      includeVerifyArray = false;
       const missingScope = await manager.delegate({
         botId: "bot-1",
         runId: "run-3",
@@ -860,19 +898,76 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       );
       expect(escapeScriptRes.status).toBe(400);
 
+      const forgedScriptRes = await routes.request(
+        "/bot-disc-1/skills/skill-001/approve-script",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ relPath: "scripts/check.sh", approvalId: "appr-forged-1" }),
+        },
+        loopbackEnv,
+      );
+      expect(forgedScriptRes.status).toBe(403);
+
+      const scriptNow = Date.now();
+      const scriptPayloadSha = computeScriptApprovalPayloadSha256({
+        botId: "bot-disc-1",
+        skillId: "skill-001",
+        relPath: "scripts/check.sh",
+        treeSha256: sha256Hex("tree:skill-001"),
+        scriptSha256: scriptSha,
+      });
+      const scriptApproval = createApprovalRequestRecord(
+        db.client,
+        {
+          approvalId: "appr-script-cas-1",
+          botId: "bot-disc-1",
+          runId: "skill-approve:bot-disc-1:skill-001",
+          actionId: "approve-script-1",
+          actionClass: "write_scoped",
+          reversible: false,
+          tainted: false,
+          payloadSha256: scriptPayloadSha,
+          ttlSec: 300,
+        },
+        scriptNow,
+      );
+      approveRequestRecord(db.client, scriptApproval.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        nowMs: scriptNow,
+      });
+
       const validScriptRes = await routes.request(
         "/bot-disc-1/skills/skill-001/approve-script",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ relPath: "scripts/check.sh", approvalId: "appr-script-1" }),
+          body: JSON.stringify({
+            relPath: "scripts/check.sh",
+            approvalId: scriptApproval.approvalId,
+          }),
         },
         loopbackEnv,
       );
       expect(validScriptRes.status).toBe(200);
       expect(
         skillStore.getScriptApproval("bot-disc-1", "skill-001", "scripts/check.sh")?.approvalId,
-      ).toBe("appr-script-1");
+      ).toBe("appr-script-cas-1");
+
+      const replayScriptRes = await routes.request(
+        "/bot-disc-1/skills/skill-001/approve-script",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            relPath: "scripts/check.sh",
+            approvalId: scriptApproval.approvalId,
+          }),
+        },
+        loopbackEnv,
+      );
+      expect(replayScriptRes.status).toBe(403);
 
       const wtRuntime = new BotRunRuntime(db.client, {
         vault: new MemoryArtifactVault(),

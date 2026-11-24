@@ -128,6 +128,15 @@ export function BotsPage({
 
   const handleDispatchTicket = (ticket: CardTicketDispatch) => {
     setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
+    void fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        cardId: ticket.cardId,
+        action: ticket.action,
+      }),
+    }).catch(() => {});
     onTicketDispatched?.(ticket);
   };
 

@@ -5,6 +5,8 @@ import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
 import type { Projector } from "./af/projector";
 import type { AfInvokerLike } from "./af/routes-table";
 import type { AfdeskFlagOverrides } from "./afdesk-flags";
+import type { BotPlatformWiring } from "./bots/p45-wiring/adapters";
+import type { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import type { ChannelGateway } from "./channels/gateway";
 import type { ChannelPairingStore, PairingCodeDeliverySink } from "./channels/pairing-store";
 import type { SignedWebhookIngress } from "./channels/webhook-ingress";
@@ -178,6 +180,8 @@ export interface RunningServer {
   projectionDb?: ProjectionDb | null;
   afInvoker?: AfInvokerLike;
   afGuard?: AfLegacyRouteGuard;
+  botPlatform?: BotPlatformWiring;
+  botRunDriver?: P45RunDriver;
   projector?: Projector;
   broadcastResync?: (
     reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

@@ -25,6 +25,7 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
+import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
 import type { ChannelGateway } from "../channels/gateway";
 import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/pairing-store";
@@ -105,6 +106,7 @@ export interface ApiContext {
   afInvoker?: AfInvokerLike;
   botDb?: DatabaseSync;
   botRunDriver?: P45RunDriver;
+  botPlatform?: BotPlatformWiring;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
@@ -368,6 +370,7 @@ export function createApi(ctx: ApiContext) {
         createBotsRoutes({
           db: ctx.botDb,
           runDriver: ctx.botRunDriver,
+          botPlatform: ctx.botPlatform,
           resolveActor: resolveBotRouteActor,
         }),
       )

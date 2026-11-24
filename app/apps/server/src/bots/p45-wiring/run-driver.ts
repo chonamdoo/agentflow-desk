@@ -50,6 +50,7 @@ export interface P45RunDriverOptions {
   readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
+  readonly onRunQueued?: (runId: string) => void | Promise<void>;
 }
 
 export class P45RunDriver {
@@ -67,6 +68,7 @@ export class P45RunDriver {
   private readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
+  private readonly onRunQueued?: (runId: string) => void | Promise<void>;
   private readonly runPrefixes = new Map<string, RunDriverTurnContext>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private started = false;
@@ -181,6 +183,7 @@ export class P45RunDriver {
     this.pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     this.consumerOwnerId = opts.consumerOwnerId ?? "desk-run-driver";
     this.onOccurrenceClaimed = opts.onOccurrenceClaimed;
+    this.onRunQueued = opts.onRunQueued;
   }
 
   getSkillLoader(): ProgressiveSkillLoader {
@@ -189,6 +192,13 @@ export class P45RunDriver {
 
   getToolCatalog(): LazyToolCatalog {
     return this.toolCatalog;
+  }
+
+  listQueuedRuns(limit = 50): readonly string[] {
+    const rows = this.db
+      .prepare("SELECT run_id FROM bot_runs WHERE state = 'QUEUED' ORDER BY created_at ASC LIMIT ?")
+      .all(limit) as unknown as Array<{ readonly run_id: string }>;
+    return rows.map((row) => row.run_id);
   }
 
   isClassBEnabled(): boolean {
@@ -218,7 +228,9 @@ export class P45RunDriver {
     return this.started;
   }
 
-  private dispatchClaimedOccurrenceDefault(item: ClaimedOutboxItem): OccurrenceDispatchOutcome {
+  private async dispatchClaimedOccurrenceDefault(
+    item: ClaimedOutboxItem,
+  ): Promise<OccurrenceDispatchOutcome> {
     const occ = item.occurrence;
     if (this.runRuntime.getRun(occ.runId)) {
       return "completed";
@@ -226,7 +238,7 @@ export class P45RunDriver {
     const botRow = this.db
       .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
       .get(occ.botId) as { policy_epoch?: number; state?: string } | undefined;
-    if (!botRow || botRow.state === "archived") {
+    if (botRow?.state !== "active") {
       return "failed";
     }
     this.runRuntime.createRun({
@@ -240,6 +252,9 @@ export class P45RunDriver {
       authorityCeiling: occ.authorityCeiling,
       policyEpoch: typeof botRow.policy_epoch === "number" ? botRow.policy_epoch : 1,
     });
+    if (this.onRunQueued) {
+      await this.onRunQueued(occ.runId);
+    }
     return "completed";
   }
 
@@ -276,7 +291,7 @@ export class P45RunDriver {
       try {
         outcome = this.onOccurrenceClaimed
           ? await this.onOccurrenceClaimed(claimed)
-          : this.dispatchClaimedOccurrenceDefault(claimed);
+          : await this.dispatchClaimedOccurrenceDefault(claimed);
       } catch {
         outcome = "retry";
       }

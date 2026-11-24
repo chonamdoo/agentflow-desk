@@ -205,7 +205,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const matched = services.projects
         .list({ includeArchived: true })
         .find((project) => project.id === repoId || project.name === repoId);
-      return matched?.path ?? paths.home;
+      if (!matched?.path) {
+        throw new Error(`Unknown registered project for repoId "${repoId}"`);
+      }
+      return matched.path;
     },
   });
   recoverBotPlatformOnBoot({
@@ -272,6 +275,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     services,
     botDb: database.client,
     botRunDriver,
+    botPlatform,
     runnerStatus,
     inboxSnapshot: afInbox.httpSnapshot,
     afInboxCount: afInbox.httpCount,
@@ -463,6 +467,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     projectionDb,
     afInvoker,
     afGuard,
+    botPlatform,
+    botRunDriver,
     projector,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

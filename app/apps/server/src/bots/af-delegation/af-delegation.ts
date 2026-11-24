@@ -73,6 +73,7 @@ export interface AfFreshStatusRead {
 export interface ControlBridgePort {
   submitRun(input: {
     requestId: string;
+    stepId?: string;
     repoId: string;
     task: string;
     acceptance: string;
@@ -667,6 +668,7 @@ export class AfDelegationManager {
       if (existing.status === "PENDING") {
         const submitted = await this.opts.controlBridge.submitRun({
           requestId: existing.requestId,
+          stepId: existing.stepId,
           repoId: req.repoId,
           task: req.task,
           acceptance: req.acceptance,
@@ -748,6 +750,7 @@ export class AfDelegationManager {
 
     const submitted = await this.opts.controlBridge.submitRun({
       requestId,
+      stepId: req.stepId,
       repoId: req.repoId,
       task: req.task,
       acceptance: req.acceptance,

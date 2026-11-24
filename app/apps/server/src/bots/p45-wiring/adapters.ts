@@ -183,70 +183,30 @@ function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
   }
 }
 
-function parseAfEventsStream(raw: string): Record<string, unknown>[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (item): item is Record<string, unknown> =>
-          item !== null && typeof item === "object" && !Array.isArray(item),
-      );
-    }
-    if (parsed !== null && typeof parsed === "object") {
-      const obj = parsed as Record<string, unknown>;
-      if (Array.isArray(obj.events)) {
-        return obj.events.filter(
-          (item): item is Record<string, unknown> =>
-            item !== null && typeof item === "object" && !Array.isArray(item),
-        );
-      }
-      return [obj];
-    }
-  } catch {}
-  const events: Record<string, unknown>[] = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const clean = line.trim();
-    if (!clean) continue;
-    const obj = parseJsonObjectSafe(clean);
-    if (obj) events.push(obj);
-  }
-  return events;
-}
+const AFTER_SEQ_RE = /--after-seq\s+(\d+)/;
+const HEX_40_RE = /^[0-9a-f]{40}$/;
+const ORIGIN_SEG_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_WATCH_EVENT_PAGES = 50;
 
-function findRunDoneEvent(
-  events: readonly Record<string, unknown>[],
-): Record<string, unknown> | null {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i];
-    if (!ev) continue;
+function findRawRunDoneEventLine(rawOutput: string): string | null {
+  let matchedLine: string | null = null;
+  for (const rawLine of rawOutput.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) continue;
+    const obj = parseJsonObjectSafe(rawLine);
+    if (!obj) continue;
     const tag =
-      typeof ev.type === "string"
-        ? ev.type
-        : typeof ev.event === "string"
-          ? ev.event
-          : typeof ev.kind === "string"
-            ? ev.kind
+      typeof obj.type === "string"
+        ? obj.type
+        : typeof obj.event === "string"
+          ? obj.event
+          : typeof obj.kind === "string"
+            ? obj.kind
             : "";
-    if (tag === "run.done") return ev;
-  }
-  return null;
-}
-
-function extractSha256Field(
-  obj: Record<string, unknown> | null,
-  keys: readonly string[],
-): string | undefined {
-  if (!obj) return undefined;
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === "string") {
-      const lower = val.trim().toLowerCase();
-      if (SHA256_RE.test(lower)) return lower;
+    if (tag === "run.done") {
+      matchedLine = rawLine;
     }
   }
-  return undefined;
+  return matchedLine;
 }
 
 export interface AfCommandBridgeCall {
@@ -272,7 +232,6 @@ export function createRealAfControlBridgeAdapter(opts: {
   readonly invoker: AfCommandBridge;
   readonly resolveRepoPath: (repoId: string) => string;
   readonly resolveRunRepoId?: (afRunId: string) => string | undefined;
-  readonly defaultCwd?: string;
 }): {
   readonly controlBridge: ControlBridgePort;
   readonly tamperGate: TamperGatePort;
@@ -290,6 +249,11 @@ export function createRealAfControlBridgeAdapter(opts: {
   const controlBridge: ControlBridgePort = {
     async submitRun(input): Promise<AfSubmitResult> {
       const cwd = opts.resolveRepoPath(input.repoId);
+      const rawStep = input.stepId?.trim() || input.requestId.replace(/[^A-Za-z0-9_-]/g, "");
+      if (!ORIGIN_SEG_RE.test(rawStep)) {
+        throw new Error(`Invalid stepId for af --origin: "${rawStep}"`);
+      }
+      const origin = `bot:${rawStep}`;
       const res = await invokeAf(
         "write",
         [
@@ -299,6 +263,8 @@ export function createRealAfControlBridgeAdapter(opts: {
           input.repoId,
           "--request-id",
           input.requestId,
+          "--origin",
+          origin,
           "--task",
           input.task,
           "--acceptance",
@@ -325,71 +291,140 @@ export function createRealAfControlBridgeAdapter(opts: {
 
     async readRunStatus(afRunId: string): Promise<AfFreshStatusRead> {
       const mappedRepoId = runRepoByAfRunId.get(afRunId) ?? opts.resolveRunRepoId?.(afRunId);
-      const cwd = mappedRepoId
-        ? opts.resolveRepoPath(mappedRepoId)
-        : (opts.defaultCwd ?? process.cwd());
+      if (!mappedRepoId) {
+        throw new Error(`Unknown repoId for afRunId "${afRunId}"`);
+      }
+      const cwd = opts.resolveRepoPath(mappedRepoId);
+
+      const boardRes = await invokeAf(
+        "read",
+        ["status", "--project", mappedRepoId, "--board", "--run", afRunId],
+        cwd,
+      );
+      if (boardRes.code !== 0) {
+        throw new Error(`af status --board failed (exit=${String(boardRes.code)})`);
+      }
+      const board = parseJsonObjectSafe(boardRes.stdout);
+      const boardProject =
+        board && typeof board.project === "object" && board.project !== null
+          ? (board.project as Record<string, unknown>)
+          : null;
+      const boardProjectId = typeof boardProject?.id === "string" ? boardProject.id : "";
+      const boardRuns = Array.isArray(board?.runs)
+        ? (board.runs as Array<Record<string, unknown>>)
+        : [];
+      const primaryRun = boardRuns[0];
+      const boardMatchesRun =
+        boardProjectId === mappedRepoId &&
+        typeof primaryRun?.run === "string" &&
+        primaryRun.run === afRunId;
+      if (!boardMatchesRun) {
+        throw new Error(
+          `af status --board mismatch: expected project=${mappedRepoId} run=${afRunId}`,
+        );
+      }
+      const desiredRaw = typeof primaryRun?.desired === "string" ? primaryRun.desired : "running";
+      const state: AfFreshStatusRead["state"] =
+        desiredRaw === "done" ||
+        desiredRaw === "failed" ||
+        desiredRaw === "needs_you" ||
+        desiredRaw === "cancelled"
+          ? desiredRaw
+          : "running";
+
       const summaryRes = await invokeAf(
         "read",
-        ["status", "--summary", "--json", "--run", afRunId],
+        ["status", "--project", mappedRepoId, "--run", afRunId, "--summary"],
         cwd,
       );
       if (summaryRes.code !== 0) {
         throw new Error(`af status --summary failed (exit=${String(summaryRes.code)})`);
       }
-      const eventsRes = await invokeAf(
-        "read",
-        ["status", "--events", "--json", "--run", afRunId],
-        cwd,
-      );
-      if (eventsRes.code !== 0) {
-        throw new Error(`af status --events failed (exit=${String(eventsRes.code)})`);
+      const summaryEnvelope = parseJsonObjectSafe(summaryRes.stdout) ?? {};
+      const summaryObj =
+        typeof summaryEnvelope.summary === "object" &&
+        summaryEnvelope.summary !== null &&
+        !Array.isArray(summaryEnvelope.summary)
+          ? (summaryEnvelope.summary as Record<string, unknown>)
+          : null;
+      const rawSha = typeof summaryObj?.sha === "string" ? summaryObj.sha.trim().toLowerCase() : "";
+      const headCommitSha = HEX_40_RE.test(rawSha) ? rawSha : undefined;
+      const verifyArr = Array.isArray(summaryObj?.verify) ? summaryObj.verify : null;
+      const scopeExecOutputSha256 = verifyArr
+        ? createHash("sha256").update(JSON.stringify(verifyArr), "utf8").digest("hex")
+        : "";
+
+      let runDoneEventSha256: string | undefined;
+      let eventsComplete = state !== "done";
+      if (state === "done") {
+        let afterSeq: number | undefined;
+        let rawRunDoneLine: string | null = null;
+        for (let page = 0; page < MAX_WATCH_EVENT_PAGES; page += 1) {
+          const watchArgv = [
+            "status",
+            "--project",
+            mappedRepoId,
+            "--run",
+            afRunId,
+            "--watch",
+            "--events",
+            ...(afterSeq !== undefined ? ["--after-seq", String(afterSeq)] : []),
+          ];
+          const eventsRes = await invokeAf("read", watchArgv, cwd);
+          const foundLine = findRawRunDoneEventLine(eventsRes.stdout);
+          if (foundLine !== null) {
+            rawRunDoneLine = foundLine;
+          }
+          if (eventsRes.code === 0) {
+            eventsComplete = true;
+            break;
+          }
+          if (eventsRes.code === 1) {
+            const match = AFTER_SEQ_RE.exec(eventsRes.stderr);
+            const nextSeq = match?.[1] ? Number(match[1]) : Number.NaN;
+            if (
+              Number.isSafeInteger(nextSeq) &&
+              nextSeq >= 0 &&
+              (afterSeq === undefined || nextSeq > afterSeq)
+            ) {
+              afterSeq = nextSeq;
+              continue;
+            }
+          }
+          eventsComplete = false;
+          break;
+        }
+        if (eventsComplete && rawRunDoneLine !== null) {
+          runDoneEventSha256 = createHash("sha256").update(rawRunDoneLine, "utf8").digest("hex");
+        }
       }
-      const summary = parseJsonObjectSafe(summaryRes.stdout) ?? {};
-      const stateRaw = typeof summary.state === "string" ? summary.state : "running";
-      const state: AfFreshStatusRead["state"] =
-        stateRaw === "done" ||
-        stateRaw === "failed" ||
-        stateRaw === "needs_you" ||
-        stateRaw === "cancelled"
-          ? stateRaw
-          : "running";
-      const events = parseAfEventsStream(eventsRes.stdout);
-      const runDoneEvent = findRunDoneEvent(events);
-      const runDoneEventSha256 = runDoneEvent
-        ? (extractSha256Field(runDoneEvent, ["event_sha256", "sha256", "run_done_event_sha256"]) ??
-          createHash("sha256").update(JSON.stringify(runDoneEvent), "utf8").digest("hex"))
-        : undefined;
-      const scopeExecOutputSha256 =
-        extractSha256Field(summary, ["scope_exec_output_sha256", "scopeExecOutputSha256"]) ??
-        extractSha256Field(runDoneEvent, ["scope_exec_output_sha256", "scopeExecOutputSha256"]);
-      const headCommitSha =
-        typeof summary.head_commit === "string"
-          ? summary.head_commit
-          : typeof summary.headCommitSha === "string"
-            ? summary.headCommitSha
-            : typeof runDoneEvent?.commit === "string"
-              ? runDoneEvent.commit
-              : undefined;
-      const fresh =
-        summaryRes.code === 0 &&
-        eventsRes.code === 0 &&
-        summary.stale !== true &&
-        summary.fresh !== false;
-      const resolvedRepoId =
-        typeof summary.repo_id === "string" && summary.repo_id.trim()
-          ? summary.repo_id
-          : (mappedRepoId ?? "");
+
+      const diffSnapshot =
+        typeof summaryObj?.diff_snapshot === "string"
+          ? summaryObj.diff_snapshot
+          : typeof summaryEnvelope.diff_snapshot === "string"
+            ? summaryEnvelope.diff_snapshot
+            : "";
+      const diffSummary =
+        typeof summaryObj?.diff_summary === "string"
+          ? summaryObj.diff_summary
+          : typeof summaryEnvelope.diff_summary === "string"
+            ? summaryEnvelope.diff_summary
+            : verifyArr
+              ? `${verifyArr.length} verify entry(s)`
+              : "";
+
       return {
         afRunId,
-        repoId: resolvedRepoId,
-        fresh,
+        repoId: boardProjectId,
+        fresh: boardMatchesRun && summaryRes.code === 0 && eventsComplete,
         state,
         headCommitSha,
         runDoneEventSha256,
-        diffSnapshot: typeof summary.diff_snapshot === "string" ? summary.diff_snapshot : "",
+        diffSnapshot,
         evidence: {
-          diffSummary: typeof summary.diff_summary === "string" ? summary.diff_summary : "",
-          scopeExecOutputSha256: scopeExecOutputSha256 ?? "",
+          diffSummary,
+          scopeExecOutputSha256,
         },
       };
     },
@@ -575,7 +610,6 @@ export function createBotPlatformWiring(opts: {
       ? createRealAfControlBridgeAdapter({
           invoker: opts.afInvoker,
           resolveRepoPath: opts.resolveRepoPath,
-          defaultCwd: opts.homeDir,
         })
       : null;
 

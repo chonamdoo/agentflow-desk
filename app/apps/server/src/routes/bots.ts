@@ -1,14 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { CommitInstallRequestSchema } from "@codeden/contracts/bots";
+import {
+  CommitInstallRequestSchema,
+  ImportBundleFileSchema,
+  ImportFormatSchema,
+} from "@codeden/contracts/bots";
 import { type Context, Hono } from "hono";
+import { z } from "zod";
 import { consumeApprovalRecord } from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
+import type { BotPlatformWiring } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { ProgressiveSkillLoader } from "../bots/scenarios/progressive-skill-loader";
 import { ScenarioImporter } from "../bots/scenarios/scenario-importer";
 import { ScenarioStore } from "../bots/scenarios/scenario-store";
 import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
-import { normalizeSkillRelPath } from "../bots/scenarios/skill-tree-verify";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 
 export interface BotRouteActor {
@@ -19,8 +27,28 @@ export interface BotRouteActor {
 export interface BotsRoutesDeps {
   readonly db?: DatabaseSync;
   readonly runDriver?: P45RunDriver;
+  readonly botPlatform?: BotPlatformWiring;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
+
+const PreviewInstallBodySchema = z.object({
+  format: ImportFormatSchema,
+  files: z.array(ImportBundleFileSchema).min(1),
+  gitCommit: z.string().optional(),
+});
+
+const TicketDispatchBodySchema = z.object({
+  cardId: z.string().trim().min(1).max(128),
+  action: z.enum(["approve", "reject", "take_control", "hand_back", "skip"]),
+  botId: z.string().trim().min(1).max(128).optional(),
+  note: z.string().max(512).optional(),
+});
+
+const WorkspaceScanBodySchema = z.object({
+  workspaceRoot: z.string().trim().min(1).max(1024),
+  forbiddenCodingRoots: z.array(z.string().trim().min(1)).optional(),
+  maxDepth: z.number().int().min(1).max(32).optional(),
+});
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
   const requireActor = (c: Context): BotRouteActor | null => {
@@ -59,6 +87,83 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
     }
   };
 
+  const buildImporter = (db: DatabaseSync): ScenarioImporter => {
+    const scenarioStore = new ScenarioStore(db, { skipSchemaInit: true });
+    const botStore = new BotStore(db);
+    return new ScenarioImporter({
+      db,
+      store: scenarioStore,
+      approvals: deps.botPlatform?.ports.approvals ?? {
+        consume(req) {
+          const res = consumeApprovalRecord(db, {
+            approvalId: req.approvalId,
+            botId: req.botId,
+            payloadSha256: req.payloadSha256,
+            policyEpoch: req.policyEpoch,
+            nowMs: req.nowMs,
+          });
+          return res.consumed ? { ok: true } : { ok: false, code: res.reason };
+        },
+      },
+      provision: {
+        provisionFromPack(req) {
+          const packRec = scenarioStore.getPackBySha256(req.packSha256);
+          if (!packRec) {
+            throw new Error(`Scenario pack not found: ${req.packSha256}`);
+          }
+          const botId = `bot_${randomUUID().slice(0, 12)}`;
+          const existingBinding = db
+            .prepare("SELECT binding_id FROM provider_bindings ORDER BY binding_id ASC LIMIT 1")
+            .get() as { binding_id?: string } | undefined;
+          let bindingId = existingBinding?.binding_id;
+          if (!bindingId) {
+            bindingId = `bind_${botId}`;
+            botStore.upsertProviderBinding({
+              bindingId,
+              harness: "claude-code",
+              model: "claude-sonnet-4-6",
+              authMode: "host_cli_login",
+              vaultRef: null,
+              endpoint: null,
+            });
+          }
+          const slugBase = packRec.pack.packId.slice(0, 24).replace(/[^a-z0-9-]/gi, "-");
+          const uniqueSlug = `${slugBase}-${botId.slice(-6)}`.toLowerCase();
+          const soulSha256 = createHash("sha256")
+            .update(packRec.pack.instructionsMd || packRec.pack.title, "utf8")
+            .digest("hex");
+          const created = botStore.createBot({
+            botId,
+            slug: uniqueSlug,
+            displayName: packRec.pack.title.slice(0, 64),
+            kind: "specialist",
+            role: packRec.pack.category,
+            soulSha256,
+            autonomyLevel: 0,
+            execTier: 1,
+            bindingId,
+          });
+          return { botId: created.bot.botId, replayed: false };
+        },
+        listConnectorSlots() {
+          const rows = db
+            .prepare("SELECT DISTINCT connector_id, vault_ref FROM bot_connections")
+            .all() as unknown as Array<{
+            readonly connector_id: string;
+            readonly vault_ref: string | null;
+          }>;
+          return rows.map((row) => ({
+            slot: row.connector_id,
+            credentialed: row.vault_ref !== null,
+          }));
+        },
+      },
+      estop: deps.botPlatform?.ports.estop ?? { isEstopped: () => isEstopActive(db) },
+      clock: { nowMs: () => Date.now() },
+      secretScanner: deps.botPlatform?.ports.secrets,
+    });
+  };
+
   return new Hono()
     .get("/status", (c) => {
       const actor = requireActor(c);
@@ -70,6 +175,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         estop,
         runDriverRunning: deps.runDriver?.isRunning() ?? false,
         classBEnabled: deps.runDriver?.isClassBEnabled() ?? false,
+        arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
+        takeoverState: deps.botPlatform?.takeover.getState() ?? null,
+        activeBrokerGrants: deps.botPlatform?.credentialBroker.activeGrantCount() ?? 0,
+        afBridgeReady: Boolean(deps.botPlatform?.afBridge),
       });
     })
     .get("/", (c) => {
@@ -141,6 +250,34 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         .all(botId);
       return c.json({ playbooks });
     })
+    .post("/packs/preview", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = PreviewInstallBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_preview_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid pack preview payload",
+            },
+          },
+          400,
+        );
+      }
+      const importer = buildImporter(deps.db);
+      const preview = importer.previewInstall({
+        ownerId: actor.id,
+        format: parsed.data.format,
+        files: parsed.data.files,
+        gitCommit: parsed.data.gitCommit,
+      });
+      return c.json(preview);
+    })
     .post("/packs/commit", async (c) => {
       const actor = requireDesktopOwner(c);
       if (actor instanceof Response) return actor;
@@ -166,68 +303,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const db = deps.db;
-      const scenarioStore = new ScenarioStore(db, { skipSchemaInit: true });
-      const botStore = new BotStore(db);
-      const importer = new ScenarioImporter({
-        db,
-        store: scenarioStore,
-        approvals: {
-          consume(req) {
-            const res = consumeApprovalRecord(db, {
-              approvalId: req.approvalId,
-              botId: req.botId,
-              payloadSha256: req.payloadSha256,
-              policyEpoch: req.policyEpoch,
-              nowMs: req.nowMs,
-            });
-            return res.consumed ? { ok: true } : { ok: false, code: res.reason };
-          },
-        },
-        provision: {
-          provisionFromPack(req) {
-            const packRec = scenarioStore.getPackBySha256(req.packSha256);
-            if (!packRec) {
-              throw new Error(`Scenario pack not found: ${req.packSha256}`);
-            }
-            const botId = `bot_${randomUUID().slice(0, 12)}`;
-            const bindingId = `bind_${botId}`;
-            botStore.upsertProviderBinding({
-              bindingId,
-              harness: "claude-code",
-              model: "claude-sonnet-4-6",
-              authMode: "host_cli_login",
-              vaultRef: null,
-              endpoint: null,
-            });
-            const slugBase = packRec.pack.packId.slice(0, 24).replace(/[^a-z0-9-]/gi, "-");
-            const uniqueSlug = `${slugBase}-${botId.slice(-6)}`.toLowerCase();
-            const soulSha256 = createHash("sha256")
-              .update(packRec.pack.instructionsMd || packRec.pack.title, "utf8")
-              .digest("hex");
-            const created = botStore.createBot({
-              botId,
-              slug: uniqueSlug,
-              displayName: packRec.pack.title.slice(0, 64),
-              kind: "specialist",
-              role: packRec.pack.category,
-              soulSha256,
-              autonomyLevel: 0,
-              execTier: 1,
-              bindingId,
-            });
-            return { botId: created.bot.botId, replayed: false };
-          },
-          listConnectorSlots() {
-            const rows = db
-              .prepare("SELECT DISTINCT kind FROM bot_connections WHERE state = 'active'")
-              .all() as unknown as Array<{ readonly kind: string }>;
-            return rows.map((row) => ({ slot: row.kind, credentialed: true }));
-          },
-        },
-        estop: { isEstopped: () => isEstopActive(db) },
-        clock: { nowMs: () => Date.now() },
-      });
+      const importer = buildImporter(deps.db);
       const result = importer.commitInstall(parsed.data);
       if (result.status === "rejected") {
         const status = result.code === "E_INTENT_NOT_FOUND" ? 404 : 409;
@@ -247,6 +323,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const body = (await c.req.json().catch(() => null)) as {
         relPath?: string;
         approvalId?: string;
+        runId?: string;
       } | null;
       if (
         !body ||
@@ -259,55 +336,81 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      let normalizedRelPath: string;
-      try {
-        normalizedRelPath = normalizeSkillRelPath(body.relPath);
-      } catch {
-        return c.json(
-          { error: { code: "invalid_script_path", message: "Invalid or escaping script path" } },
-          400,
-        );
-      }
-      if (!normalizedRelPath.startsWith("scripts/")) {
-        return c.json(
-          { error: { code: "invalid_script_path", message: "relPath must start with scripts/" } },
-          400,
-        );
-      }
       const botId = c.req.param("botId");
       const skillId = c.req.param("skillId");
-      const skillStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
-      const skill = skillStore.getSkill(botId, skillId);
-      if (!skill) {
-        return c.json(
-          { error: { code: "skill_not_found", message: "Pinned skill not found" } },
-          404,
-        );
+      const db = deps.db;
+      const botRow = db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
+        | { policy_epoch?: number }
+        | undefined;
+      if (!botRow || typeof botRow.policy_epoch !== "number") {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
       }
-      const entry = skill.manifest.find(
-        (m) => m.relPath === normalizedRelPath && m.role === "script",
-      );
-      if (!entry) {
-        return c.json(
-          {
-            error: {
-              code: "script_not_in_manifest",
-              message: "Script not found in pinned skill manifest",
+      const skillLoader =
+        deps.runDriver?.getSkillLoader() ??
+        new ProgressiveSkillLoader({
+          store: new SkillCatalogStore(db, { skipSchemaInit: true }),
+          fs: {
+            resolveSkillRoot: () => null,
+            verifyTree: () => ({ ok: false, reason: "skill_fs_unconfigured" }),
+            readFileNoFollow: () => ({ ok: false, code: "not_found" }),
+          },
+          scratchRoot: join(tmpdir(), "afdesk-skill-scratch"),
+          approvals: deps.botPlatform?.ports.approvals ?? {
+            consume(req) {
+              const res = consumeApprovalRecord(db, {
+                approvalId: req.approvalId,
+                botId: req.botId,
+                payloadSha256: req.payloadSha256,
+                policyEpoch: req.policyEpoch,
+                nowMs: req.nowMs,
+              });
+              return res.consumed ? { ok: true } : { ok: false, code: res.reason };
             },
           },
-          404,
+          policy: deps.botPlatform?.ports.policy ?? {
+            decide: (req) => ({
+              verdict: "deny",
+              policyEpoch: req.policyEpoch,
+              reason: "unconfigured",
+            }),
+          },
+          jail: {
+            run: async () => ({ exitCode: 1, stdoutRef: "", closed: true, timedOut: false }),
+          },
+          estop: deps.botPlatform?.ports.estop ?? { isEstopped: () => isEstopActive(db) },
+          clock: { nowMs: () => Date.now() },
+        });
+
+      const res = skillLoader.approveSkillScript({
+        ownerId: actor.id,
+        botId,
+        runId: body.runId?.trim() || `skill-approve:${botId}:${skillId}`,
+        skillId,
+        relPath: body.relPath,
+        approvalId: body.approvalId.trim(),
+        policyEpoch: botRow.policy_epoch,
+      });
+      if (!res.ok) {
+        const status =
+          res.code === "E_SCRIPT_OUTSIDE_SCRIPTS_DIR"
+            ? 400
+            : res.code === "E_SKILL_NOT_PINNED" || res.code === "E_SCRIPT_NOT_IN_MANIFEST"
+              ? 404
+              : res.code === "E_ESTOP"
+                ? 409
+                : 403;
+        return c.json(
+          { error: { code: res.code, message: `Script approval rejected: ${res.code}` } },
+          status,
         );
       }
-      const approval = skillStore.recordScriptApproval({
+      return c.json({
+        approved: true as const,
         botId,
         skillId,
-        relPath: normalizedRelPath,
-        treeSha256: skill.treeSha256,
-        scriptSha256: entry.sha256,
-        approvalId: body.approvalId.trim(),
-        approvedAt: Date.now(),
+        relPath: body.relPath,
+        scriptSha256: res.scriptSha256,
       });
-      return c.json({ approved: true as const, approval });
     })
     .post("/:botId/worktrees/:worktreeId/force-delete", (c) => {
       const actor = requireDesktopOwner(c);
@@ -343,5 +446,88 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         throw err;
       }
+    })
+    .post("/tickets/dispatch", async (c) => {
+      const actor = requireActor(c);
+      if (!actor) {
+        return c.json({ error: { code: "unauthorized", message: "Authentication required" } }, 401);
+      }
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = TicketDispatchBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_ticket_dispatch",
+              message: parsed.error.issues[0]?.message ?? "Invalid ticket dispatch payload",
+            },
+          },
+          400,
+        );
+      }
+      if (
+        (parsed.data.action === "take_control" || parsed.data.action === "hand_back") &&
+        actor.kind !== "desktop_owner"
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "desktop_owner_required",
+              message: "Control handoff requires desktop owner",
+            },
+          },
+          403,
+        );
+      }
+      if (parsed.data.action === "take_control" && deps.botPlatform) {
+        deps.botPlatform.arbiter.setOwner("human");
+      } else if (parsed.data.action === "hand_back" && deps.botPlatform) {
+        deps.botPlatform.arbiter.setOwner("none");
+      }
+      const now = Date.now();
+      const targetStatus =
+        parsed.data.action === "approve"
+          ? "consumed"
+          : parsed.data.action === "reject" || parsed.data.action === "skip"
+            ? "expired"
+            : "pending";
+      const res = deps.db
+        .prepare("UPDATE action_tickets SET status = ?, updated_at = ? WHERE ticket_id = ?")
+        .run(targetStatus, now, parsed.data.cardId);
+      return c.json({
+        dispatched: true as const,
+        cardId: parsed.data.cardId,
+        action: parsed.data.action,
+        updatedTickets: Number(res.changes),
+        arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
+      });
+    })
+    .post("/workspace/scan", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.botPlatform) {
+        return c.json(
+          { error: { code: "platform_unavailable", message: "Bot platform wiring unavailable" } },
+          503,
+        );
+      }
+      const rawBody = (await c.req.json().catch(() => null)) as unknown;
+      const parsed = WorkspaceScanBodySchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: {
+              code: "invalid_scan_request",
+              message: parsed.error.issues[0]?.message ?? "Invalid workspace scan request",
+            },
+          },
+          400,
+        );
+      }
+      const result = await deps.botPlatform.scanWorkspaceNestedRepos(parsed.data);
+      return c.json(result);
     });
 }

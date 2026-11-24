@@ -79,6 +79,7 @@ export interface WindowsAppContainerSpec {
     internetClientEnabled: false;
     workspaceWritablePath: string;
     denySubpaths: readonly string[];
+    readOnlySubpaths?: readonly string[];
     namedPipeProxy: string;
   };
   jobObject: {
@@ -723,9 +724,9 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
   const safeWinBlocked = (opts.mountPlan?.blockedSubpaths ?? []).map((sub) =>
     resolveContainedMountSubpath(sub, workspace, "win32", fsOps),
   );
-  for (const roPath of opts.mountPlan?.readOnlySubpaths ?? []) {
-    resolveContainedMountSubpath(roPath, workspace, "win32", fsOps);
-  }
+  const safeWinReadOnly = (opts.mountPlan?.readOnlySubpaths ?? []).map((sub) =>
+    resolveContainedMountSubpath(sub, workspace, "win32", fsOps),
+  );
   const spec: WindowsAppContainerSpec = {
     platform: "win32",
     executablePath: opts.executable.realpath,
@@ -738,6 +739,7 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
       internetClientEnabled: false,
       workspaceWritablePath: workspace,
       denySubpaths: [".agent-flow", "agent-flow", ".git", ...safeWinBlocked],
+      readOnlySubpaths: safeWinReadOnly,
       namedPipeProxy: pipePath,
     },
     jobObject: {
@@ -749,6 +751,18 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
   };
   validateJailProfileInvariants(spec);
   return spec;
+}
+
+export function buildBotWorkspaceJailSpec(opts: JailProfileOptions): Tier1JailSpec {
+  const defaultReadOnly = [join(opts.workspaceDir, "skills")];
+  const defaultBlocked = [join(opts.workspaceDir, ".vault")];
+  return buildTier1JailSpec({
+    ...opts,
+    mountPlan: {
+      readOnlySubpaths: opts.mountPlan?.readOnlySubpaths ?? defaultReadOnly,
+      blockedSubpaths: opts.mountPlan?.blockedSubpaths ?? defaultBlocked,
+    },
+  });
 }
 
 export function buildTier1JailSpec(opts: JailProfileOptions): Tier1JailSpec {

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildBotPartitionConfig,
+  buildBotWorkspaceJailSpec,
   buildBwrapCommand,
   buildSeatbeltProfile,
   buildTier1JailSpec,
@@ -1043,5 +1044,40 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     });
     expect(bwrapOk.args).toContain("/tmp/bot-root/ws1/skills");
     expect(bwrapOk.args).toContain("/tmp/bot-root/ws1/secrets");
+
+    const wsSpec = buildBotWorkspaceJailSpec({
+      platform: "darwin",
+      botId: "b1",
+      workspacesRoot: "/tmp/bot-root",
+      workspaceDir: "/tmp/bot-root/ws1",
+      proxyPort: 18443,
+      executable: pin,
+      args: [],
+      fsOps,
+    });
+    expect(wsSpec.platform).toBe("darwin");
+    if (wsSpec.platform === "darwin") {
+      expect(wsSpec.profileText).toContain("/tmp/bot-root/ws1/skills");
+      expect(wsSpec.profileText).toContain("/tmp/bot-root/ws1/.vault");
+    }
+
+    const winPin = makeVirtualPin("C:\\Program Files\\AF\\tool.exe");
+    const winSpec = buildWindowsAppContainerSpec({
+      platform: "win32",
+      botId: "b1",
+      workspacesRoot: "C:\\AF\\bots",
+      workspaceDir: "C:\\AF\\bots\\ws1",
+      proxyPort: 18443,
+      proxyNamedPipePath: "\\\\.\\pipe\\af-bot-proxy",
+      executable: winPin.pin,
+      args: [],
+      fsOps: winPin.fsOps,
+      mountPlan: {
+        readOnlySubpaths: ["C:\\AF\\bots\\ws1\\skills"],
+        blockedSubpaths: ["C:\\AF\\bots\\ws1\\.vault"],
+      },
+    });
+    expect(winSpec.appContainer.readOnlySubpaths).toContain("C:/AF/bots/ws1/skills");
+    expect(winSpec.appContainer.denySubpaths).toContain("C:/AF/bots/ws1/.vault");
   });
 });
