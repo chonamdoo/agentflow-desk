@@ -1,6 +1,7 @@
 """Read-only factory ledger analyzer (`af retro [--run <id>] [--json]`)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -308,17 +309,34 @@ def test_retro_handles_empty_repo_and_fails_closed_on_corrupt_ledger_or_bad_args
     assert ledger.read_bytes() == before
 
 
+def _receipt_bytes(gates: list[tuple[str, str]]) -> tuple[bytes, dict]:
+    raw = json.dumps(
+        {
+            "result": "fail",
+            "gates": [{"id": gid, "outcome": outcome, "required": True} for gid, outcome in gates],
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return raw, {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
 def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempotency(af_bin, tmp_path):
     repo = gh.repo(af_bin, tmp_path)
     run_thrash = lf.run_id(20)
-    run_pair_a = lf.run_id(21)
-    run_pair_b = lf.run_id(22)
+    run_rerun_pairs = lf.run_id(21)
+    run_distinct_gates = lf.run_id(22)
 
+    base_len = len(lf.base_run())
     thrash_verifies = []
-    for _ in range(3):
+    thrash_receipts: list[tuple[int, bytes]] = []
+    for idx in range(3):
+        raw, ref = _receipt_bytes([("unit", "fail")])
         v = lf.evidence_verify(lf.SHA_A, "fail")
-        v["payload"]["observed"] = [{"gate": "unit", "outcome": "fail", "flaky": False}]
+        v["payload"]["stack_id"] = "rust"
+        v["payload"]["receipt"] = ref
         thrash_verifies.append(v)
+        thrash_receipts.append((base_len + idx + 1, raw))
 
     w_drift = lf.cost_call("w-drift", kind="worker", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
     w_drift["payload"].update(model_observed="claude-sonnet-5-5", usd=0.25, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
@@ -327,33 +345,61 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     r_null = lf.cost_call("r-null", kind="reviewer", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
     r_null["payload"].update(model_observed=None, usd=0.05, format=2, effort="medium", effort_origin="explicit", effort_observed="medium", model_origin="explicit")
 
-    lf.write_run(
+    p_thrash = lf.write_run(
         repo / ".git",
         run_thrash,
         lf.base_run() + thrash_verifies + [w_drift, r_same, r_null, lf.rec("run.done", {"sha": lf.SHA_A})],
     )
+    verify_dir_thrash = p_thrash.parent / "verify"
+    verify_dir_thrash.mkdir(parents=True, exist_ok=True)
+    for seq, raw in thrash_receipts:
+        (verify_dir_thrash / f"{seq}.json").write_bytes(raw)
 
-    two_fails_a = []
-    for _ in range(2):
-        v = lf.evidence_verify(lf.SHA_A, "fail")
-        v["payload"]["observed"] = [{"gate": "lint", "outcome": "fail", "flaky": False}]
-        two_fails_a.append(v)
+    rerun_verifies = []
+    rerun_receipts: list[tuple[int, bytes]] = []
+    for pair in range(2):
+        first_seq = base_len + pair * 2 + 1
+        raw1, ref1 = _receipt_bytes([("lint", "fail")])
+        v1 = lf.evidence_verify(lf.SHA_A, "fail")
+        v1["payload"]["stack_id"] = "rust"
+        v1["payload"]["receipt"] = ref1
+        rerun_verifies.append(v1)
+        rerun_receipts.append((first_seq, raw1))
+        raw2, ref2 = _receipt_bytes([("lint", "fail")])
+        v2 = lf.evidence_verify(lf.SHA_A, "fail")
+        v2["payload"]["stack_id"] = "rust"
+        v2["payload"]["rerun_seq"] = first_seq
+        v2["payload"]["receipt"] = ref2
+        rerun_verifies.append(v2)
+        rerun_receipts.append((first_seq + 1, raw2))
     wa = lf.cost_call("wa", kind="host", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
     wa["payload"].update(model_observed="claude-opus-5-5", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
     ra = lf.cost_call("ra", kind="reviewer", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
     ra["payload"].update(model_observed="gpt-5.3-codex", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
-    lf.write_run(repo / ".git", run_pair_a, lf.base_run() + two_fails_a + [wa, ra, lf.rec("run.done", {"sha": lf.SHA_A})])
+    p_rerun = lf.write_run(repo / ".git", run_rerun_pairs, lf.base_run() + rerun_verifies + [wa, ra, lf.rec("run.done", {"sha": lf.SHA_A})])
+    verify_dir_rerun = p_rerun.parent / "verify"
+    verify_dir_rerun.mkdir(parents=True, exist_ok=True)
+    for seq, raw in rerun_receipts:
+        (verify_dir_rerun / f"{seq}.json").write_bytes(raw)
 
-    two_fails_b = []
-    for _ in range(2):
+    distinct_verifies = []
+    distinct_receipts: list[tuple[int, bytes]] = []
+    for idx, gate_name in enumerate(("fmt", "clippy", "cargo-test")):
+        raw, ref = _receipt_bytes([(gate_name, "fail")])
         v = lf.evidence_verify(lf.SHA_A, "fail")
-        v["payload"]["observed"] = [{"gate": "lint", "outcome": "fail", "flaky": False}]
-        two_fails_b.append(v)
+        v["payload"]["stack_id"] = "rust"
+        v["payload"]["receipt"] = ref
+        distinct_verifies.append(v)
+        distinct_receipts.append((base_len + idx + 1, raw))
     wb = lf.cost_call("wb", kind="worker", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
     wb["payload"].update(model_observed="gpt-5.3-codex", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
     rb = lf.cost_call("rb", kind="reviewer", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
     rb["payload"].update(model_observed="claude-opus-5-5", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
-    lf.write_run(repo / ".git", run_pair_b, lf.base_run() + two_fails_b + [wb, rb, lf.rec("run.done", {"sha": lf.SHA_A})])
+    p_distinct = lf.write_run(repo / ".git", run_distinct_gates, lf.base_run() + distinct_verifies + [wb, rb, lf.rec("run.done", {"sha": lf.SHA_A})])
+    verify_dir_distinct = p_distinct.parent / "verify"
+    verify_dir_distinct.mkdir(parents=True, exist_ok=True)
+    for seq, raw in distinct_receipts:
+        (verify_dir_distinct / f"{seq}.json").write_bytes(raw)
 
     before_tree = _snapshot_tree(tmp_path)
 
@@ -366,6 +412,7 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     t2 = gh.af(af_bin, repo, "retro")
     assert t1.returncode == 0 and t2.returncode == 0, t1.stderr + t2.stderr
     assert t1.stdout.encode("utf-8") == t2.stdout.encode("utf-8")
+    assert "retry_thrash_runs: 1" in t1.stdout
 
     body = json.loads(j1.stdout)
     assert body["verify"]["retry_thrash_runs"] == 1
@@ -384,10 +431,12 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     assert "worker_reviewer_same_model" in recs
     assert "claude/claude-sonnet-5-5" in recs["worker_reviewer_same_model"]["evidence"]
 
-    neg_a = gh.af(af_bin, repo, "retro", "--run", run_pair_a, "--json")
-    neg_b = gh.af(af_bin, repo, "retro", "--run", run_pair_b, "--json")
-    assert neg_a.returncode == 0 and neg_b.returncode == 0
-    for neg_out in (neg_a, neg_b):
+    neg_rerun = gh.af(af_bin, repo, "retro", "--run", run_rerun_pairs, "--json")
+    neg_distinct = gh.af(af_bin, repo, "retro", "--run", run_distinct_gates, "--json")
+    assert neg_rerun.returncode == 0 and neg_distinct.returncode == 0
+    assert json.loads(neg_rerun.stdout)["verify"]["max_same_gate_failures_per_run"] == 2
+    assert json.loads(neg_distinct.stdout)["verify"]["max_same_gate_failures_per_run"] == 1
+    for neg_out in (neg_rerun, neg_distinct):
         neg_codes = {r["code"] for r in json.loads(neg_out.stdout)["recommendations"]}
         assert "retry_thrash_detected" not in neg_codes
         assert "model_drift_detected" not in neg_codes
