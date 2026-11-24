@@ -169,11 +169,12 @@ describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)",
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects stale/future replays, deduplicates completed and concurrent deliveries, allows retry after transient onAccepted error, and supports secret rotation", async () => {
+  it("rejects stale/future replays, rejects cross-provider signature replay with shared secret, deduplicates completed deliveries, returns 409 on concurrent in-flight retry, allows retry after transient error, and supports secret rotation", async () => {
     let nowMs = Date.parse("2026-11-24T10:00:00.000Z");
     const nowSec = () => Math.floor(nowMs / 1_000);
     const received: ExternalWebhookEvent[] = [];
     let failOnce = true;
+    const concurrentGate = Promise.withResolvers<void>();
 
     const ingress = new SignedWebhookIngress({
       sources: [
@@ -189,7 +190,7 @@ describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)",
           throw new Error("transient_downstream_failure");
         }
         if (event.deliveryId === "del-concurrent") {
-          await new Promise((resolve) => setTimeout(resolve, 15));
+          await concurrentGate.promise;
         }
         received.push(event);
       },
@@ -197,6 +198,27 @@ describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)",
     });
 
     const rawBody = JSON.stringify({ action: "opened", id: "iss-1" });
+
+    const githubSignedWithSharedSecret = signWebhookPayload({
+      secret: ROTATED_SECRET,
+      provider: "github",
+      timestampSec: nowSec(),
+      deliveryId: "del-cross-provider",
+      eventType: "issues",
+      rawBody,
+    });
+    await expect(
+      ingress.ingest({
+        provider: "linear",
+        headers: {
+          "X-Webhook-Timestamp": String(nowSec()),
+          "X-Webhook-Signature": githubSignedWithSharedSecret,
+          "X-Webhook-Delivery-Id": "del-cross-provider",
+          "X-Webhook-Event": "issues",
+        },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "invalid_webhook_signature" });
 
     await expect(
       ingress.ingest(
@@ -242,7 +264,16 @@ describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)",
     expect(retryAfterFailure.accepted).toBe(true);
     expect(retryAfterFailure.outcome).toBe("dispatched");
 
-    const [c1, c2] = await Promise.all([
+    const firstConcurrentPromise = ingress.ingest(
+      buildSignedRequest({
+        secret: ROTATED_SECRET,
+        timestampSec: nowSec(),
+        deliveryId: "del-concurrent",
+        eventType: "issues",
+        rawBody,
+      }),
+    );
+    await expect(
       ingress.ingest(
         buildSignedRequest({
           secret: ROTATED_SECRET,
@@ -252,17 +283,11 @@ describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)",
           rawBody,
         }),
       ),
-      ingress.ingest(
-        buildSignedRequest({
-          secret: ROTATED_SECRET,
-          timestampSec: nowSec(),
-          deliveryId: "del-concurrent",
-          eventType: "issues",
-          rawBody,
-        }),
-      ),
-    ]);
-    expect([c1.outcome, c2.outcome].sort()).toEqual(["dispatched", "duplicate"]);
+    ).rejects.toMatchObject({ status: 409, code: "webhook_delivery_in_flight" });
+
+    concurrentGate.resolve();
+    const firstConcurrentResult = await firstConcurrentPromise;
+    expect(firstConcurrentResult.outcome).toBe("dispatched");
 
     const dupAfterDone = await ingress.ingest(
       buildSignedRequest({

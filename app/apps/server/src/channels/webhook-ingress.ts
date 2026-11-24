@@ -23,6 +23,11 @@ import {
   type WebhookProvider,
   WebhookProviderSchema,
 } from "./webhook-crypto";
+import {
+  normalizeStringListOption,
+  requireIntOption,
+  WebhookDeliveryDeduplicator,
+} from "./webhook-dedup";
 
 export {
   EXTERNAL_ALLOWED_ACTIONS,
@@ -102,49 +107,6 @@ const DEDUP_SAFETY_BUFFER_SECONDS = 60;
 const DEFAULT_MAX_SEEN_DELIVERIES = 4_096;
 const ALLOWED_ACTION_SET: ReadonlySet<string> = new Set(EXTERNAL_ALLOWED_ACTIONS);
 
-function requirePositiveIntOption(
-  value: number | undefined,
-  defaultValue: number,
-  minValue: number,
-  name: string,
-): number {
-  const resolved = value === undefined ? defaultValue : value;
-  if (typeof resolved !== "number" || !Number.isInteger(resolved) || resolved < minValue) {
-    throw new WebhookIngressError(
-      400,
-      "invalid_webhook_config",
-      `Webhook option ${name} must be an integer >= ${minValue}`,
-    );
-  }
-  return resolved;
-}
-
-function normalizeStringListOption(
-  items: readonly string[] | undefined,
-  name: string,
-): readonly string[] | undefined {
-  if (items === undefined) return undefined;
-  if (!Array.isArray(items)) {
-    throw new WebhookIngressError(
-      400,
-      "invalid_webhook_config",
-      `Webhook option ${name} must be an array of non-empty strings`,
-    );
-  }
-  const normalized: string[] = [];
-  for (const item of items) {
-    if (typeof item !== "string" || item.trim().length === 0) {
-      throw new WebhookIngressError(
-        400,
-        "invalid_webhook_config",
-        `Webhook option ${name} must contain only non-empty strings`,
-      );
-    }
-    normalized.push(item.trim().toLowerCase());
-  }
-  return Object.freeze(normalized);
-}
-
 function isBotPayload(payload: Readonly<Record<string, unknown>>): boolean {
   if (payload.bot === true) return true;
   const sender = payload.sender;
@@ -191,13 +153,10 @@ export class SignedWebhookIngress {
   private readonly maxBodyBytes: number;
   private readonly maxReplaySkewSeconds: number;
   private readonly maxFutureSkewSeconds: number;
-  private readonly dedupTtlMs: number;
-  private readonly maxSeenDeliveries: number;
+  private readonly deduplicator: WebhookDeliveryDeduplicator;
   private readonly preFilter: ((event: ExternalWebhookEvent) => WebhookPreFilterResult) | undefined;
   private readonly onAccepted: ((event: ExternalWebhookEvent) => Promise<void> | void) | undefined;
   private readonly now: () => number;
-  private readonly seenDeliveries = new Map<string, number>();
-  private readonly inFlightDeliveries = new Set<string>();
 
   constructor(opts: SignedWebhookIngressOptions) {
     if (!Array.isArray(opts.sources) || opts.sources.length === 0) {
@@ -207,22 +166,36 @@ export class SignedWebhookIngress {
         "At least one signed webhook source must be configured",
       );
     }
+    if (opts.preFilter !== undefined && typeof opts.preFilter !== "function") {
+      throw new WebhookIngressError(
+        400,
+        "invalid_webhook_config",
+        "Webhook option preFilter must be a function",
+      );
+    }
+    if (opts.onAccepted !== undefined && typeof opts.onAccepted !== "function") {
+      throw new WebhookIngressError(
+        400,
+        "invalid_webhook_config",
+        "Webhook option onAccepted must be a function",
+      );
+    }
     for (const source of opts.sources) {
       this.registerSource(source);
     }
-    this.maxBodyBytes = requirePositiveIntOption(
+    this.maxBodyBytes = requireIntOption(
       opts.maxBodyBytes,
       DEFAULT_MAX_BODY_BYTES,
       1,
       "maxBodyBytes",
     );
-    this.maxReplaySkewSeconds = requirePositiveIntOption(
+    this.maxReplaySkewSeconds = requireIntOption(
       opts.maxReplaySkewSeconds,
       DEFAULT_MAX_REPLAY_SKEW_SECONDS,
       1,
       "maxReplaySkewSeconds",
     );
-    this.maxFutureSkewSeconds = requirePositiveIntOption(
+    this.maxFutureSkewSeconds = requireIntOption(
       opts.maxFutureSkewSeconds,
       DEFAULT_MAX_FUTURE_SKEW_SECONDS,
       0,
@@ -230,18 +203,21 @@ export class SignedWebhookIngress {
     );
     const minSafeDedupTtlMs =
       (this.maxReplaySkewSeconds + this.maxFutureSkewSeconds + DEDUP_SAFETY_BUFFER_SECONDS) * 1_000;
-    const requestedDedupTtlMs = requirePositiveIntOption(
+    const requestedDedupTtlMs = requireIntOption(
       opts.dedupTtlMs,
       minSafeDedupTtlMs,
       1,
       "dedupTtlMs",
     );
-    this.dedupTtlMs = Math.max(requestedDedupTtlMs, minSafeDedupTtlMs);
-    this.maxSeenDeliveries = requirePositiveIntOption(
+    const maxSeenDeliveries = requireIntOption(
       opts.maxSeenDeliveries,
       DEFAULT_MAX_SEEN_DELIVERIES,
       1,
       "maxSeenDeliveries",
+    );
+    this.deduplicator = new WebhookDeliveryDeduplicator(
+      Math.max(requestedDedupTtlMs, minSafeDedupTtlMs),
+      maxSeenDeliveries,
     );
     this.preFilter = opts.preFilter;
     this.onAccepted = opts.onAccepted;
@@ -263,8 +239,16 @@ export class SignedWebhookIngress {
     const rawBodyBuf = this.validateRawBodyBuffer(request.rawBody);
     const verified = this.verifyEnvelopeAndSignature(source, request.headers, rawBodyBuf, nowMs);
     const dedupKey = `${provider}:${verified.deliveryId}`;
+    const deliveryState = this.deduplicator.checkState(dedupKey, nowMs);
 
-    if (this.isDuplicateDelivery(dedupKey, nowMs)) {
+    if (deliveryState === "in_flight") {
+      throw new WebhookIngressError(
+        409,
+        "webhook_delivery_in_flight",
+        "Webhook delivery is already being processed",
+      );
+    }
+    if (deliveryState === "completed") {
       return {
         accepted: false,
         outcome: "duplicate",
@@ -289,7 +273,7 @@ export class SignedWebhookIngress {
 
     const filterDecision = this.evaluatePreFilter(source, event);
     if (!filterDecision.accept) {
-      this.commitDelivery(dedupKey, nowMs);
+      this.deduplicator.commit(dedupKey, nowMs);
       return {
         accepted: false,
         outcome: "filtered",
@@ -299,17 +283,16 @@ export class SignedWebhookIngress {
       };
     }
 
-    this.reserveInFlightDelivery(dedupKey, nowMs);
+    this.deduplicator.reserveInFlight(dedupKey, nowMs);
     try {
       if (this.onAccepted) {
         await this.onAccepted(event);
       }
     } catch (err) {
-      this.inFlightDeliveries.delete(dedupKey);
+      this.deduplicator.releaseInFlight(dedupKey);
       throw err;
     }
-    this.inFlightDeliveries.delete(dedupKey);
-    this.commitDelivery(dedupKey, nowMs);
+    this.deduplicator.commit(dedupKey, nowMs);
     return {
       accepted: true,
       outcome: "dispatched",
@@ -501,47 +484,5 @@ export class SignedWebhookIngress {
       return result;
     }
     return { accept: true };
-  }
-
-  private pruneExpiredDeliveries(nowMs: number): void {
-    for (const [key, expiresAtMs] of this.seenDeliveries.entries()) {
-      if (nowMs >= expiresAtMs) {
-        this.seenDeliveries.delete(key);
-      }
-    }
-  }
-
-  private isDuplicateDelivery(dedupKey: string, nowMs: number): boolean {
-    this.pruneExpiredDeliveries(nowMs);
-    if (this.inFlightDeliveries.has(dedupKey)) return true;
-    const existingExpiry = this.seenDeliveries.get(dedupKey);
-    return existingExpiry !== undefined && nowMs < existingExpiry;
-  }
-
-  private reserveInFlightDelivery(dedupKey: string, nowMs: number): void {
-    this.pruneExpiredDeliveries(nowMs);
-    if (this.seenDeliveries.size + this.inFlightDeliveries.size >= this.maxSeenDeliveries) {
-      throw new WebhookIngressError(
-        429,
-        "webhook_dedup_capacity_exceeded",
-        "Signed webhook deduplication window is at capacity",
-      );
-    }
-    this.inFlightDeliveries.add(dedupKey);
-  }
-
-  private commitDelivery(dedupKey: string, nowMs: number): void {
-    this.pruneExpiredDeliveries(nowMs);
-    if (
-      !this.seenDeliveries.has(dedupKey) &&
-      this.seenDeliveries.size + this.inFlightDeliveries.size >= this.maxSeenDeliveries
-    ) {
-      throw new WebhookIngressError(
-        429,
-        "webhook_dedup_capacity_exceeded",
-        "Signed webhook deduplication window is at capacity",
-      );
-    }
-    this.seenDeliveries.set(dedupKey, nowMs + this.dedupTtlMs);
   }
 }
