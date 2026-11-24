@@ -240,7 +240,7 @@ pub fn read_project_max_live_runs(state_root: &Path, project_id: &str) -> Result
 fn seal_global_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
     let mut obj = Map::new();
     obj.insert("seq".into(), json!(seq));
-    obj.insert("ts".into(), json!(crate::now_rfc3339()));
+    obj.insert("ts".into(), json!(crate::seams::record_ts()));
     obj.insert("type".into(), json!(kind));
     obj.insert("prev_hash".into(), json!(prev_hash));
     obj.insert("payload".into(), payload);
