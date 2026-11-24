@@ -308,16 +308,18 @@ pub fn validate_codex_exec_argv(argv: &[String]) -> Result<(), String> {
             i += 1;
             continue;
         }
-        if arg == "-c" || arg == "--config" || arg.starts_with("--config=") {
-            let kv = if let Some(rest) = arg.strip_prefix("--config=") {
-                rest
-            } else {
-                let Some(next) = argv.get(i + 1) else {
-                    return Err("missing value for codex config flag".to_owned());
-                };
-                i += 1;
-                next.as_str()
+        let config_kv = if arg == "-c" || arg == "--config" {
+            let Some(next) = argv.get(i + 1) else {
+                return Err("missing value for codex config flag".to_owned());
             };
+            i += 1;
+            Some(next.as_str())
+        } else {
+            arg.strip_prefix("--config=")
+                .or_else(|| arg.strip_prefix("-c="))
+                .or_else(|| (arg.len() > 2).then(|| arg.strip_prefix("-c")).flatten())
+        };
+        if let Some(kv) = config_kv {
             let trimmed = kv.trim();
             if let Some((key, val)) = trimmed.split_once('=') {
                 let k = key.trim();
@@ -334,14 +336,42 @@ pub fn validate_codex_exec_argv(argv: &[String]) -> Result<(), String> {
                 if k == "default_permissions" {
                     has_default_permissions = true;
                 }
-                if k == "analytics.enabled" && v == "false" {
-                    has_analytics_off = true;
-                }
-                if k == "otel.metrics_exporter" && v == "none" {
-                    has_otel_off = true;
-                }
-                if k == "feedback.enabled" && v == "false" {
-                    has_feedback_off = true;
+                match k {
+                    "analytics.enabled" => {
+                        if v != "false" {
+                            return Err(format!(
+                                "conflicting codex telemetry config `{k}={v}` is rejected"
+                            ));
+                        }
+                        has_analytics_off = true;
+                    }
+                    "otel.metrics_exporter" => {
+                        if v != "none" {
+                            return Err(format!(
+                                "conflicting codex telemetry config `{k}={v}` is rejected"
+                            ));
+                        }
+                        has_otel_off = true;
+                    }
+                    "feedback.enabled" => {
+                        if v != "false" {
+                            return Err(format!(
+                                "conflicting codex telemetry config `{k}={v}` is rejected"
+                            ));
+                        }
+                        has_feedback_off = true;
+                    }
+                    "analytics" | "otel" | "feedback" => {
+                        return Err(format!(
+                            "conflicting codex telemetry table config `{k}` is rejected"
+                        ));
+                    }
+                    _ if k.starts_with("otel.metrics_exporter.") => {
+                        return Err(format!(
+                            "conflicting codex telemetry config `{k}={v}` is rejected"
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1273,5 +1303,29 @@ mod tests {
             .cloned()
             .collect();
         assert!(validate_codex_exec_argv(&no_telemetry).is_err());
+
+        for override_args in [
+            vec!["-c".to_owned(), "analytics.enabled=true".to_owned()],
+            vec!["-c".to_owned(), "otel.metrics_exporter=\"otlp\"".to_owned()],
+            vec!["-c".to_owned(), "feedback.enabled=true".to_owned()],
+            vec!["--config=analytics.enabled=true".to_owned()],
+            vec!["-c=feedback.enabled=true".to_owned()],
+            vec!["-canalytics.enabled=true".to_owned()],
+            vec!["-c".to_owned(), "analytics={enabled=true}".to_owned()],
+        ] {
+            let mut trailing = ro.clone();
+            trailing.extend(override_args.clone());
+            assert!(
+                validate_codex_exec_argv(&trailing).is_err(),
+                "trailing override must be rejected: {trailing:?}"
+            );
+
+            let mut leading = ro.clone();
+            leading.splice(1..1, override_args);
+            assert!(
+                validate_codex_exec_argv(&leading).is_err(),
+                "leading override must be rejected: {leading:?}"
+            );
+        }
     }
 }
