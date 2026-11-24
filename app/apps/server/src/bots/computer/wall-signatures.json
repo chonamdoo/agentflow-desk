@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "interstitialHeaders": [
     {
       "statusCodes": [403, 429, 503],
@@ -12,16 +12,21 @@
       "valueContains": "challenge"
     }
   ],
-  "captchaExactOrigins": [
-    "https://challenges.cloudflare.com",
-    "https://hcaptcha.com",
-    "https://newassets.hcaptcha.com",
-    "https://js.hcaptcha.com",
-    "https://client-api.arkoselabs.com"
+  "captchaExactOrigins": ["https://challenges.cloudflare.com", "https://geo.captcha-delivery.com"],
+  "captchaHostSuffixes": [
+    "hcaptcha.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "captcha-delivery.com",
+    "turnstile.cloudflare.com"
   ],
   "captchaOriginPaths": [
     {
       "origin": "https://www.google.com",
+      "pathPrefix": "/recaptcha"
+    },
+    {
+      "origin": "https://www.gstatic.com",
       "pathPrefix": "/recaptcha"
     },
     {
@@ -56,5 +61,66 @@
     "yescaptcha.com",
     "solve-captcha.com",
     "twocaptcha.com"
+  ],
+  "multiPartPublicSuffixes": [
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "me.uk",
+    "co.kr",
+    "or.kr",
+    "ne.kr",
+    "go.kr",
+    "re.kr",
+    "pe.kr",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "go.jp",
+    "ac.jp",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "gov.au",
+    "com.br",
+    "net.br",
+    "org.br",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "com.tw",
+    "org.tw",
+    "com.hk",
+    "com.sg",
+    "com.mx",
+    "org.mx",
+    "gob.mx",
+    "com.ar",
+    "com.tr",
+    "com.my",
+    "com.ph",
+    "com.vn",
+    "com.ua",
+    "co.nz",
+    "co.in",
+    "co.za",
+    "co.id",
+    "co.th",
+    "co.il",
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "herokuapp.com",
+    "appspot.com",
+    "cloudfront.net",
+    "s3.amazonaws.com",
+    "azurewebsites.net",
+    "web.app",
+    "firebaseapp.com"
   ]
 }

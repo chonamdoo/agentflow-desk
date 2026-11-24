@@ -15,7 +15,6 @@ export interface MaskedFieldRule {
   fieldId?: string;
   selector?: string;
   name?: string;
-  type?: string;
   autocomplete?: string;
   boundingBox?: BoundingBox;
 }
@@ -40,7 +39,6 @@ export interface ArbiterSnapshotField {
 export interface InputArbiterOptions {
   initialOwner?: InputOwner;
   clock?: () => number;
-  bypassGuardForTest?: boolean;
 }
 
 const SENSITIVE_AUTOCOMPLETE = new Set(["one-time-code", "current-password", "new-password"]);
@@ -107,7 +105,6 @@ function sanitizeSiteLabel(site: string | undefined): string {
 export class InputArbiter {
   private owner: InputOwner;
   private readonly clock: () => number;
-  private readonly bypassGuardForTest: boolean;
   private activeHumanSession: { startedAt: number; site: string } | null = null;
   private readonly auditLog: HumanControlAuditEvent[] = [];
   private readonly maskedFields: MaskedFieldRule[] = [];
@@ -117,7 +114,6 @@ export class InputArbiter {
   constructor(options: InputArbiterOptions = {}) {
     this.owner = options.initialOwner ?? "bot";
     this.clock = options.clock ?? (() => Date.now());
-    this.bypassGuardForTest = options.bypassGuardForTest === true;
   }
 
   getOwner(): InputOwner {
@@ -149,18 +145,12 @@ export class InputArbiter {
   }
 
   assertBotControl(operation: BotOperation): void {
-    if (this.bypassGuardForTest) {
-      return;
-    }
     if (this.owner !== "bot") {
       throw new ControlNotHeldError(this.owner, operation);
     }
   }
 
   canDeliverObservationToBot(_channel: ObservationChannel): boolean {
-    if (this.bypassGuardForTest) {
-      return true;
-    }
     return this.owner === "bot";
   }
 
@@ -180,7 +170,14 @@ export class InputArbiter {
   }
 
   registerMaskedField(rule: MaskedFieldRule): void {
+    if (!rule.fieldId && !rule.name && !rule.selector && !rule.autocomplete && !rule.boundingBox) {
+      return;
+    }
     this.maskedFields.push({ ...rule });
+  }
+
+  hasRegisteredSensitiveMasking(): boolean {
+    return this.maskedFields.length > 0 || this.humanEditedFieldKeys.size > 0;
   }
 
   getMaskedFields(): readonly MaskedFieldRule[] {
@@ -197,9 +194,6 @@ export class InputArbiter {
         return true;
       }
       if (rule.name && field.name === rule.name) {
-        return true;
-      }
-      if (rule.type && field.type?.toLowerCase() === rule.type.toLowerCase()) {
         return true;
       }
       if (

@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { BoundingBox, InputArbiter } from "./input-arbiter";
 import type { RunAttentionState, TakeoverController } from "./takeover-fsm";
-import { normalizeOrigin } from "./wall-detector";
+import { normalizeHttpsOrigin } from "./wall-detector";
 
 export type OpaqueFillErrorCode =
   | "E_POLICY_DENIED"
@@ -13,6 +13,7 @@ export type OpaqueFillErrorCode =
   | "E_TOCTOU"
   | "E_USE_ALREADY_CLAIMED"
   | "E_FILL_UNCERTAIN"
+  | "E_ESTOPPED"
   | "E_ORIGIN_ESCAPED";
 
 export class OpaqueFillError extends Error {
@@ -50,6 +51,12 @@ export interface DomTargetDescriptor {
   boundingBox: BoundingBox;
 }
 
+export interface SubmitDomContext {
+  target: DomTargetDescriptor;
+  extractedAmount?: string;
+  extractedRecipient?: string;
+}
+
 export interface CredentialFillRequest {
   botId: string;
   runId: string;
@@ -57,7 +64,6 @@ export interface CredentialFillRequest {
   useId: string;
   fieldHint: string;
   allowedOrigins: readonly string[];
-  policyEpoch: number;
 }
 
 export interface CommitTicket {
@@ -74,6 +80,7 @@ export interface CommitTicket {
 }
 
 export interface PolicyPort {
+  getPolicyEpoch(): Promise<number>;
   decideCredentialFill(params: {
     botId: string;
     credentialId: string;
@@ -84,10 +91,12 @@ export interface PolicyPort {
 export interface BrowserMainPort {
   getCommittedState(): Promise<BrowserCommittedState>;
   resolveTarget(fieldHint: string): Promise<DomTargetDescriptor | null>;
+  readSubmitContext?(fieldHint: string): Promise<SubmitDomContext | null>;
   setScriptExecutionDisabled(disabled: boolean): Promise<void>;
   focusAndInsertText(backendNodeId: number, plaintext: Buffer): Promise<void>;
   dispatchInputAndChange(backendNodeId: number): Promise<void>;
   clickSubmit(backendNodeId: number): Promise<void>;
+  waitForPostSubmitSettle?(): Promise<BrowserCommittedState>;
 }
 
 export interface CommitGatePort {
@@ -140,9 +149,6 @@ export interface PinnedSubmitRequest {
   action: string;
   backendNodeId: number;
   allowedOrigins: readonly string[];
-  policyEpoch: number;
-  amount?: string;
-  recipient?: string;
   fieldHint: string;
 }
 
@@ -178,8 +184,8 @@ export function computeElementSha256(
       autocomplete: target.autocomplete.trim().toLowerCase(),
       domPath: target.domPath,
       formActionOrigin:
-        normalizeOrigin(target.formActionOrigin) ?? target.formActionOrigin.toLowerCase(),
-      frameOrigin: normalizeOrigin(target.frameOrigin) ?? target.frameOrigin.toLowerCase(),
+        normalizeHttpsOrigin(target.formActionOrigin) ?? target.formActionOrigin.toLowerCase(),
+      frameOrigin: normalizeHttpsOrigin(target.frameOrigin) ?? target.frameOrigin.toLowerCase(),
       id: target.id,
       name: target.name,
       tag: target.tag.trim().toLowerCase(),
@@ -201,7 +207,7 @@ export function computeSubmitPayloadSha256(params: {
       action: params.action,
       amount: params.amount,
       elementSha256: params.elementSha256,
-      origin: normalizeOrigin(params.origin) ?? params.origin.toLowerCase(),
+      origin: normalizeHttpsOrigin(params.origin) ?? params.origin.toLowerCase(),
       recipient: params.recipient,
       urlSha256: params.urlSha256,
     }),
@@ -237,38 +243,97 @@ function encodeAllPercentHex(raw: string): string {
   return out;
 }
 
+function encodeFormUrlEncoded(raw: string): string {
+  return new URLSearchParams([["v", raw]]).toString().slice(2);
+}
+
+function encodeRfc3986(raw: string): string {
+  return encodeURIComponent(raw).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function encodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function collectShiftedBase64Slices(buf: Buffer, encoding: "base64" | "base64url"): string[] {
+  const results: string[] = [];
+  if (buf.length < 3) {
+    const direct = buf.toString(encoding).replace(/=+$/, "");
+    if (direct.length > 0) {
+      results.push(direct);
+    }
+    return results;
+  }
+  for (let offset = 0; offset < 3; offset += 1) {
+    const padded = Buffer.concat([Buffer.alloc(offset, 0x41), buf, Buffer.alloc(2, 0x41)]);
+    const encoded = padded.toString(encoding);
+    const startChars = offset === 0 ? 0 : Math.ceil((offset * 4) / 3);
+    const endChars = Math.floor(((offset + buf.length) * 4) / 3);
+    const inner = encoded.slice(startChars, endChars);
+    padded.fill(0);
+    if (inner.length >= 4) {
+      results.push(inner);
+    }
+  }
+  return results;
+}
+
 export class OpaqueLeakRedactor {
-  private readonly disableRedactionForTest: boolean;
+  private readonly hmacKey: Buffer;
   private readonly pinnedOrigins = new Set<string>();
   private readonly maskedBoxes: BoundingBox[] = [];
   private readonly maskedNodeIds = new Set<number>();
   private readonly fingerprints = new Set<string>();
   private readonly variantPatterns: RegExp[] = [];
 
-  constructor(options: { disableRedactionForTest?: boolean } = {}) {
-    this.disableRedactionForTest = options.disableRedactionForTest === true;
+  constructor() {
+    this.hmacKey = randomBytes(32);
   }
 
   registerSecretFingerprint(plaintext: Buffer): void {
     if (plaintext.length === 0) {
       return;
     }
-    this.fingerprints.add(sha256Hex(plaintext));
-    if (this.disableRedactionForTest) {
-      return;
-    }
+    const fp = createHmac("sha256", this.hmacKey).update(plaintext).digest("hex");
+    this.fingerprints.add(fp);
+
     const raw = plaintext.toString("utf8");
+    const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+    const jsonSlashEscaped = jsonEscaped.replace(/\//g, "\\/");
+    const formEnc = encodeFormUrlEncoded(raw);
+    const rfc3986 = encodeRfc3986(raw);
+    const allHex = encodeAllPercentHex(raw);
+    const htmlEnc = encodeHtmlEntities(raw);
     const variants = new Set<string>([
       raw,
       plaintext.toString("base64"),
+      plaintext.toString("base64").replace(/=+$/, ""),
       plaintext.toString("base64url"),
       encodeURIComponent(raw),
       encodeURIComponent(raw).toLowerCase(),
-      encodeAllPercentHex(raw),
-      encodeAllPercentHex(raw).toLowerCase(),
+      rfc3986,
+      rfc3986.toLowerCase(),
+      formEnc,
+      formEnc.toLowerCase(),
+      allHex,
+      allHex.toLowerCase(),
+      jsonEscaped,
+      jsonSlashEscaped,
+      htmlEnc,
+      htmlEnc.replace(/&#39;/g, "&#x27;"),
+      ...collectShiftedBase64Slices(plaintext, "base64"),
+      ...collectShiftedBase64Slices(plaintext, "base64url"),
     ]);
     const sorted = Array.from(variants)
-      .filter((v) => v.length >= 4)
+      .filter((v) => v.length >= 1)
       .sort((a, b) => b.length - a.length);
     for (const variant of sorted) {
       this.variantPatterns.push(new RegExp(escapeRegex(variant), "g"));
@@ -276,7 +341,7 @@ export class OpaqueLeakRedactor {
   }
 
   registerPinnedOrigin(origin: string): void {
-    const normalized = normalizeOrigin(origin);
+    const normalized = normalizeHttpsOrigin(origin);
     if (normalized) {
       this.pinnedOrigins.add(normalized);
     }
@@ -288,10 +353,7 @@ export class OpaqueLeakRedactor {
   }
 
   shouldRecordRequestBody(urlOrOrigin: string): boolean {
-    if (this.disableRedactionForTest) {
-      return true;
-    }
-    const normalized = normalizeOrigin(urlOrOrigin);
+    const normalized = normalizeHttpsOrigin(urlOrOrigin);
     if (!normalized) {
       return false;
     }
@@ -303,7 +365,7 @@ export class OpaqueLeakRedactor {
   }
 
   redactText(input: string): string {
-    if (this.disableRedactionForTest || this.variantPatterns.length === 0) {
+    if (this.variantPatterns.length === 0) {
       return input;
     }
     let output = input;
@@ -321,9 +383,6 @@ export class OpaqueLeakRedactor {
       attributes?: Record<string, string>;
     },
   >(nodes: readonly T[]): T[] {
-    if (this.disableRedactionForTest) {
-      return nodes.map((n) => ({ ...n }));
-    }
     return nodes.map((node) => {
       const next: T = { ...node };
       if (node.backendNodeId !== undefined && this.maskedNodeIds.has(node.backendNodeId)) {
@@ -347,21 +406,19 @@ export class OpaqueLeakRedactor {
 
   redactScreenshot(frame: RedactedScreenshotFrame): RedactedScreenshotFrame {
     const rgba = new Uint8Array(frame.rgba);
-    if (!this.disableRedactionForTest) {
-      for (const box of this.maskedBoxes) {
-        const minX = Math.max(0, Math.floor(box.x));
-        const minY = Math.max(0, Math.floor(box.y));
-        const maxX = Math.min(frame.width, Math.ceil(box.x + box.width));
-        const maxY = Math.min(frame.height, Math.ceil(box.y + box.height));
-        for (let y = minY; y < maxY; y += 1) {
-          for (let x = minX; x < maxX; x += 1) {
-            const idx = (y * frame.width + x) * 4;
-            if (idx + 3 < rgba.length) {
-              rgba[idx] = 0;
-              rgba[idx + 1] = 0;
-              rgba[idx + 2] = 0;
-              rgba[idx + 3] = 255;
-            }
+    for (const box of this.maskedBoxes) {
+      const minX = Math.max(0, Math.floor(box.x));
+      const minY = Math.max(0, Math.floor(box.y));
+      const maxX = Math.min(frame.width, Math.ceil(box.x + box.width));
+      const maxY = Math.min(frame.height, Math.ceil(box.y + box.height));
+      for (let y = minY; y < maxY; y += 1) {
+        for (let x = minX; x < maxX; x += 1) {
+          const idx = (y * frame.width + x) * 4;
+          if (idx + 3 < rgba.length) {
+            rgba[idx] = 0;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = 255;
           }
         }
       }
@@ -379,12 +436,12 @@ function validateOriginPinning(
   state: BrowserCommittedState,
   allowedSet: ReadonlySet<string>,
 ): { origin: string; urlSha256: string } {
-  const committedOrigin = normalizeOrigin(state.committedUrl);
-  const frameOrigin = normalizeOrigin(state.frameOrigin);
+  const committedOrigin = normalizeHttpsOrigin(state.committedUrl);
+  const frameOrigin = normalizeHttpsOrigin(state.frameOrigin);
   if (!committedOrigin || !allowedSet.has(committedOrigin)) {
     throw new OpaqueFillError(
       "E_ORIGIN_MISMATCH",
-      `Committed origin "${committedOrigin ?? "invalid"}" is not in allowed_origins`,
+      `Committed origin "${committedOrigin ?? "invalid"}" is not an allowed HTTPS origin`,
     );
   }
   if (!state.tlsValid) {
@@ -406,31 +463,34 @@ function validateDomTarget(
   target: DomTargetDescriptor | null,
   expectedOrigin: string,
   allowedSet: ReadonlySet<string>,
+  requireFillInputType: boolean,
 ): { target: DomTargetDescriptor; elementSha256: string } {
   if (!target) {
-    throw new OpaqueFillError("E_TARGET_REJECTED", "Credential input target not found");
+    throw new OpaqueFillError("E_TARGET_REJECTED", "Target element not found");
   }
-  if (target.tag.trim().toLowerCase() !== "input") {
-    throw new OpaqueFillError("E_TARGET_REJECTED", `Target tag "${target.tag}" is not <input>`);
-  }
-  if (!ALLOWED_FILL_INPUT_TYPES.has(target.type.trim().toLowerCase())) {
-    throw new OpaqueFillError(
-      "E_TARGET_REJECTED",
-      `Target input type "${target.type}" is not allowed for credential fill`,
-    );
+  if (requireFillInputType) {
+    if (target.tag.trim().toLowerCase() !== "input") {
+      throw new OpaqueFillError("E_TARGET_REJECTED", `Target tag "${target.tag}" is not <input>`);
+    }
+    if (!ALLOWED_FILL_INPUT_TYPES.has(target.type.trim().toLowerCase())) {
+      throw new OpaqueFillError(
+        "E_TARGET_REJECTED",
+        `Target input type "${target.type}" is not allowed for credential fill`,
+      );
+    }
   }
   if (!target.visible) {
-    throw new OpaqueFillError("E_TARGET_REJECTED", "Target input is not visible");
+    throw new OpaqueFillError("E_TARGET_REJECTED", "Target element is not visible");
   }
-  const frameOrigin = normalizeOrigin(target.frameOrigin);
+  const frameOrigin = normalizeHttpsOrigin(target.frameOrigin);
   if (frameOrigin !== expectedOrigin) {
     throw new OpaqueFillError("E_ORIGIN_MISMATCH", "Target frame origin mismatch");
   }
-  const formActionOrigin = normalizeOrigin(target.formActionOrigin);
+  const formActionOrigin = normalizeHttpsOrigin(target.formActionOrigin);
   if (!formActionOrigin || !allowedSet.has(formActionOrigin)) {
     throw new OpaqueFillError(
       "E_TARGET_REJECTED",
-      `Form action origin "${formActionOrigin ?? "invalid"}" is outside allowed_origins`,
+      `Form action origin "${formActionOrigin ?? "invalid"}" is outside allowed HTTPS origins`,
     );
   }
   return { target, elementSha256: computeElementSha256(target) };
@@ -454,14 +514,24 @@ export class OpaqueCredentialFillCoordinator {
     this.deps = deps;
   }
 
+  private assertNotEstopped(): void {
+    if (this.deps.takeover.getState() === "ESTOPPED") {
+      throw new OpaqueFillError("E_ESTOPPED", "Session is estopped");
+    }
+  }
+
   async fill(req: CredentialFillRequest): Promise<OpaqueFillResult> {
+    this.assertNotEstopped();
     this.deps.arbiter.assertBotControl("input");
 
     const allowedSet = new Set(
-      req.allowedOrigins.map((o) => normalizeOrigin(o)).filter((o): o is string => o !== null),
+      req.allowedOrigins.map((o) => normalizeHttpsOrigin(o)).filter((o): o is string => o !== null),
     );
     if (allowedSet.size === 0) {
-      throw new OpaqueFillError("E_ORIGIN_MISMATCH", "allowed_origins must be non-empty");
+      throw new OpaqueFillError(
+        "E_ORIGIN_MISMATCH",
+        "allowed_origins must contain valid HTTPS origins",
+      );
     }
 
     const stateBefore = await this.deps.browser.getCommittedState();
@@ -482,11 +552,13 @@ export class OpaqueCredentialFillCoordinator {
       );
     }
 
+    const policyEpoch = await this.deps.policy.getPolicyEpoch();
     const resolvedBefore = await this.deps.browser.resolveTarget(req.fieldHint);
     const { target: targetBefore, elementSha256: elementHashBefore } = validateDomTarget(
       resolvedBefore,
       origin,
       allowedSet,
+      true,
     );
 
     const gateRes = await this.deps.commitGate.issueOrVerifyFillTicket({
@@ -496,7 +568,7 @@ export class OpaqueCredentialFillCoordinator {
       urlSha256,
       elementSha256: elementHashBefore,
       credentialId: req.credentialId,
-      policyEpoch: req.policyEpoch,
+      policyEpoch,
     });
     if (!gateRes.ok) {
       throw new OpaqueFillError(
@@ -507,6 +579,7 @@ export class OpaqueCredentialFillCoordinator {
       );
     }
 
+    this.assertNotEstopped();
     let scriptPaused = false;
     let filledBackendNodeId: number | null = null;
     let keepLocked = false;
@@ -516,6 +589,7 @@ export class OpaqueCredentialFillCoordinator {
       await this.deps.browser.setScriptExecutionDisabled(true);
       scriptPaused = true;
 
+      this.assertNotEstopped();
       const stateLocked = await this.deps.browser.getCommittedState();
       let recheckedOrigin: string;
       let recheckedUrlHash: string;
@@ -530,7 +604,7 @@ export class OpaqueCredentialFillCoordinator {
       let recheckedHash: string;
       let targetLocked: DomTargetDescriptor;
       try {
-        const validated = validateDomTarget(resolvedLocked, recheckedOrigin, allowedSet);
+        const validated = validateDomTarget(resolvedLocked, recheckedOrigin, allowedSet, true);
         targetLocked = validated.target;
         recheckedHash = validated.elementSha256;
       } catch {
@@ -548,6 +622,7 @@ export class OpaqueCredentialFillCoordinator {
         );
       }
 
+      this.assertNotEstopped();
       const claimed = await this.deps.vaultUses.claim(req.useId);
       if (!claimed) {
         throw new OpaqueFillError(
@@ -564,11 +639,22 @@ export class OpaqueCredentialFillCoordinator {
         useId: req.useId,
       });
 
+      this.deps.redactor.registerPinnedOrigin(origin);
+      this.deps.redactor.registerMaskedTarget(targetLocked.backendNodeId, targetLocked.boundingBox);
+      this.deps.arbiter.registerMaskedField({
+        fieldId: targetLocked.id || undefined,
+        name: targetLocked.name || undefined,
+        boundingBox: targetLocked.boundingBox,
+      });
+
       let plaintext: Buffer | null = null;
       try {
+        this.assertNotEstopped();
         plaintext = await this.deps.vaultCrypto.decryptWithAad(req.credentialId, aad);
         this.deps.redactor.registerSecretFingerprint(plaintext);
+        this.assertNotEstopped();
         await this.deps.browser.focusAndInsertText(targetLocked.backendNodeId, plaintext);
+        await this.deps.vaultUses.markFilled(req.useId);
       } catch (err) {
         keepLocked = true;
         await this.deps.vaultUses.markUncertain(
@@ -587,18 +673,7 @@ export class OpaqueCredentialFillCoordinator {
         }
       }
 
-      await this.deps.vaultUses.markFilled(req.useId);
-      this.deps.redactor.registerPinnedOrigin(origin);
-      this.deps.redactor.registerMaskedTarget(targetLocked.backendNodeId, targetLocked.boundingBox);
-      this.deps.arbiter.registerMaskedField({
-        fieldId: targetLocked.id || undefined,
-        name: targetLocked.name || undefined,
-        type: targetLocked.type,
-        autocomplete: targetLocked.autocomplete || undefined,
-        boundingBox: targetLocked.boundingBox,
-      });
       filledBackendNodeId = targetLocked.backendNodeId;
-
       return {
         status: "filled",
         fieldLabel: targetLocked.fieldLabel,
@@ -612,11 +687,18 @@ export class OpaqueCredentialFillCoordinator {
         }
       }
       if (filledBackendNodeId !== null && !keepLocked) {
-        await this.deps.browser.dispatchInputAndChange(filledBackendNodeId);
+        try {
+          await this.deps.browser.dispatchInputAndChange(filledBackendNodeId);
+        } catch {
+          keepLocked = true;
+        }
       }
       if (keepLocked) {
         this.deps.arbiter.setOwner("none");
-      } else if (this.deps.takeover.getState() === "AUTONOMOUS") {
+      } else if (
+        this.deps.takeover.getState() === "AUTONOMOUS" &&
+        this.deps.takeover.getRunAttention() === "active"
+      ) {
         this.deps.arbiter.setOwner("bot");
       } else {
         this.deps.arbiter.setOwner("none");
@@ -625,60 +707,119 @@ export class OpaqueCredentialFillCoordinator {
   }
 
   async submit(req: PinnedSubmitRequest): Promise<PinnedSubmitResult> {
+    this.assertNotEstopped();
     this.deps.arbiter.assertBotControl("input");
 
     const allowedSet = new Set(
-      req.allowedOrigins.map((o) => normalizeOrigin(o)).filter((o): o is string => o !== null),
+      req.allowedOrigins.map((o) => normalizeHttpsOrigin(o)).filter((o): o is string => o !== null),
     );
-    const stateBefore = await this.deps.browser.getCommittedState();
-    const { origin, urlSha256 } = validateOriginPinning(stateBefore, allowedSet);
-
-    const target = await this.deps.browser.resolveTarget(req.fieldHint);
-    if (!target || target.backendNodeId !== req.backendNodeId || !target.visible) {
-      throw new OpaqueFillError("E_COMMIT_GATE_REJECTED", "Submit target missing or mutated");
-    }
-    const elementSha256 = computeElementSha256(target);
-    const payloadSha256 = computeSubmitPayloadSha256({
-      action: req.action,
-      origin,
-      urlSha256,
-      elementSha256,
-      amount: req.amount,
-      recipient: req.recipient,
-    });
-
-    const verified = await this.deps.commitGate.verifySubmitTicket({
-      ticket: req.ticket,
-      action: req.action,
-      origin,
-      urlSha256,
-      elementSha256,
-      payloadSha256,
-      policyEpoch: req.policyEpoch,
-    });
-    if (!verified) {
+    if (allowedSet.size === 0) {
       throw new OpaqueFillError(
-        "E_COMMIT_GATE_REJECTED",
-        "Submit ticket hash, origin, amount, or element binding mismatch",
+        "E_ORIGIN_MISMATCH",
+        "allowed_origins must contain valid HTTPS origins",
       );
     }
 
-    await this.deps.browser.clickSubmit(req.backendNodeId);
+    let scriptPaused = false;
+    let estoppedOnEscape = false;
+    this.deps.arbiter.setOwner("system");
 
-    const stateAfter = await this.deps.browser.getCommittedState();
-    const afterOrigin = normalizeOrigin(stateAfter.committedUrl);
-    if (!afterOrigin || !allowedSet.has(afterOrigin)) {
-      this.deps.takeover.estop();
+    try {
+      await this.deps.browser.setScriptExecutionDisabled(true);
+      scriptPaused = true;
+
+      this.assertNotEstopped();
+      const stateLocked = await this.deps.browser.getCommittedState();
+      const { origin, urlSha256 } = validateOriginPinning(stateLocked, allowedSet);
+
+      const submitCtx = this.deps.browser.readSubmitContext
+        ? await this.deps.browser.readSubmitContext(req.fieldHint)
+        : null;
+      const fallbackTarget = submitCtx
+        ? submitCtx.target
+        : await this.deps.browser.resolveTarget(req.fieldHint);
+      const { target, elementSha256 } = validateDomTarget(
+        fallbackTarget,
+        origin,
+        allowedSet,
+        false,
+      );
+      if (target.backendNodeId !== req.backendNodeId) {
+        throw new OpaqueFillError("E_COMMIT_GATE_REJECTED", "Submit target backendNodeId mutated");
+      }
+
+      const policyEpoch = await this.deps.policy.getPolicyEpoch();
+      const payloadSha256 = computeSubmitPayloadSha256({
+        action: req.action,
+        origin,
+        urlSha256,
+        elementSha256,
+        amount: submitCtx?.extractedAmount,
+        recipient: submitCtx?.extractedRecipient,
+      });
+
+      const verified = await this.deps.commitGate.verifySubmitTicket({
+        ticket: req.ticket,
+        action: req.action,
+        origin,
+        urlSha256,
+        elementSha256,
+        payloadSha256,
+        policyEpoch,
+      });
+      if (!verified) {
+        throw new OpaqueFillError(
+          "E_COMMIT_GATE_REJECTED",
+          "Submit ticket hash, origin, policy epoch, amount, or element binding mismatch",
+        );
+      }
+
+      this.assertNotEstopped();
+      await this.deps.browser.setScriptExecutionDisabled(false);
+      scriptPaused = false;
+
+      await this.deps.browser.clickSubmit(req.backendNodeId);
+
+      const stateAfter = this.deps.browser.waitForPostSubmitSettle
+        ? await this.deps.browser.waitForPostSubmitSettle()
+        : await this.deps.browser.getCommittedState();
+      const afterOrigin = normalizeHttpsOrigin(stateAfter.committedUrl);
+      if (
+        stateAfter.navigationInProgress ||
+        !stateAfter.tlsValid ||
+        !afterOrigin ||
+        !allowedSet.has(afterOrigin)
+      ) {
+        this.deps.takeover.estop();
+        estoppedOnEscape = true;
+        return {
+          status: "origin_escaped",
+          committedOrigin: afterOrigin ?? stateAfter.committedUrl,
+          runAttention: "NEEDS_YOU",
+        };
+      }
+
       return {
-        status: "origin_escaped",
-        committedOrigin: afterOrigin ?? stateAfter.committedUrl,
-        runAttention: "NEEDS_YOU",
+        status: "submitted",
+        committedOrigin: afterOrigin,
       };
+    } finally {
+      if (scriptPaused) {
+        try {
+          await this.deps.browser.setScriptExecutionDisabled(false);
+        } catch {
+          estoppedOnEscape = true;
+        }
+      }
+      if (
+        estoppedOnEscape ||
+        this.deps.takeover.getState() !== "AUTONOMOUS" ||
+        this.deps.takeover.getRunAttention() !== "active"
+      ) {
+        this.deps.arbiter.setOwner("none");
+      } else {
+        this.deps.arbiter.setOwner("bot");
+      }
     }
-
-    return {
-      status: "submitted",
-      committedOrigin: afterOrigin,
-    };
   }
 }

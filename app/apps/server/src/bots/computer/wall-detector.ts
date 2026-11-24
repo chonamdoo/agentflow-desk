@@ -57,28 +57,7 @@ export const FORBIDDEN_WALL_BYPASS_TOOLS = [
   "wall.bypass",
 ] as const;
 
-const MULTI_PART_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "ac.uk",
-  "gov.uk",
-  "co.kr",
-  "or.kr",
-  "ne.kr",
-  "go.kr",
-  "co.jp",
-  "ne.jp",
-  "or.jp",
-  "com.au",
-  "net.au",
-  "org.au",
-  "com.br",
-  "com.cn",
-  "com.tw",
-  "com.sg",
-  "co.nz",
-  "co.in",
-]);
+const MULTI_PART_SUFFIXES = new Set(wallSignatures.multiPartPublicSuffixes);
 
 function isIpLiteral(hostname: string): boolean {
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) {
@@ -111,6 +90,12 @@ export function extractSiteEtld1(urlOrHost: string): string {
   if (labels.length <= 2) {
     return labels.join(".");
   }
+  if (labels.length >= 4) {
+    const lastThree = `${labels[labels.length - 3]}.${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+    if (MULTI_PART_SUFFIXES.has(lastThree)) {
+      return `${labels[labels.length - 4]}.${lastThree}`;
+    }
+  }
   const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
   if (MULTI_PART_SUFFIXES.has(lastTwo) && labels.length >= 3) {
     return `${labels[labels.length - 3]}.${lastTwo}`;
@@ -122,6 +107,18 @@ export function normalizeOrigin(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeHttpsOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") {
       return null;
     }
     return parsed.origin.toLowerCase();
@@ -188,6 +185,12 @@ function matchesCaptchaFrame(frameUrl: string): string | null {
   const origin = parsed.origin.toLowerCase();
   if (wallSignatures.captchaExactOrigins.includes(origin)) {
     return `frame:${origin}`;
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  for (const suffix of wallSignatures.captchaHostSuffixes) {
+    if (hostname === suffix || hostname.endsWith(`.${suffix}`)) {
+      return `frame:${hostname}`;
+    }
   }
   const pathname = parsed.pathname.toLowerCase();
   for (const rule of wallSignatures.captchaOriginPaths) {

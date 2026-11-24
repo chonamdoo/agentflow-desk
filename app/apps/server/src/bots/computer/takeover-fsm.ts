@@ -41,11 +41,10 @@ export interface PushNotification {
   message: string;
 }
 
-export interface HandbackVerification {
-  currentOrigin: string;
+export interface HandbackVerificationInput {
+  observation: WallObservation;
   pinnedOrigins: readonly string[];
-  wallNegative: boolean;
-  maskedFieldsRegistered: boolean;
+  requireExplicitMaskRegistration?: boolean;
 }
 
 export interface WallLadderParams {
@@ -88,14 +87,18 @@ export class TakeoverTransitionError extends Error {
     | "E_INVALID_TRANSITION"
     | "E_LOCAL_TAKEOVER_REQUIRED"
     | "E_AUTO_HANDBACK_GUARD"
-    | "E_APPROVAL_CAS_FAILED";
+    | "E_APPROVAL_CAS_FAILED"
+    | "E_SYSTEM_LOCK_ACTIVE"
+    | "E_RUN_NEEDS_YOU";
 
   constructor(
     code:
       | "E_INVALID_TRANSITION"
       | "E_LOCAL_TAKEOVER_REQUIRED"
       | "E_AUTO_HANDBACK_GUARD"
-      | "E_APPROVAL_CAS_FAILED",
+      | "E_APPROVAL_CAS_FAILED"
+      | "E_SYSTEM_LOCK_ACTIVE"
+      | "E_RUN_NEEDS_YOU",
     message: string,
   ) {
     super(message);
@@ -178,6 +181,25 @@ export class TakeoverController {
     }
   }
 
+  private assertRunActive(event: string): void {
+    if (this.runAttention === "NEEDS_YOU") {
+      throw new TakeoverTransitionError(
+        "E_RUN_NEEDS_YOU",
+        `Event "${event}" blocked while run is in NEEDS_YOU (${this.stepOutcome})`,
+      );
+    }
+  }
+
+  acknowledgeNeedsYou(): void {
+    this.assertState(["AUTONOMOUS"], "human.ack_needs_you");
+    if (this.runAttention !== "NEEDS_YOU") {
+      return;
+    }
+    this.runAttention = "active";
+    this.stepOutcome = "running";
+    this.arbiter.setOwner("bot");
+  }
+
   private upsertCard(params: {
     runId: string;
     botId: string;
@@ -222,12 +244,17 @@ export class TakeoverController {
 
   requestPolicyApproval(): void {
     this.assertState(["AUTONOMOUS"], "policy.ask");
+    this.assertRunActive("policy.ask");
+    if (this.arbiter.getOwner() === "system") {
+      throw new TakeoverTransitionError("E_SYSTEM_LOCK_ACTIVE", "System lock active");
+    }
     this.state = "WAITING_APPROVAL";
     this.arbiter.setOwner("none");
   }
 
   consumeApproval(casSucceeded: boolean): void {
     this.assertState(["WAITING_APPROVAL"], "approval.consumed");
+    this.assertRunActive("approval.consumed");
     if (!casSucceeded) {
       throw new TakeoverTransitionError(
         "E_APPROVAL_CAS_FAILED",
@@ -240,6 +267,7 @@ export class TakeoverController {
 
   denyOrExpireApproval(): void {
     this.assertState(["WAITING_APPROVAL"], "approval.denied_or_expired");
+    this.assertRunActive("approval.denied_or_expired");
     this.state = "AUTONOMOUS";
     this.stepOutcome = "failed_denied";
     this.arbiter.setOwner("bot");
@@ -255,6 +283,7 @@ export class TakeoverController {
     cardTtlMs?: number;
   }): { card: TakeoverCard; pushSent: boolean } {
     this.assertState(["AUTONOMOUS"], "wall.detected");
+    this.assertRunActive("wall.detected");
     this.state = "WAITING_HUMAN_WALL";
     this.arbiter.setOwner("none");
     return this.upsertCard({
@@ -270,15 +299,26 @@ export class TakeoverController {
 
   humanTake(params: { source: "desktop_local" | "mobile" | "remote"; site?: string }): void {
     this.assertState(["AUTONOMOUS", "WAITING_HUMAN_WALL"], "human.take");
+    if (this.arbiter.getOwner() === "system") {
+      throw new TakeoverTransitionError(
+        "E_SYSTEM_LOCK_ACTIVE",
+        "Cannot transfer control to human while system lock is held",
+      );
+    }
     if (params.source !== "desktop_local") {
       throw new TakeoverTransitionError(
         "E_LOCAL_TAKEOVER_REQUIRED",
         `Takeover requires desktop_local input; rejected "${params.source}"`,
       );
     }
-    const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
+    const activeCard =
+      this.state === "WAITING_HUMAN_WALL" && this.activeCardKey
+        ? this.cards.get(this.activeCardKey)
+        : undefined;
     if (activeCard) {
       activeCard.status = "taken";
+    } else {
+      this.activeCardKey = null;
     }
     this.state = "HUMAN_CONTROL";
     this.autoHandbackNegativeProbeAt = null;
@@ -291,6 +331,7 @@ export class TakeoverController {
     if (activeCard) {
       activeCard.status = reason;
     }
+    this.activeCardKey = null;
     this.state = "AUTONOMOUS";
     this.stepOutcome = "blocked_wall";
     this.runAttention = "NEEDS_YOU";
@@ -337,21 +378,27 @@ export class TakeoverController {
     return true;
   }
 
-  completeHandbackVerification(check: HandbackVerification): boolean {
+  completeHandbackVerification(check: HandbackVerificationInput): boolean {
     this.assertState(["HANDBACK_VERIFIED"], "verify");
-    const currentOrigin = normalizeOrigin(check.currentOrigin);
+    const currentOrigin = normalizeOrigin(check.observation.url);
     const allowedSet = new Set(
       check.pinnedOrigins.map((o) => normalizeOrigin(o)).filter((o): o is string => o !== null),
     );
     const originAllowed = currentOrigin !== null && allowedSet.has(currentOrigin);
-    const ok = originAllowed && check.wallNegative && check.maskedFieldsRegistered;
+    const wallCheck = detectWall(check.observation);
+    const maskingOk =
+      check.requireExplicitMaskRegistration === true
+        ? this.arbiter.hasRegisteredSensitiveMasking()
+        : true;
+    const ok = originAllowed && !wallCheck.detected && maskingOk;
     const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
     if (ok) {
       if (activeCard) {
         activeCard.status = "handed_back";
       }
+      this.activeCardKey = null;
       this.state = "AUTONOMOUS";
-      this.arbiter.setOwner("bot");
+      this.arbiter.setOwner(this.runAttention === "NEEDS_YOU" ? "none" : "bot");
       return true;
     }
     if (activeCard) {
@@ -363,6 +410,11 @@ export class TakeoverController {
   }
 
   estop(): void {
+    const activeCard = this.activeCardKey ? this.cards.get(this.activeCardKey) : undefined;
+    if (activeCard && (activeCard.status === "open" || activeCard.status === "taken")) {
+      activeCard.status = "expired";
+    }
+    this.activeCardKey = null;
     this.state = "ESTOPPED";
     this.runAttention = "estopped";
     this.autoHandbackNegativeProbeAt = null;
@@ -371,6 +423,10 @@ export class TakeoverController {
 
   async handleWallLadder(params: WallLadderParams): Promise<WallLadderOutcome> {
     this.assertState(["AUTONOMOUS"], "wall.ladder");
+    this.assertRunActive("wall.ladder");
+    if (this.arbiter.getOwner() === "system") {
+      throw new TakeoverTransitionError("E_SYSTEM_LOCK_ACTIVE", "System lock active");
+    }
     const first = detectWall(params.observation);
     if (!first.detected) {
       return { stage: "NO_WALL", reloadsUsed: 0, waitedMs: 0, pushSent: false };
@@ -382,9 +438,12 @@ export class TakeoverController {
 
     await params.waitMs(W1_SETTLE_MS);
     waitedMs += W1_SETTLE_MS;
+    if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
+      return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
+    }
     const afterW1 = detectWall(await params.recheckWall());
     if (!afterW1.detected) {
-      if (this.state === "AUTONOMOUS") {
+      if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
         this.arbiter.setOwner("bot");
       }
       return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
@@ -395,9 +454,18 @@ export class TakeoverController {
       reloadsUsed += 1;
       await params.waitMs(W2_INTERSTITIAL_MS);
       waitedMs += W2_INTERSTITIAL_MS;
+      if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
+        return {
+          stage: "W2_INTERSTITIAL_CLEARED",
+          detection: first,
+          reloadsUsed,
+          waitedMs,
+          pushSent: false,
+        };
+      }
       const afterW2 = detectWall(await params.recheckWall());
       if (!afterW2.detected) {
-        if (this.state === "AUTONOMOUS") {
+        if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
           this.arbiter.setOwner("bot");
         }
         return {
@@ -414,7 +482,7 @@ export class TakeoverController {
     if (origin && params.hasConnectorForOrigin) {
       const connectorId = params.hasConnectorForOrigin(origin);
       if (connectorId) {
-        if (this.state === "AUTONOMOUS") {
+        if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
           this.arbiter.setOwner("bot");
         }
         return {
