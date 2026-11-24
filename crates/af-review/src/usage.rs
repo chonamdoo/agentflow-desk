@@ -23,6 +23,18 @@ pub struct ClaudeResult {
     pub output_tokens: Option<u64>,
     /// The one model of `modelUsage`, when exactly one is reported.
     pub model: Option<String>,
+    pub subtype: Option<String>,
+    pub is_error: bool,
+}
+
+impl ClaudeResult {
+    pub fn limit_reason(&self) -> Option<&'static str> {
+        match self.subtype.as_deref() {
+            Some("error_max_turns") => Some("max_turns"),
+            Some("error_max_budget_usd") => Some("max_budget_usd"),
+            _ => None,
+        }
+    }
 }
 
 /// The envelope of `claude -p --output-format json`, or `None` when stdout
@@ -49,6 +61,14 @@ pub fn claude_json(stdout: &[u8]) -> Option<ClaudeResult> {
         cache_read_input_tokens: tokens("cache_read_input_tokens"),
         output_tokens: tokens("output_tokens"),
         model: (models.len() == 1).then(|| models[0].clone()),
+        subtype: object
+            .get("subtype")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        is_error: object
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -94,6 +114,10 @@ mod tests {
             claude_json(br#"{"subtype":"error_max_budget_usd","total_cost_usd":0.7}"#).unwrap();
         assert_eq!(got.text, None);
         assert_eq!(got.usd, Some(0.7));
+        assert_eq!(got.limit_reason(), Some("max_budget_usd"));
+        let turns =
+            claude_json(br#"{"subtype":"error_max_turns","result":"verdict: approve"}"#).unwrap();
+        assert_eq!(turns.limit_reason(), Some("max_turns"));
         assert_eq!(claude_json(br#"{"is_error":true}"#).unwrap().usd, None);
     }
 

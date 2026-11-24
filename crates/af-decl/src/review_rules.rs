@@ -103,6 +103,76 @@ pub struct ProfileReviewConfig {
     pub rules: Vec<RuleEntry>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileReviewAngle {
+    pub id: String,
+    pub prompt: String,
+    pub requires: Option<String>,
+    pub task_terms: Vec<String>,
+    pub path_globs: Vec<String>,
+}
+
+pub fn profile_review_angles(profile: &J) -> Vec<ProfileReviewAngle> {
+    let Some(arr) = profile.get("review_angles").and_then(J::as_array) else {
+        return Vec::new();
+    };
+    let str_list = |map: &serde_json::Map<String, J>, key: &str| -> Vec<String> {
+        map.get(key)
+            .and_then(J::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(J::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let map = item.as_object()?;
+            let id = map.get("id")?.as_str()?.to_owned();
+            let prompt = map.get("prompt")?.as_str()?.to_owned();
+            let requires = map.get("requires").and_then(J::as_str).map(str::to_owned);
+            Some(ProfileReviewAngle {
+                id,
+                prompt,
+                requires,
+                task_terms: str_list(map, "task_terms"),
+                path_globs: str_list(map, "path_globs"),
+            })
+        })
+        .collect()
+}
+
+pub fn select_review_angles(
+    angles: &[ProfileReviewAngle],
+    changed_paths: &[String],
+    spec_terms: &str,
+) -> Vec<ProfileReviewAngle> {
+    let spec_lower = spec_terms.to_ascii_lowercase();
+    let mut selected = Vec::new();
+    for angle in angles {
+        if angle.id == "correctness" {
+            continue;
+        }
+        let unconditional = angle.path_globs.is_empty() && angle.task_terms.is_empty();
+        let path_hit = !angle.path_globs.is_empty()
+            && changed_paths
+                .iter()
+                .any(|p| angle.path_globs.iter().any(|g| glob_match(g, p)));
+        let term_hit = !angle.task_terms.is_empty()
+            && angle
+                .task_terms
+                .iter()
+                .any(|t| !t.is_empty() && spec_lower.contains(&t.to_ascii_lowercase()));
+        if unconditional || path_hit || term_hit {
+            selected.push(angle.clone());
+        }
+    }
+    selected
+}
+
 pub fn profile_review_config(profile: &J) -> ProfileReviewConfig {
     let Some(rev) = profile.get("review").and_then(J::as_object) else {
         return ProfileReviewConfig::default();
@@ -508,5 +578,23 @@ mod tests {
 
         let bad = b"rules:\n  - path: \"**/*.rs\"\n    rule: \"ok\"\n    bogus: 1\n";
         assert!(parse_repo_rules(REPO_RULES_REL, bad).is_err());
+    }
+
+    #[test]
+    fn select_review_angles_matches_globs_terms_and_deduplicates_generalist() {
+        let profile = serde_json::json!({
+            "review_angles": [
+                {"id": "correctness", "prompt": "templates/_shared/review/correctness.md"},
+                {"id": "security", "prompt": "prompts/security.md", "path_globs": ["crates/af-sandbox/**"]},
+                {"id": "concurrency", "prompt": "prompts/concurrency.md", "task_terms": ["lock", "deadlock"]},
+                {"id": "always", "prompt": "prompts/always.md"},
+                {"id": "ui", "prompt": "prompts/ui.md", "path_globs": ["apps/web/**"]}
+            ]
+        });
+        let all = profile_review_angles(&profile);
+        let paths = vec!["crates/af-sandbox/src/lib.rs".to_owned()];
+        let selected = select_review_angles(&all, &paths, "S1 verify lock ordering");
+        let ids: Vec<&str> = selected.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["security", "concurrency", "always"]);
     }
 }

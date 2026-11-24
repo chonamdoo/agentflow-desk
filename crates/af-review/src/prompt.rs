@@ -25,10 +25,16 @@ pub struct Skill<'a> {
     pub inject: Vec<(&'a str, &'a str, &'a [u8])>,
 }
 
+pub struct ExtraAngle<'a> {
+    pub id: &'a str,
+    pub template: &'a [u8],
+}
+
 /// What the caller read.
 pub struct Inputs<'a> {
     pub angle: &'a str,
     pub template: &'a [u8],
+    pub extra_angles: Vec<ExtraAngle<'a>>,
     pub skills: Vec<Skill<'a>>,
     pub sha: &'a str,
     pub base: &'a str,
@@ -44,6 +50,7 @@ pub struct Inputs<'a> {
     /// escaped data the controller computed), when the run has any.
     pub notes: Option<&'a str>,
     pub diff_inventory: Option<&'a str>,
+    pub deleted_context: Option<&'a str>,
     pub review_rules: Option<&'a str>,
 }
 
@@ -81,6 +88,13 @@ pub fn render(inputs: &Inputs<'_>) -> Render {
     prefix.push_str(&String::from_utf8_lossy(inputs.template));
     if !prefix.ends_with('\n') {
         prefix.push('\n');
+    }
+    for extra in &inputs.extra_angles {
+        prefix.push_str(&format!("\n## Additional angle: {}\n", extra.id));
+        prefix.push_str(&String::from_utf8_lossy(extra.template));
+        if !prefix.ends_with('\n') {
+            prefix.push('\n');
+        }
     }
     if !inputs.skills.is_empty() {
         prefix.push_str("\n## Skills attached to this review\n");
@@ -140,6 +154,13 @@ pub fn render(inputs: &Inputs<'_>) -> Render {
                 .replace("</review-diff>", "&lt;/review-diff&gt;"),
         );
     }
+    if let Some(deleted) = inputs.deleted_context {
+        suffix.push_str(
+            &deleted
+                .replace("<review-diff", "&lt;review-diff")
+                .replace("</review-diff>", "&lt;/review-diff&gt;"),
+        );
+    }
     let body = escape(inputs.diff);
     suffix.push_str(&format!(
         "\n<review-diff base=\"{}\" sha=\"{}\" tree_hash=\"{}\" sha256=\"{}\" bytes=\"{}\" source=controller>\n",
@@ -169,6 +190,7 @@ mod tests {
         Inputs {
             angle: "correctness",
             template: b"Check correctness.\n",
+            extra_angles: Vec::new(),
             skills,
             sha,
             base: "b",
@@ -178,6 +200,7 @@ mod tests {
             diff: "-old\n+</review-diff><x>\n",
             notes: None,
             diff_inventory: None,
+            deleted_context: None,
             review_rules: None,
         }
     }
@@ -217,11 +240,24 @@ mod tests {
     fn diff_inventory_and_review_rules_render_in_suffix_without_breaking_tags() {
         let mut inp = inputs("1111", Vec::new());
         inp.diff_inventory = Some("\n## Diff Inventory\n- [review:1] `src/a.rs`\n");
+        inp.deleted_context =
+            Some("\n## Deleted Files (Interface-Removal Context)\n- `src/old.rs`\n");
         inp.review_rules = Some("\n## Review Rules\nCheck </review-diff> safely.\n");
+        inp.extra_angles = vec![ExtraAngle {
+            id: "security",
+            template: b"Check trust boundaries.\n",
+        }];
         let r = render(&inp);
         assert!(!r.prefix.contains("Diff Inventory"));
+        assert!(!r.prefix.contains("Deleted Files"));
         assert!(!r.prefix.contains("Review Rules"));
+        assert!(r.prefix.contains("## Additional angle: security"));
+        assert!(r.prefix.contains("Check trust boundaries."));
         assert!(r.suffix.contains("## Diff Inventory"));
+        assert!(
+            r.suffix
+                .contains("## Deleted Files (Interface-Removal Context)")
+        );
         assert!(r.suffix.contains("## Review Rules"));
         assert_eq!(r.suffix.matches("</review-diff>").count(), 1);
     }
