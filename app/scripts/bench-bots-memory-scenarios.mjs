@@ -155,8 +155,7 @@ export class ActiveBotTabPool {
 }
 
 export class TrayAmbientControllerHarness {
-  constructor(opts = {}) {
-    this.recycleOnHide = opts.recycleOnHide !== false;
+  constructor() {
     this.liveRenderers = new Set();
     this.polledTicks = 0;
     this.lastSnapshot = null;
@@ -167,9 +166,7 @@ export class TrayAmbientControllerHarness {
   }
 
   hideToTray(id) {
-    if (this.recycleOnHide) {
-      this.liveRenderers.delete(id);
-    }
+    this.liveRenderers.delete(id);
   }
 
   pollTick(tick) {
@@ -193,7 +190,7 @@ export function runBots10IdleScenario(thresholds = {}) {
   const maxRssDeltaMb = thresholds.maxIdleRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxIdleRssDeltaMb;
   const maxSlopeMbPerHour =
     thresholds.maxIdleSlopeMbPerHour ?? DEFAULT_E5_THRESHOLDS.maxIdleSlopeMbPerHour;
-  const leakBytesPerTick = thresholds.leakBytesPerTick ?? 0;
+  const onQuietTick = typeof thresholds.onQuietTick === "function" ? thresholds.onQuietTick : null;
 
   const botCount = 10;
   const ticksPerBot = 600;
@@ -203,7 +200,6 @@ export function runBots10IdleScenario(thresholds = {}) {
   const dbPath = join(tempDir, "bots-idle.sqlite");
   let db = null;
   const startedAtMs = Date.now();
-  const retainedLeak = [];
 
   try {
     db = new DatabaseSync(dbPath);
@@ -279,8 +275,8 @@ export function runBots10IdleScenario(thresholds = {}) {
             } else {
               bot.quietSkips += 1;
               totalQuietTicks += 1;
-              if (leakBytesPerTick > 0) {
-                retainedLeak.push(Buffer.alloc(leakBytesPerTick, 0x55));
+              if (onQuietTick !== null) {
+                onQuietTick(bot.botId, tickIndex);
               }
               bot.dedupSeen.set(`k:${tickIndex}`, simAt + 86_400_000);
               if (bot.dedupSeen.size > MAX_DEDUP_ENTRIES) {
@@ -296,7 +292,9 @@ export function runBots10IdleScenario(thresholds = {}) {
         }
         db.exec("COMMIT;");
       } catch (err) {
-        db.exec("ROLLBACK;");
+        if (db.isTransaction) {
+          db.exec("ROLLBACK;");
+        }
         throw err;
       }
 
@@ -365,7 +363,6 @@ export function runBots10IdleScenario(thresholds = {}) {
       violations,
     };
   } finally {
-    retainedLeak.length = 0;
     try {
       db?.close();
     } catch {}
@@ -376,7 +373,6 @@ export function runBots10IdleScenario(thresholds = {}) {
 export function runBots3ActiveFakeScenario(thresholds = {}) {
   const maxActiveRssDeltaMb =
     thresholds.maxActiveRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxActiveRssDeltaMb;
-  const skipHibernate = thresholds.skipHibernate === true;
   const pool = thresholds.tabPool ?? new ActiveBotTabPool();
   const startedAtMs = Date.now();
   const botCount = 3;
@@ -403,9 +399,7 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
   const peakMem = process.memoryUsage();
   const peakRssDeltaMb = round4(toMb(peakMem.rss) - baselineRssMb);
 
-  if (!skipHibernate) {
-    pool.hibernateAll();
-  }
+  pool.hibernateAll();
   maybeRunGc();
 
   const postIdleMem = process.memoryUsage();
@@ -445,9 +439,7 @@ export function runBots3ActiveFakeScenario(thresholds = {}) {
 
 export function runTrayOnlyScenario(thresholds = {}) {
   const maxTrayRssDeltaMb = thresholds.maxTrayRssDeltaMb ?? DEFAULT_E5_THRESHOLDS.maxTrayRssDeltaMb;
-  const controller =
-    thresholds.controller ??
-    new TrayAmbientControllerHarness({ recycleOnHide: thresholds.recycleOnHide !== false });
+  const controller = thresholds.controller ?? new TrayAmbientControllerHarness();
   const startedAtMs = Date.now();
   maybeRunGc();
   const baselineRssMb = toMb(process.memoryUsage().rss);

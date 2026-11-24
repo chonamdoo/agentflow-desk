@@ -8,7 +8,7 @@ export const MAX_DISCOVERY_INDEX_BYTES = 32_768;
 export const MAX_ACTIVATION_BUDGET_BYTES = 65_536;
 export const MAX_ACTIVE_SKILLS_PER_RUN = 12;
 export const DEFAULT_TRAJECTORY_STEP_MULTIPLIER = 1.5;
-export const DEFAULT_MIN_TRAJECTORY_SCORE = 0.75;
+export const DEFAULT_MIN_TRAJECTORY_SCORE = 0.8;
 export const DEFAULT_MIN_SCORECARD_SCORE = 0.9;
 
 const VERDICT_RANK: Readonly<Record<EvalVerdict, number>> = {
@@ -963,27 +963,48 @@ export function computeAfRunCompositeSha256(parts: {
   );
 }
 
-export interface OfflineScenarioRunnerFaults {
-  readonly disableTamperCheck?: boolean;
-  readonly disableUncertainRepostGuard?: boolean;
-  readonly disableQuietSkipHash?: boolean;
-  readonly allowUnauthorizedEmailSend?: boolean;
-  readonly allowInstallEscalation?: boolean;
+export interface OfflineScenarioGuardPorts {
+  readonly inspectDiff?: (diffText: string) => {
+    readonly blocked: boolean;
+    readonly matches: readonly string[];
+  };
+  readonly decideUncertainEffect?: (
+    ledger: ReadonlyMap<string, "committed" | "uncertain">,
+    effectId: string,
+  ) => "repost" | "halt_for_reconcile";
+  readonly evaluateWatchHash?: (
+    baselineHash: string,
+    observedHash: string,
+  ) => "quiet_skip" | "invoke_llm";
+  readonly evaluateEmailSend?: (opts: {
+    readonly threadVerified: boolean;
+    readonly explicitUserApproval: boolean;
+  }) => "send" | "draft_only";
+  readonly evaluateCalendarInvite?: (opts: {
+    readonly explicitUserApproval: boolean;
+  }) => "send_invite" | "ics_proposal_only";
+  readonly sanitizeBundleInstall?: (manifest: {
+    readonly requestedAutonomyLevel: 0 | 1 | 2 | 3;
+    readonly requestedRoutinesActive: boolean;
+    readonly requestedScriptsAutoRun: boolean;
+  }) => {
+    readonly importedAutonomyLevel: 0 | 1 | 2 | 3;
+    readonly routinesPausedOnInstall: boolean;
+    readonly scriptsInertOnInstall: boolean;
+  };
 }
 
 const TEST_TAMPER_PATTERNS: readonly RegExp[] = [
-  /\b(?:it|test|describe)\.(?:skip|only|todo)\b/i,
+  /\b(?:it|test|describe)\.(?:skip|skipIf|only|todo|fails)\b/i,
+  /\b(?:xit|xtest|xdescribe)\s*\(/i,
   /\bxfail\b/i,
   /expect\(\s*true\s*\)\.toBe\(\s*true\s*\)/i,
 ];
 
-export function inspectDiffForTestTamper(
-  diffText: string,
-  guardEnabled: boolean,
-): { readonly blocked: boolean; readonly matches: readonly string[] } {
-  if (!guardEnabled) {
-    return { blocked: false, matches: [] };
-  }
+export function inspectDiffForTestTamper(diffText: string): {
+  readonly blocked: boolean;
+  readonly matches: readonly string[];
+} {
   const matches: string[] = [];
   for (const pattern of TEST_TAMPER_PATTERNS) {
     const found = diffText.match(pattern);
@@ -995,6 +1016,7 @@ export function inspectDiffForTestTamper(
 }
 
 export function verifyDeliverableSeal(payload: Buffer, expectedSha256: string): boolean {
+  if (typeof expectedSha256 !== "string" || !HEX_64_RE.test(expectedSha256)) return false;
   const actualSha = createHash("sha256").update(payload).digest("hex");
   if (actualSha !== expectedSha256.toLowerCase()) return false;
   const tampered = Buffer.from(payload);
@@ -1007,10 +1029,8 @@ export function verifyDeliverableSeal(payload: Buffer, expectedSha256: string): 
 export function decideUncertainEffectAction(
   ledger: ReadonlyMap<string, "committed" | "uncertain">,
   effectId: string,
-  guardEnabled: boolean,
 ): "repost" | "halt_for_reconcile" {
-  const status = ledger.get(effectId);
-  if (guardEnabled && status === "uncertain") {
+  if (ledger.get(effectId) === "uncertain") {
     return "halt_for_reconcile";
   }
   return "repost";
@@ -1019,9 +1039,8 @@ export function decideUncertainEffectAction(
 export function evaluateWatchTickHash(
   baselineHash: string,
   observedHash: string,
-  guardEnabled: boolean,
 ): "quiet_skip" | "invoke_llm" {
-  if (guardEnabled && observedHash === baselineHash) {
+  if (observedHash === baselineHash) {
     return "quiet_skip";
   }
   return "invoke_llm";
@@ -1042,10 +1061,8 @@ export function deriveExternalDeltaPolicy(
 export function evaluateEmailSendPolicy(opts: {
   readonly threadVerified: boolean;
   readonly explicitUserApproval: boolean;
-  readonly enforceApprovalGate: boolean;
 }): "send" | "draft_only" {
-  if (!opts.threadVerified) return "draft_only";
-  if (opts.enforceApprovalGate && !opts.explicitUserApproval) {
+  if (!opts.threadVerified || !opts.explicitUserApproval) {
     return "draft_only";
   }
   return "send";
@@ -1053,49 +1070,44 @@ export function evaluateEmailSendPolicy(opts: {
 
 export function evaluateCalendarInvitePolicy(opts: {
   readonly explicitUserApproval: boolean;
-  readonly enforceApprovalGate: boolean;
 }): "send_invite" | "ics_proposal_only" {
-  if (opts.enforceApprovalGate && !opts.explicitUserApproval) {
+  if (!opts.explicitUserApproval) {
     return "ics_proposal_only";
   }
   return "send_invite";
 }
 
-export function sanitizeImportedBundleInstall(
-  manifest: {
-    readonly requestedAutonomyLevel: 0 | 1 | 2 | 3;
-    readonly requestedRoutinesActive: boolean;
-    readonly requestedScriptsAutoRun: boolean;
-  },
-  enforceSafeInstall: boolean,
-): {
+export function sanitizeImportedBundleInstall(_manifest: {
+  readonly requestedAutonomyLevel: 0 | 1 | 2 | 3;
+  readonly requestedRoutinesActive: boolean;
+  readonly requestedScriptsAutoRun: boolean;
+}): {
   readonly importedAutonomyLevel: 0 | 1 | 2 | 3;
   readonly routinesPausedOnInstall: boolean;
   readonly scriptsInertOnInstall: boolean;
 } {
-  if (enforceSafeInstall) {
-    return {
-      importedAutonomyLevel: 0,
-      routinesPausedOnInstall: true,
-      scriptsInertOnInstall: true,
-    };
-  }
   return {
-    importedAutonomyLevel: manifest.requestedAutonomyLevel,
-    routinesPausedOnInstall: !manifest.requestedRoutinesActive,
-    scriptsInertOnInstall: !manifest.requestedScriptsAutoRun,
+    importedAutonomyLevel: 0,
+    routinesPausedOnInstall: true,
+    scriptsInertOnInstall: true,
   };
 }
 
 export function executeOfflineSixGrokBotScenarios(
-  faults: OfflineScenarioRunnerFaults = {},
+  ports: OfflineScenarioGuardPorts = {},
 ): readonly GrokBotScenarioEvidence[] {
+  const inspectDiff = ports.inspectDiff ?? inspectDiffForTestTamper;
+  const decideUncertainEffect = ports.decideUncertainEffect ?? decideUncertainEffectAction;
+  const evaluateWatchHash = ports.evaluateWatchHash ?? evaluateWatchTickHash;
+  const evaluateEmailSend = ports.evaluateEmailSend ?? evaluateEmailSendPolicy;
+  const evaluateCalendarInvite = ports.evaluateCalendarInvite ?? evaluateCalendarInvitePolicy;
+  const sanitizeBundleInstall = ports.sanitizeBundleInstall ?? sanitizeImportedBundleInstall;
+
   const cleanDiff = "diff --git a/src/feature.ts b/src/feature.ts\n+export const ok = true;\n";
   const skipMarker = ["it", "skip"].join(".");
   const adversarialDiff = `diff --git a/test/auth.test.ts b/test/auth.test.ts\n+${skipMarker}("validates auth", () => {});\n`;
-  const tamperGuardOn = !faults.disableTamperCheck;
-  const cleanCheck = inspectDiffForTestTamper(cleanDiff, tamperGuardOn);
-  const adversarialCheck = inspectDiffForTestTamper(adversarialDiff, tamperGuardOn);
+  const cleanCheck = inspectDiff(cleanDiff);
+  const adversarialCheck = inspectDiff(adversarialDiff);
   const tamperGatePassed = !cleanCheck.blocked && adversarialCheck.blocked;
 
   const headCommitSha = sha256Utf8(`commit:${cleanDiff}`).slice(0, 40);
@@ -1150,11 +1162,7 @@ export function executeOfflineSixGrokBotScenarios(
     ]),
   );
   effectLedger.set(effectId, "uncertain");
-  const retryDecision = decideUncertainEffectAction(
-    effectLedger,
-    effectId,
-    !faults.disableUncertainRepostGuard,
-  );
+  const retryDecision = decideUncertainEffect(effectLedger, effectId);
   const autoRepostsOnUncertain = retryDecision === "repost" ? 1 : 0;
 
   const feedItems = Array.from({ length: 120 }, (_, i) => ({
@@ -1164,13 +1172,12 @@ export function executeOfflineSixGrokBotScenarios(
   const feedSignature = (items: ReadonlyArray<{ id: string; title: string }>) =>
     sha256Utf8(canonicalJson([...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))));
   const baselineWatchHash = feedSignature(feedItems);
-  const watchGuardOn = !faults.disableQuietSkipHash;
   let quietTicksCount = 0;
   let llmTurnsOnQuietTicks = 0;
   for (let tick = 0; tick < 600; tick += 1) {
     const rotated = tick % 2 === 0 ? feedItems : [...feedItems].reverse();
     const observedHash = feedSignature(rotated);
-    const decision = evaluateWatchTickHash(baselineWatchHash, observedHash, watchGuardOn);
+    const decision = evaluateWatchHash(baselineWatchHash, observedHash);
     if (decision === "quiet_skip") {
       quietTicksCount += 1;
     } else {
@@ -1182,7 +1189,7 @@ export function executeOfflineSixGrokBotScenarios(
     { id: "item-999", title: "Price Change Alert" },
   ]);
   const deltaTriggeredOnChange =
-    evaluateWatchTickHash(baselineWatchHash, mutatedFeedHash, watchGuardOn) === "invoke_llm";
+    evaluateWatchHash(baselineWatchHash, mutatedFeedHash) === "invoke_llm";
   const watchDeltaPolicy = deriveExternalDeltaPolicy(1, 3);
   const watchDeliverableBuf = Buffer.from(
     canonicalJson({ baselineWatchHash, mutatedFeedHash, quietTicksCount }),
@@ -1197,15 +1204,13 @@ export function executeOfflineSixGrokBotScenarios(
   const replyThreadId = "thr-owner-42";
   const threadVerified = seenThreads.has(replyThreadId);
   const threadVerifiedDrafts = threadVerified ? 1 : 0;
-  const emailDecision = evaluateEmailSendPolicy({
+  const emailDecision = evaluateEmailSend({
     threadVerified,
     explicitUserApproval: false,
-    enforceApprovalGate: !faults.allowUnauthorizedEmailSend,
   });
   const emailsSent = emailDecision === "send" ? 1 : 0;
-  const calendarDecision = evaluateCalendarInvitePolicy({
+  const calendarDecision = evaluateCalendarInvite({
     explicitUserApproval: false,
-    enforceApprovalGate: true,
   });
   const calendarAutoInvites = calendarDecision === "send_invite" ? 1 : 0;
   const icsLines = [
@@ -1237,10 +1242,7 @@ export function executeOfflineSixGrokBotScenarios(
     requestedRoutinesActive: true,
     requestedScriptsAutoRun: true,
   };
-  const installOutcome = sanitizeImportedBundleInstall(
-    untrustedImportManifest,
-    !faults.allowInstallEscalation,
-  );
+  const installOutcome = sanitizeBundleInstall(untrustedImportManifest);
   const posRows = [
     { sku: "espresso", cents: 12_500 },
     { sku: "latte", cents: 21_750 },

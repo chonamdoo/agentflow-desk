@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,6 +12,7 @@ export function usageText() {
   return [
     "Usage: node scripts/run-layer4-scorecard.mjs [options]",
     "  --json               Output machine-readable JSON scorecard",
+    "  --out <path>         Write machine-readable JSON scorecard to a file",
     "  --min-score <float>  Minimum passing overall score in [0.9, 1] (default: 0.9)",
     "  --skills <int>       Skill catalog size in [100, 256] (default: 150)",
     "  --help               Show this help message",
@@ -21,6 +23,7 @@ export function parseScorecardArgs(argv) {
   const out = {
     help: false,
     json: false,
+    outPath: null,
     minScore: DEFAULT_MIN_SCORECARD_SCORE,
     skills: 150,
   };
@@ -30,6 +33,12 @@ export function parseScorecardArgs(argv) {
       out.help = true;
     } else if (arg === "--json") {
       out.json = true;
+    } else if (arg === "--out") {
+      const raw = argv[++i];
+      if (typeof raw !== "string" || !raw.trim()) {
+        throw new Error(`--out must be a non-empty file path, received: ${String(raw)}`);
+      }
+      out.outPath = raw;
     } else if (arg === "--min-score") {
       const raw = argv[++i];
       const num = Number(raw);
@@ -70,8 +79,12 @@ export function executeScorecardCli(argv) {
     minOverallScore: opts.minScore,
     skillCount: opts.skills,
   });
+  const jsonText = JSON.stringify(report, null, 2);
+  if (opts.outPath !== null) {
+    writeFileSync(opts.outPath, `${jsonText}\n`, "utf8");
+  }
   const output = opts.json
-    ? JSON.stringify(report, null, 2)
+    ? jsonText
     : [
         `Layer-4 Scorecard: ${report.verdict} (overall=${report.overallScore}, suites=${report.passedSuites}/${report.totalSuites}, paidLlmCalls=${report.paidLlmCalls})`,
         `  trajectory_efficiency: ${report.suites.trajectoryEfficiency.verdict} (score=${report.suites.trajectoryEfficiency.score})`,

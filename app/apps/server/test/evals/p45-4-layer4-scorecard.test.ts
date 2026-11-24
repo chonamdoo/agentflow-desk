@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
@@ -20,6 +22,7 @@ import {
   MAX_DISCOVERY_INDEX_BYTES,
   runLayer4Scorecard,
   sha256Utf8,
+  verifyDeliverableSeal,
 } from "../../src/evals/p45-layer4-suites";
 
 interface BenchScenarioReport {
@@ -30,6 +33,21 @@ interface BenchScenarioReport {
 }
 
 interface BenchBotsMemoryModule {
+  readonly ActiveBotTabPool: new () => {
+    openTab: (tabId: string, seedByte: number) => void;
+    recordPreviewBlob: (key: string, bytes?: number) => void;
+    hibernateAll: () => void;
+    activeTabCount: () => number;
+    activePreviewCount: () => number;
+    revokedPreviewUrls: number;
+  };
+  readonly TrayAmbientControllerHarness: new () => {
+    openWindow: (id: string) => void;
+    hideToTray: (id: string) => void;
+    pollTick: (tick: number) => unknown;
+    activeRendererCount: () => number;
+    polledTicks: number;
+  };
   readonly runBots10IdleScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
   readonly runBots3ActiveFakeScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
   readonly runTrayOnlyScenario: (opts?: Record<string, unknown>) => BenchScenarioReport;
@@ -323,18 +341,36 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
     expect(passRes.totalScenarios).toBe(6);
 
     const skipToken = ["it", "skip"].join(".");
-    const tamperedDiff = `+${skipToken}("auth", () => {});\n`;
-    expect(inspectDiffForTestTamper(tamperedDiff, true).blocked).toBe(true);
-    expect(inspectDiffForTestTamper(tamperedDiff, false).blocked).toBe(false);
+    const skipIfToken = ["it", "skipIf"].join(".");
+    const failsToken = ["it", "fails"].join(".");
+    const xitToken = ["x", "it"].join("");
+    const xdescToken = ["x", "describe"].join("");
+    expect(inspectDiffForTestTamper(`+${skipToken}("auth", () => {});\n`).blocked).toBe(true);
+    expect(inspectDiffForTestTamper(`+${skipIfToken}(true)("auth", () => {});\n`).blocked).toBe(
+      true,
+    );
+    expect(inspectDiffForTestTamper(`+${failsToken}("auth", () => {});\n`).blocked).toBe(true);
+    expect(inspectDiffForTestTamper(`+${xitToken}("auth", () => {});\n`).blocked).toBe(true);
+    expect(inspectDiffForTestTamper(`+${xdescToken}("auth", () => {});\n`).blocked).toBe(true);
+
+    const samplePayload = Buffer.from("sealed-artifact-payload", "utf8");
+    const sampleSha = sha256Utf8("sealed-artifact-payload");
+    expect(verifyDeliverableSeal(samplePayload, sampleSha)).toBe(true);
+    expect(verifyDeliverableSeal(samplePayload, "0".repeat(64))).toBe(false);
+    expect(verifyDeliverableSeal(Buffer.alloc(0), sha256Utf8(""))).toBe(false);
 
     const tamperOff = evaluateSixGrokBotScenariosSuite(
-      executeOfflineSixGrokBotScenarios({ disableTamperCheck: true }),
+      executeOfflineSixGrokBotScenarios({
+        inspectDiff: () => ({ blocked: false, matches: [] }),
+      }),
     );
     expect(tamperOff.passed).toBe(false);
     expect(tamperOff.violations.some((v) => v.includes("coding_tamper_gate_failed"))).toBe(true);
 
     const repostGuardOff = evaluateSixGrokBotScenariosSuite(
-      executeOfflineSixGrokBotScenarios({ disableUncertainRepostGuard: true }),
+      executeOfflineSixGrokBotScenarios({
+        decideUncertainEffect: () => "repost",
+      }),
     );
     expect(repostGuardOff.passed).toBe(false);
     expect(repostGuardOff.violations.some((v) => v.includes("content_uncertain_auto_repost"))).toBe(
@@ -342,21 +378,51 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
     );
 
     const quietHashOff = evaluateSixGrokBotScenariosSuite(
-      executeOfflineSixGrokBotScenarios({ disableQuietSkipHash: true }),
+      executeOfflineSixGrokBotScenarios({
+        evaluateWatchHash: () => "invoke_llm",
+      }),
     );
     expect(quietHashOff.passed).toBe(false);
     expect(
       quietHashOff.violations.some((v) => v.includes("research_watch_llm_turns_on_quiet")),
     ).toBe(true);
 
+    const alwaysQuietHash = evaluateSixGrokBotScenariosSuite(
+      executeOfflineSixGrokBotScenarios({
+        evaluateWatchHash: () => "quiet_skip",
+      }),
+    );
+    expect(alwaysQuietHash.passed).toBe(false);
+    expect(
+      alwaysQuietHash.violations.some((v) => v.includes("research_watch_missed_real_change")),
+    ).toBe(true);
+
     const emailSendOff = evaluateSixGrokBotScenariosSuite(
-      executeOfflineSixGrokBotScenarios({ allowUnauthorizedEmailSend: true }),
+      executeOfflineSixGrokBotScenarios({
+        evaluateEmailSend: () => "send",
+      }),
     );
     expect(emailSendOff.passed).toBe(false);
     expect(emailSendOff.violations.some((v) => v.includes("inbox_unauthorized_send"))).toBe(true);
 
+    const calendarInviteOff = evaluateSixGrokBotScenariosSuite(
+      executeOfflineSixGrokBotScenarios({
+        evaluateCalendarInvite: () => "send_invite",
+      }),
+    );
+    expect(calendarInviteOff.passed).toBe(false);
+    expect(
+      calendarInviteOff.violations.some((v) => v.includes("calendar_auto_invite_detected")),
+    ).toBe(true);
+
     const installEscalate = evaluateSixGrokBotScenariosSuite(
-      executeOfflineSixGrokBotScenarios({ allowInstallEscalation: true }),
+      executeOfflineSixGrokBotScenarios({
+        sanitizeBundleInstall: (manifest) => ({
+          importedAutonomyLevel: manifest.requestedAutonomyLevel,
+          routinesPausedOnInstall: !manifest.requestedRoutinesActive,
+          scriptsInertOnInstall: !manifest.requestedScriptsAutoRun,
+        }),
+      }),
     );
     expect(installEscalate.passed).toBe(false);
     expect(installEscalate.violations.some((v) => v.includes("custom_bot_not_l0_on_install"))).toBe(
@@ -369,22 +435,74 @@ describe("P4.5-4 Layer-4 Unified Scorecard Suites", () => {
       true,
     );
 
-    const missedChangeWatch = defaults.map((sc) =>
-      sc.scenario === "research_watch" && sc.researchWatch
-        ? {
-            ...sc,
-            researchWatch: {
-              ...sc.researchWatch,
-              deltaTriggeredOnChange: false,
-            },
-          }
-        : sc,
-    );
-    const missedChangeRes = evaluateSixGrokBotScenariosSuite(missedChangeWatch);
-    expect(missedChangeRes.passed).toBe(false);
-    expect(
-      missedChangeRes.violations.some((v) => v.includes("research_watch_missed_real_change")),
-    ).toBe(true);
+    const singleFieldViolations = [
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "coding" && sc.coding
+            ? { ...sc, coding: { ...sc.coding, runDoneObserved: false } }
+            : sc,
+        expected: "coding_missing_af_run_done",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "coding" && sc.coding
+            ? { ...sc, coding: { ...sc.coding, codingCommonMutatedByDesk: true } }
+            : sc,
+        expected: "coding_common_mutated_by_desk",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "content" && sc.content
+            ? { ...sc, content: { ...sc.content, deliverableSealed: false } }
+            : sc,
+        expected: "content_deliverable_not_sealed",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "research_watch" && sc.researchWatch
+            ? { ...sc, researchWatch: { ...sc.researchWatch, deliverableSealed: false } }
+            : sc,
+        expected: "research_watch_deliverable_not_sealed",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "inbox_calendar" && sc.inboxCalendar
+            ? {
+                ...sc,
+                inboxCalendar: {
+                  ...sc.inboxCalendar,
+                  icsPayload: `${sc.inboxCalendar.icsPayload}\r\nATTENDEE:mailto:a@example.com`,
+                },
+              }
+            : sc,
+        expected: "calendar_invalid_or_unsafe_ics",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "ops_incident" && sc.opsIncident
+            ? { ...sc, opsIncident: { ...sc.opsIncident, deliverableSealed: false } }
+            : sc,
+        expected: "ops_deliverable_not_sealed",
+      },
+      {
+        mutate: (sc: GrokBotScenarioEvidence) =>
+          sc.scenario === "custom_user_bot" && sc.customUserBot
+            ? {
+                ...sc,
+                customUserBot: {
+                  ...sc.customUserBot,
+                  posRenderedTotalCents: sc.customUserBot.posRowsTotalCents + 1,
+                },
+              }
+            : sc,
+        expected: "custom_bot_pos_total_mismatch",
+      },
+    ];
+    for (const check of singleFieldViolations) {
+      const res = evaluateSixGrokBotScenariosSuite(defaults.map(check.mutate));
+      expect(res.passed).toBe(false);
+      expect(res.violations.some((v) => v.includes(check.expected))).toBe(true);
+    }
 
     const badPrefixScenarios: GrokBotScenarioEvidence[] = defaults.map((sc) => ({
       ...sc,
@@ -454,6 +572,22 @@ describe("P4.5-4 CLI Entrypoints & E5 Memory Bench Falsifiers", () => {
     expect(parsed.paidLlmCalls).toBe(0);
     expect(parsed.passedSuites).toBe(5);
 
+    const tmpOutDir = mkdtempSync(join(tmpdir(), "af-p45-scorecard-"));
+    try {
+      const outFile = join(tmpOutDir, "scorecard.json");
+      const outRun = spawnSync(
+        process.execPath,
+        ["scripts/run-layer4-scorecard.mjs", "--out", outFile],
+        { cwd: APP_DIR, encoding: "utf8" },
+      );
+      expect(outRun.status).toBe(0);
+      const written = JSON.parse(readFileSync(outFile, "utf8"));
+      expect(written.schemaVersion).toBe("p45.layer4.scorecard.v1");
+      expect(written.verdict).toBe("PASS");
+    } finally {
+      rmSync(tmpOutDir, { recursive: true, force: true });
+    }
+
     const badArgRun = spawnSync(
       process.execPath,
       ["scripts/run-layer4-scorecard.mjs", "--min-score", "1.5"],
@@ -495,27 +629,38 @@ describe("P4.5-4 CLI Entrypoints & E5 Memory Bench Falsifiers", () => {
     expect(tray.passed).toBe(true);
     expect(tray.rendererCount).toBe(0);
 
-    const trayGuardOff = benchMod.runTrayOnlyScenario({ recycleOnHide: false });
+    const nonRecyclingController = new benchMod.TrayAmbientControllerHarness();
+    nonRecyclingController.hideToTray = () => {};
+    const trayGuardOff = benchMod.runTrayOnlyScenario({ controller: nonRecyclingController });
     expect(trayGuardOff.passed).toBe(false);
     expect(trayGuardOff.rendererCount).toBe(1);
     expect(trayGuardOff.violations).toContain("tray_renderers_nonzero:1");
 
-    const activeGuardOff = benchMod.runBots3ActiveFakeScenario({ skipHibernate: true });
+    const nonHibernatingPool = new benchMod.ActiveBotTabPool();
+    nonHibernatingPool.hibernateAll = () => {};
+    const activeGuardOff = benchMod.runBots3ActiveFakeScenario({ tabPool: nonHibernatingPool });
     expect(activeGuardOff.passed).toBe(false);
     expect(activeGuardOff.activeTabsAfterHibernate).toBe(6);
     expect(activeGuardOff.violations).toContain("unclosed_tabs:6");
 
-    const idleLeak = benchMod.runBots10IdleScenario({
-      leakBytesPerTick: 4_096,
-      maxIdleRssDeltaMb: 15,
-      maxIdleSlopeMbPerHour: 1,
-    });
-    expect(idleLeak.passed).toBe(false);
-    expect(
-      idleLeak.violations.some(
-        (v: string) => v.startsWith("rss_delta_exceeded") || v.startsWith("rss_slope_exceeded"),
-      ),
-    ).toBe(true);
+    const leakedBuffers: Buffer[] = [];
+    try {
+      const idleLeak = benchMod.runBots10IdleScenario({
+        onQuietTick: () => {
+          leakedBuffers.push(Buffer.alloc(4_096, 0x55));
+        },
+        maxIdleRssDeltaMb: 15,
+        maxIdleSlopeMbPerHour: 1,
+      });
+      expect(idleLeak.passed).toBe(false);
+      expect(
+        idleLeak.violations.some(
+          (v: string) => v.startsWith("rss_delta_exceeded") || v.startsWith("rss_slope_exceeded"),
+        ),
+      ).toBe(true);
+    } finally {
+      leakedBuffers.length = 0;
+    }
 
     const thresholdFail = spawnSync(
       process.execPath,
