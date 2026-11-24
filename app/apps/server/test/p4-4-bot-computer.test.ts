@@ -22,6 +22,7 @@ import {
   type CommitTicket,
   type CredentialFillRequest,
   computeElementSha256,
+  computeFillActionHash,
   computeSubmitPayloadSha256,
   type DomTargetDescriptor,
   OpaqueCredentialFillCoordinator,
@@ -349,6 +350,19 @@ describe("P4-4 Control FSM & InputArbiter", () => {
     estoppedCtrl.recoverToAutonomous({ persistedEstopped: true });
     expect(estoppedCtrl.getState()).toBe("ESTOPPED");
     expect(estoppedArbiter.getOwner()).toBe("none");
+
+    const bypassArbiter = new InputArbiter({ clock: () => now });
+    const bypassCtrl = new TakeoverController({ arbiter: bypassArbiter, clock: () => now });
+    bypassCtrl.humanTake({ source: "desktop_local", site: "app.example.com" });
+    bypassCtrl.humanHandback();
+    const bypassOk = bypassCtrl.completeHandbackVerification({
+      observation: { url: "https://app.example.com/dashboard", statusCode: 200 },
+      pinnedOrigins: ["https://app.example.com"],
+    });
+    expect(bypassOk).toBe(false);
+    expect(bypassCtrl.getState()).toBe("BLOCKED_RECOVERY");
+    expect(bypassArbiter.getOwner()).toBe("none");
+    expect(() => bypassCtrl.acknowledgeNeedsYou()).toThrow(TakeoverTransitionError);
 
     controller.recoverToAutonomous();
     expect(controller.getState()).toBe("AUTONOMOUS");
@@ -915,11 +929,83 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     const claim2 = h.claimedUses.get("use_002");
     expect(claim1?.vaultId).toBe("cred_login");
     expect(claim1?.policyEpoch).toBe(3);
+    const expectedActionHash1 = computeFillActionHash({
+      botId: "bot_1",
+      runId: "run_1",
+      origin: "https://app.example.com",
+      urlSha256: createHash("sha256").update("https://app.example.com/login").digest("hex"),
+      elementSha256: computeElementSha256(
+        makeTarget({
+          type: "email",
+          id: "",
+          name: "",
+          boundingBox: { x: 10, y: 20, width: 100, height: 30 },
+        }),
+      ),
+      credentialId: "cred_login",
+      policyEpoch: 3,
+      useId: "use_001",
+    });
+    expect(claim1?.actionHash).toBe(expectedActionHash1);
     expect(claim1?.actionHash).not.toBe(claim2?.actionHash);
     expect(h.approvalConsume.consumeFillApproval).toHaveBeenCalledTimes(2);
     expect(h.issuedPlaintexts[0]?.every((b) => b === 0)).toBe(true);
     expect(h.issuedPlaintexts[1]?.every((b) => b === 0)).toBe(true);
     expect(h.arbiter.getOwner()).toBe("bot");
+
+    await expect(
+      h.fillExecutor.decryptAndInsert({
+        credentialId: "cred_login",
+        aadBinding: {
+          hostId: "host_mac_1",
+          ownerId: "owner_alice",
+          vaultId: "other_vault",
+          origin: "https://app.example.com",
+          purpose: "credential_fill",
+        },
+        aad: expectedAtRestAad,
+        backendNodeId: 42,
+        onPlaintextForRedaction: () => {},
+        assertNotEstopped: () => {},
+      }),
+    ).rejects.toMatchObject({ code: "E_VAULT_BINDING_INVALID" });
+
+    const midEstopPlaintexts: Buffer[] = [];
+    let midEstopped = false;
+    const midInsert = vi.fn(async () => {});
+    const midExecutor = new TrustedMainOpaqueFillExecutor({
+      vault: {
+        decrypt: async () => {
+          const b = Buffer.from("mid-estop-secret", "utf8");
+          midEstopPlaintexts.push(b);
+          midEstopped = true;
+          return b;
+        },
+      },
+      focusAndInsertText: midInsert,
+    });
+    await expect(
+      midExecutor.decryptAndInsert({
+        credentialId: "cred_login",
+        aadBinding: {
+          hostId: "host_mac_1",
+          ownerId: "owner_alice",
+          vaultId: "cred_login",
+          origin: "https://app.example.com",
+          purpose: "credential_fill",
+        },
+        aad: expectedAtRestAad,
+        backendNodeId: 42,
+        onPlaintextForRedaction: () => {},
+        assertNotEstopped: () => {
+          if (midEstopped) {
+            throw new OpaqueFillError("E_ESTOPPED", "Estopped between decrypt and insert");
+          }
+        },
+      }),
+    ).rejects.toMatchObject({ code: "E_ESTOPPED" });
+    expect(midInsert).not.toHaveBeenCalled();
+    expect(midEstopPlaintexts[0]?.every((b) => b === 0)).toBe(true);
 
     await expect(
       h.fillExecutor.decryptAndInsert({
@@ -1225,19 +1311,25 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(() =>
       h.redactor.redactScreenshot(
         { width, height, rgba, metadata: `pw=${secret}` },
-        { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 0 },
+        { liveBoxes: [{ backendNodeId: 42, x: 5, y: 4, width: 2, height: 1 }], dpr: 0 },
       ),
     ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
     expect(() =>
       h.redactor.redactScreenshot(
         { width, height, rgba, metadata: `pw=${secret}` },
-        { liveBoxes: [{ x: 5, y: 4, width: 0, height: 1 }], dpr: 2 },
+        { liveBoxes: [{ backendNodeId: 42, x: 5, y: 4, width: 0, height: 1 }], dpr: 2 },
+      ),
+    ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
+    expect(() =>
+      h.redactor.redactScreenshot(
+        { width, height, rgba, metadata: `pw=${secret}` },
+        { liveBoxes: [{ backendNodeId: 999, x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
       ),
     ).toThrowError(expect.objectContaining({ code: "E_STALE_REDACTION_COORDS" }));
 
     const shot = h.redactor.redactScreenshot(
       { width, height, rgba, metadata: `pw=${secret}` },
-      { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
+      { liveBoxes: [{ backendNodeId: 42, x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
     );
     const registeredBoxIdx = (5 * width + 5) * 4;
     const liveBoxIdx = (8 * width + 11) * 4;
@@ -1251,12 +1343,22 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     try {
       const unguardedShot = h.redactor.redactScreenshot(
         { width, height, rgba, metadata: `pw=${secret}` },
-        { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
+        { liveBoxes: [{ backendNodeId: 42, x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
       );
       expect(unguardedShot.metadata).toContain(secret);
     } finally {
       spy.mockRestore();
     }
+
+    h.redactor.clearActivePageMasks();
+    expect(h.redactor.hasSensitiveFieldsActive()).toBe(false);
+    const afterNavShot = h.redactor.redactScreenshot({
+      width,
+      height,
+      rgba,
+      metadata: `pw=${secret}`,
+    });
+    expect(afterNavShot.metadata).not.toContain(secret);
 
     const staticAad = buildAtRestVaultAad({
       hostId: "host_1",

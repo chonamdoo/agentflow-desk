@@ -193,8 +193,12 @@ export interface RedactedScreenshotFrame {
   metadata?: string;
 }
 
+export interface LiveBoundingBox extends BoundingBox {
+  backendNodeId: number;
+}
+
 export interface ScreenshotRedactionOptions {
-  liveBoxes: readonly BoundingBox[];
+  liveBoxes: readonly LiveBoundingBox[];
   dpr: number;
 }
 
@@ -329,6 +333,7 @@ export function computeFillActionHash(params: {
 }): string {
   return sha256Hex(
     JSON.stringify([
+      "afdesk.opaque_fill.v1",
       params.botId,
       params.runId,
       params.origin,
@@ -616,6 +621,11 @@ export class OpaqueLeakRedactor {
     return this.maskedNodeIds.size > 0 || this.maskedBoxes.length > 0;
   }
 
+  clearActivePageMasks(): void {
+    this.maskedNodeIds.clear();
+    this.maskedBoxes.length = 0;
+  }
+
   redactScreenshot(
     frame: RedactedScreenshotFrame,
     options?: ScreenshotRedactionOptions,
@@ -637,8 +647,10 @@ export class OpaqueLeakRedactor {
           "Per-frame liveBoxes and positive finite dpr are required while sensitive fields are active",
         );
       }
+      const coveredNodeIds = new Set<number>();
       for (const box of options.liveBoxes) {
         if (
+          !Number.isInteger(box.backendNodeId) ||
           !Number.isFinite(box.x) ||
           !Number.isFinite(box.y) ||
           !Number.isFinite(box.width) ||
@@ -649,6 +661,15 @@ export class OpaqueLeakRedactor {
           throw new OpaqueFillError(
             "E_STALE_REDACTION_COORDS",
             "Invalid per-frame liveBoxes coordinates while sensitive fields are active",
+          );
+        }
+        coveredNodeIds.add(box.backendNodeId);
+      }
+      for (const nodeId of this.maskedNodeIds) {
+        if (!coveredNodeIds.has(nodeId)) {
+          throw new OpaqueFillError(
+            "E_STALE_REDACTION_COORDS",
+            `Missing per-frame live bounding box for active sensitive node ${nodeId}`,
           );
         }
       }

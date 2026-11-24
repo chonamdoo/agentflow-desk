@@ -278,12 +278,13 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       proxyUnixSocketPath: "/run/user/1000/egress.sock",
       executable: pin,
       args: ["-I", "task.py"],
-      allowedEnv: { BOT_WORK_ID: "w9" },
+      allowedEnv: { BOT_WORK_ID: "w9", BOT_MODE: "Basic authentication required" },
       fsOps,
     });
 
     expect(spec.launcher).toBe("/usr/bin/bwrap");
     expect(spec.gitIsolationScope).toBe("recursive_discovered_mounts");
+    expect(spec.env.BOT_MODE).toBe("Basic authentication required");
     expect(spec.args).toContain("--unshare-all");
     expect(spec.args).toContain("--die-with-parent");
     expect(spec.args).toContain("--new-session");
@@ -371,6 +372,50 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     expect(nestedAfIdx).toBeGreaterThan(virtualAfSpec.args.indexOf("--bind"));
     expect(virtualAfSpec.args[nestedAfIdx - 1]).toBe("--tmpfs");
     expect(() => validateJailProfileInvariants(virtualAfSpec)).not.toThrow();
+
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-depth-overflow",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/ws-deep",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: pin,
+        args: [],
+        maxProtectedWalkDepth: 2,
+        fsOps: {
+          ...fsOps,
+          existsSync: (p) => p === "/var/lib/bots/ws-deep",
+          readdirSync: () => [
+            { name: "sub", isDirectory: () => true, isSymbolicLink: () => false },
+          ],
+        },
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
+
+    expect(() =>
+      buildBwrapCommand({
+        platform: "linux",
+        botId: "bot-entry-overflow",
+        workspacesRoot: "/var/lib/bots",
+        workspaceDir: "/var/lib/bots/ws-many",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        executable: pin,
+        args: [],
+        maxProtectedWalkEntries: 2,
+        fsOps: {
+          ...fsOps,
+          existsSync: (p) => p === "/var/lib/bots/ws-many",
+          readdirSync: () => [
+            { name: "f1", isDirectory: () => false, isSymbolicLink: () => false },
+            { name: "f2", isDirectory: () => false, isSymbolicLink: () => false },
+            { name: "f3", isDirectory: () => false, isSymbolicLink: () => false },
+          ],
+        },
+      }),
+    ).toThrowError(expect.objectContaining({ code: "E_INSECURE_PROFILE" }));
 
     expect(() =>
       buildBwrapCommand({
@@ -797,6 +842,32 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
           "--die-with-parent",
           "--new-session",
           "--clearenv",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+          "--bind",
+          "/ws",
+          "/ws",
+          "--tmpfs",
+          "/ws/sub/.agent-flow",
+          "--tmpfs",
+          "/ws/sub/.git",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "recursive_discovered_mounts",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
           "--bind",
           "/ws",
           "/ws",
@@ -807,6 +878,60 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
           "--ro-bind",
           "/ws",
           "/ws",
+          "--tmpfs",
+          "/ws/sub/.git",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "recursive_discovered_mounts",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
+          "--bind",
+          "/ws",
+          "/ws",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+          "--tmpfs",
+          "/ws/packages/.git",
+          "--bind",
+          "/ws/packages",
+          "/ws/packages",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "recursive_discovered_mounts",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
+          "--bind",
+          "/ws",
+          "/ws",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+          "--ro-bind",
+          "/ws/.git",
+          "/tmp/exfil",
         ],
         env: {},
       }),

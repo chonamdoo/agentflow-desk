@@ -136,6 +136,7 @@ export function formatTakeoverPushMessage(botName: string, siteEtld1: string): s
 
 export class TakeoverController {
   private state: ControlState = "BLOCKED_RECOVERY";
+  private recoveryCompleted = false;
   private readonly arbiter: InputArbiter;
   private readonly clock: () => number;
   private readonly onPush?: (notification: PushNotification) => void;
@@ -158,14 +159,16 @@ export class TakeoverController {
   recoverToAutonomous(params?: { persistedEstopped?: boolean }): void {
     this.assertNotSystemLocked("system.recover");
     if (params?.persistedEstopped === true) {
+      this.recoveryCompleted = true;
       this.estop();
       return;
     }
     this.assertState(["BLOCKED_RECOVERY"], "system.recover");
+    this.arbiter.acquireBotControl();
+    this.recoveryCompleted = true;
     this.state = "AUTONOMOUS";
     this.runAttention = "active";
     this.stepOutcome = "running";
-    this.arbiter.acquireBotControl();
   }
 
   getState(): ControlState {
@@ -249,6 +252,12 @@ export class TakeoverController {
 
   acknowledgeNeedsYou(): void {
     this.assertNotSystemLocked("human.ack_needs_you");
+    if (!this.recoveryCompleted || this.stepOutcome === "blocked_recovery") {
+      throw new TakeoverTransitionError(
+        "E_INVALID_TRANSITION",
+        "Cannot acknowledge NEEDS_YOU before persisted estop recovery completes",
+      );
+    }
     this.assertState(["AUTONOMOUS"], "human.ack_needs_you");
     if (this.runAttention !== "NEEDS_YOU") {
       return;
@@ -466,6 +475,13 @@ export class TakeoverController {
         activeCard.status = "handed_back";
       }
       this.activeCardKey = null;
+      if (!this.recoveryCompleted) {
+        this.state = "BLOCKED_RECOVERY";
+        this.runAttention = "NEEDS_YOU";
+        this.stepOutcome = "blocked_recovery";
+        this.arbiter.setOwner("none");
+        return false;
+      }
       this.state = "AUTONOMOUS";
       this.arbiter.setOwner(this.runAttention === "NEEDS_YOU" ? "none" : "bot");
       return true;

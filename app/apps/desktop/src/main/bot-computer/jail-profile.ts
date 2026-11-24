@@ -38,6 +38,8 @@ export interface JailProfileOptions {
   args: readonly string[];
   allowedEnv?: Record<string, string>;
   fsOps?: PinFsOps;
+  maxProtectedWalkDepth?: number;
+  maxProtectedWalkEntries?: number;
 }
 
 export type GitIsolationScope = "recursive_regex" | "recursive_discovered_mounts" | "acl_subpath";
@@ -137,13 +139,16 @@ const FORBIDDEN_ENV_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
   /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-  /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
+  /\b(?:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]{16,}(?:\s|$))(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]+/i,
   /:\/\/[^/\s:@]+:[^/\s@]+@/,
   /\baf_(?:cap|tok)_[A-Za-z0-9._-]{8,}/,
 ];
-const MAX_PROTECTED_WALK_DEPTH = 16;
-const MAX_PROTECTED_WALK_ENTRIES = 10_000;
+const DEFAULT_PROTECTED_WALK_DEPTH = 16;
+const DEFAULT_PROTECTED_WALK_ENTRIES = 100_000;
+const MAX_ALLOWED_WALK_DEPTH = 32;
+const MAX_ALLOWED_WALK_ENTRIES = 250_000;
 const PROTECTED_DIR_NAMES = new Set([".git", ".agent-flow"]);
+const PROTECTED_PATH_SEGMENT_RE = /(?:^|\/)(?:\.git|\.agent-flow)(?:\/|$)/i;
 const SENSITIVE_PATH_SEGMENTS_RE =
   /(^|\/)(?:\.agent-flow|\.git|\.ssh|\.aws|\.gnupg|\.kube|LaunchAgents|LaunchDaemons|Keychains)(\/|$)/i;
 
@@ -341,7 +346,16 @@ interface DiscoveredProtectedScan {
 function discoverNestedProtectedTargets(
   workspaceDir: string,
   fsOps: PinFsOps,
+  limits?: { maxDepth?: number; maxEntries?: number },
 ): DiscoveredProtectedScan {
+  const maxDepth = Math.min(
+    MAX_ALLOWED_WALK_DEPTH,
+    Math.max(1, limits?.maxDepth ?? DEFAULT_PROTECTED_WALK_DEPTH),
+  );
+  const maxEntries = Math.min(
+    MAX_ALLOWED_WALK_ENTRIES,
+    Math.max(1, limits?.maxEntries ?? DEFAULT_PROTECTED_WALK_ENTRIES),
+  );
   const existsCheck = fsOps.existsSync ?? existsSync;
   if (!existsCheck(workspaceDir)) {
     return { topLevelGitKind: "dir", topLevelAfKind: "dir", nested: [] };
@@ -354,10 +368,10 @@ function discoverNestedProtectedTargets(
   let visitedEntries = 0;
 
   const walk = (currentDir: string, depth: number): void => {
-    if (depth > MAX_PROTECTED_WALK_DEPTH) {
+    if (depth > maxDepth) {
       throw new JailProfileError(
         "E_INSECURE_PROFILE",
-        `Workspace directory depth exceeded ${MAX_PROTECTED_WALK_DEPTH} during recursive .git/.agent-flow protection scan`,
+        `Workspace directory depth exceeded ${maxDepth} during recursive .git/.agent-flow protection scan`,
       );
     }
     let entries: readonly PinDirEntry[];
@@ -371,10 +385,10 @@ function discoverNestedProtectedTargets(
     }
     for (const entry of entries) {
       visitedEntries += 1;
-      if (visitedEntries > MAX_PROTECTED_WALK_ENTRIES) {
+      if (visitedEntries > maxEntries) {
         throw new JailProfileError(
           "E_INSECURE_PROFILE",
-          `Workspace entry count exceeded ${MAX_PROTECTED_WALK_ENTRIES} during recursive .git/.agent-flow protection scan`,
+          `Workspace entry count exceeded ${maxEntries} during recursive .git/.agent-flow protection scan`,
         );
       }
       const childPath = posix.join(currentDir, entry.name);
@@ -521,7 +535,10 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
   for (const [k, v] of Object.entries(env)) {
     envArgs.push("--setenv", k, v);
   }
-  const protectedScan = discoverNestedProtectedTargets(workspace, fsOps);
+  const protectedScan = discoverNestedProtectedTargets(workspace, fsOps, {
+    maxDepth: opts.maxProtectedWalkDepth,
+    maxEntries: opts.maxProtectedWalkEntries,
+  });
   const topLevelAfMount =
     protectedScan.topLevelAfKind === "file"
       ? ["--ro-bind", "/dev/null", posix.join(workspace, ".agent-flow")]
@@ -730,72 +747,88 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         );
       }
     }
-    let lastWorkspaceBindIdx = -1;
+    let wsBindIdx = -1;
     let boundWorkspaceTarget: string | null = null;
-    let afTmpfsIdx = -1;
-    let gitTmpfsIdx = -1;
-    for (let i = 0; i < spec.args.length - 1; i += 1) {
+    for (let i = 0; i < spec.args.length - 2; i += 1) {
       const flag = spec.args[i];
       if (flag === "--bind" || flag === "--bind-try") {
-        lastWorkspaceBindIdx = i;
-        boundWorkspaceTarget = spec.args[i + 2] ?? spec.args[i + 1] ?? null;
+        wsBindIdx = i;
+        boundWorkspaceTarget = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
+        break;
+      }
+    }
+    if (wsBindIdx < 0 || !boundWorkspaceTarget) {
+      throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing writable workspace --bind");
+    }
+    const expectedAf = posix.join(boundWorkspaceTarget, ".agent-flow");
+    const expectedGit = posix.join(boundWorkspaceTarget, ".git");
+    let afMountIdx = -1;
+    let gitMountIdx = -1;
+    for (let i = 0; i < spec.args.length - 1; i += 1) {
+      const flag = spec.args[i];
+      if (flag && bindFlags.has(flag)) {
+        const src = spec.args[i + 1] ?? "";
+        if (PROTECTED_PATH_SEGMENT_RE.test(src)) {
+          throw new JailProfileError(
+            "E_INSECURE_PROFILE",
+            `bwrap must not mount protected source path "${src}"`,
+          );
+        }
       }
       if (flag === "--tmpfs") {
-        const target = spec.args[i + 1] ?? "";
-        if (target.endsWith("/.agent-flow")) {
-          afTmpfsIdx = i;
+        const target = (spec.args[i + 1] ?? "").replace(/\/+$/, "");
+        if (target === expectedAf && afMountIdx < 0) {
+          afMountIdx = i;
         }
-        if (target.endsWith("/.git")) {
-          gitTmpfsIdx = i;
+        if (target === expectedGit && gitMountIdx < 0) {
+          gitMountIdx = i;
         }
       }
       if (flag === "--ro-bind" && spec.args[i + 1] === "/dev/null") {
-        const target = spec.args[i + 2] ?? "";
-        if (target.endsWith("/.agent-flow")) {
-          afTmpfsIdx = i;
+        const target = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
+        if (target === expectedAf && afMountIdx < 0) {
+          afMountIdx = i;
         }
-        if (target.endsWith("/.git")) {
-          gitTmpfsIdx = i;
+        if (target === expectedGit && gitMountIdx < 0) {
+          gitMountIdx = i;
         }
       }
     }
-    if (afTmpfsIdx < 0) {
+    if (afMountIdx < 0 || afMountIdx < wsBindIdx) {
       throw new JailProfileError(
         "E_INSECURE_PROFILE",
-        "bwrap missing --tmpfs .agent-flow isolation",
+        "bwrap missing top-level .agent-flow isolation mount after workspace --bind",
       );
     }
-    if (gitTmpfsIdx < 0) {
-      throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing --tmpfs .git isolation");
-    }
-    if (
-      lastWorkspaceBindIdx >= 0 &&
-      (afTmpfsIdx < lastWorkspaceBindIdx || gitTmpfsIdx < lastWorkspaceBindIdx)
-    ) {
+    if (gitMountIdx < 0 || gitMountIdx < wsBindIdx) {
       throw new JailProfileError(
         "E_INSECURE_PROFILE",
-        "bwrap --tmpfs isolation mounts must appear after workspace --bind",
+        "bwrap missing top-level .git isolation mount after workspace --bind",
       );
     }
-    const minIsolationIdx = Math.min(afTmpfsIdx, gitTmpfsIdx);
-    if (boundWorkspaceTarget) {
-      const wsPrefix = boundWorkspaceTarget.replace(/\/+$/, "");
-      for (let i = minIsolationIdx + 2; i < spec.args.length - 2; i += 1) {
-        const flag = spec.args[i];
-        if (!flag || !bindFlags.has(flag)) {
-          continue;
-        }
-        const src = spec.args[i + 1] ?? "";
-        const dst = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
-        if (src === "/dev/null" && (dst.endsWith("/.git") || dst.endsWith("/.agent-flow"))) {
-          continue;
-        }
-        if (dst === wsPrefix || wsPrefix.startsWith(`${dst}/`)) {
-          throw new JailProfileError(
-            "E_INSECURE_PROFILE",
-            `bwrap must not re-bind workspace "${dst}" after .git/.agent-flow isolation mounts`,
-          );
-        }
+    for (let i = wsBindIdx + 3; i < spec.args.length - 2; i += 1) {
+      const flag = spec.args[i];
+      if (!flag || !bindFlags.has(flag)) {
+        continue;
+      }
+      const src = spec.args[i + 1] ?? "";
+      const dst = (spec.args[i + 2] ?? "").replace(/\/+$/, "");
+      if (
+        flag === "--ro-bind" &&
+        src === "/dev/null" &&
+        (dst.endsWith("/.git") || dst.endsWith("/.agent-flow"))
+      ) {
+        continue;
+      }
+      if (
+        dst === boundWorkspaceTarget ||
+        boundWorkspaceTarget.startsWith(`${dst}/`) ||
+        dst.startsWith(`${boundWorkspaceTarget}/`)
+      ) {
+        throw new JailProfileError(
+          "E_INSECURE_PROFILE",
+          `bwrap must not bind workspace path "${dst}" after workspace --bind and protection mounts`,
+        );
       }
     }
     return;
