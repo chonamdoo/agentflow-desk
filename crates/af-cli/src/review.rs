@@ -472,9 +472,7 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
     for entry in entries.flatten() {
         let ctl = entry.path().join("ctl");
         // Only a dead job's reviewers: a live owner's are its own business.
-        if let Some(text) = crate::scope::read_small_regular_file(&ctl.join("owner"))
-            && let Some((pid, start)) = text.trim().split_once(':')
-            && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
+        if let Some((pid, start)) = verify::owner_of(&entry.path())
             && af_sandbox::still_running(pid, start)
         {
             continue;
@@ -912,10 +910,7 @@ fn me() -> Option<(u32, u64)> {
 }
 
 fn job_owner(root: &Path) -> Option<(u32, u64)> {
-    let text =
-        crate::scope::read_small_regular_file(&root.join(JOB_DIR).join("ctl").join("owner"))?;
-    let (pid, start) = text.trim().split_once(':')?;
-    Some((pid.parse().ok()?, start.parse().ok()?))
+    verify::owner_of(&root.join(JOB_DIR))
 }
 
 /// Whether this process still owns the review job.
@@ -926,14 +921,54 @@ fn owns_job(root: &Path) -> bool {
 /// Releases the review job on every way out of [`run`] by removing its
 /// directory (an owner killed with SIGKILL leaves a dead record, which the
 /// next job takes over and `sweep`/`abort` remove).
-struct JobClaim(PathBuf);
+struct JobClaim<'a> {
+    dir: &'a RunDir,
+    root: PathBuf,
+    expected_owner: Option<(u32, u64)>,
+    holds_lock: bool,
+    drop_lock_timeout: Duration,
+}
 
-impl Drop for JobClaim {
+impl<'a> JobClaim<'a> {
+    fn new(dir: &'a RunDir, root: PathBuf, holds_lock: bool) -> Self {
+        Self {
+            dir,
+            root,
+            expected_owner: me(),
+            holds_lock,
+            drop_lock_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn lock_released(&mut self) {
+        self.holds_lock = false;
+    }
+
+    fn remove_if_owned(&self) {
+        if self.expected_owner.is_some() && job_owner(&self.root) == self.expected_owner {
+            let _ = fs::remove_dir_all(self.root.join(JOB_DIR));
+        }
+    }
+}
+
+impl Drop for JobClaim<'_> {
     fn drop(&mut self) {
-        if owns_job(&self.0) {
-            // The whole record goes with the job: like a verify job
-            // directory it never outlives its owner (§7.1·§14.1).
-            let _ = fs::remove_dir_all(self.0.join(JOB_DIR));
+        if self.holds_lock {
+            self.remove_if_owned();
+            return;
+        }
+        match self
+            .dir
+            .lock_timeout_with_stale_or_frozen_ignoring_interrupt(self.drop_lock_timeout)
+        {
+            Ok(_lock) => {
+                self.remove_if_owned();
+            }
+            Err(err) => {
+                eprintln!(
+                    "review_claim: skipped review-job cleanup because run lock could not be acquired: {err}"
+                );
+            }
         }
     }
 }
@@ -1544,7 +1579,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let scope_ctx = scope_ctx_slot.insert(context);
     verify::ensure_run_root(&root)?;
     verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
-    let _claim = JobClaim(root.clone());
+    let mut claim = JobClaim::new(cx.dir, root.clone(), true);
     let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
     let review_seq = next_review_seq(&root, records.len() + 1);
     let base_dir = root.join(format!("review-{review_seq}"));
@@ -1553,6 +1588,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Release `run.lock` immediately after control-leaf join, sweep, and job ownership —
     // BEFORE `materialize` (git checkout) and prompt assembly (#152 M8).
     drop(lock);
+    claim.lock_released();
     let checkout = base_dir.join("checkout");
     let materialized = materialize(cx.ctl, cx.leader, &base_dir.join("ctl"), &checkout, sha);
     let base = verify::base_oid(&records).unwrap_or_default();
@@ -3173,5 +3209,64 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
         assert_eq!(stripped.text, None);
         assert_eq!(stripped.effort, None);
         assert_eq!(stripped.usd, Some(0.05));
+    }
+
+    #[test]
+    fn job_claim_drop_acquires_run_lock_and_skips_when_lock_held_or_reclaimed() {
+        let base = std::env::temp_dir().join(format!(
+            "af-review-claim-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run = "0192f3a4-5b6c-7001-8000-0000000000c1";
+        let common = base.join("common");
+        let run_dir = common.join("agent-flow/runs").join(run);
+        let root = base.join("verify-root");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let dir = RunDir::open(&common, run).unwrap();
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            assert!(root.join(JOB_DIR).exists());
+        }
+        assert!(!root.join(JOB_DIR).exists());
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            let other = format!(
+                "{{\"schema\":1,\"pid\":{},\"start_time\":999}}\n",
+                std::process::id().saturating_add(1)
+            );
+            fs::write(root.join(JOB_DIR).join("ctl/owner.json"), other).unwrap();
+        }
+        assert!(root.join(JOB_DIR).exists());
+        let _ = fs::remove_dir_all(root.join(JOB_DIR));
+
+        verify::own(&root.join(JOB_DIR)).unwrap();
+        let held = dir.lock().unwrap();
+        {
+            let mut claim = JobClaim::new(&dir, root.clone(), true);
+            claim.lock_released();
+            claim.drop_lock_timeout = Duration::from_millis(120);
+        }
+        assert!(root.join(JOB_DIR).exists());
+        drop(held);
+
+        let held_same = dir.lock().unwrap();
+        {
+            let _claim = JobClaim::new(&dir, root.clone(), true);
+        }
+        assert!(!root.join(JOB_DIR).exists());
+        drop(held_same);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

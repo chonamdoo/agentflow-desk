@@ -6431,6 +6431,80 @@ fn terminal_start_request(
     }
 }
 
+fn check_capacity_locked(
+    leader: &Path,
+    common: &Path,
+    ctl_state: &crate::control::ControlState,
+    exclude_run: Option<&str>,
+) -> R<()> {
+    let eff_state =
+        crate::capacity::resolve_effective_state_root(common).map_err(|(m, _)| fail("io", m))?;
+    let pid = crate::capacity::project_id_for_common(common)
+        .map_err(|e| fail("io", format!("project id: {e}")))?;
+    let max_live_runs =
+        crate::capacity::read_project_max_live_runs(&eff_state, &pid).map_err(|m| fail("io", m))?;
+    if max_live_runs > 0 {
+        let counted = crate::board::count_capacity_runs(leader, common, ctl_state, exclude_run);
+        if counted >= max_live_runs {
+            return Err(refuse(
+                "at_capacity",
+                format!("project is at live run capacity ({counted}/{max_live_runs})"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_capacity_pre_worktree(ctx: &Ctx, plan: &Plan, caller_in_scope: bool) -> R<Option<String>> {
+    if crate::seams::disabled("pre_wt_capacity") {
+        return Ok(None);
+    }
+    let has_ctl = plan.request_id.is_some() || plan.origin.is_some();
+    if !has_ctl && crate::seams::disabled("start_common_checks") {
+        return Ok(None);
+    }
+    let cap_policy = if caller_in_scope {
+        crate::control::HolderKillPolicy::Never
+    } else {
+        crate::control::HolderKillPolicy::AfterOwnerAge
+    };
+    let cap_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(&ctx.common),
+        "start-capacity-check",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        cap_policy,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+    })?;
+    let ctl_state = crate::control::read(&ctx.common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+    let check_res = (|| -> R<Option<String>> {
+        check_hold(&ctx.common, &ctl_state)?;
+        if let Some(req_id) = &plan.request_id
+            && let Some(run) = terminal_start_request(&ctx.common, &ctl_state, req_id)?
+        {
+            return Ok(Some(run));
+        }
+        match crate::control::run_ledger_state(&ctx.common, &plan.run) {
+            crate::control::LedgerState::Valid(_, _) => return Ok(Some(plan.run.clone())),
+            crate::control::LedgerState::Corrupt(why) => return Err(fail("io", why)),
+            crate::control::LedgerState::Absent => {}
+        }
+        check_capacity_locked(&ctx.leader, &ctx.common, &ctl_state, Some(&plan.run))?;
+        Ok(None)
+    })();
+    drop(cap_lock);
+    check_res
+}
+
 fn prepare_request(
     opts: &mut Options,
     ctx: &mut Ctx,
@@ -7222,22 +7296,7 @@ fn write_journaled(
         }
     }
     if has_ctl || !crate::seams::disabled("start_common_checks") {
-        let eff_state = crate::capacity::resolve_effective_state_root(common)
-            .map_err(|(m, _)| fail("io", m))?;
-        let pid =
-            crate::capacity::project_id_for_common(common).map_err(|e| io_fail("project id", e))?;
-        let max_live_runs = crate::capacity::read_project_max_live_runs(&eff_state, &pid)
-            .map_err(|m| fail("io", m))?;
-        if max_live_runs > 0 {
-            let counted =
-                crate::board::count_capacity_runs(&ctx.leader, common, &ctl_state, Some(&plan.run));
-            if counted >= max_live_runs {
-                return Err(refuse(
-                    "at_capacity",
-                    format!("project is at live run capacity ({counted}/{max_live_runs})"),
-                ));
-            }
-        }
+        check_capacity_locked(&ctx.leader, common, &ctl_state, Some(&plan.run))?;
     }
     if crate::seams::fault_fail("start.at_capacity") {
         return Err(refuse("at_capacity", "the repository is at capacity"));
@@ -7896,6 +7955,10 @@ pub fn run(args: &[String], last_arg: Option<&OsStr>) -> Result<(String, u8), (S
                 return Err(refusal);
             }
         };
+
+        if let Some(committed_run) = check_capacity_pre_worktree(&ctx, &plan, caller_in_scope)? {
+            return existing_run_report(&ctx, &committed_run);
+        }
 
         let create_lock = acquire_create_lock()?;
         {
@@ -10094,5 +10157,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_worktree_capacity_check_refuses_at_capacity_while_worktree_lock_held() {
+        let base = std::env::temp_dir().join(format!(
+            "af-start-pre-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let leader = base.join("repo");
+        let common = leader.join(".git");
+        let state_root = base.join("state");
+        fs::create_dir_all(common.join("agent-flow/runs")).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+        let pid = crate::capacity::project_id_for_common(&common).unwrap();
+        fs::write(
+            common.join("agent-flow/project.json"),
+            serde_json::json!({"state_root": state_root.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        crate::capacity::write_project_max_live_runs(&state_root, &pid, 1).unwrap();
+
+        let live_run = "0192f3a4-5b6c-7001-8000-0000000000a1";
+        let next_run = "0192f3a4-5b6c-7001-8000-0000000000a2";
+        let live_dir = common.join("agent-flow/runs").join(live_run);
+        fs::create_dir_all(&live_dir).unwrap();
+        let genesis = af_core::ledger::seal_genesis(
+            live_run,
+            serde_json::json!({
+                "schema": 1,
+                "run": live_run,
+                "ts": "2026-11-24T00:00:00Z",
+                "actor": {"kind": "controller"},
+                "type": "run.created",
+                "payload": {
+                    "kit_version": crate::VERSION,
+                    "render_format": "1",
+                    "pricing_digest": "d".repeat(64),
+                    "prompt_protocol_digest": "d".repeat(64),
+                    "providers": [],
+                    "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+                    "enforcement": "none",
+                    "integration_base_oid": "a".repeat(40),
+                    "cost": {"coverage": "none"}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        fs::write(live_dir.join("ledger.jsonl"), genesis).unwrap();
+
+        let _wt_lock = crate::control::TimedLock::acquire(
+            &journal::lock_path(&common),
+            "test-holder",
+            std::time::Duration::from_secs(2),
+            crate::control::HolderKillPolicy::Never,
+        )
+        .unwrap();
+
+        let ctl_state = crate::control::ControlState::default();
+        let denied = check_capacity_locked(&leader, &common, &ctl_state, Some(next_run));
+        let err = denied.expect_err("expected at_capacity refusal");
+        assert_eq!(err.code, "at_capacity");
+        assert_eq!(err.rc, 2);
+        assert!(!journal::exists(&common, next_run));
+
+        crate::capacity::write_project_max_live_runs(&state_root, &pid, 2).unwrap();
+        assert!(check_capacity_locked(&leader, &common, &ctl_state, Some(next_run)).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
