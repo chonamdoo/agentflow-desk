@@ -555,6 +555,7 @@ export class RunnerClient {
 
   private onWelcome(msg: RunnerWelcome): void {
     this.eventBatcher.flush();
+    this.eventBatcher.resetRunner(msg.runnerId);
     this.runnerId = msg.runnerId;
     const { platform, arch, home, backend } = msg;
     this.where = platform || arch || home || backend ? { platform, arch, home, backend } : null;
@@ -660,8 +661,11 @@ export class RunnerClient {
   private onEvent(msg: RunnerEventMessage): void {
     const runnerId = this.runnerId;
     if (!runnerId) return;
+    if (this.eventBatcher.isHalted(runnerId)) return;
     if (msg.seq <= this.lastAckedSeq) {
-      this.send({ type: "ack", seq: msg.seq });
+      if (!this.eventBatcher.hasFailedPrefix(runnerId)) {
+        this.send({ type: "ack", seq: msg.seq });
+      }
       return;
     }
     const guard = this.guard;

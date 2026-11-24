@@ -213,7 +213,6 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 className={cn(
                   "text-muted-foreground",
                   layout.drawerOpen && "bg-accent text-foreground",
-                  // Phones use the panel's Terminal tab instead of the bottom drawer.
                   phone && "hidden",
                 )}
                 onClick={() => layout.toggleDrawer()}

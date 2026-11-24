@@ -325,4 +325,142 @@ describe("dependency-aware SQLite commit batching", () => {
       failBatcher.dispose();
     }
   });
+
+  it("preserves failed batch 101..110 and never ACKs 111 before 101..110 commit", () => {
+    const seqMsg = (s: number, event: AgentEvent): RunnerEventMessage => ({
+      type: "event",
+      seq: s,
+      ts: "2026-11-24T01:00:00.000Z",
+      event: { kind: "agent", sessionId: "s1", event },
+    });
+
+    const emittedAcks: number[] = [];
+    const errors: unknown[] = [];
+    const batcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 5_000,
+      maxBatchSize: 10,
+      onCommitted: (batch) => {
+        for (const entry of batch.entries) emittedAcks.push(entry.ackSeq);
+      },
+      onError: (_runnerId, _msgs, err) => errors.push(err),
+    });
+
+    batcher.enqueue("r-crit", seqMsg(98, { type: "thread.started", thread: { id: "t-c" } }));
+    batcher.enqueue("r-crit", seqMsg(99, { type: "turn.started", threadId: "t-c", turnId: "u-c" }));
+    batcher.enqueue(
+      "r-crit",
+      seqMsg(100, {
+        type: "item.started",
+        threadId: "t-c",
+        turnId: "u-c",
+        item: { id: "i-c", kind: "assistant_message", status: "in_progress", text: "" },
+      }),
+    );
+    expect(lastAckedSeq(database.db, "r-crit")).toBe(100);
+    emittedAcks.length = 0;
+
+    const txSpy = vi.spyOn(database.db, "transaction").mockImplementation(() => {
+      throw new Error("SQLITE_BUSY");
+    });
+
+    try {
+      for (let s = 101; s <= 110; s++) {
+        batcher.enqueue(
+          "r-crit",
+          seqMsg(s, {
+            type: "item.delta",
+            threadId: "t-c",
+            turnId: "u-c",
+            itemId: "i-c",
+            delta: { type: "text", text: `[${s}]` },
+          }),
+        );
+      }
+
+      expect(errors).toHaveLength(1);
+      expect(emittedAcks).toEqual([]);
+      expect(batcher.hasFailedPrefix("r-crit")).toBe(true);
+      expect(batcher.pendingCount).toBe(10);
+      expect(lastAckedSeq(database.db, "r-crit")).toBe(100);
+
+      batcher.enqueue(
+        "r-crit",
+        seqMsg(111, {
+          type: "turn.completed",
+          threadId: "t-c",
+          turnId: "u-c",
+          stopReason: "end_turn",
+        }),
+      );
+
+      expect(emittedAcks).toEqual([]);
+      expect(emittedAcks.some((a) => a >= 111)).toBe(false);
+      expect(batcher.pendingCount).toBe(11);
+      expect(lastAckedSeq(database.db, "r-crit")).toBe(100);
+
+      txSpy.mockRestore();
+
+      expect(batcher.flushRunner("r-crit")).toBe(true);
+      expect(batcher.hasFailedPrefix("r-crit")).toBe(false);
+      expect(batcher.pendingCount).toBe(0);
+      expect(lastAckedSeq(database.db, "r-crit")).toBe(111);
+      expect(emittedAcks).toEqual([101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]);
+
+      const row = database.db.select().from(items).where(eq(items.id, "i-c")).get();
+      const expected = Array.from({ length: 10 }, (_, idx) => `[${101 + idx}]`).join("");
+      expect((row?.data as { text?: string } | undefined)?.text).toBe(expected);
+    } finally {
+      txSpy.mockRestore();
+      batcher.dispose();
+    }
+  });
+
+  it("halts a runner past maxPendingPerRunner without blocking other runners until resetRunner", () => {
+    const committedByRunner = new Map<string, number[]>();
+    const batcher = new RunnerCommitBatcher({
+      db: database.db,
+      store,
+      windowMs: 0,
+      maxBatchSize: 2,
+      maxPendingPerRunner: 2,
+      onCommitted: (batch) => {
+        const list = committedByRunner.get(batch.runnerId) ?? [];
+        for (const entry of batch.entries) list.push(entry.ackSeq);
+        committedByRunner.set(batch.runnerId, list);
+      },
+      onError: () => {},
+    });
+
+    const origTx = database.db.transaction.bind(database.db);
+    let failCount = 2;
+    const txSpy = vi.spyOn(database.db, "transaction").mockImplementation(((...args: unknown[]) => {
+      if (failCount > 0) {
+        failCount--;
+        throw new Error("SQLITE_FULL");
+      }
+      return origTx(...(args as Parameters<typeof origTx>));
+    }) as typeof database.db.transaction);
+
+    try {
+      batcher.enqueue("r-bad", agentMsg({ type: "thread.started", thread: { id: "tb1" } }));
+      batcher.enqueue("r-bad", agentMsg({ type: "thread.started", thread: { id: "tb2" } }));
+      expect(batcher.isHalted("r-bad")).toBe(true);
+      expect(committedByRunner.get("r-bad")).toBeUndefined();
+
+      batcher.enqueue("r-bad", agentMsg({ type: "thread.started", thread: { id: "tb3" } }));
+      expect(committedByRunner.get("r-bad")).toBeUndefined();
+      expect(lastAckedSeq(database.db, "r-bad")).toBe(0);
+
+      batcher.enqueue("r-ok", agentMsg({ type: "thread.started", thread: { id: "tok1" } }));
+      expect(committedByRunner.get("r-ok")).toHaveLength(1);
+
+      batcher.resetRunner("r-bad");
+      expect(batcher.isHalted("r-bad")).toBe(false);
+    } finally {
+      txSpy.mockRestore();
+      batcher.dispose();
+    }
+  });
 });
