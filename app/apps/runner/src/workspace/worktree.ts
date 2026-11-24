@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { RunnerCommandOf, RunnerCommandResult, RunnerEvent } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { restoreFiles, topLevel } from "../git/checkpoints";
-import { git, gitOk, isWorkTree } from "../git/exec";
+import { git, gitOk, gitText, isWorkTree } from "../git/exec";
 import { currentBranch, defaultBranch } from "../git/ops";
 import type { ProcessSupervisor } from "../process/supervisor";
 import { endProcessesInside } from "../process/worktree-processes";
@@ -132,34 +132,152 @@ async function clearTarget(
   return null;
 }
 
+const DETACHED_SHA_INPUT_RE = /^[0-9a-fA-F]{7,64}$/;
+const RESOLVED_COMMIT_SHA_RE = /^[0-9a-f]{40,64}$/;
+const repoWorktreeLocks = new Map<string, Promise<void>>();
+
+async function withRepoWorktreeLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  const key = await realpath(repo).catch(() => resolve(repo));
+  const previous = repoWorktreeLocks.get(key) ?? Promise.resolve();
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolveGate) => {
+    release = resolveGate;
+  });
+  const chained = previous.then(() => gate);
+  repoWorktreeLocks.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoWorktreeLocks.get(key) === chained) {
+      repoWorktreeLocks.delete(key);
+    }
+  }
+}
+
+async function headCommitSha(cwd: string): Promise<string | null> {
+  const sha = await gitText(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).catch(
+    () => "",
+  );
+  const lower = sha.trim().toLowerCase();
+  return RESOLVED_COMMIT_SHA_RE.test(lower) ? lower : null;
+}
+
+async function resolveCommitSha(
+  repo: string,
+  requestedSha: string,
+  cmd: RunnerCommandOf<"workspace.prepare">,
+): Promise<string> {
+  if (!DETACHED_SHA_INPUT_RE.test(requestedSha)) {
+    throw new CommandError("bad_request", "detachedSha must be a 7-64 character hex commit SHA");
+  }
+  const verify = async () => {
+    const out = await gitText(repo, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `${requestedSha}^{commit}`,
+    ]).catch(() => "");
+    const lower = out.trim().toLowerCase();
+    return RESOLVED_COMMIT_SHA_RE.test(lower) ? lower : null;
+  };
+  const immediate = await verify();
+  if (immediate) return immediate;
+  const hasOrigin = await gitOk(repo, ["config", "--get", "remote.origin.url"]);
+  if (cmd.fetch && hasOrigin) {
+    await git(repo, ["fetch", "--prune", "origin"], {
+      timeoutMs: 120_000,
+      credential: cmd.credential,
+      sessionId: cmd.sessionId,
+    }).catch(() => undefined);
+    const afterOriginFetch = await verify();
+    if (afterOriginFetch) return afterOriginFetch;
+    await git(repo, ["fetch", "--no-tags", "origin", requestedSha], {
+      timeoutMs: 120_000,
+      credential: cmd.credential,
+      sessionId: cmd.sessionId,
+    }).catch(() => undefined);
+    const afterShaFetch = await verify();
+    if (afterShaFetch) return afterShaFetch;
+  }
+  throw new CommandError("invalid_commit", `Commit ${requestedSha} not found in repository`);
+}
+
+function detachedDirSegment(sessionId: string): string {
+  const short = sessionShort(sessionId);
+  const hash = createHash("sha256").update(sessionId).digest("hex").slice(0, 8);
+  return `${short}-${hash}`;
+}
+
 async function createWorktree(
   cmd: RunnerCommandOf<"workspace.prepare">,
   ctx: WorkspaceContext,
-): Promise<{ cwd: string; branch: string | null; created: boolean; newBranch?: boolean }> {
+): Promise<{
+  cwd: string;
+  branch: string | null;
+  created: boolean;
+  newBranch?: boolean;
+  detachedSha?: string;
+}> {
   const repoPath = repoPathOf(cmd);
   const repo = await topLevel(repoPath).catch(() => {
     throw new CommandError("not_a_repo", `${repoPath} is not a git repository`);
   });
   const short = sessionShort(cmd.sessionId);
   const slug = cmd.projectSlug ?? slugFromPath(repo);
-  const path = resolve(cmd.path ?? join(ctx.home, "wt", slug, short));
-  const reuse = await clearTarget(repo, path, ctx);
-  if (reuse) return reuse;
-  await mkdir(dirname(path), { recursive: true });
-  const base = await resolveBase(repo, cmd);
-  if (cmd.branch && (await branchExists(repo, cmd.branch))) {
-    await git(repo, ["worktree", "add", path, cmd.branch], {
+  const defaultSegment = cmd.detachedSha !== undefined ? detachedDirSegment(cmd.sessionId) : short;
+  const path = resolve(cmd.path ?? join(ctx.home, "wt", slug, defaultSegment));
+  if (cmd.detachedSha !== undefined) {
+    if (cmd.branch !== undefined) {
+      throw new CommandError("bad_request", "detachedSha cannot be combined with branch");
+    }
+    if (cmd.restoreCheckpoint !== undefined) {
+      throw new CommandError(
+        "bad_request",
+        "detachedSha cannot be combined with restoreCheckpoint",
+      );
+    }
+    return withRepoWorktreeLock(repo, async () => {
+      const resolvedSha = await resolveCommitSha(repo, cmd.detachedSha as string, cmd);
+      const reuse = await clearTarget(repo, path, ctx);
+      if (reuse) {
+        const currentHead = await headCommitSha(reuse.cwd);
+        if (reuse.branch !== null || currentHead !== resolvedSha) {
+          throw new CommandError(
+            "worktree_mismatch",
+            `${path} is not detached at commit ${resolvedSha}`,
+          );
+        }
+        return { cwd: reuse.cwd, branch: null, created: false, detachedSha: resolvedSha };
+      }
+      await mkdir(dirname(path), { recursive: true });
+      await git(repo, ["worktree", "add", "--detach", path, resolvedSha], {
+        timeoutMs: 10 * 60_000,
+        sessionId: cmd.sessionId,
+      });
+      return { cwd: path, branch: null, created: true, detachedSha: resolvedSha };
+    });
+  }
+  return withRepoWorktreeLock(repo, async () => {
+    const reuse = await clearTarget(repo, path, ctx);
+    if (reuse) return reuse;
+    await mkdir(dirname(path), { recursive: true });
+    const base = await resolveBase(repo, cmd);
+    if (cmd.branch && (await branchExists(repo, cmd.branch))) {
+      await git(repo, ["worktree", "add", path, cmd.branch], {
+        timeoutMs: 10 * 60_000,
+        sessionId: cmd.sessionId,
+      });
+      return { cwd: path, branch: cmd.branch, created: true };
+    }
+    const branch = cmd.branch ?? (await uniqueBranch(repo, `codeden/${short}`));
+    await git(repo, ["worktree", "add", "--no-track", "-b", branch, path, base], {
       timeoutMs: 10 * 60_000,
       sessionId: cmd.sessionId,
     });
-    return { cwd: path, branch: cmd.branch, created: true };
-  }
-  const branch = cmd.branch ?? (await uniqueBranch(repo, `codeden/${short}`));
-  await git(repo, ["worktree", "add", "--no-track", "-b", branch, path, base], {
-    timeoutMs: 10 * 60_000,
-    sessionId: cmd.sessionId,
+    return { cwd: path, branch, created: true, newBranch: true };
   });
-  return { cwd: path, branch, created: true, newBranch: true };
 }
 
 /**
@@ -201,7 +319,10 @@ export async function prepareWorkspace(
   cmd: RunnerCommandOf<"workspace.prepare">,
   ctx: WorkspaceContext,
 ): Promise<RunnerCommandResult<"workspace.prepare">> {
-  let target: { cwd: string; branch: string | null; created: boolean };
+  if (cmd.detachedSha !== undefined && cmd.strategy !== "worktree") {
+    throw new CommandError("bad_request", "detachedSha is only supported with worktree strategy");
+  }
+  let target: { cwd: string; branch: string | null; created: boolean; detachedSha?: string };
   switch (cmd.strategy) {
     case "repo_root": {
       const repoPath = repoPathOf(cmd);
