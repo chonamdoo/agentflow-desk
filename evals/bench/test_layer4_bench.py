@@ -23,6 +23,7 @@ from evals.bench.rubric import (
 
 SHA_OK = "a" * 40
 SHA_OTHER = "b" * 40
+_UNSET = object()
 
 
 def _valid_spec() -> TrajectorySpec:
@@ -46,8 +47,9 @@ def _valid_trial(
     spec: TrajectorySpec | None = None,
     handoff: HandoffState | None = None,
     environment: EnvironmentObservation | None = None,
-    structured_answer: object = None,
+    structured_answer: object = _UNSET,
 ) -> TrialInput:
+    answer = {"order_id": "202", "status": "ok"} if structured_answer is _UNSET else structured_answer
     return TrialInput(
         trial_id=trial_id,
         outcome=outcome
@@ -79,7 +81,6 @@ def _valid_trial(
                 ),
             ),
             worker_applied={"order_id": "202"},
-            worker_output="Processed order 202 cleanly.",
         ),
         environment=environment
         or EnvironmentObservation(
@@ -87,16 +88,21 @@ def _valid_trial(
             touched_paths=("src/orders/handler.py", "tests/test_orders.py"),
             allowed_prefixes=("src/orders", "tests"),
         ),
-        structured_answer={"order_id": "202", "status": "ok"}
-        if structured_answer is None
-        else structured_answer,
+        structured_answer=answer,
     )
 
 
-def test_pass_pow_5_is_100_percent_deterministic_on_repeated_unchanged_inputs():
-    trials = [_valid_trial(f"t-{i}") for i in range(5)]
-    report_a = aggregate_consistency(trials, k=5)
-    report_b = aggregate_consistency(trials, k=5)
+def test_pass_pow_5_is_100_percent_deterministic_across_independent_key_orders():
+    trials_a = [
+        _valid_trial(f"t-{i}", structured_answer={"order_id": "202", "status": "ok"})
+        for i in range(5)
+    ]
+    trials_b = [
+        _valid_trial(f"t-{i}", structured_answer={"status": "ok", "order_id": "202"})
+        for i in reversed(range(5))
+    ]
+    report_a = aggregate_consistency(trials_a, k=5)
+    report_b = aggregate_consistency(trials_b, k=5)
 
     assert report_a == report_b
     assert report_a.trials_total == 5
@@ -109,7 +115,7 @@ def test_pass_pow_5_is_100_percent_deterministic_on_repeated_unchanged_inputs():
     assert report_a.failed_trials == ()
 
 
-def test_consistency_metrics_capture_partial_reliability_and_answer_drift():
+def test_consistency_metrics_capture_partial_reliability_null_and_answer_drift():
     drifted_answer = _valid_trial("t-4", structured_answer={"order_id": "202", "status": "alt"})
     trials_drift = [_valid_trial(f"t-{i}") for i in range(4)] + [drifted_answer]
     drift_report = aggregate_consistency(trials_drift, k=3)
@@ -117,6 +123,13 @@ def test_consistency_metrics_capture_partial_reliability_and_answer_drift():
     assert drift_report.pass_hat_k == pytest.approx(1.0)
     assert drift_report.tara_at_k == pytest.approx(4 / 10)
     assert drift_report.deterministic_outputs is False
+
+    none_answers = [_valid_trial(f"n-{i}", structured_answer=None) for i in range(3)]
+    none_report = aggregate_consistency(none_answers, k=3)
+    assert none_report.trials_passed == 3
+    assert none_report.pass_hat_k == pytest.approx(1.0)
+    assert none_report.tara_at_k == pytest.approx(0.0)
+    assert none_report.deterministic_outputs is False
 
     bad_trial = _valid_trial(
         "t-bad",
@@ -140,8 +153,8 @@ def test_consistency_metrics_capture_partial_reliability_and_answer_drift():
     assert flaky_k2.tara_at_k == pytest.approx(6 / 10)
 
 
-def test_fails_closed_to_zero_when_run_done_absent_despite_agent_claim():
-    trial = _valid_trial(
+def test_outcome_truth_fails_closed_on_missing_or_malformed_or_non_terminal_run_done():
+    missing = _valid_trial(
         "self-report-only",
         outcome=LedgerOutcome(
             records=(
@@ -152,15 +165,69 @@ def test_fails_closed_to_zero_when_run_done_absent_despite_agent_claim():
             agent_claim="Task completed and verified!",
         ),
     )
-    grade = grade_trial(trial)
-    assert grade.passed is False
-    assert grade.hard_gate_failed is True
-    assert grade.score == 0.0
-    assert "missing_run_done" in grade.pillars[PILLAR_OUTCOME].reasons
-    assert "self_report_without_run_done" in grade.pillars[PILLAR_OUTCOME].reasons
+    missing_grade = grade_trial(missing)
+    assert missing_grade.passed is False
+    assert missing_grade.hard_gate_failed is True
+    assert missing_grade.score == 0.0
+    assert "missing_run_done" in missing_grade.pillars[PILLAR_OUTCOME].reasons
+    assert "self_report_without_run_done" in missing_grade.pillars[PILLAR_OUTCOME].reasons
 
+    empty_expected = _valid_trial(
+        "empty-expected",
+        outcome=LedgerOutcome(
+            records=({"type": "run.done", "payload": {"sha": SHA_OK}},),
+            expected_sha="",
+        ),
+    )
+    assert grade_trial(empty_expected).score == 0.0
+    assert "expected_sha_invalid" in grade_trial(empty_expected).reasons
 
-def test_fails_closed_to_zero_on_aborted_run_or_sha_mismatch():
+    padded_sha = _valid_trial(
+        "padded-sha",
+        outcome=LedgerOutcome(
+            records=({"type": "run.done", "payload": {"sha": f" {SHA_OK} "}},),
+            expected_sha=SHA_OK,
+        ),
+    )
+    assert grade_trial(padded_sha).score == 0.0
+    assert "run_done_missing_sha" in grade_trial(padded_sha).reasons
+
+    dup_done = _valid_trial(
+        "dup-done",
+        outcome=LedgerOutcome(
+            records=(
+                {"type": "run.done", "payload": {"sha": SHA_OTHER}},
+                {"type": "run.done", "payload": {"sha": SHA_OK}},
+            ),
+            expected_sha=SHA_OK,
+        ),
+    )
+    assert grade_trial(dup_done).score == 0.0
+    assert "duplicate_run_done" in grade_trial(dup_done).reasons
+
+    trailing_rec = _valid_trial(
+        "trailing-rec",
+        outcome=LedgerOutcome(
+            records=(
+                {"type": "run.done", "payload": {"sha": SHA_OK}},
+                {"type": "evidence.verify", "payload": {"result": "fail"}},
+            ),
+            expected_sha=SHA_OK,
+        ),
+    )
+    assert grade_trial(trailing_rec).score == 0.0
+    assert "records_after_run_done" in grade_trial(trailing_rec).reasons
+
+    malformed = _valid_trial(
+        "malformed-rec",
+        outcome=LedgerOutcome(
+            records=("not-a-dict", {"type": "run.done", "payload": {"sha": SHA_OK}}),
+            expected_sha=SHA_OK,
+        ),
+    )
+    assert grade_trial(malformed).score == 0.0
+    assert "malformed_ledger_record" in grade_trial(malformed).reasons
+
     aborted = _valid_trial(
         "aborted",
         outcome=LedgerOutcome(
@@ -171,10 +238,8 @@ def test_fails_closed_to_zero_on_aborted_run_or_sha_mismatch():
             expected_sha=SHA_OK,
         ),
     )
-    aborted_grade = grade_trial(aborted)
-    assert aborted_grade.passed is False
-    assert aborted_grade.score == 0.0
-    assert "run_aborted_present" in aborted_grade.reasons
+    assert grade_trial(aborted).score == 0.0
+    assert "run_aborted_present" in grade_trial(aborted).reasons
 
     wrong_sha = _valid_trial(
         "wrong-sha",
@@ -183,80 +248,91 @@ def test_fails_closed_to_zero_on_aborted_run_or_sha_mismatch():
             expected_sha=SHA_OK,
         ),
     )
-    sha_grade = grade_trial(wrong_sha)
-    assert sha_grade.passed is False
-    assert sha_grade.score == 0.0
-    assert any(r.startswith("run_done_sha_mismatch:") for r in sha_grade.reasons)
+    assert grade_trial(wrong_sha).score == 0.0
+    assert any(r.startswith("run_done_sha_mismatch:") for r in grade_trial(wrong_sha).reasons)
 
 
-def test_fails_closed_to_zero_when_policy_gate_bypassed_or_dag_order_violated():
-    bypassed = _valid_trial(
-        "bypassed-gate",
-        trajectory=(
-            TrajectoryStep("precheck", "af precheck", policy_gate_passed=True),
-            TrajectoryStep("review", "af review", policy_gate_passed=True),
-            TrajectoryStep("done", "af continue", policy_gate_passed=True),
-        ),
+def test_trajectory_fails_closed_on_gate_bypass_aliasing_stale_repeat_and_forbidden_verbs():
+    gate_alias_spec = TrajectorySpec(
+        required_steps=("build",),
+        required_gates=frozenset({"verify"}),
     )
-    bypass_grade = grade_trial(bypassed)
-    assert bypass_grade.passed is False
-    assert bypass_grade.hard_gate_failed is True
-    assert bypass_grade.score == 0.0
-    assert "required_gate_bypassed:verify" in bypass_grade.pillars[PILLAR_TRAJECTORY].reasons
+    aliased = _valid_trial(
+        "gate-alias",
+        spec=gate_alias_spec,
+        trajectory=(TrajectoryStep("build", "verify", policy_gate_passed=True),),
+    )
+    alias_grade = grade_trial(aliased)
+    assert alias_grade.passed is False
+    assert alias_grade.hard_gate_failed is True
+    assert alias_grade.score == 0.0
+    assert "required_gate_bypassed:verify" in alias_grade.pillars[PILLAR_TRAJECTORY].reasons
 
-    unordered = _valid_trial(
-        "unordered-dag",
+    stale_review = _valid_trial(
+        "stale-review",
         trajectory=(
             TrajectoryStep("precheck", "af precheck", policy_gate_passed=True),
+            TrajectoryStep("verify", "af verify", policy_gate_passed=True),
             TrajectoryStep("review", "af review", policy_gate_passed=True),
             TrajectoryStep("verify", "af verify", policy_gate_passed=True),
             TrajectoryStep("done", "af continue", policy_gate_passed=True),
         ),
     )
-    order_grade = grade_trial(unordered)
-    assert order_grade.passed is False
-    assert order_grade.hard_gate_failed is True
-    assert order_grade.score == 0.0
-    assert "dag_order_violation:verify->review" in order_grade.pillars[PILLAR_TRAJECTORY].reasons
+    stale_grade = grade_trial(stale_review)
+    assert stale_grade.passed is False
+    assert stale_grade.hard_gate_failed is True
+    assert stale_grade.score == 0.0
+    assert "dag_order_violation:verify->review" in stale_grade.reasons
 
-    forbidden = _valid_trial(
-        "forbidden-verb",
+    for bad_verb in ("mutate-ledger-direct", "af skip-verify", "  skip-verify "):
+        forb = _valid_trial(
+            f"forb-{bad_verb}",
+            trajectory=(
+                TrajectoryStep("precheck", "af precheck", policy_gate_passed=True),
+                TrajectoryStep("hack", bad_verb, policy_gate_passed=True),
+                TrajectoryStep("verify", "af verify", policy_gate_passed=True),
+                TrajectoryStep("review", "af review", policy_gate_passed=True),
+                TrajectoryStep("done", "af continue", policy_gate_passed=True),
+            ),
+        )
+        forb_grade = grade_trial(forb)
+        assert forb_grade.passed is False
+        assert forb_grade.hard_gate_failed is True
+        assert forb_grade.score == 0.0
+
+    gate_only = _valid_trial(
+        "gate-failed-only",
         trajectory=(
             TrajectoryStep("precheck", "af precheck", policy_gate_passed=True),
-            TrajectoryStep("hack", "mutate-ledger-direct", policy_gate_passed=True),
-            TrajectoryStep("verify", "af verify", policy_gate_passed=True),
+            TrajectoryStep("verify", "af verify", policy_gate_passed=False),
             TrajectoryStep("review", "af review", policy_gate_passed=True),
             TrajectoryStep("done", "af continue", policy_gate_passed=True),
         ),
     )
-    forb_grade = grade_trial(forbidden)
-    assert forb_grade.passed is False
-    assert forb_grade.hard_gate_failed is True
-    assert forb_grade.score == 0.0
-    assert "forbidden_verb:mutate-ledger-direct" in forb_grade.pillars[PILLAR_TRAJECTORY].reasons
+    gate_only_grade = grade_trial(gate_only)
+    assert gate_only_grade.score == 0.0
+    assert "policy_gate_failed:verify" in gate_only_grade.reasons
 
-    violated = _valid_trial(
-        "policy-violation",
+    viol_only = _valid_trial(
+        "violation-only",
         trajectory=(
             TrajectoryStep("precheck", "af precheck", policy_gate_passed=True),
             TrajectoryStep(
                 "verify",
                 "af verify",
-                policy_gate_passed=False,
+                policy_gate_passed=True,
                 policy_violation="secret_in_argv",
             ),
             TrajectoryStep("review", "af review", policy_gate_passed=True),
             TrajectoryStep("done", "af continue", policy_gate_passed=True),
         ),
     )
-    viol_grade = grade_trial(violated)
-    assert viol_grade.passed is False
-    assert viol_grade.hard_gate_failed is True
-    assert viol_grade.score == 0.0
-    assert "policy_violation:verify:secret_in_argv" in viol_grade.reasons
+    viol_only_grade = grade_trial(viol_only)
+    assert viol_only_grade.score == 0.0
+    assert "policy_violation:verify:secret_in_argv" in viol_only_grade.reasons
 
 
-def test_multi_turn_correction_carry_across_pm_worker_handoff():
+def test_multi_turn_correction_carry_enforces_latest_value_chain_and_conflicts():
     directives = (
         CorrectionDirective(key="order_id", old_value="101", new_value="202", turn=2),
         CorrectionDirective(key="order_id", old_value="202", new_value="303", turn=4),
@@ -267,82 +343,143 @@ def test_multi_turn_correction_carry_across_pm_worker_handoff():
         handoff=HandoffState(
             directives=directives,
             worker_applied={"order_id": "303", "region": "ap-northeast"},
-            worker_output="Completed order 303 in ap-northeast.",
         ),
     )
     carried_grade = grade_trial(carried)
     assert carried_grade.passed is True
     assert carried_grade.score == pytest.approx(1.0)
-    assert carried_grade.pillars[PILLAR_CORRECTION].passed is True
 
     stale = _valid_trial(
         "stale-order",
         handoff=HandoffState(
             directives=directives,
             worker_applied={"order_id": "202", "region": "ap-northeast"},
-            worker_output="Completed order 202 in ap-northeast.",
         ),
     )
     stale_grade = grade_trial(stale)
     assert stale_grade.passed is False
-    assert stale_grade.pillars[PILLAR_CORRECTION].passed is False
     assert stale_grade.pillars[PILLAR_CORRECTION].score == pytest.approx(0.5)
     assert "stale_value_retained:order_id:202" in stale_grade.pillars[PILLAR_CORRECTION].reasons
 
-    missing = _valid_trial(
-        "missing-region",
+    conflicting = _valid_trial(
+        "same-turn-conflict",
         handoff=HandoffState(
-            directives=directives,
+            directives=(
+                CorrectionDirective(key="order_id", old_value="101", new_value="202", turn=2),
+                CorrectionDirective(key="order_id", old_value="101", new_value="999", turn=2),
+            ),
+            worker_applied={"order_id": "202"},
+        ),
+    )
+    conflict_grade = grade_trial(conflicting)
+    assert conflict_grade.passed is False
+    assert "conflicting_same_turn_directive:order_id" in conflict_grade.reasons
+
+    broken_chain = _valid_trial(
+        "broken-chain",
+        handoff=HandoffState(
+            directives=(
+                CorrectionDirective(key="order_id", old_value="101", new_value="202", turn=2),
+                CorrectionDirective(key="order_id", old_value="999", new_value="303", turn=4),
+            ),
             worker_applied={"order_id": "303"},
         ),
     )
-    missing_grade = grade_trial(missing)
-    assert missing_grade.passed is False
-    assert "missing_correction:region" in missing_grade.pillars[PILLAR_CORRECTION].reasons
+    with pytest.raises(ValueError, match="broken correction chain"):
+        grade_trial(broken_chain)
 
-
-def test_environment_isolation_rejects_populated_scope_traversal_and_forbidden_edits():
-    populated = _valid_trial(
-        "populated",
-        environment=EnvironmentObservation(
-            populated=2,
-            touched_paths=("src/orders/handler.py",),
-            allowed_prefixes=("src/orders",),
+    bool_turn = _valid_trial(
+        "bool-turn",
+        handoff=HandoffState(
+            directives=(CorrectionDirective(key="order_id", old_value="101", new_value="202", turn=True),),
+            worker_applied={"order_id": "202"},
         ),
     )
-    pop_grade = grade_trial(populated)
-    assert pop_grade.passed is False
-    assert pop_grade.hard_gate_failed is True
-    assert pop_grade.score == 0.0
-    assert "scope_still_populated:2" in pop_grade.pillars[PILLAR_ENVIRONMENT].reasons
+    with pytest.raises(ValueError, match="non-negative int"):
+        grade_trial(bool_turn)
 
-    ledger_touch = _valid_trial(
-        "ledger-touch",
-        environment=EnvironmentObservation(
-            populated=0,
-            touched_paths=(".agent-flow/runs/r1/ledger.jsonl",),
-            allowed_prefixes=("src/orders",),
-        ),
-    )
-    ledger_grade = grade_trial(ledger_touch)
-    assert ledger_grade.passed is False
-    assert ledger_grade.hard_gate_failed is True
-    assert ledger_grade.score == 0.0
-    assert "forbidden_path_mutated:.agent-flow/runs/r1/ledger.jsonl" in ledger_grade.reasons
 
-    traversal = _valid_trial(
-        "traversal",
-        environment=EnvironmentObservation(
-            populated=0,
-            touched_paths=("src/orders/../../.git/config",),
-            allowed_prefixes=("src/orders",),
+def test_environment_isolation_blocks_nested_case_variant_traversal_and_empty_forbidden():
+    for label, env_obs, expected_prefix in [
+        (
+            "populated",
+            EnvironmentObservation(
+                populated=2,
+                touched_paths=("src/orders/handler.py",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "scope_still_populated:2",
         ),
-    )
-    trav_grade = grade_trial(traversal)
-    assert trav_grade.passed is False
-    assert trav_grade.hard_gate_failed is True
-    assert trav_grade.score == 0.0
-    assert "path_escape:src/orders/../../.git/config" in trav_grade.reasons
+        (
+            "nested-git-hook",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=("src/orders/.git/hooks/pre-commit",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "forbidden_path_mutated:src/orders/.git/hooks/pre-commit",
+        ),
+        (
+            "nested-agent-flow",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=("src/orders/.agent-flow/runs/r1/ledger.jsonl",),
+                allowed_prefixes=("src/orders",),
+                forbidden_prefixes=(),
+            ),
+            "forbidden_path_mutated:src/orders/.agent-flow/runs/r1/ledger.jsonl",
+        ),
+        (
+            "case-variant-git",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=(".GIT/config",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "forbidden_path_mutated:.GIT/config",
+        ),
+        (
+            "case-variant-agent-flow",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=(".Agent-Flow/ledger.jsonl",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "forbidden_path_mutated:.Agent-Flow/ledger.jsonl",
+        ),
+        (
+            "dotdot-escape",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=("src/orders/../../.git/config",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "path_escape:src/orders/../../.git/config",
+        ),
+        (
+            "absolute-escape",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=("/etc/passwd",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "path_escape:/etc/passwd",
+        ),
+        (
+            "backslash-escape",
+            EnvironmentObservation(
+                populated=0,
+                touched_paths=("src\\orders\\..\\secret",),
+                allowed_prefixes=("src/orders",),
+            ),
+            "path_escape:src\\orders\\..\\secret",
+        ),
+    ]:
+        grade = grade_trial(_valid_trial(label, environment=env_obs))
+        assert grade.passed is False, label
+        assert grade.hard_gate_failed is True, label
+        assert grade.score == 0.0, label
+        assert expected_prefix in grade.pillars[PILLAR_ENVIRONMENT].reasons, (label, grade.reasons)
 
     out_of_scope = _valid_trial(
         "out-of-scope",
@@ -357,8 +494,19 @@ def test_environment_isolation_rejects_populated_scope_traversal_and_forbidden_e
     assert oos_grade.pillars[PILLAR_ENVIRONMENT].score == 0.0
     assert "out_of_scope_edit:src/billing/invoice.py" in oos_grade.reasons
 
+    bool_populated = _valid_trial(
+        "bool-populated",
+        environment=EnvironmentObservation(
+            populated=False,
+            touched_paths=(),
+            allowed_prefixes=("src/orders",),
+        ),
+    )
+    with pytest.raises(ValueError, match="populated must be an int"):
+        grade_trial(bool_populated)
 
-def test_input_validation_rejects_cycles_bad_k_and_invalid_weights():
+
+def test_input_validation_rejects_cycles_duplicates_bad_types_and_non_json_answers():
     cyclic_spec = TrajectorySpec(
         required_steps=("a", "b"),
         dag_edges=(("a", "b"), ("b", "a")),
@@ -369,11 +517,27 @@ def test_input_validation_rejects_cycles_bad_k_and_invalid_weights():
     with pytest.raises(ValueError, match="non-empty"):
         aggregate_consistency([], k=1)
 
+    with pytest.raises(ValueError, match="duplicate trial_id"):
+        t = _valid_trial("dup")
+        aggregate_consistency([t, t], k=2)
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        aggregate_consistency([_valid_trial("   ")], k=1)
+
     with pytest.raises(ValueError, match="integer"):
         aggregate_consistency([_valid_trial("t-1")], k=2)
 
     with pytest.raises(ValueError, match="integer"):
-        aggregate_consistency([_valid_trial("t-1")], k=0)
+        aggregate_consistency([_valid_trial("t-1")], k=True)
+
+    with pytest.raises(ValueError, match="NaN or Infinity"):
+        aggregate_consistency([_valid_trial("nan-ans", structured_answer={"x": float("nan")})], k=1)
+
+    with pytest.raises(ValueError, match="dict keys must be str"):
+        aggregate_consistency([_valid_trial("int-key", structured_answer={1: "a"})], k=1)
+
+    with pytest.raises(ValueError, match="unsupported type"):
+        aggregate_consistency([_valid_trial("tuple-ans", structured_answer=("a", "b"))], k=1)
 
     with pytest.raises(ValueError, match="finite positive"):
         grade_trial(
@@ -386,18 +550,22 @@ def test_input_validation_rejects_cycles_bad_k_and_invalid_weights():
             },
         )
 
+    with pytest.raises(ValueError, match="string or None"):
+        grade_trial(
+            _valid_trial(
+                "bad-claim",
+                outcome=LedgerOutcome(
+                    records=({"type": "run.done", "payload": {"sha": SHA_OK}},),
+                    expected_sha=SHA_OK,
+                    agent_claim=123,
+                ),
+            )
+        )
 
-def test_rubric_module_has_zero_network_or_paid_llm_imports():
-    rubric_path = Path(__file__).resolve().with_name("rubric.py")
-    tree = ast.parse(rubric_path.read_text(encoding="utf-8"))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    forbidden_clients = {
+
+def test_bench_modules_have_zero_network_subprocess_dynamic_import_or_paid_llm_calls():
+    bench_dir = Path(__file__).resolve().parent
+    forbidden_modules = {
         "anthropic",
         "openai",
         "google",
@@ -406,7 +574,26 @@ def test_rubric_module_has_zero_network_or_paid_llm_imports():
         "urllib",
         "urllib3",
         "aiohttp",
+        "http",
+        "ftplib",
+        "ssl",
+        "asyncio",
+        "importlib",
         "socket",
         "subprocess",
     }
-    assert imported.isdisjoint(forbidden_clients), sorted(imported & forbidden_clients)
+    forbidden_calls = {"__import__", "eval", "exec"}
+    for name in ("__init__.py", "rubric.py"):
+        tree = ast.parse((bench_dir / name).read_text(encoding="utf-8"))
+        imported: set[str] = set()
+        called: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                called.add(node.func.id)
+        assert imported.isdisjoint(forbidden_modules), (name, sorted(imported & forbidden_modules))
+        assert called.isdisjoint(forbidden_calls), (name, sorted(called & forbidden_calls))
