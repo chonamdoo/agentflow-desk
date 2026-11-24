@@ -13,6 +13,7 @@ import { DockerBackend } from "./execution/docker/backend";
 import { SandboxService } from "./execution/sandboxes";
 import { writeJsonFile } from "./json-file";
 import { createMcpHandler } from "./mcp/endpoint";
+import { getRequestMobileSession } from "./network/ingress";
 import { ensureHome } from "./paths";
 import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
@@ -224,7 +225,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   if (isAfdeskFeatureEnabled(flags, "selfUpdate")) services.updates.start();
 
   let baseOrigins = new Set<string>();
-  const { app, wss, httpServer, listener, network, sessionCookie, tokenCookie } =
+  const { app, wss, httpServer, listener, network, tailscale, sessionCookie, tokenCookie } =
     createServerHttpHost({
       serverOpts: opts,
       flags,
@@ -233,6 +234,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       log,
       getPort: () => port,
       getBaseOrigins: () => baseOrigins,
+      getHostId: af.hostId,
+      onCloseSessionWs: (sessionId) => hub.closeSession(sessionId),
+      onCloseAllMobileWs: () => hub.closeMobileSessions(),
     });
   const api = createApi({
     services,
@@ -241,7 +245,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     afInboxCount: afInbox.httpCount,
     isInboxReady: af.isInboxReady,
     startedAt,
-    network: { network, sessionCookie, tokenCookie, token: opts.token },
+    network: { network, tailscale, sessionCookie, tokenCookie, token: opts.token },
     log,
     shutdown: ({ stopRunner }) => {
       opts.onShutdownStart?.();
@@ -294,12 +298,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     },
     testMode: af.testMode,
   });
+  app.get("/.well-known/afdesk/environment", async (c) =>
+    c.json(await tailscale.environmentInfo()),
+  );
   app.route("/api", api);
   const mcp = createMcpHandler({ tokens: services.mcpTokens, registry: services.tools, log });
   app.all("/mcp", (c) => mcp(c.req.raw));
   app.get(
     "/ws",
-    upgradeWebSocket(() => hub.handlers()),
+    upgradeWebSocket((c) => hub.handlers({ sessionId: getRequestMobileSession(c?.req?.raw)?.id })),
   );
   const terminals = new TerminalBridge({
     runner: services.runner,
@@ -388,6 +395,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       await afStopped;
       hub.close();
       wss.close();
+      await tailscale.close();
       await listener.close();
       if ("closeAllConnections" in httpServer) httpServer.closeAllConnections();
       await prObserverStopped;
@@ -412,6 +420,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     runner,
     runners,
     network,
+    tailscale,
     projectionDb,
     afInvoker,
     afGuard,

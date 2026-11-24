@@ -33,6 +33,7 @@ import {
 } from "../af/legacy-guard";
 import type { ProjectionProjectRecord } from "../af/projection-db";
 import { type AfInvokeFn, toAfInvokeFn } from "../af/routes-table";
+import { isTailscaleIngress } from "../security";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
 import {
@@ -239,6 +240,18 @@ export function sessionRoutes(
       })
       .post("/:id/promote", jsonBody(PromoteSessionRequest), async (c) => {
         const id = c.req.param("id");
+        const req = c.req.valid("json");
+        if (isTailscaleIngress(c) && req.target === "project" && req.path !== undefined) {
+          return c.json(
+            {
+              error: {
+                code: "mobile_scope_denied",
+                message: "Registering a new host project path is restricted to the local machine.",
+              },
+            },
+            403,
+          );
+        }
         afGuard.assertNotAfSession(s.sessionRepo.get(id), "promote");
         const body: PromoteSessionResponse = await promoteEverydaySession(
           {
@@ -250,7 +263,7 @@ export function sessionRoutes(
             knownSecrets: [installToken],
           },
           id,
-          c.req.valid("json"),
+          req,
         );
         return c.json(body);
       })

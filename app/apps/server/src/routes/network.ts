@@ -1,24 +1,31 @@
 import {
   type AuthStatus,
+  PairExchangeRequest,
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
   type SetNetworkPasswordResponse,
   type SignInError,
   SignInRequest,
+  TailscaleEnableRequest,
+  TailscalePairRequest,
 } from "@codeden/contracts";
-import { type Context, Hono } from "hono";
+import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { AfdeskFlags } from "../afdesk-flags";
+import { type AfdeskFlags, isAfdeskFeatureEnabled } from "../afdesk-flags";
 import type { NetworkAccess } from "../network/access";
+import { getRequestMobileSession } from "../network/ingress";
 import { PasswordRuleError } from "../network/store";
-import { isRemoteRequest, peerAddress } from "../security";
-import { badRequest, forbidden, notFound } from "../services/errors";
+import { TailscaleCliError } from "../network/tailscale";
+import type { TailscaleMobileManager } from "../network/tailscale-mobile";
+import { isRemoteRequest, isTailscaleIngress, peerAddress } from "../security";
+import { badRequest, forbidden, notFound, ServiceError } from "../services/errors";
 import { tokensEqual } from "../token";
-import { featureGateMiddleware } from "./feature-guard";
+import { featureDisabledResponse, featureGateMiddleware } from "./feature-guard";
 import { jsonBody } from "./validate";
 
 export interface NetworkRouteContext {
   network: NetworkAccess;
+  tailscale?: TailscaleMobileManager;
   /** Remote session cookie name (includes the port). */
   sessionCookie: () => string;
   /** Install-token cookie name, to tell whether a local browser is signed in. */
@@ -29,7 +36,10 @@ export interface NetworkRouteContext {
 
 /** Session id of a remote caller, from its cookie. */
 function remoteSessionId(c: Context, ctx: NetworkRouteContext): string | null {
-  return ctx.network.store.verifySession(getCookie(c, ctx.sessionCookie()))?.id ?? null;
+  const mobile = getRequestMobileSession(c.req.raw);
+  if (mobile) return mobile.id;
+  const session = ctx.network.store.verifySession(getCookie(c, ctx.sessionCookie()));
+  return session && session.scope === undefined ? session.id : null;
 }
 
 /** Changing network access is for this machine only (and the CLI). */
@@ -39,18 +49,68 @@ function requireLocal(c: Context): void {
   }
 }
 
+function setNoStore(c: Context): void {
+  c.header("Cache-Control", "no-store");
+  c.header("Pragma", "no-cache");
+}
+
+function anyRemoteFeatureGuard(flags: Readonly<AfdeskFlags> | undefined): MiddlewareHandler {
+  return async (c, next) => {
+    if (
+      !isAfdeskFeatureEnabled(flags, "remoteAccess") &&
+      !isAfdeskFeatureEnabled(flags, "tailscaleMobile")
+    ) {
+      return featureDisabledResponse(c, "remoteAccess");
+    }
+    await next();
+  };
+}
+
+function requireTailscale(ctx: NetworkRouteContext): TailscaleMobileManager {
+  if (!ctx.tailscale) {
+    throw new ServiceError(
+      503,
+      "tailscale_unavailable",
+      "Tailscale mobile manager is unavailable.",
+    );
+  }
+  return ctx.tailscale;
+}
+
+function mapTailscaleError(error: unknown, c: Context): Response | never {
+  if (error instanceof TailscaleCliError) {
+    const status =
+      error.code === "tailscale_route_in_use" || error.code === "tailscale_https_disabled"
+        ? 409
+        : 502;
+    return c.json(
+      {
+        error: {
+          code: error.code,
+          message: error.message,
+          stderrDiagnostic: error.stderrDiagnostic,
+        },
+      },
+      status,
+    );
+  }
+  throw error;
+}
+
 /**
  * `/api/network` (§15.1): status for everyone signed in; turning access on or off and the
  * password are loopback-only. Signed-in devices can be signed out from anywhere.
  */
 export function networkRoutes(ctx: NetworkRouteContext) {
   const { network } = ctx;
+  const remoteGuard = featureGateMiddleware(ctx.flags, "remoteAccess");
+  const tailscaleGuard = featureGateMiddleware(ctx.flags, "tailscaleMobile");
+  const anyGuard = anyRemoteFeatureGuard(ctx.flags);
   const statusFor = (c: Context) =>
     network.status({ remote: isRemoteRequest(c), sessionId: remoteSessionId(c, ctx) });
   return new Hono()
-    .use("*", featureGateMiddleware(ctx.flags, "remoteAccess"))
-    .get("/", (c) => c.json(statusFor(c)))
-    .put("/", jsonBody(SetNetworkAccessRequest), async (c) => {
+    .get("/", anyGuard, (c) => c.json(statusFor(c)))
+    .put("/", remoteGuard, jsonBody(SetNetworkAccessRequest), async (c) => {
       requireLocal(c);
       const { enabled } = c.req.valid("json");
       if (enabled && !network.store.passwordSet) {
@@ -59,7 +119,7 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       await network.setEnabled(enabled);
       return c.json(statusFor(c));
     })
-    .post("/password", jsonBody(SetNetworkPasswordRequest), async (c) => {
+    .post("/password", remoteGuard, jsonBody(SetNetworkPasswordRequest), async (c) => {
       requireLocal(c);
       let generated: string | null;
       try {
@@ -71,23 +131,64 @@ export function networkRoutes(ctx: NetworkRouteContext) {
       const body: SetNetworkPasswordResponse = { status: statusFor(c), generated };
       return c.json(body);
     })
-    .delete("/devices/:id", (c) => {
-      if (!network.revoke(c.req.param("id"))) throw notFound("No such device");
+    .delete("/devices/:id", anyGuard, (c) => {
+      const id = c.req.param("id");
+      if (!network.revoke(id)) throw notFound("No such device");
+      ctx.tailscale?.revokeSession(id);
       return c.json(statusFor(c));
     })
-    .delete("/devices", (c) => {
+    .delete("/devices", anyGuard, (c) => {
       network.revokeAll();
+      ctx.tailscale?.revokeAllSessions();
       return c.json(statusFor(c));
+    })
+    .get("/tailscale", tailscaleGuard, (c) => {
+      requireLocal(c);
+      return c.json(requireTailscale(ctx).status());
+    })
+    .post("/tailscale/enable", tailscaleGuard, async (c) => {
+      requireLocal(c);
+      setNoStore(c);
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = TailscaleEnableRequest.safeParse(raw);
+      if (!parsed.success) throw badRequest("Invalid Tailscale enable request.");
+      try {
+        const status = await requireTailscale(ctx).enable(parsed.data.servePort);
+        return c.json(status);
+      } catch (error) {
+        return mapTailscaleError(error, c);
+      }
+    })
+    .post("/tailscale/disable", tailscaleGuard, async (c) => {
+      requireLocal(c);
+      setNoStore(c);
+      const status = await requireTailscale(ctx).disable();
+      return c.json(status);
+    })
+    .post("/tailscale/pair", tailscaleGuard, async (c) => {
+      requireLocal(c);
+      setNoStore(c);
+      const raw = await c.req.json().catch(() => ({}));
+      const parsed = TailscalePairRequest.safeParse(raw);
+      if (!parsed.success) throw badRequest("Invalid Tailscale pair request.");
+      const result = await requireTailscale(ctx).openPairing({ scope: parsed.data.scope });
+      return c.json(result);
     });
 }
 
 /** `/api/auth` (§15.1): sign-in for remote devices. Public; Host/Origin checks still apply. */
 export function authRoutes(ctx: NetworkRouteContext) {
   const { network } = ctx;
-  const guard = featureGateMiddleware(ctx.flags, "remoteAccess");
+  const remoteGuard = featureGateMiddleware(ctx.flags, "remoteAccess");
+  const tailscaleGuard = featureGateMiddleware(ctx.flags, "tailscaleMobile");
+  const anyGuard = anyRemoteFeatureGuard(ctx.flags);
   return new Hono()
-    .use("/sign-in", guard)
-    .use("/sign-out", guard)
+    .use("*", async (c, next) => {
+      await next();
+      setNoStore(c);
+    })
+    .use("/sign-in", remoteGuard)
+    .use("/sign-out", anyGuard)
     .get("/status", (c) => {
       const remote = isRemoteRequest(c);
       const body: AuthStatus = {
@@ -95,7 +196,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
         signedIn: remote
           ? remoteSessionId(c, ctx) !== null
           : tokensEqual(getCookie(c, ctx.tokenCookie()), ctx.token),
-        networkEnabled: network.enabled,
+        networkEnabled: network.enabled || (ctx.tailscale?.enabled ?? false),
       };
       return c.json(body);
     })
@@ -157,9 +258,53 @@ export function authRoutes(ctx: NetworkRouteContext) {
       });
       return c.json({ ok: true as const });
     })
+    .post("/pair/exchange", tailscaleGuard, jsonBody(PairExchangeRequest), (c) => {
+      setNoStore(c);
+      if (!isTailscaleIngress(c)) {
+        return c.json(
+          {
+            error: {
+              code: "tailscale_ingress_required",
+              message: "Pairing exchange is only accepted on the Tailscale ingress.",
+            },
+          },
+          403,
+        );
+      }
+      const ts = requireTailscale(ctx);
+      const input = c.req.valid("json");
+      const outcome = ts.exchangePairingCode({
+        code: input.code,
+        deviceLabel: input.deviceLabel,
+        env: input.env,
+        requestHost: c.req.header("host") ?? "",
+      });
+      if (!outcome.ok) {
+        if (outcome.retryAfterSec !== undefined) {
+          c.header("Retry-After", String(outcome.retryAfterSec));
+        }
+        return c.json({ error: { code: outcome.code, message: outcome.message } }, outcome.status);
+      }
+      return c.json(outcome.response, 200);
+    })
+    .post("/ws-ticket", tailscaleGuard, (c) => {
+      setNoStore(c);
+      const session = getRequestMobileSession(c.req.raw);
+      if (!session) {
+        return c.json(
+          { error: { code: "sign_in_required", message: "Sign in to AgentFlow Desk" } },
+          401,
+        );
+      }
+      return c.json(requireTailscale(ctx).mintWsTicket(session), 200);
+    })
     .post("/sign-out", (c) => {
+      setNoStore(c);
       const id = remoteSessionId(c, ctx);
-      if (id) network.store.revoke(id);
+      if (id) {
+        network.store.revoke(id);
+        ctx.tailscale?.revokeSession(id);
+      }
       deleteCookie(c, ctx.sessionCookie(), { path: "/" });
       return c.json({ ok: true as const });
     });

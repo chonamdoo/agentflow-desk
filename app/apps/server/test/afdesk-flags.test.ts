@@ -78,13 +78,14 @@ afterEach(() => {
 });
 
 describe("afdesk feature flags SSOT", () => {
-  it("exports frozen defaults with all six non-core features disabled", () => {
+  it("exports frozen defaults with all seven non-core features disabled", () => {
     expect(Object.isFrozen(DEFAULT_AFDESK_FLAGS)).toBe(true);
     expect(DEFAULT_AFDESK_FLAGS).toEqual({
       factory: false,
       automations: false,
       lessonsAutoInject: false,
       remoteAccess: false,
+      tailscaleMobile: false,
       dockerBackend: false,
       selfUpdate: false,
     });
