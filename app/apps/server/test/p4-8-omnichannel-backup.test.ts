@@ -99,7 +99,7 @@ async function buildCraftedEncryptedBundle(
   const header = {
     schema: ENCRYPTED_BACKUP_SCHEMA_ID,
     bundleId,
-    chunkSizeBytes: 2048,
+    chunkSizeBytes: Math.max(2048, plaintext.length),
     chunkCount: 1,
     plaintextBytes: plaintext.length,
     manifestSha256: createHash("sha256").update(manifestBuf).digest("hex"),
@@ -437,6 +437,13 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
 
       const db2 = new DatabaseSync(ticketDbPath);
       try {
+        db2.exec(
+          "CREATE TABLE IF NOT EXISTS bots (bot_id TEXT PRIMARY KEY, policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1));",
+        );
+        db2
+          .prepare("INSERT OR REPLACE INTO bots (bot_id, policy_epoch) VALUES (?, ?)")
+          .run("bot-sql", 2);
+
         const sqlStore2 = new ActionTicketStore({
           signingKey: sqliteSigningKey,
           nowSec: () => nowSec,
@@ -444,17 +451,25 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
         });
         expect(sqlStore2.getBotPolicyEpoch("bot-sql")).toBe(2);
         expect(sqlStore2.getApproval("sql-appr-1")?.status).toBe("pending");
-        const firstConsume = sqlStore2.consumeTicket(sqlTicket, {
-          channel: "telegram",
-          deviceBinding: "tg-chat-99",
-          paired: true,
-        });
-        expect(firstConsume).toMatchObject({
-          ok: true,
-          code: "consumed",
-          approvalId: "sql-appr-1",
-          action: "approve",
-        });
+
+        db2.exec("BEGIN IMMEDIATE");
+        try {
+          const firstConsume = sqlStore2.consumeTicket(sqlTicket, {
+            channel: "telegram",
+            deviceBinding: "tg-chat-99",
+            paired: true,
+          });
+          expect(firstConsume).toMatchObject({
+            ok: true,
+            code: "consumed",
+            approvalId: "sql-appr-1",
+            action: "approve",
+          });
+          db2.exec("COMMIT");
+        } catch (err) {
+          db2.exec("ROLLBACK");
+          throw err;
+        }
 
         const sqlStore3 = new ActionTicketStore({
           signingKey: sqliteSigningKey,
@@ -469,6 +484,30 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
           }).code,
         ).toBe("ticket_already_used");
         expect(sqlStore3.getApproval("sql-appr-1")?.status).toBe("consumed");
+
+        sqlStore3.registerApproval({
+          approvalId: "sql-appr-p4-sync",
+          cardId: "sql-card-2",
+          botId: "bot-sql",
+          payloadSha256: finHash,
+          policyEpoch: 2,
+          riskClass: "reversible_l2",
+        });
+        const syncTicket = sqlStore3.issueTicket({
+          approvalId: "sql-appr-p4-sync",
+          action: "approve",
+          channel: "desktop",
+          deviceBinding: "local-host",
+        });
+        db2.prepare("UPDATE bots SET policy_epoch = 3 WHERE bot_id = ?").run("bot-sql");
+        expect(sqlStore3.getBotPolicyEpoch("bot-sql")).toBe(3);
+        expect(
+          sqlStore3.consumeTicket(syncTicket, {
+            channel: "desktop",
+            deviceBinding: "local-host",
+            paired: true,
+          }).code,
+        ).toBe("policy_epoch_mismatch");
       } finally {
         db2.close();
       }
@@ -814,6 +853,10 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     );
     mkdirSync(join(srcDir, "Local Storage", "leveldb"), { recursive: true });
     writeFileSync(join(srcDir, "Local Storage", "leveldb", "000001.ldb"), "SESSION_DATA", "utf8");
+    mkdirSync(join(srcDir, "deliverables", "network"), { recursive: true });
+    writeFileSync(join(srcDir, "deliverables", "network", "diagram.png"), "PNG_OK", "utf8");
+    mkdirSync(join(srcDir, "workspaces", "x", "trade-journal"), { recursive: true });
+    writeFileSync(join(srcDir, "workspaces", "x", "trade-journal", "log.md"), "JOURNAL_OK", "utf8");
 
     const srcDeskDbPath = join(srcDir, DESK_SQLITE_FILENAME);
     const ticketSigningKey = randomBytes(32);
@@ -823,28 +866,85 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     try {
       srcDb.exec("PRAGMA journal_mode = WAL;");
       srcDb.exec(`
+        CREATE TABLE provider_bindings (
+          binding_id TEXT PRIMARY KEY,
+          harness TEXT NOT NULL,
+          model TEXT NOT NULL,
+          auth_mode TEXT NOT NULL
+        );
         CREATE TABLE bots (
           bot_id TEXT PRIMARY KEY,
+          slug TEXT NOT NULL UNIQUE,
           display_name TEXT NOT NULL,
-          policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
-          state TEXT NOT NULL
+          kind TEXT NOT NULL,
+          role TEXT NOT NULL,
+          soul_sha256 TEXT NOT NULL,
+          binding_id TEXT NOT NULL REFERENCES provider_bindings(binding_id),
+          policy_epoch INTEGER NOT NULL DEFAULT 1 CHECK (policy_epoch >= 1),
+          state TEXT NOT NULL DEFAULT 'active',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
         );
         CREATE TABLE bot_approvals (
           approval_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+          run_id TEXT NOT NULL,
+          action_id TEXT NOT NULL,
+          action_class TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+          status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed_at INTEGER
+        );
+        CREATE TABLE p4_room_approvals (
+          approval_id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          chain_id TEXT NOT NULL,
           bot_id TEXT NOT NULL,
-          policy_epoch INTEGER NOT NULL,
-          status TEXT NOT NULL
+          action_class TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+          status TEXT NOT NULL CHECK (status IN ('approved', 'consumed', 'void')),
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          consumed_at INTEGER
+        );
+        CREATE TABLE af_delegation_approvals (
+          approval_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          repo_id TEXT NOT NULL,
+          task_sha256 TEXT NOT NULL,
+          expires_at INTEGER,
+          consumed_at INTEGER
+        );
+        CREATE TABLE trigger_routine_state (
+          routine_id TEXT PRIMARY KEY,
+          last_precheck_sha256 TEXT,
+          consecutive_precheck_failures INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL CHECK (state IN ('enabled', 'paused', 'needs_you'))
+        );
+        CREATE TABLE bot_runs (
+          run_id TEXT PRIMARY KEY,
+          bot_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN (
+            'QUEUED','PRECHECK','QUIET_SKIP','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL',
+            'WAITING_DELEGATION','VERIFYING','AWAITING_SIGNOFF','DONE','NEEDS_YOU','FAILED',
+            'CANCELLED','ESTOPPED'
+          ))
+        );
+        CREATE TABLE bot_run_steps (
+          step_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES bot_runs(run_id),
+          state TEXT NOT NULL CHECK (state IN (
+            'planned','gated','executing','succeeded','failed','uncertain','skipped','blocked_wall'
+          ))
         );
         CREATE TABLE vault_uses (
           use_id TEXT PRIMARY KEY,
           bot_id TEXT NOT NULL,
           status TEXT NOT NULL
-        );
-        CREATE TABLE bot_routines (
-          routine_id TEXT PRIMARY KEY,
-          bot_id TEXT NOT NULL,
-          status TEXT NOT NULL,
-          enabled INTEGER NOT NULL
         );
         CREATE TABLE desk_flags (
           key TEXT PRIMARY KEY,
@@ -853,23 +953,152 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         );
       `);
       srcDb
-        .prepare("INSERT INTO bots (bot_id, display_name, policy_epoch, state) VALUES (?, ?, ?, ?)")
-        .run("chief", "Chief of Staff", 7, "active");
+        .prepare(
+          "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) VALUES (?, ?, ?, ?)",
+        )
+        .run("pb-1", "claude-code", "claude-sonnet-4-6", "host_cli_login");
       srcDb
         .prepare(
-          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+          `INSERT INTO bots
+           (bot_id, slug, display_name, kind, role, soul_sha256, binding_id, policy_epoch, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run("ba-pending", "chief", 7, "pending");
+        .run(
+          "chief",
+          "chief",
+          "Chief of Staff",
+          "primary",
+          "ops",
+          "a".repeat(64),
+          "pb-1",
+          7,
+          "active",
+          1000,
+          1000,
+        );
       srcDb
         .prepare(
-          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+          `INSERT INTO bots
+           (bot_id, slug, display_name, kind, role, soul_sha256, binding_id, policy_epoch, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run("ba-approved", "chief", 7, "approved");
+        .run(
+          "constructor",
+          "constructor",
+          "Proto Test Bot",
+          "specialist",
+          "ops",
+          "b".repeat(64),
+          "pb-1",
+          2,
+          "active",
+          1000,
+          1000,
+        );
       srcDb
         .prepare(
-          "INSERT INTO bot_approvals (approval_id, bot_id, policy_epoch, status) VALUES (?, ?, ?, ?)",
+          `INSERT INTO bot_approvals
+           (approval_id, bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, created_at, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run("ba-consumed", "chief", 6, "consumed");
+        .run(
+          "ba-pending",
+          "chief",
+          "r1",
+          "a1",
+          "send",
+          livePayloadSha,
+          7,
+          "pending",
+          1000,
+          2000,
+          null,
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO bot_approvals
+           (approval_id, bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, created_at, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ba-approved",
+          "chief",
+          "r1",
+          "a2",
+          "send",
+          livePayloadSha,
+          7,
+          "approved",
+          1000,
+          2000,
+          null,
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO bot_approvals
+           (approval_id, bot_id, run_id, action_id, action_class, payload_sha256, policy_epoch, status, created_at, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ba-consumed",
+          "chief",
+          "r0",
+          "a0",
+          "send",
+          livePayloadSha,
+          6,
+          "consumed",
+          1000,
+          2000,
+          1500,
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO p4_room_approvals
+           (approval_id, room_id, chain_id, bot_id, action_class, payload_sha256, policy_epoch, status, created_at, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ra-approved",
+          "rm1",
+          "ch1",
+          "chief",
+          "bot_contact",
+          livePayloadSha,
+          7,
+          "approved",
+          1000,
+          2000,
+          null,
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO af_delegation_approvals
+           (approval_id, bot_id, repo_id, task_sha256, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("da-open", "chief", "repo-1", livePayloadSha, 2000, null);
+      srcDb
+        .prepare(
+          `INSERT INTO af_delegation_approvals
+           (approval_id, bot_id, repo_id, task_sha256, expires_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("da-used", "chief", "repo-1", livePayloadSha, 2000, 1500);
+      srcDb
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, ?, ?)",
+        )
+        .run("rt-1", null, 0, "enabled");
+      srcDb
+        .prepare("INSERT INTO bot_runs (run_id, bot_id, state) VALUES (?, ?, ?)")
+        .run("run-active", "chief", "RUNNING");
+      srcDb
+        .prepare("INSERT INTO bot_runs (run_id, bot_id, state) VALUES (?, ?, ?)")
+        .run("run-done", "chief", "DONE");
+      srcDb
+        .prepare("INSERT INTO bot_run_steps (step_id, run_id, state) VALUES (?, ?, ?)")
+        .run("step-exec", "run-active", "executing");
       srcDb
         .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
         .run("vu-1", "chief", "pending");
@@ -879,11 +1108,6 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       srcDb
         .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
         .run("vu-3", "chief", "committed");
-      srcDb
-        .prepare(
-          "INSERT INTO bot_routines (routine_id, bot_id, status, enabled) VALUES (?, ?, ?, ?)",
-        )
-        .run("rt-1", "chief", "active", 1);
 
       const srcTicketStore = new ActionTicketStore({
         signingKey: ticketSigningKey,
@@ -958,11 +1182,27 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       expect(created.header.kdf.N).toBe(32_768);
       expect(created.header.chunkCount).toBeGreaterThanOrEqual(3);
       expect(created.header.vaultIncluded).toBe(false);
+      expect(created.excludedPaths).toContain(".agent-flow");
+      expect(created.excludedPaths).toContain("vault");
+      expect(created.excludedPaths).toContain("bots/chief/browser-profile");
       expect(created.manifest.files.map((f) => f.relativePath)).toEqual([
         BOT_RUNTIME_STATE_FILENAME,
         "bots/chief/workspace/v1..2.md",
+        "deliverables/network/diagram.png",
         DESK_SQLITE_FILENAME,
+        "workspaces/x/trade-journal/log.md",
       ]);
+
+      const targetBadEpoch = makeTempDir("afdesk-enc-bad-epoch-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bundlePath,
+          targetDir: targetBadEpoch,
+          passphrase: "correct-horse-battery-staple",
+          livePolicyEpochs: { chief: Number.NaN },
+        }),
+      ).rejects.toThrow(/Invalid livePolicyEpochs/);
+      expect(readdirSync(targetBadEpoch)).toEqual([]);
 
       const restoreOkDir = makeTempDir("afdesk-enc-restore-ok-");
       const restored = await restoreEncryptedBackup({
@@ -971,13 +1211,16 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         passphrase: "correct-horse-battery-staple",
         livePolicyEpochs: { chief: 12 },
       });
-      expect(restored.restoredFileCount).toBe(3);
+      expect(restored.restoredFileCount).toBe(5);
       expect(restored.sqliteSanitization).toMatchObject({
         sanitizedDeskDb: true,
-        bumpedBotEpochs: { chief: 13 },
-        voidedApprovals: 3,
+        bumpedBotEpochs: { chief: 13, constructor: 3 },
+        voidedApprovals: 5,
         voidedTickets: 1,
         uncertainVaultUses: 2,
+        pausedRoutines: 1,
+        estoppedRuns: 1,
+        uncertainRunSteps: 1,
       });
       expect(existsSync(join(restoreOkDir, "vault", "secret.bin"))).toBe(false);
       expect(existsSync(join(restoreOkDir, ".agent-flow"))).toBe(false);
@@ -985,13 +1228,22 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         false,
       );
       expect(existsSync(join(restoreOkDir, "desk.db-wal"))).toBe(false);
+      expect(
+        readFileSync(join(restoreOkDir, "deliverables", "network", "diagram.png"), "utf8"),
+      ).toBe("PNG_OK");
+      expect(
+        readFileSync(join(restoreOkDir, "workspaces", "x", "trade-journal", "log.md"), "utf8"),
+      ).toBe("JOURNAL_OK");
 
       const restoredDb = new DatabaseSync(join(restoreOkDir, DESK_SQLITE_FILENAME));
       try {
-        const botRow = restoredDb
-          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
-          .get("chief") as { policy_epoch: number };
-        expect(botRow.policy_epoch).toBe(13);
+        const botRows = restoredDb
+          .prepare("SELECT bot_id, policy_epoch FROM bots ORDER BY bot_id")
+          .all() as Array<{ bot_id: string; policy_epoch: number }>;
+        expect(botRows).toEqual([
+          { bot_id: "chief", policy_epoch: 13 },
+          { bot_id: "constructor", policy_epoch: 3 },
+        ]);
 
         const approvalStatuses = restoredDb
           .prepare("SELECT approval_id, status FROM bot_approvals ORDER BY approval_id")
@@ -1002,6 +1254,34 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
           { approval_id: "ba-pending", status: "void" },
         ]);
 
+        const roomApproval = restoredDb
+          .prepare("SELECT approval_id, status FROM p4_room_approvals")
+          .all() as Array<{ approval_id: string; status: string }>;
+        expect(roomApproval).toEqual([{ approval_id: "ra-approved", status: "void" }]);
+
+        const delegApprovals = restoredDb
+          .prepare("SELECT approval_id, consumed_at FROM af_delegation_approvals")
+          .all() as Array<{ approval_id: string; consumed_at: number | null }>;
+        expect(delegApprovals).toEqual([{ approval_id: "da-used", consumed_at: 1500 }]);
+
+        const triggerRoutine = restoredDb
+          .prepare("SELECT routine_id, state FROM trigger_routine_state")
+          .all() as Array<{ routine_id: string; state: string }>;
+        expect(triggerRoutine).toEqual([{ routine_id: "rt-1", state: "paused" }]);
+
+        const runs = restoredDb
+          .prepare("SELECT run_id, state FROM bot_runs ORDER BY run_id")
+          .all() as Array<{ run_id: string; state: string }>;
+        expect(runs).toEqual([
+          { run_id: "run-active", state: "ESTOPPED" },
+          { run_id: "run-done", state: "DONE" },
+        ]);
+
+        const steps = restoredDb
+          .prepare("SELECT step_id, state FROM bot_run_steps")
+          .all() as Array<{ step_id: string; state: string }>;
+        expect(steps).toEqual([{ step_id: "step-exec", state: "uncertain" }]);
+
         const vaultUseStatuses = restoredDb
           .prepare("SELECT use_id, status FROM vault_uses ORDER BY use_id")
           .all() as Array<{ use_id: string; status: string }>;
@@ -1010,11 +1290,6 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
           { use_id: "vu-2", status: "uncertain" },
           { use_id: "vu-3", status: "committed" },
         ]);
-
-        const routineRow = restoredDb
-          .prepare("SELECT status, enabled FROM bot_routines WHERE routine_id = ?")
-          .get("rt-1") as { status: string; enabled: number };
-        expect(routineRow).toEqual({ status: "paused", enabled: 0 });
 
         const flagRow = restoredDb
           .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
@@ -1061,7 +1336,7 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         passphrase: "wrong-passphrase-value",
         keychainKey,
       });
-      expect(restoredViaFallback.restoredFileCount).toBe(3);
+      expect(restoredViaFallback.restoredFileCount).toBe(5);
 
       const foreignFileDir = makeTempDir("afdesk-enc-foreign-");
       writeFileSync(join(foreignFileDir, "precious.txt"), "DO_NOT_DELETE", "utf8");
@@ -1300,6 +1575,66 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         }),
       ).rejects.toThrow(/not a valid SQLite database/);
       expect(readdirSync(targetCorruptDb)).toEqual([]);
+
+      const malformedSchemaDir = makeTempDir("afdesk-enc-malformed-schema-");
+      const malformedSchemaDbPath = join(malformedSchemaDir, "bad.db");
+      const badSchemaDb = new DatabaseSync(malformedSchemaDbPath);
+      badSchemaDb.exec("CREATE TABLE bots (bot_id TEXT PRIMARY KEY);");
+      badSchemaDb.close();
+      const malformedSchemaPayload = readFileSync(malformedSchemaDbPath);
+      const malformedSchemaBundle = join(outDir, "malformed-schema.afbk");
+      await buildCraftedEncryptedBundle(
+        malformedSchemaBundle,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: DESK_SQLITE_FILENAME,
+              sizeBytes: malformedSchemaPayload.length,
+              sha256: createHash("sha256").update(malformedSchemaPayload).digest("hex"),
+            },
+          ],
+        },
+        [malformedSchemaPayload],
+      );
+      const targetMalformedSchema = makeTempDir("afdesk-enc-fail-schema-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: malformedSchemaBundle,
+          targetDir: targetMalformedSchema,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow(/missing required column policy_epoch/);
+      expect(readdirSync(targetMalformedSchema)).toEqual([]);
+
+      const corruptPagesPayload = Buffer.from(malformedSchemaPayload);
+      corruptPagesPayload.fill(0xff, 100, Math.min(corruptPagesPayload.length, 4096));
+      const corruptPagesBundle = join(outDir, "corrupt-pages.afbk");
+      await buildCraftedEncryptedBundle(
+        corruptPagesBundle,
+        "passphrase-1234",
+        {
+          schema: 1,
+          files: [
+            {
+              relativePath: DESK_SQLITE_FILENAME,
+              sizeBytes: corruptPagesPayload.length,
+              sha256: createHash("sha256").update(corruptPagesPayload).digest("hex"),
+            },
+          ],
+        },
+        [corruptPagesPayload],
+      );
+      const targetCorruptPages = makeTempDir("afdesk-enc-fail-pages-");
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: corruptPagesBundle,
+          targetDir: targetCorruptPages,
+          passphrase: "passphrase-1234",
+        }),
+      ).rejects.toThrow();
+      expect(readdirSync(targetCorruptPages)).toEqual([]);
 
       const cookieBundlePath = join(outDir, "disallowed-cookie.afbk");
       await buildCraftedEncryptedBundle(

@@ -20,6 +20,7 @@ import {
   rm,
   unlink,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -73,15 +74,19 @@ const FORBIDDEN_BACKUP_SEGMENTS = new Set([
   "session_storage",
   "indexeddb",
   "service worker",
-  "cache",
   "code cache",
   "gpucache",
-  "partitions",
   "chromium",
   "browser-profile",
   "browser-profiles",
-  "network",
 ]);
+
+const SQLITE_SIDECAR_RE = /\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal)$/i;
+
+function isForbiddenBackupSegment(seg: string): boolean {
+  const lower = seg.toLowerCase();
+  return FORBIDDEN_BACKUP_SEGMENTS.has(lower) || SQLITE_SIDECAR_RE.test(lower);
+}
 
 const WrappedKeySlotSchema = z
   .object({
@@ -313,13 +318,7 @@ export function isAllowedBackupPath(relativePath: string, includeVault: boolean)
   if (!isSafeEncryptedBackupRelPath(relativePath)) return false;
   const segments = relativePath.split("/");
   for (const seg of segments) {
-    const lower = seg.toLowerCase();
-    if (
-      FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
-      lower.endsWith("-wal") ||
-      lower.endsWith("-shm") ||
-      lower.endsWith("-journal")
-    ) {
+    if (isForbiddenBackupSegment(seg)) {
       return false;
     }
   }
@@ -336,13 +335,7 @@ function isAllowedBackupDirectoryPrefix(relativeDir: string, includeVault: boole
   if (!isSafeEncryptedBackupRelPath(relativeDir)) return false;
   const segments = relativeDir.split("/");
   for (const seg of segments) {
-    const lower = seg.toLowerCase();
-    if (
-      FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
-      lower.endsWith("-wal") ||
-      lower.endsWith("-shm") ||
-      lower.endsWith("-journal")
-    ) {
+    if (isForbiddenBackupSegment(seg)) {
       return false;
     }
   }
@@ -461,9 +454,10 @@ async function indexSourceFilesStreaming(
   rootDir: string,
   includeVault: boolean,
   snapshotDir: string,
-): Promise<IndexedSourceFile[]> {
+): Promise<{ files: IndexedSourceFile[]; excludedPaths: string[] }> {
   const realRoot = await realpath(rootDir);
   const collected: IndexedSourceFile[] = [];
+  const excludedPaths: string[] = [];
   let totalPlaintext = 0;
   let snapCounter = 0;
 
@@ -471,17 +465,16 @@ async function indexSourceFilesStreaming(
     const entries = await readdir(absDir);
     entries.sort(compareAscii);
     for (const name of entries) {
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
       const lower = name.toLowerCase();
-      if (
-        FORBIDDEN_BACKUP_SEGMENTS.has(lower) ||
-        lower.endsWith("-wal") ||
-        lower.endsWith("-shm") ||
-        lower.endsWith("-journal")
-      ) {
+      if (isForbiddenBackupSegment(name)) {
+        excludedPaths.push(rel);
         continue;
       }
-      if (!includeVault && relPrefix === "" && lower === "vault") continue;
-      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (!includeVault && relPrefix === "" && lower === "vault") {
+        excludedPaths.push(rel);
+        continue;
+      }
       if (!isSafeEncryptedBackupRelPath(rel)) {
         throw new Error(`Unsafe relative path in backup source: ${rel}`);
       }
@@ -494,13 +487,20 @@ async function indexSourceFilesStreaming(
         ) {
           throw new Error(`Refusing to follow symbolic link during backup: ${rel}`);
         }
+        excludedPaths.push(rel);
         continue;
       }
       if (st.isDirectory()) {
-        if (!isAllowedBackupDirectoryPrefix(rel, includeVault)) continue;
+        if (!isAllowedBackupDirectoryPrefix(rel, includeVault)) {
+          excludedPaths.push(rel);
+          continue;
+        }
         await walk(rel, abs);
       } else if (st.isFile()) {
-        if (!isAllowedBackupPath(rel, includeVault)) continue;
+        if (!isAllowedBackupPath(rel, includeVault)) {
+          excludedPaths.push(rel);
+          continue;
+        }
         if (collected.length >= MAX_ENCRYPTED_BACKUP_FILES) {
           throw new Error(`Backup source exceeds ${MAX_ENCRYPTED_BACKUP_FILES} files`);
         }
@@ -532,11 +532,12 @@ async function indexSourceFilesStreaming(
 
   await walk("", realRoot);
   collected.sort((a, b) => compareAscii(a.relativePath, b.relativePath));
+  excludedPaths.sort(compareAscii);
   validateManifestPathsStrict(
     collected.map((c) => c.relativePath),
     includeVault,
   );
-  return collected;
+  return { files: collected, excludedPaths };
 }
 
 async function readExact(fh: FileHandle, length: number, offset: number): Promise<Buffer> {
@@ -791,6 +792,7 @@ export interface CreateEncryptedBackupResult {
   header: EncryptedBackupHeader;
   manifest: InnerBackupManifest;
   bundleBytes: number;
+  excludedPaths: readonly string[];
 }
 
 export async function createEncryptedBackup(
@@ -823,12 +825,16 @@ export async function createEncryptedBackup(
 
   const outDir = dirname(resolvedOut);
   await mkdir(outDir, { recursive: true, mode: 0o700 });
-  const snapshotDir = await mkdtemp(join(outDir, ".af-backup-snap-"));
+  const snapshotDir = await mkdtemp(join(tmpdir(), "af-backup-snap-"));
   await chmod(snapshotDir, 0o700).catch(() => undefined);
 
   try {
     const includeVault = options.includeVault === true;
-    const files = await indexSourceFilesStreaming(options.sourceDir, includeVault, snapshotDir);
+    const { files, excludedPaths } = await indexSourceFilesStreaming(
+      options.sourceDir,
+      includeVault,
+      snapshotDir,
+    );
     const manifest: InnerBackupManifest = InnerBackupManifestSchema.parse({
       schema: 1,
       files: files.map((f) => ({
@@ -935,10 +941,25 @@ export async function createEncryptedBackup(
     await fh.close();
     await chmod(tmpPath, 0o600).catch(() => undefined);
     await rename(tmpPath, resolvedOut);
-    return { header, manifest, bundleBytes: totalWritten };
+    return { header, manifest, bundleBytes: totalWritten, excludedPaths };
   } finally {
     await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+function normalizeLivePolicyEpochs(
+  raw: Readonly<Record<string, number>> | undefined,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!raw) return map;
+  for (const [botId, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(raw, botId)) continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`Invalid livePolicyEpochs value for ${botId}`);
+    }
+    map.set(botId, value);
+  }
+  return map;
 }
 
 export function applyPostRestoreSafetyState(
@@ -946,9 +967,10 @@ export function applyPostRestoreSafetyState(
   livePolicyEpochs: Readonly<Record<string, number>> = {},
 ): RestoreSafetySnapshot {
   const parsed = RestoreSafetySnapshotSchema.parse(snapshot);
+  const liveMap = normalizeLivePolicyEpochs(livePolicyEpochs);
   return {
     bots: parsed.bots.map((bot) => {
-      const liveEpoch = livePolicyEpochs[bot.botId] ?? 0;
+      const liveEpoch = liveMap.get(bot.botId) ?? 0;
       return {
         ...bot,
         policyEpoch: Math.max(bot.policyEpoch, liveEpoch) + 1,
@@ -1000,6 +1022,8 @@ export interface SqliteRestoreSanitizationReport {
   voidedTickets: number;
   uncertainVaultUses: number;
   pausedRoutines: number;
+  estoppedRuns: number;
+  uncertainRunSteps: number;
 }
 
 function listSqliteTables(db: DatabaseSync): Set<string> {
@@ -1014,6 +1038,22 @@ function listSqliteColumns(db: DatabaseSync, tableName: string): Set<string> {
   return new Set(rows.map((row) => row.name));
 }
 
+function requireSqliteColumns(
+  db: DatabaseSync,
+  tableName: string,
+  requiredCols: readonly string[],
+): Set<string> {
+  const cols = listSqliteColumns(db, tableName);
+  for (const col of requiredCols) {
+    if (!cols.has(col)) {
+      throw new Error(
+        `Post-restore sanitization failed closed: table ${tableName} missing required column ${col}`,
+      );
+    }
+  }
+  return cols;
+}
+
 function assertQuickCheckOk(db: DatabaseSync): void {
   const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
   if (rows.length !== 1 || Object.values(rows[0] ?? {})[0] !== "ok") {
@@ -1025,18 +1065,20 @@ async function sanitizeAndVerifyRestoredDeskDb(
   stagedDeskDbPath: string,
   livePolicyEpochs: Readonly<Record<string, number>>,
 ): Promise<SqliteRestoreSanitizationReport> {
+  const liveMap = normalizeLivePolicyEpochs(livePolicyEpochs);
   const isSqlite = await isSqliteDatabaseFile(stagedDeskDbPath);
   if (!isSqlite) {
     throw new Error("Restored desk.db is not a valid SQLite database");
   }
 
-  const expectedMinBotEpochs = new Map<string, number>();
-  const expectedMinTicketBotEpochs = new Map<string, number>();
+  const unifiedNextEpochs = new Map<string, number>();
   const bumpedBotEpochs: Record<string, number> = {};
   let voidedApprovals = 0;
   let voidedTickets = 0;
   let uncertainVaultUses = 0;
   let pausedRoutines = 0;
+  let estoppedRuns = 0;
+  let uncertainRunSteps = 0;
 
   const db = new DatabaseSync(stagedDeskDbPath);
   try {
@@ -1048,41 +1090,68 @@ async function sanitizeAndVerifyRestoredDeskDb(
     const tables = listSqliteTables(db);
     db.exec("BEGIN IMMEDIATE");
     try {
+      const botIdsInBots = new Set<string>();
+      const botIdsInTicketEpochs = new Set<string>();
+      const observedEpochs = new Map<string, number>();
+
       if (tables.has("bots")) {
-        const botCols = listSqliteColumns(db, "bots");
-        if (botCols.has("bot_id") && botCols.has("policy_epoch")) {
-          const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
-            bot_id: string;
-            policy_epoch: number;
-          }>;
-          const updateBot = db.prepare("UPDATE bots SET policy_epoch = ? WHERE bot_id = ?");
-          for (const row of rows) {
-            const liveEpoch = livePolicyEpochs[row.bot_id] ?? 0;
-            const nextEpoch = Math.max(Number(row.policy_epoch), liveEpoch) + 1;
-            updateBot.run(nextEpoch, row.bot_id);
-            expectedMinBotEpochs.set(row.bot_id, nextEpoch);
-            bumpedBotEpochs[row.bot_id] = Math.max(bumpedBotEpochs[row.bot_id] ?? 0, nextEpoch);
+        requireSqliteColumns(db, "bots", ["bot_id", "policy_epoch"]);
+        const rows = db.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
+          bot_id: string;
+          policy_epoch: number;
+        }>;
+        for (const row of rows) {
+          const epoch = Number(row.policy_epoch);
+          if (!Number.isSafeInteger(epoch) || epoch < 0) {
+            throw new Error(`Invalid bots.policy_epoch for ${row.bot_id}`);
           }
+          botIdsInBots.add(row.bot_id);
+          observedEpochs.set(row.bot_id, Math.max(observedEpochs.get(row.bot_id) ?? 0, epoch));
         }
       }
 
       if (tables.has("action_ticket_bot_epochs")) {
+        requireSqliteColumns(db, "action_ticket_bot_epochs", ["bot_id", "policy_epoch"]);
         const rows = db
           .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
           .all() as Array<{ bot_id: string; policy_epoch: number }>;
+        for (const row of rows) {
+          const epoch = Number(row.policy_epoch);
+          if (!Number.isSafeInteger(epoch) || epoch < 0) {
+            throw new Error(`Invalid action_ticket_bot_epochs.policy_epoch for ${row.bot_id}`);
+          }
+          botIdsInTicketEpochs.add(row.bot_id);
+          observedEpochs.set(row.bot_id, Math.max(observedEpochs.get(row.bot_id) ?? 0, epoch));
+        }
+      }
+
+      for (const [botId, maxBackupEpoch] of observedEpochs.entries()) {
+        const liveEpoch = liveMap.get(botId) ?? 0;
+        const nextEpoch = Math.max(maxBackupEpoch, liveEpoch) + 1;
+        unifiedNextEpochs.set(botId, nextEpoch);
+        bumpedBotEpochs[botId] = nextEpoch;
+      }
+
+      if (tables.has("bots") && botIdsInBots.size > 0) {
+        const updateBot = db.prepare("UPDATE bots SET policy_epoch = ? WHERE bot_id = ?");
+        for (const botId of botIdsInBots) {
+          const nextEpoch = unifiedNextEpochs.get(botId);
+          if (nextEpoch !== undefined) updateBot.run(nextEpoch, botId);
+        }
+      }
+
+      if (tables.has("action_ticket_bot_epochs") && botIdsInTicketEpochs.size > 0) {
         const updateEpoch = db.prepare(
           "UPDATE action_ticket_bot_epochs SET policy_epoch = ? WHERE bot_id = ?",
         );
-        for (const row of rows) {
-          const liveEpoch = livePolicyEpochs[row.bot_id] ?? 0;
-          const nextEpoch = Math.max(Number(row.policy_epoch), liveEpoch) + 1;
-          updateEpoch.run(nextEpoch, row.bot_id);
-          expectedMinTicketBotEpochs.set(row.bot_id, nextEpoch);
-          bumpedBotEpochs[row.bot_id] = Math.max(bumpedBotEpochs[row.bot_id] ?? 0, nextEpoch);
+        for (const botId of botIdsInTicketEpochs) {
+          const nextEpoch = unifiedNextEpochs.get(botId);
+          if (nextEpoch !== undefined) updateEpoch.run(nextEpoch, botId);
         }
       }
 
       if (tables.has("bot_approvals")) {
+        requireSqliteColumns(db, "bot_approvals", ["status"]);
         const res = db
           .prepare(
             "UPDATE bot_approvals SET status = 'void' WHERE status IN ('pending', 'approved')",
@@ -1091,7 +1160,24 @@ async function sanitizeAndVerifyRestoredDeskDb(
         voidedApprovals += Number(res.changes);
       }
 
+      if (tables.has("p4_room_approvals")) {
+        requireSqliteColumns(db, "p4_room_approvals", ["status"]);
+        const res = db
+          .prepare("UPDATE p4_room_approvals SET status = 'void' WHERE status = 'approved'")
+          .run();
+        voidedApprovals += Number(res.changes);
+      }
+
+      if (tables.has("af_delegation_approvals")) {
+        requireSqliteColumns(db, "af_delegation_approvals", ["consumed_at"]);
+        const res = db
+          .prepare("DELETE FROM af_delegation_approvals WHERE consumed_at IS NULL")
+          .run();
+        voidedApprovals += Number(res.changes);
+      }
+
       if (tables.has("action_ticket_approvals")) {
+        requireSqliteColumns(db, "action_ticket_approvals", ["status"]);
         const res = db
           .prepare("UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'")
           .run();
@@ -1099,14 +1185,36 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
 
       if (tables.has("action_tickets")) {
+        requireSqliteColumns(db, "action_tickets", ["status"]);
         const res = db
           .prepare("UPDATE action_tickets SET status = 'void' WHERE status = 'pending'")
           .run();
         voidedTickets += Number(res.changes);
       }
 
+      if (tables.has("bot_runs")) {
+        requireSqliteColumns(db, "bot_runs", ["state"]);
+        const res = db
+          .prepare(
+            `UPDATE bot_runs
+             SET state = 'ESTOPPED'
+             WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')`,
+          )
+          .run();
+        estoppedRuns += Number(res.changes);
+      }
+
+      if (tables.has("bot_run_steps")) {
+        requireSqliteColumns(db, "bot_run_steps", ["state"]);
+        const res = db
+          .prepare("UPDATE bot_run_steps SET state = 'uncertain' WHERE state = 'executing'")
+          .run();
+        uncertainRunSteps += Number(res.changes);
+      }
+
       for (const useTable of ["vault_uses", "credential_uses"] as const) {
         if (tables.has(useTable)) {
+          requireSqliteColumns(db, useTable, ["status"]);
           const res = db
             .prepare(
               `UPDATE "${useTable}" SET status = 'uncertain' WHERE status IN ('pending', 'claimed')`,
@@ -1116,12 +1224,31 @@ async function sanitizeAndVerifyRestoredDeskDb(
         }
       }
 
+      if (tables.has("trigger_routine_state")) {
+        requireSqliteColumns(db, "trigger_routine_state", ["state"]);
+        const res = db
+          .prepare("UPDATE trigger_routine_state SET state = 'paused' WHERE state != 'paused'")
+          .run();
+        pausedRoutines += Number(res.changes);
+      }
+
       for (const routineTable of ["bot_routines", "routines", "automations"] as const) {
         if (!tables.has(routineTable)) continue;
         const cols = listSqliteColumns(db, routineTable);
+        if (!cols.has("status") && !cols.has("enabled") && !cols.has("state")) {
+          throw new Error(
+            `Post-restore sanitization failed closed: table ${routineTable} lacks status/enabled/state column`,
+          );
+        }
         if (cols.has("status")) {
           const res = db
             .prepare(`UPDATE "${routineTable}" SET status = 'paused' WHERE status != 'paused'`)
+            .run();
+          pausedRoutines += Number(res.changes);
+        }
+        if (cols.has("state")) {
+          const res = db
+            .prepare(`UPDATE "${routineTable}" SET state = 'paused' WHERE state != 'paused'`)
             .run();
           pausedRoutines += Number(res.changes);
         }
@@ -1134,13 +1261,19 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
 
       if (tables.has("desk_flags")) {
-        const flagCols = listSqliteColumns(db, "desk_flags");
-        if (flagCols.has("key") && flagCols.has("value") && flagCols.has("updated_at")) {
+        const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
+        if (flagCols.has("updated_at")) {
           db.prepare(
             `INSERT INTO desk_flags (key, value, updated_at)
              VALUES ('post_restore_sanitized', '1', ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
           ).run(Date.now());
+        } else {
+          db.prepare(
+            `INSERT INTO desk_flags (key, value)
+             VALUES ('post_restore_sanitized', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          ).run();
         }
       }
 
@@ -1167,30 +1300,30 @@ async function sanitizeAndVerifyRestoredDeskDb(
     assertQuickCheckOk(verifyDb);
     const tables = listSqliteTables(verifyDb);
 
-    if (tables.has("bots") && expectedMinBotEpochs.size > 0) {
+    if (tables.has("bots") && unifiedNextEpochs.size > 0) {
       const rows = verifyDb.prepare("SELECT bot_id, policy_epoch FROM bots").all() as Array<{
         bot_id: string;
         policy_epoch: number;
       }>;
       for (const row of rows) {
-        const minExpected = expectedMinBotEpochs.get(row.bot_id);
-        if (minExpected !== undefined && Number(row.policy_epoch) < minExpected) {
+        const expected = unifiedNextEpochs.get(row.bot_id);
+        if (expected !== undefined && Number(row.policy_epoch) !== expected) {
           throw new Error(
-            `Post-restore verification failed: bots.policy_epoch not bumped for ${row.bot_id}`,
+            `Post-restore verification failed: bots.policy_epoch mismatch for ${row.bot_id}`,
           );
         }
       }
     }
 
-    if (tables.has("action_ticket_bot_epochs") && expectedMinTicketBotEpochs.size > 0) {
+    if (tables.has("action_ticket_bot_epochs") && unifiedNextEpochs.size > 0) {
       const rows = verifyDb
         .prepare("SELECT bot_id, policy_epoch FROM action_ticket_bot_epochs")
         .all() as Array<{ bot_id: string; policy_epoch: number }>;
       for (const row of rows) {
-        const minExpected = expectedMinTicketBotEpochs.get(row.bot_id);
-        if (minExpected !== undefined && Number(row.policy_epoch) < minExpected) {
+        const expected = unifiedNextEpochs.get(row.bot_id);
+        if (expected !== undefined && Number(row.policy_epoch) !== expected) {
           throw new Error(
-            `Post-restore verification failed: action_ticket_bot_epochs not bumped for ${row.bot_id}`,
+            `Post-restore verification failed: action_ticket_bot_epochs mismatch for ${row.bot_id}`,
           );
         }
       }
@@ -1206,6 +1339,30 @@ async function sanitizeAndVerifyRestoredDeskDb(
       ).cnt;
       if (openCount !== 0) {
         throw new Error("Post-restore verification failed: open bot_approvals remain");
+      }
+    }
+
+    if (tables.has("p4_room_approvals")) {
+      const openCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM p4_room_approvals WHERE status = 'approved'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error("Post-restore verification failed: open p4_room_approvals remain");
+      }
+    }
+
+    if (tables.has("af_delegation_approvals")) {
+      const openCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM af_delegation_approvals WHERE consumed_at IS NULL")
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error(
+          "Post-restore verification failed: unconsumed af_delegation_approvals remain",
+        );
       }
     }
 
@@ -1231,6 +1388,31 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
     }
 
+    if (tables.has("bot_runs")) {
+      const activeCount = (
+        verifyDb
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM bot_runs
+             WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')`,
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeCount !== 0) {
+        throw new Error("Post-restore verification failed: non-terminal bot_runs remain");
+      }
+    }
+
+    if (tables.has("bot_run_steps")) {
+      const execCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM bot_run_steps WHERE state = 'executing'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (execCount !== 0) {
+        throw new Error("Post-restore verification failed: executing bot_run_steps remain");
+      }
+    }
+
     for (const useTable of ["vault_uses", "credential_uses"] as const) {
       if (tables.has(useTable)) {
         const openCount = (
@@ -1246,6 +1428,17 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
     }
 
+    if (tables.has("trigger_routine_state")) {
+      const activeCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM trigger_routine_state WHERE state != 'paused'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeCount !== 0) {
+        throw new Error("Post-restore verification failed: unpaused trigger_routine_state remain");
+      }
+    }
+
     for (const routineTable of ["bot_routines", "routines", "automations"] as const) {
       if (!tables.has(routineTable)) continue;
       const cols = listSqliteColumns(verifyDb, routineTable);
@@ -1258,6 +1451,18 @@ async function sanitizeAndVerifyRestoredDeskDb(
         if (activeCount !== 0) {
           throw new Error(
             `Post-restore verification failed: unpaused rows remain in ${routineTable}`,
+          );
+        }
+      }
+      if (cols.has("state")) {
+        const activeCount = (
+          verifyDb
+            .prepare(`SELECT COUNT(*) AS cnt FROM "${routineTable}" WHERE state != 'paused'`)
+            .get() as { cnt: number }
+        ).cnt;
+        if (activeCount !== 0) {
+          throw new Error(
+            `Post-restore verification failed: unpaused state rows remain in ${routineTable}`,
           );
         }
       }
@@ -1285,6 +1490,8 @@ async function sanitizeAndVerifyRestoredDeskDb(
     voidedTickets,
     uncertainVaultUses,
     pausedRoutines,
+    estoppedRuns,
+    uncertainRunSteps,
   };
 }
 

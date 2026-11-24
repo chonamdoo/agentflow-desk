@@ -47,7 +47,6 @@ export const ACTION_TICKET_SCHEMA_STATEMENTS: readonly string[] = [
 ];
 
 export function initActionTicketSchema(db: DatabaseSync): void {
-  db.exec("PRAGMA busy_timeout = 5000;");
   for (const stmt of ACTION_TICKET_SCHEMA_STATEMENTS) {
     db.exec(stmt);
   }
@@ -368,7 +367,28 @@ function addBoundedSet(set: Set<string>, value: string, maxSize: number): void {
   }
 }
 
+let savepointSeq = 0;
+
 function runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
+  const isNested = (db as DatabaseSync & { isTransaction?: boolean }).isTransaction === true;
+  if (isNested) {
+    savepointSeq += 1;
+    const sp = `af_tkt_sp_${savepointSeq}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (error) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        undefined;
+      }
+      throw error;
+    }
+  }
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();
@@ -381,6 +401,42 @@ function runImmediateTx<T>(db: DatabaseSync, fn: () => T): T {
       undefined;
     }
     throw error;
+  }
+}
+
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName) as { present: number } | undefined;
+  return Boolean(row);
+}
+
+function readUnifiedBotEpoch(db: DatabaseSync, botId: string): number {
+  let epoch = 1;
+  const ticketRow = db
+    .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
+    .get(botId) as { policy_epoch: number } | undefined;
+  if (ticketRow) epoch = Math.max(epoch, Number(ticketRow.policy_epoch));
+  if (hasTable(db, "bots")) {
+    const botRow = db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
+      | { policy_epoch: number }
+      | undefined;
+    if (botRow) epoch = Math.max(epoch, Number(botRow.policy_epoch));
+  }
+  return epoch;
+}
+
+function syncUnifiedBotEpoch(db: DatabaseSync, botId: string, nextEpoch: number): void {
+  db.prepare(
+    `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
+     VALUES (?, ?)
+     ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = MAX(policy_epoch, excluded.policy_epoch)`,
+  ).run(botId, nextEpoch);
+  if (hasTable(db, "bots")) {
+    db.prepare("UPDATE bots SET policy_epoch = MAX(policy_epoch, ?) WHERE bot_id = ?").run(
+      nextEpoch,
+      botId,
+    );
   }
 }
 
@@ -464,10 +520,7 @@ export class ActionTicketStore {
 
   getBotPolicyEpoch(botId: string): number {
     if (this.db) {
-      const row = this.db
-        .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
-        .get(botId) as { policy_epoch: number } | undefined;
-      return row?.policy_epoch ?? 1;
+      return readUnifiedBotEpoch(this.db, botId);
     }
     return this.botEpochs.get(botId) ?? 1;
   }
@@ -507,7 +560,7 @@ export class ActionTicketStore {
             throw new Error(`Tracked bot epoch capacity (${this.maxTrackedBots}) reached`);
           }
         }
-        const currentEpoch = botRow?.policy_epoch ?? 1;
+        const currentEpoch = readUnifiedBotEpoch(db, record.botId);
         if (record.policyEpoch < currentEpoch) {
           throw new Error(
             `Approval policyEpoch ${record.policyEpoch} is behind bot current epoch ${currentEpoch}`,
@@ -545,15 +598,9 @@ export class ActionTicketStore {
              SET status = 'void'
              WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
           ).run(record.botId, record.policyEpoch);
-          db.prepare(
-            `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
-             VALUES (?, ?)
-             ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = excluded.policy_epoch`,
-          ).run(record.botId, record.policyEpoch);
-        } else if (!botRow) {
-          db.prepare(
-            "INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch) VALUES (?, ?)",
-          ).run(record.botId, currentEpoch);
+          syncUnifiedBotEpoch(db, record.botId, record.policyEpoch);
+        } else {
+          syncUnifiedBotEpoch(db, record.botId, currentEpoch);
         }
         db.prepare(
           `INSERT INTO action_ticket_approvals
@@ -664,16 +711,9 @@ export class ActionTicketStore {
     if (this.db) {
       const db = this.db;
       return runImmediateTx(db, () => {
-        const row = db
-          .prepare("SELECT policy_epoch FROM action_ticket_bot_epochs WHERE bot_id = ?")
-          .get(botId) as { policy_epoch: number } | undefined;
-        const current = row?.policy_epoch ?? 1;
+        const current = readUnifiedBotEpoch(db, botId);
         const next = Math.max(current + 1, newEpoch ?? current + 1);
-        db.prepare(
-          `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
-           VALUES (?, ?)
-           ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = excluded.policy_epoch`,
-        ).run(botId, next);
+        syncUnifiedBotEpoch(db, botId, next);
         const voidedApprovals = db
           .prepare(
             `UPDATE action_ticket_approvals
@@ -707,6 +747,9 @@ export class ActionTicketStore {
       const db = this.db;
       return runImmediateTx(db, () => {
         db.prepare("UPDATE action_ticket_bot_epochs SET policy_epoch = policy_epoch + 1").run();
+        if (hasTable(db, "bots")) {
+          db.prepare("UPDATE bots SET policy_epoch = policy_epoch + 1").run();
+        }
         const voidedApprovals = db
           .prepare("UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'")
           .run();
@@ -745,6 +788,18 @@ export class ActionTicketStore {
         if (approval.policyEpoch !== currentEpoch) {
           throw new Error(`Approval ${input.approvalId} policyEpoch is stale`);
         }
+        let ticketCount = (
+          db.prepare("SELECT COUNT(*) AS cnt FROM action_tickets").get() as { cnt: number }
+        ).cnt;
+        if (ticketCount >= MAX_ISSUED_TICKETS) {
+          db.prepare("DELETE FROM action_tickets WHERE exp <= ?").run(now);
+          ticketCount = (
+            db.prepare("SELECT COUNT(*) AS cnt FROM action_tickets").get() as { cnt: number }
+          ).cnt;
+          if (ticketCount >= MAX_ISSUED_TICKETS) {
+            throw new Error(`Issued ticket capacity (${MAX_ISSUED_TICKETS}) reached`);
+          }
+        }
         const ttl = ticketTtlSecondsForRisk(approval.riskClass);
         const unsigned: Omit<ActionTicket, "mac"> = {
           ticketId: `tkt_${randomBytes(12).toString("hex")}`,
@@ -780,12 +835,6 @@ export class ActionTicketStore {
           ticket.nonce,
           ticket.mac,
         );
-        const ticketCount = (
-          db.prepare("SELECT COUNT(*) AS cnt FROM action_tickets").get() as { cnt: number }
-        ).cnt;
-        if (ticketCount > MAX_ISSUED_TICKETS) {
-          db.prepare("DELETE FROM action_tickets WHERE exp <= ?").run(now);
-        }
         return { ...ticket };
       });
     }
@@ -901,13 +950,20 @@ export class ActionTicketStore {
             message: "Ticket policyEpoch is stale",
           };
         }
-        const existingTicket = db
-          .prepare("SELECT status FROM action_tickets WHERE ticket_id = ? OR nonce = ?")
-          .get(ticket.ticketId, ticket.nonce) as { status: string } | undefined;
-        if (existingTicket?.status === "consumed") {
+        const existingByTicketId = db
+          .prepare("SELECT status, nonce FROM action_tickets WHERE ticket_id = ?")
+          .get(ticket.ticketId) as { status: string; nonce: string } | undefined;
+        const existingByNonce = db
+          .prepare("SELECT ticket_id, status FROM action_tickets WHERE nonce = ?")
+          .get(ticket.nonce) as { ticket_id: string; status: string } | undefined;
+        if (
+          existingByTicketId?.status === "consumed" ||
+          existingByNonce?.status === "consumed" ||
+          (existingByNonce && existingByNonce.ticket_id !== ticket.ticketId)
+        ) {
           return { ok: false, code: "ticket_already_used", message: "Ticket already consumed" };
         }
-        if (existingTicket?.status === "void") {
+        if (existingByTicketId?.status === "void" || existingByNonce?.status === "void") {
           return {
             ok: false,
             code: "approval_not_pending",
@@ -935,7 +991,7 @@ export class ActionTicketStore {
             message: "Approval could not be consumed atomically",
           };
         }
-        if (existingTicket) {
+        if (existingByTicketId) {
           db.prepare(
             "UPDATE action_tickets SET status = 'consumed', consumed_at = ? WHERE ticket_id = ?",
           ).run(now, ticket.ticketId);
