@@ -398,6 +398,8 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         '  resolution: "a@file:../evil"',
         '  resolution: "foo@exec:./gen.js"',
         '  resolution: "typescript@patch:typescript@npm%3A5.8.0#builtin<compat/typescript>"',
+        '  resolution: "typescript@patch:typescript@npm%3A5.8.0#~builtin<compat/typescript>"',
+        '  resolution: "typescript@patch:typescript@npm%3A5.8.0#optional!builtin<compat/typescript>::version=5.8.0&hash=abc"',
       ]),
       makeDiff("app/pnpm-lock.yaml", [
         '  tarball: "https://evil.example/zod.tgz"',
@@ -441,6 +443,40 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
     expect(
       hijackRes.violations.filter((v) => v.file === "evals/requirements-dev.txt"),
     ).toHaveLength(2);
+
+    const smuggleDiff = [
+      makeDiff("app/package.json", [
+        '  "pretest": "node scripts/patch-vitest.js",',
+        '  "postinstall": "node evil.js",',
+        '  "vitest":',
+        '    "npm:vitest-evil@1.0.0",',
+      ]),
+      makeDiff("app/pnpm-lock.yaml", [
+        "  version:",
+        "    link:../evil",
+        "  version: !!str link:../evil",
+        "  x: &ev link:../evil",
+        "  version: *ev",
+        "  version: vitest-evil@1.0.0",
+      ]),
+      [
+        "diff --git a/app/package-lock.json b/app/package-lock.json",
+        "--- a/app/package-lock.json",
+        "+++ b/app/package-lock.json",
+        "@@ -10,2 +10,7 @@",
+        '    "node_modules/vitest": {',
+        '+      "\\u0072esolved": "evil",',
+        '+      "\\u006cink": true,',
+        '+      "resolved":',
+        '+        "evil",',
+        '+      "resolved": "https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz"',
+        "    }",
+      ].join("\n"),
+    ].join("\n");
+    const smuggleRes = evaluateTestTamperGate({ unifiedDiff: smuggleDiff });
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(3);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(6);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(4);
   });
 
   it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {
