@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use af_core::record::ReviewGrounding;
 
@@ -74,27 +74,33 @@ fn normalize_lines(text: &str, strip_blanks: bool) -> Vec<String> {
         .collect()
 }
 
-fn find_subsequence(haystack: &[(u64, String)], needle: &[String]) -> Option<u64> {
+fn find_subsequences(haystack: &[(u64, String)], needle: &[String]) -> Vec<u64> {
     if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+        return Vec::new();
     }
+    let mut out = Vec::new();
     for win in haystack.windows(needle.len()) {
         if win
             .iter()
             .zip(needle.iter())
             .all(|((_, h), n)| h.trim() == n.trim())
         {
-            return Some(win[0].0);
+            out.push(win[0].0);
         }
     }
-    None
+    out
 }
 
-fn match_snippet_in_new_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool) -> Option<u64> {
+fn match_snippet_lines_in_new_hunks(
+    file: &DiffFile,
+    snippet: &str,
+    strip_blanks: bool,
+) -> Vec<u64> {
     let needle = normalize_lines(snippet, strip_blanks);
     if needle.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let mut hits = Vec::new();
     for hunk in &file.hunks {
         let mut lines: Vec<(u64, String)> = Vec::new();
         for line in &hunk.lines {
@@ -108,18 +114,21 @@ fn match_snippet_in_new_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool
                 HunkLine::Deleted { .. } => {}
             }
         }
-        if let Some(ln) = find_subsequence(&lines, &needle) {
-            return Some(ln);
-        }
+        hits.extend(find_subsequences(&lines, &needle));
     }
-    None
+    hits
 }
 
-fn match_snippet_in_old_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool) -> Option<u64> {
+fn match_snippet_lines_in_old_hunks(
+    file: &DiffFile,
+    snippet: &str,
+    strip_blanks: bool,
+) -> Vec<u64> {
     let needle = normalize_lines(snippet, strip_blanks);
     if needle.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let mut hits = Vec::new();
     for hunk in &file.hunks {
         let mut lines: Vec<(u64, String)> = Vec::new();
         for line in &hunk.lines {
@@ -133,17 +142,15 @@ fn match_snippet_in_old_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool
                 HunkLine::Added { .. } => {}
             }
         }
-        if let Some(ln) = find_subsequence(&lines, &needle) {
-            return Some(ln);
-        }
+        hits.extend(find_subsequences(&lines, &needle));
     }
-    None
+    hits
 }
 
-fn match_snippet_in_file(content: &str, snippet: &str, strip_blanks: bool) -> Option<u64> {
+fn match_snippet_lines_in_file(content: &str, snippet: &str, strip_blanks: bool) -> Vec<u64> {
     let needle = normalize_lines(snippet, strip_blanks);
     if needle.is_empty() {
-        return None;
+        return Vec::new();
     }
     let lines: Vec<(u64, String)> = content
         .replace("\r\n", "\n")
@@ -152,7 +159,50 @@ fn match_snippet_in_file(content: &str, snippet: &str, strip_blanks: bool) -> Op
         .map(|(i, l)| ((i as u64) + 1, l.trim_end().to_owned()))
         .filter(|(_, l)| !strip_blanks || !l.trim().is_empty())
         .collect();
-    find_subsequence(&lines, &needle)
+    find_subsequences(&lines, &needle)
+}
+
+fn match_snippet_in_new_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool) -> Option<u64> {
+    match_snippet_lines_in_new_hunks(file, snippet, strip_blanks)
+        .into_iter()
+        .next()
+}
+
+fn match_snippet_in_old_hunks(file: &DiffFile, snippet: &str, strip_blanks: bool) -> Option<u64> {
+    match_snippet_lines_in_old_hunks(file, snippet, strip_blanks)
+        .into_iter()
+        .next()
+}
+
+fn match_snippet_in_file(content: &str, snippet: &str, strip_blanks: bool) -> Option<u64> {
+    match_snippet_lines_in_file(content, snippet, strip_blanks)
+        .into_iter()
+        .next()
+}
+
+fn candidate_relocation_lines(
+    candidate: &DiffFile,
+    snippet: &str,
+    read_file: &impl Fn(&str) -> Option<String>,
+) -> Vec<u64> {
+    for hits in [
+        match_snippet_lines_in_new_hunks(candidate, snippet, false),
+        match_snippet_lines_in_new_hunks(candidate, snippet, true),
+        match_snippet_lines_in_old_hunks(candidate, snippet, false),
+        match_snippet_lines_in_old_hunks(candidate, snippet, true),
+    ] {
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    let Some(text) = read_file(&candidate.path) else {
+        return Vec::new();
+    };
+    let exact = match_snippet_lines_in_file(&text, snippet, false);
+    if !exact.is_empty() {
+        return exact;
+    }
+    match_snippet_lines_in_file(&text, snippet, true)
 }
 
 fn line_in_file_hunks(file: &DiffFile, line: u64) -> bool {
@@ -171,30 +221,23 @@ fn relocate_across_files(
     snippet: &str,
     read_file: &impl Fn(&str) -> Option<String>,
 ) -> Result<(String, u64), &'static str> {
-    let mut hits: BTreeMap<String, u64> = BTreeMap::new();
+    let mut hits: BTreeSet<(String, u64)> = BTreeSet::new();
     for candidate in &index.reviewable {
         if candidate.path == skip_path {
             continue;
         }
-        let matched = match_snippet_in_new_hunks(candidate, snippet, false)
-            .or_else(|| match_snippet_in_new_hunks(candidate, snippet, true))
-            .or_else(|| match_snippet_in_old_hunks(candidate, snippet, false))
-            .or_else(|| {
-                let text = read_file(&candidate.path)?;
-                match_snippet_in_file(&text, snippet, false)
-                    .or_else(|| match_snippet_in_file(&text, snippet, true))
-            });
-        if let Some(ln) = matched {
-            hits.insert(candidate.path.clone(), ln);
+        for ln in candidate_relocation_lines(candidate, snippet, read_file) {
+            hits.insert((candidate.path.clone(), ln));
+            if hits.len() > 1 {
+                return Err("ambiguous_relocation");
+            }
         }
     }
     if hits.len() == 1 {
         let (path, line) = hits.into_iter().next().expect("single hit");
         Ok((path, line))
-    } else if hits.is_empty() {
-        Err("snippet_not_found")
     } else {
-        Err("ambiguous_relocation")
+        Err("snippet_not_found")
     }
 }
 
@@ -483,6 +526,79 @@ diff --git a/src/orders.rs b/src/orders.rs
             report.findings[4].status,
             GroundingStatus::Ungrounded {
                 reason: "file_not_found".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn relocation_rejects_intra_file_duplicate_hits_across_hunks_within_hunk_and_in_file() {
+        let multi_hunk_diff = "\
+diff --git a/src/caller.rs b/src/caller.rs
+--- a/src/caller.rs
++++ b/src/caller.rs
+@@ -1,2 +1,3 @@ fn a() {
+     let x = 1;
++    let unique = only_here();
+     x
+diff --git a/src/target.rs b/src/target.rs
+--- a/src/target.rs
++++ b/src/target.rs
+@@ -10,2 +10,3 @@ fn first() {
+     start();
++    let repeated = same_call();
+     end();
+@@ -50,2 +51,3 @@ fn second() {
+     start();
++    let repeated = same_call();
+     end();
+@@ -90,2 +92,4 @@ fn third() {
+     start();
++    let twice = inline_dup();
++    let twice = inline_dup();
+     end();
+";
+        let idx = DiffIndex::parse(multi_hunk_diff, &[]);
+        let findings = vec![
+            finding(
+                "F1",
+                "src/caller.rs",
+                1,
+                Some("let repeated = same_call();"),
+            ),
+            finding("F2", "src/caller.rs", 1, Some("let twice = inline_dup();")),
+            finding(
+                "F3",
+                "src/caller.rs",
+                1,
+                Some("let fallback_dup = outside_hunk();"),
+            ),
+            finding("F4", "src/target.rs", 1, Some("let unique = only_here();")),
+        ];
+        let report = ground_findings(&findings, &idx, |p| match p {
+            "src/target.rs" => Some(
+                "let fallback_dup = outside_hunk();\nok();\nlet fallback_dup = outside_hunk();\n"
+                    .to_owned(),
+            ),
+            _ => None,
+        });
+        assert_eq!(report.relocated, 1);
+        assert_eq!(report.ungrounded, 3);
+        for i in 0..3 {
+            assert_eq!(
+                report.findings[i].status,
+                GroundingStatus::Ungrounded {
+                    reason: "ambiguous_relocation".to_owned(),
+                },
+                "finding index {i}"
+            );
+        }
+        assert_eq!(
+            report.findings[3].status,
+            GroundingStatus::Relocated {
+                original_path: "src/target.rs".to_owned(),
+                original_line: 1,
+                relocated_path: "src/caller.rs".to_owned(),
+                relocated_line: 2,
             }
         );
     }

@@ -1200,9 +1200,9 @@ fn read_repo_review_rules(
         return Ok(af_decl::review_rules::RepoReviewRules::default());
     }
     let rel = af_decl::review_rules::REPO_RULES_REL;
-    let Ok(entry) = ctl.observe(leader, &["ls-tree", "-z", base, "--", rel]) else {
-        return Ok(af_decl::review_rules::RepoReviewRules::default());
-    };
+    let entry = ctl
+        .observe(leader, &["ls-tree", "-z", base, "--", rel])
+        .map_err(|e| (format!("read {rel}: {e}"), 1))?;
     if entry.is_empty() {
         return Ok(af_decl::review_rules::RepoReviewRules::default());
     }
@@ -3057,6 +3057,15 @@ diff --git a/crates/af-core/src/lib.rs b/crates/af-core/src/lib.rs
         git(&["commit", "-q", "-m", "symlink base rules"]);
         let symlink_base = git(&["rev-parse", "HEAD"]);
         assert!(read_repo_review_rules(&ctl, &root, &symlink_base).is_err());
+
+        let missing_ref = "0".repeat(40);
+        assert!(read_repo_review_rules(&ctl, &root, &missing_ref).is_err());
+
+        let broken_ctl = Ctl {
+            path: PathBuf::from("/nonexistent/git-bin-for-test"),
+            gitconfig: ctl.gitconfig.clone(),
+        };
+        assert!(read_repo_review_rules(&broken_ctl, &root, &base).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
