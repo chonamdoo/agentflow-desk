@@ -1,11 +1,16 @@
-use af_core::graph::{self, Graph};
-use af_core::ledger::Record;
-use af_core::next::State;
-use af_core::record::parse_payload;
-use af_core::{Blocked, Decision, WaitOn};
+#![cfg(test)]
+
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+
+use crate::graph::{self, Graph};
+use crate::ledger::Record;
+use crate::next::State;
+use crate::record::parse_payload;
+use crate::{Blocked, Decision, WaitOn};
 use serde_json::{Value, json};
 
-fn controller() -> af_core::record::Actor {
+fn controller() -> crate::record::Actor {
     serde_json::from_value(json!({"kind": "controller"})).unwrap()
 }
 

@@ -20,6 +20,8 @@ pub mod ledger;
 pub mod next;
 pub mod paths;
 pub mod policy;
+#[cfg(test)]
+mod probe_bundle_guards;
 pub mod record;
 pub mod recovery;
 pub mod render;
