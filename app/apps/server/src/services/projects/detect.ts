@@ -114,6 +114,18 @@ async function git(
   return result.code === absentCode ? null : undefined;
 }
 
+async function gitLine(
+  exec: Exec,
+  cwd: string,
+  args: string[],
+  absentCode = 128,
+): Promise<string | null | undefined> {
+  const result = await exec("git", ["-C", cwd, ...args], { timeoutMs: 10_000 });
+  if (result.timedOut || result.notFound) return undefined;
+  if (result.code === 0) return result.stdout.replace(/[\r\n]+$/, "") || null;
+  return result.code === absentCode ? null : undefined;
+}
+
 function githubCloneCoordinates(url: string): string | null {
   if (/[\r\n]/.test(url)) return null;
   const repo = parseGitHubRemote(url);
@@ -142,7 +154,7 @@ export async function matchesExistingGitHubClone(
     return false;
   }
   const [root, rawOrigin] = await Promise.all([
-    git(exec, folder, ["rev-parse", "--show-toplevel"]),
+    gitLine(exec, folder, ["rev-parse", "--show-toplevel"]),
     git(exec, folder, ["config", "--local", "--null", "--get-all", "remote.origin.url"]),
   ]);
   const originValues = rawOrigin?.split("\0");
@@ -195,7 +207,7 @@ async function inspectProject(
   exec: Exec,
   dir: string,
 ): Promise<{ detected: ProjectDetection; registeredGit?: RegisteredProjectGit }> {
-  const root = await git(exec, dir, ["rev-parse", "--show-toplevel"]);
+  const root = await gitLine(exec, dir, ["rev-parse", "--show-toplevel"]);
   const base = baseDetection(dir, root ?? null);
   if (!root) return { detected: base };
 
