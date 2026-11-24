@@ -327,6 +327,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     log("network access is on but no password is set: listening on 127.0.0.1 only");
   }
   await af.prepareHost();
+  await tailscale.recoverPendingCleanup();
   port = await listener.listen(opts.port, network.desiredHost());
   baseOrigins = new Set([...loopbackOrigins(port), ...(opts.allowedOrigins ?? [])]);
   const url = `http://127.0.0.1:${port}`;

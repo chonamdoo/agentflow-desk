@@ -159,6 +159,13 @@ function openPinnedRoot(rootPath: string, code: string): PinnedDir {
   }
 }
 
+function assertParentIntact(parent: PinnedDir, code: string): void {
+  const currentParentStat = lstatSync(parent.path);
+  if (currentParentStat.isSymbolicLink() || !sameInode(currentParentStat, parent.stat)) {
+    throw badRequest("Refusing to follow symbolic link", code);
+  }
+}
+
 function openContainedDirectory(parent: PinnedDir, childName: string, code: string): PinnedDir {
   const target = join(parent.path, childName);
   if (process.platform === "win32") {
@@ -179,16 +186,19 @@ function openContainedDirectory(parent: PinnedDir, childName: string, code: stri
     }
     return { fd: null, path: resolved, stat };
   }
+  assertParentIntact(parent, code);
   let fd: number;
   try {
     fd = openDirHandleNoFollow(target, code);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    assertParentIntact(parent, code);
     try {
       mkdirSync(target, { mode: 0o700 });
     } catch (mkdirErr) {
       if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
     }
+    assertParentIntact(parent, code);
     fd = openDirHandleNoFollow(target, code);
   }
   try {
@@ -196,13 +206,7 @@ function openContainedDirectory(parent: PinnedDir, childName: string, code: stri
     if (!stat.isDirectory()) {
       throw badRequest("Invalid target directory", code);
     }
-    try {
-      fchmodSync(fd, 0o700);
-    } catch {}
-    const currentParentStat = lstatSync(parent.path);
-    if (!sameInode(currentParentStat, parent.stat)) {
-      throw badRequest("Invalid target directory", code);
-    }
+    assertParentIntact(parent, code);
     const linkStat = lstatSync(target);
     if (
       linkStat.isSymbolicLink() ||
@@ -211,6 +215,9 @@ function openContainedDirectory(parent: PinnedDir, childName: string, code: stri
     ) {
       throw badRequest("Refusing to follow symbolic link", code);
     }
+    try {
+      fchmodSync(fd, 0o700);
+    } catch {}
     return { fd, path: target, stat };
   } catch (error) {
     closeSync(fd);
@@ -368,24 +375,34 @@ function assertDestinationSafe(fullPath: string): void {
   }
 }
 
-function assertChainIntact(homeDir: PinnedDir, wsDir: PinnedDir, subDir: PinnedDir): void {
+function isChainIntact(homeDir: PinnedDir, wsDir: PinnedDir, subDir: PinnedDir): boolean {
   if (process.platform === "win32") {
-    if (realpathSync(subDir.path) !== subDir.path) {
-      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+    try {
+      return realpathSync(subDir.path) === subDir.path;
+    } catch {
+      return false;
     }
-    return;
   }
-  const homeStat = lstatSync(homeDir.path);
-  const wsStat = lstatSync(wsDir.path);
-  const subStat = lstatSync(subDir.path);
-  if (
-    homeStat.isSymbolicLink() ||
-    wsStat.isSymbolicLink() ||
-    subStat.isSymbolicLink() ||
-    !sameInode(homeStat, homeDir.stat) ||
-    !sameInode(wsStat, wsDir.stat) ||
-    !sameInode(subStat, subDir.stat)
-  ) {
+  try {
+    const homeStat = lstatSync(homeDir.path);
+    const wsStat = lstatSync(wsDir.path);
+    const subStat = lstatSync(subDir.path);
+    return (
+      !homeStat.isSymbolicLink() &&
+      !wsStat.isSymbolicLink() &&
+      !subStat.isSymbolicLink() &&
+      sameInode(homeStat, homeDir.stat) &&
+      sameInode(wsStat, wsDir.stat) &&
+      sameInode(subStat, subDir.stat) &&
+      realpathSync(subDir.path) === subDir.path
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertChainIntact(homeDir: PinnedDir, wsDir: PinnedDir, subDir: PinnedDir): void {
+  if (!isChainIntact(homeDir, wsDir, subDir)) {
     throw badRequest("Refusing to write through symbolic link", "invalid_filename");
   }
 }
@@ -400,6 +417,7 @@ function writeContainedMarkdown(
   let wsDir: PinnedDir | null = null;
   let subDir: PinnedDir | null = null;
   let tempPath: string | null = null;
+  let tempStat: Stats | null = null;
   try {
     wsDir = openContainedDirectory(homeDir, "everyday-workspace", "invalid_filename");
     subDir = openContainedDirectory(wsDir, subdir, "invalid_filename");
@@ -407,6 +425,7 @@ function writeContainedMarkdown(
     if (!fullPath.startsWith(`${subDir.path}${sep}`)) {
       throw badRequest("Invalid filename", "invalid_filename");
     }
+    assertChainIntact(homeDir, wsDir, subDir);
     assertDestinationSafe(fullPath);
 
     const tempName = `.promote-${randomBytes(12).toString("hex")}.tmp`;
@@ -423,7 +442,6 @@ function writeContainedMarkdown(
       throw error;
     }
     tempPath = candidateTempPath;
-    let tempStat: Stats;
     try {
       tempStat = fstatSync(fd);
       if (!tempStat.isFile() || tempStat.nlink !== 1) {
@@ -441,18 +459,35 @@ function writeContainedMarkdown(
     assertChainIntact(homeDir, wsDir, subDir);
     if (process.platform !== "win32") {
       const currentTempStat = lstatSync(candidateTempPath);
-      if (currentTempStat.isSymbolicLink() || !sameInode(currentTempStat, tempStat)) {
+      if (
+        currentTempStat.isSymbolicLink() ||
+        tempStat === null ||
+        !sameInode(currentTempStat, tempStat)
+      ) {
         throw badRequest("Refusing to write through symbolic link", "invalid_filename");
       }
     }
     assertDestinationSafe(fullPath);
+    assertChainIntact(homeDir, wsDir, subDir);
     renameSync(candidateTempPath, fullPath);
     tempPath = null;
     return fullPath;
   } finally {
-    if (tempPath !== null) {
+    if (
+      tempPath !== null &&
+      wsDir !== null &&
+      subDir !== null &&
+      isChainIntact(homeDir, wsDir, subDir)
+    ) {
       try {
-        unlinkSync(tempPath);
+        if (process.platform === "win32" || tempStat === null) {
+          unlinkSync(tempPath);
+        } else {
+          const st = lstatSync(tempPath);
+          if (!st.isSymbolicLink() && sameInode(st, tempStat)) {
+            unlinkSync(tempPath);
+          }
+        }
       } catch {}
     }
     closePinnedDir(subDir);

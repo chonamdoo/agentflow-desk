@@ -57,6 +57,7 @@ export function createServerHttpHost(opts: {
     store: remoteStore,
     featureEnabled: isAfdeskFeatureEnabled(flags, "tailscaleMobile"),
     getHostId: opts.getHostId ?? (() => ""),
+    pendingCleanupFile: paths.tailscalePendingCleanup,
     adapterOptions: serverOpts.tailscaleMobile?.adapter,
     now: serverOpts.tailscaleMobile?.now,
     onRecordSecurityEvent: (address, reason) => network.recordFailedSignIn(address, reason),
