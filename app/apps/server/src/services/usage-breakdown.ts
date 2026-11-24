@@ -360,7 +360,7 @@ function selectPrimaryTriggerKind(
 
 function exceedsMaxNoopRatio(noopWakes: number, totalWakes: number, maxNoopRatio: number): boolean {
   if (totalWakes <= 0) return false;
-  return noopWakes > totalWakes * maxNoopRatio;
+  return noopWakes / totalWakes > maxNoopRatio;
 }
 
 function meetsCriticalNoopRatio(noopWakes: number, totalWakes: number): boolean {
@@ -408,6 +408,11 @@ function resolveEffectiveIntervalMs(
     return Math.min(configuredMin, observedMedian);
   }
   return configuredMin ?? observedMedian;
+}
+
+function formatPctLabel(ratio: number): string {
+  const pct = Math.round(ratio * 1000) / 10;
+  return `${pct}%`;
 }
 
 function formatMinutesLabel(ms: number): string {
@@ -528,7 +533,7 @@ function detectRoutineChurnFromNormalized(
       }
       if (highNoop) {
         parts.push(
-          `no-op wake ratio ${Math.round(noopRatio * 100)}% (${r.noopWakes}/${r.totalWakes}) > ${Math.round(opts.maxNoopRatio * 100)}%`,
+          `no-op wake ratio ${formatPctLabel(r.noopWakes / r.totalWakes)} (${r.noopWakes}/${r.totalWakes}) > ${formatPctLabel(opts.maxNoopRatio)}`,
         );
       }
       warnings.push({
@@ -560,7 +565,7 @@ function detectRoutineChurnFromNormalized(
         noopRatio,
         costNanodollars: costNano,
         costUsd,
-        reason: `${originLabel} has high no-op ratio ${Math.round(noopRatio * 100)}% (${r.noopWakes}/${r.totalWakes})`,
+        reason: `${originLabel} has high no-op ratio ${formatPctLabel(r.noopWakes / r.totalWakes)} (${r.noopWakes}/${r.totalWakes})`,
         recommendation:
           "Add a deterministic Phase-Zero pre-filter before waking the model on no-op events.",
       });

@@ -179,6 +179,21 @@ describe("p3-usage-breakdown: per-bot/per-routine usage breakdown and routine-ch
     const p949Warnings = detectRoutineChurn(justBelow95Pct);
     expect(p949Warnings).toHaveLength(1);
     expect(p949Warnings[0]?.severity).toBe("warning");
+    expect(p949Warnings[0]?.reason).toContain("94.9%");
+
+    const exact57Of100: UsageBreakdownEventInput[] = Array.from({ length: 100 }, (_, idx) => ({
+      eventId: `p57-${idx}`,
+      sessionId: `s-p57-${idx}`,
+      routineId: "routine-exact-57-pct",
+      triggerKind: "polling",
+      intervalMs: 30 * 60 * 1000,
+      outcome: idx < 57 ? "noop" : "work_done",
+      inputTokens: 10,
+      outputTokens: 10,
+      costNanodollars: 100,
+      ts: new Date(Date.UTC(2026, 10, 24, 0, 0, 0) + idx * 30 * 60_000).toISOString(),
+    }));
+    expect(detectRoutineChurn(exact57Of100, { maxNoopRatio: 0.57 })).toEqual([]);
   });
 
   it("does NOT trigger polling_churn or high_noop_ratio for event-driven webhook/MCP routines doing real work", () => {
@@ -576,7 +591,9 @@ describe("p3-usage-breakdown: per-bot/per-routine usage breakdown and routine-ch
       new URL("../src/services/usage-breakdown.ts", import.meta.url),
     );
     const source = readFileSync(modulePath, "utf8");
-    expect(source).not.toMatch(/from\s+["'](?:node:)?(?:fs|child_process|net|http)/);
+    expect(source).not.toMatch(
+      /(?:from|import|require)\s*\(?\s*["'](?:node:)?(?:fs|child_process|net|http)/,
+    );
     expect(source).not.toContain(".agent-flow");
     expect(source).not.toContain("ledger.jsonl");
   });
