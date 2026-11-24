@@ -272,8 +272,14 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
       ".git./config.log",
       ".git /config.log",
       ".g\u200cit/config.log",
+      ".g\u206ait/config.log",
+      ".git\u206f/x.log",
+      "GIT~1/config.log",
+      "AGENT-~1/ledger.json",
       "verify/a:b.log",
       "CON.log",
+      "CON .log",
+      "COM\u00b9.log",
       "verify/NUL.txt",
       "verify/com1.log",
       "verify/unit\u0000.log",
@@ -309,6 +315,65 @@ describe("Unified Multimodal EvidenceBundle contract (P2-B5)", () => {
 
     expect(
       EvidenceBundle.safeParse(makeBundle({ createdAt: "2026-02-31T10:00:00Z" })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ createdAt: "2026-11-24T10:00:00+09:00" })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ createdAt: "2026-11-24T10:00:00.0001Z" })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({ items: [{ ...baseItem, capturedAt: "2026-02-30T10:00:00Z" }] }),
+      ).success,
+    ).toBe(false);
+    expect(EvidenceBundle.safeParse(makeBundle({ bundleId: "bad id!" })).success).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ items: [{ ...baseItem, id: "-bad-id" }] })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse({ ...makeBundle(), schemaVersion: "evidence-bundle/99" }).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ items: [{ ...baseItem, sizeBytes: -1 }] })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(makeBundle({ items: [{ ...baseItem, sizeBytes: 1.5 }] })).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { gateStatus: "unknown" as "passed" } }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { gateName: " unit " } }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { device: "bad\u206adevice" } }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { frameIndex: 1_000_001 } }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      EvidenceBundle.safeParse(
+        makeBundle({
+          items: [{ ...baseItem, metadata: { timestampMs: -1 } }],
+        }),
+      ).success,
     ).toBe(false);
 
     for (const badCaption of [
