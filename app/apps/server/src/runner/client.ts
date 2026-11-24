@@ -20,7 +20,7 @@ import {
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { runnerState } from "../db/schema";
-import { ingestRunnerEvent } from "../events/ingest";
+import { type CommittedRunnerBatch, RunnerCommitBatcher } from "../events/commit-batcher";
 import type { EventStore } from "../events/store";
 import type { McpHandler } from "../mcp/endpoint";
 import { journalIdRefusal } from "./identity";
@@ -99,6 +99,7 @@ export interface RunnerClientOptions {
   onReady?: (runnerId: string) => void;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  eventBatchWindowMs?: number;
   onResponsivenessChange?: (unresponsive: boolean) => void;
 }
 
@@ -182,9 +183,20 @@ export class RunnerClient {
 
   /** What an untrusted runner may send beyond its sessions' events; none for the home runner. */
   private readonly guard: UntrustedRunnerGuard | undefined;
+  private readonly eventBatcher: RunnerCommitBatcher;
 
   constructor(private readonly opts: RunnerClientOptions) {
     this.guard = opts.untrusted ? new UntrustedRunnerGuard(opts.db) : undefined;
+    this.eventBatcher = new RunnerCommitBatcher({
+      db: opts.db,
+      store: opts.store,
+      windowMs: opts.eventBatchWindowMs,
+      onCommitted: (batch) => this.onBatchCommitted(batch),
+      onError: (_runnerId, messages, error) => {
+        const lastSeq = messages.at(-1)?.seq ?? 0;
+        this.opts.log?.(`runner: failed to store event ${lastSeq}: ${String(error)}`);
+      },
+    });
   }
 
   get status(): RunnerConnectionStatus {
@@ -244,6 +256,7 @@ export class RunnerClient {
    */
   async start(): Promise<void> {
     this.stopped = false;
+    this.eventBatcher.attachBarrier();
     this.abort = new AbortController();
     await this.connectLoop();
     if (this.current.state !== "connected") throw this.unavailable("was stopped while connecting");
@@ -293,6 +306,7 @@ export class RunnerClient {
    */
   async stop(): Promise<void> {
     this.stopped = true;
+    this.eventBatcher.dispose();
     this.clearHeartbeat();
     this.abort.abort();
     const transport = this.transport;
@@ -457,6 +471,7 @@ export class RunnerClient {
   private onClosed(transport: RunnerTransport | undefined, detail: string | undefined): void {
     // A transport a newer one replaced changes nothing (`stop` clears it before closing).
     if (this.transport !== undefined && this.transport !== transport) return;
+    this.eventBatcher.flush();
     this.clearHeartbeat();
     const wasConnected = this.current.state === "connected";
     this.transport = undefined;
@@ -493,6 +508,7 @@ export class RunnerClient {
         settle(new Error(`Runner rejected the connection: ${msg.message}`));
         return;
       case "result": {
+        this.eventBatcher.flush();
         const pending = this.pending.get(msg.id);
         if (!pending) return;
         this.pending.delete(msg.id);
@@ -538,6 +554,7 @@ export class RunnerClient {
   }
 
   private onWelcome(msg: RunnerWelcome): void {
+    this.eventBatcher.flush();
     this.runnerId = msg.runnerId;
     const { platform, arch, home, backend } = msg;
     this.where = platform || arch || home || backend ? { platform, arch, home, backend } : null;
@@ -640,41 +657,38 @@ export class RunnerClient {
     }
   }
 
-  /** Persist a durable event and its ack position atomically, then ack. */
   private onEvent(msg: RunnerEventMessage): void {
     const runnerId = this.runnerId;
     if (!runnerId) return;
-    let stored = false;
-    if (msg.seq > this.lastAckedSeq) {
-      try {
-        const guard = this.guard;
-        const result = ingestRunnerEvent(this.opts.db, this.opts.store, runnerId, msg, {
-          recordId: this.opts.recordId,
-          untrusted: !!guard,
-          ownsPty: guard && ((ptyId) => guard.ownsPty(ptyId)),
-        });
-        stored = result.stored;
-        // Acked like any other, so the runner stops redelivering it, but never stored.
-        if (result.refused) {
-          this.opts.log?.(
-            `runner: dropped event ${msg.seq} (${msg.event.kind}): ${result.refused}`,
-          );
-        } else if (msg.event.kind === "pty.exited") {
-          guard?.ptyExited(msg.event.ptyId);
-        }
-      } catch (error) {
-        // Not acked: the runner keeps it journaled and redelivers it after a reconnect.
-        this.opts.log?.(`runner: failed to store event ${msg.seq}: ${String(error)}`);
-        return;
-      }
-      this.lastAckedSeq = msg.seq;
+    if (msg.seq <= this.lastAckedSeq) {
+      this.send({ type: "ack", seq: msg.seq });
+      return;
     }
-    this.send({ type: "ack", seq: msg.seq });
-    if (stored && msg.event.kind === "session.process") {
-      try {
-        this.opts.onProcessEvent?.(msg.event, msg.ts);
-      } catch (error) {
-        this.opts.log?.(`runner: failed to handle process event ${msg.seq}: ${String(error)}`);
+    const guard = this.guard;
+    this.eventBatcher.enqueue(runnerId, msg, {
+      recordId: this.opts.recordId,
+      untrusted: !!guard,
+      ownsPty: guard && ((ptyId) => guard.ownsPty(ptyId)),
+    });
+  }
+
+  private onBatchCommitted(batch: CommittedRunnerBatch): void {
+    const guard = this.guard;
+    for (const entry of batch.entries) {
+      const { msg, refused } = entry;
+      if (refused) {
+        this.opts.log?.(`runner: dropped event ${msg.seq} (${msg.event.kind}): ${refused}`);
+      } else if (msg.event.kind === "pty.exited") {
+        guard?.ptyExited(msg.event.ptyId);
+      }
+      if (msg.seq > this.lastAckedSeq) this.lastAckedSeq = msg.seq;
+      this.send({ type: "ack", seq: msg.seq });
+      if (entry.stored && msg.event.kind === "session.process") {
+        try {
+          this.opts.onProcessEvent?.(msg.event, msg.ts);
+        } catch (error) {
+          this.opts.log?.(`runner: failed to handle process event ${msg.seq}: ${String(error)}`);
+        }
       }
     }
   }

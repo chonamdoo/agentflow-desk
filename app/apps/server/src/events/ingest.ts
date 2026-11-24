@@ -137,13 +137,23 @@ export interface RunnerEventSource {
 }
 
 export interface IngestResult {
-  /** False when the event was already stored (replayed after a reconnect) or refused. */
   stored: boolean;
   events: RawEventEnvelope[];
-  /** Seq to acknowledge to the runner. */
   ackSeq: number;
-  /** Why an untrusted runner's event was dropped (acknowledged, never stored). */
   refused?: string;
+}
+
+export interface IngestBatchEntry {
+  msg: RunnerEventMessage;
+  stored: boolean;
+  ackSeq: number;
+  refused?: string;
+}
+
+export interface IngestBatchResult {
+  entries: IngestBatchEntry[];
+  events: RawEventEnvelope[];
+  maxAckSeq: number;
 }
 
 /** Highest runner seq durably stored for `runnerId`. */
@@ -192,4 +202,61 @@ export function ingestRunnerEvent(
   );
   if (refused) return { stored: false, events: [], ackSeq: msg.seq, refused };
   return { stored: true, events, ackSeq: msg.seq };
+}
+
+export function ingestRunnerEventBatch(
+  db: Db,
+  store: EventStore,
+  runnerId: string,
+  messages: readonly RunnerEventMessage[],
+  source: RunnerEventSource = {},
+): IngestBatchResult {
+  if (messages.length === 0) return { entries: [], events: [], maxAckSeq: 0 };
+  let acked = lastAckedSeq(db, runnerId);
+  let highestSeq = acked;
+  const entries: IngestBatchEntry[] = [];
+  const steps: Array<{ ts: string; build: (reader: ProjectionReader) => NewEvent[] }> = [];
+  const now = new Date().toISOString();
+
+  for (const msg of messages) {
+    if (msg.seq <= acked) {
+      entries.push({ msg, stored: false, ackSeq: msg.seq });
+      continue;
+    }
+    const entry: IngestBatchEntry = { msg, stored: true, ackSeq: msg.seq };
+    entries.push(entry);
+    acked = msg.seq;
+    if (msg.seq > highestSeq) highestSeq = msg.seq;
+    steps.push({
+      ts: now,
+      build: (reader) => {
+        const refused = source.untrusted
+          ? untrustedEventRefusal(reader, msg.event, runnerId, source.ownsPty)
+          : null;
+        if (refused) {
+          entry.stored = false;
+          entry.refused = refused;
+          return [];
+        }
+        return runnerEventToNewEvents(reader, msg, runnerId, source.recordId);
+      },
+    });
+  }
+
+  if (steps.length === 0) {
+    const maxAckSeq = messages.reduce((maxSeq, m) => Math.max(maxSeq, m.seq), 0);
+    return { entries, events: [], maxAckSeq };
+  }
+
+  const events = store.appendSteps(steps, (tx) => {
+    tx.insert(runnerState)
+      .values({ runnerId, lastAckedSeq: highestSeq, updatedAt: now })
+      .onConflictDoUpdate({
+        target: runnerState.runnerId,
+        set: { lastAckedSeq: highestSeq, updatedAt: now },
+      })
+      .run();
+  });
+
+  return { entries, events, maxAckSeq: highestSeq };
 }

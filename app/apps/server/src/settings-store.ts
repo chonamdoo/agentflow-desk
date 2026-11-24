@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { Settings, type SettingsPatch } from "@codeden/contracts";
 import { readJsonFile, writeJsonFile } from "./json-file";
 import { type FileReset, loadUserJsonFile } from "./user-json-file";
@@ -6,6 +7,10 @@ import { type FileReset, loadUserJsonFile } from "./user-json-file";
 /** Loads and saves `<home>/settings.json` (non-secret user settings). */
 export class SettingsStore {
   private current: Settings;
+  private mutationVersion = 0;
+  private lastDiskSig: string | null = null;
+  private reloadInFlight: Promise<boolean> | null = null;
+  private reloadQueued = false;
   /**
    * Set when the file on disk could not be used (not valid JSON, or invalid settings): it was
    * kept as `settings.json.invalid-<timestamp>` and CodeDen started from defaults.
@@ -35,8 +40,60 @@ export class SettingsStore {
     const merged = deepMerge(this.current, patch);
     const next = Settings.parse(merged);
     writeJsonFile(this.file, next);
+    this.mutationVersion++;
+    this.lastDiskSig = null;
     this.current = next;
     return next;
+  }
+
+  reloadAsync(): Promise<boolean> {
+    if (this.reloadInFlight) {
+      this.reloadQueued = true;
+      return this.reloadInFlight;
+    }
+    const run = (async (): Promise<boolean> => {
+      let changed = false;
+      do {
+        this.reloadQueued = false;
+        const versionAtStart = this.mutationVersion;
+        let sig: string;
+        try {
+          const info = await stat(this.file);
+          sig = `${info.mtimeMs}:${info.size}`;
+        } catch {
+          continue;
+        }
+        if (sig === this.lastDiskSig) continue;
+        let text: string;
+        try {
+          text = await readFile(this.file, "utf8");
+        } catch {
+          continue;
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(text);
+        } catch {
+          continue;
+        }
+        const parsed = Settings.safeParse(parsedJson);
+        if (!parsed.success) continue;
+        if (this.mutationVersion !== versionAtStart) continue;
+        const nextJson = JSON.stringify(parsed.data);
+        const prevJson = JSON.stringify(this.current);
+        this.lastDiskSig = sig;
+        if (nextJson !== prevJson) {
+          this.current = parsed.data;
+          changed = true;
+        }
+      } while (this.reloadQueued);
+      return changed;
+    })();
+    const tracked = run.finally(() => {
+      if (this.reloadInFlight === tracked) this.reloadInFlight = null;
+    });
+    this.reloadInFlight = tracked;
+    return tracked;
   }
 }
 

@@ -59,7 +59,10 @@ export {
   applyLoginShellPath,
   type LoginShellPathOptions,
   mergeShellPath,
+  parseMarkedPath,
   readLoginShellPath,
+  resolvePosixShell,
+  sanitizePosixPath,
   usesLoginShellPath,
 } from "./util/login-shell-path";
 export { resolveNpm } from "./util/npm";

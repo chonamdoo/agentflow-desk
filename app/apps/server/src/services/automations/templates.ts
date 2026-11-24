@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   type AutomationAction,
@@ -127,6 +128,48 @@ export function readAutomationDir(dir: string): {
     } catch (error) {
       errors.push({ path, message: error instanceof Error ? error.message : String(error) });
     }
+  }
+  return { files, errors };
+}
+
+export async function readAutomationDirAsync(dir: string): Promise<{
+  files: { path: string; parsed: ParsedAutomationFile }[];
+  errors: AutomationFileError[];
+}> {
+  const files: { path: string; parsed: ParsedAutomationFile }[] = [];
+  const errors: AutomationFileError[] = [];
+  let names: string[];
+  try {
+    names = (await readdir(dir)).filter((n) => n.toLowerCase().endsWith(".md"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return { files, errors };
+    errors.push({ path: dir, message: error instanceof Error ? error.message : String(error) });
+    return { files, errors };
+  }
+  const sorted = names.sort();
+  const results = await Promise.all(
+    sorted.map(async (name) => {
+      const filePath = join(dir, name);
+      try {
+        const text = await readFile(filePath, "utf8");
+        return {
+          ok: true as const,
+          file: { path: filePath, parsed: parseAutomationMarkdown(text, fileStemToId(name)) },
+        };
+      } catch (error) {
+        return {
+          ok: false as const,
+          error: {
+            path: filePath,
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    }),
+  );
+  for (const result of results) {
+    if (result.ok) files.push(result.file);
+    else errors.push(result.error);
   }
   return { files, errors };
 }

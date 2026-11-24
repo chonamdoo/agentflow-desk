@@ -147,7 +147,9 @@ export class SessionBrowser implements RelayHost {
     else if (!contents.getURL() && !contents.isLoading()) {
       await contents.loadURL(opts.url ?? "about:blank").catch(() => undefined);
     }
-    const target = new ViewTarget(contents, opts.openerId, this.host.log);
+    const target = new ViewTarget(contents, opts.openerId, this.host.log, {
+      shouldNudgeFrame: () => this.isHostWindowHiddenOrMinimized(),
+    });
     try {
       await target.attach();
     } catch (error) {
@@ -165,6 +167,12 @@ export class SessionBrowser implements RelayHost {
       contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
     }
     return tab;
+  }
+
+  private isHostWindowHiddenOrMinimized(): boolean {
+    const win = this.host.window();
+    if (!win || win.isDestroyed()) return false;
+    return !win.isVisible() || win.isMinimized();
   }
 
   private removeTab(tab: NativeTab): void {

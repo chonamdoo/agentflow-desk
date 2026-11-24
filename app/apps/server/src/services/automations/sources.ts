@@ -1,4 +1,5 @@
 import { existsSync, type FSWatcher, watch } from "node:fs";
+import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type {
   Automation,
@@ -22,6 +23,7 @@ import {
   findTemplatesDir,
   type ParsedAutomationFile,
   readAutomationDir,
+  readAutomationDirAsync,
   toTemplate,
 } from "./templates";
 
@@ -82,6 +84,9 @@ export class AutomationSources {
   private readonly watchers = new Map<string, FSWatcher>();
   private timer: NodeJS.Timeout | undefined;
   private rescan: NodeJS.Timeout | undefined;
+  private stopped = false;
+  private inFlight: Promise<boolean> | null = null;
+  private pendingReload = false;
 
   constructor(private readonly deps: AutomationSourcesDeps) {
     const dir = findTemplatesDir(deps.templatesDir);
@@ -113,19 +118,132 @@ export class AutomationSources {
   }
 
   start(): void {
+    this.stopped = false;
     this.reload();
     const every = this.deps.rescanMs ?? 60_000;
     if (every > 0) {
-      this.rescan = setInterval(() => this.reload(), every);
+      this.rescan = setInterval(() => {
+        void this.reloadAsync().catch((error) => {
+          this.deps.log?.(`automations: reload failed: ${errorMessage(error)}`);
+        });
+      }, every);
       this.rescan.unref();
     }
   }
 
   stop(): void {
-    if (this.timer) clearTimeout(this.timer);
-    if (this.rescan) clearInterval(this.rescan);
+    this.stopped = true;
+    this.pendingReload = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.rescan) {
+      clearInterval(this.rescan);
+      this.rescan = undefined;
+    }
     for (const w of this.watchers.values()) w.close();
     this.watchers.clear();
+  }
+
+  reloadAsync(): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(false);
+    if (this.inFlight) {
+      this.pendingReload = true;
+      return this.inFlight;
+    }
+    const run = (async (): Promise<boolean> => {
+      let anyChanged = false;
+      do {
+        this.pendingReload = false;
+        if (this.stopped) return anyChanged;
+        const changed = await this.performReloadAsync();
+        if (changed) anyChanged = true;
+      } while (this.pendingReload && !this.stopped);
+      return anyChanged;
+    })();
+    const tracked = run.finally(() => {
+      if (this.inFlight === tracked) this.inFlight = null;
+    });
+    this.inFlight = tracked;
+    return tracked;
+  }
+
+  private async performReloadAsync(): Promise<boolean> {
+    const now = new Date().toISOString();
+    const activeProjects = this.deps.projects.list().filter((project) => !project.archivedAt);
+    const [global, ...projectResults] = await Promise.all([
+      readAutomationDirAsync(this.deps.globalDir),
+      ...activeProjects.map(async (project) => {
+        const dir = join(project.path, PROJECT_AUTOMATIONS_DIR);
+        return { project, dir, result: await readAutomationDirAsync(dir) };
+      }),
+    ]);
+    if (this.stopped) return false;
+
+    const errors: AutomationFileError[] = [...global.errors];
+    const found: Automation[] = [];
+    const paths = new Map<string, string>();
+    const add = (
+      file: { path: string; parsed: ParsedAutomationFile },
+      base: Pick<Automation, "id" | "source" | "target">,
+    ) => {
+      const { parsed } = file;
+      found.push({
+        ...base,
+        name: parsed.frontmatter.name,
+        description: parsed.frontmatter.description ?? null,
+        enabled: false,
+        templateId: parsed.id,
+        trigger: parsed.frontmatter.trigger,
+        action: parsed.action,
+        guards: parsed.guards,
+        workKey: parsed.workKey,
+        createdAt: now,
+        updatedAt: now,
+      });
+      paths.set(base.id, file.path);
+    };
+
+    this.globalTemplates = global.files.map((f) => toTemplate(f, "global_file"));
+    for (const file of global.files) {
+      add(file, {
+        id: `global:${file.parsed.id}`,
+        source: "global_file",
+        target: { type: "all_projects" },
+      });
+    }
+    const dirs = [this.deps.globalDir];
+    for (const { project, dir, result } of projectResults) {
+      dirs.push(dir);
+      errors.push(...result.errors);
+      for (const file of result.files) {
+        add(file, {
+          id: `project:${project.id}:${file.parsed.id}`,
+          source: "project_file",
+          target: { type: "project", projectId: project.id },
+        });
+      }
+    }
+    const existingDirs = (
+      await Promise.all(
+        dirs.map(async (dir) => {
+          try {
+            await access(dir);
+            return dir;
+          } catch {
+            return null;
+          }
+        }),
+      )
+    ).filter((dir): dir is string => dir !== null);
+    if (this.stopped) return false;
+
+    this.errors = errors;
+    this.paths.clear();
+    for (const [k, v] of paths) this.paths.set(k, v);
+    this.updateWatchers(new Set(existingDirs));
+    return this.sync(found, now);
   }
 
   /** Re-read every folder and sync the projection. Returns true when anything changed. */
@@ -255,7 +373,10 @@ export class AutomationSources {
   }
 
   private watchDirs(dirs: string[]): void {
-    const wanted = new Set(dirs.filter((d) => existsSync(d)));
+    this.updateWatchers(new Set(dirs.filter((d) => existsSync(d))));
+  }
+
+  private updateWatchers(wanted: Set<string>): void {
     for (const [dir, watcher] of this.watchers) {
       if (!wanted.has(dir)) {
         watcher.close();
@@ -278,14 +399,14 @@ export class AutomationSources {
   }
 
   private scheduleReload(): void {
+    if (this.stopped) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      try {
-        this.reload();
-      } catch (error) {
+      if (this.stopped) return;
+      void this.reloadAsync().catch((error) => {
         this.deps.log?.(`automations: reload failed: ${errorMessage(error)}`);
-      }
+      });
     }, 200);
     this.timer.unref();
   }
