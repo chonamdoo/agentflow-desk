@@ -5,8 +5,14 @@ import {
   type GoalAfDispatcher,
   GoalLoopEngine,
   isKpiTargetMet,
+  sanitizeGateFailureEvidence,
 } from "../src/services/goals/goal-loop";
-import { GoalProposedActionSchema } from "../src/services/goals/goal-types";
+import {
+  DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  GoalDefinitionSchema,
+  GoalProposedActionSchema,
+  MAX_FAILURE_EVIDENCE_BYTES,
+} from "../src/services/goals/goal-types";
 
 describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
   it("tracks minimize/maximize KPI targets, deduplicates cost.call v2 spend, preserves sub-microdollar precision, and enforces hard USD budget cap", async () => {
@@ -769,5 +775,499 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     );
     expect(afterReject.evaluation.decision).toBe("stopped");
     expect(afterReject.dispatched).toBe(false);
+  });
+
+  it("halts automated steps at consecutive_failure_cap with remaining budget/iterations and attaches redacted bounded evidence to NEEDS_YOU", async () => {
+    let nowMs = Date.parse("2026-11-24T05:00:00.000Z");
+    const engine = new GoalLoopEngine(
+      {
+        id: "goal-circuit-breaker-default",
+        projectId: "proj-core",
+        title: "Reduce build warnings to zero",
+        kpi: {
+          name: "warnings",
+          unit: "count",
+          direction: "minimize",
+          baselineValue: 20,
+          targetValue: 0,
+          tolerance: 0,
+        },
+        budget: {
+          maxCostUsd: 25,
+          warnAtRatio: 0.8,
+          maxIterations: 20,
+        },
+        reportIntervalMinutes: 60,
+      },
+      { now: () => nowMs },
+    );
+
+    expect(engine.definition.budget.maxConsecutiveFailures).toBe(DEFAULT_MAX_CONSECUTIVE_FAILURES);
+    expect(engine.getConsecutiveFailures()).toBe(0);
+    expect(engine.getLastFailureEvidence()).toBeNull();
+
+    const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
+      dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
+    };
+
+    const firstStep = await engine.stepAction(
+      {
+        id: "act-cb-1",
+        summary: "Attempt warning cleanup 1",
+        riskCategory: "lint_check",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.5,
+      },
+      dispatcher,
+    );
+    expect(firstStep.dispatched).toBe(true);
+    expect(engine.getReservedCostUsd()).toBe(0.5);
+
+    const fail1 = engine.recordFailure({
+      gateId: "typecheck",
+      ruleId: "TS2322",
+      filePath: "apps/server/src/services/search/index.ts",
+      line: 42,
+      runId: "run-act-cb-1",
+      excerpt: "Type 'string' is not assignable to type 'number'",
+    });
+    expect(fail1.circuitBreakerTripped).toBe(false);
+    expect(fail1.status).toBe("running");
+    expect(fail1.consecutiveFailures).toBe(1);
+    expect(fail1.reasonCode).toBe("failure_recorded");
+    expect(engine.getReservedCostUsd()).toBe(0);
+
+    nowMs += 10_000;
+    const fail2 = engine.recordFailure({
+      gateId: "vitest",
+      ruleId: "assertion_failed",
+      filePath: "apps/server/test/search.test.ts",
+      line: 88,
+      excerpt: "Expected 0 warnings, received 18",
+    });
+    expect(fail2.circuitBreakerTripped).toBe(false);
+    expect(fail2.status).toBe("running");
+    expect(fail2.consecutiveFailures).toBe(2);
+
+    nowMs += 10_000;
+    const fail3 = engine.recordFailure({
+      gateId: "biome",
+      ruleId: "lint/correctness/noUnusedVariables",
+      filePath: "apps/server/src/services/search/index.ts",
+      line: 91,
+      excerpt:
+        "Unexpected failure with token ghp_1234567890abcdef1234567890abcdef1234 and Authorization: Bearer secret_bearer_token_987654321",
+    });
+    expect(fail3.circuitBreakerTripped).toBe(true);
+    expect(fail3.status).toBe("needs_you");
+    expect(fail3.consecutiveFailures).toBe(3);
+    expect(fail3.maxConsecutiveFailures).toBe(3);
+    expect(fail3.reasonCode).toBe("consecutive_failure_cap");
+    expect(fail3.escalation).toBeDefined();
+    expect(fail3.escalation?.cardState).toBe("NEEDS_YOU");
+    expect(fail3.escalation?.riskCategory).toBe("consecutive_failure_cap");
+    expect(fail3.escalation?.reasonCode).toBe("consecutive_failure_cap");
+    expect(fail3.escalation?.failureEvidence?.gateId).toBe("biome");
+    expect(fail3.escalation?.failureEvidence?.ruleId).toBe("lint/correctness/noUnusedVariables");
+    expect(fail3.escalation?.failureEvidence?.filePath).toBe(
+      "apps/server/src/services/search/index.ts",
+    );
+    expect(fail3.escalation?.failureEvidence?.line).toBe(91);
+    expect(fail3.escalation?.failureEvidence?.excerpt).not.toContain("ghp_");
+    expect(fail3.escalation?.failureEvidence?.excerpt).not.toContain(
+      "secret_bearer_token_987654321",
+    );
+    expect(fail3.escalation?.failureEvidence?.excerpt).toContain("[REDACTED]");
+
+    expect(engine.getStatus()).toBe("needs_you");
+    expect(engine.getRemainingBudgetUsd()).toBe(25);
+
+    const blockedStep = await engine.stepAction(
+      {
+        id: "act-cb-blocked",
+        summary: "Try low-risk step despite circuit breaker",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    expect(blockedStep.dispatched).toBe(false);
+    expect(blockedStep.evaluation.decision).toBe("needs_you");
+    expect(blockedStep.evaluation.reasonCode).toBe("consecutive_failure_cap");
+    expect(blockedStep.evaluation.escalationState).toBe("NEEDS_YOU");
+    expect(dispatcher.dispatch).toHaveBeenCalledTimes(1);
+
+    const report = engine.buildStatusReport();
+    expect(report.status).toBe("needs_you");
+    expect(report.consecutiveFailures).toBe(3);
+    expect(report.maxConsecutiveFailures).toBe(3);
+    expect(report.lastFailureEvidence?.gateId).toBe("biome");
+    expect(report.pendingEscalations).toHaveLength(1);
+    expect(report.pendingEscalations[0]?.failureEvidence).toEqual(report.lastFailureEvidence);
+    expect(report.markdownSummary).toContain("Consecutive failures: 3 / 3");
+    expect(report.markdownSummary).toContain("biome");
+    expect(report.markdownSummary).not.toContain("ghp_");
+
+    const fourthWhilePaused = engine.recordFailure({
+      gateId: "extra-gate",
+      excerpt: "Ignored while awaiting human resolution",
+    });
+    expect(fourthWhilePaused.status).toBe("needs_you");
+    expect(fourthWhilePaused.circuitBreakerTripped).toBe(true);
+    expect(fourthWhilePaused.consecutiveFailures).toBe(3);
+    expect(engine.buildStatusReport().pendingEscalations).toHaveLength(1);
+  });
+
+  it("resets consecutive failure streak only on fresh verified run.done progress and never on unverified self-reports or non-progress", async () => {
+    const engine = new GoalLoopEngine({
+      id: "goal-cb-reset",
+      projectId: "proj-core",
+      title: "Drop error count to 0",
+      kpi: {
+        name: "errors",
+        unit: "count",
+        direction: "minimize",
+        baselineValue: 10,
+        targetValue: 0,
+        tolerance: 0,
+      },
+      budget: {
+        maxCostUsd: 20,
+        warnAtRatio: 0.8,
+        maxIterations: 20,
+        maxConsecutiveFailures: 3,
+      },
+      reportIntervalMinutes: 60,
+    });
+
+    const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
+      dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
+    };
+
+    await engine.stepAction(
+      {
+        id: "step-1",
+        summary: "Run fix 1",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+
+    engine.recordFailure({ gateId: "vitest", excerpt: "Failure 1" });
+    engine.recordFailure({ gateId: "vitest", excerpt: "Failure 2" });
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const selfReportNoRunDone = engine.recordMeasurement({
+      value: 6,
+      note: "Unverified self-report",
+      completionEvidence: {
+        runId: "run-step-1",
+        hasRunDoneEvent: false,
+        cardState: "WORKING",
+      },
+    });
+    expect(selfReportNoRunDone.completionVerified).toBe(false);
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const unrelatedRunDone = engine.recordMeasurement({
+      value: 5,
+      note: "Foreign runId spoof",
+      completionEvidence: {
+        runId: "run-foreign-999",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(unrelatedRunDone.completionVerified).toBe(false);
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const flatVerified = engine.recordMeasurement({
+      value: 10,
+      note: "Verified run.done but zero KPI improvement",
+      completionEvidence: {
+        runId: "run-step-1",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(flatVerified.completionVerified).toBe(true);
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const verifiedProgress = engine.recordMeasurement({
+      value: 6,
+      note: "Verified run.done with strict KPI improvement",
+      completionEvidence: {
+        runId: "run-step-1",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(verifiedProgress.completionVerified).toBe(true);
+    expect(engine.getConsecutiveFailures()).toBe(0);
+    expect(engine.getStatus()).toBe("running");
+
+    engine.recordFailure({ gateId: "vitest", excerpt: "Post-reset failure 1" });
+    engine.recordFailure({ gateId: "vitest", excerpt: "Post-reset failure 2" });
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const replayedRunId = engine.recordMeasurement({
+      value: 5,
+      note: "Attempt to replay already-consumed run-step-1",
+      completionEvidence: {
+        runId: "run-step-1",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(replayedRunId.completionVerified).toBe(true);
+    expect(engine.getConsecutiveFailures()).toBe(2);
+
+    const tripped = engine.recordFailure({ gateId: "vitest", excerpt: "Post-reset failure 3" });
+    expect(tripped.circuitBreakerTripped).toBe(true);
+    expect(tripped.status).toBe("needs_you");
+    expect(tripped.reasonCode).toBe("consecutive_failure_cap");
+
+    await engine.stepAction(
+      {
+        id: "step-blocked",
+        summary: "Blocked while circuit breaker escalation open",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    const lateProgressWhilePaused = engine.recordMeasurement({
+      value: 1,
+      completionEvidence: {
+        runId: "run-step-1",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(lateProgressWhilePaused.reasonCode).toBe("consecutive_failure_cap");
+    expect(engine.getStatus()).toBe("needs_you");
+    expect(engine.getConsecutiveFailures()).toBe(3);
+  });
+
+  it("enforces maxConsecutiveFailures bounds (1..10), escalation approve/reject resume semantics, and terminal state immutability", async () => {
+    const baseDefinition = {
+      id: "goal-cb-bounds",
+      projectId: "proj-core",
+      title: "Validate circuit breaker config bounds",
+      kpi: {
+        name: "score",
+        unit: "pts",
+        direction: "maximize" as const,
+        baselineValue: 10,
+        targetValue: 100,
+        tolerance: 0,
+      },
+      budget: {
+        maxCostUsd: 10,
+        warnAtRatio: 0.8,
+        maxIterations: 10,
+      },
+      reportIntervalMinutes: 60,
+    };
+
+    for (const invalidCap of [0, -1, 11, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        GoalDefinitionSchema.parse({
+          ...baseDefinition,
+          budget: { ...baseDefinition.budget, maxConsecutiveFailures: invalidCap },
+        }),
+      ).toThrow();
+    }
+
+    const customEngine = new GoalLoopEngine({
+      ...baseDefinition,
+      budget: { ...baseDefinition.budget, maxConsecutiveFailures: 2 },
+    });
+    expect(customEngine.definition.budget.maxConsecutiveFailures).toBe(2);
+
+    const dispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
+      dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
+    };
+
+    expect(
+      customEngine.recordFailure({ gateId: "lint", excerpt: "fail 1" }).circuitBreakerTripped,
+    ).toBe(false);
+    const trip1 = customEngine.recordFailure({ gateId: "lint", excerpt: "fail 2" });
+    expect(trip1.circuitBreakerTripped).toBe(true);
+    expect(trip1.escalation?.actionId).toBe("circuit_breaker_1");
+    expect(customEngine.getStatus()).toBe("needs_you");
+
+    expect(customEngine.resolveEscalation("circuit_breaker_1", "approved")).toBe(true);
+    expect(customEngine.getStatus()).toBe("running");
+    expect(customEngine.getConsecutiveFailures()).toBe(0);
+
+    const resumedStep = await customEngine.stepAction(
+      {
+        id: "act-resumed",
+        summary: "Low-risk step after human approval",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    expect(resumedStep.dispatched).toBe(true);
+
+    customEngine.recordFailure({ gateId: "lint", excerpt: "second streak 1" });
+    const trip2 = customEngine.recordFailure({ gateId: "lint", excerpt: "second streak 2" });
+    expect(trip2.circuitBreakerTripped).toBe(true);
+    expect(trip2.escalation?.actionId).toBe("circuit_breaker_2");
+
+    expect(customEngine.resolveEscalation("circuit_breaker_2", "rejected")).toBe(true);
+    expect(customEngine.getStatus()).toBe("stopped");
+
+    const afterStopFailure = customEngine.recordFailure({
+      gateId: "lint",
+      excerpt: "late failure after stop",
+    });
+    expect(afterStopFailure.status).toBe("stopped");
+    expect(afterStopFailure.reasonCode).toBe("goal_stopped");
+    expect(afterStopFailure.circuitBreakerTripped).toBe(false);
+
+    const achievedEngine = new GoalLoopEngine({
+      ...baseDefinition,
+      budget: { ...baseDefinition.budget, maxConsecutiveFailures: 1 },
+    });
+    await achievedEngine.stepAction(
+      {
+        id: "act-win",
+        summary: "Hit target score",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      dispatcher,
+    );
+    achievedEngine.recordMeasurement({
+      value: 100,
+      completionEvidence: { runId: "run-act-win", hasRunDoneEvent: true, cardState: "DONE" },
+    });
+    expect(achievedEngine.getStatus()).toBe("achieved");
+    const lateFailureOnAchieved = achievedEngine.recordFailure({
+      gateId: "late-gate",
+      excerpt: "must not regress achieved goal",
+    });
+    expect(lateFailureOnAchieved.status).toBe("achieved");
+    expect(lateFailureOnAchieved.reasonCode).toBe("goal_already_achieved");
+    expect(achievedEngine.getStatus()).toBe("achieved");
+  });
+
+  it("redacts secrets across all evidence fields, strips ANSI/control/bidi characters, and bounds evidence strictly to <= 2 KiB UTF-8", () => {
+    const secretPayload = [
+      "ghp_1234567890abcdef1234567890abcdef1234",
+      "github_pat_11ABCDEFG_0123456789abcdefghijklmnopqrstuvwxyz",
+      "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+      "xai-abcdefghijklmnopqrstuvwxyz123456",
+      "AKIAIOSFODNN7EXAMPLE",
+      "cdc_1234567890abcdef1234567890abcdef",
+      "whsec_1234567890abcdef1234567890abcdef",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      "Authorization: Bearer top_secret_bearer_value_999",
+      "postgres://dbadmin:Sup3rS3cretPwd@db.internal:5432/app",
+      'OPENAI_API_KEY="my-quoted-openai-key"',
+      "DATABASE_PASSWORD=plain_secret_password_123",
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenBodySecretData\n-----END RSA PRIVATE KEY-----",
+      "\u001b[31mFAIL\u001b[0m \u202eghp_\u200b999988887777666655554444\u0000",
+    ].join("\n");
+
+    const redacted = sanitizeGateFailureEvidence(
+      {
+        gateId: "vitest\u0000\u202e",
+        ruleId: "Bearer leaked_rule_token_12345",
+        filePath: "https://ci:s3cr3tPass@git.example.com/repo.git",
+        line: 17,
+        excerpt: secretPayload,
+      },
+      "2026-11-24T05:00:00.000Z",
+    );
+
+    const serialized = JSON.stringify(redacted);
+    expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(MAX_FAILURE_EVIDENCE_BYTES);
+    expect(redacted.gateId).toBe("vitest");
+    expect(redacted.ruleId).toBe("Bearer [REDACTED]");
+    expect(redacted.filePath).toBe("https://ci:[REDACTED]@git.example.com/repo.git");
+    expect(redacted.excerpt).toContain("FAIL");
+    expect(redacted.excerpt).not.toContain("\u001b");
+    expect(redacted.excerpt).not.toContain("\u202e");
+    expect(redacted.excerpt).not.toContain("\u200b");
+    expect(redacted.excerpt).not.toContain("\u0000");
+
+    for (const rawSecret of [
+      "ghp_1234567890abcdef1234567890abcdef1234",
+      "github_pat_11ABCDEFG_0123456789abcdefghijklmnopqrstuvwxyz",
+      "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+      "xai-abcdefghijklmnopqrstuvwxyz123456",
+      "AKIAIOSFODNN7EXAMPLE",
+      "cdc_1234567890abcdef1234567890abcdef",
+      "whsec_1234567890abcdef1234567890abcdef",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "top_secret_bearer_value_999",
+      "Sup3rS3cretPwd",
+      "my-quoted-openai-key",
+      "plain_secret_password_123",
+      "MIIEowIBAAKCAQEAtokenBodySecretData",
+      "999988887777666655554444",
+      "leaked_rule_token_12345",
+      "s3cr3tPass",
+    ]) {
+      expect(serialized).not.toContain(rawSecret);
+    }
+
+    const boundarySecretPrefix = "A".repeat(1900);
+    const oversizedWithBoundarySecret = sanitizeGateFailureEvidence(
+      {
+        gateId: "tsc",
+        filePath: "apps/server/src/index.ts",
+        line: 5,
+        excerpt: `${boundarySecretPrefix} ghp_boundarySecretToken1234567890abcdef ${"한글🔥".repeat(400)}`,
+      },
+      "2026-11-24T05:00:00.000Z",
+    );
+    const oversizedJson = JSON.stringify(oversizedWithBoundarySecret);
+    expect(Buffer.byteLength(oversizedJson, "utf8")).toBeLessThanOrEqual(
+      MAX_FAILURE_EVIDENCE_BYTES,
+    );
+    expect(Buffer.byteLength(oversizedWithBoundarySecret.excerpt, "utf8")).toBeLessThanOrEqual(
+      MAX_FAILURE_EVIDENCE_BYTES,
+    );
+    expect(oversizedWithBoundarySecret.excerpt.endsWith("...[truncated]")).toBe(true);
+    expect(oversizedJson).not.toContain("boundarySecretToken");
+    expect(oversizedWithBoundarySecret.excerpt).toBe(
+      oversizedWithBoundarySecret.excerpt.toWellFormed(),
+    );
+
+    expect(() =>
+      sanitizeGateFailureEvidence({
+        gateId: "\u0000\u202e",
+        excerpt: "valid excerpt",
+      }),
+    ).toThrow(/gateId/);
+
+    expect(() =>
+      sanitizeGateFailureEvidence({
+        gateId: "lint",
+        excerpt: "\u001b[31m\u001b[0m\u200b",
+      }),
+    ).toThrow(/excerpt/);
+
+    expect(() =>
+      sanitizeGateFailureEvidence({
+        gateId: "lint",
+        line: 0,
+        excerpt: "invalid line number",
+      }),
+    ).toThrow();
   });
 });
