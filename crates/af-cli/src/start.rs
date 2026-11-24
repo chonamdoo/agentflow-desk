@@ -9192,6 +9192,7 @@ mod tests {
     #[test]
     fn providers_rejects_reviewer_role_and_pins_worker_models() {
         for bad in [
+            "reviewer=",
             "reviewer=opus",
             "reviewer=claude-opus-5-5",
             "reviewer=opux",

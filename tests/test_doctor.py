@@ -30,7 +30,7 @@ IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "sandbox.verify_network", "sandbox.managed_worker", "sandbox.macos_xcode_shim", "sandbox.macos_toolchain_rpath",
-    "scope.unregistered_live_scopes",
+    "scope.unregistered_live_scopes", "scope.systemd_oomd_drift",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
     "stack.run_pin", "stack.apply", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
     "skill.source", "skill.source_cache", "skill.source_update", "gate.gradle_wrapped",

@@ -1502,6 +1502,7 @@ pub fn run(refresh: bool) -> Outcome {
     toolchain_checks(&record, &mut checks);
     let backend = crate::review::backend();
     sandbox_checks(backend, &mut checks);
+    systemd_oomd_checks_from(crate::scope::probe_systemd_oomd().as_ref(), &mut checks);
     if let Some(sr_str) = state_root_json.get("resolved").and_then(Value::as_str) {
         for entry in crate::global_hold::unregistered_live_scopes(Path::new(sr_str)) {
             if let (Some(run_id), Some(scope_dir)) = (
@@ -1628,6 +1629,24 @@ fn collect_gate_openers(common: &Path, checks: &mut Vec<Check>) -> Vec<Value> {
 #[cfg(not(target_os = "macos"))]
 fn collect_gate_openers(_common: &Path, _checks: &mut Vec<Check>) -> Vec<Value> {
     Vec::new()
+}
+
+fn systemd_oomd_checks_from(
+    assessment: Option<&crate::scope::SystemdOomdAssessment>,
+    out: &mut Vec<Check>,
+) {
+    let Some(assessment) = assessment else {
+        return;
+    };
+    if let Some(message) = assessment.warning_message() {
+        out.push(check(
+            "scope.systemd_oomd_drift",
+            Warning,
+            "systemd-oomd",
+            message,
+            "align ManagedOOMMemoryPressure across user@.service and ~/.config/systemd/user/-.slice.d/ (or set ManagedOOMMemoryPressure=auto) and re-run `af scope init --delegate`",
+        ));
+    }
 }
 
 fn project_registration_checks(
@@ -2256,5 +2275,55 @@ mod tests {
         assert!(absent.is_empty(), "{absent:?}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn systemd_oomd_checks_from_reports_drift_and_oom_group_risk() {
+        let drifted = crate::scope::SystemdOomdAssessment {
+            user_service_policy: Some("kill".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(false),
+            drift: true,
+            oom_group_risk: false,
+        };
+        let mut checks = Vec::new();
+        systemd_oomd_checks_from(Some(&drifted), &mut checks);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "scope.systemd_oomd_drift");
+        assert_eq!(checks[0].severity, Warning);
+        assert_eq!(checks[0].subject, "systemd-oomd");
+        assert!(checks[0].message.contains("systemd#43174"));
+        assert!(
+            checks[0]
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("af scope init --delegate")
+        );
+
+        let group_risk = crate::scope::SystemdOomdAssessment {
+            user_service_policy: Some("auto".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(true),
+            drift: false,
+            oom_group_risk: true,
+        };
+        let mut group_checks = Vec::new();
+        systemd_oomd_checks_from(Some(&group_risk), &mut group_checks);
+        assert_eq!(group_checks.len(), 1);
+        assert_eq!(group_checks[0].id, "scope.systemd_oomd_drift");
+        assert!(group_checks[0].message.contains("memory.oom.group=1"));
+
+        let clean = crate::scope::SystemdOomdAssessment {
+            user_service_policy: Some("auto".to_owned()),
+            root_slice_policy: Some("auto".to_owned()),
+            user_service_oom_group: Some(false),
+            drift: false,
+            oom_group_risk: false,
+        };
+        let mut none_checks = Vec::new();
+        systemd_oomd_checks_from(Some(&clean), &mut none_checks);
+        systemd_oomd_checks_from(None, &mut none_checks);
+        assert!(none_checks.is_empty());
     }
 }

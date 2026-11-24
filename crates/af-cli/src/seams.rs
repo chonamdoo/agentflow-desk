@@ -976,3 +976,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(all(test, not(feature = "test-seams")))]
+mod default_build_tests {
+    #[test]
+    fn budget_pause_is_noop_even_when_env_set() {
+        if std::env::var_os("AF_RELEASE_GATE_BUDGET_PAUSE_CHILD").is_some() {
+            crate::review::budget_pause("release_gate_noop");
+            println!("BUDGET_PAUSE_NOOP_OK");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "seams::default_build_tests::budget_pause_is_noop_even_when_env_set",
+                "--nocapture",
+            ])
+            .env("AF_RELEASE_GATE_BUDGET_PAUSE_CHILD", "1")
+            .env("AF_TEST_BUDGET_PAUSE", "release_gate_noop")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("BUDGET_PAUSE_NOOP_OK"),
+            "default-build budget_pause child failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
