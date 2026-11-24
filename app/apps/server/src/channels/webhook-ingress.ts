@@ -1,68 +1,45 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { z } from "zod";
+import type { WakeTurnContext } from "../af/wake-provenance";
+import {
+  DELIVERY_ID_RE,
+  decodeStrictUtf8,
+  EVENT_TYPE_RE,
+  EXTERNAL_ALLOWED_ACTIONS,
+  EXTERNAL_FORBIDDEN_VERBS,
+  type ExternalAllowedAction,
+  type ExternalForbiddenVerb,
+  type ExternalProvenanceMetadata,
+  type ExternalRequestedAction,
+  type ExternalWebhookEvent,
+  MIN_SIGNING_SECRET_BYTES,
+  normalizeWebhookHeaders,
+  parseJsonObjectSafe,
+  parseWebhookProvider,
+  signWebhookPayload,
+  TIMESTAMP_SEC_RE,
+  verifyWebhookSignature,
+  WEBHOOK_PROVIDERS,
+  WebhookIngressError,
+  type WebhookIngressStatus,
+  type WebhookProvider,
+  WebhookProviderSchema,
+} from "./webhook-crypto";
 
-export const WEBHOOK_PROVIDERS = [
-  "github",
-  "linear",
-  "sentry",
-  "slack",
-  "calendar",
-  "mcp_event",
-  "custom",
-] as const;
-
-export type WebhookProvider = (typeof WEBHOOK_PROVIDERS)[number];
-
-export const EXTERNAL_FORBIDDEN_VERBS = [
-  "start_session",
-  "af_start",
-  "af_act",
-  "af_merge",
-  "af_abort",
-  "af_hold",
-  "af_ledger_write",
-] as const;
-
-export type ExternalForbiddenVerb = (typeof EXTERNAL_FORBIDDEN_VERBS)[number];
-
-export const EXTERNAL_ALLOWED_ACTIONS = ["inbox_proposal", "board_read", "record_signal"] as const;
-
-export type ExternalAllowedAction = (typeof EXTERNAL_ALLOWED_ACTIONS)[number];
-export type ExternalRequestedAction = ExternalAllowedAction | ExternalForbiddenVerb;
-
-export type WebhookIngressStatus = 400 | 401 | 403 | 409 | 413 | 429;
-
-export class WebhookIngressError extends Error {
-  constructor(
-    readonly status: WebhookIngressStatus,
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "WebhookIngressError";
-  }
-}
-
-export interface ExternalProvenanceTag {
-  readonly source: "external";
-  readonly provider: WebhookProvider;
-  readonly deliveryId: string;
-  readonly eventType: string;
-  readonly untrusted: true;
-  readonly canInvokeStartSession: false;
-  readonly canMutateAfLedger: false;
-  readonly requiresHumanApprovalForMutation: true;
-  readonly verifiedAt: string;
-}
-
-export interface ExternalWebhookEvent {
-  readonly provider: WebhookProvider;
-  readonly deliveryId: string;
-  readonly eventType: string;
-  readonly timestampSec: number;
-  readonly payload: Readonly<Record<string, unknown>>;
-  readonly provenance: ExternalProvenanceTag;
-}
+export {
+  EXTERNAL_ALLOWED_ACTIONS,
+  EXTERNAL_FORBIDDEN_VERBS,
+  type ExternalAllowedAction,
+  type ExternalForbiddenVerb,
+  type ExternalProvenanceMetadata,
+  type ExternalRequestedAction,
+  type ExternalWebhookEvent,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  WEBHOOK_PROVIDERS,
+  WebhookIngressError,
+  type WebhookIngressStatus,
+  type WebhookProvider,
+  WebhookProviderSchema,
+};
 
 export type WebhookPreFilterResult =
   | { readonly accept: true }
@@ -107,7 +84,8 @@ export type WebhookIngressResult =
       readonly dispatched: false;
       readonly provider: WebhookProvider;
       readonly deliveryId: string;
-      readonly provenance: ExternalProvenanceTag;
+      readonly provenance: ExternalProvenanceMetadata;
+      readonly wakeContext: WakeTurnContext;
     }
   | {
       readonly accepted: false;
@@ -120,71 +98,51 @@ export type WebhookIngressResult =
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_MAX_REPLAY_SKEW_SECONDS = 300;
 const DEFAULT_MAX_FUTURE_SKEW_SECONDS = 60;
+const DEDUP_SAFETY_BUFFER_SECONDS = 60;
 const DEFAULT_MAX_SEEN_DELIVERIES = 4_096;
-const MIN_SIGNING_SECRET_BYTES = 16;
-
-const DELIVERY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
-const EVENT_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-const TIMESTAMP_SEC_RE = /^\d{1,12}$/;
-const SIGNATURE_HEX_RE = /^sha256=([0-9a-fA-F]{64})$/;
-const FORBIDDEN_PROTO_KEYS: ReadonlySet<string> = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-]);
 const ALLOWED_ACTION_SET: ReadonlySet<string> = new Set(EXTERNAL_ALLOWED_ACTIONS);
 
-export const WebhookProviderSchema = z.enum(WEBHOOK_PROVIDERS);
-
-function normalizeHeaders(
-  headers: Readonly<Record<string, string | undefined>>,
-): ReadonlyMap<string, string> {
-  const lowered = new Map<string, string>();
-  for (const [rawKey, rawValue] of Object.entries(headers)) {
-    if (rawValue === undefined) continue;
-    const key = rawKey.toLowerCase();
-    const value = rawValue.trim();
-    if (lowered.has(key) && lowered.get(key) !== value) {
-      throw new WebhookIngressError(
-        400,
-        "conflicting_webhook_headers",
-        `Conflicting duplicate webhook header: ${key}`,
-      );
-    }
-    lowered.set(key, value);
+function requirePositiveIntOption(
+  value: number | undefined,
+  defaultValue: number,
+  minValue: number,
+  name: string,
+): number {
+  const resolved = value === undefined ? defaultValue : value;
+  if (typeof resolved !== "number" || !Number.isInteger(resolved) || resolved < minValue) {
+    throw new WebhookIngressError(
+      400,
+      "invalid_webhook_config",
+      `Webhook option ${name} must be an integer >= ${minValue}`,
+    );
   }
-  return lowered;
+  return resolved;
 }
 
-function parseJsonObjectSafe(rawText: string): Readonly<Record<string, unknown>> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText, (key, value) => {
-      if (FORBIDDEN_PROTO_KEYS.has(key)) {
-        throw new WebhookIngressError(
-          400,
-          "invalid_webhook_payload",
-          `Forbidden JSON property key: ${key}`,
-        );
-      }
-      return value;
-    });
-  } catch (err) {
-    if (err instanceof WebhookIngressError) throw err;
+function normalizeStringListOption(
+  items: readonly string[] | undefined,
+  name: string,
+): readonly string[] | undefined {
+  if (items === undefined) return undefined;
+  if (!Array.isArray(items)) {
     throw new WebhookIngressError(
       400,
-      "invalid_webhook_payload",
-      "Webhook body must be valid JSON",
+      "invalid_webhook_config",
+      `Webhook option ${name} must be an array of non-empty strings`,
     );
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new WebhookIngressError(
-      400,
-      "invalid_webhook_payload",
-      "Webhook JSON payload must be a plain object",
-    );
+  const normalized: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new WebhookIngressError(
+        400,
+        "invalid_webhook_config",
+        `Webhook option ${name} must contain only non-empty strings`,
+      );
+    }
+    normalized.push(item.trim().toLowerCase());
   }
-  return Object.freeze(parsed as Record<string, unknown>);
+  return Object.freeze(normalized);
 }
 
 function isBotPayload(payload: Readonly<Record<string, unknown>>): boolean {
@@ -203,65 +161,8 @@ function extractPayloadAction(payload: Readonly<Record<string, unknown>>): strin
   return typeof payload.action === "string" ? payload.action.trim().toLowerCase() : undefined;
 }
 
-export function signWebhookPayload(opts: {
-  readonly secret: string;
-  readonly timestampSec: number;
-  readonly rawBody: string | Buffer;
-}): string {
-  if (
-    typeof opts.secret !== "string" ||
-    Buffer.byteLength(opts.secret, "utf8") < MIN_SIGNING_SECRET_BYTES
-  ) {
-    throw new WebhookIngressError(
-      400,
-      "weak_signing_secret",
-      `Webhook signing secret must be at least ${MIN_SIGNING_SECRET_BYTES} bytes`,
-    );
-  }
-  if (!Number.isInteger(opts.timestampSec) || opts.timestampSec < 0) {
-    throw new WebhookIngressError(
-      400,
-      "invalid_webhook_timestamp",
-      "Webhook timestamp must be a non-negative integer in Unix seconds",
-    );
-  }
-  const bodyBuf = Buffer.isBuffer(opts.rawBody) ? opts.rawBody : Buffer.from(opts.rawBody, "utf8");
-  const prefixBuf = Buffer.from(`${opts.timestampSec}.`, "utf8");
-  const digest = createHmac("sha256", opts.secret).update(prefixBuf).update(bodyBuf).digest("hex");
-  return `sha256=${digest}`;
-}
-
-export function verifyWebhookSignature(opts: {
-  readonly secrets: readonly string[];
-  readonly timestampSec: number;
-  readonly rawBody: Buffer;
-  readonly signatureHeader: string | undefined;
-}): boolean {
-  if (!opts.signatureHeader) return false;
-  const match = SIGNATURE_HEX_RE.exec(opts.signatureHeader);
-  if (!match?.[1]) return false;
-  const providedBytes = Buffer.from(match[1], "hex");
-  if (providedBytes.length !== 32) return false;
-  const prefixBuf = Buffer.from(`${opts.timestampSec}.`, "utf8");
-
-  let matched = false;
-  for (const secret of opts.secrets) {
-    const expectedBytes = createHmac("sha256", secret)
-      .update(prefixBuf)
-      .update(opts.rawBody)
-      .digest();
-    if (
-      expectedBytes.length === providedBytes.length &&
-      timingSafeEqual(expectedBytes, providedBytes)
-    ) {
-      matched = true;
-    }
-  }
-  return matched;
-}
-
 export function assertExternalProvenanceAllowsAction(
-  provenance: ExternalProvenanceTag,
+  provenance: ExternalProvenanceMetadata,
   requestedAction: ExternalRequestedAction,
 ): void {
   if (
@@ -296,6 +197,7 @@ export class SignedWebhookIngress {
   private readonly onAccepted: ((event: ExternalWebhookEvent) => Promise<void> | void) | undefined;
   private readonly now: () => number;
   private readonly seenDeliveries = new Map<string, number>();
+  private readonly inFlightDeliveries = new Set<string>();
 
   constructor(opts: SignedWebhookIngressOptions) {
     if (!Array.isArray(opts.sources) || opts.sources.length === 0) {
@@ -306,66 +208,48 @@ export class SignedWebhookIngress {
       );
     }
     for (const source of opts.sources) {
-      const provider = WebhookProviderSchema.parse(source.provider);
-      if (this.sourcesByProvider.has(provider)) {
-        throw new WebhookIngressError(
-          400,
-          "duplicate_webhook_source",
-          `Duplicate webhook source configuration for provider: ${provider}`,
-        );
-      }
-      if (!Array.isArray(source.signingSecrets) || source.signingSecrets.length === 0) {
-        throw new WebhookIngressError(
-          400,
-          "weak_signing_secret",
-          `Webhook source ${provider} requires at least one signing secret`,
-        );
-      }
-      for (const secret of source.signingSecrets) {
-        if (
-          typeof secret !== "string" ||
-          Buffer.byteLength(secret, "utf8") < MIN_SIGNING_SECRET_BYTES
-        ) {
-          throw new WebhookIngressError(
-            400,
-            "weak_signing_secret",
-            `Webhook signing secret for ${provider} must be at least ${MIN_SIGNING_SECRET_BYTES} bytes`,
-          );
-        }
-      }
-      this.sourcesByProvider.set(
-        provider,
-        Object.freeze({
-          provider,
-          signingSecrets: Object.freeze([...source.signingSecrets]),
-          ...(source.allowedEventTypes
-            ? { allowedEventTypes: Object.freeze([...source.allowedEventTypes]) }
-            : {}),
-          ...(source.ignoredActions
-            ? {
-                ignoredActions: Object.freeze(
-                  source.ignoredActions.map((item: string) => item.trim().toLowerCase()),
-                ),
-              }
-            : {}),
-          ignoreBotSenders: source.ignoreBotSenders ?? true,
-        }),
-      );
+      this.registerSource(source);
     }
-
-    this.maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-    this.maxReplaySkewSeconds = opts.maxReplaySkewSeconds ?? DEFAULT_MAX_REPLAY_SKEW_SECONDS;
-    this.maxFutureSkewSeconds = opts.maxFutureSkewSeconds ?? DEFAULT_MAX_FUTURE_SKEW_SECONDS;
-    const minSafeDedupTtlMs = (this.maxReplaySkewSeconds + this.maxFutureSkewSeconds + 60) * 1_000;
-    this.dedupTtlMs = Math.max(opts.dedupTtlMs ?? minSafeDedupTtlMs, minSafeDedupTtlMs);
-    this.maxSeenDeliveries = opts.maxSeenDeliveries ?? DEFAULT_MAX_SEEN_DELIVERIES;
+    this.maxBodyBytes = requirePositiveIntOption(
+      opts.maxBodyBytes,
+      DEFAULT_MAX_BODY_BYTES,
+      1,
+      "maxBodyBytes",
+    );
+    this.maxReplaySkewSeconds = requirePositiveIntOption(
+      opts.maxReplaySkewSeconds,
+      DEFAULT_MAX_REPLAY_SKEW_SECONDS,
+      1,
+      "maxReplaySkewSeconds",
+    );
+    this.maxFutureSkewSeconds = requirePositiveIntOption(
+      opts.maxFutureSkewSeconds,
+      DEFAULT_MAX_FUTURE_SKEW_SECONDS,
+      0,
+      "maxFutureSkewSeconds",
+    );
+    const minSafeDedupTtlMs =
+      (this.maxReplaySkewSeconds + this.maxFutureSkewSeconds + DEDUP_SAFETY_BUFFER_SECONDS) * 1_000;
+    const requestedDedupTtlMs = requirePositiveIntOption(
+      opts.dedupTtlMs,
+      minSafeDedupTtlMs,
+      1,
+      "dedupTtlMs",
+    );
+    this.dedupTtlMs = Math.max(requestedDedupTtlMs, minSafeDedupTtlMs);
+    this.maxSeenDeliveries = requirePositiveIntOption(
+      opts.maxSeenDeliveries,
+      DEFAULT_MAX_SEEN_DELIVERIES,
+      1,
+      "maxSeenDeliveries",
+    );
     this.preFilter = opts.preFilter;
     this.onAccepted = opts.onAccepted;
     this.now = opts.now ?? Date.now;
   }
 
   async ingest(request: RawSignedWebhookRequest): Promise<WebhookIngressResult> {
-    const provider = WebhookProviderSchema.parse(request.provider);
+    const provider = parseWebhookProvider(request.provider);
     const source = this.sourcesByProvider.get(provider);
     if (!source) {
       throw new WebhookIngressError(
@@ -375,9 +259,112 @@ export class SignedWebhookIngress {
       );
     }
 
-    const rawBodyBuf = Buffer.isBuffer(request.rawBody)
-      ? request.rawBody
-      : Buffer.from(request.rawBody, "utf8");
+    const nowMs = this.now();
+    const rawBodyBuf = this.validateRawBodyBuffer(request.rawBody);
+    const verified = this.verifyEnvelopeAndSignature(source, request.headers, rawBodyBuf, nowMs);
+    const dedupKey = `${provider}:${verified.deliveryId}`;
+
+    if (this.isDuplicateDelivery(dedupKey, nowMs)) {
+      return {
+        accepted: false,
+        outcome: "duplicate",
+        dispatched: false,
+        provider,
+        deliveryId: verified.deliveryId,
+        provenance: verified.provenance,
+        wakeContext: verified.wakeContext,
+      };
+    }
+
+    const payload = parseJsonObjectSafe(decodeStrictUtf8(rawBodyBuf));
+    const event: ExternalWebhookEvent = Object.freeze({
+      provider,
+      deliveryId: verified.deliveryId,
+      eventType: verified.eventType,
+      timestampSec: verified.timestampSec,
+      payload,
+      provenance: verified.provenance,
+      wakeContext: verified.wakeContext,
+    });
+
+    const filterDecision = this.evaluatePreFilter(source, event);
+    if (!filterDecision.accept) {
+      this.commitDelivery(dedupKey, nowMs);
+      return {
+        accepted: false,
+        outcome: "filtered",
+        dispatched: false,
+        filterReason: filterDecision.reason,
+        event,
+      };
+    }
+
+    this.reserveInFlightDelivery(dedupKey, nowMs);
+    try {
+      if (this.onAccepted) {
+        await this.onAccepted(event);
+      }
+    } catch (err) {
+      this.inFlightDeliveries.delete(dedupKey);
+      throw err;
+    }
+    this.inFlightDeliveries.delete(dedupKey);
+    this.commitDelivery(dedupKey, nowMs);
+    return {
+      accepted: true,
+      outcome: "dispatched",
+      dispatched: true,
+      event,
+    };
+  }
+
+  private registerSource(source: WebhookSourceConfig): void {
+    const provider = parseWebhookProvider(source.provider);
+    if (this.sourcesByProvider.has(provider)) {
+      throw new WebhookIngressError(
+        400,
+        "duplicate_webhook_source",
+        `Duplicate webhook source configuration for provider: ${provider}`,
+      );
+    }
+    if (!Array.isArray(source.signingSecrets) || source.signingSecrets.length === 0) {
+      throw new WebhookIngressError(
+        400,
+        "weak_signing_secret",
+        `Webhook source ${provider} requires at least one signing secret`,
+      );
+    }
+    for (const secret of source.signingSecrets) {
+      if (
+        typeof secret !== "string" ||
+        Buffer.byteLength(secret, "utf8") < MIN_SIGNING_SECRET_BYTES
+      ) {
+        throw new WebhookIngressError(
+          400,
+          "weak_signing_secret",
+          `Webhook signing secret for ${provider} must be at least ${MIN_SIGNING_SECRET_BYTES} bytes`,
+        );
+      }
+    }
+    const allowedEventTypes = normalizeStringListOption(
+      source.allowedEventTypes,
+      "allowedEventTypes",
+    );
+    const ignoredActions = normalizeStringListOption(source.ignoredActions, "ignoredActions");
+    this.sourcesByProvider.set(
+      provider,
+      Object.freeze({
+        provider,
+        signingSecrets: Object.freeze([...source.signingSecrets]),
+        ...(allowedEventTypes ? { allowedEventTypes } : {}),
+        ...(ignoredActions ? { ignoredActions } : {}),
+        ignoreBotSenders: source.ignoreBotSenders ?? true,
+      }),
+    );
+  }
+
+  private validateRawBodyBuffer(rawBody: string | Buffer): Buffer {
+    const rawBodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, "utf8");
     if (rawBodyBuf.byteLength === 0 || rawBodyBuf.byteLength > this.maxBodyBytes) {
       throw new WebhookIngressError(
         413,
@@ -392,8 +379,22 @@ export class SignedWebhookIngress {
         "Webhook raw body must not contain null bytes",
       );
     }
+    return rawBodyBuf;
+  }
 
-    const headers = normalizeHeaders(request.headers);
+  private verifyEnvelopeAndSignature(
+    source: WebhookSourceConfig,
+    rawHeaders: Readonly<Record<string, string | undefined>>,
+    rawBodyBuf: Buffer,
+    nowMs: number,
+  ): {
+    readonly deliveryId: string;
+    readonly eventType: string;
+    readonly timestampSec: number;
+    readonly provenance: ExternalProvenanceMetadata;
+    readonly wakeContext: WakeTurnContext;
+  } {
+    const headers = normalizeWebhookHeaders(rawHeaders);
     const timestampHeader = headers.get("x-webhook-timestamp");
     if (!timestampHeader || !TIMESTAMP_SEC_RE.test(timestampHeader)) {
       throw new WebhookIngressError(
@@ -403,7 +404,6 @@ export class SignedWebhookIngress {
       );
     }
     const timestampSec = Number(timestampHeader);
-    const nowMs = this.now();
     const nowSec = Math.floor(nowMs / 1_000);
     if (
       timestampSec < nowSec - this.maxReplaySkewSeconds ||
@@ -416,21 +416,6 @@ export class SignedWebhookIngress {
       );
     }
 
-    const signatureHeader = headers.get("x-webhook-signature");
-    const signatureValid = verifyWebhookSignature({
-      secrets: source.signingSecrets,
-      timestampSec,
-      rawBody: rawBodyBuf,
-      signatureHeader,
-    });
-    if (!signatureValid) {
-      throw new WebhookIngressError(
-        401,
-        "invalid_webhook_signature",
-        "Webhook HMAC-SHA256 signature verification failed",
-      );
-    }
-
     const deliveryId = headers.get("x-webhook-delivery-id") ?? "";
     if (!DELIVERY_ID_RE.test(deliveryId)) {
       throw new WebhookIngressError(
@@ -439,7 +424,6 @@ export class SignedWebhookIngress {
         "Webhook request requires a valid X-Webhook-Delivery-Id header",
       );
     }
-
     const eventType = headers.get("x-webhook-event") ?? "";
     if (!EVENT_TYPE_RE.test(eventType)) {
       throw new WebhookIngressError(
@@ -449,9 +433,26 @@ export class SignedWebhookIngress {
       );
     }
 
-    const provenance: ExternalProvenanceTag = Object.freeze({
+    const signatureValid = verifyWebhookSignature({
+      secrets: source.signingSecrets,
+      provider: source.provider,
+      timestampSec,
+      deliveryId,
+      eventType,
+      rawBody: rawBodyBuf,
+      signatureHeader: headers.get("x-webhook-signature"),
+    });
+    if (!signatureValid) {
+      throw new WebhookIngressError(
+        401,
+        "invalid_webhook_signature",
+        "Webhook HMAC-SHA256 signature verification failed",
+      );
+    }
+
+    const provenance: ExternalProvenanceMetadata = Object.freeze({
       source: "external",
-      provider,
+      provider: source.provider,
       deliveryId,
       eventType,
       untrusted: true,
@@ -460,57 +461,20 @@ export class SignedWebhookIngress {
       requiresHumanApprovalForMutation: true,
       verifiedAt: new Date(nowMs).toISOString(),
     });
-
-    const isDuplicate = this.checkAndRecordDelivery(provider, deliveryId, nowMs);
-    if (isDuplicate) {
-      return {
-        accepted: false,
-        outcome: "duplicate",
-        dispatched: false,
-        provider,
-        deliveryId,
-        provenance,
-      };
-    }
-
-    const payload = parseJsonObjectSafe(rawBodyBuf.toString("utf8"));
-    const event: ExternalWebhookEvent = Object.freeze({
-      provider,
-      deliveryId,
-      eventType,
-      timestampSec,
-      payload,
-      provenance,
+    const wakeContext: WakeTurnContext = Object.freeze({
+      provenance: "external",
+      userTurnId: null,
+      turnNo: 0,
     });
-
-    const filterDecision = this.evaluatePreFilter(source, event);
-    if (!filterDecision.accept) {
-      return {
-        accepted: false,
-        outcome: "filtered",
-        dispatched: false,
-        filterReason: filterDecision.reason,
-        event,
-      };
-    }
-
-    assertExternalProvenanceAllowsAction(event.provenance, "inbox_proposal");
-    if (this.onAccepted) {
-      await this.onAccepted(event);
-    }
-    return {
-      accepted: true,
-      outcome: "dispatched",
-      dispatched: true,
-      event,
-    };
+    return { deliveryId, eventType, timestampSec, provenance, wakeContext };
   }
 
   private evaluatePreFilter(
     source: WebhookSourceConfig,
     event: ExternalWebhookEvent,
   ): WebhookPreFilterResult {
-    if (source.allowedEventTypes && !source.allowedEventTypes.includes(event.eventType)) {
+    const normalizedEventType = event.eventType.toLowerCase();
+    if (source.allowedEventTypes && !source.allowedEventTypes.includes(normalizedEventType)) {
       return { accept: false, reason: `event_type_not_allowed:${event.eventType}` };
     }
     if (source.ignoreBotSenders && isBotPayload(event.payload)) {
@@ -521,34 +485,63 @@ export class SignedWebhookIngress {
       return { accept: false, reason: `noisy_action_ignored:${action}` };
     }
     if (this.preFilter) {
-      return this.preFilter(event);
+      const result = this.preFilter(event);
+      if (
+        typeof result !== "object" ||
+        result === null ||
+        typeof result.accept !== "boolean" ||
+        (!result.accept && (typeof result.reason !== "string" || result.reason.trim().length === 0))
+      ) {
+        throw new WebhookIngressError(
+          400,
+          "invalid_prefilter_result",
+          "Webhook preFilter must return { accept: true } or { accept: false, reason }",
+        );
+      }
+      return result;
     }
     return { accept: true };
   }
 
-  private checkAndRecordDelivery(
-    provider: WebhookProvider,
-    deliveryId: string,
-    nowMs: number,
-  ): boolean {
+  private pruneExpiredDeliveries(nowMs: number): void {
     for (const [key, expiresAtMs] of this.seenDeliveries.entries()) {
       if (nowMs >= expiresAtMs) {
         this.seenDeliveries.delete(key);
       }
     }
-    const key = `${provider}:${deliveryId}`;
-    const existingExpiry = this.seenDeliveries.get(key);
-    if (existingExpiry !== undefined && nowMs < existingExpiry) {
-      return true;
-    }
-    if (this.seenDeliveries.size >= this.maxSeenDeliveries) {
+  }
+
+  private isDuplicateDelivery(dedupKey: string, nowMs: number): boolean {
+    this.pruneExpiredDeliveries(nowMs);
+    if (this.inFlightDeliveries.has(dedupKey)) return true;
+    const existingExpiry = this.seenDeliveries.get(dedupKey);
+    return existingExpiry !== undefined && nowMs < existingExpiry;
+  }
+
+  private reserveInFlightDelivery(dedupKey: string, nowMs: number): void {
+    this.pruneExpiredDeliveries(nowMs);
+    if (this.seenDeliveries.size + this.inFlightDeliveries.size >= this.maxSeenDeliveries) {
       throw new WebhookIngressError(
         429,
         "webhook_dedup_capacity_exceeded",
         "Signed webhook deduplication window is at capacity",
       );
     }
-    this.seenDeliveries.set(key, nowMs + this.dedupTtlMs);
-    return false;
+    this.inFlightDeliveries.add(dedupKey);
+  }
+
+  private commitDelivery(dedupKey: string, nowMs: number): void {
+    this.pruneExpiredDeliveries(nowMs);
+    if (
+      !this.seenDeliveries.has(dedupKey) &&
+      this.seenDeliveries.size + this.inFlightDeliveries.size >= this.maxSeenDeliveries
+    ) {
+      throw new WebhookIngressError(
+        429,
+        "webhook_dedup_capacity_exceeded",
+        "Signed webhook deduplication window is at capacity",
+      );
+    }
+    this.seenDeliveries.set(dedupKey, nowMs + this.dedupTtlMs);
   }
 }

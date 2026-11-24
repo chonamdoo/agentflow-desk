@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { WakeProvenanceRecorder } from "../src/af/wake-provenance";
 import {
   assertExternalProvenanceAllowsAction,
   EXTERNAL_ALLOWED_ACTIONS,
@@ -6,36 +7,35 @@ import {
   type ExternalWebhookEvent,
   SignedWebhookIngress,
   signWebhookPayload,
+  type WebhookPreFilterResult,
+  type WebhookProvider,
 } from "../src/channels/webhook-ingress";
 
 const TEST_SECRET = "whsec_test_signing_key_32_bytes_ok";
 const ROTATED_SECRET = "whsec_rotated_signing_key_32_bytes";
 
 function buildSignedRequest(opts: {
-  readonly provider?:
-    | "github"
-    | "linear"
-    | "sentry"
-    | "slack"
-    | "calendar"
-    | "mcp_event"
-    | "custom";
+  readonly provider?: WebhookProvider;
   readonly secret?: string;
   readonly timestampSec: number;
   readonly deliveryId: string;
   readonly eventType: string;
-  readonly rawBody: string;
+  readonly rawBody: string | Buffer;
   readonly signatureOverride?: string;
 }) {
+  const provider = opts.provider ?? "github";
   const signature =
     opts.signatureOverride ??
     signWebhookPayload({
       secret: opts.secret ?? TEST_SECRET,
+      provider,
       timestampSec: opts.timestampSec,
+      deliveryId: opts.deliveryId,
+      eventType: opts.eventType,
       rawBody: opts.rawBody,
     });
   return {
-    provider: opts.provider ?? "github",
+    provider,
     headers: {
       "X-Webhook-Timestamp": String(opts.timestampSec),
       "X-Webhook-Signature": signature,
@@ -46,8 +46,8 @@ function buildSignedRequest(opts: {
   };
 }
 
-describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () => {
-  it("rejects missing, tampered, malformed, or wrong-secret HMAC signatures and tampered timestamps with 401 without poisoning dedup", async () => {
+describe("P3 Signed External Webhook & Event Ingress (P2-B3, CONTRACTS §18.4)", () => {
+  it("binds provider, timestamp, deliveryId, eventType, and raw bytes in HMAC-SHA256 and rejects missing/tampered/swapped headers with 401 without poisoning dedup", async () => {
     const nowMs = Date.parse("2026-11-24T10:00:00.000Z");
     const nowSec = Math.floor(nowMs / 1_000);
     const onAccepted = vi.fn();
@@ -95,17 +95,21 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       ),
     ).rejects.toMatchObject({ status: 401, code: "invalid_webhook_signature" });
 
-    const validSigForBody = signWebhookPayload({
+    const validSig = signWebhookPayload({
       secret: TEST_SECRET,
+      provider: "github",
       timestampSec: nowSec,
+      deliveryId: "del-unauth-1",
+      eventType: "issues",
       rawBody,
     });
+
     await expect(
       ingress.ingest({
         provider: "github",
         headers: {
           "X-Webhook-Timestamp": String(nowSec),
-          "X-Webhook-Signature": validSigForBody,
+          "X-Webhook-Signature": validSig,
           "X-Webhook-Delivery-Id": "del-unauth-1",
           "X-Webhook-Event": "issues",
         },
@@ -118,9 +122,35 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
         provider: "github",
         headers: {
           "X-Webhook-Timestamp": String(nowSec + 1),
-          "X-Webhook-Signature": validSigForBody,
+          "X-Webhook-Signature": validSig,
           "X-Webhook-Delivery-Id": "del-unauth-1",
           "X-Webhook-Event": "issues",
+        },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "invalid_webhook_signature" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {
+          "X-Webhook-Timestamp": String(nowSec),
+          "X-Webhook-Signature": validSig,
+          "X-Webhook-Delivery-Id": "del-swapped-replay",
+          "X-Webhook-Event": "issues",
+        },
+        rawBody,
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "invalid_webhook_signature" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {
+          "X-Webhook-Timestamp": String(nowSec),
+          "X-Webhook-Signature": validSig,
+          "X-Webhook-Delivery-Id": "del-unauth-1",
+          "X-Webhook-Event": "pull_request",
         },
         rawBody,
       }),
@@ -139,10 +169,12 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects stale and far-future timestamp replays, deduplicates duplicate delivery_id, and supports secret rotation", async () => {
+  it("rejects stale/future replays, deduplicates completed and concurrent deliveries, allows retry after transient onAccepted error, and supports secret rotation", async () => {
     let nowMs = Date.parse("2026-11-24T10:00:00.000Z");
     const nowSec = () => Math.floor(nowMs / 1_000);
     const received: ExternalWebhookEvent[] = [];
+    let failOnce = true;
+
     const ingress = new SignedWebhookIngress({
       sources: [
         { provider: "github", signingSecrets: [TEST_SECRET, ROTATED_SECRET] },
@@ -151,7 +183,14 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       maxReplaySkewSeconds: 300,
       maxFutureSkewSeconds: 60,
       maxSeenDeliveries: 3,
-      onAccepted: (event) => {
+      onAccepted: async (event) => {
+        if (event.deliveryId === "del-transient" && failOnce) {
+          failOnce = false;
+          throw new Error("transient_downstream_failure");
+        }
+        if (event.deliveryId === "del-concurrent") {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
         received.push(event);
       },
       now: () => nowMs,
@@ -181,54 +220,75 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       ),
     ).rejects.toMatchObject({ status: 401, code: "webhook_timestamp_out_of_window" });
 
-    const first = await ingress.ingest(
-      buildSignedRequest({
-        secret: ROTATED_SECRET,
-        timestampSec: nowSec(),
-        deliveryId: "del-1",
-        eventType: "issues",
-        rawBody,
-      }),
-    );
-    expect(first.accepted).toBe(true);
-    expect(first.dispatched).toBe(true);
-    expect(received).toHaveLength(1);
+    await expect(
+      ingress.ingest(
+        buildSignedRequest({
+          timestampSec: nowSec(),
+          deliveryId: "del-transient",
+          eventType: "issues",
+          rawBody,
+        }),
+      ),
+    ).rejects.toThrowError("transient_downstream_failure");
 
-    const dup = await ingress.ingest(
+    const retryAfterFailure = await ingress.ingest(
       buildSignedRequest({
-        secret: ROTATED_SECRET,
         timestampSec: nowSec(),
-        deliveryId: "del-1",
+        deliveryId: "del-transient",
         eventType: "issues",
         rawBody,
       }),
     );
-    expect(dup.accepted).toBe(false);
-    expect(dup.outcome).toBe("duplicate");
-    expect(dup.dispatched).toBe(false);
-    expect(received).toHaveLength(1);
+    expect(retryAfterFailure.accepted).toBe(true);
+    expect(retryAfterFailure.outcome).toBe("dispatched");
+
+    const [c1, c2] = await Promise.all([
+      ingress.ingest(
+        buildSignedRequest({
+          secret: ROTATED_SECRET,
+          timestampSec: nowSec(),
+          deliveryId: "del-concurrent",
+          eventType: "issues",
+          rawBody,
+        }),
+      ),
+      ingress.ingest(
+        buildSignedRequest({
+          secret: ROTATED_SECRET,
+          timestampSec: nowSec(),
+          deliveryId: "del-concurrent",
+          eventType: "issues",
+          rawBody,
+        }),
+      ),
+    ]);
+    expect([c1.outcome, c2.outcome].sort()).toEqual(["dispatched", "duplicate"]);
+
+    const dupAfterDone = await ingress.ingest(
+      buildSignedRequest({
+        secret: ROTATED_SECRET,
+        timestampSec: nowSec(),
+        deliveryId: "del-concurrent",
+        eventType: "issues",
+        rawBody,
+      }),
+    );
+    expect(dupAfterDone.outcome).toBe("duplicate");
+    expect(dupAfterDone.dispatched).toBe(false);
 
     const sameDeliveryOtherProvider = await ingress.ingest(
       buildSignedRequest({
         provider: "linear",
         secret: ROTATED_SECRET,
         timestampSec: nowSec(),
-        deliveryId: "del-1",
+        deliveryId: "del-concurrent",
         eventType: "Issue",
         rawBody,
       }),
     );
     expect(sameDeliveryOtherProvider.accepted).toBe(true);
-    expect(received).toHaveLength(2);
+    expect(received).toHaveLength(3);
 
-    await ingress.ingest(
-      buildSignedRequest({
-        timestampSec: nowSec(),
-        deliveryId: "del-3",
-        eventType: "issues",
-        rawBody,
-      }),
-    );
     await expect(
       ingress.ingest(
         buildSignedRequest({
@@ -252,7 +312,7 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
     expect(afterWindowPrune.accepted).toBe(true);
   });
 
-  it("tags events with immutable source: external provenance and blocks start_session and all mutating af verbs (CONTRACTS §18.4)", async () => {
+  it("deep-freezes events, tags them with WakeProvenance external, and proves WakeProvenanceRecorder blocks start_session while allowing read/proposal actions (CONTRACTS §18.4)", async () => {
     const nowMs = Date.parse("2026-11-24T10:00:00.000Z");
     const nowSec = Math.floor(nowMs / 1_000);
     const ingress = new SignedWebhookIngress({
@@ -266,7 +326,7 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
         timestampSec: nowSec,
         deliveryId: "sentry-evt-99",
         eventType: "issue.created",
-        rawBody: JSON.stringify({ level: "error", title: "Unhandled timeout" }),
+        rawBody: JSON.stringify({ level: "error", issue: { number: 7, tags: ["prod"] } }),
       }),
     );
     expect(result.outcome).toBe("dispatched");
@@ -274,40 +334,92 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       throw new Error("Expected dispatched event");
     }
 
-    const { provenance } = result.event;
+    const { provenance, wakeContext, payload } = result.event;
     expect(provenance.source).toBe("external");
-    expect(provenance.provider).toBe("sentry");
+    expect(wakeContext).toEqual({ provenance: "external", userTurnId: null, turnNo: 0 });
     expect(provenance.untrusted).toBe(true);
     expect(provenance.canInvokeStartSession).toBe(false);
     expect(provenance.canMutateAfLedger).toBe(false);
     expect(provenance.requiresHumanApprovalForMutation).toBe(true);
+
+    expect(() => {
+      (payload.issue as { number: number }).number = 999;
+    }).toThrowError(TypeError);
+
+    const recorder = new WakeProvenanceRecorder();
+    recorder.recordTurn("pm-session-1", wakeContext);
+    const startPermission = recorder.canStartCard("pm-session-1");
+    expect(startPermission.ok).toBe(false);
+    expect(startPermission.reason).toBe("non_user_turn");
+    expect(startPermission.provenance).toBe("external");
 
     for (const forbidden of EXTERNAL_FORBIDDEN_VERBS) {
       expect(() => assertExternalProvenanceAllowsAction(provenance, forbidden)).toThrowError(
         expect.objectContaining({ status: 403, code: "external_provenance_escalation_denied" }),
       );
     }
-
     for (const allowed of EXTERNAL_ALLOWED_ACTIONS) {
       expect(() => assertExternalProvenanceAllowsAction(provenance, allowed)).not.toThrow();
     }
   });
 
-  it("drops noisy/no-op/bot events in deterministic Phase-Zero pre-filter with 0 downstream dispatches and rejects malformed or prototype-polluting payloads", async () => {
+  it("enforces Phase-Zero pre-filter, validates options/preFilter return/UTF-8/size/null-bytes/headers/providers, and blocks prototype pollution", async () => {
     const nowMs = Date.parse("2026-11-24T10:00:00.000Z");
     const nowSec = Math.floor(nowMs / 1_000);
     const onAccepted = vi.fn();
+    let corruptFilterReturn = false;
+
+    expect(
+      () =>
+        new SignedWebhookIngress({
+          sources: [{ provider: "github", signingSecrets: [TEST_SECRET] }],
+          dedupTtlMs: Number.NaN,
+        }),
+    ).toThrowError(expect.objectContaining({ status: 400, code: "invalid_webhook_config" }));
+
+    expect(
+      () =>
+        new SignedWebhookIngress({
+          sources: [{ provider: "github", signingSecrets: [TEST_SECRET] }],
+          maxReplaySkewSeconds: Number.NaN,
+        }),
+    ).toThrowError(expect.objectContaining({ status: 400, code: "invalid_webhook_config" }));
+
+    expect(
+      () =>
+        new SignedWebhookIngress({
+          sources: [
+            {
+              provider: "github",
+              signingSecrets: [TEST_SECRET],
+              ignoredActions: [123 as unknown as string],
+            },
+          ],
+        }),
+    ).toThrowError(expect.objectContaining({ status: 400, code: "invalid_webhook_config" }));
+
+    expect(
+      () =>
+        new SignedWebhookIngress({
+          sources: [{ provider: "github", signingSecrets: ["too-short"] }],
+        }),
+    ).toThrowError(expect.objectContaining({ status: 400, code: "weak_signing_secret" }));
+
     const ingress = new SignedWebhookIngress({
       sources: [
         {
           provider: "github",
           signingSecrets: [TEST_SECRET],
-          allowedEventTypes: ["issues", "pull_request"],
+          allowedEventTypes: ["Issues", "pull_request"],
           ignoredActions: ["labeled", "edited", "synchronize"],
           ignoreBotSenders: true,
         },
       ],
+      maxBodyBytes: 512,
       preFilter: (event) => {
+        if (corruptFilterReturn) {
+          return undefined as unknown as WebhookPreFilterResult;
+        }
         if (event.payload.draft === true) {
           return { accept: false, reason: "draft_pr_suppressed" };
         }
@@ -316,6 +428,61 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       onAccepted,
       now: () => nowMs,
     });
+
+    await expect(
+      ingress.ingest({
+        provider: "unknown_vendor" as unknown as WebhookProvider,
+        headers: {},
+        rawBody: "{}",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_webhook_provider" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {},
+        rawBody: "",
+      }),
+    ).rejects.toMatchObject({ status: 413, code: "webhook_payload_size_invalid" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {},
+        rawBody: "x".repeat(513),
+      }),
+    ).rejects.toMatchObject({ status: 413, code: "webhook_payload_size_invalid" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {},
+        rawBody: '{"a":"\0"}',
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_webhook_payload" });
+
+    await expect(
+      ingress.ingest({
+        provider: "github",
+        headers: {
+          "X-Webhook-Event": "issues",
+          "x-webhook-event": "pull_request",
+        },
+        rawBody: "{}",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "conflicting_webhook_headers" });
+
+    const invalidUtf8 = Buffer.from([0x7b, 0xff, 0xfe, 0x7d]);
+    await expect(
+      ingress.ingest(
+        buildSignedRequest({
+          timestampSec: nowSec,
+          deliveryId: "pf-bad-utf8",
+          eventType: "issues",
+          rawBody: invalidUtf8,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_webhook_payload" });
 
     const filteredByType = await ingress.ingest(
       buildSignedRequest({
@@ -364,6 +531,30 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
     }
     expect(onAccepted).not.toHaveBeenCalled();
 
+    corruptFilterReturn = true;
+    await expect(
+      ingress.ingest(
+        buildSignedRequest({
+          timestampSec: nowSec,
+          deliveryId: "pf-corrupt-filter",
+          eventType: "issues",
+          rawBody: JSON.stringify({ action: "opened" }),
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_prefilter_result" });
+    corruptFilterReturn = false;
+
+    const retryAfterCorruptFilter = await ingress.ingest(
+      buildSignedRequest({
+        timestampSec: nowSec,
+        deliveryId: "pf-corrupt-filter",
+        eventType: "ISSUES",
+        rawBody: JSON.stringify({ action: "opened" }),
+      }),
+    );
+    expect(retryAfterCorruptFilter.accepted).toBe(true);
+    expect(retryAfterCorruptFilter.outcome).toBe("dispatched");
+
     const protoPollutionRaw = '{"action":"opened","__proto__":{"isAdmin":true}}';
     await expect(
       ingress.ingest(
@@ -376,23 +567,6 @@ describe("P2-B3 Signed External Webhook & Event Ingress (CONTRACTS §18.4)", () 
       ),
     ).rejects.toMatchObject({ status: 400, code: "invalid_webhook_payload" });
 
-    expect(
-      () =>
-        new SignedWebhookIngress({
-          sources: [{ provider: "github", signingSecrets: ["too-short"] }],
-        }),
-    ).toThrowError(expect.objectContaining({ status: 400, code: "weak_signing_secret" }));
-
-    const actionable = await ingress.ingest(
-      buildSignedRequest({
-        timestampSec: nowSec,
-        deliveryId: "pf-ok",
-        eventType: "issues",
-        rawBody: JSON.stringify({ action: "opened", issue: { number: 77 } }),
-      }),
-    );
-    expect(actionable.accepted).toBe(true);
-    expect(actionable.outcome).toBe("dispatched");
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 });
