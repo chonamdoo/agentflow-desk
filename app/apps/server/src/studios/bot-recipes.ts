@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -154,6 +154,258 @@ export const ListRecipesQuerySchema = z
   .strict();
 
 export type ListRecipesQuery = z.infer<typeof ListRecipesQuerySchema>;
+
+export const PortableBotRecipePayloadSchema = z
+  .object({
+    name: singleLineText(1, 120),
+    category: StudioCategorySchema,
+    description: multiLineText(1, 600),
+    targetPlatforms: z.array(BotTargetPlatformSchema).min(1).max(12),
+    locales: z.array(LocaleCodeSchema).min(1).max(12),
+    pipelineStages: z.array(singleLineText(1, 80)).min(1).max(16),
+    criteriaMarkdown: multiLineText(1, 8000),
+    artifactTemplates: z.array(ArtifactTemplateSchema).min(1).max(16),
+    qaChecks: z.array(singleLineText(1, 160)).min(1).max(20),
+  })
+  .strict();
+
+export type PortableBotRecipePayload = z.infer<typeof PortableBotRecipePayloadSchema>;
+
+export const PortableBotRecipeBundleSchema = z
+  .object({
+    schema: z.literal(1),
+    kind: z.literal("agentflow.studio.bot_recipe"),
+    exportedAt: z.string().datetime(),
+    redactions: z
+      .object({
+        localPaths: z.number().int().nonnegative(),
+        privateUrls: z.number().int().nonnegative(),
+        studioIds: z.number().int().nonnegative(),
+      })
+      .strict(),
+    recipe: PortableBotRecipePayloadSchema,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  })
+  .strict();
+
+export type PortableBotRecipeBundle = z.infer<typeof PortableBotRecipeBundleSchema>;
+
+export const ImportPortableRecipeRequestSchema = z.union([
+  PortableBotRecipeBundleSchema,
+  z
+    .object({
+      bundle: PortableBotRecipeBundleSchema,
+      id: StudioIdSchema.optional(),
+      name: singleLineText(1, 120).optional(),
+    })
+    .strict(),
+]);
+
+export type ImportPortableRecipeRequest = z.infer<typeof ImportPortableRecipeRequestSchema>;
+
+const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
+  { kind: "github_token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
+  { kind: "github_pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { kind: "gitlab_pat", pattern: /\bglpat-[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "api_sk_token", pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "stripe_key", pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
+  { kind: "xai_token", pattern: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
+  { kind: "aws_access_key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { kind: "google_api_key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { kind: "hf_token", pattern: /\bhf_[A-Za-z0-9]{20,}\b/ },
+  { kind: "npm_token", pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
+  { kind: "pem_private_key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  {
+    kind: "jwt_token",
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  },
+  {
+    kind: "bearer_token",
+    pattern:
+      /(?:(?:Authorization|Proxy-Authorization)\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{8,}|\bBearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{12,})\b/i,
+  },
+  {
+    kind: "basic_auth",
+    pattern:
+      /(?:(?:Authorization|Proxy-Authorization)\s*:\s*Basic\s+[A-Za-z0-9+/]{8,}={0,2}|\bBasic\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{16,}={0,2})\b/,
+  },
+  { kind: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { kind: "url_credentials", pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:[^/\s@]+@/i },
+];
+
+const PRIVATE_HOST_EXPR =
+  "(?:localhost|127(?:\\.\\d{1,3}){3}|0\\.0\\.0\\.0|\\[::1\\]|\\[::\\]|\\[::ffff:[^\\]]+\\]|\\[f[cd][0-9a-f]{2}:[^\\]]+\\]|\\[fe[89ab][0-9a-f]:[^\\]]+\\]|10(?:\\.\\d{1,3}){3}|192\\.168(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2\\d|3[01])(?:\\.\\d{1,3}){2}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])(?:\\.\\d{1,3}){2}|169\\.254(?:\\.\\d{1,3}){2}|0x[0-9a-f]{6,8}|\\d{8,10}|[a-zA-Z0-9.-]+\\.(?:local|internal|lan|home\\.arpa|localhost))";
+
+const PRIVATE_URL_RE = new RegExp(
+  `\\b(?:https?|wss?|ftp|postgres(?:ql)?|redis|rediss|mongodb(?:\\+srv)?|amqps?):\\/\\/(?:[^/\\s@]+@)?${PRIVATE_HOST_EXPR}(?::\\d+)?(?:\\/[^\\s"'\`<>|)\\]}]*)?`,
+  "gi",
+);
+
+const PRIVATE_BARE_HOST_PORT_RE = new RegExp(
+  `(?<![A-Za-z0-9._@/-])${PRIVATE_HOST_EXPR}:\\d{2,5}(?:\\/[^\\s"'\`<>|)\\]}]*)?`,
+  "gi",
+);
+
+const FILE_URL_RE = /\bfile:\/\/[^\s"'`<>|)\]}]+/gi;
+const POSIX_LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:\/(?:Users|home|root|private|var|tmp|etc|opt|Volumes|mnt|srv|data|workspace|media)\/[^\s"'`<>|)\]}]+|~\/[^\s"'`<>|)\]}]+|\$(?:HOME|\{HOME\})\/[^\s"'`<>|)\]}]+)/g;
+const WINDOWS_LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:[A-Za-z]:[\\/][^\s"'`<>|)\]}]+|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|)\]}]+|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%[\\/][^\s"'`<>|)\]}]+)/gi;
+const SCOPED_STUDIO_ID_RE =
+  /(?<![A-Za-z0-9_-])(?:tpl-[a-z0-9][a-z0-9_-]{2,60}|(?:studio|sess|art|ev)-(?:[0-9a-f]{8,64}|[a-z0-9_-]*\d[a-z0-9_-]{1,60}))(?![A-Za-z0-9_-])/gi;
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function detectSecretToken(text: string): string | null {
+  for (const { kind, pattern } of SECRET_TOKEN_PATTERNS) {
+    if (pattern.test(text)) return kind;
+  }
+  return null;
+}
+
+function detectUnsanitizedLocalOrPrivate(text: string): string | null {
+  PRIVATE_URL_RE.lastIndex = 0;
+  if (PRIVATE_URL_RE.test(text)) return "private_url";
+  PRIVATE_BARE_HOST_PORT_RE.lastIndex = 0;
+  if (PRIVATE_BARE_HOST_PORT_RE.test(text)) return "private_url";
+  FILE_URL_RE.lastIndex = 0;
+  if (FILE_URL_RE.test(text)) return "local_path";
+  POSIX_LOCAL_PATH_RE.lastIndex = 0;
+  if (POSIX_LOCAL_PATH_RE.test(text)) return "local_path";
+  WINDOWS_LOCAL_PATH_RE.lastIndex = 0;
+  if (WINDOWS_LOCAL_PATH_RE.test(text)) return "local_path";
+  return null;
+}
+
+function assertNoSecretsInRecipeFields(
+  fields: readonly string[],
+  action: "export" | "import",
+): void {
+  for (const field of fields) {
+    const found = detectSecretToken(field);
+    if (found) {
+      throw badRequest(
+        `Recipe contains secret-shaped token (${found}) and cannot be ${action}ed`,
+        "recipe_secret_detected",
+      );
+    }
+  }
+}
+
+function assertNoUnsanitizedRefsInImport(fields: readonly string[]): void {
+  for (const field of fields) {
+    const found = detectUnsanitizedLocalOrPrivate(field);
+    if (found) {
+      throw badRequest(
+        `Portable recipe contains unsanitized ${found} and cannot be imported`,
+        "recipe_unsanitized_content",
+      );
+    }
+  }
+}
+
+function buildKnownStudioIdPattern(knownStudioIds: readonly string[]): RegExp | null {
+  const candidates = knownStudioIds.filter((id) => id.length >= 6 || /[-_\d]/.test(id));
+  if (candidates.length === 0) return null;
+  const sorted = [...new Set(candidates)].sort((a, b) => b.length - a.length);
+  return new RegExp(
+    `(?<![A-Za-z0-9_-])(?:${sorted.map(escapeRegexLiteral).join("|")})(?![A-Za-z0-9_-])`,
+    "g",
+  );
+}
+
+function collectRecipeTextFields(recipe: PortableBotRecipePayload): string[] {
+  const fields: string[] = [
+    recipe.name,
+    recipe.description,
+    ...recipe.pipelineStages,
+    recipe.criteriaMarkdown,
+    ...recipe.qaChecks,
+  ];
+  for (const tpl of recipe.artifactTemplates) {
+    fields.push(tpl.filename, tpl.initialContent, tpl.unverifiedReason);
+  }
+  return fields;
+}
+
+function canonicalPortableRecipeSha256(payload: PortableBotRecipePayload): string {
+  const normalized = PortableBotRecipePayloadSchema.parse(payload);
+  return createHash("sha256").update(JSON.stringify(normalized), "utf8").digest("hex");
+}
+
+function hexDigestsEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+interface RedactionCounters {
+  localPaths: number;
+  privateUrls: number;
+  studioIds: number;
+}
+
+function sanitizeRecipeText(
+  input: string,
+  knownStudioIdPattern: RegExp | null,
+  counters: RedactionCounters,
+): string {
+  let out = input;
+  out = out.replace(PRIVATE_URL_RE, () => {
+    counters.privateUrls += 1;
+    return "<PRIVATE_URL>";
+  });
+  out = out.replace(PRIVATE_BARE_HOST_PORT_RE, () => {
+    counters.privateUrls += 1;
+    return "<PRIVATE_URL>";
+  });
+  out = out.replace(FILE_URL_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  out = out.replace(POSIX_LOCAL_PATH_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  out = out.replace(WINDOWS_LOCAL_PATH_RE, () => {
+    counters.localPaths += 1;
+    return "<LOCAL_PATH>";
+  });
+  if (knownStudioIdPattern) {
+    out = out.replace(knownStudioIdPattern, () => {
+      counters.studioIds += 1;
+      return "<STUDIO_ID>";
+    });
+  }
+  out = out.replace(SCOPED_STUDIO_ID_RE, () => {
+    counters.studioIds += 1;
+    return "<STUDIO_ID>";
+  });
+  return out;
+}
+
+function sanitizeTemplateFilename(
+  filename: string,
+  knownStudioIds: readonly string[],
+  counters: RedactionCounters,
+): string {
+  let out = filename;
+  const candidates = knownStudioIds.filter((id) => id.length >= 6 || /[-_\d]/.test(id));
+  if (candidates.length > 0) {
+    const sorted = [...new Set(candidates)].sort((a, b) => b.length - a.length);
+    const pattern = new RegExp(sorted.map(escapeRegexLiteral).join("|"), "g");
+    out = out.replace(pattern, () => {
+      counters.studioIds += 1;
+      return "studio";
+    });
+  }
+  out = out.replace(SCOPED_STUDIO_ID_RE, () => {
+    counters.studioIds += 1;
+    return "studio";
+  });
+  return out;
+}
 
 const BUILTIN_TIMESTAMP = "2026-11-24T00:00:00.000Z";
 
@@ -625,5 +877,99 @@ export class BotRecipeCatalog {
     const next = [...structuredClone(this.customRecipes), cloned];
     this.persistAndCommit(next);
     return structuredClone(cloned);
+  }
+
+  exportSanitizedRecipe(recipeId: string): PortableBotRecipeBundle {
+    const source = this.getRecipe(recipeId);
+    const rawPayload: PortableBotRecipePayload = {
+      name: source.name,
+      category: source.category,
+      description: source.description,
+      targetPlatforms: [...source.targetPlatforms],
+      locales: [...source.locales],
+      pipelineStages: [...source.pipelineStages],
+      criteriaMarkdown: source.criteriaMarkdown,
+      artifactTemplates: structuredClone(source.artifactTemplates),
+      qaChecks: [...source.qaChecks],
+    };
+    assertNoSecretsInRecipeFields(collectRecipeTextFields(rawPayload), "export");
+    const knownStudioIds = this.store.listStudios().studios.map((studio) => studio.id);
+    const knownPattern = buildKnownStudioIdPattern(knownStudioIds);
+    const counters: RedactionCounters = { localPaths: 0, privateUrls: 0, studioIds: 0 };
+    const sanitizedCandidate = {
+      name: sanitizeRecipeText(rawPayload.name, knownPattern, counters),
+      category: rawPayload.category,
+      description: sanitizeRecipeText(rawPayload.description, knownPattern, counters),
+      targetPlatforms: rawPayload.targetPlatforms,
+      locales: rawPayload.locales,
+      pipelineStages: rawPayload.pipelineStages.map((stage) =>
+        sanitizeRecipeText(stage, knownPattern, counters),
+      ),
+      criteriaMarkdown: sanitizeRecipeText(rawPayload.criteriaMarkdown, knownPattern, counters),
+      artifactTemplates: rawPayload.artifactTemplates.map((tpl) => ({
+        filename: sanitizeTemplateFilename(tpl.filename, knownStudioIds, counters),
+        kind: tpl.kind,
+        mimeType: tpl.mimeType,
+        initialContent: sanitizeRecipeText(tpl.initialContent, knownPattern, counters),
+        unverifiedReason: sanitizeRecipeText(tpl.unverifiedReason, knownPattern, counters),
+      })),
+      qaChecks: rawPayload.qaChecks.map((check) =>
+        sanitizeRecipeText(check, knownPattern, counters),
+      ),
+    };
+    const parsedSanitized = PortableBotRecipePayloadSchema.safeParse(sanitizedCandidate);
+    if (!parsedSanitized.success) {
+      throw badRequest(
+        `Sanitized recipe exceeded portable schema constraints: ${z.prettifyError(parsedSanitized.error)}`,
+        "recipe_sanitization_overflow",
+      );
+    }
+    const sanitized = parsedSanitized.data;
+    assertNoSecretsInRecipeFields(collectRecipeTextFields(sanitized), "export");
+    const sha256 = canonicalPortableRecipeSha256(sanitized);
+    return PortableBotRecipeBundleSchema.parse({
+      schema: 1,
+      kind: "agentflow.studio.bot_recipe",
+      exportedAt: this.now().toISOString(),
+      redactions: counters,
+      recipe: sanitized,
+      sha256,
+    });
+  }
+
+  importPortableRecipe(rawInput: ImportPortableRecipeRequest): BotRecipe {
+    const parsed = ImportPortableRecipeRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw badRequest(z.prettifyError(parsed.error), "invalid_portable_recipe");
+    }
+    const bundle = "bundle" in parsed.data ? parsed.data.bundle : parsed.data;
+    const overrideId = "bundle" in parsed.data ? parsed.data.id : undefined;
+    const overrideName = "bundle" in parsed.data ? parsed.data.name : undefined;
+    const expectedSha = canonicalPortableRecipeSha256(bundle.recipe);
+    if (!hexDigestsEqual(bundle.sha256, expectedSha)) {
+      throw conflict(
+        "Portable recipe bundle failed SHA-256 integrity check",
+        "recipe_integrity_mismatch",
+      );
+    }
+    const candidateFields = [
+      ...collectRecipeTextFields(bundle.recipe),
+      ...(overrideId ? [overrideId] : []),
+      ...(overrideName ? [overrideName] : []),
+    ];
+    assertNoSecretsInRecipeFields(candidateFields, "import");
+    assertNoUnsanitizedRefsInImport(candidateFields);
+    return this.createCustomRecipe({
+      ...(overrideId ? { id: overrideId } : {}),
+      name: overrideName ?? bundle.recipe.name,
+      category: bundle.recipe.category,
+      description: bundle.recipe.description,
+      targetPlatforms: bundle.recipe.targetPlatforms,
+      locales: bundle.recipe.locales,
+      pipelineStages: bundle.recipe.pipelineStages,
+      criteriaMarkdown: bundle.recipe.criteriaMarkdown,
+      artifactTemplates: bundle.recipe.artifactTemplates,
+      qaChecks: bundle.recipe.qaChecks,
+    });
   }
 }

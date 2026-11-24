@@ -1,4 +1,5 @@
 import { type Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { getRequestMobileSession } from "../network/ingress";
 import { errorResponse, jsonBody, queryOf } from "../routes/validate";
@@ -12,6 +13,7 @@ import {
   BotRecipeCatalog,
   CloneBotRecipeRequestSchema,
   CreateBotRecipeRequestSchema,
+  ImportPortableRecipeRequestSchema,
   ListRecipesQuerySchema,
 } from "./bot-recipes";
 import type { StudioStore } from "./studio-store";
@@ -25,6 +27,7 @@ import {
   ListStudiosQuerySchema,
   ListVaultQuerySchema,
   RegisterDeliverableRequestSchema,
+  StudioIdSchema,
   UpdateStudioRequestSchema,
   UpdateStudioSessionRequestSchema,
 } from "./studio-types";
@@ -34,13 +37,25 @@ export interface StudioRoutesDeps {
   recipes?: BotRecipeCatalog;
   getMobileSession?: (c: Context) => { id?: string; scope: string } | undefined;
   resolveVerifiedActor?: (c: Context) => VerifiedStudioActor | undefined;
+  maxBackupVerifyBodyBytes?: number;
   log?: (message: string) => void;
 }
 
 const READONLY_SAFE_METHODS = new Set(["GET", "HEAD"]);
+const DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES = 16 * 1024 * 1024;
+const BackupManifestQuerySchema = z.object({ studioId: StudioIdSchema.optional() }).strict();
 
 function isBotCommandPath(path: string): boolean {
   return path === "/bot/command" || path.endsWith("/studios/bot/command");
+}
+
+function isHostAdminBackupPath(path: string): boolean {
+  return (
+    path === "/backup/manifest" ||
+    path === "/backup/verify" ||
+    path.endsWith("/studios/backup/manifest") ||
+    path.endsWith("/studios/backup/verify")
+  );
 }
 
 function contentDispositionAttachment(filename: string): string {
@@ -96,6 +111,17 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.use("*", async (c, next) => {
     const method = c.req.method.toUpperCase();
     const session = resolveMobileSession(c);
+    if (session && isHostAdminBackupPath(c.req.path)) {
+      return c.json(
+        {
+          error: {
+            code: "mobile_scope_denied",
+            message: "Mobile sessions cannot access raw off-host studio backups.",
+          },
+        },
+        403,
+      );
+    }
     const isBotCommandDispatch = method === "POST" && isBotCommandPath(c.req.path);
     if (
       session?.scope === "mobile:readonly" &&
@@ -141,6 +167,13 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     return c.json({ recipes: list, totalCount: list.length });
   });
 
+  app.post("/recipes/import", async (c) => {
+    const raw = await parseJsonObject(c);
+    const input = parseStrict(ImportPortableRecipeRequestSchema, raw);
+    const imported = recipes.importPortableRecipe(input);
+    return c.json({ recipe: imported }, 201);
+  });
+
   app.get("/recipes/:recipeId", (c) => {
     const recipe = recipes.getRecipe(c.req.param("recipeId"));
     return c.json({ recipe });
@@ -151,9 +184,40 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
     return c.json({ recipe: created }, 201);
   });
 
+  app.post("/recipes/:recipeId/export", (c) => {
+    const bundle = recipes.exportSanitizedRecipe(c.req.param("recipeId"));
+    return c.json({ bundle });
+  });
+
   app.post("/recipes/:recipeId/clone", jsonBody(CloneBotRecipeRequestSchema), (c) => {
     const cloned = recipes.cloneRecipe(c.req.param("recipeId"), c.req.valid("json"));
     return c.json({ recipe: cloned }, 201);
+  });
+
+  app.get("/backup/manifest", queryOf(BackupManifestQuerySchema), (c) => {
+    const q = c.req.valid("query");
+    const bundle = deps.store.exportBackupManifest(q.studioId);
+    return c.json({ bundle });
+  });
+
+  const backupVerifyBodyLimit = bodyLimit({
+    maxSize: deps.maxBackupVerifyBodyBytes ?? DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES,
+    onError: (c) =>
+      c.json(
+        {
+          error: {
+            code: "payload_too_large",
+            message: `Request body exceeds maximum size of ${deps.maxBackupVerifyBodyBytes ?? DEFAULT_MAX_BACKUP_VERIFY_BODY_BYTES} bytes`,
+          },
+        },
+        413,
+      ),
+  });
+
+  app.post("/backup/verify", backupVerifyBodyLimit, async (c) => {
+    const raw = await parseJsonObject(c);
+    const verification = deps.store.verifyBackupManifest(raw);
+    return c.json({ verification }, verification.valid ? 200 : 422);
   });
 
   app.post("/bot/command", async (c) => {
