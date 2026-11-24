@@ -32,17 +32,39 @@ const FORBIDDEN_SQL_WORDS = new Set([
   "trigger",
   "load_extension",
   "recursive",
+  "with",
+  "values",
+  "explain",
+  "analyze",
+  "begin",
+  "commit",
+  "rollback",
+  "savepoint",
+  "release",
   "join",
+  "cross",
+  "natural",
+  "left",
+  "right",
+  "full",
+  "inner",
+  "outer",
   "union",
   "intersect",
   "except",
   "over",
   "window",
+  "like",
+  "glob",
+  "regexp",
+  "match",
   "sqlite_master",
   "sqlite_schema",
   "sqlite_temp_master",
   "sqlite_temp_schema",
 ]);
+
+const MAX_TABULAR_SQL_PAREN_DEPTH = 32;
 
 const ALLOWED_TABULAR_SQL_FUNCTIONS = new Set([
   "count",
@@ -83,8 +105,6 @@ const NON_FUNCTION_SQL_KEYWORDS = new Set([
   "between",
   "having",
   "is",
-  "like",
-  "glob",
   "distinct",
   "all",
 ]);
@@ -462,6 +482,7 @@ function assertReadOnlyTabularSql(sql: string): string {
   let selectCount = 0;
   let fromIndex = -1;
   let fromCount = 0;
+  let parenDepth = 0;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
@@ -469,16 +490,35 @@ function assertReadOnlyTabularSql(sql: string): string {
       continue;
     }
     if (tok.kind === "word") {
-      if (FORBIDDEN_SQL_WORDS.has(tok.lower)) {
+      if (
+        FORBIDDEN_SQL_WORDS.has(tok.lower) ||
+        tok.lower.startsWith("pragma_") ||
+        tok.lower.startsWith("sqlite_")
+      ) {
         throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
       }
       if (tok.lower === "select") {
+        if (parenDepth !== 0) {
+          throw new Error("E_TABULAR_SQL_SUBQUERY_FORBIDDEN");
+        }
         selectCount += 1;
       } else if (tok.lower === "from") {
+        if (parenDepth !== 0) {
+          throw new Error("E_TABULAR_SQL_SINGLE_TABLE_REQUIRED");
+        }
         fromCount += 1;
         fromIndex = i;
       }
+    } else if (tok.kind === "quoted_ident") {
+      const lowered = tok.text.toLowerCase();
+      if (lowered.startsWith("pragma_") || lowered.startsWith("sqlite_")) {
+        throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+      }
     } else if (tok.kind === "lparen") {
+      parenDepth += 1;
+      if (parenDepth > MAX_TABULAR_SQL_PAREN_DEPTH) {
+        throw new Error("E_TABULAR_SQL_PAREN_DEPTH_EXCEEDED");
+      }
       const prev = tokens[i - 1];
       if (prev) {
         if (prev.kind === "quoted_ident" || prev.kind === "string" || prev.kind === "number") {
@@ -492,7 +532,16 @@ function assertReadOnlyTabularSql(sql: string): string {
           throw new Error(`E_TABULAR_SQL_FUNCTION_NOT_ALLOWED:${prev.lower}`);
         }
       }
+    } else if (tok.kind === "rparen") {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        throw new Error("E_TABULAR_SQL_UNBALANCED_PARENS");
+      }
     }
+  }
+
+  if (parenDepth !== 0) {
+    throw new Error("E_TABULAR_SQL_UNBALANCED_PARENS");
   }
 
   if (selectCount !== 1) {
@@ -632,8 +681,8 @@ export function executeBoundedTabularQuery(input: {
       P45_WORKFLOW_LIMITS.handedInputMaxBytes,
     );
 
-    const wrappedSql = `SELECT * FROM (${safeSql}) LIMIT ${effectiveMaxRows + 1}`;
-    const stmt = memDb.prepare(wrappedSql);
+    memDb.exec("PRAGMA query_only = ON");
+    const stmt = memDb.prepare(safeSql);
     const boundedRows: Array<Record<string, unknown>> = [];
     let truncated = false;
     let seenCount = 0;

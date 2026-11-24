@@ -552,6 +552,46 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         }),
       ).toThrow("E_TABULAR_SQL_SUBQUERY_FORBIDDEN");
 
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE 1) AS t, rows AS a, rows AS b WHERE (1",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_UNBALANCED_PARENS");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE 1) AS t, pragma_function_list AS p WHERE (1",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_UNBALANCED_PARENS");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT name FROM pragma_function_list",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT id FROM rows WHERE id LIKE '%a%a%a%a%a%a%a%a%a%b'",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
+
       const csvCollisionRes = executeBoundedTabularQuery({
         format: "csv",
         source: "a-b,a_b\n10,20\n",
