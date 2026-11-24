@@ -1,12 +1,14 @@
 use std::fmt::Write as _;
 
-use af_core::ledger::Record;
+use af_core::ledger::{Record, sha256_hex};
 use af_core::record::{
-    GateOutcome, Payload, ReadCoverage, ReviewCoverageState, ReviewVerdict, VerifyResult,
+    GateOutcome, Payload, ReadCoverage, ReceiptRef, ReviewCoverageState, ReviewVerdict,
+    VerifyResult,
 };
 use serde_json::{Map, Value, json};
 
 use crate::cost::{RunIndex, calls, snapshot};
+use crate::store::RunDir;
 use crate::{Outcome, line};
 
 pub(crate) const USAGE: &str = "usage: af retro [--run <uuidv7>] [--json]\nRead-only ledger analysis and factory self-improvement recommendations.\n";
@@ -56,12 +58,16 @@ struct RunSummary {
     verify_incomplete: u64,
     verify_invalid: u64,
     verify_flaky: u64,
+    max_same_gate_failures: u64,
     review_request_changes: u64,
     rework_renders: u64,
     calls: u64,
     known_usd: f64,
     usd_missing: u64,
     effort_drift_calls: u64,
+    model_drift_calls: u64,
+    model_missing: u64,
+    worker_reviewer_same_model: u64,
     skill_reads: u64,
     duplicate_skill_reads: u64,
     budget_over_renders: u64,
@@ -86,6 +92,9 @@ struct RetroMetrics {
     contract_broken: u64,
     test_first: u64,
     failing_gates: Vec<(String, u64)>,
+    thrashing_gates: Vec<(String, u64)>,
+    retry_thrash_runs: u64,
+    max_same_gate_failures_per_run: u64,
     max_verify_failed_per_run: u64,
     calls: u64,
     known_usd: f64,
@@ -93,6 +102,9 @@ struct RetroMetrics {
     effort_drift_calls: u64,
     effort_unknown_calls: u64,
     model_drift_calls: u64,
+    model_missing: u64,
+    worker_reviewer_same_model_runs: u64,
+    same_model_pairs: Vec<((String, String), u64)>,
     review_total: u64,
     review_approve: u64,
     review_request_changes: u64,
@@ -145,10 +157,106 @@ struct Recommendation {
     action: &'static str,
 }
 
+const MAX_RECEIPT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn model_provider_key(model_observed: &str) -> (String, String) {
+    let trimmed = model_observed.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('/')
+        && !prefix.is_empty()
+        && !rest.is_empty()
+    {
+        return (prefix.to_ascii_lowercase(), rest.to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let provider = if lower.starts_with("claude") {
+        "claude"
+    } else if lower.starts_with("codex")
+        || lower.starts_with("gpt-")
+        || lower == "o1"
+        || lower.starts_with("o1-")
+        || lower == "o3"
+        || lower.starts_with("o3-")
+        || lower == "o4"
+        || lower.starts_with("o4-")
+    {
+        "codex"
+    } else if lower.starts_with("gemini") {
+        "gemini"
+    } else {
+        "unknown"
+    };
+    (provider.to_owned(), trimmed.to_owned())
+}
+
+fn read_pinned_receipt(dir: &RunDir, seq: u64, expected: &ReceiptRef) -> Option<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+
+    if expected.bytes > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let verify_fd = openat(
+        dir.directory_fd(),
+        "verify",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let fd = openat(
+        &verify_fd,
+        format!("{seq}.json"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    let st_size = u64::try_from(st.st_size).ok()?;
+    if st_size != expected.bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(expected.bytes).ok()?);
+    std::fs::File::from(fd)
+        .take(MAX_RECEIPT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != expected.bytes || sha256_hex(&bytes) != expected.sha256 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn receipt_failed_gates(dir: &RunDir, seq: u64, expected: Option<&ReceiptRef>) -> Vec<String> {
+    let Some(receipt_ref) = expected else {
+        return Vec::new();
+    };
+    let Some(bytes) = read_pinned_receipt(dir, seq, receipt_ref) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut gates = Vec::new();
+    for g in val["gates"].as_array().into_iter().flatten() {
+        if g["outcome"].as_str() == Some("fail")
+            && g["required"].as_bool() == Some(true)
+            && g["mode"].as_str() != Some("observe")
+            && let Some(id) = g["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && !gates.iter().any(|seen| seen == id)
+        {
+            gates.push(id.to_owned());
+        }
+    }
+    gates
+}
+
 fn analyze_run(
     metrics: &mut RetroMetrics,
     run_id: &str,
     records: &[Record],
+    run_dir: Option<&RunDir>,
 ) -> Result<(), (String, u8)> {
     let mut per_run = RunSummary {
         run: run_id.to_owned(),
@@ -156,6 +264,7 @@ fn analyze_run(
         ..RunSummary::default()
     };
     let mut run_skill_reads: Vec<(SkillReadDupKey, u64)> = Vec::new();
+    let mut run_gate_failures: Vec<(String, u64)> = Vec::new();
     let mut run_full_reads = 0u64;
     let mut run_partial_reads = 0u64;
 
@@ -190,16 +299,31 @@ fn analyze_run(
                     VerifyResult::Fail => {
                         metrics.verify_failed = metrics.verify_failed.saturating_add(1);
                         per_run.verify_failed = per_run.verify_failed.saturating_add(1);
-                        let mut recorded_gate = false;
-                        for g in &v.observed {
-                            if g.outcome == GateOutcome::Fail {
-                                bump_count(&mut metrics.failing_gates, g.gate.clone());
-                                recorded_gate = true;
+                        if v.rerun_seq.is_none() {
+                            let required_gates = run_dir
+                                .map(|dir| {
+                                    receipt_failed_gates(dir, record.seq, v.receipt.as_ref())
+                                })
+                                .unwrap_or_default();
+                            let mut failing_gates = required_gates.clone();
+                            for g in &v.observed {
+                                if g.outcome == GateOutcome::Fail
+                                    && !failing_gates.iter().any(|seen| seen == &g.gate)
+                                {
+                                    failing_gates.push(g.gate.clone());
+                                }
                             }
-                        }
-                        if !recorded_gate {
-                            let fallback = v.stack_id.as_deref().unwrap_or("verify");
-                            bump_count(&mut metrics.failing_gates, fallback.to_owned());
+                            if failing_gates.is_empty() {
+                                let fallback = v.stack_id.as_deref().unwrap_or("verify").to_owned();
+                                bump_count(&mut metrics.failing_gates, fallback);
+                            } else {
+                                for gate in failing_gates {
+                                    bump_count(&mut metrics.failing_gates, gate);
+                                }
+                            }
+                            for gate in required_gates {
+                                bump_count(&mut run_gate_failures, gate);
+                            }
                         }
                     }
                     VerifyResult::Error => {
@@ -315,6 +439,8 @@ fn analyze_run(
     }
 
     let cost_rows = calls(run_id, records)?;
+    let mut run_worker_models: Vec<(String, String)> = Vec::new();
+    let mut run_reviewer_models: Vec<(String, String)> = Vec::new();
     for row in &cost_rows {
         metrics.calls = metrics.calls.saturating_add(1);
         per_run.calls = per_run.calls.saturating_add(1);
@@ -331,16 +457,72 @@ fn analyze_run(
         } else if !row["effort"].is_null() && row["effort_observed"].is_null() {
             metrics.effort_unknown_calls = metrics.effort_unknown_calls.saturating_add(1);
         }
-        if let (Some(req), Some(obs)) = (
-            row["model_requested"].as_str(),
-            row["model_observed"].as_str(),
-        ) && req != obs
-        {
-            metrics.model_drift_calls = metrics.model_drift_calls.saturating_add(1);
+        let model_observed = row["model_observed"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(obs) = model_observed {
+            if let Some(req) = row["model_requested"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && req != obs
+            {
+                metrics.model_drift_calls = metrics.model_drift_calls.saturating_add(1);
+                per_run.model_drift_calls = per_run.model_drift_calls.saturating_add(1);
+            }
+            let key = model_provider_key(obs);
+            match row["kind"].as_str() {
+                Some("worker" | "host") if !run_worker_models.contains(&key) => {
+                    run_worker_models.push(key);
+                }
+                Some("reviewer") if !run_reviewer_models.contains(&key) => {
+                    run_reviewer_models.push(key);
+                }
+                _ => {}
+            }
+        } else {
+            metrics.model_missing = metrics.model_missing.saturating_add(1);
+            per_run.model_missing = per_run.model_missing.saturating_add(1);
         }
     }
     if !metrics.known_usd.is_finite() {
         return Err(("retro cost USD total overflow".to_owned(), 2));
+    }
+
+    let mut run_max_gate_failures = 0u64;
+    let mut run_had_thrash = false;
+    for (gate, count) in &run_gate_failures {
+        run_max_gate_failures = run_max_gate_failures.max(*count);
+        if *count >= 3 {
+            run_had_thrash = true;
+            if let Some((_, existing)) = metrics.thrashing_gates.iter_mut().find(|(g, _)| g == gate)
+            {
+                *existing = (*existing).max(*count);
+            } else {
+                metrics.thrashing_gates.push((gate.clone(), *count));
+            }
+        }
+    }
+    per_run.max_same_gate_failures = run_max_gate_failures;
+    metrics.max_same_gate_failures_per_run = metrics
+        .max_same_gate_failures_per_run
+        .max(run_max_gate_failures);
+    if run_had_thrash {
+        metrics.retry_thrash_runs = metrics.retry_thrash_runs.saturating_add(1);
+    }
+
+    let mut run_same_model = 0u64;
+    for pair in &run_worker_models {
+        if run_reviewer_models.contains(pair) {
+            run_same_model = run_same_model.saturating_add(1);
+            bump_count(&mut metrics.same_model_pairs, pair.clone());
+        }
+    }
+    if run_same_model > 0 {
+        per_run.worker_reviewer_same_model = run_same_model;
+        metrics.worker_reviewer_same_model_runs =
+            metrics.worker_reviewer_same_model_runs.saturating_add(1);
     }
 
     match per_run.status {
@@ -398,6 +580,23 @@ fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
             action: "Isolate the failing verify gate, add a fast targeted pre-check, or capture the fix pattern into a reusable skill runbook.",
         });
     }
+    if metrics.retry_thrash_runs > 0 {
+        let top = ranked_counts(&metrics.thrashing_gates, 3)
+            .into_iter()
+            .map(|(g, c)| format!("{g} ({c}x/run)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(Recommendation {
+            code: "retry_thrash_detected",
+            severity: "high",
+            category: "verify",
+            evidence: format!(
+                "{} run(s) hit >= 3 failed verify attempts on the same gate (max {}/run; gates: {})",
+                metrics.retry_thrash_runs, metrics.max_same_gate_failures_per_run, top
+            ),
+            action: "Halt or escalate after 3 failed attempts on the same gate with raw gate output rather than continuing blind retries.",
+        });
+    }
     if metrics.verify_flaky > 0 {
         out.push(Recommendation {
             code: "flaky_verify_gates",
@@ -429,6 +628,30 @@ fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
                 metrics.effort_drift_calls, metrics.calls
             ),
             action: "Align provider launch flags and profile effort settings so observed effort matches requested effort.",
+        });
+    }
+    if metrics.model_drift_calls > 0 {
+        out.push(Recommendation {
+            code: "model_drift_detected",
+            severity: "medium",
+            category: "cost",
+            evidence: format!(
+                "{} of {} cost.call records drifted between requested and observed model",
+                metrics.model_drift_calls, metrics.calls
+            ),
+            action: "Check provider model aliases, fallbacks, and profile model pins so observed models match requested models.",
+        });
+    }
+    if metrics.model_missing > 0 {
+        out.push(Recommendation {
+            code: "missing_model_observations",
+            severity: "medium",
+            category: "cost",
+            evidence: format!(
+                "{} of {} cost.call records are missing observed model telemetry",
+                metrics.model_missing, metrics.calls
+            ),
+            action: "Ensure provider adapters capture observed model identifiers so cross-run model comparisons remain attributable.",
         });
     }
     if metrics.usd_missing > 0 {
@@ -473,6 +696,23 @@ fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
                 metrics.ungrounded_findings
             ),
             action: "Tighten review diff chunking/angles and inspect reviewer provider health to keep coverage complete and grounded.",
+        });
+    }
+    if metrics.worker_reviewer_same_model_runs > 0 {
+        let top = ranked_counts(&metrics.same_model_pairs, 3)
+            .into_iter()
+            .map(|((p, m), c)| format!("{p}/{m} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(Recommendation {
+            code: "worker_reviewer_same_model",
+            severity: "medium",
+            category: "review",
+            evidence: format!(
+                "{} run(s) shared identical (provider, model) between worker and reviewer ({top})",
+                metrics.worker_reviewer_same_model_runs
+            ),
+            action: "Configure distinct reviewer providers or models from the worker model to reduce self-enhancement review bias.",
         });
     }
     if metrics.budget_over_renders > 0 || metrics.truncated_renders > 0 {
@@ -553,12 +793,16 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
                 "verify_incomplete": r.verify_incomplete,
                 "verify_invalid": r.verify_invalid,
                 "verify_flaky": r.verify_flaky,
+                "max_same_gate_failures": r.max_same_gate_failures,
                 "review_request_changes": r.review_request_changes,
                 "rework_renders": r.rework_renders,
                 "calls": r.calls,
                 "known_usd": r.known_usd,
                 "usd_missing": r.usd_missing,
                 "effort_drift_calls": r.effort_drift_calls,
+                "model_drift_calls": r.model_drift_calls,
+                "model_missing": r.model_missing,
+                "worker_reviewer_same_model": r.worker_reviewer_same_model,
                 "skill_reads": r.skill_reads,
                 "duplicate_skill_reads": r.duplicate_skill_reads,
                 "budget_over_renders": r.budget_over_renders,
@@ -601,6 +845,8 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             "flaky": metrics.verify_flaky,
             "contract_broken": metrics.contract_broken,
             "test_first": metrics.test_first,
+            "retry_thrash_runs": metrics.retry_thrash_runs,
+            "max_same_gate_failures_per_run": metrics.max_same_gate_failures_per_run,
             "failing_gates": Value::Object(failing_gates_map),
         },
         "cost": {
@@ -611,6 +857,7 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             "effort_drift_calls": metrics.effort_drift_calls,
             "effort_unknown_calls": metrics.effort_unknown_calls,
             "model_drift_calls": metrics.model_drift_calls,
+            "model_missing": metrics.model_missing,
         },
         "review": {
             "total": metrics.review_total,
@@ -622,6 +869,7 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             "partial_or_failed_coverage": metrics.partial_or_failed_coverage,
             "limit_reached": metrics.review_limit_reached,
             "max_request_changes_per_run": metrics.max_request_changes_per_run,
+            "worker_reviewer_same_model_runs": metrics.worker_reviewer_same_model_runs,
         },
         "skills": {
             "renders": metrics.renders,
@@ -658,7 +906,7 @@ fn to_text(metrics: &RetroMetrics, recs: &[Recommendation]) -> String {
         .join(", ");
     let _ = writeln!(
         out,
-        "verify: {} total ({} green, {} failed, {} error, {} unavailable, {} incomplete, {} invalid, {} flaky, {} contract broken){}",
+        "verify: {} total ({} green, {} failed, {} error, {} unavailable, {} incomplete, {} invalid, {} flaky, {} contract broken) | retry_thrash_runs: {}{}",
         metrics.verify_total,
         metrics.verify_green,
         metrics.verify_failed,
@@ -668,6 +916,7 @@ fn to_text(metrics: &RetroMetrics, recs: &[Recommendation]) -> String {
         metrics.verify_invalid,
         metrics.verify_flaky,
         metrics.contract_broken,
+        metrics.retry_thrash_runs,
         if gates.is_empty() {
             String::new()
         } else {
@@ -676,22 +925,24 @@ fn to_text(metrics: &RetroMetrics, recs: &[Recommendation]) -> String {
     );
     let _ = writeln!(
         out,
-        "cost: {} calls | known_usd: ${:.4} | usd_missing: {} | effort_drift: {} | model_drift: {}",
+        "cost: {} calls | known_usd: ${:.4} | usd_missing: {} | effort_drift: {} | model_drift: {} | model_missing: {}",
         metrics.calls,
         metrics.known_usd,
         metrics.usd_missing,
         metrics.effort_drift_calls,
-        metrics.model_drift_calls
+        metrics.model_drift_calls,
+        metrics.model_missing
     );
     let _ = writeln!(
         out,
-        "review: {} total ({} approve, {} request-changes, {} unavailable) | rework_renders: {} | ungrounded: {}",
+        "review: {} total ({} approve, {} request-changes, {} unavailable) | rework_renders: {} | ungrounded: {} | same_model_runs: {}",
         metrics.review_total,
         metrics.review_approve,
         metrics.review_request_changes,
         metrics.review_unavailable,
         metrics.rework_renders,
-        metrics.ungrounded_findings
+        metrics.ungrounded_findings,
+        metrics.worker_reviewer_same_model_runs
     );
     let _ = writeln!(
         out,
@@ -742,7 +993,9 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
     let mut metrics = RetroMetrics::default();
     for run_id in &ids {
         let records = snapshot(&common, run_id, "af retro")?;
-        analyze_run(&mut metrics, run_id, &records)?;
+        let run_dir = RunDir::open(&common, run_id)
+            .map_err(|e| (format!("cannot open run {run_id}: {e}"), 2))?;
+        analyze_run(&mut metrics, run_id, &records, Some(&run_dir))?;
     }
     if let Some(index) = index {
         index
@@ -982,13 +1235,14 @@ mod tests {
         );
 
         let mut metrics = RetroMetrics::default();
-        analyze_run(&mut metrics, RUN1, &troubled).unwrap();
+        analyze_run(&mut metrics, RUN1, &troubled, None).unwrap();
         let recs = recommendations(&metrics);
         let codes: Vec<&str> = recs.iter().map(|r| r.code).collect();
         for expected in [
             "repeated_verify_failures",
             "flaky_verify_gates",
             "effort_drift_detected",
+            "model_drift_detected",
             "missing_cost_observations",
             "high_review_rework",
             "review_quality_gaps",
@@ -1043,7 +1297,7 @@ mod tests {
             ],
         );
         let mut clean_metrics = RetroMetrics::default();
-        analyze_run(&mut clean_metrics, RUN2, &clean).unwrap();
+        analyze_run(&mut clean_metrics, RUN2, &clean, None).unwrap();
         let clean_recs = recommendations(&clean_metrics);
         assert!(
             clean_recs.is_empty(),
@@ -1092,7 +1346,7 @@ mod tests {
             ],
         );
         let mut metrics = RetroMetrics::default();
-        analyze_run(&mut metrics, RUN1, &records).unwrap();
+        analyze_run(&mut metrics, RUN1, &records, None).unwrap();
         assert_eq!(metrics.active, 1);
         assert_eq!(metrics.verify_total, 4);
         assert_eq!(metrics.verify_failed, 0);
@@ -1246,9 +1500,9 @@ mod tests {
         let r3 = seal_all(RUN3, vec![("run.created", run_created())]);
 
         let mut metrics = RetroMetrics::default();
-        analyze_run(&mut metrics, RUN1, &r1).unwrap();
-        analyze_run(&mut metrics, RUN2, &r2).unwrap();
-        analyze_run(&mut metrics, RUN3, &r3).unwrap();
+        analyze_run(&mut metrics, RUN1, &r1, None).unwrap();
+        analyze_run(&mut metrics, RUN2, &r2, None).unwrap();
+        analyze_run(&mut metrics, RUN3, &r3, None).unwrap();
 
         assert_eq!(metrics.done, 1);
         assert_eq!(metrics.aborted, 1);
@@ -1278,5 +1532,364 @@ mod tests {
         );
         assert_eq!(body["skills"]["top_read_files"][0]["skill"], "sec\0a");
         assert_eq!(body["skills"]["top_read_files"][0]["file"], "SKILL.md");
+    }
+
+    #[test]
+    fn emits_model_drift_missing_model_retry_thrash_and_same_model_recommendations() {
+        let base = std::env::temp_dir().join(format!(
+            "af-retro-receipts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let common = base.join("common");
+        let write_receipt = |run: &str, seq: u64, gates: &[(&str, &str)]| -> Value {
+            let verify_dir = common.join("agent-flow/runs").join(run).join("verify");
+            std::fs::create_dir_all(&verify_dir).unwrap();
+            let body = af_core::ledger::canonical(&json!({
+                "result": "fail",
+                "gates": gates.iter().map(|(id, outcome)| json!({
+                    "id": id,
+                    "outcome": outcome,
+                    "required": true,
+                })).collect::<Vec<_>>(),
+            }));
+            std::fs::write(verify_dir.join(format!("{seq}.json")), &body).unwrap();
+            json!({
+                "sha256": sha256_hex(&body),
+                "bytes": body.len() as u64,
+            })
+        };
+
+        let r1_rec2 = write_receipt(RUN1, 2, &[("cargo-test", "fail")]);
+        let r1_rec3 = write_receipt(RUN1, 3, &[("cargo-test", "fail")]);
+        let r1_rec4 = write_receipt(RUN1, 4, &[("cargo-test", "fail")]);
+        let thrash_and_same = seal_all(
+            RUN1,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r1_rec2
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r1_rec3
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r1_rec4
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "w1", "kind": "worker", "model_requested": "claude-opus-5-5",
+                        "model_observed": "claude-sonnet-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.20, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "r1", "kind": "reviewer", "model_requested": "claude-sonnet-5-5",
+                        "model_observed": "claude-sonnet-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.12, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "r2", "kind": "reviewer", "model_requested": "gpt-5.3-codex",
+                        "model_observed": null, "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "medium", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": null,
+                        "model_origin": "explicit", "usd": 0.05, "status": "observed"
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+
+        let dir1 = RunDir::open(&common, RUN1).unwrap();
+        let mut m = RetroMetrics::default();
+        analyze_run(&mut m, RUN1, &thrash_and_same, Some(&dir1)).unwrap();
+        assert_eq!(m.model_drift_calls, 1);
+        assert_eq!(m.model_missing, 1);
+        assert_eq!(m.retry_thrash_runs, 1);
+        assert_eq!(m.max_same_gate_failures_per_run, 3);
+        assert_eq!(m.worker_reviewer_same_model_runs, 1);
+
+        let recs = recommendations(&m);
+        let find = |code: &str| recs.iter().find(|r| r.code == code);
+        let thrash = find("retry_thrash_detected").expect("missing retry_thrash_detected");
+        assert_eq!(thrash.severity, "high");
+        assert_eq!(thrash.category, "verify");
+        assert!(
+            thrash.evidence.contains("cargo-test (3x/run)"),
+            "{}",
+            thrash.evidence
+        );
+
+        let drift = find("model_drift_detected").expect("missing model_drift_detected");
+        assert_eq!(drift.category, "cost");
+        let missing =
+            find("missing_model_observations").expect("missing missing_model_observations");
+        assert_eq!(missing.category, "cost");
+        let same = find("worker_reviewer_same_model").expect("missing worker_reviewer_same_model");
+        assert_eq!(same.category, "review");
+        assert!(
+            same.evidence.contains("claude/claude-sonnet-5-5"),
+            "{}",
+            same.evidence
+        );
+
+        let body = to_json(
+            &Opts {
+                run: Some(RUN1.to_owned()),
+                json: true,
+            },
+            &m,
+            &recs,
+        );
+        assert_eq!(body["verify"]["retry_thrash_runs"], 1);
+        assert_eq!(body["verify"]["max_same_gate_failures_per_run"], 3);
+        assert_eq!(body["verify"]["failing_gates"]["cargo-test"], 3);
+        assert_eq!(body["cost"]["model_drift_calls"], 1);
+        assert_eq!(body["cost"]["model_missing"], 1);
+        assert_eq!(body["review"]["worker_reviewer_same_model_runs"], 1);
+        let text = to_text(&m, &recs);
+        assert!(text.contains("retry_thrash_runs: 1"), "{text}");
+
+        let r2_rec2 = write_receipt(RUN2, 2, &[("unit", "fail"), ("unit", "fail")]);
+        let r2_rec3 = write_receipt(RUN2, 3, &[("unit", "fail")]);
+        let r2_rec4 = write_receipt(RUN2, 4, &[("unit", "fail")]);
+        let r2_rec5 = write_receipt(RUN2, 5, &[("unit", "fail")]);
+        let r_a = seal_all(
+            RUN2,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r2_rec2
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": 2,
+                        "receipt": r2_rec3
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r2_rec4
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": 4,
+                        "receipt": r2_rec5
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "wa", "kind": "host", "model_requested": "claude-opus-5-5",
+                        "model_observed": "claude-opus-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "ra", "kind": "reviewer", "model_requested": "gpt-5.3-codex",
+                        "model_observed": "gpt-5.3-codex", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+
+        let write_receipt_full = |run: &str, seq: u64, gates: Value| -> Value {
+            let verify_dir = common.join("agent-flow/runs").join(run).join("verify");
+            std::fs::create_dir_all(&verify_dir).unwrap();
+            let body = af_core::ledger::canonical(&json!({
+                "result": "fail",
+                "gates": gates,
+            }));
+            std::fs::write(verify_dir.join(format!("{seq}.json")), &body).unwrap();
+            json!({
+                "sha256": sha256_hex(&body),
+                "bytes": body.len() as u64,
+            })
+        };
+        let r3_rec2 = write_receipt_full(
+            RUN3,
+            2,
+            json!([
+                {"id": "fmt", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": false, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
+        let r3_rec3 = write_receipt_full(
+            RUN3,
+            3,
+            json!([
+                {"id": "clippy", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": true, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
+        let r3_rec4 = write_receipt_full(
+            RUN3,
+            4,
+            json!([
+                {"id": "cargo-test", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": false, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
+        let r_b = seal_all(
+            RUN3,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r3_rec2,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r3_rec3,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "receipt": r3_rec4,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "wb", "kind": "worker", "model_requested": "gpt-5.3-codex",
+                        "model_observed": "gpt-5.3-codex", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "rb", "kind": "reviewer", "model_requested": "claude-opus-5-5",
+                        "model_observed": "claude-opus-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "wc", "kind": "worker", "model_requested": "prov-a/custom-1",
+                        "model_observed": "prov-a/custom-1", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "rc", "kind": "reviewer", "model_requested": "prov-b/custom-1",
+                        "model_observed": "prov-b/custom-1", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.10, "status": "observed"
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+
+        let dir2 = RunDir::open(&common, RUN2).unwrap();
+        let dir3 = RunDir::open(&common, RUN3).unwrap();
+        let mut neg = RetroMetrics::default();
+        analyze_run(&mut neg, RUN2, &r_a, Some(&dir2)).unwrap();
+        analyze_run(&mut neg, RUN3, &r_b, Some(&dir3)).unwrap();
+        assert_eq!(neg.retry_thrash_runs, 0);
+        assert_eq!(neg.max_same_gate_failures_per_run, 2);
+        assert_eq!(neg.model_drift_calls, 0);
+        assert_eq!(neg.model_missing, 0);
+        assert_eq!(neg.worker_reviewer_same_model_runs, 0);
+        let neg_codes: Vec<&str> = recommendations(&neg).iter().map(|r| r.code).collect();
+        for forbidden in [
+            "retry_thrash_detected",
+            "model_drift_detected",
+            "missing_model_observations",
+            "worker_reviewer_same_model",
+        ] {
+            assert!(!neg_codes.contains(&forbidden), "{neg_codes:?}");
+        }
+
+        std::fs::write(
+            common
+                .join("agent-flow/runs")
+                .join(RUN1)
+                .join("verify/2.json"),
+            b"{\"gates\":[{\"id\":\"cargo-test\",\"outcome\":\"fail\"}]}",
+        )
+        .unwrap();
+        let mut tampered = RetroMetrics::default();
+        analyze_run(&mut tampered, RUN1, &thrash_and_same, Some(&dir1)).unwrap();
+        assert_eq!(tampered.retry_thrash_runs, 0);
+        assert_eq!(tampered.max_same_gate_failures_per_run, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
