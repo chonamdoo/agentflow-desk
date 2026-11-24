@@ -25,7 +25,10 @@ function shutdownDeadlineMs(): number {
  * does) or when the main process goes away (the runner keeps running).
  */
 export async function serve(opts: { home?: string; port: number; fake: boolean }): Promise<void> {
-  const send = (message: DesktopServerMessage) => process.send?.(message);
+  const send = (message: DesktopServerMessage) => {
+    if (!process.connected) return;
+    process.send?.(message);
+  };
   const home = resolveHome(opts.home);
   const paths = ensureHome(home);
   const token = ensureInstallToken(paths.token);
@@ -85,6 +88,7 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
     });
   }
   watchdog.checkInitialConnection();
+  if (watchdog.isClosing) return;
 
   console.log(`AgentFlow Desk ${CODEDEN_VERSION} is running at ${server.url}`);
   // Network access (§15.1) works the same as with \`codeden\`: the server moves only its HTTP

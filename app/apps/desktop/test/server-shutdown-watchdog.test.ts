@@ -78,6 +78,62 @@ describe("T3-NEW-2 server shutdown watchdog and parent-IPC disconnect", () => {
     await expect(listenOnPort(boundPort)).resolves.toBeUndefined();
   });
 
+  it("closes cleanly without ERR_IPC_CHANNEL_CLOSED when parent IPC disconnects during startup", async () => {
+    const moduleUrl = pathToFileURL(
+      resolve(import.meta.dirname, "../src/server/shutdown-watchdog.ts"),
+    ).href;
+    const script = [
+      `import { createShutdownWatchdog } from ${JSON.stringify(moduleUrl)};`,
+      'process.send?.({ type: "starting" });',
+      "await new Promise((r) => setTimeout(r, 120));",
+      "const send = (msg) => { if (!process.connected) return; process.send?.(msg); };",
+      "const watchdog = createShutdownWatchdog({",
+      '  hasIpc: typeof process.send === "function",',
+      "  isConnected: () => process.connected,",
+      "  close: async () => { await new Promise((r) => setTimeout(r, 30)); },",
+      "  exit: (code) => process.exit(code),",
+      "  deadlineMs: 500,",
+      "});",
+      'process.on("disconnect", () => watchdog.onDisconnect());',
+      "watchdog.checkInitialConnection();",
+      "if (!watchdog.isClosing) send({ type: 'ready' });",
+    ].join("\n");
+
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    await new Promise<void>((resolveStarted, rejectStarted) => {
+      const timer = setTimeout(() => rejectStarted(new Error("child did not start")), 5_000);
+      child.on("message", (msg: { type?: string }) => {
+        if (msg?.type === "starting") {
+          clearTimeout(timer);
+          resolveStarted();
+        }
+      });
+    });
+
+    child.disconnect();
+
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectExit(new Error("child did not exit after startup disconnect"));
+      }, 2_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+
+    expect(exitCode).toBe(0);
+    expect(stderr).not.toContain("ERR_IPC_CHANNEL_CLOSED");
+  });
+
   it("handles startup-already-disconnected IPC, clean close, failed close, and second signal", async () => {
     vi.useFakeTimers();
     try {

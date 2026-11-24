@@ -26,23 +26,30 @@ const SENSITIVE_AUTH_TOKEN_RE =
   /(?:sk-ant-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~+/=-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi;
 
 function summarizeProbeStderr(stderr: string): string | undefined {
-  const firstLine = stderr
+  const lines = stderr
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return undefined;
-  return firstLine.replace(SENSITIVE_AUTH_TOKEN_RE, "[redacted]").slice(0, 160);
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return undefined;
+  const preferred = lines.find((line) => TRANSIENT_AUTH_PROBE_RE.test(line)) ?? lines[0];
+  return preferred?.replace(SENSITIVE_AUTH_TOKEN_RE, "[redacted]").slice(0, 160);
 }
 
 function parseJsonCandidates(text: string): Record<string, unknown> | null {
+  let fallback: Record<string, unknown> | null = null;
+  const accept = (parsed: unknown): Record<string, unknown> | null => {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.loggedIn === "boolean") return obj;
+    fallback ??= obj;
+    return null;
+  };
   let cursor = text.indexOf("{");
   while (cursor >= 0) {
     const tail = text.slice(cursor);
     try {
-      const parsed = JSON.parse(tail);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
+      const hit = accept(JSON.parse(tail));
+      if (hit) return hit;
     } catch {}
     let depth = 0;
     let inString = false;
@@ -61,10 +68,8 @@ function parseJsonCandidates(text: string): Record<string, unknown> | null {
         depth -= 1;
         if (depth === 0) {
           try {
-            const parsed = JSON.parse(text.slice(cursor, i + 1));
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              return parsed as Record<string, unknown>;
-            }
+            const hit = accept(JSON.parse(text.slice(cursor, i + 1)));
+            if (hit) return hit;
           } catch {}
           break;
         }
@@ -72,7 +77,7 @@ function parseJsonCandidates(text: string): Record<string, unknown> | null {
     }
     cursor = text.indexOf("{", cursor + 1);
   }
-  return null;
+  return fallback;
 }
 
 export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<ProviderStatus> {
@@ -134,7 +139,7 @@ export async function detectClaude(opts: ClaudeDetectOptions = {}): Promise<Prov
   const transientAuthFailure =
     parsedAuth.loggedIn === false &&
     authRun.code !== 0 &&
-    Boolean(stderrSummary && TRANSIENT_AUTH_PROBE_RE.test(stderrSummary));
+    TRANSIENT_AUTH_PROBE_RE.test(authRun.stderr);
   const auth = transientAuthFailure ? { ...parsedAuth, loggedIn: null } : parsedAuth;
   if (auth.loggedIn === false) {
     issues.push({

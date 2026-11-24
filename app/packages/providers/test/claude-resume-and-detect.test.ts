@@ -111,7 +111,7 @@ describe("T3-P1-2 Claude resume phantom-turn suppression and auth probe diagnost
 
   it("parses noisy auth JSON output and reports actionable detect_failed diagnostics on transient keychain errors", async () => {
     const noisyStdout =
-      'Warning: ignoring {deprecated} option\n{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com"}\nUpdate available!\n';
+      'Warning: {"disabled":true} in config\n{"loggedIn":true,"authMethod":"oauth","email":"dev@example.com"}\nUpdate available!\n';
     expect(parseClaudeAuthStatus(noisyStdout)).toEqual({
       loggedIn: true,
       authMethod: "oauth",
@@ -131,7 +131,7 @@ describe("T3-P1-2 Claude resume phantom-turn suppression and auth probe diagnost
       }
       if (args[0] === "auth" && args[1] === "status") {
         console.log(JSON.stringify({ loggedIn: false }));
-        console.error("macOS Keychain is locked (errSecInteractionNotAllowed) sk-ant-secret123456");
+        console.error("(node:123) ExperimentalWarning: SQLite is experimental\\nmacOS Keychain is locked (errSecInteractionNotAllowed) sk-ant-secret123456");
         process.exit(1);
       }
       process.exit(1);
