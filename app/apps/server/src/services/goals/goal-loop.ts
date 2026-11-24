@@ -39,13 +39,16 @@ const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
 ]);
 const NANODOLLARS_PER_USD = 1_000_000_000;
 const MAX_RAW_EXCERPT_SCAN_CHARS = 65_536;
+const MAX_SCAN_BOUNDARY_BACKTRACK_CHARS = 512;
 const FAILURE_TRUNCATION_SUFFIX = "...[truncated]";
 const EMPTY_FAILURE_EXCERPT_PLACEHOLDER = "(no output captured)";
+const DEFAULT_FAILURE_GATE_ID = "unknown_gate";
 const MAX_GATE_ID_BYTES = 128;
 const MAX_RULE_ID_BYTES = 128;
 const MAX_FILE_PATH_BYTES = 384;
 const MAX_RUN_ID_BYTES = 128;
 const MAX_RECORDED_AT_BYTES = 64;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const SECRET_KEY_NAMES =
   "(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|pwd|token|secret|authorization|x-api-key|cookie)";
@@ -110,11 +113,86 @@ function isStrictlyBetterKpiValue(kpi: GoalKpiSpec, candidate: number, bestValue
 
 function sliceScanWindow(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
-  const code = text.charCodeAt(maxChars - 1);
-  if (code >= 0xd800 && code <= 0xdbff) {
-    return text.slice(0, maxChars - 1);
+  let cut = maxChars;
+  const minCut = Math.max(0, cut - MAX_SCAN_BOUNDARY_BACKTRACK_CHARS);
+  let foundBoundary = false;
+  for (let i = cut - 1; i >= minCut; i -= 1) {
+    if (text.charCodeAt(i) <= 0x20) {
+      cut = i;
+      foundBoundary = true;
+      break;
+    }
   }
-  return text.slice(0, maxChars);
+  if (!foundBoundary) {
+    cut = minCut;
+  }
+  if (cut > 0) {
+    const code = text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return text.slice(0, cut);
+}
+
+function replaceAnsiWithSentinel(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 0x1b && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        let j = i + 2;
+        while (j < text.length) {
+          const ch = text.charCodeAt(j);
+          if ((ch >= 0x30 && ch <= 0x3f) || (ch >= 0x20 && ch <= 0x2f)) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        if (j < text.length) {
+          const finalCh = text.charCodeAt(j);
+          if (finalCh >= 0x40 && finalCh <= 0x7e) {
+            out += "\u0007";
+            i = j + 1;
+            continue;
+          }
+        }
+        out += "\u0007";
+        i += 1;
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < text.length) {
+          const ch = text.charCodeAt(i);
+          if (ch === 0x07) {
+            i += 1;
+            break;
+          }
+          if (ch === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5c) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        out += "\u0007";
+        continue;
+      }
+      out += "\u0007";
+      i += 1;
+      continue;
+    }
+    out += text.charAt(i);
+    i += 1;
+  }
+  return out;
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  return ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value));
 }
 
 function stripControlAndAnsiChars(text: string, preserveMultiline: boolean): string {
@@ -239,10 +317,17 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   return codePoints.slice(0, lo).join("");
 }
 
+function redactAndStrip(raw: string, maxScanChars: number, preserveMultiline: boolean): string {
+  const windowed = sliceScanWindow(raw, maxScanChars);
+  const passRaw = redactSecrets(windowed);
+  const passAnsiSeparated = redactSecrets(replaceAnsiWithSentinel(passRaw));
+  const stripped = stripControlAndAnsiChars(passAnsiSeparated, preserveMultiline);
+  return redactSecrets(stripped);
+}
+
 function sanitizeSingleLineField(raw: string, maxBytes: number): string {
-  const preRedacted = redactSecrets(sliceScanWindow(raw, 4096));
-  const cleaned = stripControlAndAnsiChars(preRedacted, false).replace(/\s+/g, " ").trim();
-  return truncateUtf8Bytes(redactSecrets(cleaned), maxBytes).trim();
+  const cleaned = redactAndStrip(raw, 4096, false).replace(/\s+/g, " ").trim();
+  return truncateUtf8Bytes(cleaned, maxBytes).trim();
 }
 
 function fitEvidenceToByteBudget(
@@ -279,27 +364,22 @@ export function sanitizeGateFailureEvidence(
   nowIso: string = new Date().toISOString(),
 ): GoalGateFailureEvidence {
   const parsed = GoalGateFailureEvidenceSchema.parse(rawInput);
-  const gateId = sanitizeSingleLineField(parsed.gateId, MAX_GATE_ID_BYTES);
-  if (gateId.length === 0) {
-    throw new Error("Failure evidence gateId must contain visible characters");
-  }
+  const cleanedGateId = sanitizeSingleLineField(parsed.gateId, MAX_GATE_ID_BYTES);
+  const gateId = cleanedGateId.length > 0 ? cleanedGateId : DEFAULT_FAILURE_GATE_ID;
   const ruleId = parsed.ruleId ? sanitizeSingleLineField(parsed.ruleId, MAX_RULE_ID_BYTES) : "";
   const filePath = parsed.filePath
     ? sanitizeSingleLineField(parsed.filePath, MAX_FILE_PATH_BYTES)
     : "";
   const runId = parsed.runId ? sanitizeSingleLineField(parsed.runId, MAX_RUN_ID_BYTES) : "";
-  const recordedAtRaw = parsed.recordedAt
+  const recordedAtCandidate = parsed.recordedAt
     ? sanitizeSingleLineField(parsed.recordedAt, MAX_RECORDED_AT_BYTES)
     : "";
-  const recordedAt =
-    recordedAtRaw.length > 0
-      ? recordedAtRaw
-      : sanitizeSingleLineField(nowIso, MAX_RECORDED_AT_BYTES);
+  const fallbackNowIso = sanitizeSingleLineField(nowIso, MAX_RECORDED_AT_BYTES);
+  const recordedAt = isValidIsoTimestamp(recordedAtCandidate)
+    ? recordedAtCandidate
+    : fallbackNowIso;
 
-  const preRedactedExcerpt = redactSecrets(
-    sliceScanWindow(parsed.excerpt, MAX_RAW_EXCERPT_SCAN_CHARS),
-  );
-  const cleanedExcerpt = redactSecrets(stripControlAndAnsiChars(preRedactedExcerpt, true)).trim();
+  const cleanedExcerpt = redactAndStrip(parsed.excerpt, MAX_RAW_EXCERPT_SCAN_CHARS, true).trim();
   const excerpt = cleanedExcerpt.length > 0 ? cleanedExcerpt : EMPTY_FAILURE_EXCERPT_PLACEHOLDER;
 
   const assembled: GoalGateFailureEvidence = {
@@ -430,7 +510,9 @@ export class GoalLoopEngine {
 
   recordFailure(input: GoalGateFailureEvidenceInput): GoalFailureOutcome {
     const nowIso = new Date(this.now()).toISOString();
-    const sanitized = sanitizeGateFailureEvidence(input, nowIso);
+    const parsedInput = GoalGateFailureEvidenceSchema.parse(input);
+    const rawRunId = parsedInput.runId?.trim();
+    const sanitized = sanitizeGateFailureEvidence(parsedInput, nowIso);
     const maxConsecutiveFailures = this.definition.budget.maxConsecutiveFailures;
 
     if (this.status === "achieved") {
@@ -456,8 +538,8 @@ export class GoalLoopEngine {
     }
 
     if (this.status === "budget_exhausted") {
-      if (sanitized.runId) {
-        this.releaseRunReservation(sanitized.runId);
+      if (rawRunId) {
+        this.releaseRunReservation(rawRunId);
       }
       return {
         status: this.status,
@@ -469,9 +551,9 @@ export class GoalLoopEngine {
       };
     }
 
-    if (sanitized.runId) {
-      this.releaseRunReservation(sanitized.runId);
-      this.failedRunIds.add(sanitized.runId);
+    if (rawRunId) {
+      this.releaseRunReservation(rawRunId);
+      this.failedRunIds.add(rawRunId);
     }
 
     const existingCb = this.getActiveCircuitBreakerEscalation();

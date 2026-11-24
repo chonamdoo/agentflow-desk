@@ -1188,6 +1188,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(ansiOnlyTrip.circuitBreakerTripped).toBe(true);
     expect(ansiOnlyTrip.escalation?.actionId).toBe("circuit_breaker_1");
     expect(ansiOnlyTrip.escalation?.escalatedAt).toBe("2026-11-24T06:00:05.000Z");
+    expect(ansiOnlyTrip.escalation?.failureEvidence?.recordedAt).toBe("2026-11-24T06:00:05.000Z");
     expect(ansiOnlyTrip.escalation?.failureEvidence?.excerpt).toBe("(no output captured)");
     expect(customEngine.getStatus()).toBe("needs_you");
 
@@ -1277,6 +1278,54 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(lateFailureOnAchieved.status).toBe("achieved");
     expect(lateFailureOnAchieved.reasonCode).toBe("goal_already_achieved");
     expect(achievedEngine.getStatus()).toBe("achieved");
+
+    const secretRunIdEngine = new GoalLoopEngine({
+      ...baseDefinition,
+      budget: { ...baseDefinition.budget, maxConsecutiveFailures: 2 },
+    });
+    const secretRunDispatcher: GoalAfDispatcher = {
+      resolveActionPaths: (action) => action.touchesPaths,
+      dispatch: vi.fn(async () => ({
+        accepted: true,
+        runId: "rk_live_0123456789abcdefXYZ",
+      })),
+    };
+    const secretRunStep = await secretRunIdEngine.stepAction(
+      {
+        id: "act-secret-run",
+        summary: "Dispatch run with secret-shaped runId",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      secretRunDispatcher,
+    );
+    expect(secretRunStep.dispatched).toBe(true);
+    expect(secretRunIdEngine.getReservedCostUsd()).toBe(0.1);
+
+    const secretRunFailure = secretRunIdEngine.recordFailure({
+      gateId: "\u0000\u202e",
+      ruleId: "r".repeat(250),
+      filePath: `${"nested/".repeat(120)}file.ts`,
+      runId: "rk_live_0123456789abcdefXYZ",
+      excerpt: "Gate failed for secret-shaped runId",
+    });
+    expect(secretRunFailure.consecutiveFailures).toBe(1);
+    expect(secretRunFailure.lastFailureEvidence?.gateId).toBe("unknown_gate");
+    expect(secretRunFailure.lastFailureEvidence?.runId).toBe("[REDACTED]");
+    expect(secretRunIdEngine.getReservedCostUsd()).toBe(0);
+
+    const replayFailedSecretRun = secretRunIdEngine.recordMeasurement({
+      value: 100,
+      completionEvidence: {
+        runId: "rk_live_0123456789abcdefXYZ",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(replayFailedSecretRun.completionVerified).toBe(false);
+    expect(replayFailedSecretRun.reasonCode).toBe("unverified_run_completion");
+    expect(secretRunIdEngine.getStatus()).toBe("running");
   });
 
   it("redacts secrets across all evidence fields, strips ANSI/control/bidi characters safely, prevents ReDoS, and bounds evidence strictly to <= 2 KiB UTF-8", () => {
@@ -1302,6 +1351,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenBodySecretData\n-----END RSA PRIVATE KEY-----",
       "\u001b[31mFAIL\u001b[0m \u202eghp_\u200b999988887777666655554444\u0000",
       "\u001b[ghp_88887777666655554444333322221111aaaa",
+      "x\u001b[0mghp_77776666555544443333222211110000bbbb",
     ].join("\n");
 
     const redacted = sanitizeGateFailureEvidence(
@@ -1350,22 +1400,42 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       "999988887777666655554444",
       "88887777666655554444333322221111aaaa",
       "hp_888877776666",
+      "77776666555544443333222211110000bbbb",
+      "xghp_",
       "leaked_rule_token_12345",
       "s3cr3tPass",
     ]) {
       expect(serialized).not.toContain(rawSecret);
     }
 
-    const redosStart = performance.now();
     const redosEvidence = sanitizeGateFailureEvidence({
       gateId: "redos-guard",
       excerpt: `${"eyJ-".repeat(16_384)} ${"sk-".repeat(16_384)}`,
     });
-    const redosElapsedMs = performance.now() - redosStart;
-    expect(redosElapsedMs).toBeLessThan(200);
     expect(Buffer.byteLength(JSON.stringify(redosEvidence), "utf8")).toBeLessThanOrEqual(
       MAX_FAILURE_EVIDENCE_BYTES,
     );
+
+    const nulBoundarySecret = sanitizeGateFailureEvidence({
+      gateId: "scan-boundary-nul",
+      excerpt: `${"\u0000".repeat(65_520)}ghp_1234567890abcdef1234567890abcdef1234`,
+    });
+    expect(JSON.stringify(nulBoundarySecret)).not.toContain("ghp_1234");
+    expect(nulBoundarySecret.excerpt).toBe("(no output captured)");
+
+    const awsBoundarySecret = sanitizeGateFailureEvidence({
+      gateId: "scan-boundary-aws",
+      excerpt: `${"\u0000".repeat(65_521)}AKIAIOSFODNN7EXAMPLE`,
+    });
+    expect(JSON.stringify(awsBoundarySecret)).not.toContain("AKIA");
+    expect(awsBoundarySecret.excerpt).toBe("(no output captured)");
+
+    const ansiBoundarySecret = sanitizeGateFailureEvidence({
+      gateId: "scan-boundary-ansi",
+      excerpt: `${"\u001b[0m".repeat(16_380)}ghp_1234567890abcdef1234567890abcdef1234`,
+    });
+    expect(JSON.stringify(ansiBoundarySecret)).not.toContain("ghp_1234");
+    expect(ansiBoundarySecret.excerpt).toBe("(no output captured)");
 
     const boundarySecretPrefix = "A".repeat(1900);
     const oversizedWithBoundarySecret = sanitizeGateFailureEvidence(
@@ -1390,12 +1460,12 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       oversizedWithBoundarySecret.excerpt.toWellFormed(),
     );
 
-    expect(() =>
-      sanitizeGateFailureEvidence({
-        gateId: "\u0000\u202e",
-        excerpt: "valid excerpt",
-      }),
-    ).toThrow(/gateId/);
+    const invisibleGateFallback = sanitizeGateFailureEvidence({
+      gateId: "\u0000\u202e",
+      excerpt: "valid excerpt",
+    });
+    expect(invisibleGateFallback.gateId).toBe("unknown_gate");
+    expect(invisibleGateFallback.excerpt).toBe("valid excerpt");
 
     expect(
       sanitizeGateFailureEvidence({

@@ -127,13 +127,13 @@ export interface GoalMeasurement {
 }
 
 export const GoalGateFailureEvidenceSchema = z.object({
-  gateId: z.string().trim().min(1).max(128),
-  ruleId: z.string().trim().min(1).max(128).optional(),
-  filePath: z.string().trim().min(1).max(512).optional(),
+  gateId: z.string().default(""),
+  ruleId: z.string().optional(),
+  filePath: z.string().optional(),
   line: z.number().int().positive().max(10_000_000).optional(),
   excerpt: z.string().default(""),
-  runId: z.string().trim().min(1).max(128).optional(),
-  recordedAt: z.string().trim().min(1).max(64).optional(),
+  runId: z.string().optional(),
+  recordedAt: z.string().optional(),
 });
 
 export type GoalGateFailureEvidenceInput = z.input<typeof GoalGateFailureEvidenceSchema>;
