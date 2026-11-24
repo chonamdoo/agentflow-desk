@@ -293,4 +293,108 @@ describe("M3 C22 hold-global route and unregistered scopes projection", () => {
       db.close();
     }
   });
+
+  it("extracts real Core K15 unregistered live scopes from af doctor checks[] and af doctor --all global without setting cgroup dir as repo path", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "af-c22-k15-real-"));
+    dirs.push(dir);
+    const repoDir = join(dir, "repo-1");
+    mkdirSync(repoDir, { recursive: true });
+    const db = new ProjectionDb(join(dir, "projection.db"));
+    try {
+      db.applySnapshot({
+        schema: "af-board/1",
+        state_root: dir,
+        projects: [],
+      });
+
+      const zeroProjReader = createContainmentReader(
+        async () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            self: { exe: "/usr/local/bin/af", sha256: "a".repeat(64), version: "2.0.0-alpha.2" },
+            projects: [],
+            pending_cleanup: [],
+            global: {
+              hold: { gen: 1, mode: "pause", scope: "global", drained: true },
+              unfulfilled: [],
+              unregistered_live_scopes: [
+                {
+                  run: "01900000-0000-7000-8000-000000000777",
+                  scope: "/sys/fs/cgroup/af/run-01900000-0000-7000-8000-000000000777",
+                  populated: true,
+                },
+              ],
+            },
+          }),
+          stderr: "",
+          timedOut: false,
+        }),
+        { fallbackCwd: dir },
+      );
+
+      await zeroProjReader.refresh(db);
+      const zeroDiag = zeroProjReader.diagnostics();
+      expect(zeroDiag?.containment).toBeUndefined();
+      expect(zeroDiag?.unregistered_scopes).toEqual([
+        {
+          leaf: "/sys/fs/cgroup/af/run-01900000-0000-7000-8000-000000000777",
+          path: null,
+          run: "01900000-0000-7000-8000-000000000777",
+          supervisor_alive: true,
+        },
+      ]);
+      const zeroState = buildAfState(db, dir, undefined, undefined, zeroDiag);
+      expect(zeroState.scope).toBeUndefined();
+      expect(zeroState.unregistered_scopes).toEqual(zeroDiag?.unregistered_scopes);
+
+      db.applySnapshot({
+        schema: "af-board/1",
+        state_root: dir,
+        projects: [
+          {
+            id: "proj-1",
+            path: repoDir,
+            board: { schema: "af-board/1", cards: [], runs: [] },
+          },
+        ],
+      });
+
+      const repoReader = createContainmentReader(async () => ({
+        code: 1,
+        stdout: JSON.stringify({
+          doctor: {
+            scope: { grade: "A", containment: "landlock", root: "/sys/fs/cgroup/af" },
+            recovery: { timer: true },
+            checks: [
+              {
+                id: "scope.unregistered_live_scopes",
+                severity: "warning",
+                subject: "01900000-0000-7000-8000-000000000888",
+                message:
+                  "unregistered repository has a live scope (/sys/fs/cgroup/af/run-01900000-0000-7000-8000-000000000888) outside global hold coverage",
+                fix: "af project add or af reconcile --all",
+              },
+            ],
+          },
+        }),
+        stderr: "",
+        timedOut: false,
+      }));
+      await repoReader.refresh(db);
+      const repoDiag = repoReader.diagnostics();
+      expect(repoDiag?.containment).toBe("landlock");
+      expect(repoDiag?.unregistered_scopes).toEqual([
+        {
+          leaf: "/sys/fs/cgroup/af/run-01900000-0000-7000-8000-000000000888",
+          path: null,
+          run: "01900000-0000-7000-8000-000000000888",
+          supervisor_alive: true,
+        },
+      ]);
+      const repoState = buildAfState(db, dir, undefined, undefined, repoDiag);
+      expect(repoState.unregistered_scopes).toEqual(repoDiag?.unregistered_scopes);
+    } finally {
+      db.close();
+    }
+  });
 });

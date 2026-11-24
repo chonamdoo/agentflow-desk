@@ -57,17 +57,22 @@ export function verifyHooklessCheck1DoctorAndHash(opts: {
   afxPath: string;
   sha256SumsPath: string;
   sha256Key?: string;
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
 }): Check1Result {
-  const res = spawnSync(opts.afxPath, ["doctor"], { encoding: "utf8", env: opts.env });
-  if (res.status !== 0) {
+  const res = spawnSync(opts.afxPath, ["doctor"], {
+    cwd: opts.cwd,
+    encoding: "utf8",
+    env: opts.env,
+  });
+  if (res.status !== 0 && res.status !== 1) {
     return {
       ok: false,
       reason: `afx doctor exited ${res.status ?? 1}: ${res.stderr}`,
     };
   }
   let parsed: {
-    doctor?: { scope?: { grade?: unknown } };
+    doctor?: { scope?: { grade?: unknown }; self?: { sha256?: unknown } };
     scope?: { grade?: unknown };
     self?: { sha256?: unknown };
   };
@@ -77,7 +82,7 @@ export function verifyHooklessCheck1DoctorAndHash(opts: {
     return { ok: false, reason: `afx doctor invalid JSON: ${String(err)}` };
   }
   const grade = parsed?.doctor?.scope?.grade ?? parsed?.scope?.grade;
-  const selfSha = parsed?.self?.sha256;
+  const selfSha = parsed?.doctor?.self?.sha256 ?? parsed?.self?.sha256;
   if (typeof grade !== "string" || grade.length === 0) {
     return { ok: false, reason: "afx doctor missing scope grade" };
   }
@@ -184,6 +189,9 @@ export async function verifyHooklessCheck4RealFlow(opts: {
   afxPath: string;
   repoDir: string;
   homeDir: string;
+  spec?: string;
+  profile?: string;
+  allowDirty?: boolean;
   env?: NodeJS.ProcessEnv;
   api: (
     method: string,
@@ -220,6 +228,9 @@ export async function verifyHooklessCheck4RealFlow(opts: {
     provider: "claude",
     composition: "core-stage1",
     task: "Verify release hookless cancel flow",
+    ...(opts.spec !== undefined ? { spec: opts.spec } : {}),
+    ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
+    ...(opts.allowDirty !== undefined ? { allowDirty: opts.allowDirty } : {}),
   });
   if (startRes.status !== 200) {
     return { ok: false, reason: `POST /api/af/start failed: ${JSON.stringify(startRes)}` };
@@ -294,6 +305,7 @@ if (isMain) {
       sha256sums: { type: "string" },
       "sha256-key": { type: "string" },
       "state-root": { type: "string" },
+      cwd: { type: "string" },
     },
   });
   if (
@@ -304,7 +316,7 @@ if (isMain) {
     !values["state-root"]
   ) {
     process.stderr.write(
-      "Usage: installed-conformance.ts --release-bundle <dir> --test-bundle <dir> --afx <path> --sha256sums <file> --state-root <dir> [--sha256-key <key>]\n",
+      "Usage: installed-conformance.ts --release-bundle <dir> --test-bundle <dir> --afx <path> --sha256sums <file> --state-root <dir> [--sha256-key <key>] [--cwd <repo>]\n",
     );
     process.exit(2);
   }
@@ -312,6 +324,7 @@ if (isMain) {
     afxPath: values.afx,
     sha256SumsPath: values.sha256sums,
     sha256Key: values["sha256-key"],
+    cwd: values.cwd,
     env: process.env,
   });
   const c2 = verifyHooklessCheck2Paths({
