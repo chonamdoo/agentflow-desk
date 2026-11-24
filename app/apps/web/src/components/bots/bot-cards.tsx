@@ -98,9 +98,10 @@ const CARD_KIND_BADGES: Record<BotCardKind, string> = {
   governance: "비용·반복 점검",
 };
 
-const SAFE_AF_HREF_RE = /^(?:\/[a-zA-Z0-9._~/%?#=&-]*|agentflow-desk:[a-zA-Z0-9._~/%?#=&-]+)$/;
+const SAFE_AF_HREF_RE =
+  /^(?:\/(?!\/)[a-zA-Z0-9._~/%?#=&-]*|agentflow-desk:[a-zA-Z0-9._~/%?#=&-]+)$/;
 
-function safeAfHref(href?: string): string {
+export function safeAfHref(href?: string): string {
   if (!href || !SAFE_AF_HREF_RE.test(href)) return "#af-workflow";
   return href;
 }
@@ -111,14 +112,16 @@ export interface BotCardViewProps {
 }
 
 export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
-  const [selectedOption, setSelectedOption] = useState<string>(card.questionOptions?.[0] ?? "");
+  const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
   const deskSummary = formatActionDescriptorSummary(card.descriptor);
-  const isAfReadOnlyLink = card.isAfItem === true || card.source === "af_workflow";
+  const isAfReadOnlyLink =
+    card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
 
   const triggerAction = (action: BotCardActionType) => {
     if (isAfReadOnlyLink) return;
     if (card.kind === "signoff" && action === "signoff" && !confirmedHuman) return;
+    if (card.kind === "question" && action === "answer" && !selectedOption) return;
     onDispatchTicket({
       cardId: card.cardId,
       approvalId: card.approvalId,
@@ -163,20 +166,34 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
         </div>
       ) : null}
 
-      {card.kind === "question" && card.questionOptions && card.questionOptions.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="질문 선택지">
-          {card.questionOptions.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              aria-pressed={selectedOption === opt}
-              onClick={() => setSelectedOption(opt)}
-              className="rounded border px-2 py-1 text-xs"
-            >
-              {opt}
-            </button>
-          ))}
-        </div>
+      {!isAfReadOnlyLink &&
+      card.kind === "question" &&
+      card.questionOptions &&
+      card.questionOptions.length > 0 ? (
+        <fieldset className="flex flex-wrap gap-1.5 border-0 p-0" aria-label="질문 선택지">
+          {(() => {
+            const seen = new Map<string, number>();
+            return card.questionOptions.map((opt) => {
+              const count = (seen.get(opt) ?? 0) + 1;
+              seen.set(opt, count);
+              return (
+                <label
+                  key={`${card.cardId}-opt-${opt}-${count}`}
+                  className="flex items-center gap-1 rounded border px-2 py-1 text-xs cursor-pointer"
+                >
+                  <input
+                    type="radio"
+                    name={`question-${card.cardId}`}
+                    value={opt}
+                    checked={selectedOption === opt}
+                    onChange={() => setSelectedOption(opt)}
+                  />
+                  <span>{opt}</span>
+                </label>
+              );
+            });
+          })()}
+        </fieldset>
       ) : null}
 
       {card.kind === "signoff" && !isAfReadOnlyLink ? (
@@ -204,7 +221,10 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
             <button
               key={act.id}
               type="button"
-              disabled={card.kind === "signoff" && act.action === "signoff" && !confirmedHuman}
+              disabled={
+                (card.kind === "signoff" && act.action === "signoff" && !confirmedHuman) ||
+                (card.kind === "question" && act.action === "answer" && !selectedOption)
+              }
               onClick={() => triggerAction(act.action)}
               className="rounded border px-2.5 py-1 text-xs font-medium"
             >

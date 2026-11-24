@@ -58,7 +58,7 @@ export interface AmbientControllerOptions {
   onNotchSocketWrite?: (payloadUtf8: string) => void;
   onJumpToCard: (cardId: string) => void;
   onEstopTriggered: (event: EstopTriggerEvent) => void;
-  unsafeDisableFocusShortcutGuard?: boolean;
+  onShortcutRegistrationFailed?: (accelerator: string) => void;
 }
 
 export interface AmbientControllerStats {
@@ -67,10 +67,10 @@ export interface AmbientControllerStats {
   coalescedCount: number;
   jumpCount: number;
   estopCount: number;
-  rendererWindowsSpawnedByStatus: 0;
   focused: boolean;
   focusedShortcutActive: boolean;
   globalShortcutActive: boolean;
+  shortcutRegistrationWarning: string | null;
   disposed: boolean;
 }
 
@@ -150,7 +150,7 @@ export class AmbientStatusController {
   private readonly onNotchSocketWrite?: (payloadUtf8: string) => void;
   private readonly onJumpToCard: (cardId: string) => void;
   private readonly onEstopTriggered: (event: EstopTriggerEvent) => void;
-  private readonly unsafeDisableFocusShortcutGuard: boolean;
+  private readonly onShortcutRegistrationFailed?: (accelerator: string) => void;
 
   private lastFlushedAtMs: number | null = null;
   private latestStatus: AmbientStatus | null = null;
@@ -159,6 +159,7 @@ export class AmbientStatusController {
   private focused = false;
   private focusedShortcutActive = false;
   private globalShortcutActive = false;
+  private shortcutRegistrationWarning: string | null = null;
   private disposed = false;
 
   private pushCount = 0;
@@ -179,16 +180,15 @@ export class AmbientStatusController {
     this.onNotchSocketWrite = options.onNotchSocketWrite;
     this.onJumpToCard = options.onJumpToCard;
     this.onEstopTriggered = options.onEstopTriggered;
-    this.unsafeDisableFocusShortcutGuard = options.unsafeDisableFocusShortcutGuard === true;
+    this.onShortcutRegistrationFailed = options.onShortcutRegistrationFailed;
 
     if (this.shortcuts) {
       this.globalShortcutActive = this.shortcuts.register(this.globalAccelerator, () => {
         this.triggerEstop("global_shortcut");
       });
-      if (this.unsafeDisableFocusShortcutGuard) {
-        this.focusedShortcutActive = this.shortcuts.register(FOCUSED_ESTOP_ACCELERATOR, () => {
-          this.triggerEstop("focused_shortcut");
-        });
+      if (!this.globalShortcutActive) {
+        this.shortcutRegistrationWarning = `Failed to register global estop shortcut: ${this.globalAccelerator}`;
+        this.onShortcutRegistrationFailed?.(this.globalAccelerator);
       }
     }
   }
@@ -197,7 +197,10 @@ export class AmbientStatusController {
     if (this.disposed) return;
     const validated = AmbientStatusSchema.parse(status);
     this.pushCount += 1;
-    const estopEscalated = validated.estop && this.latestStatus?.estop !== true;
+    const effectivePrevEstop = this.pendingStatus
+      ? this.pendingStatus.estop
+      : this.latestStatus?.estop;
+    const estopEscalated = validated.estop && effectivePrevEstop !== true;
     const now = this.clock.nowMs();
 
     if (
@@ -233,7 +236,7 @@ export class AmbientStatusController {
   setDeskOrNotchFocused(isFocused: boolean): void {
     if (this.disposed) return;
     this.focused = isFocused;
-    if (!this.shortcuts || this.unsafeDisableFocusShortcutGuard) return;
+    if (!this.shortcuts) return;
     if (isFocused && !this.focusedShortcutActive) {
       this.focusedShortcutActive = this.shortcuts.register(FOCUSED_ESTOP_ACCELERATOR, () => {
         this.triggerEstop("focused_shortcut");
@@ -257,7 +260,14 @@ export class AmbientStatusController {
         needsYou: 0,
         estop: true,
       };
-    this.pushStatus({ ...current, estop: true });
+    const validated = AmbientStatusSchema.parse({ ...current, estop: true });
+    this.pushCount += 1;
+    if (this.pendingTimer) {
+      this.pendingTimer.cancel();
+      this.pendingTimer = null;
+    }
+    this.pendingStatus = null;
+    this.flushNow(validated, now);
   }
 
   jumpToCard(cardId: string): void {
@@ -280,10 +290,10 @@ export class AmbientStatusController {
       coalescedCount: this.coalescedCount,
       jumpCount: this.jumpCount,
       estopCount: this.estopCount,
-      rendererWindowsSpawnedByStatus: 0,
       focused: this.focused,
       focusedShortcutActive: this.focusedShortcutActive,
       globalShortcutActive: this.globalShortcutActive,
+      shortcutRegistrationWarning: this.shortcutRegistrationWarning,
       disposed: this.disposed,
     };
   }

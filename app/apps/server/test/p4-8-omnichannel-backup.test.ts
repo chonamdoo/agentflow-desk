@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes, scrypt } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -13,7 +13,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyPostRestoreSafetyState,
+  BOT_RUNTIME_STATE_FILENAME,
   createEncryptedBackup,
+  ENCRYPTED_BACKUP_SCHEMA_ID,
   restoreEncryptedBackup,
 } from "../src/bots/backup/encrypted-backup";
 import {
@@ -60,8 +62,80 @@ afterEach(() => {
   }
 });
 
+async function buildCraftedEncryptedBundle(
+  outPath: string,
+  passphrase: string,
+  manifestObj: {
+    schema: 1;
+    files: Array<{ relativePath: string; sizeBytes: number; sha256: string }>;
+  },
+  filePayloads: Buffer[],
+): Promise<void> {
+  const manifestBuf = Buffer.from(JSON.stringify(manifestObj), "utf8");
+  const manifestLen = Buffer.alloc(4);
+  manifestLen.writeUInt32BE(manifestBuf.length, 0);
+  const plaintext = Buffer.concat([manifestLen, manifestBuf, ...filePayloads]);
+  const bundleIdBuf = randomBytes(8);
+  const bundleId = bundleIdBuf.toString("hex");
+  const dek = randomBytes(32);
+  const salt = randomBytes(16);
+  const kek = await new Promise<Buffer>((res, rej) =>
+    scrypt(passphrase, salt, 32, { N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (err, k) =>
+      err ? rej(err) : res(k),
+    ),
+  );
+  const wrapIv = randomBytes(12);
+  const wrapCipher = createCipheriv("aes-256-gcm", kek, wrapIv);
+  wrapCipher.setAAD(Buffer.from(`agentflow.backup.wrap.passphrase/1:${bundleId}`, "utf8"));
+  const wrapCt = Buffer.concat([wrapCipher.update(dek), wrapCipher.final()]);
+  const wrapTag = wrapCipher.getAuthTag();
+  const header = {
+    schema: ENCRYPTED_BACKUP_SCHEMA_ID,
+    bundleId,
+    chunkSizeBytes: 2048,
+    chunkCount: 1,
+    plaintextBytes: plaintext.length,
+    manifestSha256: createHash("sha256").update(manifestBuf).digest("hex"),
+    createdAt: "2026-11-24T00:00:00.000Z",
+    vaultIncluded: false,
+    kdf: { algorithm: "scrypt", saltHex: salt.toString("hex"), N: 16_384, r: 8, p: 1 },
+    wrappedKeys: [
+      {
+        slot: "passphrase",
+        ivHex: wrapIv.toString("hex"),
+        tagHex: wrapTag.toString("hex"),
+        ciphertextHex: wrapCt.toString("hex"),
+      },
+    ],
+  };
+  const headerBuf = Buffer.from(JSON.stringify(header), "utf8");
+  const headerSha = createHash("sha256").update(headerBuf).digest();
+  const headerLen = Buffer.alloc(4);
+  headerLen.writeUInt32BE(headerBuf.length, 0);
+  const nonce = Buffer.alloc(12);
+  bundleIdBuf.copy(nonce, 0, 0, 8);
+  nonce.writeUInt32BE(0, 8);
+  const aad = Buffer.alloc(13 + 32);
+  bundleIdBuf.copy(aad, 0, 0, 8);
+  aad.writeUInt32BE(0, 8);
+  aad.writeUInt8(1, 12);
+  headerSha.copy(aad, 13);
+  const cipher = createCipheriv("aes-256-gcm", dek, nonce);
+  cipher.setAAD(aad);
+  const ct = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const frameHead = Buffer.alloc(9);
+  frameHead.writeUInt32BE(0, 0);
+  frameHead.writeUInt8(1, 4);
+  frameHead.writeUInt32BE(ct.length, 5);
+  writeFileSync(
+    outPath,
+    Buffer.concat([Buffer.from("AFBK01\n", "utf8"), headerLen, headerBuf, frameHead, tag, ct]),
+  );
+}
+
 describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () => {
-  it("enforces single-use CAS, TTL bounds, device/epoch/payload bindings, estop voiding, and guard-off CAS falsifier", () => {
+  it("enforces single-use CAS, authoritative risk TTL, channel/device/epoch/payload bindings, duplicate approval protection, and estop voiding", () => {
     let nowSec = 1_700_000_000;
     const store = new ActionTicketStore({
       signingKey: randomBytes(32),
@@ -76,19 +150,25 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       policyEpoch: 3,
       riskClass: "send",
     });
+    expect(() =>
+      store.registerApproval({
+        approvalId: "appr-1",
+        cardId: "card-1",
+        botId: "bot-ops",
+        payloadSha256: payloadHash,
+        policyEpoch: 3,
+        riskClass: "send",
+      }),
+    ).toThrow(/already exists/);
 
     const ticket = store.issueTicket({
-      cardId: "card-1",
       approvalId: "appr-1",
       action: "approve",
-      payloadSha256: payloadHash,
-      botId: "bot-ops",
-      policyEpoch: 3,
-      riskClass: "send",
       channel: "mobile",
       deviceBinding: "ios-device-01",
     });
     expect(ticket.exp - nowSec).toBe(GENERAL_TICKET_TTL_SECONDS);
+    expect(store.getIssuedTicket(ticket.ticketId)).toEqual(ticket);
 
     const cb = buildMessengerCallbackData(ticket.ticketId);
     expect(Buffer.byteLength(cb, "utf8")).toBeLessThanOrEqual(64);
@@ -96,7 +176,16 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
 
     expect(
       store.consumeTicket(ticket, {
-        deviceBinding: "ios-device-WRONG",
+        channel: "desktop",
+        deviceBinding: "ios-device-01",
+        paired: true,
+      }).code,
+    ).toBe("channel_mismatch");
+
+    expect(
+      store.consumeTicket(ticket, {
+        channel: "mobile",
+        deviceBinding: "ios-device-한글",
         paired: true,
       }).code,
     ).toBe("device_binding_mismatch");
@@ -105,6 +194,7 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       store.consumeTicket(
         { ...ticket, payloadSha256: "f".repeat(64) },
         {
+          channel: "mobile",
           deviceBinding: "ios-device-01",
           paired: true,
         },
@@ -113,7 +203,8 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
 
     expect(
       store.consumeTicket(ticket, {
-        nowSec: nowSec + GENERAL_TICKET_TTL_SECONDS + 1,
+        nowSec: nowSec + GENERAL_TICKET_TTL_SECONDS,
+        channel: "mobile",
         deviceBinding: "ios-device-01",
         paired: true,
       }).code,
@@ -121,19 +212,14 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
 
     const results = Array.from({ length: 100 }, () =>
       store.consumeTicket(ticket, {
+        channel: "mobile",
         deviceBinding: "ios-device-01",
         paired: true,
       }),
     );
     expect(results.filter((r) => r.ok)).toHaveLength(1);
     expect(results.filter((r) => r.code === "ticket_already_used")).toHaveLength(99);
-
-    const guardOffReplay = store.consumeTicket(ticket, {
-      deviceBinding: "ios-device-01",
-      paired: true,
-      unsafeDisableCas: true,
-    });
-    expect(guardOffReplay.ok).toBe(true);
+    expect(store.getApproval("appr-1")?.status).toBe("consumed");
 
     const finHash = createHash("sha256").update("wire-transfer").digest("hex");
     store.registerApproval({
@@ -145,26 +231,34 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       riskClass: "financial",
     });
     const finTicket = store.issueTicket({
-      cardId: "card-fin",
       approvalId: "appr-fin",
       action: "approve",
-      payloadSha256: finHash,
-      botId: "bot-ops",
-      policyEpoch: 4,
-      riskClass: "financial",
       channel: "mobile",
       deviceBinding: "ios-device-01",
     });
     expect(finTicket.exp - nowSec).toBe(HIGH_RISK_TICKET_TTL_SECONDS);
 
     expect(store.bumpPolicyEpoch("bot-ops", 5)).toBe(1);
+    expect(store.getBotPolicyEpoch("bot-ops")).toBe(5);
+    expect(() =>
+      store.registerApproval({
+        approvalId: "appr-stale-reg",
+        cardId: "card-stale",
+        botId: "bot-ops",
+        payloadSha256: finHash,
+        policyEpoch: 4,
+        riskClass: "read",
+      }),
+    ).toThrow(/behind bot current epoch/);
+
     expect(
       store.consumeTicket(finTicket, {
+        channel: "mobile",
         deviceBinding: "ios-device-01",
         paired: true,
         biometricVerified: true,
       }).code,
-    ).toBe("approval_not_pending");
+    ).toBe("policy_epoch_mismatch");
 
     nowSec += 10;
     store.registerApproval({
@@ -176,26 +270,22 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       riskClass: "destructive",
     });
     const estopTicket = store.issueTicket({
-      cardId: "card-estop",
       approvalId: "appr-estop",
       action: "approve",
-      payloadSha256: finHash,
-      botId: "bot-ops",
-      policyEpoch: 5,
-      riskClass: "destructive",
       channel: "desktop",
       deviceBinding: "local-host",
     });
     expect(store.voidAllPending()).toBe(1);
     expect(
       store.consumeTicket(estopTicket, {
+        channel: "desktop",
         deviceBinding: "local-host",
         paired: true,
       }).code,
-    ).toBe("approval_not_pending");
+    ).toBe("policy_epoch_mismatch");
   });
 
-  it("enforces channel tier authorization matrix, unpaired guest classification, and guard-off tier falsifier", () => {
+  it("enforces channel tier authorization matrix and unpaired guest classification", () => {
     expect(
       authorizeChannelAction({
         channel: "desktop",
@@ -324,29 +414,21 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       riskClass: "financial",
     });
     const tgTicket = store.issueTicket({
-      cardId: "card-tg",
       approvalId: "tg-fin",
       action: "approve",
-      payloadSha256: h,
-      botId: "bot-pay",
-      policyEpoch: 1,
-      riskClass: "financial",
       channel: "telegram",
       deviceBinding: "tg-user-99",
     });
-    expect(store.consumeTicket(tgTicket, { deviceBinding: "tg-user-99", paired: true }).code).toBe(
-      "channel_tier_denied",
-    );
     expect(
       store.consumeTicket(tgTicket, {
+        channel: "telegram",
         deviceBinding: "tg-user-99",
         paired: true,
-        unsafeDisableTierCheck: true,
-      }).ok,
-    ).toBe(true);
+      }).code,
+    ).toBe("channel_tier_denied");
   });
 
-  it("enforces compile-time & runtime secret-free PushPayload and blocks secret leaks", () => {
+  it("enforces compile-time & runtime secret-free PushPayload and blocks secret leaks including Telegram/Discord/Google tokens", () => {
     expect(PUSH_PAYLOAD_KEYS_EXACT).toBe(true);
     const safe = buildSecretFreePushNotification({
       botName: "Chief of Staff",
@@ -373,29 +455,35 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
       ),
     ).toThrow(/leak detector/);
 
+    expect(detectOutboundSecretLeak("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw")).toBe(
+      "telegram_bot_token",
+    );
+    expect(detectOutboundSecretLeak("ya29.a0AfH6SMBx1234567890abcdef")).toBe("google_oauth_token");
+    expect(detectOutboundSecretLeak("whsec_abcdef1234567890abcd")).toBe("webhook_secret");
     expect(
       detectOutboundSecretLeak(Buffer.from(fixtureSecret, "utf8").toString("base64"), [
         fixtureSecret,
       ]),
-    ).toBe("fixture_secret_base64");
+    ).toBe("forbidden_secret_base64");
   });
 });
 
 describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
-  it("sanitizes BotRecipeV2 on export, fails closed on secrets, blocks ToxicSkills tree-hash mismatch, and forces L0 + paused on import", async () => {
+  it("sanitizes BotRecipeV2 on export, blocks leaked oauth/Telegram/private skill URLs, blocks ToxicSkills tree-hash mismatch, and forces L0 + paused on import", async () => {
     const skillSourceUrl = ["https:", "", "github.com/agentflow/skills-verified.git"].join("/");
+    const privateSkillUrl = ["https:", "", "192.168.1.50/internal/skills.git"].join("/");
     const privateHookUrl = ["http:", "", "192.168.1.40:8080/internal-hook"].join("/");
     const validCommit = "a".repeat(40);
     const validTree = "b".repeat(64);
     const precheckSource = "echo /Users/alice/check.sh && echo ok";
 
-    const exported = exportBotRecipeV2({
+    const baseSource = {
       name: "Media QA Bot",
       role: "Inspect frames from /Users/alice/media for alice@company.com on macbook-namdoo",
-      category: "shorts",
+      category: "shorts" as const,
       soulTemplate: `Never leak ${privateHookUrl} or C:\\Users\\alice\\secret.txt`,
       capabilityRequests: [{ capability: "fs.read", reason: "Read render outputs" }],
-      connectorRequirements: [{ connectorId: "youtube", access: "read" }],
+      connectorRequirements: [{ connectorId: "youtube", access: "read" as const }],
       skills: [
         {
           skillId: "frame-qa",
@@ -413,11 +501,11 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
           precheck: { source: precheckSource },
         },
       ],
-      deliverableSpecs: [{ type: "contact_sheet", signoff: "required" }],
+      deliverableSpecs: [{ type: "contact_sheet", signoff: "required" as const }],
       vaultRefs: ["vault:yt-api-key"],
-      oauthTokens: { youtube: "secret-oauth-token" },
+      oauthTokens: { youtube: "my-private-oauth-val-9988" },
       webhookUrls: [privateHookUrl],
-      webhookSigningKeys: ["whsec_123456"],
+      webhookSigningKeys: ["whsec_1234567890abcdef"],
       memoryNotes: [{ id: "n1", content: "private owner note" }],
       roomHistory: [{ msg: "private room chat" }],
       usageStats: { tokens: 99999 },
@@ -425,55 +513,61 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       pairings: [{ deviceId: "iphone-1" }],
       autonomyLevel: 3,
       hostnames: ["macbook-namdoo"],
-    });
+    };
 
+    const exported = exportBotRecipeV2(baseSource);
     expect(exported.recipe.schema).toBe(BOT_RECIPE_V2_SCHEMA_ID);
-    expect(exported.strippedFields).toEqual(
-      expect.arrayContaining([
-        "vaultRefs",
-        "oauthTokens",
-        "webhookUrls",
-        "webhookSigningKeys",
-        "memoryNotes",
-        "roomHistory",
-        "usageStats",
-        "approvalHistory",
-        "pairings",
-        "autonomyLevel",
-      ]),
-    );
     const rawExported = JSON.stringify(exported.recipe);
     expect(rawExported).not.toContain("/Users/alice");
     expect(rawExported).not.toContain("alice@company.com");
     expect(rawExported).not.toContain("192.168.1.40");
     expect(rawExported).not.toContain("macbook-namdoo");
-    expect(rawExported).not.toContain("vault:yt-api-key");
-    expect(rawExported).not.toContain("secret-oauth-token");
 
-    const secretBot = {
-      name: "Leaky Bot",
-      role: "Ops",
-      category: "custom" as const,
-      soulTemplate: `Use token ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2"}`,
-      capabilityRequests: [],
-      connectorRequirements: [],
-      skills: [],
-      routines: [],
-      deliverableSpecs: [],
-    };
-    expect(() => exportBotRecipeV2(secretBot)).toThrow(/Export blocked/);
-    expect(exportBotRecipeV2(secretBot, { unsafeDisableSecretScan: true }).recipe.name).toBe(
-      "Leaky Bot",
+    expect(() =>
+      exportBotRecipeV2({
+        ...baseSource,
+        soulTemplate: "Accidentally pasted my-private-oauth-val-9988 into SOUL",
+      }),
+    ).toThrow(/Export blocked/);
+
+    const publicWebhookUrl = ["https:", "", "hooks.example.com/services/T123/B456/secret"].join(
+      "/",
     );
+    expect(() =>
+      exportBotRecipeV2({
+        ...baseSource,
+        webhookUrls: [publicWebhookUrl],
+        soulTemplate: `Accidentally pasted ${publicWebhookUrl} into SOUL`,
+      }),
+    ).toThrow(/Export blocked: sanitized recipe contains secret/);
+
+    expect(() =>
+      exportBotRecipeV2({
+        ...baseSource,
+        soulTemplate: "tg 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+      }),
+    ).toThrow(/telegram_bot_token/);
+
+    expect(() =>
+      exportBotRecipeV2({
+        ...baseSource,
+        skills: [
+          {
+            skillId: "priv",
+            source: privateSkillUrl,
+            gitCommit: validCommit,
+            treeSha256: validTree,
+          },
+        ],
+      }),
+    ).toThrow(/private or invalid/);
 
     await expect(importBotRecipeV2({ ...exported.recipe, autonomyLevel: 3 })).rejects.toThrow(
       /import rejected/,
     );
-
     await expect(importBotRecipeV2("x".repeat(MAX_BOT_RECIPE_V2_BYTES + 1))).rejects.toThrow(
       /exceeds/,
     );
-
     await expect(
       importBotRecipeV2({
         ...exported.recipe,
@@ -487,7 +581,6 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         ],
       }),
     ).rejects.toThrow(/import rejected/);
-
     await expect(
       importBotRecipeV2(exported.recipe, {
         verifySkillPin: () => ({
@@ -497,19 +590,12 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       }),
     ).rejects.toThrow(/ToxicSkills/);
 
-    const guardOffSkill = await importBotRecipeV2(exported.recipe, {
-      unsafeDisableSkillPinCheck: true,
-    });
-    expect(guardOffSkill.pinnedSkills).toHaveLength(1);
-
-    const executedCode = false;
     const imported = await importBotRecipeV2(JSON.stringify(exported.recipe), {
       verifySkillPin: () => ({
         actualCommit: validCommit,
         actualTreeSha256: validTree,
       }),
     });
-    expect(executedCode).toBe(false);
     expect(imported.autonomyLevel).toBe(0);
     expect(imported.defaultGuardMode).toBe("ask_every_time");
     expect(imported.connectedConnectors).toEqual([]);
@@ -519,7 +605,7 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     expect(imported.codeExecutedOnImport).toBe(false);
   });
 
-  it("roundtrips multi-chunk AES-256-GCM encrypted backup, blocks 1-bit tamper/reorder/truncation/header tamper with 0 writes, and applies post-restore safety transitions", async () => {
+  it("streams multi-chunk AES-256-GCM backup/restore, authenticates headers, enforces 0-write on chunk AND post-chunk manifest/collision errors, and rewrites bot-runtime-state.json safely on disk", async () => {
     const srcDir = makeTempDir("afdesk-enc-src-");
     const outDir = makeTempDir("afdesk-enc-out-");
     const afLedgerDir = join(srcDir, ".agent-flow");
@@ -530,8 +616,23 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     mkdirSync(join(srcDir, "bots", "chief", "workspace"), { recursive: true });
     writeFileSync(join(srcDir, "desk.db"), `SQLITE_SNAPSHOT_HEADER_${"D".repeat(3500)}`, "utf8");
     writeFileSync(
-      join(srcDir, "bots", "chief", "workspace", "report.md"),
+      join(srcDir, "bots", "chief", "workspace", "v1..2.md"),
       `# Report\n${"R".repeat(3000)}`,
+      "utf8",
+    );
+    writeFileSync(
+      join(srcDir, BOT_RUNTIME_STATE_FILENAME),
+      JSON.stringify({
+        bots: [{ botId: "chief", policyEpoch: 7 }],
+        approvals: [{ approvalId: "ap-1", status: "pending" }],
+        tickets: [{ ticketId: "tk-1", status: "pending" }],
+        vaultUses: [
+          { useId: "vu-1", status: "pending" },
+          { useId: "vu-2", status: "claimed" },
+          { useId: "vu-3", status: "committed" },
+        ],
+        routines: [{ routineId: "rt-1", status: "active" }],
+      }),
       "utf8",
     );
 
@@ -547,7 +648,8 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     expect(created.header.chunkCount).toBeGreaterThanOrEqual(3);
     expect(created.header.vaultIncluded).toBe(false);
     expect(created.manifest.files.map((f) => f.relativePath)).toEqual([
-      "bots/chief/workspace/report.md",
+      BOT_RUNTIME_STATE_FILENAME,
+      "bots/chief/workspace/v1..2.md",
       "desk.db",
     ]);
 
@@ -556,26 +658,20 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       bundleFilePath: bundlePath,
       targetDir: restoreOkDir,
       passphrase: "correct-horse-battery-staple",
-      postRestoreState: {
-        bots: [{ botId: "chief", policyEpoch: 7 }],
-        approvals: [{ approvalId: "ap-1", status: "pending" }],
-        tickets: [{ ticketId: "tk-1", status: "pending" }],
-        vaultUses: [
-          { useId: "vu-1", status: "pending" },
-          { useId: "vu-2", status: "claimed" },
-          { useId: "vu-3", status: "committed" },
-        ],
-        routines: [{ routineId: "rt-1", status: "active" }],
-      },
+      livePolicyEpochs: { chief: 12 },
     });
-    expect(restored.restoredFileCount).toBe(2);
+    expect(restored.restoredFileCount).toBe(3);
     expect(readFileSync(join(restoreOkDir, "desk.db"), "utf8")).toBe(
       readFileSync(join(srcDir, "desk.db"), "utf8"),
     );
     expect(existsSync(join(restoreOkDir, "vault", "secret.bin"))).toBe(false);
     expect(existsSync(join(restoreOkDir, ".agent-flow"))).toBe(false);
-    expect(restored.postRestoreState).toEqual({
-      bots: [{ botId: "chief", policyEpoch: 8 }],
+
+    const restoredStateOnDisk = JSON.parse(
+      readFileSync(join(restoreOkDir, BOT_RUNTIME_STATE_FILENAME), "utf8"),
+    );
+    expect(restoredStateOnDisk).toEqual({
+      bots: [{ botId: "chief", policyEpoch: 13 }],
       approvals: [{ approvalId: "ap-1", status: "void" }],
       tickets: [{ ticketId: "tk-1", status: "void" }],
       vaultUses: [
@@ -586,6 +682,15 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       routines: [{ routineId: "rt-1", status: "paused" }],
     });
 
+    const fallbackKeychainDir = makeTempDir("afdesk-enc-fallback-");
+    const restoredViaFallback = await restoreEncryptedBackup({
+      bundleFilePath: bundlePath,
+      targetDir: fallbackKeychainDir,
+      passphrase: "wrong-passphrase-value",
+      keychainKey,
+    });
+    expect(restoredViaFallback.restoredFileCount).toBe(3);
+
     await expect(
       restoreEncryptedBackup({
         bundleFilePath: bundlePath,
@@ -593,14 +698,6 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         passphrase: "correct-horse-battery-staple",
       }),
     ).rejects.toThrow(/non-empty/);
-
-    const restoreKeychainDir = makeTempDir("afdesk-enc-keychain-");
-    const restoredViaKeychain = await restoreEncryptedBackup({
-      bundleFilePath: bundlePath,
-      targetDir: restoreKeychainDir,
-      keychainKey,
-    });
-    expect(restoredViaKeychain.restoredFileCount).toBe(2);
 
     const raw = readFileSync(bundlePath);
     const headerLen = raw.readUInt32BE(7);
@@ -620,19 +717,61 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     ).rejects.toThrow(/authentication failed/);
     expect(readdirSync(targetBitFlip)).toEqual([]);
 
+    const headerMutatedObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
+    headerMutatedObj.vaultIncluded = true;
+    const mutatedHdrBuf = Buffer.from(JSON.stringify(headerMutatedObj), "utf8");
+    const mutatedHdrLen = Buffer.alloc(4);
+    mutatedHdrLen.writeUInt32BE(mutatedHdrBuf.length, 0);
+    const headerMutatedPath = join(outDir, "hdr-vault-tamper.afbk");
+    writeFileSync(
+      headerMutatedPath,
+      Buffer.concat([raw.subarray(0, 7), mutatedHdrLen, mutatedHdrBuf, raw.subarray(chunksOffset)]),
+    );
+    const targetHdrAuth = makeTempDir("afdesk-enc-fail-hdrauth-");
+    await expect(
+      restoreEncryptedBackup({
+        bundleFilePath: headerMutatedPath,
+        targetDir: targetHdrAuth,
+        passphrase: "correct-horse-battery-staple",
+      }),
+    ).rejects.toThrow(/authentication failed/);
+    expect(readdirSync(targetHdrAuth)).toEqual([]);
+
+    const dosHdrObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
+    dosHdrObj.kdf.p = 999;
+    const dosHdrBuf = Buffer.from(JSON.stringify(dosHdrObj), "utf8");
+    const dosHdrLen = Buffer.alloc(4);
+    dosHdrLen.writeUInt32BE(dosHdrBuf.length, 0);
+    const dosPath = join(outDir, "kdf-dos.afbk");
+    writeFileSync(
+      dosPath,
+      Buffer.concat([raw.subarray(0, 7), dosHdrLen, dosHdrBuf, raw.subarray(chunksOffset)]),
+    );
+    const targetDos = makeTempDir("afdesk-enc-fail-dos-");
+    await expect(
+      restoreEncryptedBackup({
+        bundleFilePath: dosPath,
+        targetDir: targetDos,
+        passphrase: "correct-horse-battery-staple",
+      }),
+    ).rejects.toThrow(/Invalid encrypted backup header/);
+    expect(readdirSync(targetDos)).toEqual([]);
+
     const chunk0CtLen = raw.readUInt32BE(chunksOffset + 5);
     const chunk0Total = 9 + 16 + chunk0CtLen;
     const chunk1Start = chunksOffset + chunk0Total;
     const chunk1CtLen = raw.readUInt32BE(chunk1Start + 5);
     const chunk1Total = 9 + 16 + chunk1CtLen;
-    const swapped = Buffer.concat([
-      raw.subarray(0, chunksOffset),
-      raw.subarray(chunk1Start, chunk1Start + chunk1Total),
-      raw.subarray(chunksOffset, chunk1Start),
-      raw.subarray(chunk1Start + chunk1Total),
-    ]);
     const swappedPath = join(outDir, "swapped.afbk");
-    writeFileSync(swappedPath, swapped);
+    writeFileSync(
+      swappedPath,
+      Buffer.concat([
+        raw.subarray(0, chunksOffset),
+        raw.subarray(chunk1Start, chunk1Start + chunk1Total),
+        raw.subarray(chunksOffset, chunk1Start),
+        raw.subarray(chunk1Start + chunk1Total),
+      ]),
+    );
     const targetSwap = makeTempDir("afdesk-enc-fail-swap-");
     await expect(
       restoreEncryptedBackup({
@@ -655,39 +794,112 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     ).rejects.toThrow(/Truncated/);
     expect(readdirSync(targetTrunc)).toEqual([]);
 
-    const tamperedHeaderObj = JSON.parse(raw.subarray(11, 11 + headerLen).toString("utf8"));
-    tamperedHeaderObj.chunkCount = tamperedHeaderObj.chunkCount - 1;
-    const newHeaderBuf = Buffer.from(JSON.stringify(tamperedHeaderObj), "utf8");
-    const newHeaderLenBuf = Buffer.alloc(4);
-    newHeaderLenBuf.writeUInt32BE(newHeaderBuf.length, 0);
-    const tamperedHeaderPath = join(outDir, "header-tamper.afbk");
-    writeFileSync(
-      tamperedHeaderPath,
-      Buffer.concat([
-        raw.subarray(0, 7),
-        newHeaderLenBuf,
-        newHeaderBuf,
-        raw.subarray(chunksOffset),
-      ]),
+    const fileA = Buffer.from("good-first-file", "utf8");
+    const fileB = Buffer.from("bad-second-file", "utf8");
+    const badSecondFilePath = join(outDir, "bad-second-sha.afbk");
+    await buildCraftedEncryptedBundle(
+      badSecondFilePath,
+      "passphrase-1234",
+      {
+        schema: 1,
+        files: [
+          {
+            relativePath: "a.txt",
+            sizeBytes: fileA.length,
+            sha256: createHash("sha256").update(fileA).digest("hex"),
+          },
+          {
+            relativePath: "b.txt",
+            sizeBytes: fileB.length,
+            sha256: "0".repeat(64),
+          },
+        ],
+      },
+      [fileA, fileB],
     );
-    const targetHeaderTamper = makeTempDir("afdesk-enc-fail-hdr-");
+    const targetBadSecond = makeTempDir("afdesk-enc-fail-second-");
     await expect(
       restoreEncryptedBackup({
-        bundleFilePath: tamperedHeaderPath,
-        targetDir: targetHeaderTamper,
-        passphrase: "correct-horse-battery-staple",
+        bundleFilePath: badSecondFilePath,
+        targetDir: targetBadSecond,
+        passphrase: "passphrase-1234",
       }),
-    ).rejects.toThrow(/finality mismatch/);
-    expect(readdirSync(targetHeaderTamper)).toEqual([]);
+    ).rejects.toThrow(/File SHA-256 mismatch/);
+    expect(readdirSync(targetBadSecond)).toEqual([]);
 
-    const standaloneSafety = applyPostRestoreSafetyState({
-      bots: [{ botId: "b1", policyEpoch: 0 }],
-      approvals: [],
-      tickets: [],
-      vaultUses: [],
-      routines: [{ routineId: "r1", status: "active" }],
-    });
-    expect(standaloneSafety.bots[0]?.policyEpoch).toBe(1);
+    const conflictPath = join(outDir, "dir-conflict.afbk");
+    await buildCraftedEncryptedBundle(
+      conflictPath,
+      "passphrase-1234",
+      {
+        schema: 1,
+        files: [
+          {
+            relativePath: "a",
+            sizeBytes: fileA.length,
+            sha256: createHash("sha256").update(fileA).digest("hex"),
+          },
+          {
+            relativePath: "a/b.txt",
+            sizeBytes: fileB.length,
+            sha256: createHash("sha256").update(fileB).digest("hex"),
+          },
+        ],
+      },
+      [fileA, fileB],
+    );
+    const targetConflict = makeTempDir("afdesk-enc-fail-conflict-");
+    await expect(
+      restoreEncryptedBackup({
+        bundleFilePath: conflictPath,
+        targetDir: targetConflict,
+        passphrase: "passphrase-1234",
+      }),
+    ).rejects.toThrow(/path conflict/);
+    expect(readdirSync(targetConflict)).toEqual([]);
+
+    const caseCollisionPath = join(outDir, "case-collision.afbk");
+    await buildCraftedEncryptedBundle(
+      caseCollisionPath,
+      "passphrase-1234",
+      {
+        schema: 1,
+        files: [
+          {
+            relativePath: "A.txt",
+            sizeBytes: fileA.length,
+            sha256: createHash("sha256").update(fileA).digest("hex"),
+          },
+          {
+            relativePath: "a.txt",
+            sizeBytes: fileB.length,
+            sha256: createHash("sha256").update(fileB).digest("hex"),
+          },
+        ],
+      },
+      [fileA, fileB],
+    );
+    const targetCollision = makeTempDir("afdesk-enc-fail-case-");
+    await expect(
+      restoreEncryptedBackup({
+        bundleFilePath: caseCollisionPath,
+        targetDir: targetCollision,
+        passphrase: "passphrase-1234",
+      }),
+    ).rejects.toThrow(/collision/);
+    expect(readdirSync(targetCollision)).toEqual([]);
+
+    const standaloneSafety = applyPostRestoreSafetyState(
+      {
+        bots: [{ botId: "b1", policyEpoch: 2 }],
+        approvals: [],
+        tickets: [],
+        vaultUses: [],
+        routines: [{ routineId: "r1", status: "active" }],
+      },
+      { b1: 10 },
+    );
+    expect(standaloneSafety.bots[0]?.policyEpoch).toBe(11);
     expect(standaloneSafety.routines[0]?.status).toBe("paused");
     expect(readFileSync(join(afLedgerDir, "ledger.txt"), "utf8")).toBe("AF_ONLY_LEDGER");
   });

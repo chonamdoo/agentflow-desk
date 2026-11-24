@@ -47,8 +47,12 @@ class FakeClock implements AmbientClockScheduler {
 
 class FakeShortcuts implements ShortcutRegistrar {
   readonly registered = new Map<string, () => void>();
+  failNextAccelerator: string | null = null;
 
   register(accelerator: string, handler: () => void): boolean {
+    if (this.failNextAccelerator === accelerator) {
+      return false;
+    }
     this.registered.set(accelerator, handler);
     return true;
   }
@@ -70,7 +74,7 @@ class FakeShortcuts implements ShortcutRegistrar {
 }
 
 describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Shortcuts)", () => {
-  it("coalesces 1,000 rapid status updates at 1 Hz under 1 KiB with 0 renderer windows spawned", () => {
+  it("coalesces 1,000 rapid status updates at 1 Hz last-write-wins under 1 KiB with 0 renderer windows spawned", () => {
     const clock = new FakeClock();
     const shortcuts = new FakeShortcuts();
     const trayUpdates: Array<{ status: AmbientStatus; payload: string }> = [];
@@ -99,23 +103,22 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
             verb: "browsing",
           },
         ],
-        pendingApprovals: i % 4,
+        pendingApprovals: i,
         openTakeovers: 1,
-        needsYou: (i % 4) + 1,
+        needsYou: i + 1,
         estop: false,
       });
       if (i % 100 === 99) clock.advanceBy(100);
     }
 
     expect(spawnedRenderers).toBe(0);
-    expect(controller.stats().rendererWindowsSpawnedByStatus).toBe(0);
     expect(trayUpdates.length).toBeLessThanOrEqual(2);
     expect(notchPayloads.length).toBe(trayUpdates.length);
 
     clock.advanceBy(1000);
     expect(spawnedRenderers).toBe(0);
-    expect(trayUpdates.length).toBeGreaterThanOrEqual(2);
-    expect(trayUpdates.length).toBeLessThanOrEqual(3);
+    expect(trayUpdates.at(-1)?.status.pendingApprovals).toBe(999);
+    expect(trayUpdates.at(-1)?.status.needsYou).toBe(1000);
     expect(controller.stats().pushCount).toBe(1000);
     expect(controller.stats().coalescedCount).toBeGreaterThan(990);
 
@@ -142,7 +145,7 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
     controller.dispose();
   });
 
-  it("registers CommandOrControl+. only when focused, keeps global estop active when unfocused, flushes estop immediately, and proves guard-off failure", () => {
+  it("registers CommandOrControl+. only when focused, surfaces global shortcut failure, and flushes estop immediately", () => {
     const clock = new FakeClock();
     const shortcuts = new FakeShortcuts();
     const trayUpdates: AmbientStatus[] = [];
@@ -161,6 +164,8 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
 
     controller.setDeskOrNotchFocused(true);
     expect(shortcuts.isRegistered(FOCUSED_ESTOP_ACCELERATOR)).toBe(true);
+    expect(shortcuts.trigger(FOCUSED_ESTOP_ACCELERATOR)).toBe(true);
+    expect(estopEvents.at(-1)?.source).toBe("focused_shortcut");
 
     controller.setDeskOrNotchFocused(false);
     expect(shortcuts.isRegistered(FOCUSED_ESTOP_ACCELERATOR)).toBe(false);
@@ -173,28 +178,32 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
       needsYou: 1,
       estop: false,
     });
-    expect(trayUpdates).toHaveLength(1);
-
+    const beforeEstopFlushes = trayUpdates.length;
     expect(shortcuts.trigger(DEFAULT_GLOBAL_ESTOP_ACCELERATOR)).toBe(true);
-    expect(estopEvents).toHaveLength(1);
-    expect(estopEvents[0]?.source).toBe("global_shortcut");
-    expect(trayUpdates).toHaveLength(2);
-    expect(trayUpdates[1]?.estop).toBe(true);
+    expect(estopEvents.at(-1)?.source).toBe("global_shortcut");
+    expect(trayUpdates.length).toBe(beforeEstopFlushes + 1);
+    expect(trayUpdates.at(-1)?.estop).toBe(true);
 
     controller.dispose();
     expect(shortcuts.isRegistered(DEFAULT_GLOBAL_ESTOP_ACCELERATOR)).toBe(false);
     expect(shortcuts.isRegistered(FOCUSED_ESTOP_ACCELERATOR)).toBe(false);
 
-    const leakyShortcuts = new FakeShortcuts();
-    const guardOff = new AmbientStatusController({
+    const occupiedShortcuts = new FakeShortcuts();
+    occupiedShortcuts.failNextAccelerator = DEFAULT_GLOBAL_ESTOP_ACCELERATOR;
+    const failedAccelerators: string[] = [];
+    const failedController = new AmbientStatusController({
       clock,
-      shortcuts: leakyShortcuts,
+      shortcuts: occupiedShortcuts,
       onTrayUpdate: () => undefined,
       onJumpToCard: () => undefined,
       onEstopTriggered: () => undefined,
-      unsafeDisableFocusShortcutGuard: true,
+      onShortcutRegistrationFailed: (acc) => failedAccelerators.push(acc),
     });
-    expect(leakyShortcuts.isRegistered(FOCUSED_ESTOP_ACCELERATOR)).toBe(true);
-    guardOff.dispose();
+    expect(failedAccelerators).toEqual([DEFAULT_GLOBAL_ESTOP_ACCELERATOR]);
+    expect(failedController.stats().globalShortcutActive).toBe(false);
+    expect(failedController.stats().shortcutRegistrationWarning).toContain(
+      DEFAULT_GLOBAL_ESTOP_ACCELERATOR,
+    );
+    failedController.dispose();
   });
 });

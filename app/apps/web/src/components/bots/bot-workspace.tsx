@@ -121,6 +121,7 @@ export function BotWorkspace({
     () => orderedBots.find((b) => b.botId === selectedBotId) ?? orderedBots[0] ?? null,
     [orderedBots, selectedBotId],
   );
+  const activeBotId = activeBot?.botId ?? null;
 
   const activeRoom = useMemo(
     () => rooms.find((r) => r.roomId === selectedRoomId) ?? rooms[0] ?? null,
@@ -131,16 +132,16 @@ export function BotWorkspace({
     if (
       !inspectorOpen ||
       inspectorTab !== "live_computer" ||
-      !activeBot ||
+      !activeBotId ||
       !onSubscribeComputerFrames
     ) {
       return;
     }
-    const unsubscribe = onSubscribeComputerFrames(activeBot.botId);
+    const unsubscribe = onSubscribeComputerFrames(activeBotId);
     return () => {
       unsubscribe();
     };
-  }, [inspectorOpen, inspectorTab, activeBot, onSubscribeComputerFrames]);
+  }, [inspectorOpen, inspectorTab, activeBotId, onSubscribeComputerFrames]);
 
   const visibleStudios = useMemo(() => {
     const q = workSearch.trim().toLowerCase();
@@ -288,6 +289,17 @@ export function BotWorkspace({
       </aside>
 
       <main className="col-span-5 flex flex-col gap-3">
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            data-testid="toggle-inspector-btn"
+            onClick={() => setInspectorOpen((prev) => !prev)}
+            className="rounded border px-2 py-1 text-xs"
+          >
+            {inspectorOpen ? "Inspector 닫기" : "Inspector 열기"}
+          </button>
+        </div>
+
         {selectedView === "needs_you" ? (
           <section data-testid="needs-you-feed" className="flex flex-col gap-2">
             <h2 className="text-base font-semibold">Needs you ({needsYouCards.length})</h2>
@@ -299,16 +311,7 @@ export function BotWorkspace({
 
         {selectedView === "bot" && activeBot ? (
           <section data-testid="bot-thread-view" className="flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">{activeBot.name}</h2>
-              <button
-                type="button"
-                onClick={() => setInspectorOpen((prev) => !prev)}
-                className="rounded border px-2 py-1 text-xs"
-              >
-                {inspectorOpen ? "Inspector 닫기" : "Inspector 열기"}
-              </button>
-            </div>
+            <h2 className="text-base font-semibold">{activeBot.name}</h2>
             <p className="text-xs opacity-75">{activeBot.role}</p>
             {activeBotCards.map((card) => (
               <BotCardView key={card.cardId} card={card} onDispatchTicket={onDispatchTicket} />

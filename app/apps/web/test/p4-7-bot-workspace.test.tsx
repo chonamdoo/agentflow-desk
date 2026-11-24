@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
+import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 
 afterEach(() => {
@@ -231,7 +231,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       updatedAt: "2026-11-24T00:00:00Z",
     }));
 
-    render(
+    const { rerender } = render(
       <BotWorkspace
         bots={SAMPLE_BOTS}
         rooms={[
@@ -303,33 +303,116 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       payloadSha256: SAMPLE_SHA,
     });
 
+    const questionCard = screen.getByTestId("bot-card-card-question");
+    const answerBtn = within(questionCard).getByRole("button", { name: "선택 제출" });
+    expect((answerBtn as HTMLButtonElement).disabled).toBe(true);
+    const secondOption = within(questionCard).getByRole("radio", { name: "오후 2시" });
+    fireEvent.click(secondOption);
+    expect((answerBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(answerBtn);
+    expect(dispatched.at(-1)).toMatchObject({
+      cardId: "card-question",
+      action: "answer",
+      selectedOption: "오후 2시",
+    });
+
     const inspector = screen.getByTestId("bot-inspector");
     expect(within(inspector).getAllByRole("tab")).toHaveLength(7);
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
     expect(subscribeSpy).toHaveBeenCalledWith("bot-chief");
+
+    rerender(
+      <BotWorkspace
+        bots={SAMPLE_BOTS.map((b) => ({ ...b }))}
+        rooms={[
+          { roomId: "rm-1", name: "Launch War Room", memberCount: 2, activeChainStatus: "idle" },
+        ]}
+        needsYouCards={SAMPLE_CARDS}
+        studios={studios}
+        afProjects={afProjects}
+        onDispatchTicket={(t) => dispatched.push(t)}
+        onTakeControl={takeControlSpy}
+        onHandBackControl={handBackSpy}
+        onAutonomyChange={autonomySpy}
+        onSubscribeComputerFrames={subscribeSpy}
+      />,
+    );
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(0);
+
     fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
     expect(takeControlSpy).toHaveBeenCalledWith("bot-chief");
     fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
     expect(handBackSpy).toHaveBeenCalledWith("bot-chief");
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Memory Notes" }));
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
     expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    const reopenedInspector = screen.getByTestId("bot-inspector");
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Memory Notes" }));
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
     expect(screen.getByTestId("inspector-panel-memory_notes").textContent).toContain("quarantined");
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Permissions" }));
     fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
     expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Routines" }));
     expect(screen.getByTestId("inspector-panel-routines").textContent).toContain("unchanged_hash");
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Library / Vault" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Library / Vault" }));
     expect(screen.getByTestId("inspector-panel-library_vault").textContent).toContain(
       "vault:stripe-readonly",
     );
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Usage" }));
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Usage" }));
     expect(screen.getByTestId("inspector-panel-usage").textContent).toContain("polling_smell");
+  });
+
+  it("blocks unsafe af href schemes including protocol-relative URLs and keeps delegation/af cards strictly link-only even when questionOptions are present", () => {
+    expect(safeAfHref("/af/runs/run-1")).toBe("/af/runs/run-1");
+    expect(safeAfHref("agentflow-desk:runs/run-1")).toBe("agentflow-desk:runs/run-1");
+    expect(safeAfHref(["", "", "evil.com/phish"].join("/"))).toBe("#af-workflow");
+    expect(safeAfHref("javascript:alert(1)")).toBe("#af-workflow");
+    expect(safeAfHref(["https:", "", "evil.com/af"].join("/"))).toBe("#af-workflow");
+
+    const stealthDelegationCard: BotCardItem = {
+      cardId: "card-stealth-delegation",
+      approvalId: "appr-stealth",
+      kind: "delegation",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-stealth",
+      descriptor: { tool: "af:delegate", actionClass: "coding", target: "repo/x" },
+      payloadSha256: SAMPLE_SHA,
+      policyEpoch: 4,
+      expiresAt: "2026-11-24T23:00:00Z",
+      actions: [{ id: "bad", action: "approve", label: "금지 버튼" }],
+      questionOptions: ["옵션 A", "옵션 B"],
+      source: "needs_you_run",
+      afWorkflowHref: ["", "", "evil.com/takeover"].join("/"),
+    };
+
+    render(
+      <BotWorkspace
+        bots={SAMPLE_BOTS}
+        rooms={[]}
+        needsYouCards={[stealthDelegationCard]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+      />,
+    );
+
+    const card = screen.getByTestId("bot-card-card-stealth-delegation");
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(within(card).queryByRole("radio")).toBeNull();
+    const link = within(card).getByTestId("af-link-only-card-stealth-delegation");
+    expect(link.getAttribute("href")).toBe("#af-workflow");
   });
 });

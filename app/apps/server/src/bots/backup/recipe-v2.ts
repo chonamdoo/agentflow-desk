@@ -1,13 +1,36 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { detectOutboundSecretLeak } from "../omnichannel/omnichannel-tickets";
+import { detectSecretToken } from "../omnichannel/omnichannel-tickets";
 
 export const MAX_BOT_RECIPE_V2_BYTES = 512 * 1024;
 export const BOT_RECIPE_V2_SCHEMA_ID = "agentflow.bot-recipe/2" as const;
 
-const HTTPS_PREFIX = ["https:", "", ""].join("/");
 const SHA1_COMMIT_RE = /^[0-9a-f]{40}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+const PRIVATE_HOST_RE =
+  /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|\[::\]|\[::ffff:[^\]]+\]|\[f[cd][0-9a-f]{2}:[^\]]+\]|\[fe[89ab][0-9a-f]:[^\]]+\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|0x[0-9a-f]{6,8}|\d{8,10}|[a-zA-Z0-9.-]+\.(?:local|internal|lan|home\.arpa|localhost))$/i;
+
+export function isPublicHttpsSkillUrl(
+  rawUrl: string,
+  blockedHostnames: readonly string[] = [],
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || PRIVATE_HOST_RE.test(host)) return false;
+  for (const blocked of blockedHostnames) {
+    const clean = blocked.trim().toLowerCase();
+    if (clean && (host === clean || host.endsWith(`.${clean}`))) return false;
+  }
+  return true;
+}
 
 export const BotRecipeV2CategorySchema = z.enum([
   "shorts",
@@ -25,7 +48,7 @@ export const BotRecipeV2SkillSchema = z
     source: z
       .string()
       .url()
-      .refine((u) => u.startsWith(HTTPS_PREFIX), "Skill source URL must use HTTPS"),
+      .refine((u) => isPublicHttpsSkillUrl(u), "Skill source URL must be a public HTTPS URL"),
     gitCommit: z.string().regex(SHA1_COMMIT_RE, "gitCommit must be a 40-char lowercase hex SHA"),
     treeSha256: z
       .string()
@@ -187,29 +210,6 @@ const WINDOWS_PATH_RE =
   /(?<![A-Za-z0-9._-])(?:[A-Za-z]:[\\/][^\s"'`<>|)\]}]+|\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|)\]}]+|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%[\\/][^\s"'`<>|)\]}]+)/gi;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
-const RECIPE_SECRET_PATTERNS: ReadonlyArray<{ kind: string; pattern: RegExp }> = [
-  { kind: "github_token", pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
-  { kind: "github_pat", pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
-  { kind: "gitlab_pat", pattern: /\bglpat-[A-Za-z0-9_-]{16,}\b/ },
-  { kind: "api_sk_token", pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/ },
-  { kind: "stripe_key", pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/ },
-  { kind: "xai_token", pattern: /\bxai-[A-Za-z0-9_-]{16,}\b/ },
-  { kind: "aws_access_key", pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
-  { kind: "google_api_key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { kind: "hf_token", pattern: /\bhf_[A-Za-z0-9]{20,}\b/ },
-  { kind: "npm_token", pattern: /\bnpm_[A-Za-z0-9]{20,}\b/ },
-  { kind: "af_broker_token", pattern: /\baf_(?:tok|cap)_[A-Za-z0-9_-]{8,}\b/ },
-  { kind: "vault_ref", pattern: /\bvault:[A-Za-z0-9._:/-]+\b/i },
-  { kind: "pem_private_key", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  {
-    kind: "jwt_token",
-    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  },
-  { kind: "bearer_token", pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/i },
-  { kind: "slack_token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-  { kind: "uri_credentials", pattern: /\b[a-z][a-z0-9+.-]*:\x2f\x2f[^/\s:@]*:[^/\s@]+@/i },
-];
-
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -218,16 +218,11 @@ function sha256Utf8(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function safeHexEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
-}
-
-function detectRecipeSecret(text: string): string | null {
-  for (const { kind, pattern } of RECIPE_SECRET_PATTERNS) {
-    if (pattern.test(text)) return kind;
-  }
-  return null;
+function safeTextEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
 }
 
 function sanitizeText(
@@ -285,10 +280,19 @@ function collectRecipeV2Strings(recipe: BotRecipeV2): string[] {
   return out;
 }
 
-export function exportBotRecipeV2(
-  source: BotExportSource,
-  options?: { unsafeDisableSecretScan?: boolean },
-): RecipeV2ExportResult {
+function collectKnownSecretValues(source: BotExportSource): string[] {
+  const values: string[] = [];
+  if (source.vaultRefs) values.push(...source.vaultRefs);
+  if (source.oauthTokens) values.push(...Object.values(source.oauthTokens));
+  if (source.webhookSigningKeys) values.push(...source.webhookSigningKeys);
+  return values.filter((v) => v.trim().length >= 6);
+}
+
+function collectKnownWebhookUrls(source: BotExportSource): string[] {
+  return (source.webhookUrls ?? []).filter((v) => v.trim().length >= 6);
+}
+
+export function exportBotRecipeV2(source: BotExportSource): RecipeV2ExportResult {
   const strippedFields: string[] = [];
   if (source.vaultRefs?.length) strippedFields.push("vaultRefs");
   if (source.oauthTokens && Object.keys(source.oauthTokens).length > 0) {
@@ -303,23 +307,30 @@ export function exportBotRecipeV2(
   if (source.pairings?.length) strippedFields.push("pairings");
   if (source.autonomyLevel !== undefined) strippedFields.push("autonomyLevel");
 
+  const hostnames = source.hostnames ?? [];
+  for (const skill of source.skills) {
+    if (!isPublicHttpsSkillUrl(skill.source, hostnames)) {
+      throw new Error(`Export blocked: skill ${skill.skillId} source URL is private or invalid`);
+    }
+  }
+
+  const rawForbiddenSecrets = collectKnownSecretValues(source);
+  const postSanitizeForbidden = [...rawForbiddenSecrets, ...collectKnownWebhookUrls(source)];
   const rawTextCheck = [
     source.name,
     source.role,
     source.soulTemplate,
     ...source.capabilityRequests.map((c) => `${c.capability} ${c.reason}`),
+    ...source.skills.map((s) => `${s.skillId} ${s.source}`),
     ...source.routines.map((r) => `${r.name} ${r.instruction} ${r.precheck?.source ?? ""}`),
   ];
-  if (!options?.unsafeDisableSecretScan) {
-    for (const field of rawTextCheck) {
-      const secretKind = detectRecipeSecret(field);
-      if (secretKind) {
-        throw new Error(`Export blocked: recipe contains secret (${secretKind})`);
-      }
+  for (const field of rawTextCheck) {
+    const secretKind = detectSecretToken(field, rawForbiddenSecrets);
+    if (secretKind) {
+      throw new Error(`Export blocked: recipe contains secret (${secretKind})`);
     }
   }
 
-  const hostnames = source.hostnames ?? [];
   const redactions = { localPaths: 0, privateUrls: 0, emails: 0, hostnames: 0 };
   const sanitizedRoutines = source.routines.map((routine) => {
     const instruction = sanitizeText(routine.instruction, hostnames, redactions);
@@ -372,12 +383,10 @@ export function exportBotRecipeV2(
   if (Buffer.byteLength(serialized, "utf8") > MAX_BOT_RECIPE_V2_BYTES) {
     throw new Error(`Exported BotRecipeV2 exceeds ${MAX_BOT_RECIPE_V2_BYTES} bytes`);
   }
-  if (!options?.unsafeDisableSecretScan) {
-    for (const field of collectRecipeV2Strings(parsed.data)) {
-      const secretKind = detectRecipeSecret(field);
-      if (secretKind) {
-        throw new Error(`Export blocked: sanitized recipe contains secret (${secretKind})`);
-      }
+  for (const field of collectRecipeV2Strings(parsed.data)) {
+    const secretKind = detectSecretToken(field, postSanitizeForbidden);
+    if (secretKind) {
+      throw new Error(`Export blocked: sanitized recipe contains secret (${secretKind})`);
     }
   }
   return {
@@ -392,8 +401,6 @@ export async function importBotRecipeV2(
   rawInput: string | Buffer | unknown,
   options?: {
     verifySkillPin?: SkillPinVerifier;
-    unsafeDisableSecretScan?: boolean;
-    unsafeDisableSkillPinCheck?: boolean;
   },
 ): Promise<ImportedBotPlan> {
   let rawBytes: number;
@@ -432,23 +439,17 @@ export async function importBotRecipeV2(
   }
   const recipe = parsed.data;
 
-  if (!options?.unsafeDisableSecretScan) {
-    for (const field of collectRecipeV2Strings(recipe)) {
-      const secretKind = detectRecipeSecret(field);
-      if (secretKind) {
-        throw new Error(`Import blocked: recipe contains secret (${secretKind})`);
-      }
-      const extraLeak = detectOutboundSecretLeak(field);
-      if (extraLeak && extraLeak !== "url_leak") {
-        throw new Error(`Import blocked: recipe contains sensitive token (${extraLeak})`);
-      }
+  for (const field of collectRecipeV2Strings(recipe)) {
+    const secretKind = detectSecretToken(field);
+    if (secretKind) {
+      throw new Error(`Import blocked: recipe contains secret (${secretKind})`);
     }
   }
 
   for (const routine of recipe.routines) {
     if (routine.precheck) {
       const actualPrecheckSha = sha256Utf8(routine.precheck.source);
-      if (!safeHexEqual(actualPrecheckSha, routine.precheck.sha256)) {
+      if (!safeTextEqual(actualPrecheckSha, routine.precheck.sha256)) {
         throw new Error(`Routine ${routine.name} precheck SHA-256 mismatch`);
       }
     }
@@ -456,23 +457,21 @@ export async function importBotRecipeV2(
 
   const pinnedSkills: ImportedBotPlan["pinnedSkills"] = [];
   for (const skill of recipe.skills) {
-    if (!options?.unsafeDisableSkillPinCheck) {
-      if (!options?.verifySkillPin) {
-        throw new Error(`Skill pin verifier required to import skill ${skill.skillId}`);
-      }
-      const actual = await options.verifySkillPin(skill);
-      if (
-        !SHA1_COMMIT_RE.test(actual.actualCommit) ||
-        !safeHexEqual(actual.actualCommit, skill.gitCommit)
-      ) {
-        throw new Error(`Skill ${skill.skillId} gitCommit pin mismatch`);
-      }
-      if (
-        !SHA256_HEX_RE.test(actual.actualTreeSha256) ||
-        !safeHexEqual(actual.actualTreeSha256, skill.treeSha256)
-      ) {
-        throw new Error(`Skill ${skill.skillId} treeSha256 mismatch (ToxicSkills defense)`);
-      }
+    if (!options?.verifySkillPin) {
+      throw new Error(`Skill pin verifier required to import skill ${skill.skillId}`);
+    }
+    const actual = await options.verifySkillPin(skill);
+    if (
+      !SHA1_COMMIT_RE.test(actual.actualCommit) ||
+      !safeTextEqual(actual.actualCommit, skill.gitCommit)
+    ) {
+      throw new Error(`Skill ${skill.skillId} gitCommit pin mismatch`);
+    }
+    if (
+      !SHA256_HEX_RE.test(actual.actualTreeSha256) ||
+      !safeTextEqual(actual.actualTreeSha256, skill.treeSha256)
+    ) {
+      throw new Error(`Skill ${skill.skillId} treeSha256 mismatch (ToxicSkills defense)`);
     }
     pinnedSkills.push({
       skillId: skill.skillId,
