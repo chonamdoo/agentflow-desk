@@ -23,7 +23,12 @@ const AUTOMATION_IMPORT_PATTERNS: RegExp[] = [
 ];
 
 const AUDIO_UPLOAD_PATTERN = /^\/api\/stt\/?$/;
-const FILE_WRITE_PATTERN = /^\/api\/files\/?$/;
+const FILE_WRITE_ROUTE_PATTERNS: Array<{ method: string; pattern: RegExp }> = [
+  { method: "PUT", pattern: /^\/api\/files\/?$/ },
+  { method: "PUT", pattern: /^\/api\/agent-config\/file\/?$/ },
+  { method: "POST", pattern: /^\/api\/agent-config\/file\/?$/ },
+  { method: "POST", pattern: /^\/api\/agent-config\/diff\/?$/ },
+];
 
 function normalizeApiPath(pathname: string): string {
   if (pathname === "/api" || pathname.startsWith("/api/")) return pathname;
@@ -36,7 +41,7 @@ export function resolveApiBodyLimit(method: string, pathname: string): number {
   if (upper === "POST" && AUDIO_UPLOAD_PATTERN.test(normalized)) {
     return AUDIO_UPLOAD_BODY_LIMIT_BYTES;
   }
-  if (upper === "PUT" && FILE_WRITE_PATTERN.test(normalized)) {
+  if (FILE_WRITE_ROUTE_PATTERNS.some((r) => r.method === upper && r.pattern.test(normalized))) {
     return FILE_WRITE_BODY_LIMIT_BYTES;
   }
   if (upper === "POST" && AUTOMATION_IMPORT_PATTERNS.some((re) => re.test(normalized))) {

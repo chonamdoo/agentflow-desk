@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   scanAfBoundaries,
+  scanDiffLowValueComments,
   scanDirectAfLedgerWrites,
   scanLowValueComments,
   scanTestHygieneAst,
@@ -79,6 +81,7 @@ describe("lint-af-boundaries AST and boundary guards", () => {
       '  const fd = openSync(ledgerPath, "r");',
       '  appendFileSync(ledgerPath, "{}\\n");',
       '  writeFileSync(join(root, ".agent-flow", "abort.intent"), "1");',
+      '  writeFileSync(join(root, ".git", "agent-flow", "kit", "kit.json"), "{}");',
       '  await fs.rm(join(root, ".agent-flow", "tools.lock.json"));',
       '  openSync(join(root, "control.jsonl"), "a");',
       "  return [text, fd];",
@@ -102,12 +105,18 @@ describe("lint-af-boundaries AST and boundary guards", () => {
         rule: "no-direct-af-ledger-write",
         file: "apps/server/src/bad-ledger.ts",
         line: 10,
-        call: "fs.rm",
+        call: "writeFileSync",
       },
       {
         rule: "no-direct-af-ledger-write",
         file: "apps/server/src/bad-ledger.ts",
         line: 11,
+        call: "fs.rm",
+      },
+      {
+        rule: "no-direct-af-ledger-write",
+        file: "apps/server/src/bad-ledger.ts",
+        line: 12,
         call: "openSync",
       },
     ]);
@@ -253,6 +262,35 @@ describe("lint-af-boundaries AST and boundary guards", () => {
         file: "apps/server/src/af/sample.ts",
         line: 12,
         call: "unjustified-lint-suppression",
+      },
+    ]);
+  });
+
+  it("ADR-0001 diff guard: resolves repo top-level when invoked from app/ subdirectory", () => {
+    const repo = createTempTree({
+      "app/apps/server/src/af/mod.ts": "export const initial = 1;\n",
+    });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@afdesk.local"], {
+      cwd: repo,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+
+    writeFileSync(
+      join(repo, "app/apps/server/src/af/mod.ts"),
+      ["export const initial = 1;", "// TODO fix this later", "export const next = 2;"].join("\n"),
+      "utf8",
+    );
+
+    expect(scanDiffLowValueComments(join(repo, "app"), "HEAD")).toEqual([
+      {
+        rule: "no-low-value-comments",
+        file: "app/apps/server/src/af/mod.ts",
+        line: 2,
+        call: "unlinked-todo",
       },
     ]);
   });

@@ -121,7 +121,7 @@ const AF_LEDGER_EXACT_TOKENS = new Set([
 ]);
 
 const AF_LEDGER_FRAGMENT_RE =
-  /(?:^|[\\/])\.agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
+  /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|tools\.lock\.json|run\.lock)(?:$|[\\/])/i;
 
 const TEST_ROOT_NAMES = new Set(["it", "test", "describe", "suite", "context", "specify"]);
 const FOCUSED_TEST_IDENTIFIERS = new Set(["fit", "fdescribe"]);
@@ -740,7 +740,7 @@ function fragmentsReferenceAfLedger(fragments) {
     const normalized = raw.trim().toLowerCase();
     if (!normalized) continue;
     if (AF_LEDGER_EXACT_TOKENS.has(normalized)) return true;
-    if (normalized === ".agent-flow") return true;
+    if (normalized === ".agent-flow" || normalized === "agent-flow") return true;
     if (AF_LEDGER_FRAGMENT_RE.test(normalized)) return true;
   }
   return false;
@@ -1039,6 +1039,11 @@ export function scanLowValueComments(source, relPosix, parsed = null) {
 }
 
 export function scanDiffLowValueComments(rootDir, baseRef = "HEAD") {
+  const gitTopLevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: rootDir,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).replace(/[\r\n]+$/, "");
   const diff = execFileSync("git", ["diff", "--unified=0", baseRef, "--", "."], {
     cwd: rootDir,
     encoding: "utf8",
@@ -1075,7 +1080,7 @@ export function scanDiffLowValueComments(rootDir, baseRef = "HEAD") {
   const violations = [];
   for (const [relFile, lineSet] of addedLinesByFile.entries()) {
     if (!CHECKED_EXTENSIONS.has(extname(relFile))) continue;
-    const candidate = resolve(rootDir, relFile);
+    const candidate = resolve(gitTopLevel, relFile);
     let raw;
     try {
       raw = readFileSync(candidate, "utf8");

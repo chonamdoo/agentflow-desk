@@ -37,6 +37,10 @@ describe("API body limit middleware", () => {
 
     expect(resolveApiBodyLimit("PUT", "/api/files")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
     expect(resolveApiBodyLimit("PUT", "/files")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
+    expect(resolveApiBodyLimit("PUT", "/api/agent-config/file")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
+    expect(resolveApiBodyLimit("POST", "/api/agent-config/file")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
+    expect(resolveApiBodyLimit("POST", "/api/agent-config/diff")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
+    expect(resolveApiBodyLimit("POST", "/agent-config/diff")).toBe(FILE_WRITE_BODY_LIMIT_BYTES);
 
     expect(resolveApiBodyLimit("POST", "/api/automations/import")).toBe(
       AUTOMATION_IMPORT_BODY_LIMIT_BYTES,
@@ -177,6 +181,21 @@ describe("API body limit middleware", () => {
       expect(await attachRes.json()).toMatchObject({
         error: { code: "project_not_found" },
       });
+
+      const largeAgentConfigDiff = JSON.stringify({
+        scope: "user",
+        path: "CLAUDE.md",
+        content: "c".repeat(DEFAULT_API_BODY_LIMIT_BYTES + 16_384),
+      });
+      const agentConfigRes = await fetch(`${server.url}/api/agent-config/diff`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: largeAgentConfigDiff,
+      });
+      expect(agentConfigRes.status).not.toBe(413);
     });
   });
 });
