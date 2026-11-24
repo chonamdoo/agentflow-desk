@@ -1307,6 +1307,7 @@ export class BotRunRuntime {
       }
 
       const supersedesId = input.supersedesDeliverableId?.trim() || null;
+      let supersededPrior: BotDeliverableRecord | null = null;
       if (supersedesId) {
         const prior = this.getDeliverable(supersedesId);
         if (!prior || prior.runId !== run.runId) {
@@ -1322,9 +1323,20 @@ export class BotRunRuntime {
             `Superseded deliverable type '${prior.type}' does not match '${validatedType}'`,
           );
         }
+        if (prior.issuer !== issuer) {
+          throw new Error(
+            `Superseded deliverable issuer '${prior.issuer}' does not match '${issuer}'`,
+          );
+        }
+        if (prior.stepId !== boundStepId) {
+          throw new Error(
+            `Superseded deliverable stepId '${prior.stepId ?? ""}' does not match '${boundStepId ?? ""}'`,
+          );
+        }
         if (prior.supersededBy !== null) {
           throw new Error(`Deliverable '${supersedesId}' was already superseded`);
         }
+        supersededPrior = prior;
       }
 
       const blob = this.vault.get(input.vaultRef);
@@ -1338,7 +1350,7 @@ export class BotRunRuntime {
       }
       const signoffRequired =
         DEFAULT_SIGNOFF_REQUIRED[validatedType] || Boolean(input.signoffRequired);
-      const required = input.required ?? true;
+      const required = (supersededPrior?.required ?? false) || (input.required ?? true);
 
       this.db
         .prepare(

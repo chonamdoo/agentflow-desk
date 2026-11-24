@@ -571,6 +571,39 @@ function isPdfStreamPreBoundary(byteVal: number): boolean {
   );
 }
 
+function extractOuterStreamDict(headerSlice: string): string {
+  const closeIdx = headerSlice.lastIndexOf(">>");
+  if (closeIdx === -1) return headerSlice;
+  let depth = 0;
+  for (let i = closeIdx + 1; i >= 1; i -= 1) {
+    const pair = headerSlice.slice(i - 1, i + 1);
+    if (pair === ">>") {
+      depth += 1;
+      i -= 1;
+      continue;
+    }
+    if (pair === "<<") {
+      depth -= 1;
+      i -= 1;
+      if (depth === 0) {
+        return headerSlice.slice(i, closeIdx + 2);
+      }
+    }
+  }
+  return headerSlice;
+}
+
+function isPlainFlateOnlyFilter(dictText: string): boolean {
+  const filterMatch = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/i.exec(dictText);
+  if (!filterMatch?.[1]) return false;
+  const rawFilter = filterMatch[1].trim();
+  if (rawFilter.startsWith("[")) {
+    const inner = rawFilter.slice(1, -1).trim();
+    return /^\/FlateDecode$/i.test(inner);
+  }
+  return /^\/FlateDecode$/i.test(rawFilter);
+}
+
 function decompressPdfStreams(rawBytes: Buffer): {
   readonly decompressedTexts: readonly string[];
   readonly unreadableCompressedStream: boolean;
@@ -612,35 +645,44 @@ function decompressPdfStreams(rawBytes: Buffer): {
     const headerSlice = decodePdfNameHexEscapes(
       rawBytes.subarray(headerStart, startIdx).toString("latin1"),
     );
-    const lastDictIdx = headerSlice.lastIndexOf("<<");
-    const relevantHeader = lastDictIdx !== -1 ? headerSlice.slice(lastDictIdx) : headerSlice;
-    const declaresCompressed =
-      /\/FlateDecode(?![A-Za-z0-9])/i.test(relevantHeader) ||
-      /\/ObjStm(?![A-Za-z0-9])/i.test(relevantHeader) ||
-      /\/Filter(?![A-Za-z0-9])/i.test(relevantHeader);
+    const outerDict = extractOuterStreamDict(headerSlice);
+    const hasFilter = /\/Filter(?![A-Za-z0-9])/i.test(outerDict);
+    const hasDecodeParmsOrPredictor =
+      /\/DecodeParms(?![A-Za-z0-9])/i.test(outerDict) ||
+      /\/Predictor(?![A-Za-z0-9])/i.test(outerDict);
+    const isObjStm = /\/ObjStm(?![A-Za-z0-9])/i.test(outerDict);
+    const plainFlateOnly = hasFilter && isPlainFlateOnlyFilter(outerDict);
+
+    if (hasDecodeParmsOrPredictor || (hasFilter && !plainFlateOnly)) {
+      unreadableCompressedStream = true;
+      cursor = endIdx + endStreamToken.length;
+      continue;
+    }
+
     const compressed = rawBytes.subarray(bodyStart, bodyEnd);
     if (compressed.length > 0) {
       const remainingBudget = MAX_PDF_TOTAL_INFLATE_BYTES - totalInflatedBytes;
-      if (declaresCompressed && remainingBudget <= 0) {
+      if (remainingBudget <= 0) {
         unreadableCompressedStream = true;
-      } else if (remainingBudget > 0) {
-        const cap = Math.min(MAX_PDF_INFLATE_BYTES, remainingBudget);
-        let inflated: Buffer | null = null;
+        cursor = endIdx + endStreamToken.length;
+        continue;
+      }
+      const cap = Math.min(MAX_PDF_INFLATE_BYTES, remainingBudget);
+      let inflated: Buffer | null = null;
+      try {
+        inflated = inflateSync(compressed, { maxOutputLength: cap });
+      } catch {
         try {
-          inflated = inflateSync(compressed, { maxOutputLength: cap });
+          inflated = inflateRawSync(compressed, { maxOutputLength: cap });
         } catch {
-          try {
-            inflated = inflateRawSync(compressed, { maxOutputLength: cap });
-          } catch {
-            if (declaresCompressed) {
-              unreadableCompressedStream = true;
-            }
+          if (hasFilter || isObjStm) {
+            unreadableCompressedStream = true;
           }
         }
-        if (inflated) {
-          totalInflatedBytes += inflated.byteLength;
-          decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
-        }
+      }
+      if (inflated) {
+        totalInflatedBytes += inflated.byteLength;
+        decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
       }
     }
     cursor = endIdx + endStreamToken.length;
@@ -948,7 +990,7 @@ function readPngDimensions(
 
 function hasValidImageMagic(buf: Buffer): boolean {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    return true;
+    return readPngDimensions(buf) !== null;
   }
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
     return true;

@@ -103,6 +103,16 @@ function createRuntimeHarness(opts: { maxConsecutiveFailures?: number; dbPath?: 
   return { db, vault, runtime, emitted };
 }
 
+function makeTestPng(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  Buffer.from("IHDR", "ascii").copy(buf, 12);
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
 function makeMinimalValidPdf(bodyText: string, extraObj = ""): Buffer {
   const content = [
     "%PDF-1.7",
@@ -478,7 +488,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     runtime.transitionRun("run-member-tamper", "RUNNING");
     runtime.transitionRun("run-member-tamper", "VERIFYING");
-    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+    const pngBytes = makeTestPng(1080, 1080);
     const memberBlob = vault.put("vault://runs/run-member-tamper/card1.png", pngBytes);
     const manifestBlob = vault.put(
       "vault://runs/run-member-tamper/cards.json",
@@ -674,7 +684,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     expect(badMediaMissingVault.pass).toBe(false);
 
-    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const pngHeader = makeTestPng(1080, 1080);
     const pngBlob = vault.put("v://img/card-1.png", pngHeader);
     const goodImgSet = Buffer.from(
       JSON.stringify({
@@ -1603,6 +1613,8 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
 
     for (const code of [
       `import * as cp from "node:child_process"; const { execFileSync } = cp; execFileSync("af");`,
+      `import * as cp from "node:child_process"; const { execFileSync: run = null } = cp; run("af");`,
+      `process.getBuiltinModule("node:child_process").execFileSync("af");`,
       `import { spawn } from "node:child_process"; spawn(...["af", ["status"]]);`,
       `process.mainModule.require("child_process").execFileSync("af");`,
     ]) {
@@ -1621,6 +1633,152 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       "apps/server/src/bots/runtime/ns-fs.ts",
     );
     expect(nsFsHits.some((v) => v.rule === "no-agent-flow-write")).toBe(true);
+
+    const asciiHexObjStmPdf = Buffer.from(
+      [
+        "%PDF-1.7",
+        "1 0 obj << /Type /Page /Filter /ASCIIHexDecode /DecodeParms << >> /Length 4 >>",
+        "stream",
+        "2F4A53",
+        "endstream endobj",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+    expect(
+      registry
+        .validate({
+          type: "pdf",
+          artifactSha256: sha256Hex(asciiHexObjStmPdf),
+          vaultRef: "v://r3/pdf-asciihex",
+          bytes: asciiHexObjStmPdf,
+        })
+        .findings.some((f) => f.code === "pdf_unreadable_compressed_stream"),
+    ).toBe(true);
+
+    const predictorFlatePdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >> /Length ${compressedJs.length} >>\nstream\n`,
+        "latin1",
+      ),
+      compressedJs,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    expect(
+      registry
+        .validate({
+          type: "pdf",
+          artifactSha256: sha256Hex(predictorFlatePdf),
+          vaultRef: "v://r3/pdf-predictor",
+          bytes: predictorFlatePdf,
+        })
+        .findings.some((f) => f.code === "pdf_unreadable_compressed_stream"),
+    ).toBe(true);
+
+    const twoMbZeros = deflateSync(Buffer.alloc(2 * 1024 * 1024, 0x20));
+    const budgetExhaustPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode /Length ${twoMbZeros.length} >>\nstream\n`,
+        "latin1",
+      ),
+      twoMbZeros,
+      Buffer.from(
+        `\nendstream\nendobj\n2 0 obj << /Filter /FlateDecode /Length ${twoMbZeros.length} >>\nstream\n`,
+        "latin1",
+      ),
+      twoMbZeros,
+      Buffer.from(
+        `\nendstream\nendobj\n3 0 obj << /Type /ObjStm /Filter /FlateDecode /DecodeParms << >> /Length ${compressedJs.length} >>\nstream\n`,
+        "latin1",
+      ),
+      compressedJs,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    expect(
+      registry
+        .validate({
+          type: "pdf",
+          artifactSha256: sha256Hex(budgetExhaustPdf),
+          vaultRef: "v://r3/pdf-budget",
+          bytes: budgetExhaustPdf,
+        })
+        .findings.some((f) => f.code === "pdf_unreadable_compressed_stream"),
+    ).toBe(true);
+
+    const stubPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const stubPngBlob = vault.put("v://r3/stub.png", stubPng);
+    const stubManifest = Buffer.from(
+      JSON.stringify({
+        images: [
+          {
+            width: 9999,
+            height: 1,
+            colorSpace: "srgb",
+            bytes: stubPng.byteLength,
+            alt: "Missing IHDR",
+            vaultRef: stubPngBlob.vaultRef,
+            sha256: stubPngBlob.sha256,
+          },
+        ],
+      }),
+    );
+    expect(
+      registry
+        .validate({
+          type: "image_set",
+          artifactSha256: sha256Hex(stubManifest),
+          vaultRef: "v://r3/stub-manifest",
+          bytes: stubManifest,
+          vault,
+        })
+        .findings.some((f) => f.code === "image_set_invalid_magic"),
+    ).toBe(true);
+
+    runtime.createRun({
+      runId: "run-supersede-downgrade",
+      botId: "bot-r3",
+      domain: "finance",
+      chainId: "chain-sup",
+      rootPrincipal: "owner",
+    });
+    runtime.transitionRun("run-supersede-downgrade", "RUNNING");
+    const okCsvBlob = vault.put("v://r3/ok.csv", "a,b\n1,2\n");
+    const badCsvBlob = vault.put("v://r3/bad.csv", "a,b\n=1+1,2\n");
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-sup-ok",
+      runId: "run-supersede-downgrade",
+      type: "csv",
+      vaultRef: okCsvBlob.vaultRef,
+      artifactSha256: okCsvBlob.sha256,
+      required: true,
+    });
+    runtime.validateDeliverable("deliv-sup-ok");
+    runtime.sealDeliverable("deliv-sup-ok");
+
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-sup-bad",
+      runId: "run-supersede-downgrade",
+      type: "csv",
+      vaultRef: badCsvBlob.vaultRef,
+      artifactSha256: badCsvBlob.sha256,
+      required: true,
+    });
+    expect(runtime.validateDeliverable("deliv-sup-bad").deliverable.receiptState).toBe("INVALID");
+
+    const downgradedDraft = runtime.registerDeliverableDraft({
+      deliverableId: "deliv-sup-replacement",
+      runId: "run-supersede-downgrade",
+      type: "csv",
+      vaultRef: okCsvBlob.vaultRef,
+      artifactSha256: okCsvBlob.sha256,
+      required: false,
+      supersedesDeliverableId: "deliv-sup-bad",
+    });
+    expect(downgradedDraft.required).toBe(true);
+    runtime.transitionRun("run-supersede-downgrade", "VERIFYING");
+    expect(() => runtime.transitionRun("run-supersede-downgrade", "DONE")).toThrow(
+      DoneGuardViolationError,
+    );
 
     runtime.createRun({
       runId: "run-term-crash",

@@ -439,7 +439,11 @@ function extractModuleLoadSpecifier(rawNode, constBindings, requireNames) {
     if (callee?.type === "Identifier" && requireNames.has(callee.name)) {
       return evalStaticString(node.arguments?.[0], constBindings);
     }
-    if (callee?.type === "MemberExpression" && memberPropertyName(callee) === "require") {
+    if (
+      callee?.type === "MemberExpression" &&
+      (memberPropertyName(callee) === "require" ||
+        memberPropertyName(callee) === "getBuiltinModule")
+    ) {
       return evalStaticString(node.arguments?.[0], constBindings);
     }
     if (
@@ -483,7 +487,8 @@ function registerPatternBindings(
         : prop.key?.type === "Literal" && typeof prop.key.value === "string"
           ? prop.key.value
           : null;
-    const localName = prop.value?.type === "Identifier" ? prop.value.name : null;
+    const valueTarget = prop.value?.type === "AssignmentPattern" ? prop.value.left : prop.value;
+    const localName = valueTarget?.type === "Identifier" ? valueTarget.name : null;
     if (!keyName || !localName) continue;
     if (PROCESS_MODULE_SPECIFIER_RE.test(spec) && CP_EXEC_FNS.has(keyName)) {
       cpCallables.set(localName, keyName);
