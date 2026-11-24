@@ -2689,6 +2689,15 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     expect(readOnlyStep.sideEffect).toBe(false);
 
+    const writeupStep = runtime.planStep({
+      stepId: "step-writeup-non-se",
+      runId: "run-m06",
+      kind: "tool",
+      actionClass: "writeup",
+      sideEffect: false,
+    });
+    expect(writeupStep.sideEffect).toBe(false);
+
     for (const blockedState of [
       "QUEUED",
       "PRECHECK",
@@ -2768,6 +2777,45 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     expect(runtime.getRun("run-raw-tx-rollback")).toBeNull();
     expect(runtime.discardDeferredEvents()).toBe(1);
     expect(emitted.filter((e) => e.topic === "bot.run.run-raw-tx-rollback")).toHaveLength(0);
+
+    db.exec("BEGIN IMMEDIATE;");
+    runtime.createRun({
+      runId: "run-raw-tx-commit",
+      botId: "bot-sp",
+      domain: "research",
+      chainId: "chain-raw-ok",
+      rootPrincipal: "owner",
+    });
+    expect(emitted.filter((e) => e.topic === "bot.run.run-raw-tx-commit")).toHaveLength(0);
+    db.exec("COMMIT;");
+    expect(runtime.flushDeferredEvents()).toBe(1);
+    expect(emitted.filter((e) => e.topic === "bot.run.run-raw-tx-commit")).toHaveLength(1);
+
+    runInSavepointTx(db, () => {
+      runtime.createRun({
+        runId: "run-sp-nested-outer",
+        botId: "bot-sp",
+        domain: "research",
+        chainId: "chain-nested-outer",
+        rootPrincipal: "owner",
+      });
+      try {
+        runInSavepointTx(db, () => {
+          runtime.createRun({
+            runId: "run-sp-nested-inner-rb",
+            botId: "bot-sp",
+            domain: "research",
+            chainId: "chain-nested-inner",
+            rootPrincipal: "owner",
+          });
+          throw new Error("inner savepoint rollback");
+        });
+      } catch {}
+    });
+    expect(runtime.getRun("run-sp-nested-outer")?.state).toBe("QUEUED");
+    expect(runtime.getRun("run-sp-nested-inner-rb")).toBeNull();
+    expect(emitted.filter((e) => e.topic === "bot.run.run-sp-nested-outer")).toHaveLength(1);
+    expect(emitted.filter((e) => e.topic === "bot.run.run-sp-nested-inner-rb")).toHaveLength(0);
 
     const fkRuntime = new BotRunRuntime(db, {
       vault,

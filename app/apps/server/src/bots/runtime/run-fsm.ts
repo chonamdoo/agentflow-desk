@@ -189,10 +189,10 @@ export function registerPostCommitHook(db: DatabaseSync, hook: () => void): bool
 export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
   if (!db.isTransaction) {
     const postCommitHooks: Array<() => void> = [];
-    activeTxPostCommitHooks.set(db, postCommitHooks);
     db.exec("BEGIN IMMEDIATE;");
     let result: T;
     try {
+      activeTxPostCommitHooks.set(db, postCommitHooks);
       result = fn();
       db.exec("COMMIT;");
     } catch (err) {
@@ -216,11 +216,11 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
   const sp = `af_bot_sp_${nextSavepointSeq}`;
   const parentHooks = activeTxPostCommitHooks.get(db);
   const localHooks: Array<() => void> = [];
-  if (parentHooks) {
-    activeTxPostCommitHooks.set(db, localHooks);
-  }
   db.exec(`SAVEPOINT ${sp};`);
   try {
+    if (parentHooks) {
+      activeTxPostCommitHooks.set(db, localHooks);
+    }
     const result = fn();
     db.exec(`RELEASE SAVEPOINT ${sp};`);
     if (parentHooks) {
@@ -703,16 +703,16 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
           AND (
             action_class IS NULL
             OR (
-              lower(trim(action_class)) NOT LIKE 'write_%'
-              AND lower(trim(action_class)) NOT IN (
+              substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 6) != 'write_'
+              AND lower(trim(action_class, ' ' || char(9) || char(10) || char(13))) NOT IN (
                 'send','financial','destructive','credential_fill','af_delegate','bot_contact'
               )
-              AND lower(trim(action_class)) NOT LIKE 'send:%'
-              AND lower(trim(action_class)) NOT LIKE 'financial:%'
-              AND lower(trim(action_class)) NOT LIKE 'destructive:%'
-              AND lower(trim(action_class)) NOT LIKE 'credential_fill:%'
-              AND lower(trim(action_class)) NOT LIKE 'af_delegate:%'
-              AND lower(trim(action_class)) NOT LIKE 'bot_contact:%'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 5) != 'send:'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 10) != 'financial:'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 12) != 'destructive:'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 16) != 'credential_fill:'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 12) != 'af_delegate:'
+              AND substr(lower(trim(action_class, ' ' || char(9) || char(10) || char(13))), 1, 12) != 'bot_contact:'
             )
           )
         )
