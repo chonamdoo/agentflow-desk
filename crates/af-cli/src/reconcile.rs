@@ -4651,9 +4651,9 @@ fn quiescent_records(
     target: scope::DesiredState,
     hold_generation: Option<u64>,
     pending_out: &mut Vec<Value>,
-) -> Option<Vec<Record>> {
+) -> Option<(Vec<Record>, String)> {
     if seams::disabled("relock_recheck") {
-        return Some(Vec::new());
+        return Some((Vec::new(), String::new()));
     }
     let bytes = match dir.read_ledger() {
         Ok(bytes) => bytes,
@@ -4689,7 +4689,10 @@ fn quiescent_records(
                     push_pending_item(pending_out, "control_ledger", "hold_generation_changed");
                     None
                 }
-                Ok(_) => Some(read.ledger.records),
+                Ok(_) => {
+                    let tail_hash = read.ledger.tail_hash().to_owned();
+                    Some((read.ledger.records, tail_hash))
+                }
                 Err(e) => {
                     push_pending_item(pending_out, "control_ledger", format!("{e}"));
                     None
@@ -4704,6 +4707,77 @@ fn quiescent_records(
         Err(e) => {
             push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
             None
+        }
+    }
+}
+
+fn cancel_held_fanout_tasks_locked(
+    dir: &RunDir,
+    lock: &crate::store::RunLock,
+    lookup: &RunScopeLookup,
+    records: &mut Vec<Record>,
+    tail_hash: &str,
+    pending_out: &mut Vec<Value>,
+) -> bool {
+    if seams::disabled("pause_cancels_tasks") || tail_hash.is_empty() {
+        return true;
+    }
+    let active_tasks = crate::managed::active_fanout_task_leaves_for_pause(
+        lookup,
+        dir.common(),
+        dir.run(),
+        records,
+    );
+    if active_tasks.is_empty() {
+        return true;
+    }
+    let auth = principal::of_run(records).authorized_by();
+    let cancel_records: Vec<serde_json::Map<String, Value>> = active_tasks
+        .into_iter()
+        .map(|(task, attempt)| {
+            let mut rec = crate::start::record(
+                "attempt.cancelled",
+                json!({"task": task, "attempt": attempt, "authorized_by": auth}),
+                crate::start::controller_actor(),
+                Some(&task),
+                Some(attempt),
+            );
+            rec.insert("run".into(), json!(dir.run()));
+            rec
+        })
+        .collect();
+    match dir.append_batch_locked(lock, cancel_records, tail_hash) {
+        Ok(_) => match dir.read_ledger() {
+            Ok(bytes) => {
+                let fresh = af_core::read(&bytes, dir.run());
+                if fresh.error.is_some() {
+                    push_pending_item(pending_out, "ledger_unreadable", "corrupt_after_cancel");
+                    false
+                } else {
+                    *records = fresh.ledger.records;
+                    true
+                }
+            }
+            Err(e) => {
+                push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
+                false
+            }
+        },
+        Err(crate::store::AppendError::AbortedIntent) => {
+            push_pending_item(pending_out, "promote", "desired_changed_to_aborted");
+            false
+        }
+        Err(crate::store::AppendError::Conflict) => {
+            push_pending_item(pending_out, "ledger_unreadable", "ledger_conflict");
+            false
+        }
+        Err(crate::store::AppendError::DurabilityPending(e)) => {
+            push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
+            false
+        }
+        Err(crate::store::AppendError::Io(e)) => {
+            push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
+            false
         }
     }
 }
@@ -4741,7 +4815,9 @@ fn reconcile_quiescent(
             return;
         }
     };
-    let Some(records) = quiescent_records(&dir, target, hold_generation, pending_out) else {
+    let Some((mut records, tail_hash)) =
+        quiescent_records(&dir, target, hold_generation, pending_out)
+    else {
         return;
     };
 
@@ -4763,6 +4839,18 @@ fn reconcile_quiescent(
     }
 
     let lookup = scope::lookup_run_scope(common, rid);
+    if target == scope::DesiredState::Held
+        && !cancel_held_fanout_tasks_locked(
+            &dir,
+            &lock,
+            &lookup,
+            &mut records,
+            &tail_hash,
+            pending_out,
+        )
+    {
+        return;
+    }
     match &lookup {
         RunScopeLookup::Active { scope: sc, .. } => match scope::kill_scope(sc, common, rid, dl) {
             Ok(true) => {}

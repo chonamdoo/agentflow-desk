@@ -3422,8 +3422,141 @@ pub(crate) fn collect_for_continue(run: &str, rows: &mut Vec<Value>) -> Result<(
 /// proposal parallel-fanout §3.2): launch every branch whose instance waits
 /// for its launch, in `task_id` order, at most `policy.max_parallel` running,
 /// each as its own `run-tasks --task` supervisor process; wait for all.
+fn repo_had_cleared_pause_hold(common: &Path) -> Result<bool, Fail> {
+    let Some(ctl) =
+        crate::control::read(common).map_err(|e| (format!("control ledger read: {e}"), 1u8))?
+    else {
+        return Ok(false);
+    };
+    if ctl.active_hold.is_some() {
+        return Ok(false);
+    }
+    Ok(ctl.records.iter().any(|r| {
+        matches!(
+            &r.payload,
+            crate::control::ControlPayload::HoldSet(h) if h.mode == "pause"
+        )
+    }))
+}
+
+fn hold_cancelled_fanout_allocations<'a>(
+    lookup: &crate::scope::RunScopeLookup,
+    common: &Path,
+    run: &str,
+    records: &'a [Record],
+) -> Vec<(&'a str, u64)> {
+    if !parallel(records) {
+        return Vec::new();
+    }
+    let state = af_core::next::fold(records);
+    let mut out: std::collections::BTreeMap<&'a str, u64> = std::collections::BTreeMap::new();
+    for r in records {
+        let Payload::AttemptCancelled(c) = &r.payload else {
+            continue;
+        };
+        if r.actor.kind != af_core::record::ActorKind::Controller {
+            continue;
+        }
+        let task = c.task.as_str();
+        if resolved(records, task, c.attempt) {
+            continue;
+        }
+        let has_stopped = records.iter().any(|s| {
+            s.task.as_deref() == Some(task)
+                && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == c.attempt)
+        });
+        if has_stopped {
+            continue;
+        }
+        let Some(alloc_rec) = records.iter().find(|ar| {
+            ar.task.as_deref() == Some(task)
+                && matches!(&ar.payload, Payload::ManagedAllocated(a) if a.attempt == c.attempt)
+        }) else {
+            continue;
+        };
+        if state.generation_kept(task, alloc_rec.seq) != Some(true) {
+            continue;
+        }
+        if crate::scope::latest_attempt_for_task(records, task) != Some(c.attempt) {
+            continue;
+        }
+        if !crate::scope::task_leaf_proven_empty(lookup, common, run, task, c.attempt) {
+            continue;
+        }
+        out.insert(task, c.attempt);
+    }
+    out.into_iter().collect()
+}
+
+fn reserve_hold_cancelled_fanout_tasks(cx: &Context) -> Result<(), Fail> {
+    if !repo_had_cleared_pause_hold(&cx.w.common)? {
+        return Ok(());
+    }
+    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
+    crate::scope::check_not_held(&cx.w.common, &cx.run)?;
+    let bytes = cx.dir.read_ledger().map_err(io_fail)?;
+    let read = af_core::read(&bytes, &cx.run);
+    if read.error.is_some() {
+        return Err(io_fail("ledger is unreadable"));
+    }
+    let records = &read.ledger.records;
+    if crate::scope::is_run_paused(records) || runsel::ended(records) {
+        return Ok(());
+    }
+    let lookup = crate::scope::lookup_run_scope(&cx.w.common, &cx.run);
+    let candidates = hold_cancelled_fanout_allocations(&lookup, &cx.w.common, &cx.run, records);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let principal = crate::principal::of_run_scoped(Some(&cx.w.common), Some(&cx.run), records);
+    let mut reserve_records = Vec::with_capacity(candidates.len());
+    for (branch, previous) in candidates {
+        let attempt = previous
+            .checked_add(1)
+            .ok_or_else(|| (format!("attempt number overflow for task {branch}"), 1u8))?;
+        let nonce = crate::start::nonce().map_err(|e| (format!("random: {e}"), 1u8))?;
+        let mut record = crate::start::record(
+            "attempt.reserved",
+            json!({
+                "task": branch,
+                "attempt": attempt,
+                "nonce": nonce,
+                "cause": "resume",
+                "supersedes_attempt": previous,
+                "principal": principal.kind(),
+                "recorded_by": crate::principal::recorded_by_agent(),
+            }),
+            crate::start::controller_actor(),
+            Some(branch),
+            Some(attempt),
+        );
+        record.insert("run".into(), json!(cx.run));
+        reserve_records.push(record);
+    }
+    let tail_hash = read.ledger.tail_hash().to_owned();
+    match cx
+        .dir
+        .append_batch_locked(&lock, reserve_records, &tail_hash)
+    {
+        Ok(_) => Ok(()),
+        Err(crate::store::AppendError::AbortedIntent) => {
+            Err(("run_not_live: run has pending abort intent".to_owned(), 2))
+        }
+        Err(crate::store::AppendError::Conflict) => Err((
+            "the ledger changed under the run lock; nothing more appended".to_owned(),
+            1,
+        )),
+        Err(crate::store::AppendError::DurabilityPending(e)) => Err((
+            format!("cannot confirm durability of reserved attempts: {e}"),
+            1,
+        )),
+        Err(crate::store::AppendError::Io(e)) => Err(io_fail(e)),
+    }
+}
+
 fn schedule(cx: &Context, provider: &str, scoped: bool) -> Outcome {
     crate::scope::check_not_held(&cx.w.common, &cx.run)?;
+    reserve_hold_cancelled_fanout_tasks(cx)?;
     let records = cx.read()?;
     if crate::scope::is_run_paused(&records) {
         return Err((format!("run_not_live: run {} is paused", cx.run), 2));

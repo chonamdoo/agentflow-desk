@@ -2809,17 +2809,6 @@ pub fn managed_pause_cancelled_retired(records: &[Record], task: &str, attempt: 
     }) else {
         return false;
     };
-    let paused_before_cancel = records
-        .iter()
-        .rev()
-        .find(|r| {
-            r.seq < cancel_seq
-                && matches!(r.payload, Payload::RunPaused(_) | Payload::RunResumed(_))
-        })
-        .is_some_and(|r| matches!(r.payload, Payload::RunPaused(_)));
-    if !paused_before_cancel {
-        return false;
-    }
     records.iter().any(|r| {
         r.seq > cancel_seq
             && matches!(&r.payload, Payload::AttemptReserved(a)
