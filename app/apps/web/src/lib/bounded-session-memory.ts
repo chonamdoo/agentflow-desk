@@ -493,7 +493,6 @@ export class BoundedStreamRingBuffer<T> {
 
     revEntries.reverse();
     revOffsets.reverse();
-    const firstOffset = revOffsets[0];
     const lastOffset = revOffsets[revOffsets.length - 1];
 
     if (internalGapBefore !== null) {
@@ -510,16 +509,13 @@ export class BoundedStreamRingBuffer<T> {
 
     const needsHeadFetch = requestedStart < this.windowFloor;
     const missingBeforeOffset = needsHeadFetch ? Math.min(clampedEnd, this.windowFloor) : null;
-    const windowStart =
-      firstOffset !== undefined ? Math.max(requestedStart, this.windowFloor) : clampedEnd;
-    const windowEnd = lastOffset !== undefined ? clampedEnd : clampedEnd;
+    const windowStart = Math.min(clampedEnd, Math.max(requestedStart, this.windowFloor));
     return {
       entries: revEntries,
       offsets: revOffsets,
-      startOffset: firstOffset !== undefined ? Math.min(firstOffset, windowStart) : clampedEnd,
-      endOffset: windowEnd,
-      hasMoreBefore:
-        (firstOffset !== undefined ? Math.min(firstOffset, windowStart) : clampedEnd) > 0,
+      startOffset: windowStart,
+      endOffset: clampedEnd,
+      hasMoreBefore: windowStart > 0,
       needsRemoteFetch: needsHeadFetch,
       missingBeforeOffset,
     };

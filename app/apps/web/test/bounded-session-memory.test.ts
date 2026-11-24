@@ -175,6 +175,20 @@ describe("BoundedStreamRingBuffer", () => {
     expect(oversizeWindow.missingBeforeOffset).toBeNull();
     expect(oversizeWindow.hasMoreBefore).toBe(false);
 
+    const onlyOversizeSpan = oversizeRing.getPageWindow(2, 1);
+    expect(onlyOversizeSpan.entries).toEqual([]);
+    expect(onlyOversizeSpan.offsets).toEqual([]);
+    expect(onlyOversizeSpan.startOffset).toBe(1);
+    expect(onlyOversizeSpan.endOffset).toBe(2);
+    expect(onlyOversizeSpan.hasMoreBefore).toBe(true);
+    expect(onlyOversizeSpan.needsRemoteFetch).toBe(false);
+    expect(onlyOversizeSpan.missingBeforeOffset).toBeNull();
+    const belowOversizeSpan = oversizeRing.getPageWindow(onlyOversizeSpan.startOffset, 1);
+    expect(belowOversizeSpan.entries).toEqual(["a"]);
+    expect(belowOversizeSpan.offsets).toEqual([0]);
+    expect(belowOversizeSpan.startOffset).toBe(0);
+    expect(belowOversizeSpan.hasMoreBefore).toBe(false);
+
     const prependOversizeRing = new BoundedStreamRingBuffer<string>({
       maxEntries: 4,
       maxBytes: 20,
@@ -220,6 +234,11 @@ describe("BoundedStreamRingBuffer", () => {
     expect(resumedRing.push("tail").offset).toBe(500);
     expect(resumedRing.startOffset).toBe(500);
     expect(resumedRing.endOffset).toBe(501);
+
+    resumedRing.clear(900);
+    expect(resumedRing.startOffset).toBe(900);
+    expect(resumedRing.endOffset).toBe(900);
+    expect(resumedRing.push("after-clear").offset).toBe(900);
 
     ring.clear();
     expect(ring.length).toBe(0);
