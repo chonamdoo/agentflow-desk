@@ -611,6 +611,7 @@ function decompressPdfStreams(
   const decompressedTexts: string[] = [];
   let unreadableCompressedStream = false;
   let totalInflatedBytes = 0;
+  let inflatedStreamCount = 0;
   const streamToken = Buffer.from("stream", "ascii");
   const endStreamToken = Buffer.from("endstream", "ascii");
   let cursor = 0;
@@ -624,16 +625,43 @@ function decompressPdfStreams(
       continue;
     }
     let bodyStart = startIdx + streamToken.length;
+    const immediateAfter = rawBytes[bodyStart];
+    if (
+      immediateAfter !== undefined &&
+      ((immediateAfter >= 0x41 && immediateAfter <= 0x5a) ||
+        (immediateAfter >= 0x61 && immediateAfter <= 0x7a) ||
+        (immediateAfter >= 0x30 && immediateAfter <= 0x39))
+    ) {
+      cursor = startIdx + streamToken.length;
+      continue;
+    }
+    while (
+      bodyStart < rawBytes.length &&
+      (rawBytes[bodyStart] === 0x20 ||
+        rawBytes[bodyStart] === 0x09 ||
+        rawBytes[bodyStart] === 0x0c ||
+        rawBytes[bodyStart] === 0x00)
+    ) {
+      bodyStart += 1;
+    }
     if (rawBytes[bodyStart] === 0x0d && rawBytes[bodyStart + 1] === 0x0a) {
       bodyStart += 2;
     } else if (rawBytes[bodyStart] === 0x0a || rawBytes[bodyStart] === 0x0d) {
       bodyStart += 1;
     } else {
+      if (filterCheck.hasCompressedStreams) {
+        unreadableCompressedStream = true;
+      }
       cursor = startIdx + streamToken.length;
       continue;
     }
     const endIdx = rawBytes.indexOf(endStreamToken, bodyStart);
-    if (endIdx === -1) break;
+    if (endIdx === -1) {
+      if (filterCheck.hasCompressedStreams) {
+        unreadableCompressedStream = true;
+      }
+      break;
+    }
     let bodyEnd = endIdx;
     while (
       bodyEnd > bodyStart &&
@@ -662,6 +690,7 @@ function decompressPdfStreams(
         }
       }
       if (inflated) {
+        inflatedStreamCount += 1;
         totalInflatedBytes += inflated.byteLength;
         const decodedStream = decodePdfNameHexEscapes(inflated.toString("latin1"));
         if (hasUnsupportedPdfFilterFeatures(decodedStream).unsupported) {
@@ -671,6 +700,10 @@ function decompressPdfStreams(
       }
     }
     cursor = endIdx + endStreamToken.length;
+  }
+
+  if (filterCheck.hasCompressedStreams && inflatedStreamCount === 0) {
+    unreadableCompressedStream = true;
   }
 
   return { decompressedTexts, unreadableCompressedStream };

@@ -1692,6 +1692,61 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       ).toBe(true);
     }
 
+    for (const [label, streamBoundaryPdf] of [
+      [
+        "stream space LF",
+        Buffer.concat([
+          Buffer.from(
+            `%PDF-1.7\n1 0 obj << /Type /Page /Type /ObjStm /Filter /FlateDecode /Length ${compressedJs.length} >>\nstream \n`,
+            "latin1",
+          ),
+          compressedJs,
+          Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+        ]),
+      ],
+      [
+        "stream tab CRLF",
+        Buffer.concat([
+          Buffer.from(
+            `%PDF-1.7\n1 0 obj << /Type /Page /Type /ObjStm /Filter /FlateDecode /Length ${compressedJs.length} >>\nstream\t\r\n`,
+            "latin1",
+          ),
+          compressedJs,
+          Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+        ]),
+      ],
+      [
+        "missing endstream",
+        Buffer.concat([
+          Buffer.from(
+            `%PDF-1.7\n1 0 obj << /Type /Page /Type /ObjStm /Filter /FlateDecode /Length ${compressedJs.length} >>\nstream\n`,
+            "latin1",
+          ),
+          compressedJs,
+          Buffer.from("\nendobj\n%%EOF\n", "latin1"),
+        ]),
+      ],
+      [
+        "truncated endstrea",
+        Buffer.concat([
+          Buffer.from(
+            `%PDF-1.7\n1 0 obj << /Type /Page /Type /ObjStm /Filter /FlateDecode /Length ${compressedJs.length} >>\nstream\n`,
+            "latin1",
+          ),
+          compressedJs,
+          Buffer.from("\nendstrea\nendobj\n%%EOF\n", "latin1"),
+        ]),
+      ],
+    ] as const) {
+      const boundaryRes = registry.validate({
+        type: "pdf",
+        artifactSha256: sha256Hex(streamBoundaryPdf),
+        vaultRef: `v://r5/${label}`,
+        bytes: streamBoundaryPdf,
+      });
+      expect(boundaryRes.pass, label).toBe(false);
+    }
+
     const predictorFlatePdf = Buffer.concat([
       Buffer.from(
         `%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >> /Length ${compressedJs.length} >>\nstream\n`,
