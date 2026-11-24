@@ -212,8 +212,10 @@ export class TakeoverController {
   }
 
   markNeedsYou(reason: "blocked_wall" | "fill_uncertain" | "submit_uncertain"): void {
-    this.stepOutcome = reason;
-    this.runAttention = "NEEDS_YOU";
+    if (this.state !== "ESTOPPED" && this.runAttention !== "estopped") {
+      this.stepOutcome = reason;
+      this.runAttention = "NEEDS_YOU";
+    }
     this.arbiter.setOwner("none");
   }
 
@@ -253,13 +255,13 @@ export class TakeoverController {
     const now = this.clock();
     const existing = this.cards.get(key);
     if (existing) {
-      const wasExpired = existing.status === "expired";
+      const shouldRepush = existing.status === "expired" || existing.status === "skipped";
       existing.kind = params.kind;
       existing.status = "open";
       existing.autoHandback = params.autoHandback;
       existing.expiresAt = now + (params.cardTtlMs ?? this.defaultCardTtlMs);
       this.activeCardKey = key;
-      if (wasExpired) {
+      if (shouldRepush) {
         existing.pushCount += 1;
         const notif: PushNotification = {
           cardId: existing.cardId,
@@ -485,82 +487,89 @@ export class TakeoverController {
     let waitedMs = 0;
     let reloadsUsed = 0;
 
-    await params.waitMs(W1_SETTLE_MS);
-    waitedMs += W1_SETTLE_MS;
-    if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
-      return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
-    }
-    const afterW1 = detectWall(await params.recheckWall());
-    if (!afterW1.detected) {
-      if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
-        this.arbiter.setOwner("bot");
-      }
-      return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
-    }
-
-    if (first.kind === "interstitial") {
-      await params.reloadPage();
-      reloadsUsed += 1;
-      await params.waitMs(W2_INTERSTITIAL_MS);
-      waitedMs += W2_INTERSTITIAL_MS;
+    try {
+      await params.waitMs(W1_SETTLE_MS);
+      waitedMs += W1_SETTLE_MS;
       if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
-        return {
-          stage: "W2_INTERSTITIAL_CLEARED",
-          detection: first,
-          reloadsUsed,
-          waitedMs,
-          pushSent: false,
-        };
+        return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
       }
-      const afterW2 = detectWall(await params.recheckWall());
-      if (!afterW2.detected) {
+      const afterW1 = detectWall(await params.recheckWall());
+      if (!afterW1.detected) {
         if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
           this.arbiter.setOwner("bot");
         }
-        return {
-          stage: "W2_INTERSTITIAL_CLEARED",
-          detection: first,
-          reloadsUsed,
-          waitedMs,
-          pushSent: false,
-        };
+        return { stage: "W1_SETTLED", detection: first, reloadsUsed, waitedMs, pushSent: false };
       }
-    }
 
-    const origin = normalizeOrigin(params.observation.url);
-    if (origin && params.hasConnectorForOrigin) {
-      const connectorId = params.hasConnectorForOrigin(origin);
-      if (connectorId) {
-        if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
-          this.arbiter.setOwner("bot");
+      if (first.kind === "interstitial") {
+        await params.reloadPage();
+        reloadsUsed += 1;
+        await params.waitMs(W2_INTERSTITIAL_MS);
+        waitedMs += W2_INTERSTITIAL_MS;
+        if (this.state !== "AUTONOMOUS" || this.runAttention !== "active") {
+          return {
+            stage: "W2_INTERSTITIAL_CLEARED",
+            detection: first,
+            reloadsUsed,
+            waitedMs,
+            pushSent: false,
+          };
         }
-        return {
-          stage: "W3_CONNECTOR_REROUTED",
-          detection: first,
-          reloadsUsed,
-          waitedMs,
-          connectorId,
-          pushSent: false,
-        };
+        const afterW2 = detectWall(await params.recheckWall());
+        if (!afterW2.detected) {
+          if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
+            this.arbiter.setOwner("bot");
+          }
+          return {
+            stage: "W2_INTERSTITIAL_CLEARED",
+            detection: first,
+            reloadsUsed,
+            waitedMs,
+            pushSent: false,
+          };
+        }
       }
-    }
 
-    const { card, pushSent } = this.enterWallWait({
-      runId: params.runId,
-      botId: params.botId,
-      botName: params.botName,
-      siteEtld1: first.siteEtld1,
-      kind: first.kind,
-      autoHandback: params.autoHandback,
-      cardTtlMs: params.cardTtlMs,
-    });
-    return {
-      stage: "W4_TAKEOVER_CARD",
-      detection: first,
-      reloadsUsed,
-      waitedMs,
-      card,
-      pushSent,
-    };
+      const origin = normalizeOrigin(params.observation.url);
+      if (origin && params.hasConnectorForOrigin) {
+        const connectorId = params.hasConnectorForOrigin(origin);
+        if (connectorId) {
+          if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
+            this.arbiter.setOwner("bot");
+          }
+          return {
+            stage: "W3_CONNECTOR_REROUTED",
+            detection: first,
+            reloadsUsed,
+            waitedMs,
+            connectorId,
+            pushSent: false,
+          };
+        }
+      }
+
+      const { card, pushSent } = this.enterWallWait({
+        runId: params.runId,
+        botId: params.botId,
+        botName: params.botName,
+        siteEtld1: first.siteEtld1,
+        kind: first.kind,
+        autoHandback: params.autoHandback,
+        cardTtlMs: params.cardTtlMs,
+      });
+      return {
+        stage: "W4_TAKEOVER_CARD",
+        detection: first,
+        reloadsUsed,
+        waitedMs,
+        card,
+        pushSent,
+      };
+    } catch (err) {
+      if (this.state === "AUTONOMOUS" && this.runAttention === "active") {
+        this.markNeedsYou("blocked_wall");
+      }
+      throw err;
+    }
   }
 }

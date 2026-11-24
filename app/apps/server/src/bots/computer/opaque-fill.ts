@@ -288,21 +288,37 @@ function collectShiftedBase64Slices(buf: Buffer, encoding: "base64" | "base64url
   return results;
 }
 
-interface HashedVariantEntry {
-  charLen: number;
-  hmacHex: string;
+function lowercasePercentHex(encoded: string): string {
+  return encoded.replace(/%[0-9A-F]{2}/g, (seq) => seq.toLowerCase());
+}
+
+function keyedPrefixHash(key: number, text: string, start: number, count: number): number {
+  let h = (0x811c9dc5 ^ key) >>> 0;
+  for (let idx = 0; idx < count; idx += 1) {
+    h ^= text.charCodeAt(start + idx);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+interface HashedVariantBucket {
+  prefixLen: number;
+  prefixes: Set<number>;
+  macs: Set<string>;
 }
 
 export class OpaqueLeakRedactor {
   private readonly hmacKey: Buffer;
+  private readonly prefilterKey: number;
   private readonly pinnedOrigins = new Set<string>();
   private readonly maskedBoxes: BoundingBox[] = [];
   private readonly maskedNodeIds = new Set<number>();
   private readonly fingerprints = new Set<string>();
-  private readonly hashedVariants = new Map<number, Set<string>>();
+  private readonly hashedVariants = new Map<number, HashedVariantBucket>();
 
   constructor() {
     this.hmacKey = randomBytes(32);
+    this.prefilterKey = this.hmacKey.readUInt32BE(0);
   }
 
   private mac(value: string | Buffer): string {
@@ -318,6 +334,7 @@ export class OpaqueLeakRedactor {
     const raw = plaintext.toString("utf8");
     const jsonEscaped = JSON.stringify(raw).slice(1, -1);
     const jsonSlashEscaped = jsonEscaped.replace(/\//g, "\\/");
+    const uriEnc = encodeURIComponent(raw);
     const formEnc = encodeFormUrlEncoded(raw);
     const rfc3986 = encodeRfc3986(raw);
     const allHex = encodeAllPercentHex(raw);
@@ -327,14 +344,14 @@ export class OpaqueLeakRedactor {
       plaintext.toString("base64"),
       plaintext.toString("base64").replace(/=+$/, ""),
       plaintext.toString("base64url"),
-      encodeURIComponent(raw),
-      encodeURIComponent(raw).toLowerCase(),
+      uriEnc,
+      lowercasePercentHex(uriEnc),
       rfc3986,
-      rfc3986.toLowerCase(),
+      lowercasePercentHex(rfc3986),
       formEnc,
-      formEnc.toLowerCase(),
+      lowercasePercentHex(formEnc),
       allHex,
-      allHex.toLowerCase(),
+      lowercasePercentHex(allHex),
       jsonEscaped,
       jsonSlashEscaped,
       htmlEnc,
@@ -347,16 +364,19 @@ export class OpaqueLeakRedactor {
       if (variant.length < 1) {
         continue;
       }
-      const entry: HashedVariantEntry = {
-        charLen: variant.length,
-        hmacHex: this.mac(variant),
-      };
-      let bucket = this.hashedVariants.get(entry.charLen);
+      const len = variant.length;
+      const prefixLen = Math.min(len, 4);
+      let bucket = this.hashedVariants.get(len);
       if (!bucket) {
-        bucket = new Set<string>();
-        this.hashedVariants.set(entry.charLen, bucket);
+        bucket = {
+          prefixLen,
+          prefixes: new Set<number>(),
+          macs: new Set<string>(),
+        };
+        this.hashedVariants.set(len, bucket);
       }
-      bucket.add(entry.hmacHex);
+      bucket.prefixes.add(keyedPrefixHash(this.prefilterKey, variant, 0, prefixLen));
+      bucket.macs.add(this.mac(variant));
     }
   }
 
@@ -394,17 +414,20 @@ export class OpaqueLeakRedactor {
     if (this.hashedVariants.size === 0 || input.length === 0) {
       return input;
     }
-    const lengths = Array.from(this.hashedVariants.keys()).sort((a, b) => b - a);
+    const entries = Array.from(this.hashedVariants.entries()).sort((a, b) => b[0] - a[0]);
     let out = "";
     let i = 0;
     while (i < input.length) {
       let matchedLen = 0;
-      for (const len of lengths) {
+      for (const [len, bucket] of entries) {
         if (i + len > input.length) {
           continue;
         }
-        const bucket = this.hashedVariants.get(len);
-        if (bucket?.has(this.mac(input.slice(i, i + len)))) {
+        const prefix = keyedPrefixHash(this.prefilterKey, input, i, bucket.prefixLen);
+        if (!bucket.prefixes.has(prefix)) {
+          continue;
+        }
+        if (bucket.macs.has(this.mac(input.slice(i, i + len)))) {
           matchedLen = len;
           break;
         }
@@ -455,7 +478,9 @@ export class OpaqueLeakRedactor {
   ): RedactedScreenshotFrame {
     const rgba = new Uint8Array(frame.rgba);
     const scale = options.dpr !== undefined && options.dpr > 0 ? options.dpr : 1;
-    const boxes = options.liveBoxes ?? this.maskedBoxes;
+    const boxes = options.liveBoxes
+      ? [...this.maskedBoxes, ...options.liveBoxes]
+      : this.maskedBoxes;
     for (const box of boxes) {
       const minX = Math.max(0, Math.floor(box.x * scale));
       const minY = Math.max(0, Math.floor(box.y * scale));
@@ -557,11 +582,24 @@ export interface OpaqueFillDependencies {
   redactor: OpaqueLeakRedactor;
 }
 
+const MAX_CONSUMED_SUBMIT_TICKETS = 10_000;
+
 export class OpaqueCredentialFillCoordinator {
   private readonly deps: OpaqueFillDependencies;
+  private readonly consumedSubmitActionIds = new Set<string>();
 
   constructor(deps: OpaqueFillDependencies) {
     this.deps = deps;
+  }
+
+  private recordConsumedSubmitAction(actionId: string): void {
+    if (this.consumedSubmitActionIds.size >= MAX_CONSUMED_SUBMIT_TICKETS) {
+      const oldest = this.consumedSubmitActionIds.values().next().value;
+      if (oldest !== undefined) {
+        this.consumedSubmitActionIds.delete(oldest);
+      }
+    }
+    this.consumedSubmitActionIds.add(actionId);
   }
 
   private assertNotEstopped(): void {
@@ -672,6 +710,13 @@ export class OpaqueCredentialFillCoordinator {
           "DOM target or URL mutated between verification and claim",
         );
       }
+      const lockedEpoch = await this.deps.policy.getPolicyEpoch();
+      if (lockedEpoch !== policyEpoch) {
+        throw new OpaqueFillError(
+          "E_TOCTOU",
+          "Policy epoch changed between verification and claim",
+        );
+      }
 
       this.assertNotEstopped();
       const claimed = await this.deps.vaultUses.claim(req.useId);
@@ -709,11 +754,15 @@ export class OpaqueCredentialFillCoordinator {
         await this.deps.vaultUses.markFilled(req.useId);
       } catch (err) {
         keepLocked = true;
-        await this.deps.vaultUses.markUncertain(
-          req.useId,
-          err instanceof Error ? err.message : String(err),
-        );
         this.deps.takeover.markNeedsYou("fill_uncertain");
+        try {
+          await this.deps.vaultUses.markUncertain(
+            req.useId,
+            err instanceof Error ? err.message : String(err),
+          );
+        } catch {
+          keepLocked = true;
+        }
         throw new OpaqueFillError(
           "E_FILL_UNCERTAIN",
           `Credential fill interrupted after claim for ${req.useId}; manual resolution required`,
@@ -727,16 +776,16 @@ export class OpaqueCredentialFillCoordinator {
       }
 
       fieldLabel = targetLocked.fieldLabel;
-      await this.deps.browser.setScriptExecutionDisabled(false);
-      scriptPaused = false;
       try {
+        await this.deps.browser.setScriptExecutionDisabled(false);
+        scriptPaused = false;
         await this.deps.browser.dispatchInputAndChange(targetLocked.backendNodeId);
       } catch (err) {
         keepLocked = true;
         this.deps.takeover.markNeedsYou("fill_uncertain");
         throw new OpaqueFillError(
           "E_FILL_UNCERTAIN",
-          `Post-fill input/change dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
+          `Post-fill resume or input/change dispatch failed: ${err instanceof Error ? err.message : String(err)}`,
           req.useId,
         );
       }
@@ -814,6 +863,12 @@ export class OpaqueCredentialFillCoordinator {
         recipient: submitCtx.extractedRecipient,
       });
 
+      if (this.consumedSubmitActionIds.has(req.ticket.actionId)) {
+        throw new OpaqueFillError(
+          "E_COMMIT_GATE_REJECTED",
+          `Submit ticket "${req.ticket.actionId}" has already been consumed`,
+        );
+      }
       const verified = await this.deps.commitGate.verifySubmitTicket({
         ticket: req.ticket,
         action: req.action,
@@ -831,6 +886,7 @@ export class OpaqueCredentialFillCoordinator {
       }
 
       this.assertNotEstopped();
+      this.recordConsumedSubmitAction(req.ticket.actionId);
       try {
         await this.deps.browser.clickSubmit(req.backendNodeId);
       } catch (err) {
@@ -842,8 +898,17 @@ export class OpaqueCredentialFillCoordinator {
         );
       }
 
-      await this.deps.browser.setScriptExecutionDisabled(false);
-      scriptPaused = false;
+      try {
+        await this.deps.browser.setScriptExecutionDisabled(false);
+        scriptPaused = false;
+      } catch (err) {
+        keepLocked = true;
+        this.deps.takeover.markNeedsYou("submit_uncertain");
+        throw new OpaqueFillError(
+          "E_SUBMIT_UNCERTAIN",
+          `Post-submit script resume failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
 
       let stateAfter: BrowserCommittedState;
       try {

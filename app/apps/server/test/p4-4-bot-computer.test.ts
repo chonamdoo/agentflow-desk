@@ -74,6 +74,8 @@ function makeFillHarness(
     failOnDecrypt?: boolean;
     failOnInsert?: boolean;
     failOnMarkFilled?: boolean;
+    failOnMarkUncertain?: boolean;
+    failOnResumeScriptOnce?: boolean;
     failOnDispatch?: boolean;
     failOnClickSubmit?: boolean;
     failOnSettle?: boolean;
@@ -108,6 +110,7 @@ function makeFillHarness(
   const issuedPlaintexts: Buffer[] = [];
   let claimCount = 0;
   let scriptDisabled = false;
+  let resumeThrowRemaining = options.failOnResumeScriptOnce ? 1 : 0;
   let scriptDisabledDuringSubmitClick: boolean | null = null;
   let issuedTicket: CommitTicket | null = null;
 
@@ -126,6 +129,10 @@ function makeFillHarness(
     resolveTarget: vi.fn(async () => (target ? { ...target } : null)),
     readSubmitContext: vi.fn(async () => (submitCtx ? { ...submitCtx } : null)),
     setScriptExecutionDisabled: vi.fn(async (disabled: boolean) => {
+      if (!disabled && resumeThrowRemaining > 0) {
+        resumeThrowRemaining -= 1;
+        throw new Error("Simulated script resume failure");
+      }
       scriptDisabled = disabled;
       events.push(disabled ? "script:paused" : "script:resumed");
       if (disabled && options.mutateBeforeLock) {
@@ -206,6 +213,9 @@ function makeFillHarness(
       filledUses.add(useId);
     }),
     markUncertain: vi.fn(async (useId: string, reason: string) => {
+      if (options.failOnMarkUncertain) {
+        throw new Error("Simulated DB outage on markUncertain");
+      }
       uncertainUses.set(useId, reason);
     }),
   };
@@ -679,6 +689,34 @@ describe("P4-4 W0-W5 Bot-Wall Ladder, Signatures & lint-bot-walls", () => {
     expect(reopened.pushSent).toBe(true);
     expect(pushes).toHaveLength(2);
     expect(controller.getCard("run_dedup", "example.com")?.pushCount).toBe(2);
+
+    controller.humanTake({ source: "desktop_local" });
+    controller.humanHandback();
+    controller.completeHandbackVerification({
+      observation: { url: "https://sub.example.com/pay", statusCode: 200 },
+      pinnedOrigins: ["https://sub.example.com"],
+    });
+    await expect(
+      controller.handleWallLadder({
+        runId: "run_throw",
+        botId: "bot_1",
+        botName: "FinanceBot",
+        observation: captchaObs,
+        waitMs,
+        reloadPage: async () => {},
+        recheckWall: async () => {
+          throw new Error("Simulated recheckWall failure");
+        },
+      }),
+    ).rejects.toThrow("Simulated recheckWall failure");
+    expect(controller.getRunAttention()).toBe("NEEDS_YOU");
+    expect(controller.getStepOutcome()).toBe("blocked_wall");
+    expect(arbiter.getOwner()).toBe("none");
+    controller.acknowledgeNeedsYou();
+    expect(arbiter.getOwner()).toBe("bot");
+    controller.estop();
+    controller.markNeedsYou("blocked_wall");
+    expect(controller.getRunAttention()).toBe("estopped");
   });
 
   it("lint-bot-walls passes on repo and catches aliases, lockfile transitives, computed keys, injected scripts, switches, and parse errors", () => {
@@ -927,7 +965,7 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     ).rejects.toMatchObject({ code: "E_TOCTOU" });
     expect(hToctou.getClaimCount()).toBe(0);
 
-    const hCrash = makeFillHarness({ failOnMarkFilled: true });
+    const hCrash = makeFillHarness({ failOnMarkFilled: true, failOnMarkUncertain: true });
     await expect(
       hCrash.coordinator.fill({
         botId: "bot_1",
@@ -939,13 +977,64 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
       }),
     ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_crash_mf" });
 
-    expect(hCrash.uncertainUses.has("use_crash_mf")).toBe(true);
     expect(hCrash.arbiter.getOwner()).toBe("none");
     expect(hCrash.takeover.getRunAttention()).toBe("NEEDS_YOU");
     expect(hCrash.redactor.shouldRecordRequestBody("https://app.example.com/login")).toBe(false);
     expect(hCrash.redactor.redactText(`leaked ${hCrash.secretText}`)).not.toContain(
       hCrash.secretText,
     );
+
+    const hGuardOffNeedsYou = makeFillHarness({ failOnMarkFilled: true });
+    const needsYouSpy = vi
+      .spyOn(TakeoverController.prototype, "markNeedsYou")
+      .mockImplementation(() => {});
+    try {
+      await expect(
+        hGuardOffNeedsYou.coordinator.fill({
+          botId: "bot_1",
+          runId: "run_1",
+          credentialId: "cred_1",
+          useId: "use_guard_off_ny",
+          fieldHint: "#login-password",
+          allowedOrigins: ["https://app.example.com"],
+        }),
+      ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN" });
+      expect(hGuardOffNeedsYou.takeover.getRunAttention()).toBe("active");
+    } finally {
+      needsYouSpy.mockRestore();
+    }
+
+    const hResumeFail = makeFillHarness({ failOnResumeScriptOnce: true });
+    await expect(
+      hResumeFail.coordinator.fill({
+        botId: "bot_1",
+        runId: "run_1",
+        credentialId: "cred_1",
+        useId: "use_resume_fail",
+        fieldHint: "#login-password",
+        allowedOrigins: ["https://app.example.com"],
+      }),
+    ).rejects.toMatchObject({ code: "E_FILL_UNCERTAIN", useId: "use_resume_fail" });
+    expect(hResumeFail.arbiter.getOwner()).toBe("none");
+    expect(hResumeFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
+    expect(hResumeFail.isScriptDisabled()).toBe(false);
+
+    const hEpochToctou = makeFillHarness({
+      mutateBeforeLock: () => {
+        hEpochToctou.setPolicyEpoch(99);
+      },
+    });
+    await expect(
+      hEpochToctou.coordinator.fill({
+        botId: "bot_1",
+        runId: "run_1",
+        credentialId: "cred_1",
+        useId: "use_epoch_toctou",
+        fieldHint: "#login-password",
+        allowedOrigins: ["https://app.example.com"],
+      }),
+    ).rejects.toMatchObject({ code: "E_TOCTOU" });
+    expect(hEpochToctou.getClaimCount()).toBe(0);
   });
 
   it("redacts encoded secrets with zero plaintext retention, supports liveBoxes/DPR blackout, and verifies real guard-off falsifier", async () => {
@@ -967,14 +1056,16 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(serializedState).not.toContain(Buffer.from(secret, "utf8").toString("base64"));
 
     const formEnc = new URLSearchParams([["pw", secret]]).toString();
+    const lowerHexUrl = encodeURIComponent(secret).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
     const basicAuth = Buffer.from(`alice:${secret}`, "utf8").toString("base64");
     const jsonStr = JSON.stringify({ pw: secret });
     const htmlStr = `<span>${secret.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;")}</span>`;
-    const combined = `raw=${secret} | ${formEnc} | Basic ${basicAuth} | ${jsonStr} | ${htmlStr}`;
+    const combined = `raw=${secret} | ${formEnc} | ${lowerHexUrl} | Basic ${basicAuth} | ${jsonStr} | ${htmlStr}`;
     const cleaned = h.redactor.redactText(combined);
 
     expect(cleaned).not.toContain(secret);
     expect(cleaned).not.toContain("S3cr3t%21Pass");
+    expect(cleaned).not.toContain("S3cr3t!Pass%2f");
     expect(cleaned).not.toContain(basicAuth);
     expect(cleaned).not.toContain(JSON.stringify(secret).slice(1, -1));
     expect(cleaned).not.toContain("&#39;");
@@ -994,12 +1085,14 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     const rgba = new Uint8Array(width * height * 4).fill(255);
     const shot = h.redactor.redactScreenshot(
       { width, height, rgba, metadata: `pw=${secret}` },
-      { liveBoxes: [{ x: 3, y: 2, width: 2, height: 2 }], dpr: 2 },
+      { liveBoxes: [{ x: 5, y: 4, width: 2, height: 1 }], dpr: 2 },
     );
-    const scaledInsideIdx = (5 * width + 7) * 4;
-    expect(Array.from(shot.rgba.slice(scaledInsideIdx, scaledInsideIdx + 4))).toEqual([
+    const registeredBoxIdx = (5 * width + 5) * 4;
+    const liveBoxIdx = (8 * width + 11) * 4;
+    expect(Array.from(shot.rgba.slice(registeredBoxIdx, registeredBoxIdx + 4))).toEqual([
       0, 0, 0, 255,
     ]);
+    expect(Array.from(shot.rgba.slice(liveBoxIdx, liveBoxIdx + 4))).toEqual([0, 0, 0, 255]);
     expect(shot.metadata).not.toContain(secret);
 
     const spy = vi.spyOn(OpaqueLeakRedactor.prototype, "redactText").mockImplementation((s) => s);
@@ -1134,6 +1227,66 @@ describe("P4-4 15-Step Opaque Credential Fill, TOCTOU, Crash Uncertain & Redacti
     expect(hClickFail.arbiter.getOwner()).toBe("none");
     expect(hClickFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
     expect(hClickFail.isScriptDisabled()).toBe(false);
+
+    const hSubmitResumeFail = makeFillHarness({
+      policyEpoch: 5,
+      target: submitTarget,
+      submitContext: {
+        target: submitTarget,
+        extractedAmount: "10.00",
+        extractedRecipient: "VendorA",
+      },
+      failOnResumeScriptOnce: true,
+    });
+    await expect(
+      hSubmitResumeFail.coordinator.submit({
+        ticket,
+        action: "payment.submit",
+        backendNodeId: 77,
+        allowedOrigins: ["https://app.example.com"],
+        fieldHint: "#pay-btn",
+      }),
+    ).rejects.toMatchObject({ code: "E_SUBMIT_UNCERTAIN" });
+    expect(hSubmitResumeFail.arbiter.getOwner()).toBe("none");
+    expect(hSubmitResumeFail.takeover.getRunAttention()).toBe("NEEDS_YOU");
+    expect(hSubmitResumeFail.isScriptDisabled()).toBe(false);
+
+    const hReplay = makeFillHarness({
+      policyEpoch: 5,
+      target: submitTarget,
+      submitContext: {
+        target: submitTarget,
+        extractedAmount: "10.00",
+        extractedRecipient: "VendorA",
+      },
+      postSubmitState: {
+        committedUrl: "https://app.example.com/receipt",
+        tlsValid: true,
+        navigationInProgress: false,
+        frameOrigin: "https://app.example.com",
+        isTopLevel: true,
+      },
+    });
+    const firstSubmit = await hReplay.coordinator.submit({
+      ticket,
+      action: "payment.submit",
+      backendNodeId: 77,
+      allowedOrigins: ["https://app.example.com"],
+      fieldHint: "#pay-btn",
+    });
+    expect(firstSubmit).toEqual({
+      status: "submitted",
+      committedOrigin: "https://app.example.com",
+    });
+    await expect(
+      hReplay.coordinator.submit({
+        ticket,
+        action: "payment.submit",
+        backendNodeId: 77,
+        allowedOrigins: ["https://app.example.com"],
+        fieldHint: "#pay-btn",
+      }),
+    ).rejects.toMatchObject({ code: "E_COMMIT_GATE_REJECTED" });
 
     const hInFlight = makeFillHarness({
       policyEpoch: 5,

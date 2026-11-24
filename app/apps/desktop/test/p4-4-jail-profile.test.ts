@@ -93,9 +93,13 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     });
 
     expect(spec.launcher).toBe("/usr/bin/sandbox-exec");
+    expect(spec.gitIsolationScope).toBe("recursive_regex");
     expect(spec.profileText).toContain("(deny default)");
     expect(spec.profileText).not.toContain("(allow mach-lookup)");
     expect(spec.profileText).not.toContain("(allow file-read*)");
+    expect(spec.profileText).not.toContain("(allow file-read-metadata)");
+    expect(spec.profileText).not.toContain("/Library/Preferences");
+    expect(spec.profileText).not.toContain("/private/var/db");
     expect(spec.profileText).toContain(
       '(allow process-exec (literal "/usr/local/bin/desk-helper"))',
     );
@@ -114,7 +118,25 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
   });
 
   it("executes real OS sandbox-exec on darwin verifying positive+negative fs reads/writes, .git/.agent-flow denial, and live network port allow+deny", async () => {
-    expect(process.platform).toBe("darwin");
+    if (process.platform !== "darwin") {
+      const { pin, fsOps } = makeVirtualPin(
+        process.platform === "win32" ? "C:\\Program Files\\AgentFlow\\helper.exe" : "/usr/bin/env",
+      );
+      const spec = buildTier1JailSpec({
+        platform: process.platform === "win32" ? "win32" : "linux",
+        botId: "non_darwin_host",
+        workspacesRoot: process.platform === "win32" ? "C:\\Bots" : "/var/lib/bots",
+        workspaceDir: process.platform === "win32" ? "C:\\Bots\\ws1" : "/var/lib/bots/ws1",
+        proxyPort: 18443,
+        proxyUnixSocketPath: "/run/user/1000/egress.sock",
+        proxyNamedPipePath: "\\\\.\\pipe\\af-egress-host",
+        executable: pin,
+        args: [],
+        fsOps,
+      });
+      expect(() => validateJailProfileInvariants(spec)).not.toThrow();
+      return;
+    }
     const base = realpathSync(mkdtempSync(join(tmpdir(), "p4-4-sbx-")));
     tempDirs.push(base);
     const workspacesRoot = join(base, "workspaces");
@@ -279,6 +301,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     });
 
     expect(spec.launcher).toBe("/usr/bin/bwrap");
+    expect(spec.gitIsolationScope).toBe("top_level_mount_only");
     expect(spec.args).toContain("--unshare-all");
     expect(spec.args).toContain("--die-with-parent");
     expect(spec.args).toContain("--new-session");
@@ -305,6 +328,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       fsOps,
     });
 
+    expect(spec.gitIsolationScope).toBe("acl_subpath");
     expect(spec.appContainer.internetClientEnabled).toBe(false);
     expect(spec.appContainer.capabilities).toEqual([]);
     expect(spec.appContainer.denySubpaths).toContain(".agent-flow");
@@ -354,6 +378,47 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
         fsOps: inWsPin.fsOps,
       }),
     ).toThrowError(expect.objectContaining({ code: "E_INVALID_PIN" }));
+
+    const winPin = makeVirtualPin("C:\\Tools\\helper.exe");
+    const winBadCases: Array<[string, string]> = [
+      ["C:\\Users", "C:\\Users\\alice"],
+      ["c:\\windows", "c:\\windows\\temp"],
+      ["C:\\Program Files", "C:\\Program Files\\Bot"],
+      ["C:\\ProgramData", "C:\\ProgramData\\Bot"],
+    ];
+    for (const [wRoot, wDir] of winBadCases) {
+      expect(() =>
+        buildWindowsAppContainerSpec({
+          platform: "win32",
+          botId: "b1",
+          workspacesRoot: wRoot,
+          workspaceDir: wDir,
+          proxyPort: 18443,
+          proxyNamedPipePath: "\\\\.\\pipe\\af-win",
+          executable: winPin.pin,
+          args: [],
+          fsOps: winPin.fsOps,
+        }),
+      ).toThrow(JailProfileError);
+    }
+
+    expect(() =>
+      buildWindowsAppContainerSpec({
+        platform: "win32",
+        botId: "b1",
+        workspacesRoot: "C:\\BotRoot",
+        workspaceDir: "C:\\BotRoot\\junction-escape",
+        proxyPort: 18443,
+        proxyNamedPipePath: "\\\\.\\pipe\\af-win",
+        executable: winPin.pin,
+        args: [],
+        fsOps: {
+          existsSync: (p) => p === "C:\\BotRoot\\junction-escape",
+          realpathSync: (p) => (p === "C:\\BotRoot\\junction-escape" ? "C:\\Outside\\target" : p),
+          readFileSync: winPin.fsOps.readFileSync,
+        },
+      }),
+    ).toThrow(JailProfileError);
 
     expect(() =>
       buildTier1JailSpec({
@@ -462,16 +527,23 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       sandbox: true,
     });
 
-    const v6 = buildBotPartitionConfig("research_v6", "/tmp/ws/v6", 19002, "::1");
+    const v6 = buildBotPartitionConfig("research_v6", "/tmp/ws/v6", 19002, "::1", "/tmp/ws");
     expect(v6.proxyRules).toBe("[::1]:19002");
+
+    expect(() => buildBotPartitionConfig("bad1", "relative/ws", 19001)).toThrow(JailProfileError);
+    expect(() => buildBotPartitionConfig("bad2", "/Users", 19001)).toThrow(JailProfileError);
+    expect(() =>
+      buildBotPartitionConfig("bad3", "/tmp/other/ws", 19001, "127.0.0.1", "/tmp/ws"),
+    ).toThrow(JailProfileError);
   });
 
-  it("guard-off falsifier: unrestricted mach-lookup, unrestricted file-read*, inverted Seatbelt ordering, 127.0.0.1 syntax, root bwrap mount, or missing .git deny fails invariants", () => {
+  it("guard-off falsifier: unrestricted mach-lookup/file-read*/metadata, inverted Seatbelt ordering, 127.0.0.1 syntax, bwrap --bind-try root or non-tmpfs .git, or missing .git deny fails invariants", () => {
     const badMachSeatbelt: SeatbeltJailSpec = {
       platform: "darwin",
       launcher: "/usr/bin/sandbox-exec",
       args: [],
       env: {},
+      gitIsolationScope: "recursive_regex",
       profileText: [
         "(version 1)",
         "(deny default)",
@@ -490,6 +562,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       launcher: "/usr/bin/sandbox-exec",
       args: [],
       env: {},
+      gitIsolationScope: "recursive_regex",
       profileText: [
         "(version 1)",
         "(deny default)",
@@ -503,11 +576,31 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
     };
     expect(() => validateJailProfileInvariants(broadReadSeatbelt)).toThrow(JailProfileError);
 
+    const broadMetadataSeatbelt: SeatbeltJailSpec = {
+      platform: "darwin",
+      launcher: "/usr/bin/sandbox-exec",
+      args: [],
+      env: {},
+      gitIsolationScope: "recursive_regex",
+      profileText: [
+        "(version 1)",
+        "(deny default)",
+        "(allow file-read-metadata)",
+        '(allow file-write* (subpath "/tmp/ws"))',
+        '(deny file-write* (regex #"/\\.agent-flow(/|$)"))',
+        '(deny file-write* (regex #"/\\.git(/|$)"))',
+        "(deny network*)",
+        '(allow network-outbound (remote ip "localhost:18443"))',
+      ].join("\n"),
+    };
+    expect(() => validateJailProfileInvariants(broadMetadataSeatbelt)).toThrow(JailProfileError);
+
     const invertedSeatbelt: SeatbeltJailSpec = {
       platform: "darwin",
       launcher: "/usr/bin/sandbox-exec",
       args: [],
       env: {},
+      gitIsolationScope: "recursive_regex",
       profileText: [
         "(version 1)",
         "(deny default)",
@@ -525,6 +618,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       launcher: "/usr/bin/sandbox-exec",
       args: [],
       env: {},
+      gitIsolationScope: "recursive_regex",
       profileText: [
         "(version 1)",
         "(deny default)",
@@ -541,14 +635,39 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
       validateJailProfileInvariants({
         platform: "linux",
         launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "top_level_mount_only",
         args: [
           "--unshare-all",
           "--die-with-parent",
           "--new-session",
           "--clearenv",
-          "--ro-bind",
+          "--bind-try",
           "/",
           "/",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--tmpfs",
+          "/ws/.git",
+        ],
+        env: {},
+      }),
+    ).toThrow(JailProfileError);
+
+    expect(() =>
+      validateJailProfileInvariants({
+        platform: "linux",
+        launcher: "/usr/bin/bwrap",
+        gitIsolationScope: "top_level_mount_only",
+        args: [
+          "--unshare-all",
+          "--die-with-parent",
+          "--new-session",
+          "--clearenv",
+          "--tmpfs",
+          "/ws/.agent-flow",
+          "--bind",
+          "/ws/.git",
+          "/ws/.git",
         ],
         env: {},
       }),
@@ -560,6 +679,7 @@ describe("P4-4 Tier-1 Jail Profile & Partition Builder", () => {
         executablePath: "C:\\tool.exe",
         args: [],
         env: {},
+        gitIsolationScope: "acl_subpath",
         appContainer: {
           profileName: "AgentFlow.Bot.x",
           capabilities: [],

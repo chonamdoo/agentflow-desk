@@ -32,12 +32,15 @@ export interface JailProfileOptions {
   fsOps?: PinFsOps;
 }
 
+export type GitIsolationScope = "recursive_regex" | "top_level_mount_only" | "acl_subpath";
+
 export interface SeatbeltJailSpec {
   platform: "darwin";
   launcher: "/usr/bin/sandbox-exec";
   args: readonly string[];
   env: Readonly<Record<string, string>>;
   profileText: string;
+  gitIsolationScope: "recursive_regex";
 }
 
 export interface BwrapJailSpec {
@@ -45,6 +48,7 @@ export interface BwrapJailSpec {
   launcher: "/usr/bin/bwrap";
   args: readonly string[];
   env: Readonly<Record<string, string>>;
+  gitIsolationScope: "top_level_mount_only";
 }
 
 export interface WindowsAppContainerSpec {
@@ -52,6 +56,7 @@ export interface WindowsAppContainerSpec {
   executablePath: string;
   args: readonly string[];
   env: Readonly<Record<string, string>>;
+  gitIsolationScope: "acl_subpath";
   appContainer: {
     profileName: string;
     capabilities: readonly string[];
@@ -123,10 +128,14 @@ function assertSafeBotId(botId: string): string {
   return trimmed;
 }
 
+const WIN32_BROAD_OR_SYSTEM_DIR_RE =
+  /^[a-z]:(?:$|\/(?:users|windows(?:\/.*)?|program files(?: \(x86\))?(?:\/.*)?|programdata(?:\/.*)?))$/i;
+
 function normalizePathForContainment(raw: string, platform: JailPlatform, fsOps: PinFsOps): string {
   if (!raw || /[\0\r\n"]/.test(raw)) {
     throw new JailProfileError("E_INVALID_WORKSPACE", "Path contains illegal characters");
   }
+  const existsCheck = fsOps.existsSync ?? existsSync;
   if (platform === "win32") {
     if (!/^[a-zA-Z]:[\\/]/.test(raw)) {
       throw new JailProfileError(
@@ -134,7 +143,15 @@ function normalizePathForContainment(raw: string, platform: JailPlatform, fsOps:
         "Windows path must be an absolute drive path",
       );
     }
-    const norm = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+    let resolved = raw;
+    if (existsCheck(raw)) {
+      try {
+        resolved = fsOps.realpathSync(raw);
+      } catch {
+        resolved = raw;
+      }
+    }
+    const norm = resolved.replace(/\\/g, "/").replace(/\/+$/, "");
     if (norm.split("/").includes("..")) {
       throw new JailProfileError("E_INVALID_WORKSPACE", "Path must not contain ..");
     }
@@ -143,7 +160,6 @@ function normalizePathForContainment(raw: string, platform: JailPlatform, fsOps:
   if (!isAbsolute(raw)) {
     throw new JailProfileError("E_INVALID_WORKSPACE", "POSIX path must be absolute");
   }
-  const existsCheck = fsOps.existsSync ?? existsSync;
   let resolved = raw;
   if (existsCheck(raw)) {
     try {
@@ -172,13 +188,16 @@ function assertSafeWorkspace(
   for (const candidate of [normRoot, normWs]) {
     if (
       candidate === "/" ||
-      /^[a-zA-Z]:$/.test(candidate) ||
       candidate === "/Users" ||
-      candidate === "/home"
+      candidate === "/home" ||
+      (platform === "win32" && WIN32_BROAD_OR_SYSTEM_DIR_RE.test(candidate))
     ) {
       throw new JailProfileError("E_INVALID_WORKSPACE", `Refusing broad directory "${candidate}"`);
     }
-    if (home && candidate === home) {
+    if (
+      home &&
+      (platform === "win32" ? candidate.toLowerCase() === home.toLowerCase() : candidate === home)
+    ) {
       throw new JailProfileError(
         "E_INVALID_WORKSPACE",
         "Workspace/root must not be user home directory",
@@ -200,7 +219,7 @@ function assertSafeWorkspace(
       `Workspace "${normWs}" must be a strict subdirectory of workspacesRoot "${normRoot}"`,
     );
   }
-  return platform === "win32" ? workspaceDir : normWs;
+  return platform === "win32" ? normWs.replace(/\//g, "\\") : normWs;
 }
 
 function assertExecutableOutsideWorkspace(
@@ -326,9 +345,9 @@ export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec
     `(allow process-exec (literal "${escapedExec}"))`,
     "(allow sysctl-read)",
     '(allow mach-lookup (global-name "com.apple.system.logger") (global-name "com.apple.system.opendirectoryd.libinfo"))',
-    "(allow file-read-metadata)",
+    `(allow file-read-metadata (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (subpath "/private/etc") (subpath "/dev") (subpath "${escapedWorkspace}") (literal "${escapedExec}"))`,
     `(allow file-map-executable (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (literal "${escapedExec}"))`,
-    `(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (subpath "/Library/Preferences") (subpath "/private/var/db") (subpath "/private/etc") (subpath "/dev") (subpath "${escapedWorkspace}") (literal "${escapedExec}"))`,
+    `(allow file-read* (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/Library/Frameworks") (subpath "/private/etc") (subpath "/dev") (subpath "${escapedWorkspace}") (literal "${escapedExec}"))`,
     '(deny file-read* (regex #"/\\.agent-flow(/|$)"))',
     '(deny file-read* (regex #"/\\.git(/|$)"))',
     `(allow file-write* (subpath "${escapedWorkspace}"))`,
@@ -344,6 +363,7 @@ export function buildSeatbeltProfile(opts: JailProfileOptions): SeatbeltJailSpec
     args: ["-p", profileText, opts.executable.realpath, ...opts.args],
     env,
     profileText,
+    gitIsolationScope: "recursive_regex",
   };
   validateJailProfileInvariants(spec);
   return spec;
@@ -418,6 +438,7 @@ export function buildBwrapCommand(opts: JailProfileOptions): BwrapJailSpec {
     launcher: "/usr/bin/bwrap",
     args,
     env,
+    gitIsolationScope: "top_level_mount_only",
   };
   validateJailProfileInvariants(spec);
   return spec;
@@ -444,6 +465,7 @@ export function buildWindowsAppContainerSpec(opts: JailProfileOptions): WindowsA
     executablePath: opts.executable.realpath,
     args: [...opts.args],
     env,
+    gitIsolationScope: "acl_subpath",
     appContainer: {
       profileName: `AgentFlow.Bot.${botId}`,
       capabilities: [],
@@ -498,6 +520,12 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         "Seatbelt profile must use allowlisted file-read*, never unrestricted (allow file-read*)",
       );
     }
+    if (text.includes("(allow file-read-metadata)")) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        "Seatbelt profile must use allowlisted file-read-metadata",
+      );
+    }
     const allowWriteIdx = text.indexOf("(allow file-write* (subpath ");
     const denyAfIdx = text.indexOf('(deny file-write* (regex #"/\\.agent-flow(/|$)"))');
     const denyGitIdx = text.indexOf('(deny file-write* (regex #"/\\.git(/|$)"))');
@@ -537,20 +565,44 @@ export function validateJailProfileInvariants(spec: Tier1JailSpec): void {
         );
       }
     }
-    for (let i = 0; i < spec.args.length - 2; i += 1) {
+    const bindFlags = new Set([
+      "--bind",
+      "--ro-bind",
+      "--bind-try",
+      "--ro-bind-try",
+      "--dev-bind",
+      "--dev-bind-try",
+    ]);
+    for (let i = 0; i < spec.args.length - 1; i += 1) {
       const flag = spec.args[i];
-      if ((flag === "--bind" || flag === "--ro-bind") && spec.args[i + 1] === "/") {
+      if (flag && bindFlags.has(flag) && spec.args[i + 1] === "/") {
         throw new JailProfileError(
           "E_INSECURE_PROFILE",
           `bwrap must not bind entire host root (${flag} /)`,
         );
       }
     }
-    if (!spec.args.some((arg) => arg.endsWith("/.agent-flow"))) {
-      throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing .agent-flow mount isolation");
+    let hasAfTmpfs = false;
+    let hasGitTmpfs = false;
+    for (let i = 0; i < spec.args.length - 1; i += 1) {
+      if (spec.args[i] === "--tmpfs") {
+        const target = spec.args[i + 1] ?? "";
+        if (target.endsWith("/.agent-flow")) {
+          hasAfTmpfs = true;
+        }
+        if (target.endsWith("/.git")) {
+          hasGitTmpfs = true;
+        }
+      }
     }
-    if (!spec.args.some((arg) => arg.endsWith("/.git"))) {
-      throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing .git mount isolation");
+    if (!hasAfTmpfs) {
+      throw new JailProfileError(
+        "E_INSECURE_PROFILE",
+        "bwrap missing --tmpfs .agent-flow isolation",
+      );
+    }
+    if (!hasGitTmpfs) {
+      throw new JailProfileError("E_INSECURE_PROFILE", "bwrap missing --tmpfs .git isolation");
     }
     return;
   }
@@ -585,11 +637,34 @@ export function buildBotPartitionConfig(
   workspaceDir: string,
   proxyPort: number,
   proxyHost = "127.0.0.1",
+  workspacesRoot?: string,
 ): BotPartitionConfig {
   const safeId = assertSafeBotId(botId);
   const { host, port } = assertLoopbackProxy(proxyHost, proxyPort);
-  if (!workspaceDir || /[\0\r\n]/.test(workspaceDir)) {
+  if (!workspaceDir || /[\0\r\n"]/.test(workspaceDir)) {
     throw new JailProfileError("E_INVALID_WORKSPACE", "Invalid workspaceDir for bot partition");
+  }
+  const winAbs = /^[a-zA-Z]:[\\/]/.test(workspaceDir);
+  if (!isAbsolute(workspaceDir) && !winAbs) {
+    throw new JailProfileError("E_INVALID_WORKSPACE", "Partition workspaceDir must be absolute");
+  }
+  const normWs = workspaceDir.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  if (
+    normWs.split("/").includes("..") ||
+    normWs === "/" ||
+    normWs === "/Users" ||
+    normWs === "/home" ||
+    (winAbs && WIN32_BROAD_OR_SYSTEM_DIR_RE.test(normWs)) ||
+    SENSITIVE_PATH_SEGMENTS_RE.test(normWs)
+  ) {
+    throw new JailProfileError(
+      "E_INVALID_WORKSPACE",
+      `Unsafe partition workspaceDir "${workspaceDir}"`,
+    );
+  }
+  if (workspacesRoot !== undefined) {
+    const plat: JailPlatform = winAbs ? "win32" : "darwin";
+    assertSafeWorkspace(workspacesRoot, workspaceDir, plat, defaultFsOps());
   }
   const relCheck = relative("/", workspaceDir);
   if (relCheck.split("/").includes("..")) {
