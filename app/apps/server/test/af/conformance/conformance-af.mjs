@@ -202,6 +202,7 @@ function computeRepoBoard(repoPath, stateRoot, projectId) {
         state: r.run ? "started" : "queued",
         cleanup: { pending: [], recovery: [] },
         start_args: r.start_args ?? [],
+        exec_args: Array.isArray(r.exec_args) ? r.exec_args : [],
       });
     } else if (r.type === "start.cancelled") {
       const req = requests.get(r.request_id);
@@ -242,7 +243,17 @@ function computeRepoBoard(repoPath, stateRoot, projectId) {
     }
 
     for (const rec of recs.slice(1)) {
-      if (rec.type === "approval.recorded") {
+      if (rec.type === "approval.requested") {
+        cardState = "NEEDS_YOU";
+        waitingOn = "human";
+        actions = [
+          {
+            op: "approve",
+            label: "Approve",
+            argv: ["continue", "--worktree", genesis.worktree, "--approve", "0".repeat(64)],
+          },
+        ];
+      } else if (rec.type === "approval.recorded") {
         cardState = "IDLE";
         waitingOn = "none";
         actions = [];
@@ -280,7 +291,7 @@ function computeRepoBoard(repoPath, stateRoot, projectId) {
       intent_pending: false,
       origin: genesis.origin ?? null,
       request_id: genesis.request_id ?? null,
-      attempt: { task: "work", n: attemptN },
+      attempt: { task: "t1", n: attemptN },
       waiting_on: waitingOn,
       scope: { frozen: desired === "paused" || desired === "held", leaves: [] },
       cleanup: { pending: [], recovery: [] },
@@ -288,6 +299,7 @@ function computeRepoBoard(repoPath, stateRoot, projectId) {
       card_state: cardState,
       host: effectiveHost,
       worktree: genesis.worktree,
+      exec_args: Array.isArray(genesis.exec_args) ? genesis.exec_args : [],
       actions,
       waiting: {
         kind: waitingOn === "human" ? "human" : "none",
@@ -438,7 +450,6 @@ function parseArgs(rawArgs) {
           "pause",
           "cancel",
           "clear",
-          "approve",
           "complete",
           "end-workers",
           "allow-dirty",
@@ -447,7 +458,7 @@ function parseArgs(rawArgs) {
         ].includes(name)
       ) {
         flags[name] = true;
-      } else if (next !== undefined && !next.startsWith("--")) {
+      } else if (next !== undefined && (!next.startsWith("--") || name === "exec-arg")) {
         if (flags[name] === undefined) flags[name] = next;
         else if (Array.isArray(flags[name])) flags[name].push(next);
         else flags[name] = [flags[name], next];
@@ -487,7 +498,7 @@ if (verb === "host" && raw[1] === "id") {
   const hostFile = join(stateRoot, "host-id");
   if (!existsSync(hostFile)) {
     mkdirSync(stateRoot, { recursive: true });
-    writeFileSync(hostFile, "det-host-1\n");
+    writeFileSync(hostFile, "01900000-0000-7000-8000-000000000001\n");
   }
   process.stdout.write(`${readFileSync(hostFile, "utf8").trim()}\n`);
   process.exit(0);
@@ -497,7 +508,9 @@ if (verb === "host" && raw[1] === "claim") {
   const { flags } = parseArgs(raw.slice(2));
   const repo = resolveTargetRepo(flags, stateRoot);
   const hostFile = join(stateRoot, "host-id");
-  const hostId = existsSync(hostFile) ? readFileSync(hostFile, "utf8").trim() : "det-host-1";
+  const hostId = existsSync(hostFile)
+    ? readFileSync(hostFile, "utf8").trim()
+    : "01900000-0000-7000-8000-000000000001";
   appendJsonl(repoControlPath(repo), {
     type: "host.claimed",
     origin: flags.origin,
@@ -644,6 +657,12 @@ if (verb === "start") {
   const provider = typeof flags.provider === "string" ? flags.provider : "claude";
   const composition = typeof flags.composition === "string" ? flags.composition : "core-stage1";
   const task = positional[0] || title;
+  const rawExecArgs = flags["exec-arg"];
+  const execArgs = Array.isArray(rawExecArgs)
+    ? rawExecArgs
+    : typeof rawExecArgs === "string"
+      ? [rawExecArgs]
+      : [];
 
   if (requestId && origin) {
     appendJsonl(repoControlPath(repo), {
@@ -654,6 +673,7 @@ if (verb === "start") {
       title,
       provider,
       host,
+      exec_args: execArgs,
       ...actorForCurrentCall(),
     });
   }
@@ -669,6 +689,7 @@ if (verb === "start") {
     composition,
     task,
     worktree,
+    exec_args: execArgs,
     ...actorForCurrentCall(),
   });
 
@@ -774,28 +795,105 @@ if (verb === "hold") {
 if (verb === "continue") {
   const { flags } = parseArgs(raw.slice(1));
   const repo = resolveTargetRepo(flags, stateRoot);
-  if (typeof flags.run !== "string") fail("--run required", 2);
+  let targetRun = typeof flags.run === "string" ? flags.run : null;
+  if (!targetRun && typeof flags.worktree === "string") {
+    const board = computeRepoBoard(repo, stateRoot, projectIdForPath(repo));
+    targetRun = board.runs.find((r) => r.worktree === flags.worktree)?.run ?? null;
+  }
+  if (!targetRun) fail("--run or --worktree required", 2);
   if (flags.approve) {
-    appendJsonl(runLedgerPath(repo, flags.run), {
+    appendJsonl(runLedgerPath(repo, targetRun), {
       type: "approval.recorded",
-      run: flags.run,
+      run: targetRun,
       ...actorForCurrentCall(),
     });
-    process.stdout.write(`${JSON.stringify({ approved: flags.run })}\n`);
+    process.stdout.write(`${JSON.stringify({ approved: targetRun })}\n`);
     process.exit(0);
   }
-  appendJsonl(runLedgerPath(repo, flags.run), {
+  const readmePath = join(repo, "README.md");
+  const recs = readJsonl(runLedgerPath(repo, targetRun));
+  const alreadyApproved = recs.some((r) => r.type === "approval.recorded");
+  if (
+    !alreadyApproved &&
+    existsSync(readmePath) &&
+    readFileSync(readmePath, "utf8").includes("drift")
+  ) {
+    if (!recs.some((r) => r.type === "approval.requested")) {
+      appendJsonl(runLedgerPath(repo, targetRun), {
+        type: "approval.requested",
+        run: targetRun,
+        ...actorForCurrentCall(),
+      });
+    }
+    fail("approval required", 2);
+  }
+  appendJsonl(runLedgerPath(repo, targetRun), {
     type: "run.done",
-    run: flags.run,
+    run: targetRun,
     ...actorForCurrentCall(),
   });
-  process.stdout.write(`${JSON.stringify({ done: flags.run })}\n`);
+  process.stdout.write(`${JSON.stringify({ done: targetRun })}\n`);
   process.exit(0);
 }
 
 if (verb === "reconcile") {
   process.stdout.write('{"reconciled":true}\n');
   process.exit(0);
+}
+
+if (verb === "scope" && raw[1] === "init") {
+  process.stdout.write('{"grade":"A","root":"/sys/fs/cgroup/afdesk","schema":1}\n');
+  process.exit(0);
+}
+
+if (verb === "tools" && raw[1] === "resolve") {
+  const { flags } = parseArgs(raw.slice(2));
+  const lockPath = join(stateRoot, "tools.lock.json");
+  const existing = existsSync(lockPath)
+    ? JSON.parse(readFileSync(lockPath, "utf8"))
+    : { schema: 1 };
+  const providers = { ...(existing.providers ?? {}) };
+  for (const name of ["claude", "codex"]) {
+    if (typeof flags[name] === "string" && flags[name].length > 0) {
+      const target = realpathSync(flags[name]);
+      providers[name] = {
+        path: target,
+        sha256: createHash("sha256").update(readFileSync(target)).digest("hex"),
+      };
+    }
+  }
+  const updated = {
+    ...existing,
+    schema: 1,
+    providers,
+  };
+  mkdirSync(stateRoot, { recursive: true });
+  writeFileSync(lockPath, JSON.stringify(updated, null, 2));
+  process.stdout.write(`${JSON.stringify(updated)}\n`);
+  process.exit(0);
+}
+
+if (verb === "work") {
+  const { flags } = parseArgs(raw.slice(1));
+  const repo = resolveTargetRepo(flags, stateRoot);
+  if (typeof flags.run !== "string") fail("--run required", 2);
+  const recs = readJsonl(runLedgerPath(repo, flags.run));
+  if (recs.length === 0) fail("run not found", 2);
+  const genesis = recs[0];
+  const board = computeRepoBoard(repo, stateRoot, projectIdForPath(repo));
+  const row = board.runs.find((r) => r.run === flags.run);
+  if (row?.desired !== "live") fail("run_not_live", 2);
+  const lockPath = join(stateRoot, "tools.lock.json");
+  const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
+  const providerName = genesis.provider || "claude";
+  const providerExe = lock.providers?.[providerName]?.path || providerName;
+  const execArgs = Array.isArray(genesis.exec_args) ? genesis.exec_args : [];
+  const child = spawnSync(providerExe, execArgs, {
+    cwd: genesis.worktree,
+    stdio: "inherit",
+    env: process.env,
+  });
+  process.exit(child.status ?? 1);
 }
 
 if (verb === "scope" && raw[1] === "exec") {
