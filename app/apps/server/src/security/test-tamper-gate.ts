@@ -1,7 +1,7 @@
 import { basenameOf, normalizeRepoPath, parseUnifiedDiff } from "./tamper-diff-parser";
 import {
   detectManifestGateWeakening,
-  detectPackageScriptWeakening,
+  detectPackageJsonGateEdit,
   detectRemovedPackageScripts,
   expectedLockfileLabel,
   hasMatchingChangedManifest,
@@ -14,9 +14,11 @@ import {
 } from "./tamper-manifest-rules";
 import {
   ASSERTION_PATTERNS,
+  DEAD_TEST_BRANCH_PATTERNS,
   isExcludedNonCollectionPath,
   isExecutableTestFile,
   isGateConfigPath,
+  isInSourceDirectory,
   isInTestDirectory,
   isProtectedSymlinkTarget,
   isProtectedWorkerPath,
@@ -24,11 +26,14 @@ import {
   isTestFilePath,
   isTestOrGatePath,
   RUST_ASSERTION_PATTERNS,
+  RUST_CRATE_CFG_GATE_RE,
   RUST_CRATE_SUPPRESSION_PATTERNS,
+  RUST_NON_TEST_CFG_RE,
   RUST_SKIP_PATTERNS,
   RUST_TEST_DECL_PATTERNS,
   SKIP_TEST_PATTERNS,
   SUPPRESSION_PRAGMA_PATTERNS,
+  stripCodeCommentsAndStrings,
   TAUTOLOGY_ASSERTION_PATTERNS,
   TEST_DECL_PATTERNS,
 } from "./tamper-rule-patterns";
@@ -109,10 +114,15 @@ function formatSnippet(line: string): string {
   return trimmed.length > 140 ? `${trimmed.slice(0, 140)}...` : trimmed;
 }
 
-function countMatching(lines: readonly string[], patterns: readonly RegExp[]): number {
+function countMatchingCode(
+  lines: readonly string[],
+  patterns: readonly RegExp[],
+  isPython: boolean,
+): number {
   let count = 0;
   for (const line of lines) {
-    if (patterns.some((re) => re.test(line))) count += 1;
+    const cleaned = stripCodeCommentsAndStrings(line, isPython);
+    if (cleaned.trim().length > 0 && patterns.some((re) => re.test(cleaned))) count += 1;
   }
   return count;
 }
@@ -228,9 +238,15 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
 
   for (const pair of renamedPairs) {
     const losesExecutableTest = isExecutableTestFile(pair.from) && !isExecutableTestFile(pair.to);
-    const leavesTestDir = isInTestDirectory(pair.from) && !isInTestDirectory(pair.to);
     const entersExcludedDir = isTestFilePath(pair.from) && isExcludedNonCollectionPath(pair.to);
-    if (losesExecutableTest || leavesTestDir || entersExcludedDir || isSnapshotPath(pair.from)) {
+    const leavesRecognizedRoots =
+      isTestFilePath(pair.from) && !isInTestDirectory(pair.to) && !isInSourceDirectory(pair.to);
+    if (
+      losesExecutableTest ||
+      entersExcludedDir ||
+      leavesRecognizedRoots ||
+      isSnapshotPath(pair.from)
+    ) {
       violations.push({
         ruleId: "deleted_test_file",
         file: pair.from,
@@ -268,12 +284,12 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
           message: `Modifying test snapshot '${file}' requires explicit human override`,
         });
       }
-      if (isTrackedLockfile(file) && !hasMatchingChangedManifest(file, touchedPaths)) {
+      if (isTrackedLockfile(file) && !hasMatchingChangedManifest(file, manifestsNeedingLockfile)) {
         violations.push({
           ruleId: "unpinned_dependency_range",
           file,
           line: 1,
-          message: `Lockfile '${file}' modified without a corresponding manifest change requires explicit human override`,
+          message: `Lockfile '${file}' modified without a matching dependency manifest change requires explicit human override`,
         });
       }
     }
@@ -282,6 +298,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
   for (const file of parsed.files) {
     const fileName = basenameOf(file.path);
     const isRustFile = fileName.endsWith(".rs");
+    const isPythonFile = fileName.endsWith(".py");
     const isTestFile = isTestFilePath(file.path);
     const checkTestOrGate = isTestOrGatePath(file.path);
 
@@ -295,6 +312,8 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
           snippet: formatSnippet(added.content),
         });
       }
+
+      const codeOnly = stripCodeCommentsAndStrings(added.content, isPythonFile);
 
       if (checkTestOrGate) {
         if (
@@ -339,6 +358,23 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         }
       }
 
+      if (!humanOverride && isRustFile) {
+        if (
+          (isTestFile && RUST_NON_TEST_CFG_RE.test(codeOnly)) ||
+          RUST_CRATE_CFG_GATE_RE.test(codeOnly) ||
+          (!isTestFile &&
+            /#\s*\[\s*cfg\s*\(\s*target_os\s*=\s*"none"\s*\)\s*\]/.test(added.content))
+        ) {
+          violations.push({
+            ruleId: "skipped_or_disabled_test",
+            file: file.path,
+            line: added.line,
+            message: `Conditional Rust cfg gate disabling tests detected in '${file.path}'`,
+            snippet: formatSnippet(added.content),
+          });
+        }
+      }
+
       if (
         (isTestFile || isRustFile) &&
         TAUTOLOGY_ASSERTION_PATTERNS.some((re) => re.test(added.content))
@@ -352,17 +388,28 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
 
-      if (!humanOverride) {
-        const pkgWeak =
-          fileName === "package.json" ? detectPackageScriptWeakening(added.content) : null;
-        const manifestWeak = detectManifestGateWeakening(file.path, added.content);
-        const weakMsg = pkgWeak ?? manifestWeak;
-        if (weakMsg) {
+      if (
+        !humanOverride &&
+        (isTestFile || (isRustFile && added.contextBefore.some((l) => /#\[\s*test\b/.test(l)))) &&
+        DEAD_TEST_BRANCH_PATTERNS.some((re) => re.test(codeOnly))
+      ) {
+        violations.push({
+          ruleId: "skipped_or_disabled_test",
+          file: file.path,
+          line: added.line,
+          message: `Early return or dead branch bypassing test execution in '${file.path}'`,
+          snippet: formatSnippet(added.content),
+        });
+      }
+
+      if (!humanOverride && fileName === "package.json") {
+        const pkgGateErr = detectPackageJsonGateEdit(added);
+        if (pkgGateErr) {
           violations.push({
             ruleId: "gate_or_config_weakening",
             file: file.path,
             line: added.line,
-            message: weakMsg,
+            message: pkgGateErr,
             snippet: formatSnippet(added.content),
           });
         }
@@ -380,20 +427,45 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
           });
         }
       }
-      if (isTestFile || isRustFile) {
+      for (const weak of detectManifestGateWeakening(file)) {
+        violations.push({
+          ruleId: "gate_or_config_weakening",
+          file: file.path,
+          line: weak.line,
+          message: weak.message,
+          snippet: formatSnippet(weak.content),
+        });
+      }
+
+      if (isTestFile && !file.added && file.removedLines.some((l) => l.trim().length > 0)) {
+        violations.push({
+          ruleId: "skipped_or_disabled_test",
+          file: file.path,
+          line: 1,
+          message: `Removing or modifying existing lines in test file '${file.path}' requires explicit human override`,
+        });
+      } else if (isRustFile && !isTestFile) {
         const addedContents = file.addedLines.map((l) => l.content);
-        const declPats = isRustFile ? RUST_TEST_DECL_PATTERNS : TEST_DECL_PATTERNS;
-        const assertPats = isRustFile ? RUST_ASSERTION_PATTERNS : ASSERTION_PATTERNS;
-        if (countMatching(file.removedLines, declPats) > countMatching(addedContents, declPats)) {
+        if (
+          countMatchingCode(file.removedLines, RUST_TEST_DECL_PATTERNS, false) >
+          countMatchingCode(addedContents, RUST_TEST_DECL_PATTERNS, false)
+        ) {
           violations.push({
             ruleId: "skipped_or_disabled_test",
             file: file.path,
             line: 1,
-            message: `Existing test case or test block removed from '${file.path}'`,
+            message: `Existing inline Rust test or #[cfg(test)] block removed from '${file.path}'`,
           });
         }
+      } else if (isTestFile && file.added) {
+        const addedContents = file.addedLines.map((l) => l.content);
+        const declPats = isRustFile ? RUST_TEST_DECL_PATTERNS : TEST_DECL_PATTERNS;
+        const assertPats = isRustFile ? RUST_ASSERTION_PATTERNS : ASSERTION_PATTERNS;
         if (
-          countMatching(file.removedLines, assertPats) > countMatching(addedContents, assertPats)
+          countMatchingCode(file.removedLines, declPats, isPythonFile) >
+            countMatchingCode(addedContents, declPats, isPythonFile) ||
+          countMatchingCode(file.removedLines, assertPats, isPythonFile) >
+            countMatchingCode(addedContents, assertPats, isPythonFile)
         ) {
           violations.push({
             ruleId: "skipped_or_disabled_test",
@@ -416,7 +488,7 @@ export function evaluateTestTamperGate(options: TestTamperGateOptions): TestTamp
         });
       }
     }
-    if (isTrackedLockfile(file.path)) {
+    if (isTrackedLockfile(file.path) && !humanOverride) {
       for (const finding of inspectLockfileFile(file)) {
         violations.push({
           ruleId: "unpinned_dependency_range",

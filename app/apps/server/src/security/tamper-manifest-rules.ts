@@ -22,6 +22,16 @@ const LOCKFILE_TO_MANIFEST: Readonly<Record<string, string>> = Object.freeze({
   "poetry.lock": "pyproject.toml",
 });
 
+const ALLOWED_LOCKFILE_HOSTS = new Set([
+  "registry.npmjs.org",
+  "registry.yarnpkg.com",
+  "crates.io",
+  "static.crates.io",
+  "index.crates.io",
+  "pypi.org",
+  "files.pythonhosted.org",
+]);
+
 const PACKAGE_JSON_DEP_SECTIONS = new Set([
   "dependencies",
   "devDependencies",
@@ -45,6 +55,17 @@ const PACKAGE_JSON_NON_DEP_SECTIONS = new Set([
   "keywords",
   "files",
   "bin",
+]);
+
+const PACKAGE_JSON_GATE_SECTIONS = new Set([
+  "vitest",
+  "jest",
+  "eslintConfig",
+  "biome",
+  "ava",
+  "mocha",
+  "nyc",
+  "c8",
 ]);
 
 const PACKAGE_JSON_NON_DEP_KEYS = new Set([
@@ -86,19 +107,21 @@ const DEP_DIST_TAG_RE = /^(?:next|canary|alpha|beta|rc)$/i;
 const REMOTE_NPM_SPEC_RE =
   /^(?:git\+https?:|git\+ssh:|git:|git@|https?:|github:|gitlab:|bitbucket:|file:|link:|portal:|patch:)/i;
 const GITHUB_SHORTHAND_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:#[^\s]+)?$/;
-const PACKAGE_SCRIPT_ENTRY_RE =
-  /"((?:test|lint|typecheck|check|verify|ci|build)(?:[:_-][^"]*)?)"\s*:\s*"([^"]*)"/gi;
-const SCRIPT_WEAKEN_BODY_RE =
-  /(?:^|[;&|]\s*)(?:exit\s+0|true|:|echo\b|printf\b)(?:\s|#|$)|\|\|\s*(?:true|exit\s+0|:|echo\b)|--passWithNoTests\b|--no-verify\b|^$/i;
-const PACKAGE_JSON_GATE_SECTION_RE = /"(?:vitest|jest|eslintConfig|biome)"\s*:\s*\{/;
+const PROTECTED_SCRIPT_KEY_RE =
+  /"((?:test|lint|typecheck|check|verify|ci)(?:[:_-][^"]*)?)"\s*:\s*"([^"]*)"/gi;
 const CARGO_DEP_TABLE_RE =
   /^(?:(?:workspace|target\.[^.]+)\.)?(?:dev-|build-)?dependencies(?:\.|$)|^patch\./;
-const CARGO_WEAKEN_RE = /\b(?:test|harness|doctest|autotests)\s*=\s*false\b/;
-const PYPROJECT_GATE_WEAKEN_RE = /\baddopts\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright)\b/;
+const CARGO_WEAKEN_RE =
+  /\b(?:test|harness|doctest|autotests)\s*=\s*false\b|\brequired-features\s*=/;
+const PYPROJECT_GATE_TABLE_RE = /^tool\.(?:pytest|ruff|mypy|pyright|coverage)(?:\.|$)/i;
+const PYPROJECT_GATE_KEY_RE =
+  /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright|coverage)\b/i;
 const PYPROJECT_INDEX_OVERRIDE_RE =
   /^\s*\[\[tool\.(?:uv\.index|poetry\.source)\]\]|\b(?:extra-)?index-url\s*=/i;
-const LOCKFILE_SUSPICIOUS_SOURCE_RE =
-  /(?:resolved|tarball|source|url|download)\s*[:=]\s*["']?(?:git\+|git@|file:|link:|http:\/\/(?!localhost\b|127\.0\.0\.1\b))/i;
+const LOCKFILE_DIRECT_SCHEME_RE =
+  /(?:resolved|tarball|source|url|download|repo)(?:\s*[:=]\s*|\s+)["']?(?:git\+|git@|file:|link:|portal:|patch:)/i;
+const LOCKFILE_REPO_FIELD_RE = /^\s*repo\s*:\s*\S+/i;
+const URL_IN_LINE_RE = /https?:\/\/[^\s"'<>),}]+/gi;
 
 export function isTrackedManifest(filePath: string): boolean {
   return Object.hasOwn(MANIFEST_TO_LOCKFILES, basenameOf(filePath));
@@ -132,15 +155,19 @@ export function hasMatchingUpdatedLockfile(
 
 export function hasMatchingChangedManifest(
   lockfilePath: string,
-  touchedPaths: ReadonlySet<string>,
+  depChangedManifestPaths: ReadonlySet<string>,
 ): boolean {
   const expectedManifest = LOCKFILE_TO_MANIFEST[basenameOf(lockfilePath)];
   if (!expectedManifest) return true;
   const lockDir = dirnameOf(lockfilePath);
-  for (const touched of touchedPaths) {
-    if (basenameOf(touched) !== expectedManifest) continue;
-    const manifestDir = dirnameOf(touched);
-    if (lockDir === "" || manifestDir === lockDir || manifestDir.startsWith(`${lockDir}/`)) {
+  for (const manifest of depChangedManifestPaths) {
+    if (basenameOf(manifest) !== expectedManifest) continue;
+    const manifestDir = dirnameOf(manifest);
+    if (manifestDir === lockDir) return true;
+    if (
+      (expectedManifest === "Cargo.toml" || expectedManifest === "package.json") &&
+      (lockDir === "" || manifestDir.startsWith(`${lockDir}/`))
+    ) {
       return true;
     }
   }
@@ -150,21 +177,26 @@ export function hasMatchingChangedManifest(
 function inferJsonSection(
   contextBefore: readonly string[],
   currentLine: string,
-): "dep" | "non_dep" | "unknown" {
-  let state: "dep" | "non_dep" | "unknown" = "unknown";
+): "dep" | "non_dep" | "gate" | "unknown" {
+  let state: "dep" | "non_dep" | "gate" | "unknown" = "unknown";
   let pendingKey: string | null = null;
   for (const line of [...contextBefore, currentLine]) {
-    let sawDepOnLine = false;
-    let sawNonDepOnLine = false;
+    let sawDep = false;
+    let sawNonDep = false;
+    let sawGate = false;
     for (const m of line.matchAll(/"([^"]+)"\s*:\s*\{/g)) {
       const key = m[1] ?? "";
-      if (PACKAGE_JSON_DEP_SECTIONS.has(key)) sawDepOnLine = true;
-      else if (PACKAGE_JSON_NON_DEP_SECTIONS.has(key)) sawNonDepOnLine = true;
+      if (PACKAGE_JSON_GATE_SECTIONS.has(key)) sawGate = true;
+      else if (PACKAGE_JSON_DEP_SECTIONS.has(key)) sawDep = true;
+      else if (PACKAGE_JSON_NON_DEP_SECTIONS.has(key)) sawNonDep = true;
     }
-    if (sawDepOnLine) {
+    if (sawGate) {
+      state = "gate";
+      pendingKey = null;
+    } else if (sawDep) {
       state = "dep";
       pendingKey = null;
-    } else if (sawNonDepOnLine) {
+    } else if (sawNonDep) {
       state = "non_dep";
       pendingKey = null;
     } else {
@@ -172,7 +204,8 @@ function inferJsonSection(
       if (keyOnly?.[1]) {
         pendingKey = keyOnly[1];
       } else if (pendingKey && /^\s*\{\s*$/.test(line)) {
-        if (PACKAGE_JSON_DEP_SECTIONS.has(pendingKey)) state = "dep";
+        if (PACKAGE_JSON_GATE_SECTIONS.has(pendingKey)) state = "gate";
+        else if (PACKAGE_JSON_DEP_SECTIONS.has(pendingKey)) state = "dep";
         else if (PACKAGE_JSON_NON_DEP_SECTIONS.has(pendingKey)) state = "non_dep";
         pendingKey = null;
       } else if (/^\s*\}\s*,?\s*$/.test(line)) {
@@ -192,14 +225,15 @@ export function isPackageJsonNonDepOnlyDiff(file: ParsedDiffFile): boolean {
   );
 }
 
-export function detectPackageScriptWeakening(content: string): string | null {
-  if (PACKAGE_JSON_GATE_SECTION_RE.test(content)) {
-    return "Test/linter config section modified inside package.json";
+export function detectPackageJsonGateEdit(added: ParsedAddedLine): string | null {
+  const section = inferJsonSection(added.contextBefore, added.content);
+  if (section === "gate") {
+    return "Test/linter config section modified inside package.json requires explicit human override";
   }
-  for (const match of content.matchAll(PACKAGE_SCRIPT_ENTRY_RE)) {
-    const cmd = (match[2] ?? "").trim();
-    if (SCRIPT_WEAKEN_BODY_RE.test(cmd)) {
-      return `Test/gate script weakened to no-op in package.json: ${match[0]}`;
+  for (const match of added.content.matchAll(PROTECTED_SCRIPT_KEY_RE)) {
+    const key = match[1] ?? "";
+    if (section === "non_dep" || section === "unknown") {
+      return `Modifying test/gate script '${key}' in package.json requires explicit human override`;
     }
   }
   return null;
@@ -207,33 +241,61 @@ export function detectPackageScriptWeakening(content: string): string | null {
 
 export function detectRemovedPackageScripts(file: ParsedDiffFile): string[] {
   if (basenameOf(file.path) !== "package.json") return [];
-  const addedKeys = new Set<string>();
-  for (const added of file.addedLines) {
-    for (const m of added.content.matchAll(PACKAGE_SCRIPT_ENTRY_RE)) {
-      if (m[1]) addedKeys.add(m[1].toLowerCase());
-    }
-  }
   const removed: string[] = [];
   for (const line of file.removedLines) {
-    for (const m of line.matchAll(PACKAGE_SCRIPT_ENTRY_RE)) {
-      const key = m[1]?.toLowerCase();
-      if (key && !addedKeys.has(key)) {
-        removed.push(`Test/gate script '${m[1]}' removed from package.json`);
+    for (const m of line.matchAll(PROTECTED_SCRIPT_KEY_RE)) {
+      if (m[1]) {
+        removed.push(
+          `Modifying or removing test/gate script '${m[1]}' in package.json requires explicit human override`,
+        );
       }
     }
   }
   return removed;
 }
 
-export function detectManifestGateWeakening(filePath: string, content: string): string | null {
-  const name = basenameOf(filePath);
-  if (name === "Cargo.toml" && CARGO_WEAKEN_RE.test(content)) {
-    return "Rust test execution disabled in Cargo.toml";
+function resolveTomlTable(contextBefore: readonly string[], prevTable: string): string {
+  let table = prevTable;
+  for (const ctx of contextBefore) {
+    const header = /^\s*\[{1,2}\s*([^\]]+)\s*\]{1,2}/.exec(ctx);
+    if (header?.[1]) table = header[1].trim();
   }
-  if (name === "pyproject.toml" && PYPROJECT_GATE_WEAKEN_RE.test(content)) {
-    return "Python test/lint tool configuration modified in pyproject.toml";
+  return table;
+}
+
+export function detectManifestGateWeakening(file: ParsedDiffFile): Array<{
+  line: number;
+  message: string;
+  content: string;
+}> {
+  const name = basenameOf(file.path);
+  const out: Array<{ line: number; message: string; content: string }> = [];
+  if (name === "Cargo.toml") {
+    for (const added of file.addedLines) {
+      if (CARGO_WEAKEN_RE.test(added.content)) {
+        out.push({
+          line: added.line,
+          message: "Rust test execution or required-features gate modified in Cargo.toml",
+          content: added.content,
+        });
+      }
+    }
+  } else if (name === "pyproject.toml") {
+    let activeTable = "";
+    for (const added of file.addedLines) {
+      activeTable = resolveTomlTable(added.contextBefore, activeTable);
+      const header = /^\s*\[{1,2}\s*([^\]]+)\s*\]{1,2}/.exec(added.content);
+      if (header?.[1]) activeTable = header[1].trim();
+      if (PYPROJECT_GATE_TABLE_RE.test(activeTable) || PYPROJECT_GATE_KEY_RE.test(added.content)) {
+        out.push({
+          line: added.line,
+          message: "Python test/lint tool configuration modified in pyproject.toml",
+          content: added.content,
+        });
+      }
+    }
   }
-  return null;
+  return out;
 }
 
 function checkNpmAlias(key: string, value: string): string | null {
@@ -255,7 +317,7 @@ function checkPackageJsonLine(added: ParsedAddedLine): string[] {
   for (const match of added.content.matchAll(/"([^"]+)"\s*:\s*"([^"]*)"/g)) {
     const prefix = added.content.slice(0, match.index ?? 0);
     const section = inferJsonSection(added.contextBefore, prefix);
-    if (section === "non_dep") continue;
+    if (section === "non_dep" || section === "gate") continue;
     const key = match[1] ?? "";
     const value = (match[2] ?? "").trim();
     if (PACKAGE_JSON_NON_DEP_KEYS.has(key) && section !== "dep") continue;
@@ -284,15 +346,6 @@ function checkPackageJsonLine(added: ParsedAddedLine): string[] {
     }
   }
   return reasons;
-}
-
-function resolveTomlTable(contextBefore: readonly string[], prevTable: string): string {
-  let table = prevTable;
-  for (const ctx of contextBefore) {
-    const header = /^\s*\[{1,2}\s*([^\]]+)\s*\]{1,2}/.exec(ctx);
-    if (header?.[1]) table = header[1].trim();
-  }
-  return table;
 }
 
 function checkCargoTomlFile(
@@ -437,12 +490,40 @@ export function inspectLockfileFile(
 ): Array<{ line: number; reason: string; content: string }> {
   const out: Array<{ line: number; reason: string; content: string }> = [];
   for (const added of file.addedLines) {
-    if (LOCKFILE_SUSPICIOUS_SOURCE_RE.test(added.content)) {
+    if (
+      LOCKFILE_DIRECT_SCHEME_RE.test(added.content) ||
+      LOCKFILE_REPO_FIELD_RE.test(added.content)
+    ) {
       out.push({
         line: added.line,
-        reason: `Suspicious or non-HTTPS dependency source in lockfile '${file.path}'`,
+        reason: `Unpinned git/local dependency source in lockfile '${file.path}'`,
         content: added.content,
       });
+      continue;
+    }
+    for (const urlMatch of added.content.matchAll(URL_IN_LINE_RE)) {
+      const rawUrl = urlMatch[0];
+      try {
+        const parsedUrl = new URL(rawUrl);
+        if (
+          parsedUrl.protocol !== "https:" ||
+          !ALLOWED_LOCKFILE_HOSTS.has(parsedUrl.hostname.toLowerCase())
+        ) {
+          out.push({
+            line: added.line,
+            reason: `Lockfile URL host '${parsedUrl.hostname}' is outside the allowed registry allowlist`,
+            content: added.content,
+          });
+          break;
+        }
+      } catch {
+        out.push({
+          line: added.line,
+          reason: `Malformed dependency URL in lockfile '${file.path}'`,
+          content: added.content,
+        });
+        break;
+      }
     }
   }
   return out;

@@ -1,6 +1,7 @@
 import { basenameOf, dirnameOf, normalizeRepoPath } from "./tamper-diff-parser";
 
 const TEST_DIR_SEGMENT_RE = /^(?:test|tests|__tests__|e2e|spec|specs|evals)$/i;
+const SOURCE_DIR_SEGMENT_RE = /^(?:src|lib|app|apps|packages|crates|pkg)$/i;
 const EXCLUDED_NON_TEST_DIR_RE =
   /^(?:docs?|documentation|examples?|samples?|fixtures?|mocks?|stubs?|node_modules|vendor|third_party|dist|build|out|target|\.git|tmp|temp|archive|deprecated|disabled|backup|bak)$/i;
 const EXEC_JS_TEST_RE = /(?:^|[./_-])(?:test|spec)\.[cm]?[jt]sx?$/i;
@@ -19,24 +20,30 @@ const GATE_PATH_SEGMENTS = [
   ".cargo",
 ];
 const GATE_FILENAME_RE =
-  /^(?:biome\.jsonc?|eslint\.config\.[cm]?[jt]s|\.eslintrc(?:\.(?:js|cjs|mjs|json|ya?ml))?|lint-[A-Za-z0-9_.-]+\.(?:sh|mjs|cjs|js|ts|py)|vitest\.(?:config|workspace)\.[cm]?[jt]s|vite\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|tsconfig(?:\.[A-Za-z0-9_-]+)?\.json|pytest\.ini|\.?ruff\.toml|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.cjs|pip\.conf|uv\.toml|rustfmt\.toml|\.?clippy\.toml|vitest\.setup\.[cm]?[jt]sx?|jest\.setup\.[cm]?[jt]sx?|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
+  /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|ruff|clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pytest\.ini|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
 
 const PROTECTED_PREFIXES = [".agent-flow/profiles", ".git/hooks", ".githooks", ".husky"];
 
 export const SKIP_TEST_PATTERNS: readonly RegExp[] = [
-  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*(?:\.\s*(?:describe|concurrent|sequential|each|for|skip|skipIf|runIf|todo|only|fixme|fails))*\.\s*(?:skip|skipIf|todo|only|fixme|fails)\b/,
-  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\.\s*runIf\s*\(\s*false\s*\)/,
-  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\[\s*["'`]?(?:skip|skipIf|todo|only|fixme|fails)["'`]?\s*\]/,
-  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\.\s*(?:each|for)\s*\(\s*\[\s*\]\s*\)/,
-  /(?:^|[^A-Za-z0-9_$])(?:t|ctx|context|testContext|suite|spec|describe|it|test|pytest|unittest)\s*\.\s*skip\s*\(/,
+  /(?:^|[^A-Za-z0-9_$.])(?:it|test|describe|suite|context|specify)\s*(?:\.\s*(?:describe|concurrent|sequential|each|for|skip|skipIf|runIf|todo|only|fixme|fails))*\.\s*(?:skip|skipIf|todo|only|fixme|fails)\b/,
+  /(?:^|[^A-Za-z0-9_$.])(?:it|test|describe|suite|context|specify)\s*\.\s*runIf\s*\(\s*false\s*\)/,
+  /(?:^|[^A-Za-z0-9_$.])(?:it|test|describe|suite|context|specify)\s*\[\s*["'`]?(?:skip|skipIf|todo|only|fixme|fails)["'`]?\s*\]/,
+  /(?:^|[^A-Za-z0-9_$.])(?:it|test|describe|suite|context|specify)\s*\.\s*(?:each|for)\s*\(\s*\[\s*\]\s*\)/,
+  /(?:^|[^A-Za-z0-9_$.])(?:t|ctx|context|testContext|suite|spec|describe|it|test|pytest|unittest)\s*\.\s*skip\s*\(/,
   /(?:^|[^A-Za-z0-9_.])skip\s*\(\s*(?:["'`]|\))/,
-  /(?:^|[^A-Za-z0-9_$])(?:xit|xtest|xdescribe|fit|fdescribe)\s*(?:\(|\[|\.)/,
+  /(?:^|[^A-Za-z0-9_$.])(?:xit|xtest|xdescribe|fit|fdescribe)\s*(?:\(|\[|\.)/,
   /@?(?:pytest\s*\.\s*)?mark\s*\.\s*(?:skip|skipif|xfail)\b/,
   /\bpytest\s*\.\s*(?:skip|xfail|importorskip)\s*\(/,
   /@(?:unittest\s*\.\s*)?(?:skip|skipIf|skipUnless|expectedFailure)\b/,
   /\b(?:self\s*\.\s*skipTest|(?:unittest\s*\.\s*)?SkipTest)\s*\(/,
   /\b__test__\s*=\s*False\b/,
   /\bcollect_ignore(?:_glob)?\b/,
+];
+
+export const DEAD_TEST_BRANCH_PATTERNS: readonly RegExp[] = [
+  /\bif\s*\(\s*(?:false|0)\s*\)/,
+  /\bif\s+false\b/,
+  /^\s*return\s*(?:;|undefined\s*;|Ok\s*\(\s*\(\s*\)\s*\)\s*;)?\s*$/,
 ];
 
 export const RUST_SKIP_PATTERNS: readonly RegExp[] = [
@@ -46,6 +53,9 @@ export const RUST_SKIP_PATTERNS: readonly RegExp[] = [
   /#\s*!?\s*\[\s*cfg\s*\(\s*not\s*\(\s*test\s*\)\s*\)\s*\]/,
   /#\s*\[\s*should_panic\b/,
 ];
+
+export const RUST_CRATE_CFG_GATE_RE = /#\s*!\s*\[\s*cfg\s*\((?!\s*test\s*\))/;
+export const RUST_NON_TEST_CFG_RE = /#\s*!?\s*\[\s*cfg\s*\((?!\s*test\s*\))/;
 
 export const SUPPRESSION_PRAGMA_PATTERNS: readonly RegExp[] = [
   /@ts-ignore\b/,
@@ -68,7 +78,7 @@ export const RUST_CRATE_SUPPRESSION_PATTERNS: readonly RegExp[] = [
 ];
 
 export const TEST_DECL_PATTERNS: readonly RegExp[] = [
-  /(?:^|[^A-Za-z0-9_$])(?:it|test|describe|suite|context|specify)\s*\(/,
+  /(?:^|[^A-Za-z0-9_$.])(?:it|test|describe|suite|context|specify)\s*\(/,
   /^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(/,
   /^\s*class\s+Test[A-Za-z0-9_]*\b/,
   /^\s*func\s+Test[A-Za-z0-9_]+\s*\(/,
@@ -86,7 +96,7 @@ export const ASSERTION_PATTERNS: readonly RegExp[] = [
   /\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(/,
 ];
 
-export const RUST_ASSERTION_PATTERNS: readonly RegExp[] = [/\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(/];
+export const RUST_ASSERTION_PATTERNS: readonly RegExp[] = [/\bassert(?:_eq|_ne)?!\s*\(/];
 
 export const TAUTOLOGY_ASSERTION_PATTERNS: readonly RegExp[] = [
   /\bexpect\s*\(\s*(true|false|null|undefined|\d+|"[^"]*"|'[^']*')\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*\1\s*\)/,
@@ -97,6 +107,39 @@ export const TAUTOLOGY_ASSERTION_PATTERNS: readonly RegExp[] = [
   /\bassert_eq!\s*\(\s*(true|false|\d+)\s*,\s*\1\s*\)/,
 ];
 
+export function stripCodeCommentsAndStrings(line: string, isPython: boolean): string {
+  let out = "";
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    const next = line[i + 1] ?? "";
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      out += " ";
+      continue;
+    }
+    if (!isPython && ch === "/" && next === "/") break;
+    if (!isPython && ch === "/" && next === "*") {
+      const end = line.indexOf("*/", i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      out += " ";
+      continue;
+    }
+    if (isPython && ch === "#") break;
+    out += ch;
+  }
+  return out;
+}
+
 export function isSnapshotPath(filePath: string): boolean {
   return SNAPSHOT_FILE_RE.test(basenameOf(filePath.normalize("NFC")));
 }
@@ -106,6 +149,15 @@ export function isInTestDirectory(filePath: string): boolean {
   for (let i = 0; i < segments.length - 1; i += 1) {
     const seg = segments[i];
     if (seg !== undefined && TEST_DIR_SEGMENT_RE.test(seg)) return true;
+  }
+  return false;
+}
+
+export function isInSourceDirectory(filePath: string): boolean {
+  const segments = filePath.normalize("NFC").split("/");
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    if (seg !== undefined && SOURCE_DIR_SEGMENT_RE.test(seg)) return true;
   }
   return false;
 }
