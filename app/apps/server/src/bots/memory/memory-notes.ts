@@ -49,13 +49,14 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-const MEMORY_GUARD_PROBE_SYMBOL = Symbol("memoryGuardProbe");
+function noteStorageKey(botId: string, noteId: string): string {
+  return JSON.stringify([botId, noteId]);
+}
+
+const MEMORY_GUARD_PROBES = new WeakMap<BotMemoryStore, MemoryStoreGuardProbeFlags>();
 
 export class BotMemoryStore {
   private readonly now: MemoryStoreClock;
-  private disableBotProposedActiveInvariant = false;
-  private disableApprovalHashBinding = false;
-
   private readonly notes = new Map<string, MutableMemoryNote>();
   private readonly proposalsPerRun = new Map<string, { readonly botId: string; count: number }>();
   private readonly seenTitleFamilies = new Set<string>();
@@ -67,11 +68,6 @@ export class BotMemoryStore {
     this.now = options.now ?? (() => Date.now());
   }
 
-  [MEMORY_GUARD_PROBE_SYMBOL](flags: MemoryStoreGuardProbeFlags): void {
-    this.disableBotProposedActiveInvariant = flags.disableBotProposedActiveInvariant === true;
-    this.disableApprovalHashBinding = flags.disableApprovalHashBinding === true;
-  }
-
   getBotToolSurface(): readonly BotMemoryToolDescriptor[] {
     return BOT_MEMORY_TOOL_SURFACE;
   }
@@ -80,7 +76,7 @@ export class BotMemoryStore {
     assertProvenance(provenance);
     assertStatus(status);
     if (
-      !this.disableBotProposedActiveInvariant &&
+      !this.isBotProposedActiveDisabled() &&
       provenance === "bot_proposed" &&
       status === "active"
     ) {
@@ -103,10 +99,8 @@ export class BotMemoryStore {
     const expiresAt = this.validateExpiresAt(input.expiresAt ?? null);
     const pinned = input.pinned === true;
 
-    const existing = this.notes.get(noteId);
-    if (existing !== undefined && existing.botId !== botId) {
-      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
-    }
+    const key = noteStorageKey(botId, noteId);
+    const existing = this.notes.get(key);
     if (
       existing !== undefined &&
       (existing.status === "pending" || existing.status === "quarantined")
@@ -166,7 +160,7 @@ export class BotMemoryStore {
         warnings,
         expiryNoticeEmitted: false,
       };
-      this.notes.set(noteId, record);
+      this.notes.set(key, record);
     }
 
     const skillPromotionSuggestion = this.evaluateSkillPromotion(botId, noteId, title, body);
@@ -221,9 +215,10 @@ export class BotMemoryStore {
       sourceRef = input.sourceRef;
     }
 
-    const noteId = input.noteId ? assertMemoryId(input.noteId, "noteId") : this.nextNoteId();
-    if (this.notes.has(noteId)) {
-      throw new MemoryNoteError("invalid_input", `Note ID already exists: ${noteId}`);
+    const noteId = input.noteId ? assertMemoryId(input.noteId, "noteId") : this.nextNoteId(botId);
+    const key = noteStorageKey(botId, noteId);
+    if (this.notes.has(key)) {
+      throw new MemoryNoteError("invalid_input", `Note ID already exists for bot: ${noteId}`);
     }
 
     const status: MemoryNoteStatus = input.sourceTaint === 1 ? "quarantined" : "pending";
@@ -251,7 +246,7 @@ export class BotMemoryStore {
       expiryNoticeEmitted: false,
     };
 
-    this.notes.set(noteId, record);
+    this.notes.set(key, record);
     this.proposalsPerRun.set(sourceRunId, { botId, count: existingCount + 1 });
     return { note: this.snapshotNote(record), warnings };
   }
@@ -260,14 +255,19 @@ export class BotMemoryStore {
     readonly note: MemoryNoteRecord;
     readonly warnings: readonly MemoryWarningBadge[];
   } {
-    assertMemoryId(input.turnContext.chainId, "turnContext.chainId");
+    const observed = input.turnAuthority.observeTurnTaint({
+      roomId: input.roomId,
+      botId: input.botId,
+      turnSeq: input.turnSeq,
+      turnTainted: input.turnTainted,
+    });
     return this.proposeNote({
       noteId: input.noteId,
-      botId: input.turnContext.botId,
+      botId: observed.botId,
       sourceRunId: input.sourceRunId,
       title: input.title,
       body: input.body,
-      sourceTaint: input.turnContext.taint,
+      sourceTaint: observed.taint,
       sourceRef: input.sourceRef,
     });
   }
@@ -287,10 +287,7 @@ export class BotMemoryStore {
         `Cannot approve note in status ${record.status}`,
       );
     }
-    if (
-      !this.disableApprovalHashBinding &&
-      !constantTimeHexEqual(expectedHash, record.bodySha256)
-    ) {
+    if (!this.isApprovalHashDisabled() && !constantTimeHexEqual(expectedHash, record.bodySha256)) {
       throw new MemoryNoteError("body_hash_mismatch", `Approval hash mismatch for note ${noteId}`);
     }
     if (this.countActiveNotes(botId) >= MEMORY_MAX_ACTIVE_PER_BOT) {
@@ -317,9 +314,6 @@ export class BotMemoryStore {
     record.bodySha256 = sha256Hex(nextBody);
     record.provenance = nextProvenance;
     record.status = "active";
-    if (edited) {
-      record.sourceTaint = 0;
-    }
     record.pinned = nextPinned;
     record.priority = nextPriority;
     record.expiresAt = edited ? null : now + MEMORY_VERIFIED_TTL_MS;
@@ -398,7 +392,7 @@ export class BotMemoryStore {
     const botId = assertMemoryId(input.botId, "botId");
     const noteId = assertMemoryId(input.noteId, "noteId");
     this.requireBotNote(botId, noteId);
-    this.notes.delete(noteId);
+    this.notes.delete(noteStorageKey(botId, noteId));
   }
 
   restoreNoteSnapshot(record: MemoryNoteRecord): MemoryNoteRecord {
@@ -455,10 +449,8 @@ export class BotMemoryStore {
         "Snapshot timestamps must be non-negative integers",
       );
     }
-    const existing = this.notes.get(noteId);
-    if (existing !== undefined && existing.botId !== botId) {
-      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
-    }
+    const key = noteStorageKey(botId, noteId);
+    const existing = this.notes.get(key);
     this.assertNoteInvariant(provenance, status);
     const willAddActive =
       status === "active" && (existing === undefined || existing.status !== "active");
@@ -487,7 +479,7 @@ export class BotMemoryStore {
       warnings: scanImperativeWarnings(title, body),
       expiryNoticeEmitted: record.expiryNoticeEmitted === true,
     };
-    this.notes.set(noteId, mutable);
+    this.notes.set(key, mutable);
     return this.snapshotNote(mutable);
   }
 
@@ -502,13 +494,14 @@ export class BotMemoryStore {
       this.notes.values(),
       botId,
       at ?? this.now(),
-      this.disableBotProposedActiveInvariant,
+      this.isBotProposedActiveDisabled(),
     );
   }
 
-  getNote(noteId: string): MemoryNoteRecord | null {
-    assertMemoryId(noteId, "noteId");
-    const record = this.notes.get(noteId);
+  getNote(botId: string, noteId: string): MemoryNoteRecord | null {
+    const record = this.notes.get(
+      noteStorageKey(assertMemoryId(botId, "botId"), assertMemoryId(noteId, "noteId")),
+    );
     return record !== undefined ? this.snapshotNote(record) : null;
   }
 
@@ -524,13 +517,18 @@ export class BotMemoryStore {
     return result;
   }
 
+  private isBotProposedActiveDisabled(): boolean {
+    return MEMORY_GUARD_PROBES.get(this)?.disableBotProposedActiveInvariant === true;
+  }
+
+  private isApprovalHashDisabled(): boolean {
+    return MEMORY_GUARD_PROBES.get(this)?.disableApprovalHashBinding === true;
+  }
+
   private requireBotNote(botId: string, noteId: string): MutableMemoryNote {
-    const record = this.notes.get(noteId);
+    const record = this.notes.get(noteStorageKey(botId, noteId));
     if (record === undefined) {
       throw new MemoryNoteError("note_not_found", `Note not found: ${noteId}`);
-    }
-    if (record.botId !== botId) {
-      throw new MemoryNoteError("bot_mismatch", `Note ${noteId} belongs to another bot`);
     }
     return record;
   }
@@ -634,12 +632,12 @@ export class BotMemoryStore {
     return `${prefix}_${this.seqCounter}`;
   }
 
-  private nextNoteId(): string {
+  private nextNoteId(botId: string): string {
     let candidate: string;
     do {
       this.seqCounter += 1;
       candidate = `mem_${this.seqCounter}`;
-    } while (this.notes.has(candidate));
+    } while (this.notes.has(noteStorageKey(botId, candidate)));
     return candidate;
   }
 }
@@ -655,6 +653,6 @@ export function createTestMemoryStoreWithGuardProbe(
     );
   }
   const store = new BotMemoryStore(options);
-  store[MEMORY_GUARD_PROBE_SYMBOL](flags);
+  MEMORY_GUARD_PROBES.set(store, Object.freeze({ ...flags }));
   return store;
 }

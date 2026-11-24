@@ -4,13 +4,18 @@ import {
   type InternalRoomState,
   type MutableChainRecord,
   recordHandoffEdge,
-  resolveInitialTarget,
   snapshotChainState,
   snapshotRoomState,
 } from "./room-anti-loop.js";
 import {
+  activateIngressMessage,
+  createInternalRoom,
+  haltRoomChain,
+  type RoomRegistryStore,
+  resetRoomStateToIdle,
+} from "./room-lifecycle.js";
+import {
   assertOriginPrincipalMatch,
-  computeInitialCeiling,
   computeInitialTaint,
   evaluateRoomActionPolicy,
   propagateChainTaint,
@@ -18,8 +23,8 @@ import {
 } from "./room-policy.js";
 import {
   type ActiveTurnContext,
-  type AntiLoopReason,
   type AskOwnerInput,
+  type AskOwnerResult,
   assertActionClass,
   assertAutonomyLevel,
   assertNonEmptyIdentifier,
@@ -27,7 +32,6 @@ import {
   assertNonNegativeInt,
   assertOriginClass,
   assertPositiveInt,
-  assertRoomMode,
   assertRootPrincipal,
   assertSha256Hex,
   assertValidSlug,
@@ -37,9 +41,7 @@ import {
   type CompleteTurnResult,
   type CreateRoomInput,
   DEFAULT_APPROVAL_TTL_MS,
-  DEFAULT_CHAIN_TOKEN_BUDGET,
   DEFAULT_CHAIN_WALL_CLOCK_MS,
-  DEFAULT_MAX_HOPS,
   DEFAULT_MAX_VISITS_PER_BOT,
   DEFAULT_RATE_WINDOW_MS,
   DEFAULT_ROOM_QUEUE_CAP,
@@ -51,14 +53,13 @@ import {
   type IngestMessageResult,
   type IssueOwnerApprovalInput,
   MAX_LEASE_RETRIES_PER_BOT,
-  type OriginClass,
+  type ObserveTurnTaintInput,
   type OwnerApprovalRecord,
   type OwnerReplyInput,
   type RoomActionDecision,
   type RoomActionRequest,
   type RoomChainRecord,
   type RoomHandoffRecord,
-  type RoomMember,
   type RoomMessageRecord,
   type RoomOwnerCard,
   type RoomRouterClock,
@@ -67,9 +68,9 @@ import {
   type RoomRouterOptions,
   type RoomSnapshot,
   type RoomToolDescriptor,
-  type RootPrincipal,
   type RouteNextResult,
   sha256Hex,
+  type TurnTaintAuthority,
 } from "./room-types.js";
 
 const STANDUP_TOOLS: readonly RoomToolDescriptor[] = Object.freeze([]);
@@ -91,24 +92,15 @@ interface MutableApprovalRecord {
   consumedAt: number | null;
 }
 
-const GUARD_PROBE_SYMBOL = Symbol("roomRouterGuardProbe");
+const ROUTER_GUARD_PROBES = new WeakMap<RoomRouter, RoomRouterGuardProbeFlags>();
 
-export class RoomRouter {
+export class RoomRouter implements TurnTaintAuthority {
   private readonly now: RoomRouterClock;
   private readonly turnLeaseMs: number;
   private readonly antiLoopLimits: AntiLoopLimits;
   private readonly queueCap: number;
-  private disableTaintPropagation = false;
-  private disableTurnCas = false;
-
-  private readonly bots = new Map<string, BotProfile>();
-  private readonly rooms = new Map<string, InternalRoomState>();
-  private readonly chains = new Map<string, MutableChainRecord>();
-  private readonly messages = new Map<string, RoomMessageRecord[]>();
-  private readonly seenMsgIds = new Set<string>();
-  private readonly handoffs = new Map<string, RoomHandoffRecord[]>();
+  private readonly store: RoomRegistryStore;
   private readonly approvals = new Map<string, MutableApprovalRecord>();
-  private readonly ownerCards: RoomOwnerCard[] = [];
   private seqCounter = 0;
 
   constructor(options: RoomRouterOptions = {}) {
@@ -136,18 +128,24 @@ export class RoomRouter {
       ),
     };
     this.queueCap = assertPositiveInt(options.queueCap ?? DEFAULT_ROOM_QUEUE_CAP, "queueCap");
-  }
-
-  [GUARD_PROBE_SYMBOL](flags: RoomRouterGuardProbeFlags): void {
-    this.disableTaintPropagation = flags.disableTaintPropagation === true;
-    this.disableTurnCas = flags.disableTurnCas === true;
+    this.store = {
+      bots: new Map(),
+      rooms: new Map(),
+      chains: new Map(),
+      messages: new Map(),
+      messageBodies: new Map(),
+      seenMsgIds: new Set(),
+      handoffs: new Map(),
+      ownerCards: [],
+      nextId: (prefix: string) => this.nextId(prefix),
+    };
   }
 
   registerBot(profile: BotProfile): BotProfile {
     const botId = assertNonEmptyIdentifier(profile.botId, "botId");
     const slug = assertValidSlug(profile.slug);
     const autonomyLevel = assertAutonomyLevel(profile.autonomyLevel, "autonomyLevel");
-    if (this.bots.has(botId)) {
+    if (this.store.bots.has(botId)) {
       throw new RoomRouterError("bot_exists", `Bot already registered: ${botId}`);
     }
     const frozen: BotProfile = Object.freeze({
@@ -156,99 +154,12 @@ export class RoomRouter {
       autonomyLevel,
       isPrimary: profile.isPrimary === true,
     });
-    this.bots.set(botId, frozen);
+    this.store.bots.set(botId, frozen);
     return frozen;
   }
 
   createRoom(input: CreateRoomInput): RoomSnapshot {
-    const roomId = assertNonEmptyIdentifier(input.roomId, "roomId");
-    const name = assertNonEmptyIdentifier(input.name, "name");
-    const mode = assertRoomMode(input.mode);
-    if (this.rooms.has(roomId)) {
-      throw new RoomRouterError("room_exists", `Room already exists: ${roomId}`);
-    }
-    if (!Array.isArray(input.members) || input.members.length === 0) {
-      throw new RoomRouterError("invalid_input", "Room must have at least one member");
-    }
-
-    const seenBots = new Set<string>();
-    const seenOrdinals = new Set<number>();
-    const seenSlugs = new Set<string>();
-    const normalizedMembers: RoomMember[] = [];
-    for (const member of input.members) {
-      const botId = assertNonEmptyIdentifier(member.botId, "member.botId");
-      const ordinal = assertNonNegativeInt(member.ordinal, "member.ordinal");
-      const bot = this.bots.get(botId);
-      if (bot === undefined) {
-        throw new RoomRouterError("bot_not_found", `Unknown bot: ${botId}`);
-      }
-      if (
-        seenBots.has(botId) ||
-        seenOrdinals.has(ordinal) ||
-        seenSlugs.has(bot.slug.toLowerCase())
-      ) {
-        throw new RoomRouterError("invalid_input", `Duplicate member, ordinal, or slug: ${botId}`);
-      }
-      seenBots.add(botId);
-      seenOrdinals.add(ordinal);
-      seenSlugs.add(bot.slug.toLowerCase());
-      normalizedMembers.push(Object.freeze({ roomId, botId, ordinal }));
-    }
-    normalizedMembers.sort((a, b) => a.ordinal - b.ordinal);
-
-    const coordinatorBotId =
-      input.coordinatorBotId === undefined || input.coordinatorBotId === null
-        ? null
-        : assertNonEmptyIdentifier(input.coordinatorBotId, "coordinatorBotId");
-    if (mode === "coordinator" && coordinatorBotId === null) {
-      throw new RoomRouterError("invalid_input", "Coordinator mode requires coordinatorBotId");
-    }
-    if (coordinatorBotId !== null && !seenBots.has(coordinatorBotId)) {
-      throw new RoomRouterError("bot_not_member", `Coordinator not in room: ${coordinatorBotId}`);
-    }
-
-    const maxHops =
-      input.maxHops !== undefined
-        ? assertPositiveInt(input.maxHops, "maxHops")
-        : mode === "pipeline" || mode === "standup"
-          ? normalizedMembers.length
-          : DEFAULT_MAX_HOPS;
-    const chainTokenBudget = assertPositiveInt(
-      input.chainTokenBudget ?? DEFAULT_CHAIN_TOKEN_BUDGET,
-      "chainTokenBudget",
-    );
-
-    const room: InternalRoomState = {
-      roomId,
-      name,
-      mode,
-      coordinatorBotId,
-      state: "IDLE",
-      turnOwner: null,
-      turnSeq: 0,
-      turnDeadline: null,
-      policyEpoch: 1,
-      maxHops,
-      chainTokenBudget,
-      members: normalizedMembers,
-      activeChainId: null,
-      activeTurnEnvelopeXml: null,
-      pendingBotId: null,
-      pendingFromBotId: null,
-      pendingDeliveryEnvelopeXml: null,
-      pendingIsLeaseRetry: false,
-      pendingPipelineTargets: [],
-      pendingPipelineIndex: 0,
-      standupNextIndex: 0,
-      leaseRetryBotId: null,
-      leaseRetryCount: 0,
-      interruptRequested: false,
-      ingressQueue: [],
-      recentRouteTimestamps: [],
-    };
-    this.rooms.set(roomId, room);
-    this.messages.set(roomId, []);
-    return snapshotRoomState(room);
+    return snapshotRoomState(createInternalRoom(input, this.store));
   }
 
   getBotRoomToolSurface(roomId: string): readonly RoomToolDescriptor[] {
@@ -265,28 +176,36 @@ export class RoomRouter {
 
   getRoomMessages(roomId: string): readonly RoomMessageRecord[] {
     this.requireRoom(roomId);
-    return [...(this.messages.get(roomId) ?? [])];
+    return [...(this.store.messages.get(roomId) ?? [])];
+  }
+
+  getMessageBody(bodyRef: string): string | null {
+    assertNonEmptyIdentifier(bodyRef, "bodyRef");
+    return this.store.messageBodies.get(bodyRef) ?? null;
   }
 
   getChainHandoffs(chainId: string): readonly RoomHandoffRecord[] {
     this.requireChain(chainId);
-    return [...(this.handoffs.get(chainId) ?? [])];
+    return [...(this.store.handoffs.get(chainId) ?? [])];
   }
 
   getOwnerCards(roomId?: string): readonly RoomOwnerCard[] {
     if (roomId === undefined) {
-      return [...this.ownerCards];
+      return [...this.store.ownerCards];
     }
     this.requireRoom(roomId);
-    return this.ownerCards.filter((card) => card.roomId === roomId);
+    return this.store.ownerCards.filter((card) => card.roomId === roomId);
   }
 
-  getActiveTurnContext(roomId: string, botId: string, turnSeq: number): ActiveTurnContext {
-    const { room, chain } = this.requireActiveTurnOwner(roomId, botId, turnSeq);
+  observeTurnTaint(input: ObserveTurnTaintInput): ActiveTurnContext {
+    const { room, chain } = this.requireActiveTurnOwner(input.roomId, input.botId, input.turnSeq);
+    if (input.turnTainted === true) {
+      this.applyTurnTaintAndTokens(chain, true, 0);
+    }
     return Object.freeze({
       roomId: room.roomId,
       chainId: chain.chainId,
-      botId,
+      botId: input.botId,
       turnSeq: room.turnSeq,
       taint: chain.taint,
     });
@@ -347,7 +266,7 @@ export class RoomRouter {
     }
 
     const msgId = input.msgId ? assertNonEmptyIdentifier(input.msgId, "msgId") : this.nextMsgId();
-    if (this.seenMsgIds.has(msgId)) {
+    if (this.store.seenMsgIds.has(msgId)) {
       throw new RoomRouterError("invalid_input", `Duplicate message ID: ${msgId}`);
     }
 
@@ -360,16 +279,18 @@ export class RoomRouter {
       if (room.ingressQueue.length >= this.queueCap) {
         throw new RoomRouterError("queue_full", `Room ingress queue full (cap ${this.queueCap})`);
       }
-      this.seenMsgIds.add(msgId);
+      this.store.seenMsgIds.add(msgId);
       room.ingressQueue.push({ input: { ...input, msgId }, msgId });
-      if (originClass === "owner" && (room.state === "TURN_ACTIVE" || room.state === "ROUTING")) {
+      if (originClass === "owner") {
         room.interruptRequested = true;
       }
-      const taint = computeInitialTaint(originClass, rootPrincipal, this.disableTaintPropagation);
+      const taint = computeInitialTaint(originClass, rootPrincipal, this.isTaintDisabled());
       const envelopeXml =
         taint === 1 || originClass !== "owner"
           ? buildHandoffEnvelope(`${originClass}:${authorRef}`, taint, input.body)
           : null;
+      const bodyRef = `body:${msgId}`;
+      this.store.messageBodies.set(bodyRef, input.body);
       const queuedMsg: RoomMessageRecord = Object.freeze({
         msgId,
         roomId: room.roomId,
@@ -377,12 +298,12 @@ export class RoomRouter {
         originClass,
         authorRef,
         taint,
-        bodyRef: `body:${msgId}`,
+        bodyRef,
         bodySha256: sha256Hex(input.body),
         envelopeXml,
         createdAt: now,
       });
-      this.appendMessage(room.roomId, queuedMsg);
+      this.store.messages.get(room.roomId)?.push(queuedMsg);
       return {
         outcome: "queued",
         message: queuedMsg,
@@ -394,7 +315,8 @@ export class RoomRouter {
       };
     }
 
-    return this.activateMessageOnRoom(
+    return activateIngressMessage(
+      this.store,
       room,
       { ...input, msgId },
       originClass,
@@ -402,6 +324,7 @@ export class RoomRouter {
       authorRef,
       now,
       false,
+      this.isTaintDisabled(),
     );
   }
 
@@ -410,14 +333,45 @@ export class RoomRouter {
     if (room.ingressQueue.length === 0) {
       return null;
     }
-    if (room.state === "IDLE") {
+    if (room.state === "AWAITING_OWNER" && room.interruptRequested) {
       const ownerIdx = room.ingressQueue.findIndex((entry) => entry.input.originClass === "owner");
+      if (ownerIdx < 0) {
+        return null;
+      }
+      const chain =
+        room.activeChainId !== null ? this.store.chains.get(room.activeChainId) : undefined;
+      if (chain !== undefined && chain.status === "open") {
+        chain.status = "closed";
+      }
+      resetRoomStateToIdle(room, true);
+      const [next] = room.ingressQueue.splice(ownerIdx, 1);
+      if (next === undefined) {
+        return null;
+      }
+      return activateIngressMessage(
+        this.store,
+        room,
+        next.input,
+        assertOriginClass(next.input.originClass),
+        assertRootPrincipal(next.input.rootPrincipal),
+        assertNonEmptyIdentifier(next.input.authorRef, "authorRef"),
+        this.now(),
+        true,
+        this.isTaintDisabled(),
+      );
+    }
+    if (room.state === "IDLE" || room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") {
+      const ownerIdx = room.ingressQueue.findIndex((entry) => entry.input.originClass === "owner");
+      if (room.state !== "IDLE" && ownerIdx < 0) {
+        return null;
+      }
       const pickIdx = Math.max(ownerIdx, 0);
       const [next] = room.ingressQueue.splice(pickIdx, 1);
       if (next === undefined) {
         return null;
       }
-      return this.activateMessageOnRoom(
+      return activateIngressMessage(
+        this.store,
         room,
         next.input,
         assertOriginClass(next.input.originClass),
@@ -425,25 +379,7 @@ export class RoomRouter {
         assertNonEmptyIdentifier(next.input.authorRef, "authorRef"),
         this.now(),
         true,
-      );
-    }
-    if (room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") {
-      const ownerIdx = room.ingressQueue.findIndex((entry) => entry.input.originClass === "owner");
-      if (ownerIdx < 0) {
-        return null;
-      }
-      const [next] = room.ingressQueue.splice(ownerIdx, 1);
-      if (next === undefined) {
-        return null;
-      }
-      return this.activateMessageOnRoom(
-        room,
-        next.input,
-        assertOriginClass(next.input.originClass),
-        assertRootPrincipal(next.input.rootPrincipal),
-        assertNonEmptyIdentifier(next.input.authorRef, "authorRef"),
-        this.now(),
-        true,
+        this.isTaintDisabled(),
       );
     }
     return null;
@@ -461,7 +397,7 @@ export class RoomRouter {
       throw new RoomRouterError("invalid_state_transition", "No pending target bot to route");
     }
 
-    if (!this.disableTurnCas && room.turnSeq !== expectedTurnSeq) {
+    if (!this.isCasDisabled() && room.turnSeq !== expectedTurnSeq) {
       return {
         outcome: "cas_discarded",
         room: snapshotRoomState(room),
@@ -471,35 +407,56 @@ export class RoomRouter {
         turnDeadline: room.turnDeadline,
         reason: "cas_mismatch",
         card: null,
+        deliveryBody: null,
+        deliveryEnvelopeXml: null,
+      };
+    }
+
+    if (room.interruptRequested) {
+      chain.status = "closed";
+      resetRoomStateToIdle(room, true);
+      return {
+        outcome: "interrupted",
+        room: snapshotRoomState(room),
+        chain: snapshotChainState(chain),
+        turnOwner: null,
+        turnSeq: room.turnSeq,
+        turnDeadline: null,
+        reason: "owner_interrupt",
+        card: null,
+        deliveryBody: null,
         deliveryEnvelopeXml: null,
       };
     }
 
     const now = this.now();
     if (chain.tokensUsed >= chain.tokenBudget) {
-      return this.haltChain(room, chain, "HALTED_BUDGET", "token_budget_exceeded", now);
+      return haltRoomChain(this.store, room, chain, "HALTED_BUDGET", "token_budget_exceeded", now);
     }
 
     const violation = checkAntiLoopRules(
       room,
       chain,
-      this.handoffs.get(chain.chainId) ?? [],
+      this.store.handoffs.get(chain.chainId) ?? [],
       targetBotId,
       now,
       this.antiLoopLimits,
     );
     if (violation !== null) {
-      return this.haltChain(room, chain, "HALTED_LOOP", violation, now);
+      return haltRoomChain(this.store, room, chain, "HALTED_LOOP", violation, now);
     }
 
     room.turnSeq += 1;
     room.state = "TURN_ACTIVE";
     room.turnOwner = targetBotId;
     room.turnDeadline = now + this.turnLeaseMs;
+    const deliveryBody = room.pendingDeliveryBody;
     const deliveryEnvelopeXml = room.pendingDeliveryEnvelopeXml;
+    room.activeTurnBody = deliveryBody;
     room.activeTurnEnvelopeXml = deliveryEnvelopeXml;
     room.pendingBotId = null;
     room.pendingFromBotId = null;
+    room.pendingDeliveryBody = null;
     room.pendingDeliveryEnvelopeXml = null;
     const isRetry = room.pendingIsLeaseRetry;
     room.pendingIsLeaseRetry = false;
@@ -517,6 +474,7 @@ export class RoomRouter {
       turnDeadline: room.turnDeadline,
       reason: null,
       card: null,
+      deliveryBody,
       deliveryEnvelopeXml,
     };
   }
@@ -536,11 +494,13 @@ export class RoomRouter {
     }
     const tokensDelta = assertNonNegativeInt(input.tokensDelta ?? 0, "tokensDelta");
     const msgId = input.msgId ? assertNonEmptyIdentifier(input.msgId, "msgId") : this.nextMsgId();
-    if (this.seenMsgIds.has(msgId)) {
+    if (this.store.seenMsgIds.has(msgId)) {
       throw new RoomRouterError("invalid_input", `Duplicate message ID: ${msgId}`);
     }
     this.applyTurnTaintAndTokens(chain, input.turnTainted === true, tokensDelta);
-    this.seenMsgIds.add(msgId);
+    this.store.seenMsgIds.add(msgId);
+    const bodyRef = `body:${msgId}`;
+    this.store.messageBodies.set(bodyRef, input.body);
     const msg: RoomMessageRecord = Object.freeze({
       msgId,
       roomId: room.roomId,
@@ -548,12 +508,12 @@ export class RoomRouter {
       originClass: "bot",
       authorRef: input.botId,
       taint: chain.taint,
-      bodyRef: `body:${msgId}`,
+      bodyRef,
       bodySha256: sha256Hex(input.body),
       envelopeXml: null,
       createdAt: this.now(),
     });
-    this.appendMessage(room.roomId, msg);
+    this.store.messages.get(room.roomId)?.push(msg);
     return msg;
   }
 
@@ -590,7 +550,7 @@ export class RoomRouter {
     this.applyTurnTaintAndTokens(chain, input.turnTainted === true, tokensDelta);
     if (room.interruptRequested) {
       chain.status = "closed";
-      this.resetRoomToIdle(room, true);
+      resetRoomStateToIdle(room, true);
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -612,9 +572,11 @@ export class RoomRouter {
     room.state = "ROUTING";
     room.turnOwner = null;
     room.turnDeadline = null;
+    room.activeTurnBody = null;
     room.activeTurnEnvelopeXml = null;
     room.pendingBotId = toBotId;
     room.pendingFromBotId = input.fromBotId;
+    room.pendingDeliveryBody = input.brief;
     room.pendingDeliveryEnvelopeXml = handoffRecord.envelopeXml;
     room.pendingIsLeaseRetry = false;
     room.pendingPipelineTargets = [];
@@ -638,9 +600,10 @@ export class RoomRouter {
     const now = this.now();
     if (input.finalBody !== undefined && input.finalBody.length > 0) {
       const msgId = this.nextMsgId();
-      this.seenMsgIds.add(msgId);
-      this.appendMessage(
-        room.roomId,
+      this.store.seenMsgIds.add(msgId);
+      const bodyRef = `body:${msgId}`;
+      this.store.messageBodies.set(bodyRef, input.finalBody);
+      this.store.messages.get(room.roomId)?.push(
         Object.freeze({
           msgId,
           roomId: room.roomId,
@@ -648,7 +611,7 @@ export class RoomRouter {
           originClass: "bot",
           authorRef: input.botId,
           taint: chain.taint,
-          bodyRef: `body:${msgId}`,
+          bodyRef,
           bodySha256: sha256Hex(input.finalBody),
           envelopeXml: null,
           createdAt: now,
@@ -658,7 +621,7 @@ export class RoomRouter {
 
     if (room.interruptRequested) {
       chain.status = "closed";
-      this.resetRoomToIdle(room, true);
+      resetRoomStateToIdle(room, true);
       return {
         outcome: "interrupted",
         room: snapshotRoomState(room),
@@ -670,7 +633,14 @@ export class RoomRouter {
     }
 
     if (chain.tokensUsed >= chain.tokenBudget) {
-      const halted = this.haltChain(room, chain, "HALTED_BUDGET", "token_budget_exceeded", now);
+      const halted = haltRoomChain(
+        this.store,
+        room,
+        chain,
+        "HALTED_BUDGET",
+        "token_budget_exceeded",
+        now,
+      );
       return {
         outcome: "halted_budget",
         room: halted.room,
@@ -710,9 +680,11 @@ export class RoomRouter {
       room.state = "ROUTING";
       room.turnOwner = null;
       room.turnDeadline = null;
+      room.activeTurnBody = null;
       room.activeTurnEnvelopeXml = null;
       room.pendingBotId = nextBotId;
       room.pendingFromBotId = input.botId;
+      room.pendingDeliveryBody = briefText;
       room.pendingDeliveryEnvelopeXml = handoffRecord.envelopeXml;
       room.pendingIsLeaseRetry = false;
       room.leaseRetryBotId = null;
@@ -728,7 +700,7 @@ export class RoomRouter {
     }
 
     chain.status = "closed";
-    this.resetRoomToIdle(room, true);
+    resetRoomStateToIdle(room, true);
     return {
       outcome: "closed",
       room: snapshotRoomState(room),
@@ -739,11 +711,17 @@ export class RoomRouter {
     };
   }
 
-  askOwner(input: AskOwnerInput): { readonly room: RoomSnapshot; readonly card: RoomOwnerCard } {
+  askOwner(input: AskOwnerInput): AskOwnerResult {
     const { room, chain } = this.requireActiveTurnOwner(input.roomId, input.botId, input.turnSeq);
     const prompt = assertNonEmptyText(input.prompt, "prompt");
     const tokensDelta = assertNonNegativeInt(input.tokensDelta ?? 0, "tokensDelta");
     this.applyTurnTaintAndTokens(chain, input.turnTainted === true, tokensDelta);
+
+    if (room.interruptRequested) {
+      chain.status = "closed";
+      resetRoomStateToIdle(room, true);
+      return { outcome: "interrupted", room: snapshotRoomState(room), card: null };
+    }
 
     const card: RoomOwnerCard = Object.freeze({
       cardId: this.nextId("card"),
@@ -755,16 +733,17 @@ export class RoomRouter {
       prompt,
       createdAt: this.now(),
     });
-    this.ownerCards.push(card);
+    this.store.ownerCards.push(card);
 
     room.state = "AWAITING_OWNER";
     room.pendingBotId = input.botId;
     room.pendingFromBotId = null;
+    room.pendingDeliveryBody = room.activeTurnBody;
     room.pendingDeliveryEnvelopeXml = room.activeTurnEnvelopeXml;
     room.pendingIsLeaseRetry = false;
     room.turnOwner = null;
     room.turnDeadline = null;
-    return { room: snapshotRoomState(room), card };
+    return { outcome: "awaiting_owner", room: snapshotRoomState(room), card };
   }
 
   replyAsOwner(input: OwnerReplyInput): {
@@ -784,11 +763,13 @@ export class RoomRouter {
       throw new RoomRouterError("invalid_input", "Owner reply body must be non-empty");
     }
     const msgId = input.msgId ? assertNonEmptyIdentifier(input.msgId, "msgId") : this.nextMsgId();
-    if (this.seenMsgIds.has(msgId)) {
+    if (this.store.seenMsgIds.has(msgId)) {
       throw new RoomRouterError("invalid_input", `Duplicate message ID: ${msgId}`);
     }
     const chain = this.requireActiveChain(room);
-    this.seenMsgIds.add(msgId);
+    this.store.seenMsgIds.add(msgId);
+    const bodyRef = `body:${msgId}`;
+    this.store.messageBodies.set(bodyRef, input.body);
     const message: RoomMessageRecord = Object.freeze({
       msgId,
       roomId: room.roomId,
@@ -796,19 +777,21 @@ export class RoomRouter {
       originClass: "owner",
       authorRef,
       taint: chain.taint,
-      bodyRef: `body:${msgId}`,
+      bodyRef,
       bodySha256: sha256Hex(input.body),
       envelopeXml: null,
       createdAt: this.now(),
     });
-    this.appendMessage(room.roomId, message);
+    this.store.messages.get(room.roomId)?.push(message);
     room.state = "ROUTING";
+    room.pendingDeliveryBody = input.body;
+    room.pendingDeliveryEnvelopeXml = null;
     room.pendingIsLeaseRetry = true;
     return { room: snapshotRoomState(room), chain: snapshotChainState(chain), message };
   }
 
   expireLease(roomId: string): {
-    readonly outcome: "retrying" | "halted_loop";
+    readonly outcome: "retrying" | "halted_loop" | "interrupted";
     readonly room: RoomSnapshot;
     readonly chain: RoomChainRecord;
     readonly card: RoomOwnerCard | null;
@@ -825,13 +808,30 @@ export class RoomRouter {
       throw new RoomRouterError("lease_not_expired", `Lease active until ${room.turnDeadline}`);
     }
     const chain = this.requireActiveChain(room);
-    const expiredBotId = room.turnOwner;
+    if (room.interruptRequested) {
+      chain.status = "closed";
+      resetRoomStateToIdle(room, true);
+      return {
+        outcome: "interrupted",
+        room: snapshotRoomState(room),
+        chain: snapshotChainState(chain),
+        card: null,
+      };
+    }
 
+    const expiredBotId = room.turnOwner;
     if (
       room.leaseRetryBotId === expiredBotId &&
       room.leaseRetryCount >= MAX_LEASE_RETRIES_PER_BOT
     ) {
-      const halted = this.haltChain(room, chain, "HALTED_LOOP", "lease_retry_exhausted", now);
+      const halted = haltRoomChain(
+        this.store,
+        room,
+        chain,
+        "HALTED_LOOP",
+        "lease_retry_exhausted",
+        now,
+      );
       return { outcome: "halted_loop", room: halted.room, chain: halted.chain, card: halted.card };
     }
 
@@ -843,6 +843,7 @@ export class RoomRouter {
     room.turnDeadline = null;
     room.pendingBotId = expiredBotId;
     room.pendingFromBotId = null;
+    room.pendingDeliveryBody = room.activeTurnBody;
     room.pendingDeliveryEnvelopeXml = room.activeTurnEnvelopeXml;
     room.pendingIsLeaseRetry = true;
     return {
@@ -864,7 +865,7 @@ export class RoomRouter {
     const chain = this.requireActiveChain(room);
     const now = this.now();
     if (now - chain.createdAt > this.antiLoopLimits.chainWallClockMs) {
-      return this.haltChain(room, chain, "HALTED_LOOP", "wall_clock_exceeded", now);
+      return haltRoomChain(this.store, room, chain, "HALTED_LOOP", "wall_clock_exceeded", now);
     }
     return null;
   }
@@ -872,7 +873,7 @@ export class RoomRouter {
   estop(roomId: string): RoomSnapshot {
     const room = this.requireRoom(roomId);
     if (room.activeChainId !== null) {
-      const chain = this.chains.get(room.activeChainId);
+      const chain = this.store.chains.get(room.activeChainId);
       if (chain !== undefined && chain.status === "open") {
         chain.status = "halted";
       }
@@ -883,7 +884,7 @@ export class RoomRouter {
         approval.status = "void";
       }
     }
-    this.resetRoomToIdle(room, true);
+    resetRoomStateToIdle(room, true);
     room.state = "ESTOPPED";
     room.ingressQueue.length = 0;
     return snapshotRoomState(room);
@@ -907,7 +908,8 @@ export class RoomRouter {
     if (chain.roomId !== room.roomId) {
       throw new RoomRouterError("chain_not_found", "Chain does not belong to specified room");
     }
-    const bot = this.bots.get(request.botId);
+    assertNonNegativeInt(request.turnSeq, "turnSeq");
+    const bot = this.store.bots.get(request.botId);
     if (bot === undefined) {
       throw new RoomRouterError("bot_not_found", `Unknown bot: ${request.botId}`);
     }
@@ -919,6 +921,7 @@ export class RoomRouter {
       request.targetBotId !== undefined && this.isRoomMember(room, request.targetBotId);
     const isActiveChain = room.activeChainId === chain.chainId;
     const isActiveTurnOwner = room.state === "TURN_ACTIVE" && room.turnOwner === request.botId;
+    const turnSeqMatches = this.isCasDisabled() || room.turnSeq === request.turnSeq;
     const leaseExpired = room.turnDeadline !== null && now >= room.turnDeadline;
 
     const consumeApproval =
@@ -947,6 +950,7 @@ export class RoomRouter {
       roomState: room.state,
       isActiveChain,
       isActiveTurnOwner,
+      turnSeqMatches,
       leaseExpired,
       bot,
       chain: snapshotChainState(chain),
@@ -956,111 +960,8 @@ export class RoomRouter {
       consumeApproval,
       scopeGranted: request.scopeGranted,
       guardDecision: request.guardDecision,
-      disableTaintPropagation: this.disableTaintPropagation,
+      disableTaintPropagation: this.isTaintDisabled(),
     });
-  }
-
-  private activateMessageOnRoom(
-    room: InternalRoomState,
-    input: IngestMessageInput & { readonly msgId: string },
-    originClass: OriginClass,
-    rootPrincipal: RootPrincipal,
-    authorRef: string,
-    now: number,
-    alreadyRecorded: boolean,
-  ): IngestMessageResult {
-    if (room.state === "HALTED_LOOP" || room.state === "HALTED_BUDGET") {
-      if (originClass !== "owner") {
-        throw new RoomRouterError(
-          "invalid_state_transition",
-          `Only owner messages can start a new chain from ${room.state}`,
-        );
-      }
-    } else if (room.state !== "IDLE") {
-      throw new RoomRouterError(
-        "invalid_state_transition",
-        `Cannot accept message while room state is ${room.state}`,
-      );
-    }
-
-    const taint = computeInitialTaint(originClass, rootPrincipal, this.disableTaintPropagation);
-    const authorityCeiling = computeInitialCeiling(rootPrincipal, taint, input.routineCeiling);
-    const chainId = this.nextId("chain");
-    const chain: MutableChainRecord = {
-      chainId,
-      roomId: room.roomId,
-      rootPrincipal,
-      taint,
-      authorityCeiling,
-      hop: 0,
-      tokensUsed: 0,
-      status: "open",
-      createdAt: now,
-      maxHops: room.maxHops,
-      tokenBudget: room.chainTokenBudget,
-      botVisitCounts: new Map(),
-      seenEdges: new Map(),
-      seenBriefs: new Map(),
-    };
-    this.chains.set(chainId, chain);
-    this.handoffs.set(chainId, []);
-
-    const { targetBotId, pipelineTargets } = resolveInitialTarget(
-      room,
-      this.bots,
-      originClass,
-      input.body,
-    );
-    const envelopeXml =
-      taint === 1 || originClass !== "owner"
-        ? buildHandoffEnvelope(`${originClass}:${authorRef}`, taint, input.body)
-        : null;
-
-    const message: RoomMessageRecord = Object.freeze({
-      msgId: input.msgId,
-      roomId: room.roomId,
-      chainId,
-      originClass,
-      authorRef,
-      taint,
-      bodyRef: `body:${input.msgId}`,
-      bodySha256: sha256Hex(input.body),
-      envelopeXml,
-      createdAt: now,
-    });
-    if (alreadyRecorded) {
-      this.replaceMessage(room.roomId, message);
-    } else {
-      this.seenMsgIds.add(input.msgId);
-      this.appendMessage(room.roomId, message);
-    }
-
-    const isUntrustedStandup =
-      room.mode === "standup" && (originClass === "guest" || originClass === "external");
-    room.state = "ROUTING";
-    room.activeChainId = chainId;
-    room.activeTurnEnvelopeXml = null;
-    room.pendingBotId = targetBotId;
-    room.pendingFromBotId = null;
-    room.pendingDeliveryEnvelopeXml = envelopeXml;
-    room.pendingIsLeaseRetry = false;
-    room.pendingPipelineTargets = [...pipelineTargets];
-    room.pendingPipelineIndex = 0;
-    room.standupNextIndex =
-      room.mode === "standup" ? (isUntrustedStandup ? room.members.length : 1) : 0;
-    room.leaseRetryBotId = null;
-    room.leaseRetryCount = 0;
-    room.interruptRequested = false;
-
-    return {
-      outcome: "routing",
-      message,
-      chain: snapshotChainState(chain),
-      targetBotId,
-      pipelineTargets: [...pipelineTargets],
-      interruptRequested: false,
-      queueDepth: room.ingressQueue.length,
-    };
   }
 
   private applyTurnTaintAndTokens(
@@ -1072,86 +973,24 @@ export class RoomRouter {
       chain.taint,
       chain.authorityCeiling,
       turnTainted,
-      this.disableTaintPropagation,
+      this.isTaintDisabled(),
     );
     chain.taint = propagated.taint;
     chain.authorityCeiling = propagated.authorityCeiling;
     chain.tokensUsed += tokensDelta;
   }
 
-  private haltChain(
-    room: InternalRoomState,
-    chain: MutableChainRecord,
-    targetState: "HALTED_LOOP" | "HALTED_BUDGET",
-    reason: AntiLoopReason | "token_budget_exceeded",
-    now: number,
-  ): RouteNextResult {
-    chain.status = "halted";
-    room.state = targetState;
-    room.turnSeq += 1;
-    room.turnOwner = null;
-    room.turnDeadline = null;
-    room.activeTurnEnvelopeXml = null;
-    room.pendingBotId = null;
-    room.pendingFromBotId = null;
-    room.pendingDeliveryEnvelopeXml = null;
-    room.pendingIsLeaseRetry = false;
-    room.pendingPipelineTargets = [];
-    room.pendingPipelineIndex = 0;
-    room.standupNextIndex = 0;
-    room.leaseRetryBotId = null;
-    room.leaseRetryCount = 0;
-    room.interruptRequested = false;
-
-    const card: RoomOwnerCard = Object.freeze({
-      cardId: this.nextId("card"),
-      kind: targetState === "HALTED_BUDGET" ? "halted_budget" : "halted_loop",
-      roomId: room.roomId,
-      chainId: chain.chainId,
-      reason,
-      botId: null,
-      prompt: null,
-      createdAt: now,
-    });
-    this.ownerCards.push(card);
-
-    return {
-      outcome: targetState === "HALTED_BUDGET" ? "halted_budget" : "halted_loop",
-      room: snapshotRoomState(room),
-      chain: snapshotChainState(chain),
-      turnOwner: null,
-      turnSeq: room.turnSeq,
-      turnDeadline: null,
-      reason,
-      card,
-      deliveryEnvelopeXml: null,
-    };
+  private isTaintDisabled(): boolean {
+    return ROUTER_GUARD_PROBES.get(this)?.disableTaintPropagation === true;
   }
 
-  private resetRoomToIdle(room: InternalRoomState, bumpTurnSeq: boolean): void {
-    room.state = "IDLE";
-    if (bumpTurnSeq) {
-      room.turnSeq += 1;
-    }
-    room.turnOwner = null;
-    room.turnDeadline = null;
-    room.activeChainId = null;
-    room.activeTurnEnvelopeXml = null;
-    room.pendingBotId = null;
-    room.pendingFromBotId = null;
-    room.pendingDeliveryEnvelopeXml = null;
-    room.pendingIsLeaseRetry = false;
-    room.pendingPipelineTargets = [];
-    room.pendingPipelineIndex = 0;
-    room.standupNextIndex = 0;
-    room.leaseRetryBotId = null;
-    room.leaseRetryCount = 0;
-    room.interruptRequested = false;
+  private isCasDisabled(): boolean {
+    return ROUTER_GUARD_PROBES.get(this)?.disableTurnCas === true;
   }
 
   private requireRoom(roomId: string): InternalRoomState {
     assertNonEmptyIdentifier(roomId, "roomId");
-    const room = this.rooms.get(roomId);
+    const room = this.store.rooms.get(roomId);
     if (room === undefined) {
       throw new RoomRouterError("room_not_found", `Room not found: ${roomId}`);
     }
@@ -1160,7 +999,7 @@ export class RoomRouter {
 
   private requireChain(chainId: string): MutableChainRecord {
     assertNonEmptyIdentifier(chainId, "chainId");
-    const chain = this.chains.get(chainId);
+    const chain = this.store.chains.get(chainId);
     if (chain === undefined) {
       throw new RoomRouterError("chain_not_found", `Chain not found: ${chainId}`);
     }
@@ -1175,7 +1014,7 @@ export class RoomRouter {
   }
 
   private requireHandoffList(chainId: string): RoomHandoffRecord[] {
-    const list = this.handoffs.get(chainId);
+    const list = this.store.handoffs.get(chainId);
     if (list === undefined) {
       throw new RoomRouterError("chain_not_found", `Missing handoff log for chain: ${chainId}`);
     }
@@ -1199,7 +1038,7 @@ export class RoomRouter {
     if (room.turnOwner !== botId) {
       throw new RoomRouterError("not_turn_owner", `Bot ${botId} does not own active turn`);
     }
-    if (!this.disableTurnCas && room.turnSeq !== turnSeq) {
+    if (!this.isCasDisabled() && room.turnSeq !== turnSeq) {
       throw new RoomRouterError("turn_cas_conflict", `Stale turnSeq ${turnSeq} != ${room.turnSeq}`);
     }
     if (room.turnDeadline !== null && this.now() >= room.turnDeadline) {
@@ -1212,23 +1051,6 @@ export class RoomRouter {
     return room.members.some((member) => member.botId === botId);
   }
 
-  private appendMessage(roomId: string, message: RoomMessageRecord): void {
-    this.messages.get(roomId)?.push(message);
-  }
-
-  private replaceMessage(roomId: string, message: RoomMessageRecord): void {
-    const list = this.messages.get(roomId);
-    if (list === undefined) {
-      return;
-    }
-    const idx = list.findIndex((entry) => entry.msgId === message.msgId);
-    if (idx >= 0) {
-      list[idx] = message;
-    } else {
-      list.push(message);
-    }
-  }
-
   private nextId(prefix: string): string {
     this.seqCounter += 1;
     return `${prefix}_${this.seqCounter}`;
@@ -1239,7 +1061,7 @@ export class RoomRouter {
     do {
       this.seqCounter += 1;
       candidate = `msg_${this.seqCounter}`;
-    } while (this.seenMsgIds.has(candidate));
+    } while (this.store.seenMsgIds.has(candidate));
     return candidate;
   }
 }
@@ -1255,6 +1077,6 @@ export function createTestRoomRouterWithGuardProbe(
     );
   }
   const router = new RoomRouter(options);
-  router[GUARD_PROBE_SYMBOL](flags);
+  ROUTER_GUARD_PROBES.set(router, Object.freeze({ ...flags }));
   return router;
 }

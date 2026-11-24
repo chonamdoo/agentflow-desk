@@ -38,9 +38,11 @@ export interface InternalRoomState {
   readonly chainTokenBudget: number;
   readonly members: RoomMember[];
   activeChainId: string | null;
+  activeTurnBody: string | null;
   activeTurnEnvelopeXml: string | null;
   pendingBotId: string | null;
   pendingFromBotId: string | null;
+  pendingDeliveryBody: string | null;
   pendingDeliveryEnvelopeXml: string | null;
   pendingIsLeaseRetry: boolean;
   pendingPipelineTargets: string[];

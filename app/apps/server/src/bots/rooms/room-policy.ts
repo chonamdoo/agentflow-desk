@@ -191,6 +191,7 @@ export interface EvaluateRoomActionParams {
   readonly roomState: RoomState;
   readonly isActiveChain: boolean;
   readonly isActiveTurnOwner: boolean;
+  readonly turnSeqMatches: boolean;
   readonly leaseExpired: boolean;
   readonly bot: BotProfile;
   readonly chain: RoomChainRecord;
@@ -243,6 +244,9 @@ export function evaluateRoomActionPolicy(params: EvaluateRoomActionParams): Room
   }
   if (!params.isActiveTurnOwner) {
     return denyWith("turn.not_owner");
+  }
+  if (!params.turnSeqMatches) {
+    return denyWith("turn.cas_mismatch");
   }
   if (params.leaseExpired) {
     return denyWith("turn.lease_expired");

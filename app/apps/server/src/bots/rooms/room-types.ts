@@ -196,14 +196,25 @@ export interface IngestMessageResult {
 }
 
 export interface RouteNextResult {
-  readonly outcome: "turn_active" | "halted_loop" | "halted_budget" | "cas_discarded";
+  readonly outcome:
+    | "turn_active"
+    | "halted_loop"
+    | "halted_budget"
+    | "cas_discarded"
+    | "interrupted";
   readonly room: RoomSnapshot;
   readonly chain: RoomChainRecord;
   readonly turnOwner: string | null;
   readonly turnSeq: number;
   readonly turnDeadline: number | null;
-  readonly reason: AntiLoopReason | "token_budget_exceeded" | "cas_mismatch" | null;
+  readonly reason:
+    | AntiLoopReason
+    | "token_budget_exceeded"
+    | "cas_mismatch"
+    | "owner_interrupt"
+    | null;
   readonly card: RoomOwnerCard | null;
+  readonly deliveryBody: string | null;
   readonly deliveryEnvelopeXml: string | null;
 }
 
@@ -251,6 +262,12 @@ export interface AskOwnerInput {
   readonly tokensDelta?: number;
 }
 
+export interface AskOwnerResult {
+  readonly outcome: "awaiting_owner" | "interrupted";
+  readonly room: RoomSnapshot;
+  readonly card: RoomOwnerCard | null;
+}
+
 export interface OwnerReplyInput {
   readonly roomId: string;
   readonly authorRef: string;
@@ -262,6 +279,7 @@ export interface RoomActionRequest {
   readonly roomId: string;
   readonly chainId: string;
   readonly botId: string;
+  readonly turnSeq: number;
   readonly actionClass: ActionClass;
   readonly payloadSha256: string;
   readonly targetBotId?: string;
@@ -284,6 +302,17 @@ export interface ActiveTurnContext {
   readonly botId: string;
   readonly turnSeq: number;
   readonly taint: TaintFlag;
+}
+
+export interface ObserveTurnTaintInput {
+  readonly roomId: string;
+  readonly botId: string;
+  readonly turnSeq: number;
+  readonly turnTainted?: boolean;
+}
+
+export interface TurnTaintAuthority {
+  observeTurnTaint(input: ObserveTurnTaintInput): ActiveTurnContext;
 }
 
 export type RoomRouterErrorCode =

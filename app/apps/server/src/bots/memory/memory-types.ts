@@ -90,13 +90,28 @@ export interface ProposeNoteInput {
   readonly sourceRef?: string | null;
 }
 
+export interface TurnTaintObserver {
+  observeTurnTaint(input: {
+    readonly roomId: string;
+    readonly botId: string;
+    readonly turnSeq: number;
+    readonly turnTainted?: boolean;
+  }): {
+    readonly roomId: string;
+    readonly chainId: string;
+    readonly botId: string;
+    readonly turnSeq: number;
+    readonly taint: 0 | 1;
+  };
+}
+
 export interface ProposeFromTurnInput {
   readonly noteId?: string;
-  readonly turnContext: {
-    readonly botId: string;
-    readonly taint: 0 | 1;
-    readonly chainId: string;
-  };
+  readonly turnAuthority: TurnTaintObserver;
+  readonly roomId: string;
+  readonly botId: string;
+  readonly turnSeq: number;
+  readonly turnTainted?: boolean;
   readonly sourceRunId: string;
   readonly title: string;
   readonly body: string;
