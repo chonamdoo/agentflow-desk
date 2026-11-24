@@ -306,3 +306,92 @@ def test_retro_handles_empty_repo_and_fails_closed_on_corrupt_ledger_or_bad_args
         assert res.returncode == 2 and res.stdout == ""
         assert "ledger" in res.stderr.lower()
     assert ledger.read_bytes() == before
+
+
+def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempotency(af_bin, tmp_path):
+    repo = gh.repo(af_bin, tmp_path)
+    run_thrash = lf.run_id(20)
+    run_pair_a = lf.run_id(21)
+    run_pair_b = lf.run_id(22)
+
+    thrash_verifies = []
+    for _ in range(3):
+        v = lf.evidence_verify(lf.SHA_A, "fail")
+        v["payload"]["observed"] = [{"gate": "unit", "outcome": "fail", "flaky": False}]
+        thrash_verifies.append(v)
+
+    w_drift = lf.cost_call("w-drift", kind="worker", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    w_drift["payload"].update(model_observed="claude-sonnet-5-5", usd=0.25, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    r_same = lf.cost_call("r-same", kind="reviewer", status="observed", node_invocation="i3", model_requested="claude-sonnet-5-5")
+    r_same["payload"].update(model_observed="claude-sonnet-5-5", usd=0.15, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    r_null = lf.cost_call("r-null", kind="reviewer", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
+    r_null["payload"].update(model_observed=None, usd=0.05, format=2, effort="medium", effort_origin="explicit", effort_observed="medium", model_origin="explicit")
+
+    lf.write_run(
+        repo / ".git",
+        run_thrash,
+        lf.base_run() + thrash_verifies + [w_drift, r_same, r_null, lf.rec("run.done", {"sha": lf.SHA_A})],
+    )
+
+    two_fails_a = []
+    for _ in range(2):
+        v = lf.evidence_verify(lf.SHA_A, "fail")
+        v["payload"]["observed"] = [{"gate": "lint", "outcome": "fail", "flaky": False}]
+        two_fails_a.append(v)
+    wa = lf.cost_call("wa", kind="host", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    wa["payload"].update(model_observed="claude-opus-5-5", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    ra = lf.cost_call("ra", kind="reviewer", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
+    ra["payload"].update(model_observed="gpt-5.3-codex", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    lf.write_run(repo / ".git", run_pair_a, lf.base_run() + two_fails_a + [wa, ra, lf.rec("run.done", {"sha": lf.SHA_A})])
+
+    two_fails_b = []
+    for _ in range(2):
+        v = lf.evidence_verify(lf.SHA_A, "fail")
+        v["payload"]["observed"] = [{"gate": "lint", "outcome": "fail", "flaky": False}]
+        two_fails_b.append(v)
+    wb = lf.cost_call("wb", kind="worker", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")
+    wb["payload"].update(model_observed="gpt-5.3-codex", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    rb = lf.cost_call("rb", kind="reviewer", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    rb["payload"].update(model_observed="claude-opus-5-5", usd=0.10, format=2, effort="high", effort_origin="explicit", effort_observed="high", model_origin="explicit")
+    lf.write_run(repo / ".git", run_pair_b, lf.base_run() + two_fails_b + [wb, rb, lf.rec("run.done", {"sha": lf.SHA_A})])
+
+    before_tree = _snapshot_tree(tmp_path)
+
+    j1 = gh.af(af_bin, repo, "retro", "--json")
+    j2 = gh.af(af_bin, repo, "retro", "--json")
+    assert j1.returncode == 0 and j2.returncode == 0, j1.stderr + j2.stderr
+    assert j1.stdout.encode("utf-8") == j2.stdout.encode("utf-8")
+
+    t1 = gh.af(af_bin, repo, "retro")
+    t2 = gh.af(af_bin, repo, "retro")
+    assert t1.returncode == 0 and t2.returncode == 0, t1.stderr + t2.stderr
+    assert t1.stdout.encode("utf-8") == t2.stdout.encode("utf-8")
+
+    body = json.loads(j1.stdout)
+    assert body["verify"]["retry_thrash_runs"] == 1
+    assert body["verify"]["max_same_gate_failures_per_run"] == 3
+    assert body["cost"]["model_drift_calls"] == 1
+    assert body["cost"]["model_missing"] == 1
+    assert body["review"]["worker_reviewer_same_model_runs"] == 1
+
+    recs = {r["code"]: r for r in body["recommendations"]}
+    assert "model_drift_detected" in recs
+    assert "missing_model_observations" in recs
+    assert "retry_thrash_detected" in recs
+    assert recs["retry_thrash_detected"]["severity"] == "high"
+    assert recs["retry_thrash_detected"]["category"] == "verify"
+    assert "unit (3x/run)" in recs["retry_thrash_detected"]["evidence"]
+    assert "worker_reviewer_same_model" in recs
+    assert "claude/claude-sonnet-5-5" in recs["worker_reviewer_same_model"]["evidence"]
+
+    neg_a = gh.af(af_bin, repo, "retro", "--run", run_pair_a, "--json")
+    neg_b = gh.af(af_bin, repo, "retro", "--run", run_pair_b, "--json")
+    assert neg_a.returncode == 0 and neg_b.returncode == 0
+    for neg_out in (neg_a, neg_b):
+        neg_codes = {r["code"] for r in json.loads(neg_out.stdout)["recommendations"]}
+        assert "retry_thrash_detected" not in neg_codes
+        assert "model_drift_detected" not in neg_codes
+        assert "missing_model_observations" not in neg_codes
+        assert "worker_reviewer_same_model" not in neg_codes
+
+    assert _snapshot_tree(tmp_path) == before_tree
