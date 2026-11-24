@@ -290,6 +290,30 @@ describe("worktree metadata prune durability (#41386)", () => {
     expect(cleared).toEqual({ pruned: [repo], remaining: [] });
     expect(await readPendingPruneEntries(home)).toEqual([]);
 
+    const targetA = resolve(home, "wt", "demo", "sess-a");
+    const targetB = resolve(home, "wt", "demo", "sess-b");
+    await recordPendingPrune(home, repo, targetA);
+    await recordPendingPrune(home, repo, targetB);
+    let pruneCalls = 0;
+    let listCalls = 0;
+    const grouped = await retryPendingPrunes(home, {
+      runPrune: async () => {
+        pruneCalls += 1;
+      },
+      listWorktrees: async () => {
+        listCalls += 1;
+        return [{ path: targetB, locked: false }];
+      },
+    });
+    expect(pruneCalls).toBe(1);
+    expect(listCalls).toBe(1);
+    expect(grouped).toEqual({ pruned: [repo], remaining: [repo] });
+    expect(await readPendingPruneEntries(home)).toEqual([{ repo, target: targetB }]);
+    await retryPendingPrunes(home, {
+      runPrune: async () => undefined,
+      listWorktrees: async () => [],
+    });
+
     const capHome = tempDir("codeden-prune-cap-home-");
     dirs.push(capHome);
     homes.push(capHome);

@@ -720,5 +720,50 @@ describe("everyday / non-dev ideation studio", () => {
       "file_already_exists",
     );
     expect(readFileSync(firstParsed.path, "utf8")).toBe(originalBody);
+
+    const secondPrdSameSession = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "prd",
+      title: "가격 전략 검토",
+    });
+    expect(secondPrdSameSession.status).toBe(200);
+    const secondPrd = PromoteSessionResponse.parse(secondPrdSameSession.body);
+    if (secondPrd.target !== "prd") throw new Error("expected prd");
+    expect(secondPrd.fileName).not.toBe(prdA.fileName);
+    expect(secondPrd.fileName).toMatch(/-2\.md$/);
+    expect(readFileSync(prdA.path, "utf8")).toContain("첫 번째 가격 정책 아이디어");
+    expect(readFileSync(secondPrd.path, "utf8")).toContain("첫 번째 가격 정책 아이디어");
+
+    const projectDraftSameSession = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "project",
+      projectId: h.projectId,
+      title: "가격 전략 검토",
+    });
+    expect(projectDraftSameSession.status).toBe(200);
+    const projectDraft = PromoteSessionResponse.parse(projectDraftSameSession.body);
+    if (projectDraft.target !== "project") throw new Error("expected project");
+    expect(projectDraft.prdPath).not.toBe(prdA.path);
+    expect(projectDraft.prdPath).not.toBe(secondPrd.path);
+
+    const secondNoteSameSession = await h.api("POST", `/sessions/${startA.sessionId}/promote`, {
+      target: "note",
+      title: "출시 체크리스트",
+    });
+    expect(secondNoteSameSession.status).toBe(200);
+    const secondNote = PromoteSessionResponse.parse(secondNoteSameSession.body);
+    if (secondNote.target !== "note") throw new Error("expected note");
+    expect(secondNote.fileName).not.toBe(noteA.fileName);
+
+    afWriteCalls.length = 0;
+    const collidingProjectRegister = await h.api("POST", `/sessions/${startB.sessionId}/promote`, {
+      target: "project",
+      path: "/tmp/should-not-register-on-collision",
+      filename: "unique-korean-prd.md",
+      title: "충돌 등록 시도",
+    });
+    expect(collidingProjectRegister.status).toBe(409);
+    expect((collidingProjectRegister.body as { error: { code: string } }).error.code).toBe(
+      "file_already_exists",
+    );
+    expect(afWriteCalls).toEqual([]);
   });
 });

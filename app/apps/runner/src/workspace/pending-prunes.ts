@@ -266,39 +266,54 @@ export async function retryPendingPrunes(
   const runPrune = opts.runPrune ?? ((repo: string) => git(repo, ["worktree", "prune"]));
   const readWorktrees = opts.listWorktrees ?? listRepoWorktrees;
 
+  const byRepo = new Map<string, PendingPruneEntry[]>();
   for (const entry of snapshot) {
     if (skipped.has(entry.repo)) continue;
-    const eKey = entryKey(entry.repo, entry.target);
-    const gKey = genKey(home, entry.repo, entry.target);
-    const genBefore = entryRecordGen.get(gKey) ?? 0;
-    if (!existsSync(entry.repo)) {
-      removable.set(eKey, genBefore);
+    const bucket = byRepo.get(entry.repo) ?? [];
+    bucket.push(entry);
+    byRepo.set(entry.repo, bucket);
+  }
+
+  for (const [repo, entries] of byRepo.entries()) {
+    const entriesWithGen = entries.map((entry) => ({
+      entry,
+      genBefore: entryRecordGen.get(genKey(home, entry.repo, entry.target)) ?? 0,
+    }));
+    if (!existsSync(repo)) {
+      for (const { entry, genBefore } of entriesWithGen) {
+        removable.set(entryKey(entry.repo, entry.target), genBefore);
+      }
       continue;
     }
     try {
-      await runPrune(entry.repo);
-      if (entry.target) {
-        const listed = await readWorktrees(entry.repo);
-        const targetCanon = await canonicalPath(entry.target);
-        let stillRegistered = false;
+      await runPrune(repo);
+      const needsListing = entriesWithGen.some(({ entry }) => entry.target !== undefined);
+      let registeredPaths: Set<string> | null = null;
+      if (needsListing) {
+        const listed = await readWorktrees(repo);
+        registeredPaths = new Set<string>();
         for (const wt of listed) {
-          if ((await canonicalPath(wt.path)) === targetCanon) {
-            stillRegistered = true;
-            break;
-          }
-        }
-        if (stillRegistered) {
-          opts.log?.(
-            `worktree prune retry kept pending marker for ${entry.repo} (${entry.target} still registered)`,
-          );
-          continue;
+          registeredPaths.add(await canonicalPath(wt.path));
         }
       }
-      prunedSet.add(entry.repo);
-      removable.set(eKey, genBefore);
+      let clearedAny = false;
+      for (const { entry, genBefore } of entriesWithGen) {
+        if (entry.target && registeredPaths) {
+          const targetCanon = await canonicalPath(entry.target);
+          if (registeredPaths.has(targetCanon)) {
+            opts.log?.(
+              `worktree prune retry kept pending marker for ${entry.repo} (${entry.target} still registered)`,
+            );
+            continue;
+          }
+        }
+        clearedAny = true;
+        removable.set(entryKey(entry.repo, entry.target), genBefore);
+      }
+      if (clearedAny) prunedSet.add(repo);
     } catch (error) {
       opts.log?.(
-        `worktree prune retry failed for ${entry.repo}: ${error instanceof Error ? error.message : String(error)}`,
+        `worktree prune retry failed for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }

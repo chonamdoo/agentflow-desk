@@ -114,19 +114,26 @@ export class RunnerCommitBatcher {
 
     queue.messages.push(msg);
 
+    if (queue.failedPrefix && queue.retryTimer !== undefined) {
+      if (queue.messages.length >= this.maxPendingPerRunner) {
+        this.flushRunner(runnerId);
+      }
+      return;
+    }
+
     if (
       this.windowMs <= 0 ||
       isCommitBarrier(msg.event) ||
       queue.messages.length >= this.maxBatchSize
     ) {
-      this.flushRunner(runnerId);
+      this.flushRunner(runnerId, { skipScheduledRetries: true });
       return;
     }
 
     if (this.timer === undefined) {
       this.timer = setTimeout(() => {
         this.timer = undefined;
-        this.flush();
+        this.flush({ skipScheduledRetries: true });
       }, this.windowMs);
       this.timer.unref?.();
     }

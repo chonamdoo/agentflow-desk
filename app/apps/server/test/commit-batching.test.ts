@@ -580,7 +580,7 @@ describe("dependency-aware SQLite commit batching", () => {
     const batcher = new RunnerCommitBatcher({
       db: database.db,
       store,
-      windowMs: 5_000,
+      windowMs: 16,
       maxBatchSize: 10,
       maxPendingPerRunner: 32,
       retryBaseMs: 80,
@@ -613,15 +613,35 @@ describe("dependency-aware SQLite commit batching", () => {
       expect(txCalls).toBe(0);
       expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
 
+      batcher.enqueue("r-backoff", seqMsg(2, { type: "thread.started", thread: { id: "tb-2" } }));
+      expect(txCalls).toBe(0);
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
+
+      batcher.enqueue(
+        "r-healthy",
+        seqMsg(1, {
+          type: "item.delta",
+          threadId: "t1",
+          turnId: "u1",
+          itemId: "i1",
+          delta: { type: "text", text: "healthy" },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 35));
+      expect(txCalls).toBe(1);
+      expect(lastAckedSeq(database.db, "r-healthy")).toBe(1);
+      expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
+      expect(lastAckedSeq(database.db, "r-backoff")).toBe(0);
+
       store.append([
         { type: "pty.exited", sessionId: null, payload: { ptyId: "p-ok", exitCode: 0 } },
       ]);
-      expect(txCalls).toBe(1);
+      expect(txCalls).toBe(2);
       expect(batcher.hasFailedPrefix("r-backoff")).toBe(true);
 
-      await new Promise((r) => setTimeout(r, 130));
+      await new Promise((r) => setTimeout(r, 90));
       expect(batcher.hasFailedPrefix("r-backoff")).toBe(false);
-      expect(lastAckedSeq(database.db, "r-backoff")).toBe(1);
+      expect(lastAckedSeq(database.db, "r-backoff")).toBe(2);
       expect(committed.some((b) => b.runnerId === "r-backoff")).toBe(true);
     } finally {
       txSpy.mockRestore();

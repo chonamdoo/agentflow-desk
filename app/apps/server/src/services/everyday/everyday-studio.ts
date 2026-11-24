@@ -10,7 +10,6 @@ import {
   mkdirSync,
   openSync,
   realpathSync,
-  renameSync,
   type Stats,
   unlinkSync,
   writeFileSync,
@@ -413,6 +412,46 @@ function assertChainIntact(homeDir: PinnedDir, wsDir: PinnedDir, subDir: PinnedD
   }
 }
 
+function writeExclusiveDirect(
+  fullPath: string,
+  markdown: string,
+  homeDir: PinnedDir,
+  wsDir: PinnedDir,
+  subDir: PinnedDir,
+): void {
+  const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(
+      fullPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow,
+      0o600,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") {
+      throw conflict("A promoted file with that name already exists.", "file_already_exists");
+    }
+    if (isSymlinkOpenError(error)) {
+      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) {
+      throw badRequest("Invalid filename", "invalid_filename");
+    }
+    assertChainIntact(homeDir, wsDir, subDir);
+    writeFileSync(fd, markdown, "utf8");
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {}
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function writeContainedMarkdown(
   home: string,
   subdir: "notes" | "prds",
@@ -433,6 +472,11 @@ function writeContainedMarkdown(
     }
     assertChainIntact(homeDir, wsDir, subDir);
     assertDestinationSafe(fullPath);
+
+    if (process.platform === "win32") {
+      writeExclusiveDirect(fullPath, markdown, homeDir, wsDir, subDir);
+      return fullPath;
+    }
 
     const tempName = `.promote-${randomBytes(12).toString("hex")}.tmp`;
     const candidateTempPath = join(subDir.path, tempName);
@@ -463,34 +507,33 @@ function writeContainedMarkdown(
     }
 
     assertChainIntact(homeDir, wsDir, subDir);
-    if (process.platform !== "win32") {
-      const currentTempStat = lstatSync(candidateTempPath);
-      if (
-        currentTempStat.isSymbolicLink() ||
-        tempStat === null ||
-        !sameInode(currentTempStat, tempStat)
-      ) {
-        throw badRequest("Refusing to write through symbolic link", "invalid_filename");
-      }
+    const currentTempStat = lstatSync(candidateTempPath);
+    if (
+      currentTempStat.isSymbolicLink() ||
+      tempStat === null ||
+      !sameInode(currentTempStat, tempStat)
+    ) {
+      throw badRequest("Refusing to write through symbolic link", "invalid_filename");
     }
     assertDestinationSafe(fullPath);
     assertChainIntact(homeDir, wsDir, subDir);
-    if (process.platform !== "win32") {
-      try {
-        linkSync(candidateTempPath, fullPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-          throw conflict("A promoted file with that name already exists.", "file_already_exists");
-        }
-        throw error;
+    try {
+      linkSync(candidateTempPath, fullPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        throw conflict("A promoted file with that name already exists.", "file_already_exists");
       }
-      try {
-        unlinkSync(candidateTempPath);
-      } catch {}
-    } else {
-      renameSync(candidateTempPath, fullPath);
+      if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV" || code === "EINVAL") {
+        writeExclusiveDirect(fullPath, markdown, homeDir, wsDir, subDir);
+        return fullPath;
+      }
+      throw error;
     }
-    tempPath = null;
+    try {
+      unlinkSync(candidateTempPath);
+      tempPath = null;
+    } catch {}
     return fullPath;
   } finally {
     if (
@@ -510,6 +553,61 @@ function writeContainedMarkdown(
         }
       } catch {}
     }
+    closePinnedDir(subDir);
+    closePinnedDir(wsDir);
+    closePinnedDir(homeDir);
+  }
+}
+
+function writePromotedMarkdown(
+  home: string,
+  subdir: "notes" | "prds",
+  explicitFilename: string | undefined,
+  defaultBaseName: string,
+  markdown: string,
+): { fileName: string; fullPath: string } {
+  if (explicitFilename) {
+    const fileName = assertSafeFilename(explicitFilename);
+    return { fileName, fullPath: writeContainedMarkdown(home, subdir, fileName, markdown) };
+  }
+  const maxAttempts = 100;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const fileName = attempt === 1 ? `${defaultBaseName}.md` : `${defaultBaseName}-${attempt}.md`;
+    try {
+      return { fileName, fullPath: writeContainedMarkdown(home, subdir, fileName, markdown) };
+    } catch (error) {
+      if (error instanceof ServiceError && error.code === "file_already_exists") {
+        continue;
+      }
+      throw error;
+    }
+  }
+  const fallbackName = `${defaultBaseName}-${randomBytes(4).toString("hex")}.md`;
+  return {
+    fileName: fallbackName,
+    fullPath: writeContainedMarkdown(home, subdir, fallbackName, markdown),
+  };
+}
+
+function assertExplicitDestinationAvailable(
+  home: string,
+  subdir: "notes" | "prds",
+  explicitFilename: string,
+): void {
+  const safeName = assertSafeFilename(explicitFilename);
+  const homeDir = openPinnedRoot(home, "invalid_filename");
+  let wsDir: PinnedDir | null = null;
+  let subDir: PinnedDir | null = null;
+  try {
+    wsDir = openContainedDirectory(homeDir, "everyday-workspace", "invalid_filename");
+    subDir = openContainedDirectory(wsDir, subdir, "invalid_filename");
+    const fullPath = resolve(subDir.path, safeName);
+    if (!fullPath.startsWith(`${subDir.path}${sep}`)) {
+      throw badRequest("Invalid filename", "invalid_filename");
+    }
+    assertChainIntact(homeDir, wsDir, subDir);
+    assertDestinationSafe(fullPath);
+  } finally {
     closePinnedDir(subDir);
     closePinnedDir(wsDir);
     closePinnedDir(homeDir);
@@ -660,25 +758,37 @@ export async function promoteEverydaySession(
   const messages = loadConversationMessages(deps.db, sessionId, knownSecrets);
 
   if (req.target === "note") {
-    const fileName = req.filename
-      ? assertSafeFilename(req.filename)
-      : `${slug}-${dateStr}-${suffix}.md`;
     const markdown = renderNoteMarkdown(session, title, messages, now);
-    const fullPath = writeContainedMarkdown(deps.home, "notes", fileName, markdown);
+    const { fileName, fullPath } = writePromotedMarkdown(
+      deps.home,
+      "notes",
+      req.filename,
+      `${slug}-${dateStr}-${suffix}`,
+      markdown,
+    );
     return { target: "note", path: fullPath, fileName, markdown };
   }
 
-  const prdFileName = req.filename ? assertSafeFilename(req.filename) : `${slug}-${suffix}.md`;
+  const prdBaseName = `${slug}-${suffix}`;
   const prdMarkdown = renderPrdMarkdown(session, title, fallbackPurpose, messages, now);
 
   if (req.target === "prd") {
-    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
+    const { fileName: prdFileName, fullPath: prdPath } = writePromotedMarkdown(
+      deps.home,
+      "prds",
+      req.filename,
+      prdBaseName,
+      prdMarkdown,
+    );
     return { target: "prd", path: prdPath, fileName: prdFileName, markdown: prdMarkdown };
   }
 
   if (req.path) {
     if (!isAbsolute(req.path) || req.path.startsWith("-") || req.path.includes("\0")) {
       throw badRequest("Project path must be an absolute path", "invalid_project_path");
+    }
+    if (req.filename) {
+      assertExplicitDestinationAvailable(deps.home, "prds", req.filename);
     }
     const result = await deps.afInvoke({
       argv: ["project", "add", req.path],
@@ -695,7 +805,13 @@ export async function promoteEverydaySession(
     }
     const parsed = parseProjectAddOutput(result);
     const projectId = parsed.ok ? parsed.project.id : null;
-    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
+    const { fullPath: prdPath } = writePromotedMarkdown(
+      deps.home,
+      "prds",
+      req.filename,
+      prdBaseName,
+      prdMarkdown,
+    );
     return {
       target: "project",
       action: "registered_project",
@@ -714,7 +830,13 @@ export async function promoteEverydaySession(
 
   if (req.projectId) {
     const project = deps.projects.get(req.projectId);
-    const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
+    const { fullPath: prdPath } = writePromotedMarkdown(
+      deps.home,
+      "prds",
+      req.filename,
+      prdBaseName,
+      prdMarkdown,
+    );
     return {
       target: "project",
       action: "draft_card",
@@ -731,7 +853,13 @@ export async function promoteEverydaySession(
     };
   }
 
-  const prdPath = writeContainedMarkdown(deps.home, "prds", prdFileName, prdMarkdown);
+  const { fullPath: prdPath } = writePromotedMarkdown(
+    deps.home,
+    "prds",
+    req.filename,
+    prdBaseName,
+    prdMarkdown,
+  );
   return {
     target: "project",
     action: "draft_card",
