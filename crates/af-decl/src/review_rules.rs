@@ -1,5 +1,4 @@
 use serde_json::Value as J;
-use std::collections::BTreeMap;
 
 use crate::error::DeclError;
 use crate::schema::{Cx, R, boolean, index, obj, rel_glob, seq, text};
@@ -430,22 +429,26 @@ pub fn resolve<'a, F>(
 where
     F: Fn(&str) -> Option<&'a [u8]>,
 {
-    let mut grouped: BTreeMap<(String, String, String, String), Vec<String>> = BTreeMap::new();
+    type RuleKey = (String, String, String, String);
+    let mut grouped: Vec<(RuleKey, Vec<String>)> = Vec::new();
     for file in files {
         let Some((rule_id, source, pattern, body)) =
             resolve_file(file, repo_rules, profile_rules, &load_builtin)
         else {
             continue;
         };
-        grouped
-            .entry((source, rule_id, pattern, body))
-            .or_default()
-            .push(file.clone());
+        let key = (source, rule_id, pattern, body);
+        if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| *k == key) {
+            list.push(file.clone());
+        } else {
+            grouped.push((key, vec![file.clone()]));
+        }
     }
+    af_core::sort::ord(&mut grouped);
     let groups = grouped
         .into_iter()
         .map(|((source, rule_id, pattern, body), mut matched)| {
-            matched.sort();
+            af_core::sort::ord(&mut matched);
             matched.dedup();
             RuleGroup {
                 rule_id,

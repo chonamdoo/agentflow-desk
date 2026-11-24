@@ -894,16 +894,34 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
-    /// Providers whose reviewer failed to authenticate (display only, §21).
     pub unauthenticated: Vec<String>,
-    /// Another live `continue` owns the review job: nothing was launched,
-    /// ended or recorded.
     pub busy: bool,
-    /// A budget-enabled snapshot was stale; no new batch was attempted.
     pub deferred: bool,
+    pub timed_out: bool,
 }
 
-/// The run's review-job owner directory (`ctl/owner` = `(pid, start_time)`).
+impl Ran {
+    fn plain(appended: Vec<u64>, busy: bool, deferred: bool) -> Self {
+        Self {
+            appended,
+            unauthenticated: Vec::new(),
+            busy,
+            deferred,
+            timed_out: false,
+        }
+    }
+
+    fn timed_out(appended: Vec<u64>) -> Self {
+        Self {
+            appended,
+            unauthenticated: Vec::new(),
+            busy: false,
+            deferred: false,
+            timed_out: true,
+        }
+    }
+}
+
 const JOB_DIR: &str = "review-job";
 
 fn me() -> Option<(u32, u64)> {
@@ -916,6 +934,45 @@ fn job_owner(root: &Path) -> Option<(u32, u64)> {
         crate::scope::read_small_regular_file(&root.join(JOB_DIR).join("ctl").join("owner"))?;
     let (pid, start) = text.trim().split_once(':')?;
     Some((pid.parse().ok()?, start.parse().ok()?))
+}
+
+pub(crate) fn live_owner(root: &Path) -> Option<(u32, u64)> {
+    job_owner(root).filter(|(pid, start)| {
+        *pid != std::process::id() && af_sandbox::still_running(*pid, *start)
+    })
+}
+
+pub(crate) fn running_note(
+    common: Option<&Path>,
+    records: &[Record],
+    run: &str,
+    decision: &af_core::Decision,
+    next_command: Option<&str>,
+    waited_s: Option<u64>,
+) -> Option<String> {
+    let af_core::Decision::Review = decision else {
+        return None;
+    };
+    let root = verify::read_root(common, records, run)?;
+    live_owner(&root)?;
+    let owner = root.join(JOB_DIR).join("ctl").join("owner");
+    let elapsed = fs::metadata(owner)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .map_or(0, |d| d.as_secs());
+    let next = next_command.unwrap_or("af continue");
+    Some(match waited_s {
+        Some(waited) => format!(
+            "review is running in another process (started {elapsed}s ago); this call waited {waited}s for it; \
+             the run is not stuck — do not end the session; {}: `{next}`",
+            verify::RUNNING_ADVICE
+        ),
+        None => format!(
+            "review is running in another process (started {elapsed}s ago); the run is not stuck — do not end \
+             the session; run `{next}` again (wait 30-60 s between calls)"
+        ),
+    })
 }
 
 /// Whether this process still owns the review job.
@@ -1311,24 +1368,35 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Declare `scope_ctx_slot` BEFORE `lock` so every early return drops `lock`
     // before `ControlLeafGuard::drop` runs (#165 M6).
     let mut scope_ctx_slot: Option<crate::scope::WorkScopeContext> = None;
-    let lock = cx
-        .dir
-        .lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() {
-                (
-                    "interrupted; the reviewers were ended and nothing was recorded".into(),
-                    130,
-                )
-            } else if e.kind() == std::io::ErrorKind::TimedOut {
-                (
-                    format!("busy: timed out waiting for run {} lock", cx.run),
-                    3,
-                )
-            } else {
-                (format!("run lock: {e}"), 1)
-            }
-        })?;
+    let lock_res = match cx
+        .wait_budget
+        .and_then(|b| b.borrow_mut().next_lock_deadline())
+    {
+        Some(dl) => cx.dir.try_lock_until(dl),
+        None => cx.dir.lock_timeout(crate::scope::GATE_LOCK_TIMEOUT),
+    };
+    let lock = match lock_res {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted || af_sandbox::interrupted() => {
+            return Err((
+                "interrupted; the reviewers were ended and nothing was recorded".into(),
+                130,
+            ));
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::TimedOut
+                && cx.wait_budget.is_some_and(|b| b.borrow().bounded()) =>
+        {
+            return Ok(Ran::timed_out(appended));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err((
+                format!("busy: timed out waiting for run {} lock", cx.run),
+                3,
+            ));
+        }
+        Err(e) => return Err((format!("run lock: {e}"), 1)),
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -1336,14 +1404,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Err((format!("run_not_live: run {} is paused", cx.run), 2));
     }
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
-    // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
     let tree_hash = records
         .iter()
         .rev()
@@ -1354,18 +1416,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             _ => None,
         })
         .unwrap_or_else(|| sha.to_owned());
-    // One review job per run at a time (INV-4): a live owner means another
-    // `continue` is running it — launch, end and record nothing.
     let root = verify::run_root_path(cx.common, &records, cx.run)?;
     if let Some((pid, start)) = job_owner(&root)
         && af_sandbox::still_running(pid, start)
     {
-        return Ok(Ran {
-            appended,
-            busy: true,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, true, false));
     }
     let budget = af_core::next::fold(&records)
         .policy()
@@ -1390,12 +1445,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 orphans,
                 &vec![None; n],
             )?);
-            return Ok(Ran {
-                appended,
-                busy: false,
-                deferred: true,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, false, true));
         }
         let decision = af_core::next::fold(&records).decide();
         let launch_due = match decision {
@@ -1416,12 +1466,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             _ => false,
         };
         if !launch_due {
-            return Ok(Ran {
-                appended,
-                busy: false,
-                deferred: true,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, false, true));
         }
     }
     let profile = run_profile(cx.dir, &records);
@@ -1465,23 +1510,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             facts,
             &vec![None; n],
         )?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
 
     if budget.is_some()
         && af_core::budget::admission(&records, budget.as_ref(), slots.len() as u64).is_err()
     {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: true,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, true));
     }
     // Confirm earlier reviewers ended and sweep abandoned directories BEFORE
     // joining `control-<pid>` (while still `Outside`, #165 M4), without creating
@@ -1698,7 +1733,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // the bundle fact blocks (`bundle_invalid`, §8.3 V22).
     if damaged {
         let _ = fs::remove_dir_all(&base_dir);
-        let dmg_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        let dmg_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
+            match cx.dir.try_lock_until(dl) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Ok(Ran::timed_out(appended));
+                }
+                Err(e) => return Err((format!("run lock: {e}"), 1)),
+            }
+        } else {
+            crate::scope::acquire_run_lock(cx.dir, cx.run)?
+        };
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &dmg_lock)?;
         crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
@@ -1712,12 +1757,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             return Err((format!("run_not_live: run {} is paused", cx.run), 2));
         }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
-            return Ok(Ran {
-                appended,
-                busy: true,
-                deferred: false,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, true, false));
         }
         let state = skill_copies_state(cx.dir, &fresh).unwrap_or(BundleState::Mismatch);
         appended.extend(verify::append_held(
@@ -1730,12 +1770,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             )],
             &[None],
         )?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
     // §35 9: the worker notes for the reviewed sha — computed once, so
     // every reviewer of the job gets the same bytes (#25).
@@ -1860,7 +1895,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         }
     };
     if !pre.is_empty() {
-        let pre_lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+        let pre_lock = if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
+            match cx.dir.try_lock_until(dl) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Ok(Ran::timed_out(appended));
+                }
+                Err(e) => return Err((format!("run lock: {e}"), 1)),
+            }
+        } else {
+            crate::scope::acquire_run_lock(cx.dir, cx.run)?
+        };
         crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &pre_lock)?;
         crate::scope::check_not_held(cx.common, cx.run)?;
         if af_sandbox::interrupted() {
@@ -1874,12 +1919,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             return Err((format!("run_not_live: run {} is paused", cx.run), 2));
         }
         if !review_job_still_valid(&fresh, invocation, sha, &tree_hash) || !owns_job(&root) {
-            return Ok(Ran {
-                appended,
-                busy: true,
-                deferred: false,
-                unauthenticated: Vec::new(),
-            });
+            return Ok(Ran::plain(appended, true, false));
         }
         for name in &render_names {
             cx.dir
@@ -1911,6 +1951,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let mut superseded = false;
     let mut refused: Option<Fail> = None;
     let mut leaf_cleanup_failed = false;
+    let mut any_spawned = false;
     for (slot_idx, slot) in slots.iter().enumerate() {
         if !results.is_empty() {
             crate::seams::fault("review.between_slots")?;
@@ -2211,6 +2252,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             }
             _ => None,
         };
+        if outcome.as_ref().is_some_and(|o| o.spawn_errno.is_none()) {
+            any_spawned = true;
+            if let Some(wb) = cx.wait_budget {
+                wb.borrow_mut().mark_launched();
+            }
+        }
         if refused.is_some() || superseded {
             break;
         }
@@ -2465,16 +2512,22 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         {
             appended.extend(keep_observed_costs(cx, &results)?);
         }
-        return Ok(Ran {
-            appended,
-            busy: true,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, true, false));
     }
     crate::seams::fault("review.collected")?;
-    // Under the lock again (CONTRACTS.md §12: 60s non-gate run lock): append only if not interrupted and job stands (#152 M9).
-    let lock = crate::scope::acquire_run_lock(cx.dir, cx.run)?;
+    let lock = if !any_spawned
+        && let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline())
+    {
+        match cx.dir.try_lock_until(dl) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return Ok(Ran::timed_out(appended));
+            }
+            Err(e) => return Err((format!("run lock: {e}"), 1)),
+        }
+    } else {
+        crate::scope::acquire_run_lock(cx.dir, cx.run)?
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     if af_sandbox::interrupted() {
         return Err((
@@ -2490,20 +2543,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         && (!current_job || !owns_job(&root))
     {
         appended.extend(keep_observed_costs_locked(cx, &lock, &records, &results)?);
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: true,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, true));
     }
     if verify::ended(&records) || !current_job {
-        return Ok(Ran {
-            appended,
-            busy: false,
-            deferred: false,
-            unauthenticated: Vec::new(),
-        });
+        return Ok(Ran::plain(appended, false, false));
     }
     for done in results {
         if let Some(error) = done.provider_error {
@@ -2550,6 +2593,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         busy: false,
         deferred: false,
         unauthenticated,
+        timed_out: false,
     })
 }
 

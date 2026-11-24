@@ -226,7 +226,7 @@ def test_concurrent_continue_cannot_reserve_or_launch_a_second_batch(af_bin, tmp
         assert len(rh.launches(rp)) == 1
         before = reviewer_costs(rp, body)
         assert len(before) == 2 and all(c["reserved_usd"] == 0.5 for c in before)
-        second = vh.cont(rp, body, extra_env=slow)
+        second = vh.cont(rp, body, "--wait-max", "0", extra_env=slow)
         assert sh.report(second)["observed"]["review"] == "in_progress", (second.stdout, second.stderr)
         assert reviewer_costs(rp, body) == before
         out, err = first.communicate(timeout=120)

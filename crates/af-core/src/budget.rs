@@ -1,5 +1,5 @@
 //! Pure controller-spawned launch admission (§16.3). Not a billing cap.
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::decision::Blocked;
 use crate::ledger::Record;
@@ -30,8 +30,10 @@ pub fn reservation_usd(budget: &ControllerBudget) -> Option<f64> {
     (n > 0).then_some(n as f64 / SCALE)
 }
 
-fn calls(records: &[Record]) -> Result<BTreeMap<&str, (&CostCall, Option<f64>)>, Blocked> {
-    let mut latest: BTreeMap<&str, (&CostCall, Option<f64>)> = BTreeMap::new();
+type CallRow<'a> = (&'a str, &'a CostCall, Option<f64>);
+
+fn calls(records: &[Record]) -> Result<Vec<CallRow<'_>>, Blocked> {
+    let mut latest: Vec<CallRow<'_>> = Vec::new();
     for record in records {
         let Payload::CostCall(call) = &record.payload else {
             continue;
@@ -43,15 +45,22 @@ fn calls(records: &[Record]) -> Result<BTreeMap<&str, (&CostCall, Option<f64>)>,
         {
             continue;
         }
-        let previous = latest.get(call.call_id.as_str());
+        let pos = latest
+            .iter()
+            .position(|(id, _, _)| *id == call.call_id.as_str());
+        let previous = pos.map(|i| (latest[i].1, latest[i].2));
         if previous.is_some_and(|(p, r)| {
             p.kind != call.kind
-                || (r.is_some() && call.reserved_usd.is_some() && *r != call.reserved_usd)
+                || (r.is_some() && call.reserved_usd.is_some() && r != call.reserved_usd)
         }) {
             return Err(Blocked::BudgetUnknown);
         }
-        let reservation = call.reserved_usd.or_else(|| previous.and_then(|(_, r)| *r));
-        latest.insert(call.call_id.as_str(), (call, reservation));
+        let reservation = call.reserved_usd.or_else(|| previous.and_then(|(_, r)| r));
+        if let Some(i) = pos {
+            latest[i] = (call.call_id.as_str(), call, reservation);
+        } else {
+            latest.push((call.call_id.as_str(), call, reservation));
+        }
     }
     Ok(latest)
 }
@@ -61,7 +70,7 @@ fn calls(records: &[Record]) -> Result<BTreeMap<&str, (&CostCall, Option<f64>)>,
 /// another batch. The IO controller still verifies live job ownership.
 pub fn pending_review(records: &[Record], invocation: &str) -> bool {
     calls(records).is_ok_and(|calls| {
-        calls.values().any(|(c, _)| {
+        calls.iter().any(|(_, c, _)| {
             c.kind == CostKind::Reviewer
                 && c.status == CostStatus::Incomplete
                 && c.node_invocation.as_deref() == Some(invocation)
@@ -86,7 +95,7 @@ pub fn admission(
         .ok_or(Blocked::BudgetUnknown)?;
     let mut debit = 0u64;
     let mut unknown = false;
-    for (call, reservation) in calls(records)?.into_values() {
+    for (_, call, reservation) in calls(records)? {
         if call.kind == CostKind::Host {
             continue;
         }

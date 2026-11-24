@@ -1759,29 +1759,32 @@ fn attach_scope_fields(
         crate::registry::machine_sha(self_info["sha256"].as_str().unwrap_or_default());
     let kit = crate::registry::doctor_kit(common, leader, &machine_sha)?;
     // Union board & scope pending entries per run ID so neither hides the other (#158 M10).
-    let mut by_run: BTreeMap<
-        String,
-        (
-            std::collections::BTreeSet<String>,
-            std::collections::BTreeSet<String>,
-        ),
-    > = BTreeMap::new();
+    type PendingByRun = (String, (Vec<String>, Vec<String>));
+    let mut by_run: Vec<PendingByRun> = Vec::new();
     let mut other_entries = Vec::new();
     for entry in pending_run_cleanup_entries(leader, common)
         .into_iter()
         .chain(crate::roles::pending_role_cleanup_entries())
     {
         if let Some(rid) = entry["run"].as_str() {
-            let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
+            let (p_set, r_set) = if let Some((_, pair)) = by_run.iter_mut().find(|(k, _)| k == rid)
+            {
+                pair
+            } else {
+                by_run.push((rid.to_owned(), (Vec::new(), Vec::new())));
+                &mut by_run.last_mut().expect("just pushed").1
+            };
             if let Some(arr) = entry["pending"].as_array() {
                 for item in arr.iter().filter_map(Value::as_str) {
-                    p_set.insert(item.to_owned());
+                    if !p_set.iter().any(|x| x == item) {
+                        p_set.push(item.to_owned());
+                    }
                 }
             }
             if let Some(arr) = entry["recovery"].as_array() {
                 for item in arr.iter().filter_map(Value::as_str) {
-                    if item != "next_af_call" {
-                        r_set.insert(item.to_owned());
+                    if item != "next_af_call" && !r_set.iter().any(|x| x == item) {
+                        r_set.push(item.to_owned());
                     }
                 }
             }
@@ -1789,11 +1792,14 @@ fn attach_scope_fields(
             other_entries.push(entry);
         }
     }
-    for (rid, (p_set, r_set)) in by_run {
+    af_core::sort::by(&mut by_run, &mut |a, b| a.0.cmp(&b.0));
+    for (rid, (mut p_set, mut r_set)) in by_run {
+        af_core::sort::ord(&mut p_set);
+        af_core::sort::ord(&mut r_set);
         req_pending.push(json!({
             "run": rid,
-            "pending": p_set.into_iter().collect::<Vec<_>>(),
-            "recovery": r_set.into_iter().collect::<Vec<_>>(),
+            "pending": p_set,
+            "recovery": r_set,
         }));
     }
     req_pending.extend(other_entries);

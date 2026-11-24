@@ -334,7 +334,7 @@ impl Set {
             .flatten()
             .map(|(n, _)| n)
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         names.dedup();
         names.iter().filter_map(|n| self.skills.get(*n)).collect()
     }
@@ -1162,7 +1162,7 @@ pub fn overlay_with_context(
         .iter()
         .filter(|e| e["composition"].is_null() || e["composition"] == key)
         .collect();
-    staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    af_core::sort::by_key(&mut staged, |e| e["seq"].as_u64().unwrap_or(0));
     set.staged_seq_max = staged.last().and_then(|e| e["seq"].as_u64());
     for e in &staged {
         let (Some(name), Some(node)) = (e["name"].as_str(), e["node"].as_str()) else {
@@ -1355,12 +1355,8 @@ pub fn overlay_with_context(
         }
     }
     if ctx.is_some() {
-        let active: std::collections::BTreeSet<String> = set
-            .nodes
-            .values()
-            .flatten()
-            .map(|(n, _)| n.clone())
-            .collect();
+        let active: std::collections::BTreeSet<String> =
+            af_core::sort::btree_set(set.nodes.values().flatten().map(|(n, _)| n.clone()));
         set.skills.retain(|n, _| active.contains(n));
     }
     set.errors.dedup();
@@ -1502,7 +1498,7 @@ pub fn registered(
             .filter_map(|e| e.file_name().to_str().map(str::to_owned))
             .filter(|n| af_decl::schema::is_name(n))
             .collect();
-        names.sort();
+        af_core::sort::ord(&mut names);
         for name in names {
             let rel = format!("{dir}/{name}");
             push(name, tier, Some(rel));
@@ -1626,8 +1622,8 @@ pub fn companions_with_root(leader: &Path, user_root: Option<&Path>, skill: &Ski
             }
         }
     }
-    found.sort();
-    skipped.sort();
+    af_core::sort::ord(&mut found);
+    af_core::sort::ord(&mut skipped);
     let mut total = 0usize;
     for path in found {
         if path == "SKILL.md"

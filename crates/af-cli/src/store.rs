@@ -677,6 +677,33 @@ impl RunDir {
         self.read_ledger_inner(true)
     }
 
+    pub fn read_ledger_from(&self, offset: u64) -> io::Result<Option<Vec<u8>>> {
+        use std::io::{Seek, SeekFrom};
+
+        let fd = match openat(
+            &self.dir,
+            LEDGER,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        };
+        let st = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return Err(io::Error::other("ledger is not a regular file"));
+        }
+        if u64::try_from(st.st_size).unwrap_or(0) < offset {
+            return Ok(None);
+        }
+        let mut file = File::from(fd);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
     fn read_ledger_inner(&self, quiet: bool) -> io::Result<Vec<u8>> {
         #[cfg(feature = "test-seams")]
         if std::env::var("AF_TEST_FAULT")
@@ -798,6 +825,53 @@ impl RunDir {
                 _file: file,
                 owner_dir,
             })
+        }
+    }
+
+    pub fn try_lock_until(&self, deadline: std::time::Instant) -> io::Result<RunLock> {
+        let timed_out = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the bound has passed; the run lock was not tried",
+            )
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        self.ensure_lock_names(false)?;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let (file, held) = self.open_verified_run_lock()?;
+            if std::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(timed_out());
+                    }
+                    let lock = self.finish_run_lock(file, &held)?;
+                    if std::time::Instant::now() >= deadline {
+                        drop(lock);
+                        return Err(timed_out());
+                    }
+                    return Ok(lock);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(20).min(deadline.saturating_duration_since(now)),
+            );
         }
     }
 
@@ -2246,6 +2320,47 @@ mod tests {
         assert_eq!(after.error, None);
         assert_eq!(after.ledger.records.len(), 6);
         drop(lock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_lock_until_never_attempts_past_deadline() {
+        let root = std::env::temp_dir().join(format!("af-store-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000005";
+        std::fs::create_dir_all(root.join("agent-flow/runs").join(run)).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let late = dir.try_lock_until(past);
+        assert_eq!(late.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(dir.try_lock_until(soon).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_lock_until_never_acquires_after_last_sleep() {
+        let root = std::env::temp_dir().join(format!("af-store-lastsleep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000006";
+        std::fs::create_dir_all(root.join("agent-flow/runs").join(run)).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let mut late = 0usize;
+        for _ in 0..10 {
+            let held = dir.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                drop(held);
+            });
+            let result = dir.try_lock_until(deadline);
+            let returned_at = std::time::Instant::now();
+            releaser.join().unwrap();
+            if result.is_ok() && returned_at >= deadline {
+                late += 1;
+            }
+        }
+        assert_eq!(late, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

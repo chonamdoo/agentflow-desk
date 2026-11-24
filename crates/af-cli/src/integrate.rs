@@ -159,7 +159,7 @@ impl View {
                 let mut paths: Vec<String> = fields
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .collect();
-                paths.sort();
+                af_core::sort::ord(&mut paths);
                 paths.dedup();
                 Ok(Step::Conflict(paths))
             }

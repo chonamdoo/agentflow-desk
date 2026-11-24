@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod abort_request;
+mod attach;
 mod board;
 mod capacity;
 mod claim;
@@ -125,7 +126,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af cancel --run <uuidv7> (--task <id>|--all) \
                      | af status [--run <uuidv7>] [--worktree <int-<run>|path>] [--summary] | af status --board [--run <uuidv7>] \
                      | af continue [--run <uuidv7>] [--worktree <int-<run>|path>] [--take-over] \
-                     [--approve <token>] [--clear-stale-lock] \
+                     [--approve <token>] [--clear-stale-lock] [--wait-max <s>] \
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
                      | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \

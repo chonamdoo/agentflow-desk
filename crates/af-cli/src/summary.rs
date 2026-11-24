@@ -7,8 +7,6 @@
 //! included (#232); the worker's own statements are shown under `claims`.
 //! Nothing is written.
 
-use std::collections::BTreeMap;
-
 use af_core::ledger::Record;
 use af_core::record::{CostStatus, EdgeClass, Payload, VerifyResult};
 use serde_json::{Value, json};
@@ -47,9 +45,16 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
     let sha = done_sha.or_else(|| tree.map(|t| t.sha.clone()));
     let at = |s: &str| sha.as_deref() == Some(s);
 
-    let mut verify: BTreeMap<String, Value> = BTreeMap::new();
-    let mut observed_by_stack: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut review: BTreeMap<String, Value> = BTreeMap::new();
+    let upsert = |entries: &mut Vec<(String, Value)>, key: String, val: Value| {
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
+            *slot = val;
+        } else {
+            entries.push((key, val));
+        }
+    };
+    let mut verify: Vec<(String, Value)> = Vec::new();
+    let mut observed_by_stack: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut review: Vec<(String, Value)> = Vec::new();
     let mut integrity = Value::Null;
     let mut tree_hash = tree.and_then(|t| t.tree_hash.clone());
     for r in records {
@@ -57,7 +62,8 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
             Payload::EvidenceVerify(v) if at(&v.sha) && v.result != VerifyResult::Incomplete => {
                 tree_hash.get_or_insert_with(|| v.tree_hash.clone());
                 let stack = v.stack_id.clone().unwrap_or_else(|| "default".into());
-                verify.insert(
+                upsert(
+                    &mut verify,
                     stack.clone(),
                     json!({"stack": stack, "result": name(&v.result), "flaky": v.flaky,
                            "receipt": v.receipt.as_ref().map(|x| json!({"sha256": x.sha256, "bytes": x.bytes}))}),
@@ -82,10 +88,15 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
                         }
                     }
                 }
-                observed_by_stack.insert(stack, stack_observed);
+                if let Some((_, slot)) = observed_by_stack.iter_mut().find(|(k, _)| *k == stack) {
+                    *slot = stack_observed;
+                } else {
+                    observed_by_stack.push((stack, stack_observed));
+                }
             }
             Payload::EvidenceReview(v) if at(&v.sha) => {
-                review.insert(
+                upsert(
+                    &mut review,
                     v.reviewer.clone(),
                     json!({"reviewer": v.reviewer, "verdict": name(&v.verdict),
                            "output": v.output.as_ref().map(|o| json!({"sha256": o.sha256, "bytes": o.bytes}))}),
@@ -126,7 +137,8 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
     let mut opened: Vec<String> = Vec::new();
     let mut answered: Vec<String> = Vec::new();
     let (mut rework, mut revision) = (0u64, 0u64);
-    let mut calls: BTreeMap<String, (CostStatus, Option<f64>)> = BTreeMap::new();
+    type CallEntry = (String, (CostStatus, Option<f64>));
+    let mut calls: Vec<CallEntry> = Vec::new();
     let mut handoff = Value::Null;
     for r in records {
         match &r.payload {
@@ -135,7 +147,11 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
             Payload::EdgeTaken(e) if e.class == EdgeClass::Rework => rework += 1,
             Payload::EdgeTaken(e) if e.class == EdgeClass::Revision => revision += 1,
             Payload::CostCall(c) => {
-                calls.insert(c.call_id.clone(), (c.status, c.usd));
+                if let Some((_, slot)) = calls.iter_mut().find(|(k, _)| *k == c.call_id) {
+                    *slot = (c.status, c.usd);
+                } else {
+                    calls.push((c.call_id.clone(), (c.status, c.usd)));
+                }
             }
             Payload::HandoffWritten(h) if h.valid => {
                 handoff = json!({"handoff_sha256": h.sha256, "open_decisions": h.open_decisions});
@@ -143,12 +159,15 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
             _ => {}
         }
     }
+    af_core::sort::by(&mut verify, &mut |a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut observed_by_stack, &mut |a, b| a.0.cmp(&b.0));
+    af_core::sort::by(&mut review, &mut |a, b| a.0.cmp(&b.0));
     let open: Vec<&String> = opened.iter().filter(|d| !answered.contains(d)).collect();
     let unobserved = calls
-        .values()
-        .filter(|(status, usd)| *status == CostStatus::Incomplete || usd.is_none())
+        .iter()
+        .filter(|(_, (status, usd))| *status == CostStatus::Incomplete || usd.is_none())
         .count();
-    let usd = (unobserved == 0).then(|| calls.values().filter_map(|(_, u)| *u).sum::<f64>());
+    let usd = (unobserved == 0).then(|| calls.iter().filter_map(|(_, (_, u))| *u).sum::<f64>());
 
     let changed = tree.map_or(Value::Null, |t| {
         json!({"n": t.changed_paths.len(), "digest": t.changed_paths_digest,
@@ -163,9 +182,9 @@ pub fn card_with_dir(run: &str, records: &[Record], dir: Option<&RunDir>) -> Opt
         "tree_hash": tree_hash,
         "base_oid": tree.map(|t| t.diff.base_oid.clone()),
         "changed_paths": changed,
-        "verify": verify.into_values().collect::<Vec<_>>(),
-        "observed": observed_by_stack.into_values().flatten().collect::<Vec<_>>(),
-        "review": review.into_values().collect::<Vec<_>>(),
+        "verify": verify.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "observed": observed_by_stack.into_iter().flat_map(|(_, v)| v).collect::<Vec<_>>(),
+        "review": review.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
         "spec": spec,
         "integrity": integrity,
         "decisions": {"opened": opened.len(), "answered": answered.len(), "open": open},

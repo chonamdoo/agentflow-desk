@@ -1340,7 +1340,7 @@ fn record_of(root: &Root) -> (Option<Vec<u8>>, Map<String, Value>) {
 fn plan_materialize(
     root: &Root,
     leader: &Path,
-    desired: &BTreeMap<String, (Tree, Value)>,
+    desired: &[(String, (Tree, Value))],
     remove: &BTreeSet<String>,
 ) -> Result<Plan, String> {
     let (record_bytes, mut record) = record_of(root);
@@ -1409,7 +1409,7 @@ fn plan_materialize(
         record.insert(name.clone(), rec.clone());
     }
     for name in remove {
-        if desired.contains_key(name) || !record.contains_key(name) {
+        if desired.iter().any(|(k, _)| k == name) || !record.contains_key(name) {
             continue;
         }
         let rel = format!("{}/{name}", ss::MATERIAL_DIR);
@@ -1469,11 +1469,19 @@ pub(crate) fn removal(
     name: &str,
 ) -> Result<(Vec<Change>, Vec<String>), String> {
     let remove: BTreeSet<String> = af_core::sort::btree_set([name.to_owned()]);
-    let plan = plan_materialize(root, leader, &BTreeMap::new(), &remove)?;
+    let plan = plan_materialize(root, leader, &[], &remove)?;
     Ok((plan.changes, plan.prune))
 }
 
 // --- the shared write path --------------------------------------------------------------------------
+
+fn push_tree(trees: &mut Vec<(String, (Tree, Value))>, name: String, tree: Tree, rec: Value) {
+    if let Some((_, slot)) = trees.iter_mut().find(|(k, _)| *k == name) {
+        *slot = (tree, rec);
+    } else {
+        trees.push((name, (tree, rec)));
+    }
+}
 
 struct Job<'a> {
     verb: &'static str,
@@ -1481,7 +1489,7 @@ struct Job<'a> {
     r: &'a skill_apply::Ready,
     team_before: Option<Vec<u8>>,
     team_after: Option<String>,
-    trees: BTreeMap<String, (Tree, Value)>,
+    trees: Vec<(String, (Tree, Value))>,
     remove: BTreeSet<String>,
     ops: Vec<Value>,
     fetched: Vec<Value>,
@@ -1508,7 +1516,7 @@ impl<'a> Job<'a> {
             r,
             team_after: None,
             team_before,
-            trees: BTreeMap::new(),
+            trees: Vec::new(),
             remove: BTreeSet::new(),
             ops: Vec::new(),
             fetched: Vec::new(),
@@ -1597,8 +1605,8 @@ impl<'a> Job<'a> {
                             if f.refusal == Some("skills_out_of_sync")
                                 && self
                                     .trees
-                                    .keys()
-                                    .any(|n| f.message.contains(&format!("{n:?}")))
+                                    .iter()
+                                    .any(|(n, _)| f.message.contains(&format!("{n:?}")))
                                 && !self.errors.contains(f)
                             {
                                 self.errors.push(f.clone());
@@ -1653,6 +1661,7 @@ impl<'a> Job<'a> {
                     backup: false,
                 });
             }
+            af_core::sort::by(&mut self.trees, &mut |a, b| a.0.cmp(&b.0));
             match plan_materialize(&self.r.root, &h.leader, &self.trees, &self.remove) {
                 Ok(plan) => {
                     changes.extend(plan.changes);
@@ -2166,7 +2175,7 @@ fn add_from(verb: &Verb) -> Outcome {
     // could not be, which is said once).
     let mut cache: Option<Option<PathBuf>> = None;
     let mut no_cache = false;
-    let mut listings: BTreeMap<String, Result<Listing, String>> = BTreeMap::new();
+    let mut listings: Vec<(String, Result<Listing, String>)> = Vec::new();
     let mut picked: Vec<Picked> = Vec::new();
     for (name, source) in subjects {
         let Some(src) = source_of(&decls, source) else {
@@ -2197,9 +2206,14 @@ fn add_from(verb: &Verb) -> Outcome {
             }
         }
         let dir: Option<&Path> = cache.as_ref().and_then(|c| c.as_deref());
-        let listing = listings.entry(src.id.clone()).or_insert_with(|| {
-            source_listing(&tools, dir, &leader, &src, *dry_run, &mut w.fetched)
-        });
+        let idx = if let Some(i) = listings.iter().position(|(id, _)| id == &src.id) {
+            i
+        } else {
+            let res = source_listing(&tools, dir, &leader, &src, *dry_run, &mut w.fetched);
+            listings.push((src.id.clone(), res));
+            listings.len() - 1
+        };
+        let listing = &listings[idx].1;
         match listing {
             // A source that cannot be read is said once, whatever the
             // number of its subjects.
@@ -2266,7 +2280,7 @@ fn add_from(verb: &Verb) -> Outcome {
                           "commit": commit, "digest": digest, "node": node}),
         );
         let rec = record_entry(&src, &chosen, commit.as_deref(), &tree);
-        w.trees.insert(name, (tree, rec));
+        push_tree(&mut w.trees, name, tree, rec);
     }
     w.finish(&decls)
 }
@@ -2327,7 +2341,7 @@ fn sync(refresh: bool, dry_run: bool) -> Outcome {
                 }
                 let rec = record_entry(src, &pin.path, pin.commit.as_deref(), &tree);
                 w.ops.push(json!({"op": "materialize", "name": pin.name, "source": src.id, "digest": pin.digest}));
-                w.trees.insert(pin.name.clone(), (tree, rec));
+                push_tree(&mut w.trees, pin.name.clone(), tree, rec);
             }
         }
     }
@@ -2562,7 +2576,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                                           "digest": {"before": p.digest, "after": digest}}),
                         );
                         let rec = record_entry(src, &p.path, Some(&commit), &tree);
-                        w.trees.insert(p.name.clone(), (tree, rec));
+                        push_tree(&mut w.trees, p.name.clone(), tree, rec);
                     }
                 }
                 "tarball" => {
@@ -2617,7 +2631,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                                               "digest": {"before": p.digest, "after": digest}}));
                         }
                         let rec = record_entry(&moved, &p.path, None, &tree);
-                        w.trees.insert(p.name.clone(), (tree, rec));
+                        push_tree(&mut w.trees, p.name.clone(), tree, rec);
                     }
                     if name.is_some() && all_pins.iter().filter(|p| p.source == id).count() > 1 {
                         w.warnings.push(finding(
@@ -2641,7 +2655,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                             .push(json!({"op": "update", "name": p.name, "source": id,
                                           "digest": {"before": p.digest, "after": digest}}));
                         let rec = record_entry(src, &p.path, None, &tree);
-                        w.trees.insert(p.name.clone(), (tree, rec));
+                        push_tree(&mut w.trees, p.name.clone(), tree, rec);
                     }
                 }
             }

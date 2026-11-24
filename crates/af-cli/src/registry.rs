@@ -237,9 +237,10 @@ fn resolve_registrations_inner(
     projects: &BTreeMap<String, RegisteredProject>,
     recovery: bool,
 ) -> RegistrationResults {
-    let mut replaced = BTreeSet::new();
-    let mut resolved: BTreeMap<_, _> =
-        af_core::sort::btree_map(projects.iter().map(|(id, project)| {
+    let mut replaced: Vec<String> = Vec::new();
+    let mut resolved: Vec<_> = projects
+        .iter()
+        .map(|(id, project)| {
             let registration = project.locate_registration(state_root, recovery);
             if let Ok(Some(registration)) = &registration {
                 replaced.extend(registration.replaces.iter().cloned());
@@ -248,16 +249,16 @@ fn resolve_registrations_inner(
                 id.clone(),
                 registration.map_err(|error| project.path_error(error)),
             )
-        }));
-    for id in replaced {
-        if !matches!(
-            resolved.get(&id),
-            Some(Ok(Some(registration)))
-                if registration.pin_present || !repo_is_idle(&registration.common)
-        ) {
-            resolved.remove(&id);
-        }
-    }
+        })
+        .collect();
+    resolved.retain(|(id, result)| {
+        !replaced.contains(id)
+            || matches!(
+                result,
+                Ok(Some(registration))
+                    if registration.pin_present || !repo_is_idle(&registration.common)
+            )
+    });
     af_core::sort::btree_map(
         resolved
             .into_iter()

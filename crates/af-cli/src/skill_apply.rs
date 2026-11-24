@@ -329,8 +329,8 @@ fn host_delivery(h: &Here, decls: &Decls, s: &Skill) -> String {
 }
 
 /// The export roots of the registered hosts: `root → hosts`.
-fn export_roots(record: &KitRecord) -> BTreeMap<&'static str, Vec<String>> {
-    let mut out: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+fn export_roots(record: &KitRecord) -> Vec<(&'static str, Vec<String>)> {
+    let mut out: Vec<(&'static str, Vec<String>)> = Vec::new();
     for host in record.value["hooks"]["hosts"]
         .as_array()
         .into_iter()
@@ -339,10 +339,15 @@ fn export_roots(record: &KitRecord) -> BTreeMap<&'static str, Vec<String>> {
         if let Some(host) = host.as_str()
             && let Some(root) = skill_export::root_of(host)
         {
-            out.entry(root).or_default().push(host.to_owned());
+            if let Some((_, hosts)) = out.iter_mut().find(|(k, _)| *k == root) {
+                hosts.push(host.to_owned());
+            } else {
+                out.push((root, vec![host.to_owned()]));
+            }
         }
     }
-    for hosts in out.values_mut() {
+    af_core::sort::by(&mut out, &mut |a, b| a.0.cmp(b.0));
+    for (_, hosts) in &mut out {
         af_core::sort::ord(hosts);
     }
     out
@@ -360,8 +365,9 @@ fn desired_exports(
     if roots.is_empty() {
         return out;
     }
-    let names: BTreeSet<&String> =
-        af_core::sort::btree_set(set.nodes.values().flatten().map(|(n, _)| n));
+    let mut names: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+    af_core::sort::ord(&mut names);
+    names.dedup();
     for name in names {
         let Some(s) = set.skills.get(name) else {
             continue;
@@ -466,10 +472,16 @@ fn plan_exports(
     };
     let owned_dirs: BTreeSet<String> = af_core::sort::btree_set(owned.keys().map(|p| dir_of(p)));
     // Desired files, by directory (one skill × one root is one unit).
-    let mut units: BTreeMap<String, Vec<Planned>> = BTreeMap::new();
+    let mut units: Vec<(String, Vec<Planned>)> = Vec::new();
     for p in desired {
-        units.entry(dir_of(&p.path)).or_default().push(p);
+        let dir = dir_of(&p.path);
+        if let Some((_, list)) = units.iter_mut().find(|(k, _)| *k == dir) {
+            list.push(p);
+        } else {
+            units.push((dir, vec![p]));
+        }
     }
+    af_core::sort::by(&mut units, &mut |a, b| a.0.cmp(&b.0));
     let mut kept: BTreeSet<String> = BTreeSet::new();
     for (dir, files) in units {
         let mut skip: Option<String> = None;

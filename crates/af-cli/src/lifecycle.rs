@@ -500,16 +500,15 @@ pub struct ContinueOpts {
     pub select: Select,
     pub take_over: bool,
     pub approve: Option<String>,
-    /// `--reject <token>` at a figure-out `decide` (proposal figure-out-graph
-    /// §3.4), with an optional `--text <reason>`.
     pub reject: Option<String>,
     pub text: Option<String>,
     pub clear_stale_lock: bool,
     pub command: Option<String>,
     pub resolve_command: Option<String>,
     pub inspect_action: Option<String>,
-    /// Internal observation phase for a bounded command; not a CLI flag.
+    pub wait_max: Option<u64>,
     observe_only: bool,
+    observe_deadline: Option<std::time::Instant>,
 }
 
 pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
@@ -563,6 +562,10 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
                 o.inspect_action = Some((*kind).to_owned());
                 i += 1;
             }
+            "--wait-max" if o.wait_max.is_none() => {
+                o.wait_max = Some(crate::attach::parse_seconds(args.get(i + 1)?)?);
+                i += 1;
+            }
             _ => return None,
         }
         i += 1;
@@ -572,7 +575,11 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
         + usize::from(o.inspect_action.is_some());
     if modes > 1
         || (modes > 0
-            && (o.take_over || o.approve.is_some() || o.reject.is_some() || o.clear_stale_lock))
+            && (o.take_over
+                || o.approve.is_some()
+                || o.reject.is_some()
+                || o.clear_stale_lock
+                || o.wait_max.is_some()))
     {
         return None;
     }
@@ -715,6 +722,30 @@ impl Writer<'_> {
 
     fn acquire(&mut self) -> Result<(), (String, u8)> {
         self.lock = Some(crate::scope::acquire_run_lock(self.dir, &self.run)?);
+        self.after_acquire()
+    }
+
+    fn acquire_with_budget(
+        &mut self,
+        budget: &std::cell::RefCell<crate::attach::WaitBudget>,
+    ) -> Result<bool, (String, u8)> {
+        let dl = budget.borrow_mut().next_lock_deadline();
+        let Some(dl) = dl else {
+            self.acquire()?;
+            return Ok(true);
+        };
+        match self.dir.try_lock_until(dl) {
+            Ok(lock) => {
+                self.lock = Some(lock);
+                self.after_acquire()?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err((format!("run lock: {e}"), 1)),
+        }
+    }
+
+    fn after_acquire(&mut self) -> Result<(), (String, u8)> {
         crate::scope::check_intent_under_lock(self.dir, self.dir.common(), &self.run, self.lock())?;
         self.reload()?;
         let has_done = self
@@ -870,14 +901,36 @@ fn mark_verify_running(
     run: &str,
     decision: &Decision,
 ) {
-    if let Some(note) = crate::verify::running_note(
+    mark_running_with_wait(common, status, records, run, decision, None);
+}
+
+fn mark_running_with_wait(
+    common: &Path,
+    status: &mut Value,
+    records: &[Record],
+    run: &str,
+    decision: &Decision,
+    waited_s: Option<u64>,
+) {
+    if let Some(note) = crate::verify::running_note_with_wait(
         Some(common),
         records,
         run,
         decision,
         status["next_command"].as_str(),
+        waited_s,
     ) {
         status["reason"] = json!("verify_running");
+        status["detail"] = json!(note);
+    } else if let Some(note) = crate::review::running_note(
+        Some(common),
+        records,
+        run,
+        decision,
+        status["next_command"].as_str(),
+        waited_s,
+    ) {
+        status["reason"] = json!("review_running");
         status["detail"] = json!(note);
     }
 }
@@ -1556,16 +1609,236 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+const OBSERVE_LOCK_HELD: &str = "run lock held during bounded managed observation";
+
 pub(crate) fn observe_for_managed(run: &str) -> Result<(), (String, u8)> {
+    observe_for_managed_bounded(run, None).map(|_| ())
+}
+
+fn observe_for_managed_bounded(
+    run: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, (String, u8)> {
+    if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        return Ok(false);
+    }
     let opts = ContinueOpts {
         select: Select {
             run: Some(run.into()),
             worktree: None,
         },
         observe_only: true,
+        observe_deadline: deadline,
         ..Default::default()
     };
-    continue_cmd(&opts).map(|_| ())
+    match continue_cmd(&opts) {
+        Ok(_) => Ok(true),
+        Err((msg, _)) if msg == OBSERVE_LOCK_HELD => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn wait_for_verify(
+    common: &Path,
+    dir: &RunDir,
+    run: &str,
+    sha: &str,
+    before: &Decision,
+    deadline: std::time::Instant,
+) -> Result<crate::attach::Waited, (String, u8)> {
+    let read = read_records(dir)?;
+    let root = verify::read_root(Some(common), &read.ledger.records, run);
+    let mut tracked: Vec<(u32, u64)> = root
+        .as_deref()
+        .map(|r| verify::in_flight_owners(r, &read.ledger.records, sha))
+        .unwrap_or_default();
+    let mut last_len = read.ledger.records.len();
+    crate::attach::wait(
+        dir,
+        run,
+        deadline,
+        &mut |records| {
+            let Some(root) = root.as_deref() else {
+                return false;
+            };
+            if records.len() != last_len {
+                last_len = records.len();
+                for owner in verify::in_flight_owners(root, records, sha) {
+                    if !tracked.contains(&owner) {
+                        tracked.push(owner);
+                    }
+                }
+            }
+            if crate::attach::any_running(&tracked) {
+                return true;
+            }
+            verify::any_in_flight_owner_alive(common, root, records, run, sha)
+        },
+        &mut |records| af_core::next::fold(records).decide() != *before,
+    )
+}
+
+fn wait_for_review(
+    common: &Path,
+    dir: &RunDir,
+    run: &str,
+    before: &Decision,
+    deadline: std::time::Instant,
+) -> Result<crate::attach::Waited, (String, u8)> {
+    let read = read_records(dir)?;
+    let root = verify::read_root(Some(common), &read.ledger.records, run);
+    let mut tracked: Vec<(u32, u64)> = root
+        .as_deref()
+        .and_then(crate::review::live_owner)
+        .into_iter()
+        .collect();
+    crate::attach::wait(
+        dir,
+        run,
+        deadline,
+        &mut |_| {
+            if let Some(root) = root.as_deref()
+                && let Some(owner) = crate::review::live_owner(root)
+                && !tracked.contains(&owner)
+            {
+                tracked.push(owner);
+            }
+            crate::attach::any_running(&tracked)
+        },
+        &mut |records| af_core::next::fold(records).decide() != *before,
+    )
+}
+
+fn lock_held_detail(next: &str) -> String {
+    format!(
+        "the run lock is held by another process; this call waited for it until its bound and wrote \
+         nothing; the run is not stuck — do not end the session; run `{next}` again"
+    )
+}
+
+fn lock_held_outcome(dir: &RunDir, run: &str, ws: Option<&str>, principal: Principal) -> Outcome {
+    let read = read_records(dir)?;
+    let raw_decision = af_core::decide_read(&read);
+    let decision = if read.error.is_none() {
+        project::shown(&read.ledger.records, &raw_decision)
+    } else {
+        raw_decision
+    };
+    let body = json!({
+        "run": run,
+        "decision": decision,
+        "appended": [],
+        "observed": {"lock": "held_by_another_process"},
+    });
+    let mut out = line(&body);
+    if let Some(name) = ws.filter(|_| read.error.is_none()) {
+        let records = &read.ledger.records;
+        let token = (principal == Principal::Human)
+            .then(|| token_of(dir, run, records))
+            .flatten();
+        let mut status = project::status_json(run, name, records, &decision, token.as_deref());
+        let next = status["next_command"]
+            .as_str()
+            .unwrap_or("af continue")
+            .to_owned();
+        status["reason"] = json!("lock_held");
+        status["detail"] = json!(lock_held_detail(&next));
+        out.push_str(&project::v1_lines(&status));
+    }
+    Ok((out, crate::exit_code(&decision)))
+}
+
+fn waiter_outcome(
+    w: &Where,
+    dir: &RunDir,
+    run: &str,
+    principal: Principal,
+    kind: &'static str,
+    waited: crate::attach::Waited,
+    waited_s: u64,
+) -> Outcome {
+    let read = read_records(dir)?;
+    let raw_decision = af_core::decide_read(&read);
+    let decision = if read.error.is_none() {
+        project::shown(&read.ledger.records, &raw_decision)
+    } else {
+        raw_decision
+    };
+    let ws = runsel::integration_ws(&read.ledger.records);
+    let mut observed = Map::new();
+    observed.insert("waited_s".into(), json!(waited_s));
+    observed.insert(
+        "wait_result".into(),
+        json!(match waited {
+            crate::attach::Waited::Settled => "settled",
+            crate::attach::Waited::OwnerGone => "owner_gone",
+            crate::attach::Waited::Deadline => "deadline",
+        }),
+    );
+    let ended = read.error.is_none() && runsel::ended(&read.ledger.records);
+    match waited {
+        crate::attach::Waited::Settled if !ended => {
+            observed.insert("deferred".into(), json!("continue"));
+            observed.insert("deferred_reason".into(), json!("result_arrived"));
+        }
+        crate::attach::Waited::OwnerGone if !ended => {
+            observed.insert("deferred".into(), json!(kind));
+            observed.insert("deferred_reason".into(), json!("owner_gone"));
+        }
+        _ => {}
+    }
+    let body = json!({
+        "run": run,
+        "decision": decision,
+        "appended": [],
+        "observed": observed,
+    });
+    let mut out = line(&body);
+    if let Some((name, _, _, _)) = ws.as_ref().filter(|_| read.error.is_none()) {
+        let records = &read.ledger.records;
+        let token = (principal == Principal::Human)
+            .then(|| token_of(dir, run, records))
+            .flatten();
+        let mut status = project::status_json(run, name, records, &decision, token.as_deref());
+        let pending = project::finish_pending(records, &af_core::next::fold(records).decide());
+        let fallback_next = format!("af continue --worktree {name}");
+        let next = status["next_command"]
+            .as_str()
+            .unwrap_or(&fallback_next)
+            .to_owned();
+        match waited {
+            crate::attach::Waited::Deadline => {
+                mark_running_with_wait(
+                    &w.common,
+                    &mut status,
+                    records,
+                    run,
+                    &decision,
+                    Some(waited_s),
+                );
+            }
+            crate::attach::Waited::Settled if !ended => {
+                if !pending {
+                    status["reason"] = json!("result_arrived");
+                    status["detail"] = json!(format!(
+                        "result arrived while waiting; this call waited {waited_s}s and starts no job; \
+                         the run is not stuck — do not end the session; run `{next}` to continue"
+                    ));
+                }
+            }
+            crate::attach::Waited::OwnerGone if !ended => {
+                status["reason"] = json!(format!("{kind}_owner_gone"));
+                status["detail"] = json!(format!(
+                    "the process that was running the {kind} ended without a result; this call waited \
+                     {waited_s}s and starts no job; the run is not stuck — do not end the session; \
+                     run `{next}` to restart it"
+                ));
+            }
+            _ => {}
+        }
+        out.push_str(&project::v1_lines(&status));
+    }
+    Ok((out, crate::exit_code(&decision)))
 }
 
 #[derive(Default)]
@@ -1822,6 +2095,11 @@ fn continue_run_in(
     let mut dir = open_run(&w.common, &run)?;
     let mut read = read_records(&dir)?;
     dir.report_appends(appends.clone());
+    let budget = std::cell::RefCell::new(if opts.observe_only {
+        crate::attach::WaitBudget::from_deadline(opts.observe_deadline)
+    } else {
+        crate::attach::WaitBudget::new(crate::attach::resolve_wait_max(opts.wait_max)?)
+    });
     let ledger_approval = (opts.approve.is_some() || opts.reject.is_some())
         && crate::scope::run_uses_delegated_scope(&w.common, &run);
     if resumed.is_none()
@@ -1832,9 +2110,20 @@ fn continue_run_in(
         && !runsel::ended(&read.ledger.records)
         && crate::managed::has_collectible(&read.ledger.records)
     {
-        observe_for_managed(&run)?;
+        let dl = budget.borrow().strict_deadline();
+        if !observe_for_managed_bounded(&run, dl)? {
+            let principal =
+                principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
+            let ws_name = runsel::integration_ws(&read.ledger.records).map(|w| w.0);
+            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal);
+        }
         crate::seams::fault("continue.before_collect")?;
-        crate::managed::collect_for_continue(&run, &mut progress.collected)?;
+        if !crate::managed::collect_for_continue_bounded(&run, &mut progress.collected, dl)? {
+            let principal =
+                principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
+            let ws_name = runsel::integration_ws(&read.ledger.records).map(|w| w.0);
+            return lock_held_outcome(&dir, &run, ws_name.as_deref(), principal);
+        }
         read = read_records(&dir)?;
     }
     if read.error.is_some() {
@@ -1895,29 +2184,93 @@ fn continue_run_in(
             ));
         }
     }
+    if !opts.observe_only
+        && !opts.take_over
+        && opts.approve.is_none()
+        && opts.reject.is_none()
+        && !opts.clear_stale_lock
+        && !runsel::ended(&read.ledger.records)
+        && let Some(dl) = budget.borrow().strict_deadline()
+    {
+        let pre_decision = af_core::next::fold(&read.ledger.records).decide();
+        match &pre_decision {
+            Decision::Verify { sha, stacks }
+                if verify::all_in_flight(&w.common, &read.ledger.records, &run, sha, stacks) =>
+            {
+                let waited = wait_for_verify(&w.common, &dir, &run, sha, &pre_decision, dl)?;
+                return waiter_outcome(
+                    w,
+                    &dir,
+                    &run,
+                    principal,
+                    "verify",
+                    waited,
+                    budget.borrow().elapsed_s(),
+                );
+            }
+            Decision::Review
+                if verify::read_root(Some(&w.common), &read.ledger.records, &run)
+                    .and_then(|root| crate::review::live_owner(&root))
+                    .is_some() =>
+            {
+                let waited = wait_for_review(&w.common, &dir, &run, &pre_decision, dl)?;
+                return waiter_outcome(
+                    w,
+                    &dir,
+                    &run,
+                    principal,
+                    "review",
+                    waited,
+                    budget.borrow().elapsed_s(),
+                );
+            }
+            _ => {}
+        }
+    }
     let wanted = !observe::observations(&read.ledger.records).is_empty()
         && !runsel::ended(&read.ledger.records);
-    // The long git observation happens outside the run lock; under the lock
-    // the tail it was measured against is re-checked (§5 "쓰기" CAS): if
-    // another call appended meanwhile, measure again (bounded).
     let mut tail = read.ledger.tail_hash().to_owned();
     let mut measured = measure_leader(w, ctl.as_ref(), wanted);
     let mut rounds = 1;
-    // The attempt this call read: a take-over rotates only that one (N7).
     let read_attempt = latest_attempt(&read.ledger.records);
     if continue_fault("delay_before_lock") {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
     let lock = loop {
-        let lock = crate::scope::acquire_run_lock(&dir, &run)?;
+        let lock = if let Some(dl) = budget.borrow_mut().next_lock_deadline() {
+            match dir.try_lock_until(dl) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    if opts.observe_only {
+                        return Err((OBSERVE_LOCK_HELD.to_owned(), 2));
+                    }
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
+                Err(e) => return Err((format!("run lock: {e}"), 1)),
+            }
+        } else {
+            crate::scope::acquire_run_lock(&dir, &run)?
+        };
         let now = read_records(&dir)?;
         let now_tail = now.ledger.tail_hash().to_owned();
         let moved = now_tail != tail || continue_fault("contended");
         if !wanted || now.error.is_some() || !moved {
             break lock;
         }
+        if budget
+            .borrow()
+            .strict_deadline()
+            .is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            drop(lock);
+            if opts.observe_only {
+                return Err((OBSERVE_LOCK_HELD.to_owned(), 2));
+            }
+            let ws_name = ws.as_ref().map(|w| w.0.as_str());
+            return lock_held_outcome(&dir, &run, ws_name, principal);
+        }
         if rounds == OBSERVE_ROUNDS {
-            // Fail closed (§5 v2.10.11): no observation, no step — rerun it.
             return Err((
                 format!(
                     "run {run}: the ledger kept changing while the leader was observed ({OBSERVE_ROUNDS} rounds) \
@@ -2424,11 +2777,15 @@ fn continue_run_in(
                     record: &record,
                     delegate: &progress.delegate,
                     protect,
+                    wait_budget: Some(&budget),
                 };
                 let ran = verify::task(&cx, &task, attempt, &sha, &stacks)?;
                 wr.appended.extend(&ran.appended);
                 check_delegated_interrupt()?;
-                wr.acquire()?;
+                if ran.timed_out || !wr.acquire_with_budget(&budget)? {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
                 observed.insert("task_verify".into(), json!("ran"));
                 ran_jobs.push((task, attempt, sha));
             } else if decision == Decision::Merge {
@@ -2572,18 +2929,22 @@ fn continue_run_in(
                     record: &record,
                     delegate: &progress.delegate,
                     protect,
+                    wait_budget: Some(&budget),
                 };
                 let probed = if probe_kind == "contract" {
                     crate::contract::probe(&cx, &invocation, &head)
-                        .map(|p| (p.appended, p.outcome, p.recorded))
+                        .map(|p| (p.appended, p.outcome, p.recorded, p.timed_out))
                 } else {
                     crate::test_first::probe(&cx, &invocation, &head)
-                        .map(|p| (p.appended, p.outcome, p.recorded))
+                        .map(|p| (p.appended, p.outcome, p.recorded, p.timed_out))
                 };
-                let (appended, outcome, recorded) = probed?;
+                let (appended, outcome, recorded, timed_out) = probed?;
                 wr.appended.extend(&appended);
                 check_delegated_interrupt()?;
-                wr.acquire()?;
+                if timed_out || !wr.acquire_with_budget(&budget)? {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
                 observed.insert(probe_kind.into(), json!(outcome));
                 if recorded {
                     let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
@@ -2648,12 +3009,34 @@ fn continue_run_in(
                     record: &record,
                     delegate: &progress.delegate,
                     protect,
+                    wait_budget: Some(&budget),
                 };
                 let ran = verify::run(&cx, &sha, &stacks)?;
-                // Only this call's own appends (v2.10.13 job binding).
                 wr.appended.extend(&ran.appended);
                 check_delegated_interrupt()?;
-                wr.acquire()?;
+                if ran.timed_out {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
+                if ran.busy
+                    && !budget.borrow().launched()
+                    && let Some(dl) = budget.borrow().strict_deadline()
+                {
+                    let waited = wait_for_verify(&w.common, &dir, &run, &sha, &before_verify, dl)?;
+                    return waiter_outcome(
+                        w,
+                        &dir,
+                        &run,
+                        principal,
+                        "verify",
+                        waited,
+                        budget.borrow().elapsed_s(),
+                    );
+                }
+                if !wr.acquire_with_budget(&budget)? {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
                 if ran.cleanup_failed {
                     observed.insert("verify_cleanup".into(), json!("failed"));
                 }
@@ -2754,12 +3137,35 @@ fn continue_run_in(
                     record: &record,
                     delegate: &progress.delegate,
                     protect,
+                    wait_budget: Some(&budget),
                 };
                 let ran = crate::review::run(&cx, &invocation, &sha, min)?;
                 crate::review::budget_pause("after_review_return");
                 wr.appended.extend(&ran.appended);
                 check_delegated_interrupt()?;
-                wr.acquire()?;
+                if ran.timed_out {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
+                if ran.busy
+                    && !budget.borrow().launched()
+                    && let Some(dl) = budget.borrow().strict_deadline()
+                {
+                    let waited = wait_for_review(&w.common, &dir, &run, &before_review, dl)?;
+                    return waiter_outcome(
+                        w,
+                        &dir,
+                        &run,
+                        principal,
+                        "review",
+                        waited,
+                        budget.borrow().elapsed_s(),
+                    );
+                }
+                if !wr.acquire_with_budget(&budget)? {
+                    let ws_name = ws.as_ref().map(|w| w.0.as_str());
+                    return lock_held_outcome(&dir, &run, ws_name, principal);
+                }
                 // §21 2026-10-29: a reviewer's HOME has no login files; say
                 // which provider failed to authenticate and from which env.
                 for provider in &ran.unauthenticated {
@@ -7759,5 +8165,335 @@ mod target_changed_render_tests {
         assert!(exit.contains("graph_fuel"));
         assert!(exit.contains("af continue --worktree int-1"));
         assert!(exit.contains("af abort --run 0192f3a4-5b6c-7001-8000-000000000001"));
+    }
+
+    #[test]
+    fn parse_continue_wait_max_and_mutual_exclusion() {
+        let ok = parse_continue(&[
+            "--run",
+            "0192f3a4-5b6c-7001-8000-000000000001",
+            "--wait-max",
+            "0",
+        ])
+        .expect("wait-max 0 must parse");
+        assert_eq!(ok.wait_max, Some(0));
+        let ok_max = parse_continue(&["--wait-max", "86400"]).expect("wait-max limit must parse");
+        assert_eq!(ok_max.wait_max, Some(86_400));
+
+        for bad in [
+            &["--wait-max"][..],
+            &["--wait-max", "-1"][..],
+            &["--wait-max", "1.5"][..],
+            &["--wait-max", "86401"][..],
+            &["--wait-max", "10", "--wait-max", "20"][..],
+            &["--command", "echo hi", "--wait-max", "5"][..],
+            &[
+                "--resolve-command",
+                "0192f3a4-5b6c-7001-8000-000000000001",
+                "--wait-max",
+                "5",
+            ][..],
+            &["--inspect-action", "approve", "--wait-max", "5"][..],
+        ] {
+            assert!(
+                parse_continue(bad).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn d3_verify_launch_clears_wait_budget_so_subsequent_review_never_waits() {
+        let budget = std::cell::RefCell::new(crate::attach::WaitBudget::new(15));
+        assert!(budget.borrow().bounded());
+        assert!(!budget.borrow().launched());
+
+        budget.borrow_mut().mark_launched();
+
+        assert!(budget.borrow().launched());
+        assert!(!budget.borrow().bounded());
+        assert!(budget.borrow().strict_deadline().is_none());
+        assert!(budget.borrow_mut().next_lock_deadline().is_none());
+    }
+
+    #[test]
+    fn d4_unlaunched_call_keeps_result_lock_bounded_when_lock_is_held() {
+        let base = std::env::temp_dir().join(format!(
+            "af-d4-bound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run = "0192f3a4-5b6c-7001-8000-0000000000d4";
+        std::fs::create_dir_all(base.join("agent-flow/runs").join(run)).unwrap();
+        let dir = crate::store::RunDir::open(&base, run).unwrap();
+        let holder = dir.lock().unwrap();
+        let budget = std::cell::RefCell::new(crate::attach::WaitBudget::from_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(80),
+        )));
+        assert!(!budget.borrow().launched());
+        let dl = budget.borrow().strict_deadline().unwrap();
+        let started = std::time::Instant::now();
+        let Err(err) = dir.try_lock_until(dl) else {
+            panic!("expected timeout while run lock is held");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wait_for_verify_stays_alive_after_owner_dir_removal_until_verify_lands() {
+        let base_raw = std::env::temp_dir().join(format!(
+            "af-owner-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base_raw).unwrap();
+        let base = std::fs::canonicalize(&base_raw).unwrap();
+        let common = base.join("common");
+        let state_root = base.join("state");
+        let run = "0192f3a4-5b6c-7001-8000-0000000000e2";
+        let repo_id = "repo-race-test";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&state_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&base, &state_root] {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        std::fs::write(
+            run_dir.join("scope.json"),
+            serde_json::to_vec(&json!({
+                "schema": 1,
+                "root": base.join("scope-root").to_string_lossy(),
+                "grade": "D",
+                "state_root": state_root.to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let head = "0000000000000000000000000000000000000002";
+        let base_oid = "0000000000000000000000000000000000000001";
+        let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+        let mut raw = Vec::new();
+        let mut prev = af_core::GENESIS.to_owned();
+        let append_one =
+            |raw: &mut Vec<u8>, prev: &mut String, seq: u64, kind: &str, payload: Value| {
+                let mut obj = Map::new();
+                obj.insert("actor".into(), json!({"kind": "controller"}));
+                obj.insert("payload".into(), payload);
+                obj.insert("prev_hash".into(), json!(prev.as_str()));
+                obj.insert("run".into(), json!(run));
+                obj.insert("schema".into(), json!(1));
+                obj.insert("seq".into(), json!(seq));
+                obj.insert("ts".into(), json!("2026-11-24T00:00:00Z"));
+                obj.insert("type".into(), json!(kind));
+                let hash = af_core::ledger::sha256_hex(&af_core::ledger::canonical(
+                    &Value::Object(obj.clone()),
+                ));
+                obj.insert("hash".into(), json!(hash));
+                raw.extend(af_core::ledger::canonical(&Value::Object(obj)));
+                raw.push(b'\n');
+                *prev = hash;
+            };
+        append_one(
+            &mut raw,
+            &mut prev,
+            1,
+            "run.created",
+            json!({
+                "kit_version": "2.0.0-alpha.2",
+                "render_format": "1",
+                "pricing_digest": "p",
+                "prompt_protocol_digest": "pp",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": base_oid,
+                "repo_id": repo_id,
+                "cost": {"coverage": "none"},
+            }),
+        );
+        append_one(
+            &mut raw,
+            &mut prev,
+            2,
+            "policy.pinned",
+            json!({
+                "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3,
+                "max_plan_submissions": 5, "max_revisions": 3, "max_revision_acks": 2,
+                "max_node_invocations": null,
+                "provider_retry": {"max": 3, "backoff_s": [1]},
+                "verify": {"rerun_on_fail": 1}, "changed_paths_max": 10,
+            }),
+        );
+        append_one(
+            &mut raw,
+            &mut prev,
+            3,
+            "bundle.pinned",
+            json!({
+                "graph": {
+                    "id": "core-stage1", "version": 1, "digest_source": "d",
+                    "digest_expanded": digest, "treatment_digest": "d", "subgraphs": {},
+                    "node_types": {}, "prompts": {}, "loader_format": "1",
+                    "source": null, "eval_status": "candidate", "selected_by": "explicit",
+                },
+                "team": null, "skills": {}, "skills_placements": {},
+                "profile": {
+                    "stacks": [{
+                        "id": "default",
+                        "profile": "generic",
+                        "digest": "d",
+                        "root": ".",
+                        "provision_root": ".",
+                        "depends_on": [],
+                        "gates_always": false,
+                        "selected_by": "explicit",
+                        "overrides_team": false,
+                        "ignored_overrides": [],
+                        "signals": [],
+                    }],
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                    "detect_rules_digest": "d", "stacks_declaration_digest": "d",
+                    "effective_digest": "d",
+                },
+            }),
+        );
+        append_one(
+            &mut raw,
+            &mut prev,
+            4,
+            "evidence.tree",
+            json!({
+                "sha": head,
+                "clean": true,
+                "diff": {"base_oid": base_oid, "target_oid": head},
+                "changed_paths": ["flag.txt"],
+                "changed_paths_digest": "d".repeat(64),
+                "changed_paths_truncated": false,
+                "tree_hash": head,
+            }),
+        );
+        append_one(
+            &mut raw,
+            &mut prev,
+            5,
+            "node.entered",
+            json!({
+                "invocation": "inv-v",
+                "path": "verify",
+                "kind": "verify",
+                "scope": "run",
+                "cause": "start",
+                "inputs": {},
+            }),
+        );
+        append_one(
+            &mut raw,
+            &mut prev,
+            6,
+            "evidence.verify",
+            json!({
+                "sha": head,
+                "tree_hash": head,
+                "stack_id": "default",
+                "result": "incomplete",
+                "flaky": false,
+            }),
+        );
+        let ledger_path = run_dir.join("ledger.jsonl");
+        std::fs::write(&ledger_path, &raw).unwrap();
+
+        let mut owner_proc = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let owner_pid = owner_proc.id();
+        let owner_start = af_sandbox::supervise::start_time_of(owner_pid).unwrap();
+        let job_dir = state_root.join("verify").join(repo_id).join(run).join("6");
+        let ctl_dir = job_dir.join("ctl");
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [
+                state_root.join("verify"),
+                state_root.join("verify").join(repo_id),
+                state_root.join("verify").join(repo_id).join(run),
+                job_dir.clone(),
+                ctl_dir.clone(),
+            ] {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        std::fs::write(
+            ctl_dir.join("owner"),
+            format!("{owner_pid}:{owner_start}\n"),
+        )
+        .unwrap();
+
+        let mut raw_after = raw.clone();
+        let mut prev_after = prev.clone();
+        append_one(
+            &mut raw_after,
+            &mut prev_after,
+            7,
+            "evidence.verify",
+            json!({
+                "sha": head,
+                "tree_hash": head,
+                "stack_id": "default",
+                "result": "green",
+                "flaky": false,
+            }),
+        );
+
+        let dir = crate::store::RunDir::open(&common, run).unwrap();
+        let before_recs = af_core::read(&raw, run).ledger.records;
+        let root = crate::verify::read_root(Some(&common), &before_recs, run).unwrap();
+        assert_eq!(
+            crate::verify::in_flight_owners(&root, &before_recs, head),
+            vec![(owner_pid, owner_start)]
+        );
+        let before = af_core::next::fold(&before_recs).decide();
+        assert!(matches!(before, Decision::Verify { .. }), "{before:?}");
+
+        let job_dir_bg = job_dir.clone();
+        let ledger_bg = ledger_path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = std::fs::remove_dir_all(&job_dir_bg);
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let tmp = ledger_bg.with_extension("tmp");
+            std::fs::write(&tmp, &raw_after).unwrap();
+            std::fs::rename(&tmp, &ledger_bg).unwrap();
+        });
+
+        let waited = super::wait_for_verify(
+            &common,
+            &dir,
+            run,
+            head,
+            &before,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        writer.join().unwrap();
+        let _ = owner_proc.kill();
+        let _ = owner_proc.wait();
+        assert_eq!(waited, crate::attach::Waited::Settled);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

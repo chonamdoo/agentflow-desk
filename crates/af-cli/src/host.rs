@@ -106,7 +106,15 @@ fn stdin_bytes() -> Result<Result<Vec<u8>, String>, (String, u8)> {
 /// A host transcript, bounded. `None` = unreadable (unobserved),
 /// `Some(Err(()))` = larger than `MAX_TRANSCRIPT_BYTES` (not read).
 pub(crate) fn transcript_bytes(path: &str) -> Option<Result<Vec<u8>, ()>> {
-    let file = std::fs::File::open(path).ok()?;
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -462,5 +470,37 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[test]
+    fn transcript_bytes_rejects_fifo_and_symlink_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("af-host-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let fifo = root.join("transcript.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let t0 = Instant::now();
+        assert!(transcript_bytes(fifo.to_str().unwrap()).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        let real = root.join("real.jsonl");
+        fs::write(&real, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(
+            transcript_bytes(real.to_str().unwrap()),
+            Some(Ok(b"{\"ok\":true}\n".to_vec()))
+        );
+        let link = root.join("link.jsonl");
+        symlink(&real, &link).unwrap();
+        assert!(transcript_bytes(link.to_str().unwrap()).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

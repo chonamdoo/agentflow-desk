@@ -529,6 +529,34 @@ pub fn budget_enforcement(records: &[Record]) -> Option<Value> {
 }
 
 /// The v1 keys (§5), with opt-in controller admission limits only.
+pub(crate) fn finish_pending(records: &[Record], decision: &Decision) -> bool {
+    *decision == Decision::Done
+        && !records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunDone(_)))
+}
+
+pub(crate) fn shown(records: &[Record], decision: &Decision) -> Decision {
+    if !finish_pending(records, decision) {
+        return decision.clone();
+    }
+    Decision::Advance {
+        node: af_core::next::fold(records)
+            .active()
+            .map(|i| i.path.clone())
+            .unwrap_or_default(),
+        key: "done".to_owned(),
+        to: "done".to_owned(),
+    }
+}
+
+pub(crate) fn finish_pending_detail(ws: &str) -> String {
+    format!(
+        "the run's last step is recorded but its finishing step (the leader fast-forward and run.done) has \
+         not run — the run is not finished; run `af continue --worktree {ws}`"
+    )
+}
+
 pub fn status_json(
     run: &str,
     ws: &str,
@@ -536,8 +564,9 @@ pub fn status_json(
     decision: &Decision,
     token: Option<&str>,
 ) -> Value {
-    // The wait at a figure-out decide carries its token; every other user
-    // wait (a §35 decision) has none.
+    let pending = finish_pending(records, &af_core::next::fold(records).decide());
+    let projected = shown(records, decision);
+    let decision = &projected;
     let token = token.filter(|_| {
         !matches!(
             decision,
@@ -558,6 +587,10 @@ pub fn status_json(
         "next_command": next_command(run, ws, decision),
         "approval_command": approval_command(ws, decision, token),
     });
+    if pending {
+        body["reason"] = json!("finish_pending");
+        body["detail"] = json!(finish_pending_detail(ws));
+    }
     if let Some(limit) = budget_enforcement(records) {
         body["controller_launch_admission"] = limit;
     }

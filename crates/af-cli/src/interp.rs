@@ -1807,8 +1807,7 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         .unwrap_or_default();
     type Inject = Vec<(String, String, Vec<u8>)>;
     let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
-    let mut indexed: std::collections::BTreeMap<String, Vec<af_core::record::InjectFile>> =
-        std::collections::BTreeMap::new();
+    let mut indexed: Vec<(String, Vec<af_core::record::InjectFile>)> = Vec::new();
     for (name, sha, _, _) in &placed {
         // Never an empty or altered body under the pinned digest.
         let body = dir
@@ -1857,7 +1856,11 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
             if companions.iter().any(|f| !same(&f.path, &f.sha256)) {
                 return None;
             }
-            indexed.insert(name.clone(), companions);
+            if let Some((_, slot)) = indexed.iter_mut().find(|(k, _)| k == name) {
+                *slot = companions;
+            } else {
+                indexed.push((name.clone(), companions));
+            }
         }
         bodies.push((name.clone(), sha.clone(), body, cause, tier, inject));
     }
@@ -1878,13 +1881,16 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
                 .iter()
                 .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
                 .collect(),
-            index: indexed.get(name).map(|files| render::SkillIndex {
-                dir: skills_dir.as_str(),
-                files: files
-                    .iter()
-                    .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
-                    .collect(),
-            }),
+            index: indexed
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, files)| render::SkillIndex {
+                    dir: skills_dir.as_str(),
+                    files: files
+                        .iter()
+                        .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
+                        .collect(),
+                }),
         })
         .collect();
     let mut exp_files: Vec<(String, String, Option<u64>)> = Vec::new();
@@ -1900,7 +1906,7 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
                     .flatten()
             })
             .collect();
-        domains.sort();
+        af_core::sort::ord(&mut domains);
         for domain in domains {
             for rel in ["INDEX.md", "EXPERIENCE.md"] {
                 if let Ok(Some(bytes)) = dir.read_in(&format!("bundle/experience/{domain}"), rel) {

@@ -1643,8 +1643,37 @@ fn invalid_output(
     ))
 }
 
+const COLLECT_LOCK_HELD: &str = "run lock held by another process until the call's bound";
+
+fn collection_lock(
+    cx: &Context,
+    deadline: Option<std::time::Instant>,
+) -> Result<crate::store::RunLock, Fail> {
+    match deadline {
+        None => crate::scope::lock_run_bounded(&cx.dir, &cx.run),
+        Some(until) => {
+            let lock = cx.dir.try_lock_until(until).map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    (COLLECT_LOCK_HELD.to_owned(), 2)
+                } else {
+                    io_fail(e)
+                }
+            })?;
+            if std::time::Instant::now() < until {
+                Ok(lock)
+            } else {
+                Err((COLLECT_LOCK_HELD.to_owned(), 2))
+            }
+        }
+    }
+}
+
 fn collect(cx: &Context) -> Outcome {
-    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
+    collect_with_deadline(cx, None)
+}
+
+fn collect_with_deadline(cx: &Context, deadline: Option<std::time::Instant>) -> Outcome {
+    let lock = collection_lock(cx, deadline)?;
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
@@ -2176,7 +2205,15 @@ fn namespace_changed() -> Fail {
 /// `task.published` — a candidate, not completion. Nothing is applied to the
 /// integration workspace here: the controller integrates after the join.
 fn collect_branch(cx: &Context, task: &str) -> Outcome {
-    let lock = crate::scope::lock_run_bounded(&cx.dir, &cx.run)?;
+    collect_branch_with_deadline(cx, task, None)
+}
+
+fn collect_branch_with_deadline(
+    cx: &Context,
+    task: &str,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
+    let lock = collection_lock(cx, deadline)?;
     crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     crate::scope::check_not_held(&cx.w.common, &cx.run)?;
     let records = cx.read()?;
@@ -3422,7 +3459,14 @@ fn latest_attempt(records: &[Record], task: &str) -> Option<u64> {
 /// are returned for the report's `collected` field.
 /// The single path returns its own close as one row (same shape as a fan-out
 /// row); any other result returns no row, and a refusal there is the error.
-pub(crate) fn collect_for_continue(run: &str, rows: &mut Vec<Value>) -> Result<(), Fail> {
+pub(crate) fn collect_for_continue_bounded(
+    run: &str,
+    rows: &mut Vec<Value>,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, Fail> {
+    if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+        return Ok(false);
+    }
     let cx = Context::open(run)?;
     let records = cx.read()?;
     if scope::ledger_is_paused(&records) {
@@ -3430,7 +3474,13 @@ pub(crate) fn collect_for_continue(run: &str, rows: &mut Vec<Value>) -> Result<(
     }
     if parallel(&records) {
         for task in collectible_branches(&records) {
-            let outcome = collect_branch(&cx, &task);
+            if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                return Ok(false);
+            }
+            let outcome = collect_branch_with_deadline(&cx, &task, deadline);
+            if matches!(&outcome, Err((message, _)) if message == COLLECT_LOCK_HELD) {
+                return Ok(false);
+            }
             if let Err((message, 2)) = &outcome
                 && message.starts_with("run_not_live:")
             {
@@ -3444,13 +3494,17 @@ pub(crate) fn collect_for_continue(run: &str, rows: &mut Vec<Value>) -> Result<(
                 rows.push(row);
             }
         }
-        return Ok(());
+        return Ok(true);
     }
-    let row = branch_row(&cx.run, &records, "", Ok(collect(&cx)?));
+    let outcome = collect_with_deadline(&cx, deadline);
+    if matches!(&outcome, Err((message, _)) if message == COLLECT_LOCK_HELD) {
+        return Ok(false);
+    }
+    let row = branch_row(&cx.run, &records, "", Ok(outcome?));
     if matches!(row["result"].as_str(), Some("closed" | "closed_unknown")) {
         rows.push(row);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The branch scheduler (`run-tasks` without `--task` on a parallel run,

@@ -14,7 +14,7 @@
 //! same way, so their duplicate keys are refused with a line too.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
@@ -171,7 +171,7 @@ enum Frame {
         entries: Vec<Entry>,
         key: Option<(String, usize)>,
         /// Key -> line of its first occurrence (duplicate check in O(1)).
-        seen: HashMap<String, usize>,
+        seen: BTreeMap<String, u64>,
     },
 }
 
@@ -273,7 +273,7 @@ impl Builder<'_> {
             let message = format!("duplicate key '{text}' (first at line {first})");
             return Err(DeclError::at(self.file, line, "", message));
         }
-        seen.insert(text.clone(), line);
+        seen.insert(text.clone(), line as u64);
         *key = Some((text, line));
         Ok(())
     }
@@ -419,7 +419,7 @@ pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
                         line,
                         entries: Vec::new(),
                         key: None,
-                        seen: HashMap::new(),
+                        seen: BTreeMap::new(),
                     }
                 } else {
                     Frame::Seq {

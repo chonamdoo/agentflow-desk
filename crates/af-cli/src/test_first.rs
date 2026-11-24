@@ -37,6 +37,13 @@ pub struct Probed {
     pub outcome: String,
     /// Whether an `evidence.test_first` was appended.
     pub recorded: bool,
+    pub timed_out: bool,
+}
+
+pub(crate) enum Verified {
+    Ready(tf::Run, Option<u64>),
+    BundleInvalid,
+    TimedOut,
 }
 
 /// The plan task's `test_first` (the latest validated plan rev, read from
@@ -192,15 +199,31 @@ pub(crate) fn verified(
     stacks: &[String],
     sha: &str,
     appended: &mut Vec<u64>,
-) -> Result<Option<(tf::Run, Option<u64>)>, Fail> {
+) -> Result<Verified, Fail> {
     let tree = tree_of(cx, sha)?;
     let ran = verify::probe(cx, sha, stacks)?;
     appended.extend(&ran.appended);
+    if ran.timed_out {
+        return Ok(Verified::TimedOut);
+    }
     if !ran.bundle_ok {
-        return Ok(None);
+        return Ok(Verified::BundleInvalid);
     }
     let records = verify::read_locked(cx.dir, cx.run)?;
-    Ok(Some(run_of(cx, &records, sha, &tree, stacks)))
+    let (run, last) = run_of(cx, &records, sha, &tree, stacks);
+    Ok(Verified::Ready(run, last))
+}
+
+pub(crate) fn probe_lock(cx: &Context<'_>) -> Result<Option<crate::store::RunLock>, Fail> {
+    if let Some(dl) = cx.wait_budget.and_then(|b| b.borrow().strict_deadline()) {
+        match cx.dir.try_lock_until(dl) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err((format!("run lock: {e}"), 1)),
+        }
+    } else {
+        crate::scope::lock_run_bounded(cx.dir, cx.run).map(Some)
+    }
 }
 
 fn reason(m: &Missing) -> &'static str {
@@ -224,6 +247,13 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         appended,
         outcome: why.to_owned(),
         recorded: false,
+        timed_out: false,
+    };
+    let timed_out_res = |appended: Vec<u64>| Probed {
+        appended,
+        outcome: "lock_held".to_owned(),
+        recorded: false,
+        timed_out: true,
     };
     let records = verify::read_locked(cx.dir, cx.run)?;
     let Some(base) = verify::base_oid(&records) else {
@@ -247,8 +277,10 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         })
         .collect();
     // 1. baseline: the task's base.
-    let Some((base_run, _)) = verified(cx, &stacks, &base, &mut appended)? else {
-        return Ok(unrecorded(appended, "profile_copy_invalid"));
+    let (base_run, _) = match verified(cx, &stacks, &base, &mut appended)? {
+        Verified::Ready(run, seq) => (run, seq),
+        Verified::BundleInvalid => return Ok(unrecorded(appended, "profile_copy_invalid")),
+        Verified::TimedOut => return Ok(timed_out_res(appended)),
     };
     let mut why: Option<Missing> = tf::baseline(kind, &ids, &base_run).err();
 
@@ -270,8 +302,12 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         }
         let mut red_why = Missing::RedNotInRange;
         for (sha, diff) in candidates {
-            let Some((run, _)) = verified(cx, &stacks, &sha, &mut appended)? else {
-                return Ok(unrecorded(appended, "profile_copy_invalid"));
+            let (run, _) = match verified(cx, &stacks, &sha, &mut appended)? {
+                Verified::Ready(run, seq) => (run, seq),
+                Verified::BundleInvalid => {
+                    return Ok(unrecorded(appended, "profile_copy_invalid"));
+                }
+                Verified::TimedOut => return Ok(timed_out_res(appended)),
             };
             match tf::red(true, &diff, &closure, &run, &ids) {
                 Ok(()) => {
@@ -288,8 +324,10 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
 
     // 3. GREEN: HEAD's receipt, the closure unchanged since RED (`new`) or
     // the base (`repair`), something outside the closure changed.
-    let Some((head_run, head_seq)) = verified(cx, &stacks, head, &mut appended)? else {
-        return Ok(unrecorded(appended, "profile_copy_invalid"));
+    let (head_run, head_seq) = match verified(cx, &stacks, head, &mut appended)? {
+        Verified::Ready(run, seq) => (run, seq),
+        Verified::BundleInvalid => return Ok(unrecorded(appended, "profile_copy_invalid")),
+        Verified::TimedOut => return Ok(timed_out_res(appended)),
     };
     let reference = match kind {
         Kind::New => red.as_ref().map(|(_, blobs)| blobs.clone()),
@@ -324,7 +362,9 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
         "red": red_value,
         "green": {"sha": if met { head } else { "" }, "verify_seq": head_seq.unwrap_or(0)},
     });
-    let lock = crate::scope::lock_run_bounded(cx.dir, cx.run)?;
+    let Some(lock) = probe_lock(cx)? else {
+        return Ok(timed_out_res(appended));
+    };
     crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
     crate::scope::check_not_held(cx.common, cx.run)?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -357,5 +397,118 @@ pub fn probe(cx: &Context<'_>, invocation: &str, head: &str) -> Result<Probed, F
             Some(m) => format!("missing:{}", reason(m)),
         },
         recorded: true,
+        timed_out: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn verified_propagates_lock_timeout_without_returning_incomplete_run() {
+        let base = std::env::temp_dir().join(format!(
+            "af-tf-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let leader = base.join("repo");
+        std::fs::create_dir_all(&leader).unwrap();
+        let git_out = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .current_dir(&leader)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git_out(&["init", "-q"]);
+        std::fs::write(leader.join("f.txt"), "hi\n").unwrap();
+        git_out(&["add", "f.txt"]);
+        git_out(&["commit", "-q", "-m", "init"]);
+        let sha = git_out(&["rev-parse", "HEAD"]);
+        let common = leader.join(".git");
+        let run = "0192f3a4-5b6c-7001-8000-0000000000e1";
+        let run_dir = common.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let mut genesis = serde_json::Map::new();
+        genesis.insert("schema".into(), json!(1));
+        genesis.insert("seq".into(), json!(1));
+        genesis.insert("ts".into(), json!("2026-11-24T00:00:00Z"));
+        genesis.insert("run".into(), json!(run));
+        genesis.insert("type".into(), json!("run.created"));
+        genesis.insert("actor".into(), json!({"kind": "controller"}));
+        genesis.insert("prev_hash".into(), json!(af_core::GENESIS));
+        genesis.insert(
+            "payload".into(),
+            json!({
+                "kit_version": "2.0.0-alpha.2",
+                "render_format": "1",
+                "pricing_digest": "p",
+                "prompt_protocol_digest": "pp",
+                "providers": [],
+                "host_compat": {"host": "claude", "registered": true, "roles": []},
+                "enforcement": "none",
+                "integration_base_oid": sha,
+                "cost": {"coverage": "none"},
+            }),
+        );
+        let h = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&Value::Object(
+            genesis.clone(),
+        )));
+        genesis.insert("hash".into(), json!(h));
+        let mut raw = af_core::ledger::canonical(&Value::Object(genesis));
+        raw.push(b'\n');
+        std::fs::write(run_dir.join("ledger.jsonl"), raw).unwrap();
+        let dir = crate::store::RunDir::open(&common, run).unwrap();
+        let holder = dir.lock().unwrap();
+
+        let git_bin = Command::new("which")
+            .arg("git")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_else(|| "/usr/bin/git".to_owned());
+        std::fs::write(common.join("agent-flow/gitconfig"), "").unwrap();
+        let record = af_install::kitjson::KitRecord {
+            value: json!({
+                "toolchain": {"git": {"path": git_bin}},
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let ctl = crate::gitctl::Ctl::from_record(&record, &common).unwrap();
+        let delegate = Cell::new(false);
+        let budget = RefCell::new(crate::attach::WaitBudget::from_deadline(Some(
+            Instant::now() - Duration::from_secs(1),
+        )));
+        let cx = Context {
+            dir: &dir,
+            run,
+            leader: &leader,
+            common: &common,
+            ctl: &ctl,
+            record: &record,
+            delegate: &delegate,
+            protect: Vec::new(),
+            wait_budget: Some(&budget),
+        };
+        let mut appended = Vec::new();
+        let res = verified(&cx, &["default".to_owned()], &sha, &mut appended).unwrap();
+        assert!(matches!(res, Verified::TimedOut));
+        assert!(appended.is_empty());
+        assert!(probe_lock(&cx).unwrap().is_none());
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
