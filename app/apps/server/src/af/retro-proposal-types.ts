@@ -4,14 +4,32 @@ export const RETRO_RECOMMENDATION_SEVERITIES = ["high", "medium", "low"] as cons
 export type RetroRecommendationSeverity = (typeof RETRO_RECOMMENDATION_SEVERITIES)[number];
 
 export const RETRO_PROPOSAL_KINDS = [
+  "defect_or_design_change",
   "gate_first_note",
   "lx_experience_draft",
   "subtract_lx_skill",
 ] as const;
 export type RetroProposalKind = (typeof RETRO_PROPOSAL_KINDS)[number];
 
-export const RETRO_DEVICE_CLASSES = ["J", "B"] as const;
+export const RETRO_DEVICE_CLASSES = ["A", "J", "B", "unknown"] as const;
 export type RetroDeviceClass = (typeof RETRO_DEVICE_CLASSES)[number];
+
+export const RETRO_PROPOSAL_STAGES = [
+  "proposed",
+  "staged",
+  "experiment",
+  "auto_attached",
+  "promoted",
+] as const;
+export type RetroProposalStage = (typeof RETRO_PROPOSAL_STAGES)[number];
+
+export const INCIDENT_CLASSIFICATIONS = [
+  "confirmed_recurrence",
+  "misclassified",
+  "duplicate",
+  "unobserved",
+] as const;
+export type IncidentClassification = (typeof INCIDENT_CLASSIFICATIONS)[number];
 
 export class RetroProposalError extends Error {
   constructor(
@@ -32,6 +50,7 @@ export const AfRetroRecommendationSchema = z.object({
   code: z.string().trim().regex(SAFE_CODE_RE),
   severity: z.enum(RETRO_RECOMMENDATION_SEVERITIES),
   category: z.string().trim().min(1).max(64),
+  targetSurface: z.string().trim().min(1).max(96).optional(),
   evidence: z.string().trim().min(1).max(2_000),
   action: z.string().trim().min(1).max(2_000),
 });
@@ -156,27 +175,113 @@ export const AttachedLxLessonSchema = z.object({
 
 export type AttachedLxLesson = z.infer<typeof AttachedLxLessonSchema>;
 
+export const ExistingRetroProposalRefSchema = z.object({
+  proposalId: z.string().trim().min(1).max(128),
+  category: z.string().trim().min(1).max(64),
+  recommendationCode: z.string().trim().regex(SAFE_CODE_RE),
+  priorEvidence: z.array(z.string().trim().min(1).max(2_000)).max(64),
+  recurrenceCount: z.number().int().min(1).max(10_000).optional(),
+});
+
+export type ExistingRetroProposalRef = z.infer<typeof ExistingRetroProposalRefSchema>;
+
 export interface RetroProposalContext {
   readonly projectId: string;
   readonly modelObserved: string | null;
+  readonly harnessVersion?: string | null;
   readonly verifiedRunModels?: Readonly<Record<string, string | null>>;
   readonly attachedLessons?: readonly AttachedLxLesson[];
+  readonly existingProposals?: readonly ExistingRetroProposalRef[];
+  readonly minComparableRuns?: number;
   readonly minSustainedDoneRunsForSubtraction?: number;
+  readonly strictSurfaceRouting?: boolean;
+}
+
+export interface RetroProposalScope {
+  readonly projectId: string;
+  readonly compositions: readonly string[];
+  readonly modelObserved: string | null;
+  readonly harnessVersion: string | null;
+}
+
+export interface RetroMetricsSummary {
+  readonly comparableRuns: number;
+  readonly doneRuns: number;
+  readonly abortedRuns: number;
+  readonly activeRuns: number;
+  readonly reworkRenders: number;
+  readonly reviewRequestChanges: number;
+  readonly humanInterventions: number;
+  readonly totalCostCalls: number;
+  readonly knownCostUsd: number;
+  readonly missingCostCalls: number;
+  readonly costComplete: boolean;
+}
+
+export interface DefectOrDesignChangeProposal {
+  readonly proposalId: string;
+  readonly kind: "defect_or_design_change";
+  readonly deviceClass: "A" | "unknown";
+  readonly routingTarget: "defect_or_design_change";
+  readonly applyCandidate: false;
+  readonly textOnly: true;
+  readonly proposalStatus: "proposed";
+  readonly effectVerified: false;
+  readonly severity: RetroRecommendationSeverity;
+  readonly category: string;
+  readonly recommendationCode: string;
+  readonly targetSurface: string | null;
+  readonly title: string;
+  readonly triggerCondition: string;
+  readonly summarySentence: string;
+  readonly evidence: string;
+  readonly counterEvidence: string;
+  readonly evidenceHistory: readonly string[];
+  readonly recurrenceCount: number;
+  readonly reinforcedFromProposalId: string | null;
+  readonly scope: RetroProposalScope;
+  readonly removeWhen: string;
+  readonly requiresHumanApproval: true;
+  readonly requiresNonAuthorReviewer: true;
+  readonly autoApplied: false;
+  readonly mutatesLedger: false;
+  readonly mutatesRunInput: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly maxAllowedStage: "proposed";
+  readonly provenance: "ledger";
 }
 
 export interface GateFirstProposal {
   readonly proposalId: string;
   readonly kind: "gate_first_note";
   readonly deviceClass: "J";
+  readonly routingTarget: "text_proposal_only";
+  readonly applyCandidate: false;
+  readonly textOnly: true;
+  readonly proposalStatus: "proposed";
+  readonly effectVerified: false;
   readonly severity: RetroRecommendationSeverity;
   readonly category: string;
   readonly recommendationCode: string;
+  readonly targetSurface: string | null;
   readonly title: string;
+  readonly triggerCondition: string;
+  readonly summarySentence: string;
   readonly gateSuggestion: string;
   readonly evidence: string;
+  readonly counterEvidence: string;
+  readonly evidenceHistory: readonly string[];
+  readonly recurrenceCount: number;
+  readonly reinforcedFromProposalId: string | null;
+  readonly scope: RetroProposalScope;
+  readonly removeWhen: string;
   readonly requiresHumanApproval: true;
+  readonly requiresNonAuthorReviewer: true;
   readonly autoApplied: false;
   readonly mutatesLedger: false;
+  readonly mutatesRunInput: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly maxAllowedStage: "proposed";
   readonly provenance: "ledger";
 }
 
@@ -184,21 +289,37 @@ export interface LxExperienceDraftProposal {
   readonly proposalId: string;
   readonly kind: "lx_experience_draft";
   readonly deviceClass: "B";
+  readonly routingTarget: "human_review_candidate";
+  readonly applyCandidate: true;
+  readonly proposalStatus: "proposed";
+  readonly effectVerified: false;
   readonly severity: RetroRecommendationSeverity;
   readonly category: string;
   readonly recommendationCode: string;
+  readonly targetSurface: string | null;
   readonly lessonId: string;
   readonly targetLessonPath: string;
   readonly cue: string;
+  readonly triggerCondition: string;
   readonly lesson: string;
+  readonly summarySentence: string;
   readonly evidence: string;
+  readonly counterEvidence: string;
+  readonly evidenceHistory: readonly string[];
+  readonly recurrenceCount: number;
+  readonly reinforcedFromProposalId: string | null;
+  readonly scope: RetroProposalScope;
   readonly removeWhen: string;
   readonly modelObserved: string | null;
   readonly modelObservedUnknown: boolean;
   readonly experienceMarkdown: string;
   readonly requiresHumanApproval: true;
+  readonly requiresNonAuthorReviewer: true;
   readonly autoApplied: false;
   readonly mutatesLedger: false;
+  readonly mutatesRunInput: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly maxAllowedStage: "proposed";
   readonly provenance: "ledger";
 }
 
@@ -206,6 +327,10 @@ export interface SubtractLxSkillProposal {
   readonly proposalId: string;
   readonly kind: "subtract_lx_skill";
   readonly deviceClass: "B";
+  readonly routingTarget: "human_review_candidate";
+  readonly applyCandidate: true;
+  readonly proposalStatus: "proposed";
+  readonly effectVerified: false;
   readonly severity: "low";
   readonly category: string;
   readonly lessonId: string;
@@ -213,14 +338,21 @@ export interface SubtractLxSkillProposal {
   readonly currentModelObserved: string;
   readonly sustainedDoneRuns: number;
   readonly evidence: string;
+  readonly counterEvidence: string;
+  readonly scope: RetroProposalScope;
   readonly suggestedHumanCommand: string;
   readonly requiresHumanApproval: true;
+  readonly requiresNonAuthorReviewer: true;
   readonly autoApplied: false;
   readonly mutatesLedger: false;
+  readonly mutatesRunInput: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly maxAllowedStage: "proposed";
   readonly provenance: "ledger";
 }
 
 export type RetroInboxProposal =
+  | DefectOrDesignChangeProposal
   | GateFirstProposal
   | LxExperienceDraftProposal
   | SubtractLxSkillProposal;
@@ -230,7 +362,118 @@ export interface RetroProposalProjection {
   readonly projectId: string;
   readonly sourceFormat: "af-retro/1";
   readonly readOnly: true;
+  readonly llmCallsUsed: 0;
   readonly runsAnalyzed: number;
   readonly modelObserved: string | null;
+  readonly metricsSummary: RetroMetricsSummary;
+  readonly judgmentHeld: boolean;
+  readonly holdReasons: readonly string[];
+  readonly maxAllowedStage: "proposed";
+  readonly mutatesRunInput: false;
+  readonly mutatesLedger: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly mutatesEvalCriteria: false;
   readonly proposals: readonly RetroInboxProposal[];
+}
+
+export interface RetroProposalReviewInput {
+  readonly proposalId: string;
+  readonly deviceClass: RetroDeviceClass;
+  readonly confirmedDeviceClass: RetroDeviceClass;
+  readonly authorId: string;
+  readonly reviewerId: string;
+  readonly decision: "approve_draft" | "reject" | "route_to_defect" | "request_more_evidence";
+  readonly targetStage?: RetroProposalStage;
+}
+
+export interface RetroProposalReviewResult {
+  readonly allowed: boolean;
+  readonly code:
+    | "review_recorded"
+    | "self_approval_forbidden"
+    | "stage_locked_before_m7_g7"
+    | "class_a_or_unknown_must_route_to_defect"
+    | "class_j_text_proposal_only"
+    | "device_class_confirmation_mismatch"
+    | "invalid_reviewer_or_author";
+  readonly proposalId: string;
+  readonly resultingStatus: "proposed" | "rejected" | "routed_to_defect" | "held_for_evidence";
+  readonly maxAllowedStage: "proposed";
+  readonly mutatesRunInput: false;
+  readonly mutatesLedger: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly mutatesEvalCriteria: false;
+  readonly message: string;
+}
+
+export const StartedRunCohortEntrySchema = z.object({
+  runId: z.string().trim().min(1).max(128),
+  status: z.enum(["done", "aborted", "active"]),
+  startedAt: z.string().trim().min(1).max(64),
+  modelObserved: z.string().trim().min(1).max(128).nullable().optional(),
+  composition: z.string().trim().min(1).max(256).nullable().optional(),
+});
+
+export type StartedRunCohortEntry = z.infer<typeof StartedRunCohortEntrySchema>;
+
+export const DeskIncidentLinkSchema = z.object({
+  incidentId: z.string().trim().min(1).max(128),
+  runId: z.string().trim().min(1).max(128),
+  ownerConfirmed: z.boolean(),
+  classification: z.enum(INCIDENT_CLASSIFICATIONS),
+  linkedIssueId: z.string().trim().min(1).max(128).nullable().optional(),
+  linkedRegressionTestId: z.string().trim().min(1).max(256).nullable().optional(),
+  linkedPrId: z.string().trim().min(1).max(128).nullable().optional(),
+  deploymentSampleId: z.string().trim().min(1).max(128).nullable().optional(),
+});
+
+export type DeskIncidentLink = z.infer<typeof DeskIncidentLinkSchema>;
+
+export const IncidentCohortLinkageInputSchema = z.object({
+  projectId: z.string().trim().min(1).max(128),
+  totalStartedRuns: NonNegIntSchema,
+  startedRuns: z.array(StartedRunCohortEntrySchema),
+  incidents: z.array(DeskIncidentLinkSchema),
+  deployedSampleRunIds: z.array(z.string().trim().min(1).max(128)).optional(),
+});
+
+export type IncidentCohortLinkageInput = z.infer<typeof IncidentCohortLinkageInputSchema>;
+
+export interface IncidentCohortLinkageReport {
+  readonly format: "af-retro-incident-cohort/1";
+  readonly projectId: string;
+  readonly readOnly: true;
+  readonly startedRunCohort: {
+    readonly totalStarted: number;
+    readonly done: number;
+    readonly aborted: number;
+    readonly active: number;
+    readonly includesNonDoneRuns: boolean;
+    readonly linkedRunCount: number;
+  };
+  readonly incidentBreakdown: {
+    readonly confirmedRecurrenceCount: number;
+    readonly misclassifiedOrDuplicateCount: number;
+    readonly unobservedCount: number;
+    readonly unconfirmedCount: number;
+    readonly unmatchedRunIncidentCount: number;
+  };
+  readonly linkedArtifacts: {
+    readonly confirmedIssueCount: number;
+    readonly regressionTestCount: number;
+    readonly prCount: number;
+    readonly countsAreNotEffectProof: true;
+  };
+  readonly deployedSample: {
+    readonly deployedRunCount: number;
+    readonly verifiedDeployedRunIds: readonly string[];
+  };
+  readonly effectStatus: "unverified_no_deployed_sample" | "observed_pending_controlled_eval";
+  readonly effectVerified: false;
+  readonly effectDeclared: false;
+  readonly maxAllowedStage: "proposed";
+  readonly mutatesRunInput: false;
+  readonly mutatesLedger: false;
+  readonly mutatesTreatmentDigest: false;
+  readonly mutatesEvalCriteria: false;
 }

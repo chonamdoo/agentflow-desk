@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   type AfRetroReport,
   AttachedLxLessonSchema,
+  classifyProposalSurface,
+  evaluateRetroProposalReview,
+  linkIncidentCohortToStartedRuns,
   parseAfRetroJson,
   projectRetroProposals,
   RetroProposalError,
@@ -525,5 +528,369 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
         minSustainedDoneRunsForSubtraction: 0,
       }),
     ).toThrowError(expect.objectContaining({ code: "invalid_projection_options" }));
+  });
+
+  it("satisfies Desk #79 Part A: separates denominator/rework/intervention/missing-cost, holds judgment on insufficient sample, reinforces recurring proposals, classifies A/J/B/unknown, and enforces non-author + M7/G7 stage locks", () => {
+    const emptyRunsReport = createBaseRetroReport({
+      runs_analyzed: 0,
+      outcomes: {
+        done: 0,
+        aborted: 0,
+        active: 0,
+        blocked_events: 0,
+        task_failures: 0,
+        provider_errors: 0,
+      },
+      runs: [],
+    });
+    const heldEmpty = projectRetroProposals(emptyRunsReport, {
+      projectId: "proj-core",
+      modelObserved: "claude-sonnet-4-6",
+    });
+    expect(heldEmpty.judgmentHeld).toBe(true);
+    expect(heldEmpty.holdReasons[0]).toContain("insufficient_comparable_runs");
+    expect(heldEmpty.proposals).toEqual([]);
+    expect(heldEmpty.llmCallsUsed).toBe(0);
+
+    const baseRun0 = createBaseRetroReport().runs[0];
+    expect(baseRun0).toBeDefined();
+    if (!baseRun0) throw new Error("Expected base run fixture");
+    const activeOnlyReport = createBaseRetroReport({
+      runs_analyzed: 1,
+      outcomes: {
+        done: 0,
+        aborted: 0,
+        active: 1,
+        blocked_events: 1,
+        task_failures: 0,
+        provider_errors: 0,
+      },
+      cost: {
+        calls: 3,
+        usd: null,
+        known_usd: 0.12,
+        usd_missing: 2,
+        effort_drift_calls: 0,
+        effort_unknown_calls: 0,
+        model_drift_calls: 0,
+      },
+      runs: [
+        {
+          ...baseRun0,
+          status: "active",
+          usd_missing: 2,
+        },
+      ],
+    });
+    const heldActiveOnly = projectRetroProposals(activeOnlyReport, {
+      projectId: "proj-core",
+      modelObserved: "claude-sonnet-4-6",
+    });
+    expect(heldActiveOnly.judgmentHeld).toBe(true);
+    expect(heldActiveOnly.metricsSummary).toEqual({
+      comparableRuns: 0,
+      doneRuns: 0,
+      abortedRuns: 0,
+      activeRuns: 1,
+      reworkRenders: 2,
+      reviewRequestChanges: 2,
+      humanInterventions: 1,
+      totalCostCalls: 3,
+      knownCostUsd: 0.12,
+      missingCostCalls: 2,
+      costComplete: false,
+    });
+
+    expect(
+      classifyProposalSurface({ targetSurface: "permission", category: "ops", code: "c1" }),
+    ).toBe("A");
+    expect(
+      classifyProposalSurface({ targetSurface: "test_paths", category: "ops", code: "c1" }),
+    ).toBe("J");
+    expect(
+      classifyProposalSurface({ targetSurface: "review_node_input", category: "ops", code: "c1" }),
+    ).toBe("J");
+    expect(classifyProposalSurface({ targetSurface: "skills", category: "ops", code: "c1" })).toBe(
+      "B",
+    );
+    expect(classifyProposalSurface({ targetSurface: "unknown", category: "ops", code: "c1" })).toBe(
+      "unknown",
+    );
+    expect(
+      classifyProposalSurface({ targetSurface: "mysterious_surface", category: "ops", code: "c1" }),
+    ).toBe("unknown");
+
+    const surfaceReport = createBaseRetroReport({
+      cost: {
+        calls: 6,
+        usd: null,
+        known_usd: 0.3,
+        usd_missing: 2,
+        effort_drift_calls: 0,
+        effort_unknown_calls: 0,
+        model_drift_calls: 0,
+      },
+      recommendations: [
+        {
+          code: "approval_gate_bypass_risk",
+          severity: "high",
+          category: "security",
+          targetSurface: "permission",
+          evidence: "Permission boundary warning observed",
+          action: "Harden approval state invariant in core",
+        },
+        {
+          code: "unclassified_surface_signal",
+          severity: "medium",
+          category: "misc",
+          targetSurface: "unknown",
+          evidence: "Surface ownership could not be proven",
+          action: "Investigate design ownership before proposing changes",
+        },
+        {
+          code: "flaky_test_paths_selection",
+          severity: "medium",
+          category: "verify",
+          targetSurface: "test_paths",
+          evidence: "test_paths missed affected module twice",
+          action: "Review test_paths matching rules",
+        },
+        {
+          code: "skill_budget_or_truncation",
+          severity: "low",
+          category: "skills",
+          targetSurface: "skills",
+          evidence: "Second recurrence of oversized inline skill",
+          action: "Convert oversized inline skill to index form",
+        },
+      ],
+    });
+
+    const projected = projectRetroProposals(surfaceReport, {
+      projectId: "proj-core",
+      modelObserved: "claude-sonnet-4-6",
+      harnessVersion: "af-cli@0.9.0",
+      strictSurfaceRouting: true,
+      existingProposals: [
+        {
+          proposalId: "prop_existing_skill_01",
+          category: "skills",
+          recommendationCode: "skill_budget_or_truncation",
+          priorEvidence: ["First recurrence of oversized inline skill"],
+          recurrenceCount: 1,
+        },
+      ],
+    });
+
+    expect(projected.judgmentHeld).toBe(false);
+    expect(projected.metricsSummary.comparableRuns).toBe(2);
+    expect(projected.metricsSummary.missingCostCalls).toBe(2);
+    expect(projected.metricsSummary.costComplete).toBe(false);
+    expect(projected.maxAllowedStage).toBe("proposed");
+    expect(projected.mutatesRunInput).toBe(false);
+    expect(projected.mutatesLedger).toBe(false);
+    expect(projected.mutatesTreatmentDigest).toBe(false);
+    expect(projected.mutatesEvalCriteria).toBe(false);
+
+    const defects = projected.proposals.filter((p) => p.kind === "defect_or_design_change");
+    expect(defects).toHaveLength(2);
+    expect(defects.map((d) => d.deviceClass)).toEqual(["A", "unknown"]);
+    for (const d of defects) {
+      expect(d.routingTarget).toBe("defect_or_design_change");
+      expect(d.applyCandidate).toBe(false);
+      expect(d.proposalStatus).toBe("proposed");
+      expect(d.effectVerified).toBe(false);
+      expect(d.counterEvidence).toContain("Counter-evidence:");
+      expect(d.scope).toEqual({
+        projectId: "proj-core",
+        compositions: ["default@1"],
+        modelObserved: "claude-sonnet-4-6",
+        harnessVersion: "af-cli@0.9.0",
+      });
+    }
+
+    const jNotes = projected.proposals.filter((p) => p.kind === "gate_first_note");
+    expect(jNotes).toHaveLength(1);
+    expect(jNotes[0]?.textOnly).toBe(true);
+    expect(jNotes[0]?.applyCandidate).toBe(false);
+    expect(jNotes[0]?.routingTarget).toBe("text_proposal_only");
+
+    const bDrafts = projected.proposals.filter((p) => p.kind === "lx_experience_draft");
+    expect(bDrafts).toHaveLength(1);
+    expect(bDrafts[0]?.proposalId).toBe("prop_existing_skill_01");
+    expect(bDrafts[0]?.reinforcedFromProposalId).toBe("prop_existing_skill_01");
+    expect(bDrafts[0]?.recurrenceCount).toBe(2);
+    expect(bDrafts[0]?.evidenceHistory).toEqual([
+      "First recurrence of oversized inline skill",
+      "Second recurrence of oversized inline skill",
+    ]);
+    expect(bDrafts[0]?.applyCandidate).toBe(true);
+    expect(bDrafts[0]?.proposalStatus).toBe("proposed");
+    expect(bDrafts[0]?.effectVerified).toBe(false);
+
+    expect(
+      evaluateRetroProposalReview({
+        proposalId: "prop_existing_skill_01",
+        deviceClass: "B",
+        confirmedDeviceClass: "B",
+        authorId: "alice",
+        reviewerId: "ALICE",
+        decision: "approve_draft",
+      }).code,
+    ).toBe("self_approval_forbidden");
+
+    for (const lockedStage of ["staged", "experiment", "auto_attached", "promoted"] as const) {
+      expect(
+        evaluateRetroProposalReview({
+          proposalId: "prop_existing_skill_01",
+          deviceClass: "B",
+          confirmedDeviceClass: "B",
+          authorId: "alice",
+          reviewerId: "bob",
+          decision: "approve_draft",
+          targetStage: lockedStage,
+        }).code,
+      ).toBe("stage_locked_before_m7_g7");
+    }
+
+    expect(
+      evaluateRetroProposalReview({
+        proposalId: "prop_a",
+        deviceClass: "A",
+        confirmedDeviceClass: "A",
+        authorId: "alice",
+        reviewerId: "bob",
+        decision: "approve_draft",
+      }).code,
+    ).toBe("class_a_or_unknown_must_route_to_defect");
+
+    expect(
+      evaluateRetroProposalReview({
+        proposalId: "prop_j",
+        deviceClass: "J",
+        confirmedDeviceClass: "J",
+        authorId: "alice",
+        reviewerId: "bob",
+        decision: "approve_draft",
+        intent: "apply_candidate",
+      }).code,
+    ).toBe("class_j_text_proposal_only");
+
+    const okReview = evaluateRetroProposalReview({
+      proposalId: "prop_existing_skill_01",
+      deviceClass: "B",
+      confirmedDeviceClass: "B",
+      authorId: "alice",
+      reviewerId: "bob",
+      decision: "approve_draft",
+      targetStage: "proposed",
+    });
+    expect(okReview.allowed).toBe(true);
+    expect(okReview.maxAllowedStage).toBe("proposed");
+    expect(okReview.mutatesTreatmentDigest).toBe(false);
+  });
+
+  it("satisfies Desk #79 Part B: links Desk #78 incidents to full started-run cohort (including active/aborted), separates recurrence/misclassified/unobserved, and never declares effect without deployed sample", () => {
+    const startedRuns = [
+      { runId: "run-1", status: "done" as const, startedAt: "2026-11-24T01:00:00Z" },
+      { runId: "run-2", status: "aborted" as const, startedAt: "2026-11-24T02:00:00Z" },
+      { runId: "run-3", status: "active" as const, startedAt: "2026-11-24T03:00:00Z" },
+      { runId: "run-4", status: "done" as const, startedAt: "2026-11-24T04:00:00Z" },
+    ];
+
+    expect(() =>
+      linkIncidentCohortToStartedRuns({
+        projectId: "proj-core",
+        totalStartedRuns: 4,
+        startedRuns: startedRuns.filter((r) => r.status === "done"),
+        incidents: [],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "incomplete_started_run_cohort" }));
+
+    const noDeployReport = linkIncidentCohortToStartedRuns({
+      projectId: "proj-core",
+      totalStartedRuns: 4,
+      startedRuns,
+      incidents: [
+        {
+          incidentId: "inc-1",
+          runId: "run-2",
+          ownerConfirmed: true,
+          classification: "confirmed_recurrence",
+          linkedIssueId: "issue-78",
+          linkedRegressionTestId: "test/p3-regression.test.ts",
+          linkedPrId: "pr-120",
+        },
+        {
+          incidentId: "inc-2",
+          runId: "run-3",
+          ownerConfirmed: true,
+          classification: "misclassified",
+          linkedIssueId: "issue-79",
+        },
+        {
+          incidentId: "inc-3",
+          runId: "run-1",
+          ownerConfirmed: true,
+          classification: "duplicate",
+          linkedIssueId: "issue-78",
+        },
+        {
+          incidentId: "inc-4",
+          runId: "run-4",
+          ownerConfirmed: true,
+          classification: "unobserved",
+        },
+        {
+          incidentId: "inc-5",
+          runId: "run-4",
+          ownerConfirmed: false,
+          classification: "confirmed_recurrence",
+        },
+      ],
+      deployedSampleRunIds: [],
+    });
+
+    expect(noDeployReport.startedRunCohort).toEqual({
+      totalStarted: 4,
+      done: 2,
+      aborted: 1,
+      active: 1,
+      includesNonDoneRuns: true,
+      linkedRunCount: 4,
+    });
+    expect(noDeployReport.incidentBreakdown).toEqual({
+      confirmedRecurrenceCount: 1,
+      misclassifiedOrDuplicateCount: 2,
+      unobservedCount: 1,
+      unconfirmedCount: 1,
+      unmatchedRunIncidentCount: 0,
+    });
+    expect(noDeployReport.linkedArtifacts).toEqual({
+      confirmedIssueCount: 2,
+      regressionTestCount: 1,
+      prCount: 1,
+      countsAreNotEffectProof: true,
+    });
+    expect(noDeployReport.effectStatus).toBe("unverified_no_deployed_sample");
+    expect(noDeployReport.effectVerified).toBe(false);
+    expect(noDeployReport.effectDeclared).toBe(false);
+    expect(noDeployReport.mutatesLedger).toBe(false);
+    expect(noDeployReport.mutatesTreatmentDigest).toBe(false);
+
+    const withDeployReport = linkIncidentCohortToStartedRuns({
+      projectId: "proj-core",
+      totalStartedRuns: 4,
+      startedRuns,
+      incidents: [],
+      deployedSampleRunIds: ["run-4", "unknown-run-id"],
+    });
+    expect(withDeployReport.deployedSample).toEqual({
+      deployedRunCount: 1,
+      verifiedDeployedRunIds: ["run-4"],
+    });
+    expect(withDeployReport.effectStatus).toBe("observed_pending_controlled_eval");
+    expect(withDeployReport.effectVerified).toBe(false);
+    expect(withDeployReport.effectDeclared).toBe(false);
   });
 });

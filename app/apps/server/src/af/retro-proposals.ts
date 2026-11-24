@@ -5,12 +5,23 @@ import {
   AfRetroReportSchema,
   type AttachedLxLesson,
   AttachedLxLessonSchema,
+  type DefectOrDesignChangeProposal,
+  type ExistingRetroProposalRef,
+  ExistingRetroProposalRefSchema,
   type GateFirstProposal,
+  type IncidentCohortLinkageInput,
+  IncidentCohortLinkageInputSchema,
+  type IncidentCohortLinkageReport,
   type LxExperienceDraftProposal,
+  type RetroDeviceClass,
   type RetroInboxProposal,
+  type RetroMetricsSummary,
   type RetroProposalContext,
   RetroProposalError,
   type RetroProposalProjection,
+  type RetroProposalReviewInput,
+  type RetroProposalReviewResult,
+  type RetroProposalScope,
   type RetroRecommendationSeverity,
   SAFE_LESSON_ID_RE,
   type SubtractLxSkillProposal,
@@ -23,22 +34,41 @@ export {
   AfRetroReportSchema,
   type AttachedLxLesson,
   AttachedLxLessonSchema,
+  type DefectOrDesignChangeProposal,
+  type DeskIncidentLink,
+  DeskIncidentLinkSchema,
+  type ExistingRetroProposalRef,
+  ExistingRetroProposalRefSchema,
   type GateFirstProposal,
+  INCIDENT_CLASSIFICATIONS,
+  type IncidentClassification,
+  type IncidentCohortLinkageInput,
+  IncidentCohortLinkageInputSchema,
+  type IncidentCohortLinkageReport,
   type LxExperienceDraftProposal,
   RETRO_DEVICE_CLASSES,
   RETRO_PROPOSAL_KINDS,
+  RETRO_PROPOSAL_STAGES,
   RETRO_RECOMMENDATION_SEVERITIES,
   type RetroDeviceClass,
   type RetroInboxProposal,
+  type RetroMetricsSummary,
   type RetroProposalContext,
   RetroProposalError,
   type RetroProposalKind,
   type RetroProposalProjection,
+  type RetroProposalReviewInput,
+  type RetroProposalReviewResult,
+  type RetroProposalScope,
+  type RetroProposalStage,
   type RetroRecommendationSeverity,
   SAFE_LESSON_ID_RE,
+  type StartedRunCohortEntry,
+  StartedRunCohortEntrySchema,
   type SubtractLxSkillProposal,
 } from "./retro-proposal-types";
 
+const DEFAULT_MIN_COMPARABLE_RUNS = 1;
 const DEFAULT_MIN_SUSTAINED_DONE_RUNS = 5;
 const MAX_RETRO_JSON_BYTES = 2 * 1024 * 1024;
 const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -56,10 +86,53 @@ const SEVERITY_RANK: Readonly<Record<RetroRecommendationSeverity, number>> = Obj
 });
 
 const KIND_RANK: Readonly<Record<RetroInboxProposal["kind"], number>> = Object.freeze({
-  gate_first_note: 0,
-  lx_experience_draft: 1,
-  subtract_lx_skill: 2,
+  defect_or_design_change: 0,
+  gate_first_note: 1,
+  lx_experience_draft: 2,
+  subtract_lx_skill: 3,
 });
+
+const CLASS_A_SURFACES: ReadonlySet<string> = new Set([
+  "state",
+  "permission",
+  "permissions",
+  "auth",
+  "security",
+  "safety",
+  "invariant",
+  "invariants",
+  "ledger",
+  "estop",
+  "vault",
+  "approval",
+  "approvals",
+  "boundary",
+  "sandbox",
+  "acl",
+]);
+
+const EXPLICIT_CLASS_J_SURFACES: ReadonlySet<string> = new Set([
+  "gate_list",
+  "gates",
+  "reviewer",
+  "test_paths",
+  "review_node_input",
+  "review_input",
+  "verify_gate",
+  "judge",
+  "verifier",
+]);
+
+const EXPLICIT_CLASS_B_SURFACES: ReadonlySet<string> = new Set([
+  "skills",
+  "skill",
+  "prompt_aid",
+  "workflow_aid",
+  "capability_aid",
+  "experience",
+  "lesson",
+  "guidance",
+]);
 
 const GATE_FIRST_CATEGORIES: ReadonlySet<string> = new Set([
   "verify",
@@ -200,28 +273,251 @@ function validateAttachedLessons(
   return validated;
 }
 
+export function classifyProposalSurface(input: {
+  targetSurface?: string | null;
+  category: string;
+  code: string;
+}): RetroDeviceClass {
+  const surface = input.targetSurface ? sanitizeLine(input.targetSurface).toLowerCase() : "";
+  const category = sanitizeLine(input.category).toLowerCase();
+  const code = sanitizeLine(input.code).toLowerCase();
+
+  if (surface) {
+    if (surface === "unknown") return "unknown";
+    if (CLASS_A_SURFACES.has(surface)) return "A";
+    if (EXPLICIT_CLASS_J_SURFACES.has(surface) || GATE_FIRST_CATEGORIES.has(surface)) return "J";
+    if (EXPLICIT_CLASS_B_SURFACES.has(surface)) return "B";
+    return "unknown";
+  }
+
+  if (category === "unknown") return "unknown";
+  if (CLASS_A_SURFACES.has(category)) return "A";
+  for (const token of CLASS_A_SURFACES) {
+    if (code.startsWith(`${token}_`) || code.endsWith(`_${token}`)) {
+      return "A";
+    }
+  }
+  if (EXPLICIT_CLASS_J_SURFACES.has(category) || GATE_FIRST_CATEGORIES.has(category)) return "J";
+  return "B";
+}
+
+function validateExistingProposals(
+  rawRefs: readonly ExistingRetroProposalRef[] | undefined,
+): Map<string, ExistingRetroProposalRef> {
+  const byKey = new Map<string, ExistingRetroProposalRef>();
+  if (rawRefs === undefined) return byKey;
+  if (!Array.isArray(rawRefs)) {
+    throw new RetroProposalError("invalid_existing_proposal", "existingProposals must be an array");
+  }
+  for (const rawRef of rawRefs) {
+    const parsed = ExistingRetroProposalRefSchema.safeParse(rawRef);
+    if (!parsed.success) {
+      throw new RetroProposalError(
+        "invalid_existing_proposal",
+        `Invalid existing proposal entry: ${parsed.error.issues[0]?.message ?? "validation failed"}`,
+      );
+    }
+    const cleanCategory = sanitizeLine(parsed.data.category).toLowerCase();
+    const cleanCode = sanitizeLine(parsed.data.recommendationCode);
+    const cleanId = sanitizeLine(parsed.data.proposalId);
+    const cleanPrior = parsed.data.priorEvidence.map((e) => sanitizeLine(e)).filter(Boolean);
+    byKey.set(`${cleanCategory}:${cleanCode}`, {
+      proposalId: cleanId,
+      category: cleanCategory,
+      recommendationCode: cleanCode,
+      priorEvidence: cleanPrior,
+      recurrenceCount: parsed.data.recurrenceCount,
+    });
+  }
+  return byKey;
+}
+
+function buildMetricsSummary(report: AfRetroReport): RetroMetricsSummary {
+  const comparableRuns = report.outcomes.done + report.outcomes.aborted;
+  const humanInterventions = report.outcomes.blocked_events + report.review.limit_reached;
+  const costComplete = report.cost.usd_missing === 0 && report.cost.usd !== null;
+  return Object.freeze({
+    comparableRuns,
+    doneRuns: report.outcomes.done,
+    abortedRuns: report.outcomes.aborted,
+    activeRuns: report.outcomes.active,
+    reworkRenders: report.review.rework_renders,
+    reviewRequestChanges: report.review.request_changes,
+    humanInterventions,
+    totalCostCalls: report.cost.calls,
+    knownCostUsd: report.cost.known_usd,
+    missingCostCalls: report.cost.usd_missing,
+    costComplete,
+  });
+}
+
+function buildScope(
+  projectId: string,
+  report: AfRetroReport,
+  modelObserved: string | null,
+  harnessVersion: string | null,
+): RetroProposalScope {
+  const compSet = new Set<string>();
+  for (const run of report.runs) {
+    const cleaned = normalizeModelId(run.composition);
+    if (cleaned) compSet.add(cleaned);
+  }
+  const compositions = [...compSet].sort(compareAscii);
+  return Object.freeze({
+    projectId,
+    compositions,
+    modelObserved,
+    harnessVersion,
+  });
+}
+
+function buildCounterEvidence(report: AfRetroReport): string {
+  const cleanDoneRuns = report.runs.filter(
+    (r) =>
+      r.status === "done" &&
+      r.verify_failed === 0 &&
+      r.verify_error === 0 &&
+      r.review_request_changes === 0 &&
+      r.rework_renders === 0,
+  ).length;
+  return `Counter-evidence: ${report.verify.green}/${report.verify.total} green verifies, ${report.review.approve}/${report.review.total} review approvals, ${cleanDoneRuns}/${report.runs.length} clean done runs (cost_missing_calls=${report.cost.usd_missing})`;
+}
+
+function mergeReinforcement(
+  defaultProposalId: string,
+  cleanEvidence: string,
+  existing: ExistingRetroProposalRef | undefined,
+): {
+  proposalId: string;
+  evidenceHistory: readonly string[];
+  recurrenceCount: number;
+  reinforcedFromProposalId: string | null;
+} {
+  if (!existing) {
+    return {
+      proposalId: defaultProposalId,
+      evidenceHistory: [cleanEvidence],
+      recurrenceCount: 1,
+      reinforcedFromProposalId: null,
+    };
+  }
+  const history = [...existing.priorEvidence];
+  if (!history.includes(cleanEvidence)) {
+    history.push(cleanEvidence);
+  }
+  const priorCount = existing.recurrenceCount ?? Math.max(1, existing.priorEvidence.length);
+  return {
+    proposalId: existing.proposalId,
+    evidenceHistory: history,
+    recurrenceCount: priorCount + 1,
+    reinforcedFromProposalId: existing.proposalId,
+  };
+}
+
+function buildDefectOrDesignChangeProposal(
+  projectId: string,
+  deviceClass: "A" | "unknown",
+  cleanCategory: string,
+  cleanCode: string,
+  cleanSurface: string | null,
+  rec: AfRetroRecommendation,
+  counterEvidence: string,
+  scope: RetroProposalScope,
+  minSustainedDoneRuns: number,
+  existing: ExistingRetroProposalRef | undefined,
+): DefectOrDesignChangeProposal {
+  const cleanEvidence = sanitizeLine(rec.evidence);
+  const cleanAction = sanitizeLine(rec.action);
+  const defaultId = `prop_${shortHash(`defect|${projectId}|${deviceClass}|${cleanCode}|${cleanEvidence}`)}`;
+  const reinforced = mergeReinforcement(defaultId, cleanEvidence, existing);
+  const triggerCondition = `When ${cleanCategory} signal ${cleanCode} fires on surface ${cleanSurface ?? "unclassified"} in ${projectId}`;
+  const removeWhen = `Close after non-author owner resolves root defect or design-change RFC and verifies >= ${minSustainedDoneRuns} clean runs`;
+  return Object.freeze({
+    proposalId: reinforced.proposalId,
+    kind: "defect_or_design_change",
+    deviceClass,
+    routingTarget: "defect_or_design_change",
+    applyCandidate: false,
+    textOnly: true,
+    proposalStatus: "proposed",
+    effectVerified: false,
+    severity: rec.severity,
+    category: cleanCategory,
+    recommendationCode: cleanCode,
+    targetSurface: cleanSurface,
+    title:
+      deviceClass === "A"
+        ? `Defect/Design-Change Review (Class A): ${cleanCode}`
+        : `Defect/Design-Change Review (Unclassified Surface): ${cleanCode}`,
+    triggerCondition,
+    summarySentence: `Route to defect or design-change review (never capability skill): ${cleanAction}`,
+    evidence: cleanEvidence,
+    counterEvidence,
+    evidenceHistory: reinforced.evidenceHistory,
+    recurrenceCount: reinforced.recurrenceCount,
+    reinforcedFromProposalId: reinforced.reinforcedFromProposalId,
+    scope,
+    removeWhen,
+    requiresHumanApproval: true,
+    requiresNonAuthorReviewer: true,
+    autoApplied: false,
+    mutatesLedger: false,
+    mutatesRunInput: false,
+    mutatesTreatmentDigest: false,
+    maxAllowedStage: "proposed",
+    provenance: "ledger",
+  });
+}
+
 function buildGateFirstProposal(
   projectId: string,
   cleanCategory: string,
   cleanCode: string,
+  cleanSurface: string | null,
   rec: AfRetroRecommendation,
+  counterEvidence: string,
+  scope: RetroProposalScope,
+  minSustainedDoneRuns: number,
+  existing: ExistingRetroProposalRef | undefined,
 ): GateFirstProposal {
   const cleanEvidence = sanitizeLine(rec.evidence);
   const cleanAction = sanitizeLine(rec.action);
-  const proposalId = `prop_${shortHash(`gate|${projectId}|${cleanCode}|${cleanEvidence}`)}`;
+  const defaultId = `prop_${shortHash(`gate|${projectId}|${cleanCode}|${cleanEvidence}`)}`;
+  const reinforced = mergeReinforcement(defaultId, cleanEvidence, existing);
+  const gateSuggestion = `Prefer deterministic lint/verify/profile gate before adding prompt guidance: ${cleanAction}`;
+  const triggerCondition = `When ${cleanCategory} verifier/judge signal ${cleanCode} recurs in ${projectId}`;
+  const removeWhen = `Retire text note after deterministic gate or reviewer check achieves >= ${minSustainedDoneRuns} clean runs with 0 ${cleanCode} signals`;
   return Object.freeze({
-    proposalId,
+    proposalId: reinforced.proposalId,
     kind: "gate_first_note",
     deviceClass: "J",
+    routingTarget: "text_proposal_only",
+    applyCandidate: false,
+    textOnly: true,
+    proposalStatus: "proposed",
+    effectVerified: false,
     severity: rec.severity,
     category: cleanCategory,
     recommendationCode: cleanCode,
+    targetSurface: cleanSurface,
     title: `Gate-First (Class J): ${cleanCode}`,
-    gateSuggestion: `Prefer deterministic lint/verify/profile gate before adding prompt guidance: ${cleanAction}`,
+    triggerCondition,
+    summarySentence: gateSuggestion,
+    gateSuggestion,
     evidence: cleanEvidence,
+    counterEvidence,
+    evidenceHistory: reinforced.evidenceHistory,
+    recurrenceCount: reinforced.recurrenceCount,
+    reinforcedFromProposalId: reinforced.reinforcedFromProposalId,
+    scope,
+    removeWhen,
     requiresHumanApproval: true,
+    requiresNonAuthorReviewer: true,
     autoApplied: false,
     mutatesLedger: false,
+    mutatesRunInput: false,
+    mutatesTreatmentDigest: false,
+    maxAllowedStage: "proposed",
     provenance: "ledger",
   });
 }
@@ -230,9 +526,13 @@ function buildExperienceDraftProposal(
   projectId: string,
   cleanCategory: string,
   cleanCode: string,
+  cleanSurface: string | null,
   rec: AfRetroRecommendation,
   modelObserved: string | null,
+  counterEvidence: string,
+  scope: RetroProposalScope,
   minSustainedDoneRuns: number,
+  existing: ExistingRetroProposalRef | undefined,
 ): LxExperienceDraftProposal {
   const cleanEvidence = sanitizeLine(rec.evidence);
   const cleanAction = sanitizeLine(rec.action);
@@ -255,30 +555,48 @@ function buildExperienceDraftProposal(
     `- **cue:** ${cue}`,
     `- **lesson:** ${lesson}`,
     `- **evidence:** ${cleanEvidence}`,
+    `- **counter_evidence:** ${counterEvidence}`,
     `- **remove_when:** ${removeWhen}`,
     `- **model_observed:** ${modelLabel}`,
   ].join("\n");
-  const proposalId = `prop_${shortHash(`lx_draft|${projectId}|${lessonId}|${cleanEvidence}`)}`;
+  const defaultId = `prop_${shortHash(`lx_draft|${projectId}|${lessonId}|${cleanEvidence}`)}`;
+  const reinforced = mergeReinforcement(defaultId, cleanEvidence, existing);
 
   return Object.freeze({
-    proposalId,
+    proposalId: reinforced.proposalId,
     kind: "lx_experience_draft",
     deviceClass: "B",
+    routingTarget: "human_review_candidate",
+    applyCandidate: true,
+    proposalStatus: "proposed",
+    effectVerified: false,
     severity: rec.severity,
     category: cleanCategory,
     recommendationCode: cleanCode,
+    targetSurface: cleanSurface,
     lessonId,
     targetLessonPath,
     cue,
+    triggerCondition: cue,
     lesson,
+    summarySentence: lesson,
     evidence: cleanEvidence,
+    counterEvidence,
+    evidenceHistory: reinforced.evidenceHistory,
+    recurrenceCount: reinforced.recurrenceCount,
+    reinforcedFromProposalId: reinforced.reinforcedFromProposalId,
+    scope,
     removeWhen,
     modelObserved,
     modelObservedUnknown: modelObserved === null,
     experienceMarkdown,
     requiresHumanApproval: true,
+    requiresNonAuthorReviewer: true,
     autoApplied: false,
     mutatesLedger: false,
+    mutatesRunInput: false,
+    mutatesTreatmentDigest: false,
+    maxAllowedStage: "proposed",
     provenance: "ledger",
   });
 }
@@ -359,6 +677,8 @@ function buildSubtractionProposals(
   verifiedRunModels: Readonly<Record<string, string | null>> | undefined,
   attachedLessons: readonly AttachedLxLesson[],
   minSustainedDoneRuns: number,
+  counterEvidence: string,
+  scope: RetroProposalScope,
 ): readonly SubtractLxSkillProposal[] {
   if (!modelObserved || attachedLessons.length === 0) return [];
   if (
@@ -386,6 +706,10 @@ function buildSubtractionProposals(
         proposalId,
         kind: "subtract_lx_skill",
         deviceClass: "B",
+        routingTarget: "human_review_candidate",
+        applyCandidate: true,
+        proposalStatus: "proposed",
+        effectVerified: false,
         severity: "low",
         category: lesson.category,
         lessonId: lesson.lessonId,
@@ -393,10 +717,16 @@ function buildSubtractionProposals(
         currentModelObserved: modelObserved,
         sustainedDoneRuns: report.outcomes.done,
         evidence,
+        counterEvidence,
+        scope,
         suggestedHumanCommand: `af skill detach ${lesson.lessonId}`,
         requiresHumanApproval: true,
+        requiresNonAuthorReviewer: true,
         autoApplied: false,
         mutatesLedger: false,
+        mutatesRunInput: false,
+        mutatesTreatmentDigest: false,
+        maxAllowedStage: "proposed",
         provenance: "ledger",
       }),
     );
@@ -420,6 +750,17 @@ export function projectRetroProposals(
       `Invalid projectId for retro proposal projection: ${ctx.projectId}`,
     );
   }
+  const minComparableRuns = ctx.minComparableRuns ?? DEFAULT_MIN_COMPARABLE_RUNS;
+  if (
+    typeof minComparableRuns !== "number" ||
+    !Number.isInteger(minComparableRuns) ||
+    minComparableRuns < 1
+  ) {
+    throw new RetroProposalError(
+      "invalid_projection_options",
+      "minComparableRuns must be a positive integer",
+    );
+  }
   const minSustainedDoneRuns =
     ctx.minSustainedDoneRunsForSubtraction ?? DEFAULT_MIN_SUSTAINED_DONE_RUNS;
   if (
@@ -433,30 +774,126 @@ export function projectRetroProposals(
     );
   }
   const attachedLessons = validateAttachedLessons(ctx.attachedLessons);
+  const existingByKey = validateExistingProposals(ctx.existingProposals);
   const modelObserved = normalizeModelId(ctx.modelObserved);
+  const harnessVersion = normalizeModelId(ctx.harnessVersion);
   const report = parseReportInput(input);
+  const metricsSummary = buildMetricsSummary(report);
+  const scope = buildScope(projectId, report, modelObserved, harnessVersion);
+  const counterEvidence = buildCounterEvidence(report);
+
+  const holdReasons: string[] = [];
+  if (metricsSummary.comparableRuns < minComparableRuns) {
+    holdReasons.push(
+      `insufficient_comparable_runs: observed=${metricsSummary.comparableRuns}, required>=${minComparableRuns}`,
+    );
+  }
+  if (holdReasons.length > 0) {
+    return deepFreeze({
+      format: "af-retro-proposals/1" as const,
+      projectId,
+      sourceFormat: "af-retro/1" as const,
+      readOnly: true as const,
+      llmCallsUsed: 0 as const,
+      runsAnalyzed: report.runs_analyzed,
+      modelObserved,
+      metricsSummary,
+      judgmentHeld: true,
+      holdReasons,
+      maxAllowedStage: "proposed" as const,
+      mutatesRunInput: false as const,
+      mutatesLedger: false as const,
+      mutatesTreatmentDigest: false as const,
+      mutatesEvalCriteria: false as const,
+      proposals: [],
+    });
+  }
 
   const proposals: RetroInboxProposal[] = [];
   const seenRecommendationKeys = new Set<string>();
+  const strictSurfaceRouting = ctx.strictSurfaceRouting === true;
 
   for (const rec of report.recommendations) {
     const cleanCategory = sanitizeLine(rec.category).toLowerCase();
     const cleanCode = sanitizeLine(rec.code);
+    const cleanSurface = rec.targetSurface ? sanitizeLine(rec.targetSurface).toLowerCase() : null;
     const dedupKey = `${cleanCategory}:${cleanCode}`;
     if (seenRecommendationKeys.has(dedupKey)) continue;
     seenRecommendationKeys.add(dedupKey);
 
-    if (GATE_FIRST_CATEGORIES.has(cleanCategory)) {
-      proposals.push(buildGateFirstProposal(projectId, cleanCategory, cleanCode, rec));
+    const existingRef = existingByKey.get(dedupKey);
+    const deviceClass = classifyProposalSurface({
+      targetSurface: cleanSurface,
+      category: cleanCategory,
+      code: cleanCode,
+    });
+
+    if (deviceClass === "A" || deviceClass === "unknown") {
+      proposals.push(
+        buildDefectOrDesignChangeProposal(
+          projectId,
+          deviceClass,
+          cleanCategory,
+          cleanCode,
+          cleanSurface,
+          rec,
+          counterEvidence,
+          scope,
+          minSustainedDoneRuns,
+          existingRef,
+        ),
+      );
+      continue;
     }
+
+    if (deviceClass === "J") {
+      proposals.push(
+        buildGateFirstProposal(
+          projectId,
+          cleanCategory,
+          cleanCode,
+          cleanSurface,
+          rec,
+          counterEvidence,
+          scope,
+          minSustainedDoneRuns,
+          existingRef,
+        ),
+      );
+      const explicitJSurface =
+        cleanSurface !== null &&
+        (EXPLICIT_CLASS_J_SURFACES.has(cleanSurface) || GATE_FIRST_CATEGORIES.has(cleanSurface));
+      if (!strictSurfaceRouting && !explicitJSurface && GATE_FIRST_CATEGORIES.has(cleanCategory)) {
+        proposals.push(
+          buildExperienceDraftProposal(
+            projectId,
+            cleanCategory,
+            cleanCode,
+            cleanSurface,
+            rec,
+            modelObserved,
+            counterEvidence,
+            scope,
+            minSustainedDoneRuns,
+            existingRef,
+          ),
+        );
+      }
+      continue;
+    }
+
     proposals.push(
       buildExperienceDraftProposal(
         projectId,
         cleanCategory,
         cleanCode,
+        cleanSurface,
         rec,
         modelObserved,
+        counterEvidence,
+        scope,
         minSustainedDoneRuns,
+        existingRef,
       ),
     );
   }
@@ -469,6 +906,8 @@ export function projectRetroProposals(
       ctx.verifiedRunModels,
       attachedLessons,
       minSustainedDoneRuns,
+      counterEvidence,
+      scope,
     ),
   );
 
@@ -487,8 +926,257 @@ export function projectRetroProposals(
     projectId,
     sourceFormat: "af-retro/1" as const,
     readOnly: true as const,
+    llmCallsUsed: 0 as const,
     runsAnalyzed: report.runs_analyzed,
     modelObserved,
+    metricsSummary,
+    judgmentHeld: false,
+    holdReasons: [],
+    maxAllowedStage: "proposed" as const,
+    mutatesRunInput: false as const,
+    mutatesLedger: false as const,
+    mutatesTreatmentDigest: false as const,
+    mutatesEvalCriteria: false as const,
     proposals,
+  });
+}
+
+export function evaluateRetroProposalReview(
+  input: RetroProposalReviewInput & { readonly intent?: "text_note" | "apply_candidate" },
+): RetroProposalReviewResult {
+  const proposalId = sanitizeLine(input.proposalId);
+  const authorId = sanitizeLine(input.authorId);
+  const reviewerId = sanitizeLine(input.reviewerId);
+  const baseFlags = {
+    proposalId,
+    maxAllowedStage: "proposed" as const,
+    mutatesRunInput: false as const,
+    mutatesLedger: false as const,
+    mutatesTreatmentDigest: false as const,
+    mutatesEvalCriteria: false as const,
+  };
+
+  if (!proposalId || !authorId || !reviewerId) {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "invalid_reviewer_or_author",
+      resultingStatus: "held_for_evidence",
+      message: "Proposal review requires non-empty proposalId, authorId, and reviewerId",
+    });
+  }
+
+  if (authorId.toLowerCase() === reviewerId.toLowerCase()) {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "self_approval_forbidden",
+      resultingStatus: "held_for_evidence",
+      message: "Proposal author cannot approve or review their own proposal",
+    });
+  }
+
+  const targetStage = input.targetStage ?? "proposed";
+  if (targetStage !== "proposed") {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "stage_locked_before_m7_g7",
+      resultingStatus: "proposed",
+      message: `Stage ${targetStage} is forbidden before M7/G7 runner isolation and separate approval`,
+    });
+  }
+
+  if (input.confirmedDeviceClass !== input.deviceClass) {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "device_class_confirmation_mismatch",
+      resultingStatus: "held_for_evidence",
+      message: "Non-author reviewer must confirm matching A/J/B/unknown surface classification",
+    });
+  }
+
+  if (
+    (input.deviceClass === "A" || input.deviceClass === "unknown") &&
+    input.decision === "approve_draft"
+  ) {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "class_a_or_unknown_must_route_to_defect",
+      resultingStatus: "routed_to_defect",
+      message: "Class A or unclassified proposals must be routed to defect or design-change review",
+    });
+  }
+
+  if (
+    input.deviceClass === "J" &&
+    input.decision === "approve_draft" &&
+    input.intent === "apply_candidate"
+  ) {
+    return Object.freeze({
+      ...baseFlags,
+      allowed: false,
+      code: "class_j_text_proposal_only",
+      resultingStatus: "proposed",
+      message: "Class J verifier/judge surfaces allow text proposals only",
+    });
+  }
+
+  const resultingStatus =
+    input.decision === "reject"
+      ? "rejected"
+      : input.decision === "route_to_defect"
+        ? "routed_to_defect"
+        : input.decision === "request_more_evidence"
+          ? "held_for_evidence"
+          : "proposed";
+
+  return Object.freeze({
+    ...baseFlags,
+    allowed: true,
+    code: "review_recorded",
+    resultingStatus,
+    message: "Non-author human review recorded without mutating run inputs or ledger",
+  });
+}
+
+export function linkIncidentCohortToStartedRuns(
+  rawInput: IncidentCohortLinkageInput,
+): IncidentCohortLinkageReport {
+  const parsed = IncidentCohortLinkageInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    throw new RetroProposalError(
+      "invalid_incident_cohort",
+      `Invalid incident cohort linkage input: ${parsed.error.issues[0]?.message ?? "validation failed"}`,
+    );
+  }
+  const input = parsed.data;
+  const projectId = input.projectId.trim();
+  if (!PROJECT_ID_RE.test(projectId) || projectId.includes("..")) {
+    throw new RetroProposalError(
+      "invalid_project_id",
+      `Invalid projectId for incident cohort linkage: ${input.projectId}`,
+    );
+  }
+  if (input.startedRuns.length !== input.totalStartedRuns) {
+    throw new RetroProposalError(
+      "incomplete_started_run_cohort",
+      `Started-run cohort must include all started runs (${input.totalStartedRuns}), not a filtered subset (${input.startedRuns.length})`,
+    );
+  }
+
+  const runById = new Map<string, (typeof input.startedRuns)[number]>();
+  let done = 0;
+  let aborted = 0;
+  let active = 0;
+  for (const run of input.startedRuns) {
+    if (runById.has(run.runId)) {
+      throw new RetroProposalError(
+        "duplicate_started_run",
+        `Duplicate runId in started-run cohort: ${run.runId}`,
+      );
+    }
+    runById.set(run.runId, run);
+    if (run.status === "done") done += 1;
+    else if (run.status === "aborted") aborted += 1;
+    else active += 1;
+  }
+
+  const seenIncidents = new Set<string>();
+  const linkedRunIds = new Set<string>();
+  const confirmedIssues = new Set<string>();
+  const regressionTests = new Set<string>();
+  const linkedPrs = new Set<string>();
+
+  let confirmedRecurrenceCount = 0;
+  let misclassifiedOrDuplicateCount = 0;
+  let unobservedCount = 0;
+  let unconfirmedCount = 0;
+  let unmatchedRunIncidentCount = 0;
+
+  for (const incident of input.incidents) {
+    if (seenIncidents.has(incident.incidentId)) {
+      throw new RetroProposalError(
+        "duplicate_incident",
+        `Duplicate incidentId in cohort linkage: ${incident.incidentId}`,
+      );
+    }
+    seenIncidents.add(incident.incidentId);
+
+    if (!runById.has(incident.runId)) {
+      unmatchedRunIncidentCount += 1;
+    } else {
+      linkedRunIds.add(incident.runId);
+    }
+
+    if (!incident.ownerConfirmed) {
+      unconfirmedCount += 1;
+      continue;
+    }
+
+    if (incident.linkedIssueId) confirmedIssues.add(incident.linkedIssueId);
+    if (incident.linkedRegressionTestId) regressionTests.add(incident.linkedRegressionTestId);
+    if (incident.linkedPrId) linkedPrs.add(incident.linkedPrId);
+
+    if (incident.classification === "confirmed_recurrence") {
+      confirmedRecurrenceCount += 1;
+    } else if (
+      incident.classification === "misclassified" ||
+      incident.classification === "duplicate"
+    ) {
+      misclassifiedOrDuplicateCount += 1;
+    } else {
+      unobservedCount += 1;
+    }
+  }
+
+  const verifiedDeployedRunIds = [
+    ...new Set((input.deployedSampleRunIds ?? []).filter((runId) => runById.has(runId))),
+  ].sort(compareAscii);
+
+  const effectStatus =
+    verifiedDeployedRunIds.length === 0
+      ? "unverified_no_deployed_sample"
+      : "observed_pending_controlled_eval";
+
+  return deepFreeze({
+    format: "af-retro-incident-cohort/1" as const,
+    projectId,
+    readOnly: true as const,
+    startedRunCohort: {
+      totalStarted: input.startedRuns.length,
+      done,
+      aborted,
+      active,
+      includesNonDoneRuns: aborted > 0 || active > 0,
+      linkedRunCount: linkedRunIds.size,
+    },
+    incidentBreakdown: {
+      confirmedRecurrenceCount,
+      misclassifiedOrDuplicateCount,
+      unobservedCount,
+      unconfirmedCount,
+      unmatchedRunIncidentCount,
+    },
+    linkedArtifacts: {
+      confirmedIssueCount: confirmedIssues.size,
+      regressionTestCount: regressionTests.size,
+      prCount: linkedPrs.size,
+      countsAreNotEffectProof: true as const,
+    },
+    deployedSample: {
+      deployedRunCount: verifiedDeployedRunIds.length,
+      verifiedDeployedRunIds,
+    },
+    effectStatus,
+    effectVerified: false as const,
+    effectDeclared: false as const,
+    maxAllowedStage: "proposed" as const,
+    mutatesRunInput: false as const,
+    mutatesLedger: false as const,
+    mutatesTreatmentDigest: false as const,
+    mutatesEvalCriteria: false as const,
   });
 }
