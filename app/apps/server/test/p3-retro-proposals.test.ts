@@ -342,6 +342,19 @@ describe("P3 Read-Only af retro -> Desk INBOX Lesson & Subtraction Projector (P2
     });
     expect(verifiedViaContext.proposals).toHaveLength(1);
 
+    const inheritedKeyRunReport = createBaseRetroReport({
+      ...noPerRunModelReport,
+      runs: noPerRunModelReport.runs.map((r, i) => (i === 0 ? { ...r, run: "constructor" } : r)),
+    });
+    expect(
+      projectRetroProposals(inheritedKeyRunReport, {
+        projectId: "proj-core",
+        modelObserved: "claude-opus-5-5",
+        verifiedRunModels: {},
+        attachedLessons,
+      }).proposals,
+    ).toHaveLength(0);
+
     const mixedModelReport = createBaseRetroReport({
       ...cleanReport,
       runs: cleanRuns.map((r, i) => (i === 0 ? { ...r, model_observed: "claude-sonnet-4-5" } : r)),

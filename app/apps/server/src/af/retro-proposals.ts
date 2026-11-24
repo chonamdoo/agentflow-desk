@@ -339,7 +339,12 @@ function isCleanPostUpgradeGreenStreak(
     ) {
       return false;
     }
-    const runModel = normalizeModelId(run.model_observed ?? verifiedRunModels?.[run.run]);
+    const contextRunModel =
+      verifiedRunModels && Object.hasOwn(verifiedRunModels, run.run)
+        ? verifiedRunModels[run.run]
+        : undefined;
+    const rawRunModel = run.model_observed !== undefined ? run.model_observed : contextRunModel;
+    const runModel = typeof rawRunModel === "string" ? normalizeModelId(rawRunModel) : null;
     if (!runModel || runModel.toLowerCase() !== targetModelLower) {
       return false;
     }
