@@ -2,10 +2,34 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 import graph_helpers as gh
 import ledger_fixture as lf
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple]:
+    snap: dict[str, tuple] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for name in sorted(dirnames):
+            p = dp / name
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                snap[rel] = ("symlink", os.readlink(p))
+            else:
+                snap[rel] = ("dir",)
+        for name in sorted(filenames):
+            p = dp / name
+            rel = str(p.relative_to(root))
+            if p.is_symlink():
+                snap[rel] = ("symlink", os.readlink(p))
+            else:
+                st = p.lstat()
+                snap[rel] = ("file", st.st_mtime_ns, p.read_bytes())
+    return snap
 
 
 def _review(verdict: str, *, ungrounded: int = 0, coverage_state: str = "complete") -> dict:
@@ -41,15 +65,24 @@ def _review(verdict: str, *, ungrounded: int = 0, coverage_state: str = "complet
     })
 
 
-def _skill_read(skill: str, file: str, *, line: int, coverage: str = "partial") -> dict:
+def _skill_read(
+    skill: str,
+    file: str,
+    *,
+    line: int,
+    attempt: int = 1,
+    offset: int = 1,
+    limit: int = 40,
+    coverage: str = "partial",
+) -> dict:
     return lf.rec("skill.read", {
         "invocation": "i3",
-        "attempt": 1,
+        "attempt": attempt,
         "skill": skill,
         "file": file,
         "sha256": lf.DIGEST,
-        "offset": 1,
-        "limit": 40,
+        "offset": offset,
+        "limit": limit,
         "coverage": coverage,
         "line": line,
     })
@@ -95,14 +128,15 @@ def _troubled_records() -> list[dict]:
         _review("request-changes", ungrounded=2, coverage_state="partial"),
         _review("request-changes"),
         ren,
-        _skill_read("security-audit", "SKILL.md", line=1),
-        _skill_read("security-audit", "SKILL.md", line=2),
-        _skill_read("security-audit", "SKILL.md", line=3),
+        _skill_read("security-audit", "SKILL.md", line=1, attempt=1, offset=1),
+        _skill_read("security-audit", "SKILL.md", line=2, attempt=1, offset=1),
+        _skill_read("security-audit", "SKILL.md", line=3, attempt=1, offset=1),
+        _skill_read("security-audit", "SKILL.md", line=4, attempt=1, offset=41),
         lf.rec("run.done", {"sha": lf.SHA_A}),
     ]
 
 
-def test_retro_is_strictly_read_only_and_emits_structured_recommendations(af_bin, tmp_path):
+def test_retro_is_strictly_read_only_deterministic_and_emits_structured_recommendations(af_bin, tmp_path):
     repo = gh.repo(af_bin, tmp_path)
     run1 = lf.run_id(1)
     run2 = lf.run_id(2)
@@ -123,14 +157,14 @@ def test_retro_is_strictly_read_only_and_emits_structured_recommendations(af_bin
     )
 
     before_ledger = p1.read_bytes()
-    before_tree = {
-        str(p.relative_to(repo)): (p.stat().st_mtime_ns, p.read_bytes())
-        for p in repo.rglob("*")
-        if p.is_file()
-    }
+    before_tree = _snapshot_tree(tmp_path)
 
     out_all = gh.af(af_bin, repo, "retro", "--json")
     assert out_all.returncode == 0, out_all.stderr
+    out_all_again = gh.af(af_bin, repo, "retro", "--json")
+    assert out_all_again.returncode == 0, out_all_again.stderr
+    assert out_all.stdout == out_all_again.stdout
+
     body = json.loads(out_all.stdout)
     assert body["format"] == "af-retro/1"
     assert body["read_only"] is True
@@ -138,6 +172,8 @@ def test_retro_is_strictly_read_only_and_emits_structured_recommendations(af_bin
     assert body["runs_analyzed"] == 2
     assert body["outcomes"]["done"] == 2
     assert body["verify"]["failed"] == 2
+    assert body["verify"]["error"] == 0
+    assert body["verify"]["unavailable"] == 0
     assert body["verify"]["flaky"] == 1
     assert body["verify"]["failing_gates"]["cargo-test"] == 2
     assert body["cost"]["calls"] == 3
@@ -149,6 +185,7 @@ def test_retro_is_strictly_read_only_and_emits_structured_recommendations(af_bin
     assert body["review"]["partial_or_failed_coverage"] == 1
     assert body["skills"]["budget_over_renders"] == 1
     assert body["skills"]["truncated_renders"] == 1
+    assert body["skills"]["skill_reads"] == 4
     assert body["skills"]["duplicate_reads"] == 2
     rec_codes = {r["code"] for r in body["recommendations"]}
     assert {
@@ -175,12 +212,73 @@ def test_retro_is_strictly_read_only_and_emits_structured_recommendations(af_bin
     assert "repeated_verify_failures" in out_text.stdout
     assert "effort_drift: 1" in out_text.stdout
 
+    for help_args in [("retro", "--help"), ("help", "retro")]:
+        help_res = gh.af(af_bin, repo, *help_args)
+        assert help_res.returncode == 0, (help_args, help_res.stderr)
+        assert "usage: af retro" in help_res.stdout
+
     assert p1.read_bytes() == before_ledger
-    assert before_tree == {
-        str(p.relative_to(repo)): (p.stat().st_mtime_ns, p.read_bytes())
-        for p in repo.rglob("*")
-        if p.is_file()
-    }
+    assert _snapshot_tree(tmp_path) == before_tree
+
+
+def test_retro_separates_verify_errors_from_failures_and_reports_aborted_active_runs(af_bin, tmp_path):
+    repo = gh.repo(af_bin, tmp_path)
+    run_err = lf.run_id(10)
+    run_aborted = lf.run_id(11)
+
+    v_err = lf.evidence_verify(lf.SHA_A, "error")
+    v_err["payload"]["observed"] = [{"gate": "cargo-test", "outcome": "error", "flaky": False}]
+    v_unavail = lf.evidence_verify(lf.SHA_A, "unavailable")
+    v_unavail["payload"]["observed"] = [{"gate": "cargo-test", "outcome": "unavailable", "flaky": False}]
+    lf.write_run(repo / ".git", run_err, lf.base_run() + [v_err, v_unavail])
+
+    lf.write_run(
+        repo / ".git",
+        run_aborted,
+        lf.base_run()
+        + [
+            lf.rec(
+                "evidence.contract",
+                {
+                    "task": "t1",
+                    "node_invocation": "i3",
+                    "closure_digest": lf.DIGEST,
+                    "base": {"sha": lf.SHA_A, "verify_seq": 1},
+                    "head": {"sha": lf.SHA_A, "verify_seq": 2},
+                    "base_cases": 3,
+                    "cases_lost": 1,
+                    "broken": ["head_not_green"],
+                },
+            ),
+            lf.rec(
+                "provider.error",
+                {
+                    "call_id": "c1",
+                    "kind": "reviewer",
+                    "category": "rate_limit",
+                    "observed_from": "result",
+                    "observed_at": "2026-11-24T00:00:00Z",
+                },
+            ),
+            lf.rec("run.aborted", {"authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED}),
+        ],
+    )
+
+    res = gh.af(af_bin, repo, "retro", "--json")
+    assert res.returncode == 0, res.stderr
+    body = json.loads(res.stdout)
+    assert body["runs_analyzed"] == 2
+    assert body["outcomes"]["active"] == 1
+    assert body["outcomes"]["aborted"] == 1
+    assert body["outcomes"]["provider_errors"] == 1
+    assert body["verify"]["failed"] == 0
+    assert body["verify"]["error"] == 1
+    assert body["verify"]["unavailable"] == 1
+    assert body["verify"]["failing_gates"] == {}
+    rec_codes = {r["code"] for r in body["recommendations"]}
+    assert "repeated_verify_failures" not in rec_codes
+    assert "contract_regressions" in rec_codes
+    assert "provider_or_task_failures" in rec_codes
 
 
 def test_retro_handles_empty_repo_and_fails_closed_on_corrupt_ledger_or_bad_args(af_bin, tmp_path):

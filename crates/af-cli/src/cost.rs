@@ -58,7 +58,7 @@ pub(crate) fn parse(args: &[&str]) -> Option<Opts> {
     })
 }
 
-pub(crate) fn snapshot(common: &Path, run: &str) -> Result<Vec<Record>, (String, u8)> {
+pub(crate) fn snapshot(common: &Path, run: &str, verb: &str) -> Result<Vec<Record>, (String, u8)> {
     for _ in 0..3 {
         let dir =
             RunDir::open(common, run).map_err(|e| (format!("cannot open run {run}: {e}"), 2))?;
@@ -87,7 +87,7 @@ pub(crate) fn snapshot(common: &Path, run: &str) -> Result<Vec<Record>, (String,
         return Ok(read.ledger.records);
     }
     Err((
-        format!("run {run}: ledger changed while reading; retry `af cost`"),
+        format!("run {run}: ledger changed while reading; retry `{verb}`"),
         2,
     ))
 }
@@ -431,7 +431,7 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
     let mut all = Vec::new();
     let mut runs = Vec::new();
     for run in ids {
-        let records = snapshot(&common, &run)?;
+        let records = snapshot(&common, &run, "af cost")?;
         // --since selects whole runs by creation time, not call fragments.
         if let Some(since) = &opts.since
             && records.first().is_some_and(|r| r.ts < *since)
