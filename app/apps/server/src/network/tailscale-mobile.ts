@@ -1,5 +1,18 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import type { Server as HttpServer } from "node:http";
+import { dirname } from "node:path";
 import {
   CODEDEN_VERSION,
   MOBILE_SESSION_DAYS,
@@ -53,11 +66,18 @@ interface WsTicketEntry {
   readonly expiresAt: number;
 }
 
+export interface PendingServeCleanup {
+  readonly magicDnsName: string;
+  readonly servePort: number;
+  readonly targetPort: number;
+}
+
 export interface TailscaleMobileManagerOptions {
   readonly httpServer: HttpServer;
   readonly store: RemoteAccessStore;
   readonly featureEnabled: boolean;
   readonly getHostId: () => Promise<string> | string;
+  readonly pendingCleanupFile?: string;
   readonly adapter?: TailscaleServeAdapter;
   readonly adapterOptions?: TailscaleServeAdapterOptions;
   readonly now?: () => number;
@@ -89,10 +109,87 @@ function hashesEqual(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function isValidPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+function loadPendingServeCleanup(
+  filePath: string | undefined,
+  log: (message: string) => void,
+): PendingServeCleanup | null {
+  if (!filePath) return null;
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    log(`tailscale pending cleanup read failed: ${String(error)}`);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.magicDnsName === "string" &&
+      parsed.magicDnsName.trim().length > 0 &&
+      isValidPort(parsed.servePort) &&
+      isValidPort(parsed.targetPort)
+    ) {
+      return {
+        magicDnsName: parsed.magicDnsName.trim(),
+        servePort: parsed.servePort,
+        targetPort: parsed.targetPort,
+      };
+    }
+  } catch (error) {
+    log(`tailscale pending cleanup parse failed: ${String(error)}`);
+  }
+  return null;
+}
+
+function persistPendingServeCleanup(
+  filePath: string | undefined,
+  target: PendingServeCleanup | null,
+  log: (message: string) => void,
+): void {
+  if (!filePath) return;
+  if (target === null) {
+    try {
+      rmSync(filePath, { force: true });
+    } catch (error) {
+      log(`tailscale pending cleanup delete failed: ${String(error)}`);
+    }
+    return;
+  }
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    const flags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(tmpPath, flags, 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(target)}\n`, "utf8");
+      try {
+        fchmodSync(fd, 0o600);
+      } catch {}
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    log(`tailscale pending cleanup write failed: ${String(error)}`);
+  }
+}
+
 export class TailscaleMobileManager {
   private readonly store: RemoteAccessStore;
   private readonly featureEnabled: boolean;
   private readonly getHostId: () => Promise<string> | string;
+  private readonly pendingCleanupFile: string | undefined;
   private readonly adapter: TailscaleServeAdapter;
   private readonly now: () => number;
   private readonly onRecordSecurityEvent: (address: string, reason: string) => void;
@@ -115,16 +212,13 @@ export class TailscaleMobileManager {
   private transitionQueue: Promise<void> = Promise.resolve();
   private activeTransitions = 0;
   private activeDisablePromise: Promise<TailscaleStatus> | null = null;
-  private pendingServeCleanup: {
-    readonly magicDnsName: string;
-    readonly servePort: number;
-    readonly targetPort: number;
-  } | null = null;
+  private pendingServeCleanup: PendingServeCleanup | null = null;
 
   constructor(opts: TailscaleMobileManagerOptions) {
     this.store = opts.store;
     this.featureEnabled = opts.featureEnabled;
     this.getHostId = opts.getHostId;
+    this.pendingCleanupFile = opts.pendingCleanupFile;
     this.adapter = opts.adapter ?? new TailscaleServeAdapter(opts.adapterOptions);
     this.now = opts.now ?? Date.now;
     this.onRecordSecurityEvent = opts.onRecordSecurityEvent ?? (() => {});
@@ -132,6 +226,13 @@ export class TailscaleMobileManager {
     this.onCloseAllMobileWs = opts.onCloseAllMobileWs ?? (() => {});
     this.log = opts.log ?? (() => {});
     this.tsListener = new HttpListener(opts.httpServer, false, "tailscale-remote");
+    this.pendingServeCleanup = loadPendingServeCleanup(this.pendingCleanupFile, this.log);
+    if (this.pendingServeCleanup !== null) {
+      this.lastError = {
+        code: "tailscale_disable_serve_failed",
+        message: "Pending Tailscale Serve route cleanup from previous session.",
+      };
+    }
   }
 
   get enabled(): boolean {
@@ -280,7 +381,7 @@ export class TailscaleMobileManager {
       this.magicDnsName = null;
       this.baseUrl = null;
       if (error instanceof TailscaleCliError && error.cleanupIncomplete && probeTarget !== null) {
-        this.pendingServeCleanup = probeTarget;
+        this.setPendingServeCleanup(probeTarget);
       }
       const code = error instanceof TailscaleCliError ? error.code : "tailscale_enable_failed";
       const message =
@@ -324,11 +425,11 @@ export class TailscaleMobileManager {
     const prevServePort = this.servePort;
     const prevTargetPort = this.tsListener.port;
     if (prevDns && prevTargetPort > 0) {
-      this.pendingServeCleanup = {
+      this.setPendingServeCleanup({
         magicDnsName: prevDns,
         servePort: prevServePort,
         targetPort: prevTargetPort,
-      };
+      });
     }
     this.state = "disabled";
     this.magicDnsName = null;
@@ -337,6 +438,11 @@ export class TailscaleMobileManager {
     await this.tsListener.close();
     await this.flushPendingServeCleanup();
     return this.status();
+  }
+
+  private setPendingServeCleanup(target: PendingServeCleanup | null): void {
+    this.pendingServeCleanup = target;
+    persistPendingServeCleanup(this.pendingCleanupFile, target, this.log);
   }
 
   private async flushPendingServeCleanup(): Promise<void> {
@@ -357,10 +463,19 @@ export class TailscaleMobileManager {
       };
       throw new TailscaleCliError("tailscale_disable_serve_failed", message, "unknown");
     }
-    this.pendingServeCleanup = null;
+    this.setPendingServeCleanup(null);
     if (this.lastError?.code === "tailscale_disable_serve_failed") {
       this.lastError = null;
     }
+  }
+
+  async recoverPendingCleanup(): Promise<void> {
+    if (this.pendingServeCleanup === null) return;
+    await this.disable().catch((err) => {
+      this.log(
+        `tailscale mobile startup cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
   }
 
   async openPairing(opts: { scope?: MobileScope } = {}): Promise<TailscalePairResponse> {

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1324,5 +1324,90 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     });
     expect(cleanedTimeout.status, cleanedTimeout.text).toBe(200);
     expect(timeoutBase.getActiveServeTargetPort()).toBeNull();
+  });
+
+  it("persists pending serve cleanup across failed server close and drains it on restart", async () => {
+    const sharedDir = makeTempDir("afdesk-ts-restart-");
+    let failOff = true;
+    const sharedHarness = createFakeTailscaleHarness();
+    const sharedAdapter = {
+      ...sharedHarness.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "serve" && args.at(-1) === "off" && failOff) {
+          return { code: 1, stdout: "", stderr: "tailscaled shutting down", timedOut: false };
+        }
+        return sharedHarness.adapter.runCommand(args, opts);
+      },
+    };
+
+    const server1 = await startServer({
+      port: 0,
+      dataDir: sharedDir,
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      hostId: HOST_ID,
+      afdeskFlags: { tailscaleMobile: true, remoteAccess: false },
+      tailscaleMobile: { adapter: sharedAdapter },
+    });
+    const enRes = await rawHttpRequest({
+      port: server1.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: { host: `127.0.0.1:${server1.port}`, authorization: `Bearer ${TOKEN}` },
+      body: {},
+    });
+    expect(enRes.status, enRes.text).toBe(200);
+    const ownedPort = sharedHarness.getActiveServeTargetPort();
+    expect(ownedPort).toBeGreaterThan(0);
+
+    await server1.close();
+    const pendingFile = server1.paths.tailscalePendingCleanup;
+    expect(existsSync(pendingFile)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(pendingFile).mode & 0o777).toBe(0o600);
+    }
+    expect(JSON.parse(readFileSync(pendingFile, "utf8"))).toEqual({
+      magicDnsName: MAGIC_DNS,
+      servePort: 443,
+      targetPort: ownedPort,
+    });
+    expect(sharedHarness.getActiveServeTargetPort()).toBe(ownedPort);
+
+    const server2 = await startServer({
+      port: 0,
+      dataDir: sharedDir,
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      hostId: HOST_ID,
+      afdeskFlags: { tailscaleMobile: true, remoteAccess: false },
+      tailscaleMobile: { adapter: sharedAdapter },
+    });
+    activeServers.push(server2);
+    expect(existsSync(pendingFile)).toBe(true);
+    expect(server2.tailscale.status().lastError?.code).toBe("tailscale_disable_serve_failed");
+    expect(sharedHarness.getActiveServeTargetPort()).toBe(ownedPort);
+    await server2.close();
+    activeServers.pop();
+
+    failOff = false;
+    const server3 = await startServer({
+      port: 0,
+      dataDir: sharedDir,
+      token: TOKEN,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      hostId: HOST_ID,
+      afdeskFlags: { tailscaleMobile: false, remoteAccess: false },
+      tailscaleMobile: { adapter: sharedAdapter },
+    });
+    activeServers.push(server3);
+    expect(existsSync(pendingFile)).toBe(false);
+    expect(sharedHarness.getActiveServeTargetPort()).toBeNull();
+    expect(server3.tailscale.status().lastError).toBeNull();
   });
 });
