@@ -95,6 +95,7 @@ export function needsYouItems(ctx: FactoryContext, projectId: string): DigestNee
       now,
       ownsOpenPr: open !== null,
       recovering: recoverable(item),
+      prIsDraft: open?.state === "draft",
       specPending: specPending(item),
     });
     if (!kind) return [];

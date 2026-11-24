@@ -75,7 +75,11 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
   const { data: snapshot } = useSnapshot();
   const project = useProject(projectId);
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
-  const { data: f, isFetching: factoryFetching } = useFactoryStatus(projectId, factory);
+  const {
+    data: f,
+    isPending: factoryPending,
+    isPlaceholderData: factoryPlaceholder,
+  } = useFactoryStatus(projectId, factory);
   const sessionList = useSnapshotData((s) => s.sessions, noSessions);
   const factoryOwnedIds = useMemo(() => (f ? sessionIdsOf(f) : []), [f]);
   const factoryOwnedSet = useMemo(() => new Set(factoryOwnedIds), [factoryOwnedIds]);
@@ -260,7 +264,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
                 pipeline={pipeline}
                 now={now}
                 onOpen={setSelected}
-                refreshing={factoryFetching}
+                refreshing={factoryPending || factoryPlaceholder}
                 activeProjectSessionsCount={activeProjectSessionsCount}
               />
             </main>

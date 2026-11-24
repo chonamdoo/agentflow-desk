@@ -148,4 +148,33 @@ describe("dismissing a failed item (#265)", () => {
       /Only failed items/,
     );
   });
+
+  it("excludes non-stuck failed draft PRs from server digest needsYouItems while keeping stuck draft PRs", async () => {
+    await enable();
+    const draftIssue = env.gh.openIssue({
+      projectId: env.project.id,
+      title: "Draft PR feature",
+      author: "x",
+    });
+    const draftRun = await verifying("success", "Draft PR feature", draftIssue.number);
+    draftRun.pr.ref = { ...draftRun.pr.ref, state: "draft" };
+    failed(draftRun.id);
+    env.factory.data.updateItem(draftRun.id, (i) => ({ ...i, pr: draftRun.pr.ref }));
+    expect(waiting()).not.toContain(draftRun.id);
+
+    const stuckIssue = env.gh.openIssue({
+      projectId: env.project.id,
+      title: "Stuck draft PR feature",
+      author: "x",
+    });
+    const stuckRun = await verifying("success", "Stuck draft PR feature", stuckIssue.number);
+    stuckRun.pr.ref = { ...stuckRun.pr.ref, state: "draft" };
+    failed(stuckRun.id);
+    env.factory.data.updateItem(stuckRun.id, (i) => ({
+      ...i,
+      pr: stuckRun.pr.ref,
+      failureKind: "stuck",
+    }));
+    expect(waiting()).toContain(stuckRun.id);
+  });
 });

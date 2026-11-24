@@ -112,10 +112,15 @@ export interface ViewCard {
   item: FactoryWorkItem;
   place: ViewPlace;
   state: CardState;
+  /** The entry the factory keeps for its current pull request, if the PR list has one. */
   pr: FactoryPrEntry | null;
+  /** What it is doing now, in a few words. */
   activity: string;
+  /** Since when it has been in its current step. */
   since: string;
+  /** The session working on it now (the reviewer while reviewing). */
   sessionId: string | null;
+  /** What it needs from a person; set on the cards of the "Needs you" lane only. */
   need: ViewNeed | null;
   waitBadge: string | null;
   ownerLabel: string | null;
@@ -125,7 +130,9 @@ export interface ViewPipeline {
   stages: Record<ViewStageId, ViewCard[]>;
   needsYou: ViewCard[];
   superseded: ViewSupersededItem[];
+  /** Work that waits on a person: the "Needs you" lane, so the header counts what it lists. */
   needsPerson: number;
+  /** Failed work (the item, or its agent's session), wherever it is drawn. */
   failed: number;
 }
 
@@ -185,6 +192,7 @@ function isDraftPr(w: FactoryWorkItem, pr: FactoryPrEntry | null): boolean {
 
 function isSupersededPr(w: FactoryWorkItem, pr: FactoryPrEntry | null): boolean {
   return (
+    (w.stage === "failed" || w.stage === "rejected") &&
     pr !== null &&
     pr.state === "superseded" &&
     w.ownedPr === null &&
@@ -198,6 +206,7 @@ function nonActionableWaitOf(
   session: SessionInfo | undefined,
 ): FactoryNonActionableWaitKind | null {
   return classifyNonActionableWait(w, {
+    ownsOpenPr: ownsOpenPr(w, pr),
     prIsDraft: isDraftPr(w, pr),
     prNote: pr?.note ?? null,
     agentWaiting: session?.status === "waiting",
@@ -241,13 +250,17 @@ function ownerLabelOf(
   if (w.reviewerSessionId && w.stage === "verifying") {
     return roleLabel("Reviewer", sessions.get(w.reviewerSessionId));
   }
-  if (w.sessionId) {
+  if (w.sessionId && (w.stage === "building" || w.stage === "verifying")) {
     return roleLabel("Builder", sessions.get(w.sessionId));
   }
   if (w.author) return `Author @${w.author}`;
   return null;
 }
 
+/**
+ * What a work item needs from a person, by the factory's one definition (`factoryNeed`): the
+ * lane shows these cards and the header counts them. Null when nothing waits on a person.
+ */
 export function needOf(
   w: FactoryWorkItem,
   pr: FactoryPrEntry | null,
@@ -270,6 +283,10 @@ export function needOf(
   return { kind, label: factoryNeedLabel(kind, { attempts: w.attempts, prNumber }) };
 }
 
+/**
+ * The stage a work item is drawn on, or null when the view leaves it out. Work that needs a
+ * person (`need`) is drawn in the "Needs you" lane, wherever it is in the pipeline.
+ */
 export function placeOf(
   w: FactoryWorkItem,
   pr: FactoryPrEntry | null,
@@ -297,27 +314,30 @@ export function placeOf(
     case "merged":
       return sameLocalDay(w.mergedAt ?? w.updatedAt, now) ? "merged" : null;
     case "failed":
-      if (!w.recovering && !nonActionableWaitOf(w, pr, session)) return null;
-      if (ownsOpenPr(w, pr)) return "reviewing";
-      return now - Date.parse(w.finishedAt ?? w.updatedAt) < DAY_MS ? "building" : null;
+      if (w.recovering) {
+        if (ownsOpenPr(w, pr)) return "reviewing";
+        return now - Date.parse(w.finishedAt ?? w.updatedAt) < DAY_MS ? "building" : null;
+      }
+      if (ownsOpenPr(w, pr) && nonActionableWaitOf(w, pr, session)) return "reviewing";
+      return null;
     default:
       return null;
   }
 }
 
+/** The card's state marker, from its stage, its pull request and its session. */
 export function stateOf(
   w: FactoryWorkItem,
   pr: FactoryPrEntry | null,
   session: SessionInfo | undefined,
 ): CardState {
-  if (w.stage === "escalated") return "person";
+  if (w.stage === "escalated" || isStuck(w, pr)) return "person";
   if (
     classifySupersededStop(w, { prSuperseded: isSupersededPr(w, pr), prNote: pr?.note ?? null })
   ) {
     return "waiting";
   }
   if (nonActionableWaitOf(w, pr, session)) return "waiting";
-  if (isStuck(w, pr)) return "person";
   if (w.stage === "failed") return "failed";
   if (w.stage === "building" && w.specApproval === "pending") return "person";
   if (w.stage === "merged") return "waiting";

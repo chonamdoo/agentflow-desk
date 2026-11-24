@@ -258,5 +258,76 @@ describe("what factory work needs from a person (#265)", () => {
         prSuperseded: true,
       }),
     ).toBe("merge");
+
+    for (const liveStage of ["candidate", "backlog", "building", "verifying"] as const) {
+      expect(
+        classifySupersededStop(item({ stage: liveStage, reason: "Retried" }), {
+          prSuperseded: true,
+          prNote: "Superseded: closes once the new pull request is open",
+        }),
+      ).toBeNull();
+    }
+    expect(
+      factoryNeed(item({ stage: "building", failureKind: null, reason: "Retried" }), {
+        now: NOW,
+        ownsOpenPr: false,
+        prSuperseded: true,
+        prNote: "Superseded: closes once the new pull request is open",
+        specPending: true,
+      }),
+    ).toBe("approve_spec");
+    expect(
+      factoryNeed(item({ stage: "building", failureKind: null, reason: "Retried" }), {
+        now: NOW,
+        ownsOpenPr: false,
+        prSuperseded: true,
+        agentWaiting: true,
+      }),
+    ).toBe("answer");
+
+    expect(
+      classifyNonActionableWait(item({ stage: "failed", failureKind: "stuck" }), {
+        prIsDraft: true,
+        ownsOpenPr: true,
+      }),
+    ).toBeNull();
+    expect(
+      factoryNeed(item({ stage: "failed", failureKind: "stuck" }), {
+        ...at,
+        prIsDraft: true,
+      }),
+    ).toBe("retry");
+
+    expect(
+      factoryNeed(
+        item({
+          stage: "failed",
+          failureKind: "checks",
+          reason: "Waiting on prerequisite PR #40 before merge checks can pass",
+        }),
+        { now: NOW, ownsOpenPr: false },
+      ),
+    ).toBe("retry_or_dismiss");
+
+    for (const reason of [
+      "check run superseded by newer push; CI failed",
+      "Workflow run superseded by commit abc123",
+    ]) {
+      expect(classifySupersededStop(item({ stage: "failed", reason }))).toBeNull();
+      expect(factoryNeed(item({ stage: "failed", reason }), at)).toBe("retry");
+    }
+
+    for (const reason of [
+      "Timed out awaiting dependency installation",
+      "Blocked by upstream rate limit",
+      "Fix pending dependency upgrade",
+    ]) {
+      expect(classifyNonActionableWait(item({ stage: "failed", reason }), {})).toBeNull();
+      expect(factoryNeed(item({ stage: "failed", reason }), at)).toBe("retry");
+    }
+
+    expect(
+      classifySupersededStop(item({ stage: "failed", reason: "Stopped by operator, see #12" })),
+    ).toEqual({ originalRef: null });
   });
 });
