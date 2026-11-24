@@ -51,9 +51,11 @@ const LOCKFILE_VERSION_FIELD_RE =
   /\b(?:version|specifier)["']?\s*[:=]\s*["']?([A-Za-z][A-Za-z0-9+.-]*:[^\s"',}]+)/gi;
 const LOCKFILE_PNPM_VERSION_LINE_RE = /^\s*["']?version["']?\s*:/;
 const LOCKFILE_PNPM_VALID_VERSION_RE =
-  /^\s*["']?version["']?\s*:\s*["']?(?:\d+\.[^"'\s]*|workspace:[^"'\s]*|npm:[^"'\s]*)["']?\s*$/;
+  /^\s*["']?version["']?\s*:\s*["']?(?:\d+\.[^"'\s]*|workspace:[^"'\s]*)["']?\s*$/;
 const LOCKFILE_YAML_SMUGGLE_RE =
   /(?:^|[\s:,[{])![A-Za-z0-9_!-]+|(?:^|[\s:,[{])[&*][A-Za-z0-9_.-]+|:\s*[>|][+-]?\s*$|^\s*\?\s+/;
+const LOCKFILE_YAML_DISALLOWED_VALUE_SCHEME_RE =
+  /:\s*["']?(?:link|file|portal|exec|patch|git\+https?|git\+ssh|git|ssh|ftp):/i;
 const LOCKFILE_SPLIT_KEY_RE =
   /^\s*["']?(?:resolved|resolution|tarball|url|download|source|version|specifier|link|repo|type|directory|path|editable|virtual)["']?\s*[:=]\s*$/i;
 const LOCKFILE_BARE_SCHEME_LINE_RE =
@@ -62,7 +64,12 @@ const LOCKFILE_STRUCTURAL_BLOCK_RE =
   /\blink["']?\s*[:=]\s*true\b|\brepo["']?\s*[:=]\s*[^\s,}]+|\btype["']?\s*[:=]\s*["']?(?:git|directory|file|path|editable)["']?|\b(?:directory|editable|virtual)["']?\s*[:=]\s*["']?(?!\.(?:["']|\s|,|\}|$))[^\s,}]+|\{\s*[^}]*\b(?:directory|path|editable)["']?\s*[:=]/i;
 const YARN_BUILTIN_COMPAT_PATCH_RE =
   /^(typescript|resolve|fsevents)@[^#\s]+#(?:~|optional!)?builtin<compat\/\1>(?:::[^"'\s]*)?$/i;
-const BUN_LOCK_ENTRY_RE = /^\s*"([^"]+)"\s*:\s*\[\s*"([^"]+)"/;
+const NPM_NODE_MODULES_OPEN_RE = /"([^"]*node_modules\/([^"]+))"\s*:\s*\{/;
+const NPM_NAME_FIELD_RE = /^\s*"name"\s*:\s*"([^"]+)"/;
+const PNPM_PKG_HEADER_RE =
+  /^\s{1,4}['"]?(\/?@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?@[^:'"\s]+)['"]?\s*:\s*$/;
+const BUN_ARRAY_OPEN_RE = /^\s*"([^"]+)"\s*:\s*\[(.*)$/;
+const BUN_FIRST_STRING_RE = /^\s*"([^"]+)"/;
 const SAFE_LOCKFILE_AT_PROTOCOLS = new Set(["npm", "workspace"]);
 const SAFE_LOCKFILE_VERSION_PROTOCOLS = new Set(["npm", "workspace"]);
 
@@ -88,10 +95,27 @@ export function hasUnclosedQuote(line: string, checkSingle: boolean): boolean {
   return quote !== null;
 }
 
+function hasJsoncCommentOutsideStrings(line: string): boolean {
+  let inStr = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    const next = line[i + 1] ?? "";
+    if (inStr) {
+      if (ch === "\\" && i + 1 < line.length) i += 1;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "/" && (next === "/" || next === "*")) return true;
+  }
+  return false;
+}
+
 export function isDisallowedJsonStructureLine(line: string): string | null {
   if (JSON_UNICODE_ESCAPE_RE.test(line)) return "Encoded escape sequence";
   if (TRAILING_BACKSLASH_RE.test(line)) return "Trailing backslash line continuation";
   if (hasUnclosedQuote(line, false)) return "Unclosed JSON string across line boundary";
+  if (hasJsoncCommentOutsideStrings(line)) return "JSONC comment smuggling";
   if (JSON_LEADING_COLON_RE.test(line)) return "Split JSON member starting with ':'";
   if (JSON_KEY_COLON_EOL_RE.test(line)) return "Split JSON key-without-value line";
   if (JSON_BARE_QUOTED_KEY_RE.test(line)) return "Bare JSON string key without ':' on same line";
@@ -169,48 +193,6 @@ function stripPkgVersionSuffix(spec: string): string | null {
   return cleaned.slice(0, atIdx);
 }
 
-function inferNpmLockEntryPackage(lines: readonly string[]): string | null {
-  let pkg: string | null = null;
-  let depth = 0;
-  for (const line of lines) {
-    const m = /"([^"]*node_modules\/([^"]+))"\s*:\s*\{/.exec(line);
-    if (m?.[2]) {
-      const full = m[2];
-      const nestedIdx = full.lastIndexOf("node_modules/");
-      pkg = nestedIdx >= 0 ? full.slice(nestedIdx + "node_modules/".length) : full;
-      depth = Math.max(1, countBraceDelta(line));
-      continue;
-    }
-    if (pkg !== null) {
-      depth += countBraceDelta(line);
-      if (depth <= 0) {
-        pkg = null;
-        depth = 0;
-      }
-    }
-  }
-  return pkg;
-}
-
-function inferPnpmOrYarnEntryPackage(lines: readonly string[], isYarn: boolean): string | null {
-  let pkg: string | null = null;
-  for (const line of lines) {
-    if (isYarn) {
-      if (/^[^\s#]/.test(line) && line.trimEnd().endsWith(":")) {
-        const firstSpec = line.split(",", 1)[0] ?? "";
-        pkg = stripPkgVersionSuffix(firstSpec);
-      }
-    } else {
-      const m =
-        /^\s{1,4}['"]?(\/?@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?@[^:'"\s]+)['"]?\s*:\s*$/.exec(
-          line,
-        );
-      if (m?.[1]) pkg = stripPkgVersionSuffix(m[1]);
-    }
-  }
-  return pkg;
-}
-
 function extractNpmTarballPackage(parsedUrl: URL): string | null {
   const host = parsedUrl.hostname.toLowerCase();
   if (host !== "registry.npmjs.org" && host !== "registry.yarnpkg.com") return null;
@@ -222,7 +204,8 @@ function extractNpmTarballPackage(parsedUrl: URL): string | null {
 
 function isAllowedLockfileHttpsUrl(
   rawValue: string,
-  expectedPkg: string | null = null,
+  expectedPkg: string | null,
+  requirePkgHeader: boolean,
 ): { ok: true } | { ok: false; reason: string } {
   const trimmed = rawValue.trim();
   const normalized = trimmed.startsWith("registry+https://")
@@ -242,9 +225,15 @@ function isAllowedLockfileHttpsUrl(
         reason: `Lockfile URL host '${parsedUrl.hostname}' is outside the allowed registry allowlist`,
       };
     }
-    if (expectedPkg !== null) {
-      const tarballPkg = extractNpmTarballPackage(parsedUrl);
-      if (tarballPkg !== null && tarballPkg !== expectedPkg) {
+    const tarballPkg = extractNpmTarballPackage(parsedUrl);
+    if (tarballPkg !== null && requirePkgHeader) {
+      if (expectedPkg === null) {
+        return {
+          ok: false,
+          reason: `Lockfile tarball URL for '${tarballPkg}' modified without enclosing package header in diff context`,
+        };
+      }
+      if (tarballPkg !== expectedPkg) {
         return {
           ok: false,
           reason: `Lockfile tarball package '${tarballPkg}' does not match entry '${expectedPkg}'`,
@@ -262,24 +251,83 @@ export function inspectLockfileFile(
 ): Array<{ line: number; reason: string; content: string }> {
   const out: Array<{ line: number; reason: string; content: string }> = [];
   const fileName = basenameOf(file.path);
-  const isJsonLock =
-    fileName === "package-lock.json" ||
-    fileName === "npm-shrinkwrap.json" ||
-    fileName === "bun.lock";
+  const isNpmJsonLock = fileName === "package-lock.json" || fileName === "npm-shrinkwrap.json";
   const isBunLock = fileName === "bun.lock";
-  const isYamlLock = fileName === "pnpm-lock.yaml" || fileName === "yarn.lock";
+  const isJsonLock = isNpmJsonLock || isBunLock;
   const isPnpmLock = fileName === "pnpm-lock.yaml";
   const isYarnLock = fileName === "yarn.lock";
+  const isYamlLock = isPnpmLock || isYarnLock;
+  const requirePkgHeader = isNpmJsonLock || isPnpmLock || isYarnLock;
 
-  for (const added of file.addedLines) {
-    const scrubbed = added.content.replace(CARGO_OFFICIAL_INDEX_QUOTED_RE, '""');
+  let activeEntryPkg: string | null = null;
+  let activeContextAliasName: string | null = null;
+  let npmDepth = 0;
+  let bunEntryPkg: string | null = null;
+  let bunExpectFirstItem = false;
+
+  for (const ev of file.hunkEvents) {
+    if (ev.kind === "hunk_start") {
+      activeEntryPkg = null;
+      activeContextAliasName = null;
+      npmDepth = 0;
+      bunEntryPkg = null;
+      bunExpectFirstItem = false;
+      continue;
+    }
+    if (ev.kind === "removed") continue;
+
+    const raw = ev.content;
+    if (isNpmJsonLock) {
+      const open = NPM_NODE_MODULES_OPEN_RE.exec(raw);
+      if (open?.[2]) {
+        const full = open[2];
+        const nestedIdx = full.lastIndexOf("node_modules/");
+        activeEntryPkg = nestedIdx >= 0 ? full.slice(nestedIdx + "node_modules/".length) : full;
+        activeContextAliasName = null;
+        npmDepth = Math.max(1, countBraceDelta(raw));
+      } else if (activeEntryPkg !== null) {
+        if (ev.kind === "context") {
+          const aliasMatch = NPM_NAME_FIELD_RE.exec(raw);
+          if (aliasMatch?.[1] && npmDepth === 1) activeContextAliasName = aliasMatch[1];
+        }
+        npmDepth += countBraceDelta(raw);
+        if (npmDepth <= 0) {
+          activeEntryPkg = null;
+          activeContextAliasName = null;
+          npmDepth = 0;
+        }
+      }
+    } else if (isYarnLock) {
+      if (/^[^\s#]/.test(raw) && raw.trimEnd().endsWith(":")) {
+        activeEntryPkg = stripPkgVersionSuffix(raw.split(",", 1)[0] ?? "");
+      }
+    } else if (isPnpmLock) {
+      const m = PNPM_PKG_HEADER_RE.exec(raw);
+      if (m?.[1]) activeEntryPkg = stripPkgVersionSuffix(m[1]);
+    }
+
+    if (ev.kind !== "added") {
+      if (isBunLock) {
+        const open = BUN_ARRAY_OPEN_RE.exec(raw);
+        if (open?.[1]) {
+          bunEntryPkg = open[1];
+          bunExpectFirstItem = !BUN_FIRST_STRING_RE.test(open[2] ?? "");
+        } else if (bunExpectFirstItem && BUN_FIRST_STRING_RE.test(raw)) {
+          bunExpectFirstItem = false;
+        }
+      }
+      continue;
+    }
+
+    const scrubbed = raw.replace(CARGO_OFFICIAL_INDEX_QUOTED_RE, '""');
+
     if (isJsonLock) {
       const jsonErr = isDisallowedJsonStructureLine(scrubbed);
       if (jsonErr) {
         out.push({
-          line: added.line,
+          line: ev.line,
           reason: `${jsonErr} in lockfile '${file.path}' is blocked`,
-          content: added.content,
+          content: raw,
         });
         continue;
       }
@@ -289,19 +337,23 @@ export function inspectLockfileFile(
       JSON_LEADING_COLON_RE.test(scrubbed)
     ) {
       out.push({
-        line: added.line,
+        line: ev.line,
         reason: `Encoded escape, line continuation, or leading ':' in lockfile '${file.path}' is blocked`,
-        content: added.content,
+        content: raw,
       });
       continue;
     }
 
     if (isYamlLock) {
-      if (hasUnclosedQuote(scrubbed, true) || LOCKFILE_YAML_SMUGGLE_RE.test(scrubbed)) {
+      if (
+        hasUnclosedQuote(scrubbed, true) ||
+        LOCKFILE_YAML_SMUGGLE_RE.test(scrubbed) ||
+        LOCKFILE_YAML_DISALLOWED_VALUE_SCHEME_RE.test(scrubbed)
+      ) {
         out.push({
-          line: added.line,
-          reason: `Disallowed YAML quote continuation, tag, anchor, alias, or block scalar in lockfile '${file.path}'`,
-          content: added.content,
+          line: ev.line,
+          reason: `Disallowed YAML construct or local/git protocol value in lockfile '${file.path}'`,
+          content: raw,
         });
         continue;
       }
@@ -309,45 +361,77 @@ export function inspectLockfileFile(
 
     if (LOCKFILE_SPLIT_KEY_RE.test(scrubbed) || LOCKFILE_BARE_SCHEME_LINE_RE.test(scrubbed)) {
       out.push({
-        line: added.line,
+        line: ev.line,
         reason: `Split key-without-value or bare protocol line in lockfile '${file.path}' is blocked`,
-        content: added.content,
+        content: raw,
       });
       continue;
     }
 
     if (LOCKFILE_STRUCTURAL_BLOCK_RE.test(scrubbed) || /\bgit@[^\s"',}]+/i.test(scrubbed)) {
       out.push({
-        line: added.line,
+        line: ev.line,
         reason: `Unpinned git/local/link/directory dependency source in lockfile '${file.path}'`,
-        content: added.content,
+        content: raw,
       });
       continue;
+    }
+
+    if (isNpmJsonLock) {
+      const addedName = NPM_NAME_FIELD_RE.exec(scrubbed);
+      if (addedName?.[1] && addedName[1] !== activeEntryPkg) {
+        out.push({
+          line: ev.line,
+          reason: `Lockfile entry '${activeEntryPkg ?? "<unknown>"}' sets mismatched package name '${addedName[1]}'`,
+          content: raw,
+        });
+        continue;
+      }
     }
 
     if (isPnpmLock && LOCKFILE_PNPM_VERSION_LINE_RE.test(scrubbed)) {
       if (!LOCKFILE_PNPM_VALID_VERSION_RE.test(scrubbed)) {
         out.push({
-          line: added.line,
+          line: ev.line,
           reason: `Non-canonical or package-aliased version entry in pnpm lockfile '${file.path}' is blocked`,
-          content: added.content,
+          content: raw,
         });
         continue;
       }
     }
 
     if (isBunLock) {
-      const bunMatch = BUN_LOCK_ENTRY_RE.exec(scrubbed);
-      if (bunMatch?.[1] && bunMatch[2]) {
-        const expected = bunMatch[1];
-        const actual = stripPkgVersionSuffix(bunMatch[2]);
-        if (actual !== null && actual !== expected) {
-          out.push({
-            line: added.line,
-            reason: `Bun lockfile entry '${expected}' resolves to mismatched package '${actual}'`,
-            content: added.content,
-          });
-          continue;
+      const open = BUN_ARRAY_OPEN_RE.exec(scrubbed);
+      if (open?.[1]) {
+        bunEntryPkg = open[1];
+        const inlineFirst = BUN_FIRST_STRING_RE.exec(open[2] ?? "");
+        if (inlineFirst?.[1]) {
+          bunExpectFirstItem = false;
+          const actual = stripPkgVersionSuffix(inlineFirst[1]);
+          if (actual !== null && actual !== bunEntryPkg) {
+            out.push({
+              line: ev.line,
+              reason: `Bun lockfile entry '${bunEntryPkg}' resolves to mismatched package '${actual}'`,
+              content: raw,
+            });
+            continue;
+          }
+        } else {
+          bunExpectFirstItem = true;
+        }
+      } else if (bunExpectFirstItem) {
+        const nextFirst = BUN_FIRST_STRING_RE.exec(scrubbed);
+        if (nextFirst?.[1]) {
+          bunExpectFirstItem = false;
+          const actual = stripPkgVersionSuffix(nextFirst[1]);
+          if (actual !== null && actual !== bunEntryPkg) {
+            out.push({
+              line: ev.line,
+              reason: `Bun lockfile entry '${bunEntryPkg}' resolves to mismatched package '${actual}'`,
+              content: raw,
+            });
+            continue;
+          }
         }
       }
     }
@@ -359,9 +443,9 @@ export function inspectLockfileFile(
       if (proto === "patch" && YARN_BUILTIN_COMPAT_PATCH_RE.test(rest)) continue;
       if (!SAFE_LOCKFILE_AT_PROTOCOLS.has(proto)) {
         out.push({
-          line: added.line,
+          line: ev.line,
           reason: `Disallowed protocol '${proto}:' in lockfile '${file.path}'`,
-          content: added.content,
+          content: raw,
         });
         flagged = true;
         break;
@@ -374,9 +458,9 @@ export function inspectLockfileFile(
       const proto = val.slice(0, val.indexOf(":")).toLowerCase();
       if (!SAFE_LOCKFILE_VERSION_PROTOCOLS.has(proto)) {
         out.push({
-          line: added.line,
+          line: ev.line,
           reason: `Disallowed version/specifier protocol '${proto}:' in lockfile '${file.path}'`,
-          content: added.content,
+          content: raw,
         });
         flagged = true;
         break;
@@ -384,18 +468,14 @@ export function inspectLockfileFile(
     }
     if (flagged) continue;
 
-    const expectedPkg = isJsonLock
-      ? inferNpmLockEntryPackage(added.contextBefore)
-      : isPnpmLock || isYarnLock
-        ? inferPnpmOrYarnEntryPackage(added.contextBefore, isYarnLock)
-        : null;
+    const expectedPkg = isNpmJsonLock ? (activeContextAliasName ?? activeEntryPkg) : activeEntryPkg;
 
     for (const match of scrubbed.matchAll(LOCKFILE_LOCATION_FIELD_RE)) {
       const val = (match[1] ?? match[2] ?? "").trim();
       if (val.length === 0) continue;
-      const check = isAllowedLockfileHttpsUrl(val, expectedPkg);
+      const check = isAllowedLockfileHttpsUrl(val, expectedPkg, requirePkgHeader);
       if (!check.ok) {
-        out.push({ line: added.line, reason: check.reason, content: added.content });
+        out.push({ line: ev.line, reason: check.reason, content: raw });
         flagged = true;
         break;
       }
@@ -403,9 +483,9 @@ export function inspectLockfileFile(
     if (flagged) continue;
 
     for (const uriMatch of scrubbed.matchAll(LOCKFILE_ANY_SCHEME_URI_RE)) {
-      const check = isAllowedLockfileHttpsUrl(uriMatch[0], expectedPkg);
+      const check = isAllowedLockfileHttpsUrl(uriMatch[0], expectedPkg, requirePkgHeader);
       if (!check.ok) {
-        out.push({ line: added.line, reason: check.reason, content: added.content });
+        out.push({ line: ev.line, reason: check.reason, content: raw });
         break;
       }
     }

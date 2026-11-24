@@ -460,7 +460,7 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "diff --git a/app/pnpm-lock.yaml b/app/pnpm-lock.yaml",
         "--- a/app/pnpm-lock.yaml",
         "+++ b/app/pnpm-lock.yaml",
-        "@@ -10,1 +10,10 @@",
+        "@@ -10,1 +10,14 @@",
         "  vitest@5.1.0:",
         "+  version:",
         "+    link:../evil",
@@ -470,14 +470,19 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         "+  x: &ev link:../evil",
         "+  version: *ev",
         "+  version: vitest-evil@1.0.0",
+        "+  version: npm:vitest-evil@1.0.0",
+        "+      left-pad: link:../evil",
+        "+      left-pad: file:../evil.tgz",
+        "+      left-pad: 'link:../evil'",
         "+  resolution: {tarball: https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz}",
       ].join("\n"),
       [
         "diff --git a/app/package-lock.json b/app/package-lock.json",
         "--- a/app/package-lock.json",
         "+++ b/app/package-lock.json",
-        "@@ -10,5 +10,12 @@",
+        "@@ -10,23 +10,31 @@",
         '    "node_modules/vitest": {',
+        ...Array.from({ length: 18 }, (_, i) => `      "pad${i}": "ok",`),
         '      "engines": {',
         '        "node": ">=20"',
         "      },",
@@ -487,8 +492,11 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         '+        : "../evil",',
         '+      "resolved":',
         '+        "evil",',
+        '+      "name": "vitest-evil",',
         '+      "resolved": "https://registry.npmjs.org/vitest-evil/-/vitest-evil-1.0.0.tgz"',
         "    }",
+        "@@ -80,0 +89,1 @@",
+        '+      "resolved": "https://registry.npmjs.org/orphan-evil/-/orphan-evil-1.0.0.tgz"',
       ].join("\n"),
       [
         "diff --git a/app/yarn.lock b/app/yarn.lock",
@@ -498,14 +506,39 @@ describe("P1-A5 test-tamper-gate & lockfile slopsquatting guard", () => {
         " vitest@^5.0.0:",
         '+  resolved "https://registry.yarnpkg.com/vitest-evil/-/vitest-evil-1.0.0.tgz"',
       ].join("\n"),
-      makeDiff("app/bun.lock", ['    "vitest": ["vitest-evil@1.0.0", ""]']),
+      [
+        "diff --git a/app/bun.lock b/app/bun.lock",
+        "--- a/app/bun.lock",
+        "+++ b/app/bun.lock",
+        "@@ -1,1 +1,5 @@",
+        '  "packages": {',
+        '+    "vitest": ["vitest-evil@1.0.0", ""],',
+        '+    "left-pad": [',
+        '+      "left-pad-evil@1.3.0",',
+        `+    "x": ${BLOCK_COMMENT_START}c${BLOCK_COMMENT_END} ["x@1.0.0"]`,
+      ].join("\n"),
     ].join("\n");
     const smuggleRes = evaluateTestTamperGate({ unifiedDiff: smuggleDiff });
     expect(smuggleRes.violations.filter((v) => v.file === "app/package.json")).toHaveLength(7);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(9);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(6);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/pnpm-lock.yaml")).toHaveLength(13);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/package-lock.json")).toHaveLength(8);
     expect(smuggleRes.violations.filter((v) => v.file === "app/yarn.lock")).toHaveLength(1);
-    expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(1);
+    expect(smuggleRes.violations.filter((v) => v.file === "app/bun.lock")).toHaveLength(3);
+
+    const npmExistingAliasUpdate = [
+      makeDiff("app/package.json", ['  "string-width": "^4.2.3"']),
+      [
+        "diff --git a/app/package-lock.json b/app/package-lock.json",
+        "--- a/app/package-lock.json",
+        "+++ b/app/package-lock.json",
+        "@@ -10,3 +10,4 @@",
+        '    "node_modules/string-width-cjs": {',
+        '      "name": "string-width",',
+        '+      "resolved": "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz"',
+        "    }",
+      ].join("\n"),
+    ].join("\n");
+    expect(evaluateTestTamperGate({ unifiedDiff: npmExistingAliasUpdate }).passed).toBe(true);
   });
 
   it("fails closed on malformed non-diff input, traversal, oversized diffs, preserves a/ folders, and is deterministic", () => {

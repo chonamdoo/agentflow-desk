@@ -4,6 +4,12 @@ export interface ParsedAddedLine {
   readonly contextBefore: readonly string[];
 }
 
+export interface ParsedHunkEvent {
+  readonly kind: "hunk_start" | "context" | "added" | "removed";
+  readonly line: number;
+  readonly content: string;
+}
+
 export interface ParsedDiffFile {
   path: string;
   previousPath?: string;
@@ -15,6 +21,7 @@ export interface ParsedDiffFile {
   addedLines: ParsedAddedLine[];
   removedLines: string[];
   hunkLines: string[];
+  hunkEvents: ParsedHunkEvent[];
 }
 
 export interface DiffParseIssue {
@@ -185,6 +192,7 @@ function newFileRecord(path: string, previousPath?: string, renamed = false): Pa
     addedLines: [],
     removedLines: [],
     hunkLines: [],
+    hunkEvents: [],
   };
 }
 
@@ -226,6 +234,7 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
             contextBefore: [...hunkContext],
           });
           current.hunkLines.push(text);
+          current.hunkEvents.push({ kind: "added", line: currentNewLine, content: text });
         }
         pushContext(text);
         currentNewLine += 1;
@@ -236,12 +245,16 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
         if (current) {
           current.removedLines.push(text);
           current.hunkLines.push(text);
+          current.hunkEvents.push({ kind: "removed", line: currentNewLine || 1, content: text });
         }
         oldRemaining = Math.max(0, oldRemaining - 1);
         continue;
       } else if (rawLine.startsWith(" ") || rawLine === "") {
         const text = rawLine.startsWith(" ") ? rawLine.slice(1) : "";
-        if (current) current.hunkLines.push(text);
+        if (current) {
+          current.hunkLines.push(text);
+          current.hunkEvents.push({ kind: "context", line: currentNewLine, content: text });
+        }
         pushContext(text);
         currentNewLine += 1;
         oldRemaining = Math.max(0, oldRemaining - 1);
@@ -383,6 +396,9 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
       newRemaining = hunk[4] !== undefined ? Number(hunk[4]) : 1;
       sawHunk = true;
       hunkContext = [];
+      if (current) {
+        current.hunkEvents.push({ kind: "hunk_start", line: currentNewLine, content: rawLine });
+      }
       continue;
     }
 
@@ -394,11 +410,13 @@ export function parseUnifiedDiff(unifiedDiff: string): ParsedUnifiedDiff {
         "Added line outside declared hunk line count",
       );
       if (current) {
+        const text = rawLine.slice(1);
         current.addedLines.push({
           line: currentNewLine || 1,
-          content: rawLine.slice(1),
+          content: text,
           contextBefore: [...hunkContext],
         });
+        current.hunkEvents.push({ kind: "added", line: currentNewLine || 1, content: text });
       }
       currentNewLine += 1;
     }
