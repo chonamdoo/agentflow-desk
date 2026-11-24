@@ -1,0 +1,917 @@
+const UTF8_ENCODER = new TextEncoder();
+
+export const DEFAULT_MAX_MOUNTED_SESSIONS = 3;
+export const DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_URLS_PER_SESSION = 32;
+export const DEFAULT_MAX_GLOBAL_URLS = 128;
+
+const INITIAL_RING_CAPACITY = 64;
+
+function assertPositiveSafeInt(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${label} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function assertNonNegativeSafeInt(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
+function assertSessionId(sessionId: string): string {
+  if (typeof sessionId !== "string" || sessionId.trim().length === 0) {
+    throw new RangeError("sessionId must be a non-empty string");
+  }
+  return sessionId;
+}
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+export function estimateEntryBytes(entry: unknown): number {
+  if (typeof entry === "string") return utf8ByteLength(entry);
+  if (entry instanceof ArrayBuffer) return entry.byteLength;
+  if (ArrayBuffer.isView(entry)) return entry.byteLength;
+  if (typeof Blob !== "undefined" && entry instanceof Blob) return entry.size;
+  if (entry === null || entry === undefined) return 0;
+  if (typeof entry === "number" || typeof entry === "boolean") return 8;
+  try {
+    const serialized = JSON.stringify(entry);
+    return serialized ? utf8ByteLength(serialized) : 0;
+  } catch {
+    return utf8ByteLength(String(entry));
+  }
+}
+
+export interface BoundedRingBufferOptions<T> {
+  maxEntries: number;
+  maxBytes: number;
+  measureBytes?: (entry: T) => number;
+  oversizePolicy?: "drop" | "reject";
+}
+
+export interface RingPushResult {
+  accepted: boolean;
+  evictedCount: number;
+  evictedBytes: number;
+  oversized: boolean;
+}
+
+export interface RingPageWindow<T> {
+  entries: T[];
+  startOffset: number;
+  endOffset: number;
+  hasMoreBefore: boolean;
+  needsRemoteFetch: boolean;
+  missingBeforeOffset: number | null;
+}
+
+export interface RingPrependResult {
+  prependedCount: number;
+  evictedTailCount: number;
+  byteSize: number;
+  droppedHeadCount: number;
+}
+
+export interface RingBufferSnapshot {
+  length: number;
+  byteSize: number;
+  maxEntries: number;
+  maxBytes: number;
+  droppedHeadCount: number;
+  droppedOversizeCount: number;
+  totalAppendedCount: number;
+  startOffset: number;
+  endOffset: number;
+}
+
+export class BoundedStreamRingBuffer<T> {
+  readonly maxEntries: number;
+  readonly maxBytes: number;
+  private readonly measureBytes: (entry: T) => number;
+  private readonly oversizePolicy: "drop" | "reject";
+  private slots: Array<T | undefined>;
+  private slotBytes: Uint32Array | number[];
+  private capacity: number;
+  private head = 0;
+  private count = 0;
+  private totalBytes = 0;
+  private droppedHead = 0;
+  private droppedOversize = 0;
+  private appended = 0;
+
+  constructor(options: BoundedRingBufferOptions<T>) {
+    this.maxEntries = assertPositiveSafeInt(options.maxEntries, "maxEntries");
+    this.maxBytes = assertPositiveSafeInt(options.maxBytes, "maxBytes");
+    this.measureBytes = options.measureBytes ?? estimateEntryBytes;
+    this.oversizePolicy = options.oversizePolicy ?? "drop";
+    this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
+    this.slots = new Array<T | undefined>(this.capacity);
+    this.slotBytes = new Array<number>(this.capacity).fill(0);
+  }
+
+  get length(): number {
+    return this.count;
+  }
+
+  get byteSize(): number {
+    return this.totalBytes;
+  }
+
+  get droppedHeadCount(): number {
+    return this.droppedHead;
+  }
+
+  get droppedOversizeCount(): number {
+    return this.droppedOversize;
+  }
+
+  get totalAppendedCount(): number {
+    return this.appended;
+  }
+
+  get startOffset(): number {
+    return this.droppedHead;
+  }
+
+  get endOffset(): number {
+    return this.droppedHead + this.count;
+  }
+
+  get hasDroppedHead(): boolean {
+    return this.droppedHead > 0;
+  }
+
+  private growIfNeeded(): void {
+    if (this.count < this.capacity || this.capacity >= this.maxEntries) return;
+    const nextCapacity = Math.min(this.maxEntries, this.capacity * 2);
+    const nextSlots = new Array<T | undefined>(nextCapacity);
+    const nextBytes = new Array<number>(nextCapacity).fill(0);
+    for (let i = 0; i < this.count; i++) {
+      const idx = (this.head + i) % this.capacity;
+      nextSlots[i] = this.slots[idx];
+      nextBytes[i] = this.slotBytes[idx] ?? 0;
+    }
+    this.slots = nextSlots;
+    this.slotBytes = nextBytes;
+    this.capacity = nextCapacity;
+    this.head = 0;
+  }
+
+  private evictHeadOne(): number {
+    const evicted = this.slotBytes[this.head] ?? 0;
+    this.slots[this.head] = undefined;
+    this.slotBytes[this.head] = 0;
+    this.head = (this.head + 1) % this.capacity;
+    this.count -= 1;
+    this.totalBytes -= evicted;
+    this.droppedHead += 1;
+    return evicted;
+  }
+
+  private evictTailOne(): number {
+    const tailIdx = (this.head + this.count - 1) % this.capacity;
+    const evicted = this.slotBytes[tailIdx] ?? 0;
+    this.slots[tailIdx] = undefined;
+    this.slotBytes[tailIdx] = 0;
+    this.count -= 1;
+    this.totalBytes -= evicted;
+    return evicted;
+  }
+
+  push(entry: T): RingPushResult {
+    const bytes = assertNonNegativeSafeInt(this.measureBytes(entry), "entryBytes");
+    if (bytes > this.maxBytes) {
+      if (this.oversizePolicy === "reject") {
+        throw new RangeError(`Entry byte size ${bytes} exceeds maxBytes ${this.maxBytes}`);
+      }
+      this.droppedOversize += 1;
+      return { accepted: false, evictedCount: 0, evictedBytes: 0, oversized: true };
+    }
+    let evictedCount = 0;
+    let evictedBytes = 0;
+    while (
+      this.count > 0 &&
+      (this.count >= this.maxEntries || this.totalBytes + bytes > this.maxBytes)
+    ) {
+      evictedBytes += this.evictHeadOne();
+      evictedCount += 1;
+    }
+    this.growIfNeeded();
+    const tailIdx = (this.head + this.count) % this.capacity;
+    this.slots[tailIdx] = entry;
+    this.slotBytes[tailIdx] = bytes;
+    this.count += 1;
+    this.totalBytes += bytes;
+    this.appended += 1;
+    return { accepted: true, evictedCount, evictedBytes, oversized: false };
+  }
+
+  pushMany(entries: Iterable<T>): {
+    acceptedCount: number;
+    evictedCount: number;
+    evictedBytes: number;
+    oversizedCount: number;
+  } {
+    let acceptedCount = 0;
+    let evictedCount = 0;
+    let evictedBytes = 0;
+    let oversizedCount = 0;
+    for (const entry of entries) {
+      const res = this.push(entry);
+      if (res.accepted) acceptedCount += 1;
+      if (res.oversized) oversizedCount += 1;
+      evictedCount += res.evictedCount;
+      evictedBytes += res.evictedBytes;
+    }
+    return { acceptedCount, evictedCount, evictedBytes, oversizedCount };
+  }
+
+  prependOlderPage(olderEntries: readonly T[]): RingPrependResult {
+    const measured: Array<{ entry: T; bytes: number }> = [];
+    for (const entry of olderEntries) {
+      const bytes = assertNonNegativeSafeInt(this.measureBytes(entry), "entryBytes");
+      measured.push({ entry, bytes });
+    }
+    let prependedCount = 0;
+    let evictedTailCount = 0;
+    for (let i = measured.length - 1; i >= 0; i--) {
+      const item = measured[i];
+      if (!item || item.bytes > this.maxBytes) break;
+      while (
+        this.count > 0 &&
+        (this.count >= this.maxEntries || this.totalBytes + item.bytes > this.maxBytes)
+      ) {
+        this.evictTailOne();
+        evictedTailCount += 1;
+      }
+      if (this.count >= this.maxEntries || this.totalBytes + item.bytes > this.maxBytes) {
+        break;
+      }
+      this.growIfNeeded();
+      this.head = (this.head - 1 + this.capacity) % this.capacity;
+      this.slots[this.head] = item.entry;
+      this.slotBytes[this.head] = item.bytes;
+      this.count += 1;
+      this.totalBytes += item.bytes;
+      prependedCount += 1;
+    }
+    this.droppedHead = Math.max(0, this.droppedHead - prependedCount);
+    return {
+      prependedCount,
+      evictedTailCount,
+      byteSize: this.totalBytes,
+      droppedHeadCount: this.droppedHead,
+    };
+  }
+
+  at(index: number): T | undefined {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= this.count) return undefined;
+    return this.slots[(this.head + index) % this.capacity];
+  }
+
+  getByOffset(logicalOffset: number): T | undefined {
+    if (!Number.isSafeInteger(logicalOffset)) return undefined;
+    return this.at(logicalOffset - this.droppedHead);
+  }
+
+  slice(start = 0, end = this.count): T[] {
+    const s = Math.max(0, Math.min(this.count, start));
+    const e = Math.max(s, Math.min(this.count, end));
+    const out = new Array<T>(e - s);
+    for (let i = s; i < e; i++) {
+      out[i - s] = this.slots[(this.head + i) % this.capacity] as T;
+    }
+    return out;
+  }
+
+  toArray(): T[] {
+    return this.slice(0, this.count);
+  }
+
+  getPageWindow(beforeOffset: number, limit: number): RingPageWindow<T> {
+    const safeLimit = assertPositiveSafeInt(limit, "limit");
+    const safeBefore = assertNonNegativeSafeInt(beforeOffset, "beforeOffset");
+    const clampedEnd = Math.min(safeBefore, this.endOffset);
+    const requestedStart = Math.max(0, clampedEnd - safeLimit);
+    const availableStart = Math.max(requestedStart, this.startOffset);
+    const availableEnd = Math.max(availableStart, clampedEnd);
+    const entries = this.slice(availableStart - this.startOffset, availableEnd - this.startOffset);
+    const needsRemoteFetch = requestedStart < this.startOffset && this.droppedHead > 0;
+    return {
+      entries,
+      startOffset: availableStart,
+      endOffset: availableEnd,
+      hasMoreBefore: availableStart > 0,
+      needsRemoteFetch,
+      missingBeforeOffset: needsRemoteFetch ? this.startOffset : null,
+    };
+  }
+
+  snapshot(): RingBufferSnapshot {
+    return {
+      length: this.count,
+      byteSize: this.totalBytes,
+      maxEntries: this.maxEntries,
+      maxBytes: this.maxBytes,
+      droppedHeadCount: this.droppedHead,
+      droppedOversizeCount: this.droppedOversize,
+      totalAppendedCount: this.appended,
+      startOffset: this.startOffset,
+      endOffset: this.endOffset,
+    };
+  }
+
+  clear(): void {
+    this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
+    this.slots = new Array<T | undefined>(this.capacity);
+    this.slotBytes = new Array<number>(this.capacity).fill(0);
+    this.head = 0;
+    this.count = 0;
+    this.totalBytes = 0;
+    this.droppedHead = 0;
+    this.droppedOversize = 0;
+    this.appended = 0;
+  }
+}
+
+export type SessionEvictionReason = "lru_session_cap" | "lru_byte_cap" | "unmount" | "dispose";
+
+export interface SessionEvictionEvent<TState = unknown> {
+  sessionId: string;
+  reason: SessionEvictionReason;
+  freedBytes: number;
+  state: TState;
+}
+
+export interface SessionMountInput<TState = unknown> {
+  sessionId: string;
+  state: TState;
+  byteSize?: number;
+  onEvict?: (event: SessionEvictionEvent<TState>) => void;
+}
+
+export interface SessionMemoryManagerOptions<TState = unknown> {
+  maxMountedSessions?: number;
+  maxTotalBytes?: number;
+  objectUrls?: TrackedObjectUrlRegistry;
+  onEvict?: (event: SessionEvictionEvent<TState>) => void;
+  onEvictError?: (error: unknown, sessionId: string) => void;
+}
+
+interface MountedSessionRecord<TState> {
+  sessionId: string;
+  state: TState;
+  byteSize: number;
+  onEvict?: (event: SessionEvictionEvent<TState>) => void;
+}
+
+export interface SessionMemoryStats {
+  mountedCount: number;
+  totalBytes: number;
+  maxMountedSessions: number;
+  maxTotalBytes: number;
+  activeSessionId: string | null;
+  evictedCount: number;
+  mountedSessionIds: string[];
+  disposed: boolean;
+}
+
+export class SessionMemoryManager<TState = unknown> {
+  readonly maxMountedSessions: number;
+  readonly maxTotalBytes: number;
+  private readonly objectUrls?: TrackedObjectUrlRegistry;
+  private readonly managerOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+  private readonly onEvictError?: (error: unknown, sessionId: string) => void;
+  private readonly sessions = new Map<string, MountedSessionRecord<TState>>();
+  private activeId: string | null = null;
+  private totalBytes = 0;
+  private evictedCount = 0;
+  private isDisposed = false;
+
+  constructor(options: SessionMemoryManagerOptions<TState> = {}) {
+    this.maxMountedSessions = assertPositiveSafeInt(
+      options.maxMountedSessions ?? DEFAULT_MAX_MOUNTED_SESSIONS,
+      "maxMountedSessions",
+    );
+    this.maxTotalBytes = assertPositiveSafeInt(
+      options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES,
+      "maxTotalBytes",
+    );
+    this.objectUrls = options.objectUrls;
+    this.managerOnEvict = options.onEvict;
+    this.onEvictError = options.onEvictError;
+  }
+
+  get disposed(): boolean {
+    return this.isDisposed;
+  }
+
+  get activeSessionId(): string | null {
+    return this.activeId;
+  }
+
+  get mountedCount(): number {
+    return this.sessions.size;
+  }
+
+  get byteSize(): number {
+    return this.totalBytes;
+  }
+
+  has(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  get(sessionId: string): TState | undefined {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) return undefined;
+    this.promoteLru(rec);
+    return rec.state;
+  }
+
+  peek(sessionId: string): TState | undefined {
+    return this.sessions.get(sessionId)?.state;
+  }
+
+  setActiveSession(sessionId: string | null): SessionEvictionEvent<TState>[] {
+    if (this.isDisposed) throw new Error("SessionMemoryManager is disposed");
+    if (sessionId !== null) assertSessionId(sessionId);
+    this.activeId = sessionId;
+    if (sessionId !== null) {
+      const existing = this.sessions.get(sessionId);
+      if (existing) this.promoteLru(existing);
+    }
+    return this.evictToLimits();
+  }
+
+  touch(sessionId: string): boolean {
+    if (this.isDisposed) return false;
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return false;
+    this.promoteLru(existing);
+    return true;
+  }
+
+  mount(input: SessionMountInput<TState>): SessionEvictionEvent<TState>[] {
+    if (this.isDisposed) throw new Error("SessionMemoryManager is disposed");
+    const sessionId = assertSessionId(input.sessionId);
+    const byteSize = assertNonNegativeSafeInt(input.byteSize ?? 0, "byteSize");
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      this.totalBytes -= existing.byteSize;
+      existing.state = input.state;
+      existing.byteSize = byteSize;
+      existing.onEvict = input.onEvict;
+      this.totalBytes += byteSize;
+      this.promoteLru(existing);
+    } else {
+      const rec: MountedSessionRecord<TState> = {
+        sessionId,
+        state: input.state,
+        byteSize,
+        onEvict: input.onEvict,
+      };
+      this.sessions.set(sessionId, rec);
+      this.totalBytes += byteSize;
+    }
+    return this.evictToLimits(sessionId);
+  }
+
+  updateBytes(sessionId: string, byteSize: number): SessionEvictionEvent<TState>[] {
+    if (this.isDisposed) throw new Error("SessionMemoryManager is disposed");
+    const nextBytes = assertNonNegativeSafeInt(byteSize, "byteSize");
+    const existing = this.sessions.get(sessionId);
+    if (!existing) {
+      throw new RangeError(`Session ${sessionId} is not mounted`);
+    }
+    this.totalBytes -= existing.byteSize;
+    existing.byteSize = nextBytes;
+    this.totalBytes += nextBytes;
+    this.promoteLru(existing);
+    return this.evictToLimits(sessionId);
+  }
+
+  unmount(sessionId: string): boolean {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return false;
+    if (this.activeId === sessionId) this.activeId = null;
+    const evicted = this.detachRecord(existing, "unmount");
+    this.runEvictionCallbacks([evicted]);
+    return true;
+  }
+
+  dispose(): SessionEvictionEvent<TState>[] {
+    if (this.isDisposed) return [];
+    this.isDisposed = true;
+    this.activeId = null;
+    const pending: Array<{
+      event: SessionEvictionEvent<TState>;
+      entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+    }> = [];
+    for (const rec of Array.from(this.sessions.values())) {
+      pending.push(this.detachRecord(rec, "dispose"));
+    }
+    const errors: unknown[] = [];
+    this.runEvictionCallbacks(pending, errors);
+    if (this.objectUrls && !this.objectUrls.disposed) {
+      try {
+        this.objectUrls.dispose();
+      } catch (error) {
+        if (this.onEvictError) this.onEvictError(error, "*");
+        else errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "Errors during session disposal");
+    return pending.map((item) => item.event);
+  }
+
+  stats(): SessionMemoryStats {
+    return {
+      mountedCount: this.sessions.size,
+      totalBytes: this.totalBytes,
+      maxMountedSessions: this.maxMountedSessions,
+      maxTotalBytes: this.maxTotalBytes,
+      activeSessionId: this.activeId,
+      evictedCount: this.evictedCount,
+      mountedSessionIds: Array.from(this.sessions.keys()),
+      disposed: this.isDisposed,
+    };
+  }
+
+  private promoteLru(rec: MountedSessionRecord<TState>): void {
+    this.sessions.delete(rec.sessionId);
+    this.sessions.set(rec.sessionId, rec);
+  }
+
+  private detachRecord(
+    rec: MountedSessionRecord<TState>,
+    reason: SessionEvictionReason,
+  ): {
+    event: SessionEvictionEvent<TState>;
+    entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+  } {
+    this.sessions.delete(rec.sessionId);
+    this.totalBytes -= rec.byteSize;
+    this.evictedCount += 1;
+    return {
+      event: {
+        sessionId: rec.sessionId,
+        reason,
+        freedBytes: rec.byteSize,
+        state: rec.state,
+      },
+      entryOnEvict: rec.onEvict,
+    };
+  }
+
+  private evictToLimits(preferKeepSessionId?: string): SessionEvictionEvent<TState>[] {
+    const pending: Array<{
+      event: SessionEvictionEvent<TState>;
+      entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+    }> = [];
+    const pickReason = (): SessionEvictionReason | null => {
+      if (this.sessions.size > this.maxMountedSessions) return "lru_session_cap";
+      if (this.totalBytes > this.maxTotalBytes) return "lru_byte_cap";
+      return null;
+    };
+    for (const pass of [0, 1]) {
+      let reason = pickReason();
+      while (reason !== null) {
+        let candidate: MountedSessionRecord<TState> | undefined;
+        for (const rec of this.sessions.values()) {
+          if (rec.sessionId === this.activeId) continue;
+          if (pass === 0 && rec.sessionId === preferKeepSessionId) continue;
+          candidate = rec;
+          break;
+        }
+        if (!candidate) break;
+        pending.push(this.detachRecord(candidate, reason));
+        reason = pickReason();
+      }
+    }
+    if (pending.length > 0) this.runEvictionCallbacks(pending);
+    return pending.map((item) => item.event);
+  }
+
+  private runEvictionCallbacks(
+    pending: ReadonlyArray<{
+      event: SessionEvictionEvent<TState>;
+      entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+    }>,
+    collector?: unknown[],
+  ): void {
+    const errors = collector ?? [];
+    for (const { event, entryOnEvict } of pending) {
+      if (this.objectUrls && !this.objectUrls.disposed) {
+        try {
+          this.objectUrls.revokeSession(event.sessionId);
+        } catch (error) {
+          if (this.onEvictError) this.onEvictError(error, event.sessionId);
+          else errors.push(error);
+        }
+      }
+      if (entryOnEvict) {
+        try {
+          entryOnEvict(event);
+        } catch (error) {
+          if (this.onEvictError) this.onEvictError(error, event.sessionId);
+          else errors.push(error);
+        }
+      }
+      if (this.managerOnEvict) {
+        try {
+          this.managerOnEvict(event);
+        } catch (error) {
+          if (this.onEvictError) this.onEvictError(error, event.sessionId);
+          else errors.push(error);
+        }
+      }
+    }
+    if (!collector) {
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, "Errors during session eviction");
+    }
+  }
+}
+
+export interface ObjectUrlAdapter {
+  createObjectURL: (obj: Blob | MediaSource) => string;
+  revokeObjectURL: (url: string) => void;
+}
+
+export type ObjectUrlRevokeReason =
+  | "manual"
+  | "session_lru"
+  | "global_lru"
+  | "byte_cap"
+  | "session_clear"
+  | "dispose";
+
+export interface RevokedObjectUrl {
+  url: string;
+  sessionId: string;
+  byteSize: number;
+  reason: ObjectUrlRevokeReason;
+}
+
+export interface TrackedObjectUrlOptions {
+  maxPerSession?: number;
+  maxGlobal?: number;
+  maxTotalBytes?: number;
+  adapter?: ObjectUrlAdapter;
+  onRevoke?: (record: RevokedObjectUrl) => void;
+  onRevokeError?: (error: unknown, url: string, sessionId: string) => void;
+}
+
+interface TrackedUrlRecord {
+  url: string;
+  sessionId: string;
+  byteSize: number;
+}
+
+export interface ObjectUrlRegistryStats {
+  activeCount: number;
+  sessionCount: number;
+  totalBytes: number;
+  createdCount: number;
+  revokedCount: number;
+  evictedCount: number;
+  disposed: boolean;
+}
+
+function defaultObjectUrlAdapter(): ObjectUrlAdapter {
+  return {
+    createObjectURL: (obj) => globalThis.URL.createObjectURL(obj),
+    revokeObjectURL: (url) => globalThis.URL.revokeObjectURL(url),
+  };
+}
+
+function objectByteSize(obj: Blob | MediaSource): number {
+  if (typeof Blob !== "undefined" && obj instanceof Blob) {
+    return assertNonNegativeSafeInt(obj.size, "blob.size");
+  }
+  return 0;
+}
+
+export class TrackedObjectUrlRegistry {
+  readonly maxPerSession: number;
+  readonly maxGlobal: number;
+  readonly maxTotalBytes: number | null;
+  private readonly adapter: ObjectUrlAdapter;
+  private readonly onRevoke?: (record: RevokedObjectUrl) => void;
+  private readonly onRevokeError?: (error: unknown, url: string, sessionId: string) => void;
+  private readonly globalRecords = new Map<string, TrackedUrlRecord>();
+  private readonly sessionRecords = new Map<string, Map<string, TrackedUrlRecord>>();
+  private totalBytes = 0;
+  private createdCount = 0;
+  private revokedCount = 0;
+  private evictedCount = 0;
+  private isDisposed = false;
+
+  constructor(options: TrackedObjectUrlOptions = {}) {
+    this.maxPerSession = assertPositiveSafeInt(
+      options.maxPerSession ?? DEFAULT_MAX_URLS_PER_SESSION,
+      "maxPerSession",
+    );
+    this.maxGlobal = assertPositiveSafeInt(
+      options.maxGlobal ?? DEFAULT_MAX_GLOBAL_URLS,
+      "maxGlobal",
+    );
+    this.maxTotalBytes =
+      options.maxTotalBytes !== undefined
+        ? assertPositiveSafeInt(options.maxTotalBytes, "maxTotalBytes")
+        : null;
+    this.adapter = options.adapter ?? defaultObjectUrlAdapter();
+    this.onRevoke = options.onRevoke;
+    this.onRevokeError = options.onRevokeError;
+  }
+
+  get disposed(): boolean {
+    return this.isDisposed;
+  }
+
+  get activeCount(): number {
+    return this.globalRecords.size;
+  }
+
+  get byteSize(): number {
+    return this.totalBytes;
+  }
+
+  has(url: string): boolean {
+    return this.globalRecords.has(url);
+  }
+
+  listForSession(sessionId: string): string[] {
+    const bucket = this.sessionRecords.get(sessionId);
+    return bucket ? Array.from(bucket.keys()) : [];
+  }
+
+  create(sessionId: string, obj: Blob | MediaSource, explicitBytes?: number): string {
+    if (this.isDisposed) throw new Error("TrackedObjectUrlRegistry is disposed");
+    const safeSessionId = assertSessionId(sessionId);
+    const bytes =
+      explicitBytes !== undefined
+        ? assertNonNegativeSafeInt(explicitBytes, "explicitBytes")
+        : objectByteSize(obj);
+    if (this.maxTotalBytes !== null && bytes > this.maxTotalBytes) {
+      throw new RangeError(`Object byte size ${bytes} exceeds maxTotalBytes ${this.maxTotalBytes}`);
+    }
+    const url = this.adapter.createObjectURL(obj);
+    if (typeof url !== "string" || url.length === 0) {
+      throw new Error("createObjectURL returned an empty URL");
+    }
+    if (this.globalRecords.has(url)) {
+      throw new Error(`Duplicate object URL tracked: ${url}`);
+    }
+    const record: TrackedUrlRecord = { url, sessionId: safeSessionId, byteSize: bytes };
+    let bucket = this.sessionRecords.get(safeSessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.sessionRecords.set(safeSessionId, bucket);
+    }
+    bucket.set(url, record);
+    this.globalRecords.set(url, record);
+    this.totalBytes += bytes;
+    this.createdCount += 1;
+
+    const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
+    while (bucket.size > this.maxPerSession) {
+      const oldest = this.findOldest(bucket, url);
+      if (!oldest) break;
+      this.detachUrl(oldest);
+      this.evictedCount += 1;
+      toRevoke.push({ record: oldest, reason: "session_lru" });
+    }
+    while (this.globalRecords.size > this.maxGlobal) {
+      const oldest = this.findOldest(this.globalRecords, url);
+      if (!oldest) break;
+      this.detachUrl(oldest);
+      this.evictedCount += 1;
+      toRevoke.push({ record: oldest, reason: "global_lru" });
+    }
+    while (this.maxTotalBytes !== null && this.totalBytes > this.maxTotalBytes) {
+      const oldest = this.findOldest(this.globalRecords, url);
+      if (!oldest) break;
+      this.detachUrl(oldest);
+      this.evictedCount += 1;
+      toRevoke.push({ record: oldest, reason: "byte_cap" });
+    }
+    if (toRevoke.length > 0) this.finishRevocations(toRevoke);
+    return url;
+  }
+
+  touch(url: string): boolean {
+    if (this.isDisposed) return false;
+    const record = this.globalRecords.get(url);
+    if (!record) return false;
+    this.globalRecords.delete(url);
+    this.globalRecords.set(url, record);
+    const bucket = this.sessionRecords.get(record.sessionId);
+    if (bucket) {
+      bucket.delete(url);
+      bucket.set(url, record);
+    }
+    return true;
+  }
+
+  revoke(url: string): boolean {
+    const record = this.globalRecords.get(url);
+    if (!record) return false;
+    this.detachUrl(record);
+    this.finishRevocations([{ record, reason: "manual" }]);
+    return true;
+  }
+
+  revokeSession(sessionId: string): number {
+    const bucket = this.sessionRecords.get(sessionId);
+    if (!bucket || bucket.size === 0) return 0;
+    const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
+    for (const record of Array.from(bucket.values())) {
+      this.detachUrl(record);
+      toRevoke.push({ record, reason: "session_clear" });
+    }
+    this.finishRevocations(toRevoke);
+    return toRevoke.length;
+  }
+
+  dispose(): number {
+    if (this.isDisposed) return 0;
+    this.isDisposed = true;
+    const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
+    for (const record of Array.from(this.globalRecords.values())) {
+      this.detachUrl(record);
+      toRevoke.push({ record, reason: "dispose" });
+    }
+    this.finishRevocations(toRevoke);
+    return toRevoke.length;
+  }
+
+  stats(): ObjectUrlRegistryStats {
+    return {
+      activeCount: this.globalRecords.size,
+      sessionCount: this.sessionRecords.size,
+      totalBytes: this.totalBytes,
+      createdCount: this.createdCount,
+      revokedCount: this.revokedCount,
+      evictedCount: this.evictedCount,
+      disposed: this.isDisposed,
+    };
+  }
+
+  private findOldest(
+    map: Map<string, TrackedUrlRecord>,
+    skipUrl: string,
+  ): TrackedUrlRecord | undefined {
+    for (const record of map.values()) {
+      if (record.url !== skipUrl) return record;
+    }
+    return undefined;
+  }
+
+  private detachUrl(record: TrackedUrlRecord): void {
+    this.globalRecords.delete(record.url);
+    const bucket = this.sessionRecords.get(record.sessionId);
+    if (bucket) {
+      bucket.delete(record.url);
+      if (bucket.size === 0) this.sessionRecords.delete(record.sessionId);
+    }
+    this.totalBytes -= record.byteSize;
+    this.revokedCount += 1;
+  }
+
+  private finishRevocations(
+    items: ReadonlyArray<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }>,
+  ): void {
+    const errors: unknown[] = [];
+    for (const { record, reason } of items) {
+      try {
+        this.adapter.revokeObjectURL(record.url);
+      } catch (error) {
+        if (this.onRevokeError) this.onRevokeError(error, record.url, record.sessionId);
+        else errors.push(error);
+      }
+      if (this.onRevoke) {
+        try {
+          this.onRevoke({
+            url: record.url,
+            sessionId: record.sessionId,
+            byteSize: record.byteSize,
+            reason,
+          });
+        } catch (error) {
+          if (this.onRevokeError) this.onRevokeError(error, record.url, record.sessionId);
+          else errors.push(error);
+        }
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "Errors revoking object URLs");
+  }
+}
