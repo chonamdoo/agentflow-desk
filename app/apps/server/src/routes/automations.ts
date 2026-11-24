@@ -25,11 +25,40 @@ import {
 } from "@codeden/contracts";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
 import { zipAutomations } from "../services/automations/import";
 import { exportAutomation } from "../services/automations/markdown";
+import { runPrecheck, validateExtraAgentArgs } from "../services/automations/precheck-runner";
 import type { AppServices } from "../services/container";
 import { featureGateMiddleware } from "./feature-guard";
 import { jsonBody, queryOf } from "./validate";
+
+const ValidateExtraArgsRequest = z
+  .object({
+    args: z.array(z.string()).max(64),
+    projectId: z.string().min(1).max(160).optional(),
+  })
+  .strict();
+
+const EvaluatePrecheckRequest = z
+  .object({
+    projectId: z.string().min(1).max(160),
+    command: z.string().min(1).max(256),
+    args: z.array(z.string().max(1_024)).max(64).optional(),
+    timeoutMs: z.number().int().min(100).max(120_000).optional(),
+    maxOutputBytes: z
+      .number()
+      .int()
+      .min(256)
+      .max(4 * 1024 * 1024)
+      .optional(),
+    previousOutputSha256: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/i)
+      .optional(),
+    unchangedSkip: z.boolean().optional(),
+  })
+  .strict();
 
 /** Item for one automation, scoped to a project when given. */
 function itemOf(s: AppServices, automation: Automation, projectId?: string) {
@@ -114,6 +143,35 @@ export function automationRoutes(s: AppServices) {
     .post("/triage/:itemId/decline", jsonBody(TriageDecisionRequest), (c) =>
       c.json(a.triage.decline(c.req.param("itemId"), c.req.valid("json"))),
     )
+    .get("/power-gate", (c) =>
+      c.json({
+        settled: s.backgroundPower.settled(),
+        fullWake: s.backgroundPower.checkFullWake(),
+        epoch: s.backgroundPower.currentEpoch(),
+        awakeNow: s.backgroundPower.awakeNow(),
+        wallNow: s.backgroundPower.wallNow(),
+      }),
+    )
+    .post("/precheck/validate-args", jsonBody(ValidateExtraArgsRequest), (c) => {
+      const req = c.req.valid("json");
+      const allowedAddDirRoots = req.projectId ? [s.projects.get(req.projectId).path] : [];
+      const result = validateExtraAgentArgs(req.args, { allowedAddDirRoots });
+      return c.json(result, result.ok ? 200 : 400);
+    })
+    .post("/precheck/evaluate", jsonBody(EvaluatePrecheckRequest), async (c) => {
+      const req = c.req.valid("json");
+      const project = s.projects.get(req.projectId);
+      const result = await runPrecheck({
+        command: req.command,
+        args: req.args,
+        cwd: project.path,
+        timeoutMs: req.timeoutMs,
+        maxOutputBytes: req.maxOutputBytes,
+        previousOutputSha256: req.previousOutputSha256,
+        unchangedSkip: req.unchangedSkip,
+      });
+      return c.json(result);
+    })
     .get("/:id", (c) => c.json(itemOf(s, a.definitions.get(c.req.param("id")))))
     .patch("/:id", jsonBody(UpdateAutomationRequest), (c) => {
       const updated = a.definitions.update(c.req.param("id"), c.req.valid("json"));

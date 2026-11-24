@@ -149,6 +149,7 @@ function isTailscaleDeniedPath(method: string, path: string): boolean {
   if (path === "/api/updates" || path.startsWith("/api/updates/")) return true;
   if (path === "/api/execution" || path.startsWith("/api/execution/")) return true;
   if (path === "/api/network" || path.startsWith("/api/network/")) return true;
+  if (path === "/api/webhooks" || path.startsWith("/api/webhooks/")) return true;
   if (
     method !== "GET" &&
     method !== "HEAD" &&

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import {
   type ActivitySummary,
   CODEDEN_VERSION,
@@ -23,21 +24,28 @@ import { type AfLegacyRouteGuard, DEFAULT_AF_LEGACY_GUARD } from "../af/legacy-g
 import type { ProjectionDb, ProjectionProjectRecord } from "../af/projection-db";
 import type { AfCall, AfInvokeFn, AfInvokerLike } from "../af/routes-table";
 import { isAfdeskFeatureEnabled } from "../afdesk-flags";
+import type { ChannelGateway } from "../channels/gateway";
+import { ChannelPairingStore, type PairingCodeDeliverySink } from "../channels/pairing-store";
+import type { SignedWebhookIngress } from "../channels/webhook-ingress";
 import { rowToAutomation } from "../db/rows";
 import { automations, sessions } from "../db/schema";
+import { getRequestMobileSession } from "../network/ingress";
 import type { InboxSnapshot } from "../realtime/hub";
 import type { AppServices } from "../services/container";
 import { badRequest } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
+import { createStudioRoutes } from "../studios/studio-routes";
 import { type AfRouteDeps, afRoutes } from "./af";
 import { afDiagnosticsRoutes } from "./af-diagnostics";
 import { afIncidentsRoutes } from "./af-incidents";
+import { afRetroRoutes } from "./af-retro";
 import { agentConfigRoutes, sessionAgentConfigRoutes } from "./agent-config";
 import { automationRoutes, projectAutomationRoutes } from "./automations";
 import { apiBodyLimitMiddleware } from "./body-limit";
 import { browserRoutes, sessionBrowserRoutes } from "./browser";
+import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
 import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from "./github";
@@ -82,6 +90,10 @@ export interface ApiContext {
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
   incidentTrackingStore?: IncidentTrackingStore;
+  channelPairingStore?: ChannelPairingStore;
+  channelGateway?: ChannelGateway;
+  deliverChannelPairingCode?: PairingCodeDeliverySink;
+  webhookIngress?: SignedWebhookIngress;
   onAfterOp?: (op: string) => void;
   testMode?: boolean;
   log?: (message: string) => void;
@@ -124,6 +136,19 @@ export function createApi(ctx: ApiContext) {
   const diagnostics = ctx.diagnostics ?? new AfDiagnosticsTracker();
   const incidentTrackingStore =
     ctx.incidentTrackingStore ?? new FileIncidentTrackingStore(s.paths.home);
+  const channelPairingStore =
+    ctx.channelPairingStore ??
+    new ChannelPairingStore({ filePath: join(s.paths.home, "channel-pairings.json") });
+  const resolveProjectPath = async (idOrPath: string): Promise<string | undefined> => {
+    const view = projectView();
+    const projectedPath = view.active ? view.projected(idOrPath)?.path : undefined;
+    if (projectedPath) return projectedPath;
+    try {
+      return s.projects.get(idOrPath).path;
+    } catch {
+      return undefined;
+    }
+  };
   const afDeps: AfRouteDeps = {
     af: afInvokeFn,
     projection: {
@@ -215,6 +240,13 @@ export function createApi(ctx: ApiContext) {
           log: ctx.log,
         }),
       )
+      .route(
+        "/af/retro",
+        afRetroRoutes({
+          af: afInvokeFn,
+          resolveProjectPath,
+        }),
+      )
       .route("/", afRoutes(afDeps))
       .get("/af/state", async (c) => {
         const machineStateRoot = await getMachineStateRoot();
@@ -278,6 +310,36 @@ export function createApi(ctx: ApiContext) {
       .route("/automations", automationRoutes(s))
       .route("/projects", projectAutomationRoutes(s))
       .route("/usage", usageRoutes(s))
+      .route(
+        "/studios",
+        createStudioRoutes({
+          store: s.studios,
+          resolveVerifiedActor: (c) => {
+            const mobile = getRequestMobileSession(c.req.raw);
+            if (mobile) {
+              return mobile.scope === "mobile:readonly"
+                ? undefined
+                : { kind: "human", id: mobile.id ?? "mobile-human" };
+            }
+            return { kind: "human", id: "local-human" };
+          },
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/channels",
+        channelGatewayRoutes({
+          pairingStore: channelPairingStore,
+          gateway: ctx.channelGateway,
+          flags: s.flags,
+          getProjectionDb,
+          resolveProjectPath,
+          af: afInvokeFn,
+          deliverPairingCode: ctx.deliverChannelPairingCode,
+          log: ctx.log,
+        }),
+      )
+      .route("/webhooks", webhookIngressRoutes(ctx.webhookIngress))
       .route("/search", searchRoutes(s))
       .route("/setup", setupRoutes(s))
       .route("/providers", providerRoutes(s))

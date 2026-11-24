@@ -1,4 +1,5 @@
 import type { WakeTurnContext } from "../af/wake-provenance";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
   DELIVERY_ID_RE,
   decodeStrictUtf8,
@@ -260,7 +261,9 @@ export class SignedWebhookIngress {
       };
     }
 
-    const payload = parseJsonObjectSafe(decodeStrictUtf8(rawBodyBuf));
+    const rawBodyText = decodeStrictUtf8(rawBodyBuf);
+    const payload = parseJsonObjectSafe(rawBodyText);
+    assertNoPlaintextSecrets({ text: rawBodyText });
     const event: ExternalWebhookEvent = Object.freeze({
       provider,
       deliveryId: verified.deliveryId,

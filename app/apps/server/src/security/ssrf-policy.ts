@@ -49,6 +49,7 @@ export type DnsResolveAll = (hostname: string) => Promise<readonly ResolvedDesti
 export interface SsrfPolicyOptions {
   readonly reservedPorts?: ReadonlySet<number> | readonly number[];
   readonly resolveAll?: DnsResolveAll;
+  readonly allowLoopbackNonReserved?: boolean;
 }
 
 export interface ValidatedDestination {
@@ -248,7 +249,27 @@ export function isBlockedIPv6Bytes(bytes: Uint8Array): boolean {
   return false;
 }
 
-export function assertIpAllowed(rawIp: string): ResolvedDestinationAddress {
+const LOOPBACK_EXACT_HOSTS: ReadonlySet<string> = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+]);
+
+function isLoopbackIPv4Int(ip: number): boolean {
+  return ((ip >>> 24) & 0xff) === 127;
+}
+
+function isLoopbackIPv6Bytes(bytes: Uint8Array): boolean {
+  if (bytes.length !== 16) return false;
+  if (bytesPrefixZero(bytes, 15) && bytes[15] === 1) return true;
+  if (bytesPrefixZero(bytes, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isLoopbackIPv4Int(readU32(bytes, 12));
+  }
+  return false;
+}
+
+export function assertIpAllowed(rawIp: string, allowLoopback = false): ResolvedDestinationAddress {
   const trimmed = rawIp.trim();
   if (trimmed.includes("%")) {
     throw new SsrfBlockedError("scoped_ipv6");
@@ -258,14 +279,14 @@ export function assertIpAllowed(rawIp: string): ResolvedDestinationAddress {
   const family = isIP(stripped);
   if (family === 4) {
     const v4 = inetAtonIPv4(stripped);
-    if (v4 === null || isBlockedIPv4Int(v4)) {
+    if (v4 === null || (isBlockedIPv4Int(v4) && !(allowLoopback && isLoopbackIPv4Int(v4)))) {
       throw new SsrfBlockedError("private_ipv4");
     }
     return { address: ipv4IntToString(v4), family: 4 };
   }
   if (family === 6) {
     const v6 = parseIPv6Bytes(stripped);
-    if (v6 === null || isBlockedIPv6Bytes(v6)) {
+    if (v6 === null || (isBlockedIPv6Bytes(v6) && !(allowLoopback && isLoopbackIPv6Bytes(v6)))) {
       throw new SsrfBlockedError("private_ipv6");
     }
     return { address: stripped, family: 6 };
@@ -313,7 +334,10 @@ function extractRawAuthorityHost(rawUrl: string): string | null {
   return colonIdx >= 0 ? hostPort.slice(0, colonIdx) : hostPort;
 }
 
-function assertHostnamePolicy(rawHost: string): ResolvedDestinationAddress | null {
+function assertHostnamePolicy(
+  rawHost: string,
+  allowLoopback = false,
+): ResolvedDestinationAddress | null {
   if (rawHost.includes("%")) {
     throw new SsrfBlockedError(rawHost.includes(":") ? "scoped_ipv6" : "percent_encoded_hostname");
   }
@@ -322,23 +346,29 @@ function assertHostnamePolicy(rawHost: string): ResolvedDestinationAddress | nul
     throw new SsrfBlockedError("invalid_hostname");
   }
   if (BLOCKED_EXACT_HOSTS.has(host)) {
+    if (allowLoopback && LOOPBACK_EXACT_HOSTS.has(host)) {
+      return { address: "127.0.0.1", family: 4 };
+    }
     throw new SsrfBlockedError("blocked_hostname");
   }
   for (const suffix of BLOCKED_HOST_SUFFIXES) {
     if (host.endsWith(suffix)) {
+      if (allowLoopback && suffix === ".localhost") {
+        return { address: "127.0.0.1", family: 4 };
+      }
       throw new SsrfBlockedError("blocked_hostname_suffix");
     }
   }
   if (host.includes(":")) {
     const v6 = parseIPv6Bytes(host);
-    if (v6 === null || isBlockedIPv6Bytes(v6)) {
+    if (v6 === null || (isBlockedIPv6Bytes(v6) && !(allowLoopback && isLoopbackIPv6Bytes(v6)))) {
       throw new SsrfBlockedError("private_ipv6");
     }
     return { address: host, family: 6 };
   }
   const v4 = inetAtonIPv4(host);
   if (v4 !== null) {
-    if (isBlockedIPv4Int(v4)) {
+    if (isBlockedIPv4Int(v4) && !(allowLoopback && isLoopbackIPv4Int(v4))) {
       throw new SsrfBlockedError("private_ipv4");
     }
     return { address: ipv4IntToString(v4), family: 4 };
@@ -361,7 +391,8 @@ export async function resolveSafeDestinationAddresses(
   rawHostname: string,
   opts: SsrfPolicyOptions = {},
 ): Promise<readonly ResolvedDestinationAddress[]> {
-  const literal = assertHostnamePolicy(rawHostname);
+  const allowLoopback = opts.allowLoopbackNonReserved === true;
+  const literal = assertHostnamePolicy(rawHostname, allowLoopback);
   if (literal !== null) return [literal];
   const host = normalizeHostname(rawHostname);
   const resolver = opts.resolveAll ?? defaultResolveAll;
@@ -377,15 +408,15 @@ export async function resolveSafeDestinationAddresses(
   }
   const verified: ResolvedDestinationAddress[] = [];
   for (const record of records) {
-    verified.push(assertIpAllowed(record.address));
+    verified.push(assertIpAllowed(record.address, allowLoopback));
   }
   return verified;
 }
 
-export async function assertDestinationAllowed(
+export function assertLexicalDestinationAllowed(
   rawUrl: string,
   opts: SsrfPolicyOptions = {},
-): Promise<ValidatedDestination> {
+): { readonly url: URL; readonly hostname: string; readonly port: number } {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) {
     throw new SsrfBlockedError("invalid_url");
@@ -397,9 +428,10 @@ export async function assertDestinationAllowed(
       throw new SsrfBlockedError("unsupported_protocol");
     }
   }
+  const allowLoopback = opts.allowLoopbackNonReserved === true;
   const rawHost = extractRawAuthorityHost(trimmed);
   if (rawHost !== null) {
-    assertHostnamePolicy(rawHost);
+    assertHostnamePolicy(rawHost, allowLoopback);
   }
   let parsed: URL;
   try {
@@ -421,7 +453,16 @@ export async function assertDestinationAllowed(
   if (reservedPorts.has(port)) {
     throw new SsrfBlockedError("reserved_port");
   }
+  assertHostnamePolicy(parsed.hostname, allowLoopback);
   const hostname = normalizeHostname(parsed.hostname);
+  return { url: parsed, hostname, port };
+}
+
+export async function assertDestinationAllowed(
+  rawUrl: string,
+  opts: SsrfPolicyOptions = {},
+): Promise<ValidatedDestination> {
+  const { url: parsed, hostname, port } = assertLexicalDestinationAllowed(rawUrl, opts);
   const addresses = await resolveSafeDestinationAddresses(parsed.hostname, opts);
   return { url: parsed, hostname, port, addresses };
 }

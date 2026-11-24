@@ -1,4 +1,5 @@
 import { type AfdeskFlagOverrides, type AfdeskFlags, resolveAfdeskFlags } from "../afdesk-flags";
+import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
   type ActionTicketConsumerIdentity,
   type ChannelActionOp,
@@ -242,6 +243,7 @@ export class ChannelGateway {
     }
 
     this.recordAndAssertUniqueMessage(taggedMessage, caller.id, nowMs);
+    assertNoPlaintextSecrets({ text: taggedMessage.rawText });
 
     const parsed = parseChannelCommand(taggedMessage.rawText);
 

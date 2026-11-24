@@ -9,6 +9,7 @@ export const DEFAULT_PROVIDER_BACKOFF_DEADLINE_MS = 30 * 60_000;
 export const DEFAULT_CI_DEADLINE_MS = 60 * 60_000;
 export const DEFAULT_WORKER_TURN_DEADLINE_MS = 30 * 60_000;
 export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_MAX_CONCURRENT_RUNS = 4;
 
 const ALLOWED_CONTROLLER_VERBS = new Set(["continue", "run-tasks"]);
 
@@ -32,6 +33,7 @@ export interface AfProgressLoopOptions {
   readonly ciDeadlineMs?: number;
   readonly workerTurnDeadlineMs?: number;
   readonly maxRetries?: number;
+  readonly maxConcurrentRuns?: number;
   readonly now?: () => number;
 }
 
@@ -158,6 +160,14 @@ export class AfProgressLoop {
     return this.inFlightRuns.size;
   }
 
+  private resolveMaxConcurrentRuns(): number {
+    const raw = this.options.maxConcurrentRuns;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+      return Math.floor(raw);
+    }
+    return DEFAULT_MAX_CONCURRENT_RUNS;
+  }
+
   async waitForInFlight(): Promise<void> {
     await Promise.allSettled(this.inFlightRuns.values());
   }
@@ -223,6 +233,7 @@ export class AfProgressLoop {
     }
 
     const cfg = this.resolveSettings();
+    const maxConcurrentRuns = this.resolveMaxConcurrentRuns();
     const bOff = this.isBOff();
     const retryCapEnabled = !bOff && cfg.maxRetries > 0;
     const nowMs = this.now();
@@ -281,6 +292,10 @@ export class AfProgressLoop {
             skippedRuns.push(compositeKey);
             continue;
           }
+          if (this.inFlightRuns.size >= maxConcurrentRuns) {
+            skippedRuns.push(compositeKey);
+            continue;
+          }
           this.launchAfCall(compositeKey, project.path, argv, { controllerToken });
           startedControllerRuns.push(compositeKey);
           continue;
@@ -322,6 +337,10 @@ export class AfProgressLoop {
             : null;
           const argv = explicitArgv ?? fallbackArgv;
           if (!argv) {
+            skippedRuns.push(compositeKey);
+            continue;
+          }
+          if (this.inFlightRuns.size >= maxConcurrentRuns) {
             skippedRuns.push(compositeKey);
             continue;
           }

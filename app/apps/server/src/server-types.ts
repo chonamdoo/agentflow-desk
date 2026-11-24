@@ -5,6 +5,9 @@ import type { AfBoardAllSnapshot, ProjectionDb } from "./af/projection-db";
 import type { Projector } from "./af/projector";
 import type { AfInvokerLike } from "./af/routes-table";
 import type { AfdeskFlagOverrides } from "./afdesk-flags";
+import type { ChannelGateway } from "./channels/gateway";
+import type { ChannelPairingStore, PairingCodeDeliverySink } from "./channels/pairing-store";
+import type { SignedWebhookIngress } from "./channels/webhook-ingress";
 import type { Database } from "./db/client";
 import type { EventStore } from "./events/store";
 import type { ExecutionBackend } from "./execution/backend";
@@ -61,6 +64,11 @@ export interface StartServerOptions {
   webDir?: string;
   /** Extra allowed origins, e.g. the Vite dev server. */
   allowedOrigins?: string[];
+  channelPairingStore?: ChannelPairingStore;
+  channelGateway?: ChannelGateway;
+  deliverChannelPairingCode?: PairingCodeDeliverySink;
+  webhookIngress?: SignedWebhookIngress;
+  powerStateProvider?: ServicesOptions["powerStateProvider"];
   /** Drizzle migrations folder; auto-detected when omitted. */
   migrationsDir?: string;
   /** Wait for the runner handshake before resolving. Default false. */

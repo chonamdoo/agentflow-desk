@@ -176,6 +176,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     autoRetry: opts.autoRetry,
     gitBroker: opts.gitBroker,
     afdeskFlags: opts.afdeskFlags,
+    powerStateProvider: opts.powerStateProvider,
     afLegacyGuard: afGuard,
     projectionDb: projectionDb ?? undefined,
     afInvoker,
@@ -246,6 +247,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     isInboxReady: af.isInboxReady,
     startedAt,
     network: { network, tailscale, sessionCookie, tokenCookie, token: opts.token },
+    channelPairingStore: opts.channelPairingStore,
+    channelGateway: opts.channelGateway,
+    deliverChannelPairingCode: opts.deliverChannelPairingCode,
+    webhookIngress: opts.webhookIngress,
     log,
     shutdown: ({ stopRunner }) => {
       opts.onShutdownStart?.();

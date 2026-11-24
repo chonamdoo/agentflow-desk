@@ -3,6 +3,10 @@ import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { getRequestMobileSession } from "../network/ingress";
 import { errorResponse, jsonBody, queryOf } from "../routes/validate";
+import {
+  assertNoPlaintextSecrets,
+  type SecretIngressAttachment,
+} from "../security/secret-ingress-guard";
 import { ServiceError } from "../services/errors";
 import {
   BotCommandRequestSchema,
@@ -85,6 +89,35 @@ function parseStrict<S extends z.ZodType>(schema: S, value: unknown): z.output<S
   return parsed.data;
 }
 
+function collectStrings(value: unknown, out: string[]): void {
+  if (typeof value === "string") {
+    if (value.length > 0) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "contentBase64") continue;
+      collectStrings(entry, out);
+    }
+  }
+}
+
+function assertNoStudioPlaintextSecrets(
+  payload: unknown,
+  attachments?: readonly SecretIngressAttachment[],
+): void {
+  const parts: string[] = [];
+  collectStrings(payload, parts);
+  assertNoPlaintextSecrets({
+    ...(parts.length > 0 ? { text: parts.join("\n") } : {}),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
+  });
+}
+
 export function createStudioRoutes(deps: StudioRoutesDeps) {
   const recipes = deps.recipes ?? new BotRecipeCatalog({ store: deps.store });
   const resolveMobileSession =
@@ -152,7 +185,9 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.post("/", jsonBody(CreateStudioRequestSchema), (c) => {
-    const created = deps.store.createStudio(c.req.valid("json"));
+    const body = c.req.valid("json");
+    assertNoStudioPlaintextSecrets(body);
+    const created = deps.store.createStudio(body);
     return c.json({ studio: created }, 201);
   });
 
@@ -180,7 +215,9 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.post("/recipes", jsonBody(CreateBotRecipeRequestSchema), (c) => {
-    const created = recipes.createCustomRecipe(c.req.valid("json"));
+    const body = c.req.valid("json");
+    assertNoStudioPlaintextSecrets(body);
+    const created = recipes.createCustomRecipe(body);
     return c.json({ recipe: created }, 201);
   });
 
@@ -223,6 +260,7 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   app.post("/bot/command", async (c) => {
     const raw = await parseJsonObject(c);
     const input = parseStrict(BotCommandRequestSchema, raw);
+    assertNoStudioPlaintextSecrets(input);
     const session = resolveMobileSession(c);
     const readOnly = session?.scope === "mobile:readonly";
     const verifiedActor = resolveActor(c);
@@ -250,7 +288,9 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.patch("/:studioId", jsonBody(UpdateStudioRequestSchema), (c) => {
-    const updated = deps.store.updateStudio(c.req.param("studioId"), c.req.valid("json"));
+    const body = c.req.valid("json");
+    assertNoStudioPlaintextSecrets(body);
+    const updated = deps.store.updateStudio(c.req.param("studioId"), body);
     return c.json({ studio: updated });
   });
 
@@ -260,15 +300,19 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
   });
 
   app.post("/:studioId/sessions", jsonBody(CreateStudioSessionRequestSchema), (c) => {
-    const session = deps.store.createSession(c.req.param("studioId"), c.req.valid("json"));
+    const body = c.req.valid("json");
+    assertNoStudioPlaintextSecrets(body);
+    const session = deps.store.createSession(c.req.param("studioId"), body);
     return c.json({ session }, 201);
   });
 
   app.patch("/:studioId/sessions/:sessionId", jsonBody(UpdateStudioSessionRequestSchema), (c) => {
+    const body = c.req.valid("json");
+    assertNoStudioPlaintextSecrets(body);
     const session = deps.store.updateSession(
       c.req.param("studioId"),
       c.req.param("sessionId"),
-      c.req.valid("json"),
+      body,
     );
     return c.json({ session });
   });
@@ -292,6 +336,16 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
       );
     }
     const input = parseStrict(RegisterDeliverableRequestSchema, raw);
+    const contentBytes =
+      typeof input.contentBase64 === "string"
+        ? Buffer.from(input.contentBase64, "base64")
+        : undefined;
+    assertNoStudioPlaintextSecrets(
+      input,
+      contentBytes
+        ? [{ name: input.filename, content: contentBytes, mimeType: input.mimeType }]
+        : undefined,
+    );
     const deliverable = deps.store.registerDeliverable(c.req.param("studioId"), input);
     return c.json({ deliverable }, 201);
   });
@@ -343,6 +397,7 @@ export function createStudioRoutes(deps: StudioRoutesDeps) {
       ...raw,
       reviewer: verifiedActor.id.trim(),
     });
+    assertNoStudioPlaintextSecrets(input);
     const deliverable = deps.store.signOffDeliverable(
       c.req.param("studioId"),
       c.req.param("artifactId"),

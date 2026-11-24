@@ -13,8 +13,9 @@ import {
 import { sameRect, type ViewRect } from "./bounds";
 import { contextMenuTemplate } from "./context-menu";
 import { type BrowserKeyAction, routeKey } from "./keys";
+import { isAllowedBrowserEgressUrl } from "./policy";
 import { CdpRelay, type RelayHost, type RelayTarget } from "./relay";
-import { isAllowedBrowserUrl, isExternalOnlyUrl } from "./urls";
+import { isExternalOnlyUrl } from "./urls";
 import { ViewTarget } from "./view-target";
 
 /** What a session's browser needs from the app. */
@@ -164,7 +165,11 @@ export class SessionBrowser implements RelayHost {
     for (const listener of this.added) listener(target);
     this.host.changed();
     if (!opts.popup && opts.url && opts.url !== "about:blank") {
-      contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
+      if (isAllowedBrowserEgressUrl(opts.url)) {
+        contents.loadURL(opts.url).catch((e: unknown) => this.host.log(`browser: ${String(e)}`));
+      } else {
+        this.host.log(`browser: blocked initial navigation to ${opts.url.slice(0, 200)}`);
+      }
     }
     return tab;
   }
@@ -196,7 +201,7 @@ export class SessionBrowser implements RelayHost {
   private guard(tab: NativeTab): void {
     const contents = tab.view.webContents;
     const refuse = (event: { preventDefault(): void }, url: string) => {
-      if (isAllowedBrowserUrl(url)) return;
+      if (isAllowedBrowserEgressUrl(url)) return;
       event.preventDefault();
       if (isExternalOnlyUrl(url)) void shell.openExternal(url);
       else this.host.log(`browser: blocked navigation to ${url.slice(0, 200)}`);
@@ -210,7 +215,7 @@ export class SessionBrowser implements RelayHost {
         void shell.openExternal(url);
         return { action: "deny" };
       }
-      if (!isAllowedBrowserUrl(url)) return { action: "deny" };
+      if (!isAllowedBrowserEgressUrl(url)) return { action: "deny" };
       // Popups become tabs of the same session, keeping `window.opener`.
       return {
         action: "allow",

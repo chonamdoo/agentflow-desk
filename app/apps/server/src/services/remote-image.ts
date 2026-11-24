@@ -1,4 +1,10 @@
 import { isPrivateAddressError, publicFetch } from "../network/public-fetch";
+import {
+  assertDestinationAllowed,
+  assertLexicalDestinationAllowed,
+  SsrfBlockedError,
+  type SsrfPolicyOptions,
+} from "../security/ssrf-policy";
 import { ServiceError } from "./errors";
 
 /**
@@ -19,6 +25,7 @@ export interface RemoteImageOptions {
   fetch?: typeof fetch;
   maxBytes?: number;
   timeoutMs?: number;
+  ssrf?: SsrfPolicyOptions;
 }
 
 export type FetchRemoteImage = (url: string) => Promise<RemoteImage>;
@@ -49,8 +56,24 @@ export async function fetchRemoteImage(
 ): Promise<RemoteImage> {
   const doFetch = opts.fetch ?? publicFetch;
   const signal = AbortSignal.timeout(opts.timeoutMs ?? TIMEOUT_MS);
+  const enforceDns = opts.fetch === undefined || opts.ssrf !== undefined;
   let target = secureTarget(url);
   for (let redirects = 0; ; redirects++) {
+    try {
+      assertLexicalDestinationAllowed(target.href, opts.ssrf);
+      if (enforceDns) {
+        await assertDestinationAllowed(target.href, opts.ssrf);
+      }
+    } catch (error) {
+      if (error instanceof SsrfBlockedError) {
+        throw new ServiceError(
+          403,
+          "address_blocked",
+          `${target.host} is not on the public internet`,
+        );
+      }
+      throw error;
+    }
     let res: Response;
     try {
       res = await doFetch(target, {

@@ -1047,6 +1047,7 @@ export function scanDiffLowValueComments(rootDir, baseRef = "HEAD") {
   const diff = execFileSync("git", ["diff", "--unified=0", baseRef, "--", "."], {
     cwd: rootDir,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
   });
   const addedLinesByFile = new Map();

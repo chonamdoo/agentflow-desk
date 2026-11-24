@@ -7,15 +7,48 @@ import {
   SnapshotValidationError,
 } from "./projection-db";
 
-function isValidJsonWatchLine(line: string): boolean {
+const WATCH_CURSOR_RE = /--cursor\s+(v1:\d+:\d+(?:;[^\s]+)?)/;
+
+function parseJsonWatchLine(line: string): Record<string, unknown> | null {
   const trimmed = line.trim();
-  if (!trimmed.startsWith("{")) return false;
+  if (!trimmed.startsWith("{")) return null;
   try {
     const parsed: unknown = JSON.parse(trimmed);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function extractWatchSeq(record: Record<string, unknown>): number | null {
+  const raw = record.global_seq ?? record.seq;
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) return raw;
+  return null;
+}
+
+function parseResumeCursor(stderr: string): string | null {
+  const match = WATCH_CURSOR_RE.exec(stderr);
+  const token = match?.[1];
+  if (!token || /[\s\0\p{Cc}]/u.test(token)) return null;
+  return token;
+}
+
+function isUnsupportedFlagError(stderr: string, flag: string): boolean {
+  const lower = stderr.toLowerCase();
+  return (
+    lower.includes(flag) &&
+    (lower.includes("unexpected argument") ||
+      lower.includes("unrecognized") ||
+      lower.includes("unknown option") ||
+      lower.includes("found argument"))
+  );
+}
+
+function isInvalidCursorError(stderr: string): boolean {
+  const lower = stderr.toLowerCase();
+  return lower.includes("cursor") && (lower.includes("invalid") || lower.includes("malformed"));
 }
 
 export interface ProjectorCall {
@@ -95,6 +128,9 @@ export interface ProjectorOptions {
   watchTimeoutMs?: number;
   watchBackoffBaseMs?: number;
   watchBackoffMaxMs?: number;
+  watchNoProgressBackoffBaseMs?: number;
+  watchNoProgressBackoffMaxMs?: number;
+  watchMaxFastPages?: number;
   watchHealthyAfterMs?: number;
   onSnapshot?: (snapshot: AfBoardAllSnapshot, meta: ProjectorSnapshotMeta) => void;
   onWatchError?: (notice: WatchErrorNotice) => void;
@@ -107,7 +143,10 @@ const DEFAULT_RECONCILE_INTERVAL_MS = 10_000;
 const DEFAULT_RECONCILE_TIMEOUT_S = 5;
 const DEFAULT_WATCH_TIMEOUT_MS = 3_700_000;
 const DEFAULT_WATCH_BACKOFF_BASE_MS = 2_000;
-const DEFAULT_WATCH_BACKOFF_MAX_MS = 30_000;
+const DEFAULT_WATCH_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS = 2_000;
+const DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS = 60_000;
+const DEFAULT_WATCH_MAX_FAST_PAGES = 32;
 const DEFAULT_WATCH_HEALTHY_AFTER_MS = 5_000;
 
 export class Projector {
@@ -122,6 +161,9 @@ export class Projector {
   private readonly watchTimeoutMs: number;
   private readonly watchBackoffBaseMs: number;
   private readonly watchBackoffMaxMs: number;
+  private readonly watchNoProgressBackoffBaseMs: number;
+  private readonly watchNoProgressBackoffMaxMs: number;
+  private readonly watchMaxFastPages: number;
   private readonly watchHealthyAfterMs: number;
   private readonly onSnapshot:
     | ((snapshot: AfBoardAllSnapshot, meta: ProjectorSnapshotMeta) => void)
@@ -156,6 +198,11 @@ export class Projector {
   private exitOneRestarts = 0;
   private errorRestarts = 0;
   private lastError: WatchErrorNotice | null = null;
+  private watchCursor: string | null = null;
+  private watchSinceSeq: number | null = null;
+  private watchFastPages = 0;
+  private watchCursorFlagSupported = true;
+  private watchSinceSeqFlagSupported = true;
 
   private refreshCount = 0;
   private reconcileCount = 0;
@@ -176,6 +223,14 @@ export class Projector {
     this.watchTimeoutMs = options.watchTimeoutMs ?? DEFAULT_WATCH_TIMEOUT_MS;
     this.watchBackoffBaseMs = options.watchBackoffBaseMs ?? DEFAULT_WATCH_BACKOFF_BASE_MS;
     this.watchBackoffMaxMs = options.watchBackoffMaxMs ?? DEFAULT_WATCH_BACKOFF_MAX_MS;
+    this.watchNoProgressBackoffBaseMs =
+      options.watchNoProgressBackoffBaseMs ?? DEFAULT_WATCH_NO_PROGRESS_BACKOFF_BASE_MS;
+    this.watchNoProgressBackoffMaxMs =
+      options.watchNoProgressBackoffMaxMs ?? DEFAULT_WATCH_NO_PROGRESS_BACKOFF_MAX_MS;
+    this.watchMaxFastPages = Math.max(
+      1,
+      Math.floor(options.watchMaxFastPages ?? DEFAULT_WATCH_MAX_FAST_PAGES),
+    );
     this.watchHealthyAfterMs = options.watchHealthyAfterMs ?? DEFAULT_WATCH_HEALTHY_AFTER_MS;
     this.onSnapshot = options.onSnapshot;
     this.onWatchError = options.onWatchError;
@@ -198,6 +253,11 @@ export class Projector {
     this.lastRefreshAt = null;
     this.watchStatus = "idle";
     this.consecutiveErrors = 0;
+    this.watchCursor = null;
+    this.watchSinceSeq = null;
+    this.watchFastPages = 0;
+    this.watchCursorFlagSupported = true;
+    this.watchSinceSeqFlagSupported = true;
     this.inboxAlert = false;
     this.lastError = null;
 
@@ -601,10 +661,19 @@ export class Projector {
       let processHandle: WatchProcess | null = null;
       let exitResult: ProjectorResult | null = null;
       let thrownError: unknown = null;
+      const prevCursor = this.watchCursor;
+      const prevSinceSeq = this.watchSinceSeq;
+      let maxSeqThisRun: number | null = null;
+      const argv = ["status", "--all", "--watch", "--events"];
+      if (this.watchCursor !== null && this.watchCursorFlagSupported) {
+        argv.push("--cursor", this.watchCursor);
+      } else if (this.watchSinceSeq !== null && this.watchSinceSeqFlagSupported) {
+        argv.push("--since-seq", String(this.watchSinceSeq));
+      }
 
       try {
         processHandle = this.startWatchProcess({
-          argv: ["status", "--all", "--watch", "--events"],
+          argv,
           cwd: this.cwd,
           kind: "read",
           timeoutMs: this.watchTimeoutMs,
@@ -612,8 +681,13 @@ export class Projector {
           onLine: (line) => {
             if (this.stopped || this.lifecycleEpoch !== epoch || line.trim().length === 0) return;
             const watchNotifiedAtMono = this.monoNow();
-            if (isValidJsonWatchLine(line)) {
+            const parsedLine = parseJsonWatchLine(line);
+            if (parsedLine !== null) {
               validJsonLinesReceived += 1;
+              const lineSeq = extractWatchSeq(parsedLine);
+              if (lineSeq !== null && (maxSeqThisRun === null || lineSeq > maxSeqThisRun)) {
+                maxSeqThisRun = lineSeq;
+              }
               if (this.consecutiveErrors > 0 || this.inboxAlert) {
                 this.resetWatchHealth(epoch);
               }
@@ -643,14 +717,51 @@ export class Projector {
       if (this.stopped || this.lifecycleEpoch !== epoch) break;
 
       const elapsedMs = Date.now() - watchStartedAt;
-      const isQualifiedExitOne =
+      const stderrText = exitResult?.stderr ?? "";
+      const resumedCursor =
+        thrownError === null && exitResult !== null ? parseResumeCursor(stderrText) : null;
+      const cursorAdvanced = resumedCursor !== null && resumedCursor !== prevCursor;
+      const seqAdvanced =
+        maxSeqThisRun !== null && (prevSinceSeq === null || maxSeqThisRun > prevSinceSeq);
+      if (cursorAdvanced) {
+        this.watchCursor = resumedCursor;
+      }
+      if (seqAdvanced && maxSeqThisRun !== null) {
+        this.watchSinceSeq = maxSeqThisRun;
+      }
+
+      let useNoProgressBackoff = false;
+      if (thrownError === null && exitResult !== null && exitResult.code === 2) {
+        if (isUnsupportedFlagError(stderrText, "--cursor")) {
+          this.watchCursorFlagSupported = false;
+          this.watchCursor = null;
+          useNoProgressBackoff = true;
+        } else if (isUnsupportedFlagError(stderrText, "--since-seq")) {
+          this.watchSinceSeqFlagSupported = false;
+          this.watchSinceSeq = null;
+          useNoProgressBackoff = true;
+        } else if (isInvalidCursorError(stderrText)) {
+          this.watchCursor = null;
+          useNoProgressBackoff = true;
+        }
+      }
+
+      const isExitOne =
         thrownError === null &&
         exitResult !== null &&
         exitResult.code === 1 &&
-        !exitResult.timedOut &&
-        (validJsonLinesReceived >= 1 || elapsedMs >= this.watchHealthyAfterMs);
+        !exitResult.timedOut;
+      const healthyWindowReached = elapsedMs >= this.watchHealthyAfterMs;
+      const legacyLineProgress =
+        validJsonLinesReceived >= 1 &&
+        prevCursor === null &&
+        resumedCursor === null &&
+        maxSeqThisRun === null;
+      const madeCursorProgress =
+        validJsonLinesReceived >= 1 && (cursorAdvanced || seqAdvanced || legacyLineProgress);
 
-      if (isQualifiedExitOne) {
+      if (isExitOne && healthyWindowReached) {
+        this.watchFastPages = 0;
         this.exitOneRestarts += 1;
         this.resetWatchHealth(epoch);
         void this.refresh(epoch, undefined, {
@@ -658,6 +769,22 @@ export class Projector {
           watchNotifiedAtMono: this.monoNow(),
         });
         continue;
+      }
+
+      if (isExitOne && madeCursorProgress && this.watchFastPages < this.watchMaxFastPages) {
+        this.watchFastPages += 1;
+        this.exitOneRestarts += 1;
+        this.resetWatchHealth(epoch);
+        void this.refresh(epoch, undefined, {
+          source: "watch",
+          watchNotifiedAtMono: this.monoNow(),
+        });
+        continue;
+      }
+
+      if (isExitOne) {
+        useNoProgressBackoff = true;
+        this.watchFastPages = 0;
       }
 
       this.errorRestarts += 1;
@@ -685,7 +812,13 @@ export class Projector {
       }
 
       const exponent = Math.min(this.consecutiveErrors - 1, 10);
-      const delayMs = Math.min(this.watchBackoffBaseMs * 2 ** exponent, this.watchBackoffMaxMs);
+      const baseMs = useNoProgressBackoff
+        ? this.watchNoProgressBackoffBaseMs
+        : this.watchBackoffBaseMs;
+      const maxMs = useNoProgressBackoff
+        ? this.watchNoProgressBackoffMaxMs
+        : this.watchBackoffMaxMs;
+      const delayMs = Math.min(baseMs * 2 ** exponent, maxMs);
       await this.sleepWithCancel(delayMs, epoch);
     }
   }

@@ -23,6 +23,7 @@ import { registerBridge } from "./ipc";
 import { appMenuTemplate } from "./menu";
 import { QUIT_SERVER_WAIT_MS, runningWorkersQuitNotice, stopServersWithLimit } from "./quit-policy";
 import { loadAfterReady, waitForServer } from "./recovery";
+import { RendererLifecycleController, type RendererWindowHandle } from "./renderer-lifecycle";
 import { homeFiles, serverHealthy } from "./server-plan";
 import type { ServerProcess } from "./server-process";
 import {
@@ -64,6 +65,7 @@ export class DesktopApp {
   private readonly log: (message: string) => void;
   private readonly dist = import.meta.dirname;
   private window!: MainWindow;
+  private rendererLifecycle: RendererLifecycleController | undefined;
   private tray!: AppTray;
   private badge!: AppBadge;
   private readonly keepAwake = new KeepAwake();
@@ -145,26 +147,34 @@ export class DesktopApp {
         quit: () => this.quit("tray"),
       },
     );
-    this.window = new MainWindow({
-      preload: join(this.dist, "preload.cjs"),
-      icon: this.asset("icon.png"),
-      stateFile: join(homeFiles(this.args.home).desktop, "window-state.json"),
-      show: !this.args.hidden && !openedAtLogin(),
-      hideOnClose: () => this.status.settings?.desktop.closeToTray ?? true,
-      quit: () => this.quit("window"),
-      onRendererGone: (details, retry) => {
-        this.diagnostics.record({
-          kind: "renderer-exit",
-          reason: details.reason,
-          code: details.exitCode,
-        });
-        if (this.uiLoad === this.conn) return;
+    this.rendererLifecycle = new RendererLifecycleController({
+      createWindow: async (snapshot) => {
+        const created = this.createMainWindow(false);
+        this.window = created;
         this.loaded = false;
-        if (retry) void this.loadUi();
-        else void this.window.showRecovery();
+        if (snapshot?.route) this.pendingPath = snapshot.route;
+        this.bindWindowLifecycleEvents(created);
+        if (this.conn && !this.quitting) {
+          void this.loadUi();
+        }
+        return this.toLifecycleWindowHandle(created);
+      },
+      flushState: async () => {
+        await this.window.flushState();
+      },
+      canRecycle: () =>
+        this.loaded &&
+        !this.connecting &&
+        this.uiLoad === undefined &&
+        this.browser.browsers.views().length === 0,
+      onRecycled: () => {
+        this.loaded = false;
       },
       log: this.log,
     });
+    this.window = this.createMainWindow(!this.args.hidden && !openedAtLogin());
+    this.rendererLifecycle.attachWindow(this.toLifecycleWindowHandle(this.window));
+    this.bindWindowLifecycleEvents(this.window);
     this.badge = new AppBadge(() => this.window.window, this.asset("badge.png"));
     this.browser = new NativeBrowserFeature({ window: () => this.window.window, log: this.log });
     registerBridge({
@@ -333,8 +343,81 @@ export class DesktopApp {
   }
 
   show(): void {
-    if (!this.window || this.window.isDestroyed()) return;
+    if (!this.window || this.window.isDestroyed()) {
+      if (this.rendererLifecycle) {
+        void this.rendererLifecycle.wake("tray_activate").catch((error: unknown) => {
+          this.log(`app: failed to wake recycled window: ${String(error)}`);
+        });
+      }
+      return;
+    }
     this.window.show();
+  }
+
+  private createMainWindow(show: boolean): MainWindow {
+    return new MainWindow({
+      preload: join(this.dist, "preload.cjs"),
+      icon: this.asset("icon.png"),
+      stateFile: join(homeFiles(this.args.home).desktop, "window-state.json"),
+      show,
+      hideOnClose: () => this.status.settings?.desktop.closeToTray ?? true,
+      quit: () => this.quit("window"),
+      onRendererGone: (details, retry) => {
+        this.diagnostics.record({
+          kind: "renderer-exit",
+          reason: details.reason,
+          code: details.exitCode,
+        });
+        if (this.uiLoad === this.conn) return;
+        this.loaded = false;
+        if (retry) void this.loadUi();
+        else void this.window.showRecovery();
+      },
+      log: this.log,
+    });
+  }
+
+  private toLifecycleWindowHandle(mainWindow: MainWindow): RendererWindowHandle {
+    const bw = mainWindow.window;
+    return {
+      isDestroyed: () => mainWindow.isDestroyed(),
+      isVisible: () => !bw.isDestroyed() && bw.isVisible(),
+      isFocused: () => !bw.isDestroyed() && bw.isFocused(),
+      isMinimized: () => !bw.isDestroyed() && bw.isMinimized(),
+      isMaximized: () => !bw.isDestroyed() && bw.isMaximized(),
+      isDevToolsOpened: () => !bw.isDestroyed() && bw.webContents.isDevToolsOpened(),
+      getBounds: () => bw.getBounds(),
+      getNormalBounds: () => bw.getNormalBounds(),
+      getZoomFactor: () => mainWindow.zoomFactor,
+      show: () => mainWindow.show(),
+      focus: () => {
+        if (!bw.isDestroyed()) bw.focus();
+      },
+      restore: () => {
+        if (!bw.isDestroyed()) bw.restore();
+      },
+      destroy: () => {
+        if (!bw.isDestroyed()) bw.destroy();
+      },
+    };
+  }
+
+  private bindWindowLifecycleEvents(mainWindow: MainWindow): void {
+    const lifecycle = this.rendererLifecycle;
+    if (!lifecycle) return;
+    const bw = mainWindow.window;
+    bw.on("hide", () => {
+      if (this.window === mainWindow) lifecycle.onWindowHidden();
+    });
+    bw.on("show", () => {
+      if (this.window === mainWindow) lifecycle.onWindowShown();
+    });
+    bw.on("focus", () => {
+      if (this.window === mainWindow) lifecycle.onWindowFocused();
+    });
+    bw.on("closed", () => {
+      if (this.window === mainWindow) lifecycle.onWindowClosedExternally();
+    });
   }
 
   /** A second launch (or an `agentflow-desk://` link on Windows and Linux) focuses this instance. */
@@ -357,8 +440,14 @@ export class DesktopApp {
   }
 
   private navigate(path: string): void {
+    this.rendererLifecycle?.updateUiState({ route: path });
     if (!this.window || this.window.isDestroyed()) {
       this.pendingPath = path;
+      if (this.rendererLifecycle) {
+        void this.rendererLifecycle.wake("deep_link", { route: path }).catch((error: unknown) => {
+          this.log(`app: failed to wake window for navigation: ${String(error)}`);
+        });
+      }
       return;
     }
     this.show();
@@ -372,6 +461,7 @@ export class DesktopApp {
     event.preventDefault();
     if (this.quitting) return;
     this.quitting = true;
+    this.rendererLifecycle?.onAppQuit();
     this.log(`app: quit initiated by ${this.quitInitiator}`);
     this.diagnostics.record({ kind: "quit", reason: this.quitInitiator });
     this.connectAbort?.abort();
@@ -423,6 +513,7 @@ export class DesktopApp {
         }
         clearTimeout(watchdog);
         hardStop.cancel();
+        this.rendererLifecycle?.dispose();
         this.tray?.destroy();
       } catch (error) {
         // A failed step must not leave the app unable to quit.

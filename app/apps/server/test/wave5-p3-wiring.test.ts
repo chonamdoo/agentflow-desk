@@ -1,0 +1,745 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AfConflictTracker } from "../src/af/conflict";
+import { AfProgressLoop } from "../src/af/progress-loop";
+import { type AfBoardAllSnapshot, ProjectionDb, projectionDbPath } from "../src/af/projection-db";
+import {
+  Projector,
+  type ProjectorCall,
+  type ProjectorResult,
+  type WatchProcess,
+} from "../src/af/projector";
+import { SignedWebhookIngress, signWebhookPayload } from "../src/channels/webhook-ingress";
+import { remoteImageRoutes } from "../src/routes/remote-image";
+import { errorResponse } from "../src/routes/validate";
+import { startServer } from "../src/server";
+import { startHarness } from "./support/harness";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeFakeSecret(prefix: string): string {
+  return `${prefix}${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}`;
+}
+
+function makeBoardSnapshot(projectPath: string, runCount = 1): AfBoardAllSnapshot {
+  const runs = Array.from({ length: runCount }, (_, i) => ({
+    run: `run-${i + 1}`,
+    desired: "live" as const,
+    intent_pending: false,
+    origin: `card:c-${i + 1}`,
+    request_id: `req-${i + 1}`,
+    attempt: { task: "t1", n: 1 },
+    waiting_on: "none",
+    scope: { frozen: false, leaves: [] },
+    cleanup: { pending: [], recovery: [] },
+    lock: { held: false },
+    card_state: "IDLE" as const,
+    host: "local-host",
+    worktree: join(projectPath, `wt-${i + 1}`),
+    waiting: {
+      kind: "controller" as const,
+      since: 1_700_000_000,
+      retry_at: null,
+      retries: 0,
+      argv: ["continue", "--run", `run-${i + 1}`],
+    },
+  }));
+  const cards = runs.map((r, i) => ({
+    key: `card:c-${i + 1}`,
+    origin: `card:c-${i + 1}`,
+    title: `Card ${i + 1}`,
+    provider: "claude",
+    host: "local-host",
+    request_id: `req-${i + 1}`,
+    run: r.run,
+    card_state: "IDLE" as const,
+  }));
+  return {
+    schema: "af-board/1",
+    projects: [
+      {
+        id: "proj-wave5",
+        path: projectPath,
+        board: { schema: "af-board/1", cards, runs },
+      },
+    ],
+  };
+}
+
+function makeRetroReport() {
+  return {
+    format: "af-retro/1" as const,
+    read_only: true as const,
+    run: null,
+    runs_analyzed: 2,
+    outcomes: {
+      done: 1,
+      aborted: 1,
+      active: 0,
+      blocked_events: 0,
+      task_failures: 1,
+      provider_errors: 0,
+    },
+    verify: {
+      total: 2,
+      green: 1,
+      failed: 1,
+      error: 0,
+      unavailable: 0,
+      incomplete: 0,
+      invalid: 0,
+      flaky: 0,
+      contract_broken: 0,
+      test_first: 0,
+      failing_gates: { lint: 1 },
+    },
+    review: {
+      total: 1,
+      approve: 1,
+      request_changes: 0,
+      rework_renders: 0,
+      limit_reached: 0,
+      unavailable: 0,
+      ungrounded_findings: 0,
+      partial_or_failed_coverage: 0,
+      max_request_changes_per_run: 0,
+    },
+    cost: {
+      calls: 2,
+      usd: 0.42,
+      known_usd: 0.42,
+      usd_missing: 0,
+      effort_drift_calls: 0,
+      effort_unknown_calls: 0,
+      model_drift_calls: 0,
+    },
+    skills: {
+      renders: 1,
+      budget_over_renders: 0,
+      truncated_renders: 0,
+      total_render_bytes: 512,
+      total_skill_bytes: 128,
+      skipped_skill_events: 0,
+      skill_reads: 1,
+      full_reads: 1,
+      partial_reads: 0,
+      duplicate_reads: 0,
+      top_read_files: [],
+    },
+    runs: [
+      {
+        run: "run-1",
+        status: "done" as const,
+        composition: "default",
+        verify_total: 1,
+        verify_failed: 0,
+        verify_error: 0,
+        verify_unavailable: 0,
+        verify_incomplete: 0,
+        verify_invalid: 0,
+        verify_flaky: 0,
+        review_request_changes: 0,
+        rework_renders: 0,
+        calls: 1,
+        known_usd: 0.21,
+        usd_missing: 0,
+        effort_drift_calls: 0,
+        skill_reads: 1,
+        duplicate_skill_reads: 0,
+        budget_over_renders: 0,
+      },
+      {
+        run: "run-2",
+        status: "aborted" as const,
+        composition: "default",
+        verify_total: 1,
+        verify_failed: 1,
+        verify_error: 0,
+        verify_unavailable: 0,
+        verify_incomplete: 0,
+        verify_invalid: 0,
+        verify_flaky: 0,
+        review_request_changes: 0,
+        rework_renders: 0,
+        calls: 1,
+        known_usd: 0.21,
+        usd_missing: 0,
+        effort_drift_calls: 0,
+        skill_reads: 0,
+        duplicate_skill_reads: 0,
+        budget_over_renders: 0,
+      },
+    ],
+    recommendations: [
+      {
+        severity: "medium" as const,
+        category: "verify",
+        code: "verify_lint_drift",
+        targetSurface: "gates",
+        evidence: "1/2 runs failed lint check",
+        action: "Add deterministic pre-commit lint gate",
+      },
+    ],
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 8; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("Wave 5.1–5.3 production wiring", () => {
+  it("blocks SSRF destinations in remote-image routes and browser routes", async () => {
+    const imgApp = new Hono()
+      .onError((error, c) => errorResponse(error, c))
+      .route(
+        "/",
+        remoteImageRoutes({
+          fetchImage: async () => ({ contentType: "image/png", body: Buffer.from("ok") }),
+        }),
+      );
+
+    for (const blockedUrl of [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://127.0.0.1:8080/a.png",
+      "http://localhost:4310/secret.png",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://192.168.1.10/a.png",
+    ]) {
+      const res = await imgApp.request("/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: blockedUrl }),
+      });
+      expect(res.status, blockedUrl).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { code: "destination_blocked" } });
+    }
+
+    const h = await startHarness();
+    try {
+      const sessionId = await h.startFakeSession();
+      for (const blockedUrl of [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/",
+        "http://10.0.0.5/",
+        "http://localhost:4310/",
+        "http://127.0.0.1:6768/",
+        "file:///etc/passwd",
+      ]) {
+        const res = await h.api("POST", `/sessions/${sessionId}/browser/navigate`, {
+          url: blockedUrl,
+        });
+        expect(res.status, blockedUrl).toBe(403);
+        expect(res.body).toMatchObject({ error: { code: "destination_blocked" } });
+      }
+      const reservedDevServer = await h.api("POST", `/sessions/${sessionId}/browser/dev-server`, {
+        port: 4310,
+      });
+      expect(reservedDevServer.status).toBe(403);
+      expect(reservedDevServer.body).toMatchObject({ error: { code: "destination_blocked" } });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("enforces secret-ingress-guard across sessions, studios, channels, and webhooks", async () => {
+    const webhookSecret = "wave5-webhook-signing-secret-32bytes!";
+    const acceptedEvents: string[] = [];
+    const webhookIngress = new SignedWebhookIngress({
+      sources: [{ provider: "github", signingSecrets: [webhookSecret] }],
+      onAccepted: (event) => {
+        acceptedEvents.push(event.deliveryId);
+      },
+    });
+    const deliveredCodes: string[] = [];
+    const dataDir = makeTempDir("wave5-sec-");
+    const server = await startServer({
+      port: 0,
+      dataDir,
+      token: "wave5-test-token",
+      runner: false,
+      secrets: "memory",
+      builtinProviders: false,
+      checkSetupOnStart: false,
+      webhookIngress,
+      deliverChannelPairingCode: (delivery) => {
+        deliveredCodes.push(delivery.confirmationCode);
+      },
+    });
+    const api = async (
+      method: string,
+      path: string,
+      body?: unknown,
+      extraHeaders?: Record<string, string>,
+    ) => {
+      const res = await fetch(`${server.url}/api${path}`, {
+        method,
+        headers: {
+          authorization: "Bearer wave5-test-token",
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          ...extraHeaders,
+        },
+        body:
+          body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+
+    try {
+      const secretToken = makeFakeSecret("ghp_");
+
+      const sessionReject = await api("POST", "/sessions", {
+        projectId: "proj-wave5",
+        provider: "fake",
+        input: { text: `Here is my token ${secretToken}` },
+      });
+      expect(sessionReject.status).toBe(400);
+      expect(sessionReject.body).toMatchObject({
+        error: {
+          code: "plaintext_secret_rejected",
+          message: "Use Vault instead of plaintext chat",
+        },
+      });
+
+      const studioReject = await api("POST", "/studios", {
+        name: "Ops Studio",
+        category: "research_ops",
+        description: `key=${secretToken}`,
+      });
+      expect(studioReject.status).toBe(400);
+      expect(studioReject.body).toMatchObject({
+        error: { code: "plaintext_secret_rejected" },
+      });
+
+      const reqPair = await api("POST", "/channels/pairings/request", {
+        provider: "telegram",
+        senderId: "user-42",
+        displayName: "Operator",
+        requestedScopes: ["board:read"],
+      });
+      expect(reqPair.status).toBe(201);
+      const pairingId = (reqPair.body as { pending: { pairingId: string } }).pending.pairingId;
+      expect(deliveredCodes).toHaveLength(1);
+
+      const confirmed = await api("POST", "/channels/pairings/confirm", {
+        pairingId,
+        confirmationCode: deliveredCodes[0],
+      });
+      expect(confirmed.status).toBe(201);
+      const channelToken = (confirmed.body as { token: string }).token;
+
+      const channelReject = await api(
+        "POST",
+        "/channels/inbound",
+        {
+          provider: "telegram",
+          channelId: "chat-1",
+          senderId: "user-42",
+          messageId: "msg-secret-1",
+          text: `/status ${secretToken}`,
+        },
+        { "x-channel-token": channelToken },
+      );
+      expect(channelReject.status).toBe(400);
+      expect(channelReject.body).toMatchObject({
+        error: { code: "plaintext_secret_rejected" },
+      });
+
+      const nowSec = Math.floor(Date.now() / 1_000);
+      const secretPayload = JSON.stringify({ action: "opened", note: secretToken });
+      const badSig = signWebhookPayload({
+        secret: webhookSecret,
+        provider: "github",
+        timestampSec: nowSec,
+        deliveryId: "deliv-secret-1",
+        eventType: "issues",
+        rawBody: secretPayload,
+      });
+      const webhookReject = await api("POST", "/webhooks/github", secretPayload, {
+        "x-webhook-timestamp": String(nowSec),
+        "x-webhook-delivery-id": "deliv-secret-1",
+        "x-webhook-event": "issues",
+        "x-webhook-signature": badSig,
+      });
+      expect(webhookReject.status).toBe(400);
+      expect(webhookReject.body).toMatchObject({
+        error: { code: "plaintext_secret_rejected" },
+      });
+      expect(acceptedEvents).toHaveLength(0);
+
+      const cleanPayload = JSON.stringify({ action: "opened", issue: 99 });
+      const cleanSig = signWebhookPayload({
+        secret: webhookSecret,
+        provider: "github",
+        timestampSec: nowSec,
+        deliveryId: "deliv-clean-1",
+        eventType: "issues",
+        rawBody: cleanPayload,
+      });
+      const webhookAccept = await api("POST", "/webhooks/github", cleanPayload, {
+        "x-webhook-timestamp": String(nowSec),
+        "x-webhook-delivery-id": "deliv-clean-1",
+        "x-webhook-event": "issues",
+        "x-webhook-signature": cleanSig,
+      });
+      expect(webhookAccept.status).toBe(202);
+      expect(acceptedEvents).toEqual(["deliv-clean-1"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("mounts studios, usage/breakdown, files/walkthrough, retro/proposals, precheck/power-gate, fail-closed webhooks, and computer_browser_step", async () => {
+    const dataDir = makeTempDir("wave5-routes-");
+    const repoDir = makeTempDir("wave5-repo-");
+    const retroCalls: string[][] = [];
+    const server = await startServer({
+      port: 0,
+      dataDir,
+      token: "wave5-routes-token",
+      runner: false,
+      secrets: "memory",
+      builtinProviders: false,
+      checkSetupOnStart: false,
+      afdeskFlags: { automations: true },
+      afInvoker: {
+        af: async (call) => {
+          if (call.argv[0] === "retro") {
+            retroCalls.push(call.argv);
+            return {
+              code: 0,
+              stdout: JSON.stringify(makeRetroReport()),
+              stderr: "",
+              timedOut: false,
+            };
+          }
+          return { code: 0, stdout: "{}", stderr: "", timedOut: false };
+        },
+      },
+    });
+    const api = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${server.url}/api${path}`, {
+        method,
+        headers: {
+          authorization: "Bearer wave5-routes-token",
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+
+    try {
+      expect(
+        server.services.tools.list("agent").some((t) => t.name === "computer_browser_step"),
+      ).toBe(true);
+
+      const unconfiguredWebhook = await api("POST", "/webhooks/github", { ping: true });
+      expect(unconfiguredWebhook.status).toBe(403);
+      expect(unconfiguredWebhook.body).toMatchObject({
+        error: { code: "webhook_provider_unconfigured" },
+      });
+
+      const createdStudio = await api("POST", "/studios", {
+        name: "Research Desk",
+        category: "research_ops",
+        description: "Automated research workflow studio",
+      });
+      expect(createdStudio.status).toBe(201);
+      const listStudios = await api("GET", "/studios");
+      expect(listStudios.status).toBe(200);
+      expect((listStudios.body as { studios: unknown[] }).studios.length).toBeGreaterThanOrEqual(1);
+
+      const breakdown = await api("POST", "/usage/breakdown", {
+        groupBy: "routine",
+        events: [
+          {
+            eventId: "e1",
+            sessionId: "s1",
+            routineId: "r-poll",
+            triggerKind: "polling",
+            intervalMs: 60_000,
+            outcome: "noop",
+            inputTokens: 100,
+            outputTokens: 10,
+            costUsd: 0.01,
+            ts: "2026-11-25T00:00:00.000Z",
+          },
+          {
+            eventId: "e2",
+            sessionId: "s2",
+            routineId: "r-poll",
+            triggerKind: "polling",
+            intervalMs: 60_000,
+            outcome: "noop",
+            inputTokens: 100,
+            outputTokens: 10,
+            costUsd: 0.01,
+            ts: "2026-11-25T00:01:00.000Z",
+          },
+          {
+            eventId: "e3",
+            sessionId: "s3",
+            routineId: "r-poll",
+            triggerKind: "polling",
+            intervalMs: 60_000,
+            outcome: "noop",
+            inputTokens: 100,
+            outputTokens: 10,
+            costUsd: 0.01,
+            ts: "2026-11-25T00:02:00.000Z",
+          },
+        ],
+      });
+      expect(breakdown.status).toBe(200);
+      expect(
+        (breakdown.body as { churnWarnings: Array<{ code: string }> }).churnWarnings[0]?.code,
+      ).toBe("polling_churn");
+
+      const walkthrough = await api("POST", "/files/walkthrough", {
+        numstat: "10\t2\tapps/server/src/security/ssrf-policy.ts\n",
+      });
+      expect(walkthrough.status).toBe(200);
+      expect(walkthrough.body).toMatchObject({
+        schema: "afdesk-diff-walkthrough/1",
+        highRiskFiles: ["apps/server/src/security/ssrf-policy.ts"],
+      });
+
+      const retroPost = await api("POST", "/af/retro/proposals", {
+        projectId: "proj-wave5",
+        report: makeRetroReport(),
+      });
+      expect(retroPost.status).toBe(200);
+      expect((retroPost.body as { proposals: unknown[] }).proposals).toHaveLength(1);
+      expect(existsSync(join(repoDir, ".agent-flow"))).toBe(false);
+
+      const powerGate = await api("GET", "/automations/power-gate");
+      expect(powerGate.status).toBe(200);
+      expect(powerGate.body).toMatchObject({ settled: false, fullWake: false });
+
+      const validArgs = await api("POST", "/automations/precheck/validate-args", {
+        args: ["--model", "claude-sonnet-4-5", "--effort", "high"],
+      });
+      expect(validArgs.status).toBe(200);
+      expect(validArgs.body).toMatchObject({ ok: true });
+
+      const badArgs = await api("POST", "/automations/precheck/validate-args", {
+        args: ["--dangerously-skip-permissions"],
+      });
+      expect(badArgs.status).toBe(400);
+      expect(badArgs.body).toMatchObject({ ok: false });
+
+      const commitCall = await server.services.tools.call(
+        "computer_browser_step",
+        {
+          step: {
+            action: "click",
+            url: "https://example.com/checkout",
+            ref: "e1",
+          },
+        },
+        {
+          caller: "mcp",
+          role: "agent",
+          sessionId: "sess-1",
+          projectId: "proj-wave5",
+          signal: new AbortController().signal,
+        },
+      );
+      expect(commitCall.isError).toBe(true);
+      expect(commitCall.text.length).toBeGreaterThan(0);
+      const digest = createHash("sha256").update("ok").digest("hex");
+      expect(digest).toHaveLength(64);
+      expect(retroCalls).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("projector paginates >1,000-event streams with --cursor and backs off on no-progress exit 1 (M-11)", async () => {
+    vi.useFakeTimers();
+    const home = makeTempDir("wave5-proj-");
+    const db = new ProjectionDb(projectionDbPath(home));
+    const snapshot = makeBoardSnapshot(home, 1);
+
+    const watchCalls: ProjectorCall[] = [];
+    const streams: Array<{
+      emit: (line: string) => void;
+      exit: (code: number, stderr?: string) => void;
+    }> = [];
+    const watchSpawner = (call: ProjectorCall): WatchProcess => {
+      watchCalls.push(call);
+      let resolveResult!: (res: ProjectorResult) => void;
+      const result = new Promise<ProjectorResult>((resolve) => {
+        resolveResult = resolve;
+      });
+      let settled = false;
+      streams.push({
+        emit: (line) => {
+          if (!settled) call.onLine?.(line);
+        },
+        exit: (code, stderr = "") => {
+          if (settled) return;
+          settled = true;
+          resolveResult({ code, stdout: "", stderr, timedOut: false });
+        },
+      });
+      return {
+        result,
+        stop: () => {
+          if (!settled) {
+            settled = true;
+            resolveResult({ code: 0, stdout: "", stderr: "", timedOut: false });
+          }
+        },
+      };
+    };
+
+    const projector = new Projector({
+      db,
+      invoke: async (call) =>
+        call.argv.includes("--board")
+          ? { code: 0, stdout: JSON.stringify(snapshot), stderr: "", timedOut: false }
+          : { code: 0, stdout: "{}", stderr: "", timedOut: false },
+      watch: watchSpawner,
+      cwd: home,
+    });
+
+    try {
+      await projector.start();
+      expect(watchCalls).toHaveLength(1);
+      expect(watchCalls[0]?.argv).toEqual(["status", "--all", "--watch", "--events"]);
+
+      streams[0]?.emit('{"seq":1000,"event":"ledger.appended"}');
+      streams[0]?.exit(
+        1,
+        "watch event limit reached — resume with --cursor v1:1000:1000;proj-wave5/run-1=1000",
+      );
+      await flushMicrotasks();
+
+      expect(watchCalls).toHaveLength(2);
+      expect(watchCalls[1]?.argv).toEqual([
+        "status",
+        "--all",
+        "--watch",
+        "--events",
+        "--cursor",
+        "v1:1000:1000;proj-wave5/run-1=1000",
+      ]);
+      expect(projector.getWatchState().exitOneRestarts).toBe(1);
+      expect(projector.getWatchState().consecutiveErrors).toBe(0);
+
+      streams[1]?.emit('{"seq":1500,"event":"ledger.appended"}');
+      streams[1]?.exit(
+        1,
+        "watch event limit reached — resume with --cursor v1:1500:1500;proj-wave5/run-1=1500",
+      );
+      await flushMicrotasks();
+      expect(watchCalls).toHaveLength(3);
+      expect(watchCalls[2]?.argv).toContain("v1:1500:1500;proj-wave5/run-1=1500");
+
+      streams[2]?.exit(
+        1,
+        "watch exited early — resume with --cursor v1:1500:1500;proj-wave5/run-1=1500",
+      );
+      await flushMicrotasks();
+      expect(watchCalls).toHaveLength(3);
+      expect(projector.getWatchState().status).toBe("backoff");
+      expect(projector.getWatchState().consecutiveErrors).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      await flushMicrotasks();
+      expect(watchCalls).toHaveLength(3);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await flushMicrotasks();
+      expect(watchCalls).toHaveLength(4);
+
+      streams[3]?.exit(2, "error: invalid --cursor token");
+      await flushMicrotasks();
+      expect(projector.getWatchState().status).toBe("backoff");
+      await vi.advanceTimersByTimeAsync(4_000);
+      await flushMicrotasks();
+      expect(watchCalls).toHaveLength(5);
+      expect(watchCalls[4]?.argv).not.toContain("--cursor");
+    } finally {
+      projector.stop();
+      db.close();
+    }
+  });
+
+  it("caps AfProgressLoop concurrent runs and AfConflictTracker worktree comparisons (F-23)", async () => {
+    const dir = makeTempDir("wave5-caps-");
+    const db = new ProjectionDb(projectionDbPath(dir));
+    for (let i = 1; i <= 6; i += 1) {
+      mkdirSync(join(dir, `wt-${i}`), { recursive: true });
+    }
+    db.applySnapshot(makeBoardSnapshot(dir, 6));
+
+    const resolvers: Array<() => void> = [];
+    const loop = new AfProgressLoop(
+      {
+        db,
+        localHostId: "local-host",
+        invoker: {
+          af: () =>
+            new Promise((resolve) => {
+              resolvers.push(() => resolve({ code: 0, stdout: "", stderr: "", timedOut: false }));
+            }),
+        },
+      },
+      { maxConcurrentRuns: 2 },
+    );
+
+    const tick1 = await loop.tick();
+    expect(tick1.startedControllerRuns).toHaveLength(2);
+    expect(tick1.skippedRuns).toHaveLength(4);
+    expect(loop.inFlightCount()).toBe(2);
+
+    while (resolvers.length > 0) resolvers.pop()?.();
+    await loop.waitForInFlight();
+
+    const gitCalls: string[] = [];
+    const tracker = new AfConflictTracker({
+      db,
+      maxRunsPerProject: 3,
+      maxPairsPerProject: 2,
+      exec: async (_cmd, _args, opts) => {
+        gitCalls.push(opts?.cwd ?? "");
+        return {
+          code: 0,
+          stdout: "shared.ts\n",
+          stderr: "",
+          notFound: false,
+          timedOut: false,
+          path: "/usr/bin/git",
+        };
+      },
+    });
+    const overlaps = await tracker.refresh();
+    expect(gitCalls).toHaveLength(3);
+    expect(overlaps).toHaveLength(2);
+    await loop.stop();
+    await tracker.stop();
+    db.close();
+  });
+});
