@@ -42,6 +42,8 @@ interface Pending {
   again: boolean;
 }
 
+const MAX_HISTORY_KEYS = 1024;
+
 /**
  * Batches notices into debounced wakes per target (`pm:<projectId>`, `orchestrator`) with a
  * loop guard (§8.2): notices arriving close together become one "updates since your last
@@ -116,7 +118,10 @@ export class WakeScheduler {
 
   /** Count a wake that happened outside the scheduler (a direct message). */
   recordWake(key: string): void {
-    this.history.set(key, [...this.recent(key), this.opts.now()]);
+    const next = [...this.recent(key), this.opts.now()];
+    this.history.delete(key);
+    this.history.set(key, next);
+    if (this.history.size > MAX_HISTORY_KEYS) this.pruneHistory();
   }
 
   /**
@@ -140,13 +145,26 @@ export class WakeScheduler {
   dispose(): void {
     for (const entry of this.pending.values()) this.opts.clearTimer(entry.timer);
     this.pending.clear();
+    this.history.clear();
   }
 
   private recent(key: string): number[] {
+    const stored = this.history.get(key);
+    if (!stored) return [];
     const since = this.opts.now() - this.opts.windowMs;
-    const kept = (this.history.get(key) ?? []).filter((t) => t > since);
-    this.history.set(key, kept);
+    const kept = stored.filter((t) => t > since);
+    if (kept.length > 0) this.history.set(key, kept);
+    else this.history.delete(key);
     return kept;
+  }
+
+  private pruneHistory(): void {
+    const since = this.opts.now() - this.opts.windowMs;
+    for (const [k, times] of this.history) {
+      const kept = times.filter((t) => t > since);
+      if (kept.length === 0) this.history.delete(k);
+      else if (kept.length !== times.length) this.history.set(k, kept);
+    }
   }
 
   private arm(key: string, ms: number): unknown {

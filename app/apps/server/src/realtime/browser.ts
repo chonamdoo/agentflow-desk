@@ -26,6 +26,7 @@ interface AppliedViewport {
 
 /** Skip frames for a socket that has this much unsent data (slow client). */
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_TRACKED_SESSIONS = 512;
 
 interface Viewer {
   id: string;
@@ -140,9 +141,14 @@ export class BrowserBridge {
       return;
     }
     if (stream.kind === "browser.tabs") {
+      const prevEngine = this.engines.get(stream.sessionId);
       const engineChanged =
-        stream.engine !== undefined && this.engines.get(stream.sessionId) !== stream.engine;
-      if (stream.engine) this.engines.set(stream.sessionId, stream.engine);
+        stream.engine !== undefined && prevEngine !== undefined && prevEngine !== stream.engine;
+      if (stream.tabs.length === 0) {
+        this.engines.delete(stream.sessionId);
+      } else if (stream.engine) {
+        this.setSessionState(this.engines, stream.sessionId, stream.engine);
+      }
       if (stream.tabs.length === 0 || engineChanged) this.applied.delete(stream.sessionId);
       // A closed browser, or one moved to the runner's Chromium, has no dialogs open.
       if ((stream.tabs.length === 0 || engineChanged) && this.dialogs.delete(stream.sessionId)) {
@@ -280,7 +286,7 @@ export class BrowserBridge {
           height: Math.min(size.height, 4320),
           deviceScaleFactor: size.deviceScaleFactor,
         });
-        this.applied.set(sessionId, {
+        this.setSessionState(this.applied, sessionId, {
           key,
           width: result.width ?? size.width,
           height: result.height ?? size.height,
@@ -351,12 +357,23 @@ export class BrowserBridge {
   }
 
   private noteEngine(sessionId: string, engine: BrowserEngine | undefined): void {
-    if (engine) this.engines.set(sessionId, engine);
+    if (engine) this.setSessionState(this.engines, sessionId, engine);
   }
 
   private noteDialogs(sessionId: string, dialogs: BrowserDialog[]): void {
-    if (dialogs.length > 0) this.dialogs.set(sessionId, dialogs);
+    if (dialogs.length > 0) this.setSessionState(this.dialogs, sessionId, dialogs);
     else this.dialogs.delete(sessionId);
+  }
+
+  private setSessionState<V>(map: Map<string, V>, sessionId: string, value: V): void {
+    map.delete(sessionId);
+    map.set(sessionId, value);
+    if (map.size <= MAX_TRACKED_SESSIONS) return;
+    for (const key of map.keys()) {
+      if (map.size <= MAX_TRACKED_SESSIONS) break;
+      if (this.viewers.has(key)) continue;
+      map.delete(key);
+    }
   }
 
   private fail(v: Viewer, error: unknown): void {
