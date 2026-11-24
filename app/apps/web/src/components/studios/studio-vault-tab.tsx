@@ -1,0 +1,299 @@
+import { cn } from "cn";
+import { CheckCircle2, FileArchive, RotateCcw, Search, ShieldAlert } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Button } from "../ui/button";
+import {
+  formatBytes,
+  type StudioCategory,
+  type StudioDeliverableItem,
+  type StudioSignOffDecision,
+  type VerificationStatus,
+} from "./studio-session-view";
+
+export interface StudioVaultEntry {
+  deliverable: StudioDeliverableItem;
+  studioName: string;
+  studioCategory: StudioCategory;
+}
+
+export interface StudioVaultTabProps {
+  entries: readonly StudioVaultEntry[];
+  readOnly?: boolean;
+  onSignOff?: (studioId: string, artifactId: string, decision: StudioSignOffDecision) => void;
+}
+
+const VAULT_CATEGORY_FILTERS: ReadonlyArray<{ id: StudioCategory | "all"; label: string }> = [
+  { id: "all", label: "전체" },
+  { id: "shorts", label: "쇼츠" },
+  { id: "longform", label: "롱폼" },
+  { id: "blog_cardnews", label: "카드뉴스·블로그" },
+  { id: "sns_marketing", label: "SNS·마케팅" },
+  { id: "research_ops", label: "리서치·운영" },
+  { id: "development", label: "개발" },
+  { id: "custom", label: "커스텀" },
+];
+
+const VERIFICATION_FILTERS: ReadonlyArray<{ id: VerificationStatus | "all"; label: string }> = [
+  { id: "all", label: "전체 상태" },
+  { id: "verified", label: "검증 완료" },
+  { id: "unverified", label: "미검증" },
+  { id: "recheck_requested", label: "재검수 요청" },
+];
+
+export function StudioVaultTab({ entries, readOnly = false, onSignOff }: StudioVaultTabProps) {
+  const [categoryFilter, setCategoryFilter] = useState<StudioCategory | "all">("all");
+  const [verificationFilter, setVerificationFilter] = useState<VerificationStatus | "all">("all");
+  const [query, setQuery] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(entries[0]?.deliverable.id ?? null);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (categoryFilter !== "all" && entry.studioCategory !== categoryFilter) return false;
+      if (
+        verificationFilter !== "all" &&
+        entry.deliverable.verificationStatus !== verificationFilter
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          entry.deliverable.filename,
+          entry.deliverable.kind,
+          entry.deliverable.unverifiedReason ?? "",
+          entry.studioName,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [entries, categoryFilter, verificationFilter, query]);
+
+  const selectedEntry =
+    filtered.find((entry) => entry.deliverable.id === selectedId) ?? filtered[0] ?? null;
+
+  return (
+    <section data-testid="studio-vault-tab" className="flex flex-col gap-4">
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FileArchive className="size-4 text-muted-foreground" />
+            <h2 className="text-sm font-semibold">창고 — 전체 산출물 & 미디어 보관함</h2>
+            <span className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+              {filtered.length}개
+            </span>
+          </div>
+          <label className="relative flex w-full items-center sm:w-72">
+            <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+            <input
+              type="search"
+              aria-label="창고 검색"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="파일명·스튜디오·사유로 찾기"
+              className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-3 text-xs outline-none focus-visible:border-ring"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {VAULT_CATEGORY_FILTERS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setCategoryFilter(item.id)}
+              className={cn(
+                "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                categoryFilter === item.id
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-background text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {VERIFICATION_FILTERS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setVerificationFilter(item.id)}
+              className={cn(
+                "rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
+                verificationFilter === item.id
+                  ? "border-foreground bg-foreground text-background"
+                  : "border-border bg-muted/40 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+        <div className="flex flex-col gap-2">
+          {filtered.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+              조건에 맞는 산출물이 없습니다.
+            </div>
+          ) : (
+            filtered.map((entry) => {
+              const active = selectedEntry?.deliverable.id === entry.deliverable.id;
+              return (
+                <button
+                  key={entry.deliverable.id}
+                  type="button"
+                  onClick={() => setSelectedId(entry.deliverable.id)}
+                  className={cn(
+                    "flex items-center justify-between gap-3 rounded-xl border bg-card px-3.5 py-3 text-left transition-colors",
+                    active
+                      ? "border-primary ring-2 ring-primary/20"
+                      : "border-border hover:bg-muted/40",
+                  )}
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">{entry.deliverable.filename}</p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {entry.studioName} · {entry.deliverable.kind} ·{" "}
+                      {formatBytes(entry.deliverable.sizeBytes)}
+                    </p>
+                  </div>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium",
+                      entry.deliverable.verified
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : entry.deliverable.verificationStatus === "recheck_requested"
+                          ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                          : "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+                    )}
+                  >
+                    {entry.deliverable.verified
+                      ? "검증 완료"
+                      : entry.deliverable.verificationStatus === "recheck_requested"
+                        ? "재검수 요청"
+                        : "미검증"}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <aside
+          data-testid="vault-metadata-inspector"
+          className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 text-xs"
+        >
+          {selectedEntry ? (
+            <>
+              <div className="flex items-start justify-between gap-2 border-b border-border pb-3">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-muted-foreground">{selectedEntry.studioName}</p>
+                  <h3 className="truncate text-sm font-semibold">
+                    {selectedEntry.deliverable.filename}
+                  </h3>
+                </div>
+                {!selectedEntry.deliverable.verified && (
+                  <ShieldAlert className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                )}
+              </div>
+              <dl className="grid grid-cols-[90px_minmax(0,1fr)] gap-y-2">
+                <dt className="text-muted-foreground">종류</dt>
+                <dd className="font-medium">{selectedEntry.deliverable.kind}</dd>
+                <dt className="text-muted-foreground">MIME</dt>
+                <dd className="font-mono">{selectedEntry.deliverable.mimeType}</dd>
+                <dt className="text-muted-foreground">크기</dt>
+                <dd>{formatBytes(selectedEntry.deliverable.sizeBytes)}</dd>
+                <dt className="text-muted-foreground">SHA-256</dt>
+                <dd className="break-all font-mono text-[11px]">
+                  {selectedEntry.deliverable.sha256}
+                </dd>
+                <dt className="text-muted-foreground">검증 상태</dt>
+                <dd>
+                  {selectedEntry.deliverable.verified
+                    ? "검증 완료"
+                    : selectedEntry.deliverable.verificationStatus === "recheck_requested"
+                      ? "재검수 요청"
+                      : "미검증"}
+                </dd>
+                {selectedEntry.deliverable.unverifiedReason && (
+                  <>
+                    <dt className="text-muted-foreground">확인 사유</dt>
+                    <dd className="text-amber-800 dark:text-amber-300">
+                      {selectedEntry.deliverable.unverifiedReason}
+                    </dd>
+                  </>
+                )}
+              </dl>
+
+              {!selectedEntry.deliverable.verified && onSignOff && (
+                <div className="flex items-center gap-2 border-t border-border pt-3">
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={readOnly}
+                    onClick={() =>
+                      onSignOff(
+                        selectedEntry.deliverable.studioId,
+                        selectedEntry.deliverable.id,
+                        "approved",
+                      )
+                    }
+                  >
+                    <CheckCircle2 className="size-3" />
+                    확인 완료
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={readOnly}
+                    onClick={() =>
+                      onSignOff(
+                        selectedEntry.deliverable.studioId,
+                        selectedEntry.deliverable.id,
+                        "recheck_requested",
+                      )
+                    }
+                  >
+                    <RotateCcw className="size-3" />
+                    재검수 요청
+                  </Button>
+                </div>
+              )}
+
+              {selectedEntry.deliverable.signOffHistory.length > 0 && (
+                <div className="border-t border-border pt-3">
+                  <p className="mb-1.5 font-semibold text-muted-foreground">검수 이력</p>
+                  <ul className="flex flex-col gap-1.5">
+                    {selectedEntry.deliverable.signOffHistory.map((record) => (
+                      <li
+                        key={`${record.signedAt}-${record.reviewer}-${record.decision}`}
+                        className="rounded-md bg-muted/40 px-2.5 py-1.5"
+                      >
+                        <span className="font-medium">{record.reviewer}</span> ·{" "}
+                        <span>{record.decision === "approved" ? "확인 완료" : "재검수 요청"}</span>
+                        {record.note && (
+                          <p className="mt-0.5 text-muted-foreground">{record.note}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="text-muted-foreground">
+              산출물을 선택하면 안전한 메타데이터를 표시합니다.
+            </p>
+          )}
+        </aside>
+      </div>
+    </section>
+  );
+}

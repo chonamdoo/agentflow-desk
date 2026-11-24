@@ -1,0 +1,1288 @@
+import { createHash, randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  type Stats,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
+import {
+  type AttachVisualEvidenceRequest,
+  AttachVisualEvidenceRequestSchema,
+  type CreateStudioRequest,
+  CreateStudioRequestSchema,
+  type CreateStudioSessionRequest,
+  CreateStudioSessionRequestSchema,
+  type DeliverableArtifact,
+  type HumanSignOffRecord,
+  type HumanSignOffRequest,
+  HumanSignOffRequestSchema,
+  isAllowedDeliverableMime,
+  isAllowedVisualEvidenceMime,
+  isSafeFilename,
+  MAX_ARTIFACT_BYTES,
+  MAX_ARTIFACTS_PER_STUDIO,
+  MAX_EVIDENCE_PER_SESSION,
+  MAX_SESSIONS_PER_STUDIO,
+  MAX_SIGN_OFF_HISTORY,
+  MAX_STUDIOS,
+  MAX_VISUAL_EVIDENCE_BYTES,
+  matchesVisualMagicBytes,
+  type RegisterDeliverableRequest,
+  RegisterDeliverableRequestSchema,
+  type StudioCatalog,
+  StudioCatalogSchema,
+  type StudioCategory,
+  type StudioChannel,
+  type StudioDetailResult,
+  StudioIdSchema,
+  type StudioListResult,
+  type StudioSession,
+  type UpdateStudioRequest,
+  UpdateStudioRequestSchema,
+  type UpdateStudioSessionRequest,
+  UpdateStudioSessionRequestSchema,
+  type VaultDeliverableEntry,
+  type VerificationStatus,
+  type VisualEvidenceItem,
+} from "./studio-types";
+
+const STUDIOS_DIR_NAME = "studios";
+const CATALOG_FILENAME = "catalog.json";
+const ARTIFACTS_BUCKET = "artifacts";
+const EVIDENCE_BUCKET = "evidence";
+const MAX_CATALOG_BYTES = 16 * 1024 * 1024;
+const DEFAULT_UNVERIFIED_REASON =
+  "자동 생성 산출물: 수치·라이선스·출처를 사람이 직접 확인해야 합니다.";
+
+interface PinnedDir {
+  readonly fd: number | null;
+  readonly path: string;
+  readonly stat: Stats;
+}
+
+export interface StudioStoreFsHooks {
+  writeAllSync?: (fd: number, payload: Buffer) => void;
+  fsyncSync?: (fd: number) => void;
+  renameSync?: (oldPath: string, newPath: string) => void;
+}
+
+export interface StudioStoreOptions {
+  home: string;
+  now?: () => Date;
+  fsHooks?: StudioStoreFsHooks;
+}
+
+interface StarterTemplateSeed {
+  id: string;
+  name: string;
+  category: StudioCategory;
+  description: string;
+  thumbnailPalette: string;
+  channelCount: number;
+  tags: string[];
+}
+
+const STARTER_STUDIO_TEMPLATES: readonly StarterTemplateSeed[] = [
+  {
+    id: "tpl-shorts-sketch",
+    name: "스케치·유머 쇼츠",
+    category: "shorts",
+    description:
+      "60초 세로형 스케치·상황극·유머 쇼츠 대본, 컷 리스트, 콘택트시트 검수 및 게시 이력 관리 스튜디오.",
+    thumbnailPalette: "from-rose-500/80 via-orange-500/70 to-amber-400/70",
+    channelCount: 3,
+    tags: ["쇼츠", "스케치", "유머", "세로형"],
+  },
+  {
+    id: "tpl-longform-docu",
+    name: "롱폼 다큐/해설",
+    category: "longform",
+    description:
+      "10~30분 롱폼 다큐멘터리·심층 해설 리서치, 팩트체크 기준서, 챕터 스토리보드 제작 워크스페이스.",
+    thumbnailPalette: "from-indigo-600/80 via-sky-500/70 to-cyan-400/70",
+    channelCount: 2,
+    tags: ["롱폼", "다큐", "해설", "팩트체크"],
+  },
+  {
+    id: "tpl-blog-cardnews",
+    name: "네이버 블로그·카드뉴스",
+    category: "blog_cardnews",
+    description:
+      "검색 최적화 네이버 블로그 원고, 8~10장 카드뉴스 시안 검수 및 발행 체크리스트 운영 공간.",
+    thumbnailPalette: "from-emerald-600/80 via-teal-500/70 to-lime-400/70",
+    channelCount: 4,
+    tags: ["네이버블로그", "카드뉴스", "SEO", "콘텐츠"],
+  },
+  {
+    id: "tpl-sns-marketing",
+    name: "인스타·스레드·틱톡 SNS",
+    category: "sns_marketing",
+    description:
+      "인스타그램 릴스·스레드·틱톡 멀티채널 캠페인 카피, 비주얼 에셋 및 게시 일정 통합 관리.",
+    thumbnailPalette: "from-fuchsia-600/80 via-pink-500/70 to-amber-400/70",
+    channelCount: 5,
+    tags: ["인스타", "스레드", "틱톡", "SNS"],
+  },
+  {
+    id: "tpl-research-ops",
+    name: "리서치·기획 운영",
+    category: "research_ops",
+    description:
+      "시장 조사, 경쟁사 분석, 기획안·운영 매뉴얼 작성과 근거 자료 검증을 위한 범용 운영 본부.",
+    thumbnailPalette: "from-slate-700/85 via-blue-600/70 to-teal-500/70",
+    channelCount: 2,
+    tags: ["리서치", "기획", "운영", "문서"],
+  },
+];
+
+function sameInode(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function isSymlinkOpenError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ELOOP" || code === "ENOTDIR";
+}
+
+function assertNotSymlink(targetPath: string, code: string): void {
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function assertDestinationSafe(fullPath: string, code: string): void {
+  try {
+    const existing = lstatSync(fullPath);
+    if (existing.isSymbolicLink()) {
+      throw badRequest("Refusing to write through symbolic link", code);
+    }
+    if (existing.isDirectory()) {
+      throw badRequest("Target path is a directory", code);
+    }
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function openDirHandleNoFollow(targetPath: string, code: string): number {
+  const flags = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  try {
+    return openSync(targetPath, flags);
+  } catch (error) {
+    if (isSymlinkOpenError(error)) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+    throw error;
+  }
+}
+
+function openPinnedRoot(rootPath: string, code: string): PinnedDir {
+  mkdirSync(rootPath, { recursive: true, mode: 0o700 });
+  const realRoot = realpathSync(rootPath);
+  if (process.platform === "win32") {
+    const stat = lstatSync(realRoot);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw badRequest("Invalid studio root directory", code);
+    }
+    return { fd: null, path: realRoot, stat };
+  }
+  const fd = openDirHandleNoFollow(realRoot, code);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isDirectory()) {
+      throw badRequest("Invalid studio root directory", code);
+    }
+    return { fd, path: realRoot, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function assertParentIntact(parent: PinnedDir, code: string): void {
+  const currentParentStat = lstatSync(parent.path);
+  if (currentParentStat.isSymbolicLink() || !sameInode(currentParentStat, parent.stat)) {
+    throw badRequest("Refusing to follow symbolic link", code);
+  }
+}
+
+function openContainedDirectory(
+  parent: PinnedDir,
+  childName: string,
+  createIfMissing: boolean,
+  code: string,
+): PinnedDir {
+  if (
+    !childName ||
+    childName.includes("/") ||
+    childName.includes("\\") ||
+    childName.includes("..") ||
+    childName.includes("\0")
+  ) {
+    throw badRequest("Invalid directory segment", code);
+  }
+  const target = join(parent.path, childName);
+  if (process.platform === "win32") {
+    assertNotSymlink(target, code);
+    if (createIfMissing) {
+      try {
+        mkdirSync(target, { mode: 0o700, recursive: false });
+      } catch (mkdirErr) {
+        if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+      }
+    }
+    assertNotSymlink(target, code);
+    const resolved = realpathSync(target);
+    if (resolved !== target) {
+      throw badRequest("Directory escaped containment boundary", code);
+    }
+    const stat = lstatSync(resolved);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw badRequest("Invalid studio directory", code);
+    }
+    return { fd: null, path: resolved, stat };
+  }
+  assertParentIntact(parent, code);
+  let fd: number;
+  try {
+    fd = openDirHandleNoFollow(target, code);
+  } catch (error) {
+    if (!createIfMissing || (error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+    assertParentIntact(parent, code);
+    try {
+      mkdirSync(target, { mode: 0o700 });
+    } catch (mkdirErr) {
+      if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+    }
+    assertParentIntact(parent, code);
+    fd = openDirHandleNoFollow(target, code);
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isDirectory()) {
+      throw badRequest("Invalid studio directory", code);
+    }
+    assertParentIntact(parent, code);
+    const linkStat = lstatSync(target);
+    if (
+      linkStat.isSymbolicLink() ||
+      !sameInode(linkStat, stat) ||
+      realpathSync(target) !== target
+    ) {
+      throw badRequest("Refusing to follow symbolic link", code);
+    }
+    try {
+      fchmodSync(fd, 0o700);
+    } catch {}
+    return { fd, path: target, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function closePinnedDir(dir: PinnedDir | null): void {
+  if (dir?.fd !== null && dir?.fd !== undefined) {
+    closeSync(dir.fd);
+  }
+}
+
+function isChainIntact(chain: readonly PinnedDir[]): boolean {
+  if (chain.length === 0) return false;
+  const leaf = chain.at(-1);
+  if (!leaf) return false;
+  if (process.platform === "win32") {
+    try {
+      return realpathSync(leaf.path) === leaf.path;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    for (const dir of chain) {
+      const st = lstatSync(dir.path);
+      if (st.isSymbolicLink() || !sameInode(st, dir.stat)) {
+        return false;
+      }
+    }
+    return realpathSync(leaf.path) === leaf.path;
+  } catch {
+    return false;
+  }
+}
+
+function assertChainIntact(chain: readonly PinnedDir[], code: string): void {
+  if (!isChainIntact(chain)) {
+    throw badRequest("Refusing to access path outside studio containment", code);
+  }
+}
+
+function defaultWriteAllSync(fd: number, payload: Buffer): void {
+  let offset = 0;
+  while (offset < payload.length) {
+    const written = writeSync(fd, payload, offset, payload.length - offset);
+    if (written <= 0) {
+      throw new Error("Short write to studio file descriptor");
+    }
+    offset += written;
+  }
+}
+
+function safeBase64Decode(raw: string, maxBytes: number): Buffer {
+  const estimatedBytes = Math.ceil((raw.length * 3) / 4);
+  if (estimatedBytes > maxBytes + 4) {
+    throw new ServiceError(
+      413,
+      "payload_too_large",
+      `Payload exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+  const buf = Buffer.from(raw, "base64");
+  if (buf.length > maxBytes) {
+    throw new ServiceError(
+      413,
+      "payload_too_large",
+      `Payload exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+  return buf;
+}
+
+function sha256Hex(payload: Uint8Array): string {
+  return createHash("sha256").update(payload).digest("hex");
+}
+
+function makeScopedId(prefix: string): string {
+  return `${prefix}-${randomBytes(6).toString("hex")}`;
+}
+
+function safeStorageKeyFor(id: string, filename: string): string {
+  const dotIdx = filename.lastIndexOf(".");
+  const rawExt = dotIdx > 0 ? filename.slice(dotIdx + 1).toLowerCase() : "";
+  const safeExt = /^[a-z0-9]{1,8}$/.test(rawExt) ? `.${rawExt}` : ".bin";
+  return `${id}${safeExt}`;
+}
+
+function defaultPaletteForCategory(category: StudioCategory): string {
+  switch (category) {
+    case "shorts":
+      return "from-rose-500/80 via-orange-500/70 to-amber-400/70";
+    case "longform":
+      return "from-indigo-600/80 via-sky-500/70 to-cyan-400/70";
+    case "blog_cardnews":
+      return "from-emerald-600/80 via-teal-500/70 to-lime-400/70";
+    case "sns_marketing":
+      return "from-fuchsia-600/80 via-pink-500/70 to-amber-400/70";
+    case "research_ops":
+      return "from-slate-700/85 via-blue-600/70 to-teal-500/70";
+    case "development":
+      return "from-violet-600/80 via-blue-500/70 to-cyan-400/70";
+    case "custom":
+      return "from-zinc-700/80 via-stone-600/70 to-amber-500/60";
+  }
+}
+
+function cloneCatalog(catalog: StudioCatalog): StudioCatalog {
+  return structuredClone(catalog);
+}
+
+export class StudioStore {
+  private readonly home: string;
+  private readonly now: () => Date;
+  private readonly writeAllFn: (fd: number, payload: Buffer) => void;
+  private readonly fsyncFn: (fd: number) => void;
+  private readonly renameFn: (oldPath: string, newPath: string) => void;
+  private catalog: StudioCatalog;
+
+  constructor(options: StudioStoreOptions) {
+    this.home = options.home;
+    this.now = options.now ?? (() => new Date());
+    this.writeAllFn = options.fsHooks?.writeAllSync ?? defaultWriteAllSync;
+    this.fsyncFn = options.fsHooks?.fsyncSync ?? fsyncSync;
+    this.renameFn = options.fsHooks?.renameSync ?? renameSync;
+    this.catalog = this.loadOrSeedCatalog();
+  }
+
+  studiosRootDir(): string {
+    return join(this.home, STUDIOS_DIR_NAME);
+  }
+
+  private openStudioChain(segments: readonly string[], createIfMissing: boolean): PinnedDir[] {
+    const chain: PinnedDir[] = [];
+    try {
+      const homeDir = openPinnedRoot(this.home, "invalid_studio_path");
+      chain.push(homeDir);
+      const studiosDir = openContainedDirectory(
+        homeDir,
+        STUDIOS_DIR_NAME,
+        createIfMissing,
+        "invalid_studio_path",
+      );
+      chain.push(studiosDir);
+      let current = studiosDir;
+      for (const segment of segments) {
+        current = openContainedDirectory(current, segment, createIfMissing, "invalid_studio_path");
+        chain.push(current);
+      }
+      return chain;
+    } catch (error) {
+      for (let i = chain.length - 1; i >= 0; i -= 1) {
+        closePinnedDir(chain[i] ?? null);
+      }
+      throw error;
+    }
+  }
+
+  private closeChain(chain: readonly PinnedDir[]): void {
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      closePinnedDir(chain[i] ?? null);
+    }
+  }
+
+  private writeContainedFileAtomic(
+    segments: readonly string[],
+    fileName: string,
+    payload: Buffer,
+  ): string {
+    if (
+      !fileName ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName.includes("..") ||
+      fileName.includes("\0") ||
+      fileName.startsWith(".")
+    ) {
+      throw badRequest("Invalid studio file name", "invalid_studio_path");
+    }
+    const chain = this.openStudioChain(segments, true);
+    const studiosDir = chain[1];
+    const targetDir = chain.at(-1);
+    if (!studiosDir || !targetDir) {
+      this.closeChain(chain);
+      throw badRequest("Invalid studio containment chain", "invalid_studio_path");
+    }
+    let tempPath: string | null = null;
+    let tempStat: Stats | null = null;
+    try {
+      const fullPath = resolve(targetDir.path, fileName);
+      if (
+        !fullPath.startsWith(`${targetDir.path}${sep}`) ||
+        !fullPath.startsWith(`${studiosDir.path}${sep}`)
+      ) {
+        throw badRequest("Path escaped studio containment", "invalid_studio_path");
+      }
+      assertChainIntact(chain, "invalid_studio_path");
+      assertDestinationSafe(fullPath, "invalid_studio_path");
+
+      const tempName = `.studio-${randomBytes(12).toString("hex")}.tmp`;
+      const candidateTempPath = join(targetDir.path, tempName);
+      const flags =
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+      let fd: number;
+      try {
+        fd = openSync(candidateTempPath, flags, 0o600);
+      } catch (error) {
+        if (isSymlinkOpenError(error)) {
+          throw badRequest("Refusing to write through symbolic link", "invalid_studio_path");
+        }
+        throw error;
+      }
+      tempPath = candidateTempPath;
+      try {
+        tempStat = fstatSync(fd);
+        if (!tempStat.isFile() || tempStat.nlink !== 1) {
+          throw badRequest("Refusing to write to non-regular file", "invalid_studio_path");
+        }
+        assertChainIntact(chain, "invalid_studio_path");
+        if (process.platform !== "win32") {
+          fchmodSync(fd, 0o600);
+        }
+        this.writeAllFn(fd, payload);
+        this.fsyncFn(fd);
+      } finally {
+        closeSync(fd);
+      }
+
+      if (process.platform === "win32") {
+        try {
+          chmodSync(candidateTempPath, 0o600);
+        } catch {}
+      }
+
+      assertChainIntact(chain, "invalid_studio_path");
+      if (process.platform !== "win32") {
+        const currentTempStat = lstatSync(candidateTempPath);
+        if (
+          currentTempStat.isSymbolicLink() ||
+          tempStat === null ||
+          !sameInode(currentTempStat, tempStat)
+        ) {
+          throw badRequest("Refusing to rename tampered temp file", "invalid_studio_path");
+        }
+      }
+      assertDestinationSafe(fullPath, "invalid_studio_path");
+      assertChainIntact(chain, "invalid_studio_path");
+      this.renameFn(candidateTempPath, fullPath);
+      tempPath = null;
+      if (process.platform !== "win32" && targetDir.fd !== null) {
+        try {
+          this.fsyncFn(targetDir.fd);
+        } catch {}
+      }
+      return fullPath;
+    } finally {
+      if (tempPath !== null && isChainIntact(chain)) {
+        try {
+          if (process.platform === "win32" || tempStat === null) {
+            unlinkSync(tempPath);
+          } else {
+            const st = lstatSync(tempPath);
+            if (!st.isSymbolicLink() && sameInode(st, tempStat)) {
+              unlinkSync(tempPath);
+            }
+          }
+        } catch {}
+      }
+      this.closeChain(chain);
+    }
+  }
+
+  readContainedFile(segments: readonly string[], fileName: string, maxBytes: number): Buffer {
+    if (
+      !fileName ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName.includes("..") ||
+      fileName.includes("\0") ||
+      fileName.startsWith(".")
+    ) {
+      throw badRequest("Invalid studio file name", "invalid_studio_path");
+    }
+    const chain = this.openStudioChain(segments, false);
+    const studiosDir = chain[1];
+    const targetDir = chain.at(-1);
+    if (!studiosDir || !targetDir) {
+      this.closeChain(chain);
+      throw badRequest("Invalid studio containment chain", "invalid_studio_path");
+    }
+    try {
+      const fullPath = resolve(targetDir.path, fileName);
+      if (
+        !fullPath.startsWith(`${targetDir.path}${sep}`) ||
+        !fullPath.startsWith(`${studiosDir.path}${sep}`)
+      ) {
+        throw badRequest("Path escaped studio containment", "invalid_studio_path");
+      }
+      assertChainIntact(chain, "invalid_studio_path");
+      const linkStat = lstatSync(fullPath);
+      if (linkStat.isSymbolicLink() || !linkStat.isFile()) {
+        throw badRequest("Refusing to read symbolic link or non-file", "invalid_studio_path");
+      }
+      const realTarget = realpathSync(fullPath);
+      if (realTarget !== fullPath || !realTarget.startsWith(`${studiosDir.path}${sep}`)) {
+        throw badRequest("Resolved file escaped studio containment", "invalid_studio_path");
+      }
+      const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+      let fd: number;
+      try {
+        fd = openSync(fullPath, flags);
+      } catch (error) {
+        if (isSymlinkOpenError(error)) {
+          throw badRequest("Refusing to follow symbolic link", "invalid_studio_path");
+        }
+        throw error;
+      }
+      try {
+        const fdStat = fstatSync(fd);
+        if (!fdStat.isFile() || !sameInode(fdStat, linkStat)) {
+          throw badRequest("File changed during safe read", "invalid_studio_path");
+        }
+        if (fdStat.size > maxBytes) {
+          throw new ServiceError(
+            413,
+            "payload_too_large",
+            `File exceeds maximum readable size of ${maxBytes} bytes`,
+          );
+        }
+        const bytes = readFileSync(fd);
+        if (bytes.length > maxBytes) {
+          throw new ServiceError(
+            413,
+            "payload_too_large",
+            `File exceeds maximum readable size of ${maxBytes} bytes`,
+          );
+        }
+        return bytes;
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw notFound("Studio file not found", "studio_file_not_found");
+      }
+      throw error;
+    } finally {
+      this.closeChain(chain);
+    }
+  }
+
+  private buildStarterCatalog(): StudioCatalog {
+    const iso = this.now().toISOString();
+    return {
+      schema: 1,
+      studios: STARTER_STUDIO_TEMPLATES.map((tpl) => ({
+        id: tpl.id,
+        name: tpl.name,
+        category: tpl.category,
+        description: tpl.description,
+        isTemplate: true,
+        templateKey: tpl.id,
+        thumbnailDataUrl: null,
+        thumbnailPalette: tpl.thumbnailPalette,
+        channelCount: tpl.channelCount,
+        activeCount: 0,
+        tags: [...tpl.tags],
+        lastActiveAt: iso,
+        createdAt: iso,
+        updatedAt: iso,
+      })),
+      sessions: [],
+      deliverables: [],
+      evidence: [],
+    };
+  }
+
+  private loadOrSeedCatalog(): StudioCatalog {
+    const studiosDirPath = this.studiosRootDir();
+    assertNotSymlink(studiosDirPath, "invalid_studio_path");
+    const catalogPath = join(studiosDirPath, CATALOG_FILENAME);
+    if (!existsSync(catalogPath)) {
+      const seeded = this.buildStarterCatalog();
+      this.persistCatalog(seeded);
+      return seeded;
+    }
+    const rawBytes = this.readContainedFile([], CATALOG_FILENAME, MAX_CATALOG_BYTES);
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawBytes.toString("utf8"));
+    } catch {
+      throw badRequest("Studio catalog is not valid JSON", "corrupt_studio_catalog");
+    }
+    const parsed = StudioCatalogSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      throw badRequest("Studio catalog failed schema validation", "corrupt_studio_catalog");
+    }
+    return parsed.data;
+  }
+
+  private persistCatalog(nextCatalog: StudioCatalog): void {
+    const validated = StudioCatalogSchema.parse(nextCatalog);
+    const payload = Buffer.from(`${JSON.stringify(validated, null, 2)}\n`, "utf8");
+    this.writeContainedFileAtomic([], CATALOG_FILENAME, payload);
+  }
+
+  private commitCatalog(nextCatalog: StudioCatalog): void {
+    this.persistCatalog(nextCatalog);
+    this.catalog = nextCatalog;
+  }
+
+  private recomputeActiveCount(catalog: StudioCatalog, studioId: string, nowIso: string): void {
+    const studio = catalog.studios.find((item) => item.id === studioId);
+    if (!studio) return;
+    const activeSessions = catalog.sessions.filter(
+      (session) =>
+        session.studioId === studioId &&
+        (session.status === "running" || session.status === "needs_review"),
+    );
+    const computedActive = activeSessions.reduce(
+      (sum, session) => sum + Math.max(1, session.activeCount),
+      0,
+    );
+    studio.activeCount = Math.min(1000, computedActive);
+    studio.lastActiveAt = nowIso;
+    studio.updatedAt = nowIso;
+  }
+
+  listStudios(filter?: {
+    category?: StudioCategory;
+    q?: string;
+    activeOnly?: boolean;
+  }): StudioListResult {
+    const countsByCategory: Record<StudioCategory, number> = {
+      shorts: 0,
+      longform: 0,
+      blog_cardnews: 0,
+      sns_marketing: 0,
+      research_ops: 0,
+      development: 0,
+      custom: 0,
+    };
+    let activeTotalCount = 0;
+    for (const studio of this.catalog.studios) {
+      countsByCategory[studio.category] += 1;
+      if (studio.activeCount > 0) activeTotalCount += 1;
+    }
+
+    const query = filter?.q?.trim().toLowerCase() ?? "";
+    const filtered = this.catalog.studios.filter((studio) => {
+      if (filter?.category && studio.category !== filter.category) return false;
+      if (filter?.activeOnly && studio.activeCount <= 0) return false;
+      if (query) {
+        const haystack = [studio.name, studio.description, studio.category, ...studio.tags]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      return true;
+    });
+
+    const sorted = [...filtered].sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+    return {
+      studios: structuredClone(sorted),
+      totalCount: this.catalog.studios.length,
+      activeTotalCount,
+      countsByCategory,
+    };
+  }
+
+  getStudio(studioId: string): StudioDetailResult {
+    const validId = StudioIdSchema.safeParse(studioId);
+    if (!validId.success) {
+      throw badRequest("Invalid studio identifier", "invalid_studio_id");
+    }
+    const studio = this.catalog.studios.find((item) => item.id === validId.data);
+    if (!studio) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    const sessions = this.catalog.sessions
+      .filter((s) => s.studioId === studio.id)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const deliverables = this.catalog.deliverables
+      .filter((d) => d.studioId === studio.id)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const evidence = this.catalog.evidence
+      .filter((e) => e.studioId === studio.id)
+      .sort((a, b) => (a.gridPosition ?? 0) - (b.gridPosition ?? 0));
+    return {
+      studio: structuredClone(studio),
+      sessions: structuredClone(sessions),
+      deliverables: structuredClone(deliverables),
+      evidence: structuredClone(evidence),
+    };
+  }
+
+  createStudio(rawInput: CreateStudioRequest): StudioChannel {
+    const input = CreateStudioRequestSchema.parse(rawInput);
+    if (this.catalog.studios.length >= MAX_STUDIOS) {
+      throw conflict(`Studio limit reached (${MAX_STUDIOS})`, "studio_limit_exceeded");
+    }
+    const id = input.id ?? makeScopedId("studio");
+    if (this.catalog.studios.some((s) => s.id === id)) {
+      throw conflict(`Studio already exists: ${id}`, "studio_already_exists");
+    }
+    const iso = this.now().toISOString();
+    const nextStudio: StudioChannel = {
+      id,
+      name: input.name,
+      category: input.category,
+      description: input.description,
+      isTemplate: false,
+      thumbnailDataUrl: input.thumbnailDataUrl ?? null,
+      thumbnailPalette: input.thumbnailPalette ?? defaultPaletteForCategory(input.category),
+      channelCount: input.channelCount,
+      activeCount: 0,
+      tags: [...input.tags],
+      lastActiveAt: iso,
+      createdAt: iso,
+      updatedAt: iso,
+    };
+    const nextCatalog = cloneCatalog(this.catalog);
+    nextCatalog.studios.push(nextStudio);
+    this.commitCatalog(nextCatalog);
+    return structuredClone(nextStudio);
+  }
+
+  updateStudio(studioId: string, rawInput: UpdateStudioRequest): StudioChannel {
+    const validId = StudioIdSchema.safeParse(studioId);
+    if (!validId.success) {
+      throw badRequest("Invalid studio identifier", "invalid_studio_id");
+    }
+    const input = UpdateStudioRequestSchema.parse(rawInput);
+    const nextCatalog = cloneCatalog(this.catalog);
+    const target = nextCatalog.studios.find((s) => s.id === validId.data);
+    if (!target) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    const iso = this.now().toISOString();
+    if (input.name !== undefined) target.name = input.name;
+    if (input.category !== undefined) target.category = input.category;
+    if (input.description !== undefined) target.description = input.description;
+    if (input.channelCount !== undefined) target.channelCount = input.channelCount;
+    if (input.activeCount !== undefined) target.activeCount = input.activeCount;
+    if (input.thumbnailDataUrl !== undefined) target.thumbnailDataUrl = input.thumbnailDataUrl;
+    if (input.thumbnailPalette !== undefined) target.thumbnailPalette = input.thumbnailPalette;
+    if (input.tags !== undefined) target.tags = [...input.tags];
+    target.updatedAt = iso;
+    target.lastActiveAt = iso;
+    this.commitCatalog(nextCatalog);
+    return structuredClone(target);
+  }
+
+  listSessions(studioId: string): StudioSession[] {
+    return this.getStudio(studioId).sessions;
+  }
+
+  createSession(studioId: string, rawInput: CreateStudioSessionRequest): StudioSession {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    if (!validStudioId.success) {
+      throw badRequest("Invalid studio identifier", "invalid_studio_id");
+    }
+    const input = CreateStudioSessionRequestSchema.parse(rawInput);
+    const existingCount = this.catalog.sessions.filter(
+      (s) => s.studioId === validStudioId.data,
+    ).length;
+    if (existingCount >= MAX_SESSIONS_PER_STUDIO) {
+      throw conflict(
+        `Session limit reached for studio (${MAX_SESSIONS_PER_STUDIO})`,
+        "studio_session_limit_exceeded",
+      );
+    }
+    const nextCatalog = cloneCatalog(this.catalog);
+    if (!nextCatalog.studios.some((s) => s.id === validStudioId.data)) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    const sessionId = input.id ?? makeScopedId("sess");
+    if (nextCatalog.sessions.some((s) => s.id === sessionId)) {
+      throw conflict(`Studio session already exists: ${sessionId}`, "session_already_exists");
+    }
+    const iso = this.now().toISOString();
+    const nextSession: StudioSession = {
+      id: sessionId,
+      studioId: validStudioId.data,
+      title: input.title,
+      status: input.status,
+      model: input.model,
+      provider: input.provider,
+      effort: input.effort,
+      contextUsedPct: input.contextUsedPct,
+      activeCount: input.activeCount,
+      ...(input.deskSessionId ? { deskSessionId: input.deskSessionId } : {}),
+      ...(input.afRunId ? { afRunId: input.afRunId } : {}),
+      createdAt: iso,
+      updatedAt: iso,
+    };
+    nextCatalog.sessions.push(nextSession);
+    this.recomputeActiveCount(nextCatalog, validStudioId.data, iso);
+    this.commitCatalog(nextCatalog);
+    return structuredClone(nextSession);
+  }
+
+  updateSession(
+    studioId: string,
+    sessionId: string,
+    rawInput: UpdateStudioSessionRequest,
+  ): StudioSession {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    const validSessionId = StudioIdSchema.safeParse(sessionId);
+    if (!validStudioId.success || !validSessionId.success) {
+      throw badRequest("Invalid studio or session identifier", "invalid_studio_id");
+    }
+    const input = UpdateStudioSessionRequestSchema.parse(rawInput);
+    const nextCatalog = cloneCatalog(this.catalog);
+    const session = nextCatalog.sessions.find(
+      (s) => s.studioId === validStudioId.data && s.id === validSessionId.data,
+    );
+    if (!session) {
+      throw notFound(`Session not found: ${sessionId}`, "studio_session_not_found");
+    }
+    const iso = this.now().toISOString();
+    if (input.title !== undefined) session.title = input.title;
+    if (input.status !== undefined) session.status = input.status;
+    if (input.model !== undefined) session.model = input.model;
+    if (input.provider !== undefined) session.provider = input.provider;
+    if (input.effort !== undefined) session.effort = input.effort;
+    if (input.contextUsedPct !== undefined) session.contextUsedPct = input.contextUsedPct;
+    if (input.activeCount !== undefined) session.activeCount = input.activeCount;
+    session.updatedAt = iso;
+    this.recomputeActiveCount(nextCatalog, validStudioId.data, iso);
+    this.commitCatalog(nextCatalog);
+    return structuredClone(session);
+  }
+
+  registerDeliverable(studioId: string, rawInput: RegisterDeliverableRequest): DeliverableArtifact {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    if (!validStudioId.success) {
+      throw badRequest("Invalid studio identifier", "invalid_studio_id");
+    }
+    if (
+      typeof (rawInput as { mimeType?: unknown }).mimeType === "string" &&
+      !isAllowedDeliverableMime((rawInput as { mimeType: string }).mimeType)
+    ) {
+      throw new ServiceError(
+        415,
+        "unsupported_media_type",
+        `Disallowed deliverable MIME type: ${(rawInput as { mimeType: string }).mimeType}`,
+      );
+    }
+    if (
+      typeof (rawInput as { filename?: unknown }).filename === "string" &&
+      !isSafeFilename((rawInput as { filename: string }).filename)
+    ) {
+      throw badRequest("Unsafe deliverable filename", "invalid_filename");
+    }
+    const input = RegisterDeliverableRequestSchema.parse(rawInput);
+    const existingCount = this.catalog.deliverables.filter(
+      (d) => d.studioId === validStudioId.data,
+    ).length;
+    if (existingCount >= MAX_ARTIFACTS_PER_STUDIO) {
+      throw conflict(
+        `Deliverable limit reached for studio (${MAX_ARTIFACTS_PER_STUDIO})`,
+        "studio_deliverable_limit_exceeded",
+      );
+    }
+    const nextCatalog = cloneCatalog(this.catalog);
+    const studio = nextCatalog.studios.find((s) => s.id === validStudioId.data);
+    if (!studio) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    if (
+      input.sessionId &&
+      !nextCatalog.sessions.some(
+        (s) => s.studioId === validStudioId.data && s.id === input.sessionId,
+      )
+    ) {
+      throw notFound(`Session not found: ${input.sessionId}`, "studio_session_not_found");
+    }
+    const bytes = safeBase64Decode(input.contentBase64, MAX_ARTIFACT_BYTES);
+    if (
+      isAllowedVisualEvidenceMime(input.mimeType) &&
+      !matchesVisualMagicBytes(input.mimeType, bytes)
+    ) {
+      throw new ServiceError(
+        415,
+        "unsupported_media_type",
+        `File bytes do not match declared MIME type ${input.mimeType}`,
+      );
+    }
+    const artifactId = input.id ?? makeScopedId("art");
+    if (nextCatalog.deliverables.some((d) => d.id === artifactId)) {
+      throw conflict(`Deliverable already exists: ${artifactId}`, "deliverable_already_exists");
+    }
+    const storageKey = safeStorageKeyFor(artifactId, input.filename);
+    const writtenPath = this.writeContainedFileAtomic(
+      [validStudioId.data, ARTIFACTS_BUCKET],
+      storageKey,
+      bytes,
+    );
+
+    const iso = this.now().toISOString();
+    const unverifiedReason = input.unverifiedReason ?? DEFAULT_UNVERIFIED_REASON;
+    const deliverable: DeliverableArtifact = {
+      id: artifactId,
+      studioId: validStudioId.data,
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      filename: input.filename,
+      kind: input.kind,
+      mimeType: input.mimeType,
+      sizeBytes: bytes.length,
+      sha256: sha256Hex(bytes),
+      verificationStatus: "unverified",
+      verified: false,
+      unverifiedReason,
+      signOffHistory: [],
+      storageKey,
+      createdAt: iso,
+      updatedAt: iso,
+    };
+    nextCatalog.deliverables.push(deliverable);
+    studio.lastActiveAt = iso;
+    studio.updatedAt = iso;
+    try {
+      this.commitCatalog(nextCatalog);
+    } catch (error) {
+      try {
+        unlinkSync(writtenPath);
+      } catch {}
+      throw error;
+    }
+    return structuredClone(deliverable);
+  }
+
+  readDeliverableContent(
+    studioId: string,
+    artifactId: string,
+  ): { deliverable: DeliverableArtifact; bytes: Buffer } {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    const validArtifactId = StudioIdSchema.safeParse(artifactId);
+    if (!validStudioId.success || !validArtifactId.success) {
+      throw badRequest("Invalid studio or deliverable identifier", "invalid_studio_id");
+    }
+    const deliverable = this.catalog.deliverables.find(
+      (d) => d.studioId === validStudioId.data && d.id === validArtifactId.data,
+    );
+    if (!deliverable) {
+      throw notFound(`Deliverable not found: ${artifactId}`, "deliverable_not_found");
+    }
+    const bytes = this.readContainedFile(
+      [validStudioId.data, ARTIFACTS_BUCKET],
+      deliverable.storageKey,
+      MAX_ARTIFACT_BYTES,
+    );
+    if (sha256Hex(bytes) !== deliverable.sha256) {
+      throw conflict("Deliverable content failed SHA-256 integrity check", "integrity_mismatch");
+    }
+    return { deliverable: structuredClone(deliverable), bytes };
+  }
+
+  listDeliverables(filter?: {
+    category?: StudioCategory;
+    verification?: VerificationStatus;
+    studioId?: string;
+    q?: string;
+  }): VaultDeliverableEntry[] {
+    const studioMap = new Map<string, StudioChannel>();
+    for (const studio of this.catalog.studios) {
+      studioMap.set(studio.id, studio);
+    }
+    const query = filter?.q?.trim().toLowerCase() ?? "";
+    const entries: VaultDeliverableEntry[] = [];
+    for (const deliverable of this.catalog.deliverables) {
+      const studio = studioMap.get(deliverable.studioId);
+      if (!studio) continue;
+      if (filter?.studioId && deliverable.studioId !== filter.studioId) continue;
+      if (filter?.category && studio.category !== filter.category) continue;
+      if (filter?.verification && deliverable.verificationStatus !== filter.verification) continue;
+      if (query) {
+        const haystack = [
+          deliverable.filename,
+          deliverable.kind,
+          deliverable.unverifiedReason ?? "",
+          studio.name,
+          studio.category,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(query)) continue;
+      }
+      entries.push({
+        deliverable: structuredClone(deliverable),
+        studioName: studio.name,
+        studioCategory: studio.category,
+      });
+    }
+    entries.sort((a, b) => b.deliverable.updatedAt.localeCompare(a.deliverable.updatedAt));
+    return entries;
+  }
+
+  signOffDeliverable(
+    studioId: string,
+    artifactId: string,
+    rawInput: HumanSignOffRequest,
+  ): DeliverableArtifact {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    const validArtifactId = StudioIdSchema.safeParse(artifactId);
+    if (!validStudioId.success || !validArtifactId.success) {
+      throw badRequest("Invalid studio or deliverable identifier", "invalid_studio_id");
+    }
+    if ((rawInput as { confirmedHuman?: unknown }).confirmedHuman !== true) {
+      throw badRequest(
+        "Explicit human confirmation (confirmedHuman: true) is required for sign-off",
+        "human_confirmation_required",
+      );
+    }
+    const input = HumanSignOffRequestSchema.parse(rawInput);
+    const nextCatalog = cloneCatalog(this.catalog);
+    const deliverable = nextCatalog.deliverables.find(
+      (d) => d.studioId === validStudioId.data && d.id === validArtifactId.data,
+    );
+    if (!deliverable) {
+      throw notFound(`Deliverable not found: ${artifactId}`, "deliverable_not_found");
+    }
+    const iso = this.now().toISOString();
+    const record: HumanSignOffRecord = {
+      decision: input.decision,
+      reviewer: input.reviewer,
+      ...(input.note ? { note: input.note } : {}),
+      signedAt: iso,
+      confirmedHuman: true,
+    };
+    const nextHistory = [...deliverable.signOffHistory, record].slice(-MAX_SIGN_OFF_HISTORY);
+    deliverable.signOffHistory = nextHistory;
+    if (input.decision === "approved") {
+      deliverable.verified = true;
+      deliverable.verificationStatus = "verified";
+      deliverable.unverifiedReason = null;
+    } else {
+      deliverable.verified = false;
+      deliverable.verificationStatus = "recheck_requested";
+      deliverable.unverifiedReason =
+        input.recheckReason ??
+        input.note ??
+        deliverable.unverifiedReason ??
+        "재검수가 요청되었습니다.";
+    }
+    deliverable.updatedAt = iso;
+    const studio = nextCatalog.studios.find((s) => s.id === validStudioId.data);
+    if (studio) {
+      studio.lastActiveAt = iso;
+      studio.updatedAt = iso;
+    }
+    this.commitCatalog(nextCatalog);
+    return structuredClone(deliverable);
+  }
+
+  attachVisualEvidence(
+    studioId: string,
+    sessionId: string,
+    rawInput: AttachVisualEvidenceRequest,
+  ): VisualEvidenceItem {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    const validSessionId = StudioIdSchema.safeParse(sessionId);
+    if (!validStudioId.success || !validSessionId.success) {
+      throw badRequest("Invalid studio or session identifier", "invalid_studio_id");
+    }
+    const declaredMime = (rawInput as { mimeType?: unknown }).mimeType;
+    if (typeof declaredMime !== "string" || !isAllowedVisualEvidenceMime(declaredMime)) {
+      throw new ServiceError(
+        415,
+        "unsupported_media_type",
+        "Visual evidence only allows image/png, image/jpeg, or image/webp",
+      );
+    }
+    if (
+      typeof (rawInput as { filename?: unknown }).filename === "string" &&
+      !isSafeFilename((rawInput as { filename: string }).filename)
+    ) {
+      throw badRequest("Unsafe visual evidence filename", "invalid_filename");
+    }
+    const input = AttachVisualEvidenceRequestSchema.parse(rawInput);
+    const existingForSession = this.catalog.evidence.filter(
+      (e) => e.studioId === validStudioId.data && e.sessionId === validSessionId.data,
+    );
+    if (existingForSession.length >= MAX_EVIDENCE_PER_SESSION) {
+      throw conflict(
+        `Visual evidence limit reached for session (${MAX_EVIDENCE_PER_SESSION})`,
+        "studio_evidence_limit_exceeded",
+      );
+    }
+    const nextCatalog = cloneCatalog(this.catalog);
+    const studio = nextCatalog.studios.find((s) => s.id === validStudioId.data);
+    if (!studio) {
+      throw notFound(`Studio not found: ${studioId}`, "studio_not_found");
+    }
+    const session = nextCatalog.sessions.find(
+      (s) => s.studioId === validStudioId.data && s.id === validSessionId.data,
+    );
+    if (!session) {
+      throw notFound(`Session not found: ${sessionId}`, "studio_session_not_found");
+    }
+    const bytes = safeBase64Decode(input.dataBase64, MAX_VISUAL_EVIDENCE_BYTES);
+    if (bytes.length === 0) {
+      throw badRequest("Visual evidence payload cannot be empty", "empty_evidence");
+    }
+    if (!matchesVisualMagicBytes(input.mimeType, bytes)) {
+      throw new ServiceError(
+        415,
+        "unsupported_media_type",
+        `Image bytes do not match declared MIME type ${input.mimeType}`,
+      );
+    }
+    const evidenceId = input.id ?? makeScopedId("ev");
+    if (nextCatalog.evidence.some((e) => e.id === evidenceId)) {
+      throw conflict(`Visual evidence already exists: ${evidenceId}`, "evidence_already_exists");
+    }
+    const storageKey = safeStorageKeyFor(evidenceId, input.filename);
+    const writtenPath = this.writeContainedFileAtomic(
+      [validStudioId.data, EVIDENCE_BUCKET],
+      storageKey,
+      bytes,
+    );
+
+    const iso = this.now().toISOString();
+    const item: VisualEvidenceItem = {
+      id: evidenceId,
+      studioId: validStudioId.data,
+      sessionId: validSessionId.data,
+      filename: input.filename,
+      mimeType: input.mimeType,
+      sizeBytes: bytes.length,
+      sha256: sha256Hex(bytes),
+      ...(input.caption ? { caption: input.caption } : {}),
+      gridPosition: input.gridPosition ?? existingForSession.length,
+      storageKey,
+      createdAt: iso,
+    };
+    nextCatalog.evidence.push(item);
+    session.updatedAt = iso;
+    studio.lastActiveAt = iso;
+    studio.updatedAt = iso;
+    try {
+      this.commitCatalog(nextCatalog);
+    } catch (error) {
+      try {
+        unlinkSync(writtenPath);
+      } catch {}
+      throw error;
+    }
+    return structuredClone(item);
+  }
+
+  listVisualEvidence(studioId: string, sessionId?: string): VisualEvidenceItem[] {
+    const detail = this.getStudio(studioId);
+    if (!sessionId) return detail.evidence;
+    const validSessionId = StudioIdSchema.safeParse(sessionId);
+    if (!validSessionId.success) {
+      throw badRequest("Invalid session identifier", "invalid_studio_id");
+    }
+    return detail.evidence.filter((e) => e.sessionId === validSessionId.data);
+  }
+
+  readVisualEvidenceContent(
+    studioId: string,
+    evidenceId: string,
+  ): { item: VisualEvidenceItem; bytes: Buffer } {
+    const validStudioId = StudioIdSchema.safeParse(studioId);
+    const validEvidenceId = StudioIdSchema.safeParse(evidenceId);
+    if (!validStudioId.success || !validEvidenceId.success) {
+      throw badRequest("Invalid studio or evidence identifier", "invalid_studio_id");
+    }
+    const item = this.catalog.evidence.find(
+      (e) => e.studioId === validStudioId.data && e.id === validEvidenceId.data,
+    );
+    if (!item) {
+      throw notFound(`Visual evidence not found: ${evidenceId}`, "evidence_not_found");
+    }
+    const bytes = this.readContainedFile(
+      [validStudioId.data, EVIDENCE_BUCKET],
+      item.storageKey,
+      MAX_VISUAL_EVIDENCE_BYTES,
+    );
+    if (sha256Hex(bytes) !== item.sha256) {
+      throw conflict("Visual evidence failed SHA-256 integrity check", "integrity_mismatch");
+    }
+    return { item: structuredClone(item), bytes };
+  }
+}
