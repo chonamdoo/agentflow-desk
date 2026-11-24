@@ -302,10 +302,20 @@ def test_retro_handles_empty_repo_and_fails_closed_on_corrupt_ledger_or_bad_args
     ledger = lf.write_run(repo / ".git", run1, lf.base_run())
     ledger.write_bytes(ledger.read_bytes() + b"{torn")
     before = ledger.read_bytes()
-    for args in [("--json",), ("--run", run1, "--json")]:
-        res = gh.af(af_bin, repo, "retro", *args)
-        assert res.returncode == 2 and res.stdout == ""
-        assert "ledger" in res.stderr.lower()
+    res_single = gh.af(af_bin, repo, "retro", "--run", run1, "--json")
+    assert res_single.returncode == 2 and res_single.stdout == ""
+    assert "ledger" in res_single.stderr.lower()
+    res_all = gh.af(af_bin, repo, "retro", "--json")
+    assert res_all.returncode == 0, res_all.stderr
+    all_body = json.loads(res_all.stdout)
+    assert all_body["runs_analyzed"] == 0
+    assert all_body["outcomes"]["unreadable"] == 1
+    assert all_body["observations"]["confirmed_started_runs"] == 0
+    assert all_body["observations"]["unreadable_runs"] == 1
+    assert all_body["observations"]["completion"]["missing"] == 1
+    assert len(all_body["observations"]["unreadable_entries"]) == 1
+    assert all_body["observations"]["unreadable_entries"][0]["run"] == run1
+    assert all_body["observations"]["unreadable_entries"][0]["exclusion_reason"] == "unreadable_ledger"
     assert ledger.read_bytes() == before
 
 
@@ -507,7 +517,9 @@ def test_retro_issue_181_cohorts_denominator_missing_cost_and_pending_abort_read
     assert obs["completion"]["rate"] == pytest.approx(0.6)
     assert obs["aborted_by_cause"]["hold"] == 1
     assert obs["cost"]["usd"] is None
-    assert obs["cost"]["usd_missing"] == 1
+    assert obs["cost"]["usd_missing"] == 2
+    assert obs["cost"]["runs_without_cost"] == 1
+    assert obs["cost"]["observed_calls"] == 3
     assert obs["cost"]["known_usd"] == pytest.approx(0.70)
     assert obs["verdicts_vs_claims"]["ground_truth_available"] is False
     assert obs["verdicts_vs_claims"]["true_success_rate"] is None
@@ -525,6 +537,9 @@ def test_retro_issue_181_cohorts_denominator_missing_cost_and_pending_abort_read
     assert td_b_cohorts[0]["done"] == 1
     assert td_b_cohorts[0]["aborted"] == 1
     assert td_b_cohorts[0]["aborted_by_cause"] == {"hold": 1}
+    assert td_b_cohorts[0]["cost"]["usd"] is None
+    assert td_b_cohorts[0]["cost"]["usd_missing"] == 1
+    assert td_b_cohorts[0]["cost"]["runs_without_cost"] == 1
     claude_a = [c for c in td_a_cohorts if c["environment"]["host"] == "claude"][0]
     codex_a = [c for c in td_a_cohorts if c["environment"]["host"] == "codex"][0]
     assert claude_a["runs_started"] == 2
@@ -551,3 +566,99 @@ def test_retro_issue_181_cohorts_denominator_missing_cost_and_pending_abort_read
     assert corrupt_res.returncode == 2 and corrupt_res.stdout == ""
     assert "control" in corrupt_res.stderr.lower()
     assert ctl_path.read_bytes() == ctl_before
+
+
+def test_retro_reuses_summary_rounds_rework_isolates_corrupt_run_tracks_missing_cost_and_build_fingerprint(
+    af_bin, tmp_path
+):
+    repo = gh.repo(af_bin, tmp_path)
+    run_rework = lf.run_id(40)
+    run_rebuild = lf.run_id(41)
+    run_corrupt = lf.run_id(42)
+
+    base_a = lf.base_run()
+    for row in base_a:
+        if row["type"] == "run.created":
+            row["payload"]["kit_version"] = "2.11.0"
+            row["payload"]["security_digest"] = "1" * 64
+        elif row["type"] == "bundle.pinned":
+            row["payload"]["graph"]["treatment_digest"] = "a" * 64
+
+    base_b = lf.base_run()
+    for row in base_b:
+        if row["type"] == "run.created":
+            row["payload"]["kit_version"] = "2.11.0"
+            row["payload"]["security_digest"] = "2" * 64
+        elif row["type"] == "bundle.pinned":
+            row["payload"]["graph"]["treatment_digest"] = "a" * 64
+
+    lf.write_run(
+        repo / ".git",
+        run_rework,
+        base_a
+        + [
+            lf.edge_taken("i1", "verify_fail", "implement/work", "i2", cls="rework"),
+            lf.edge_taken("i2", "verify_fail", "implement/work", "i3", cls="rework"),
+            lf.evidence_verify(lf.SHA_A, "green"),
+            lf.rec("run.done", {"sha": lf.SHA_A}),
+        ],
+    )
+    c_obs = lf.cost_call("c-rebuild", kind="worker", status="observed", node_invocation="i3", model_requested="claude-opus-5-5")
+    c_obs["payload"].update(
+        model_observed="claude-opus-5-5",
+        usd=0.25,
+        format=2,
+        effort="high",
+        effort_origin="explicit",
+        effort_observed="high",
+        model_origin="explicit",
+    )
+    lf.write_run(
+        repo / ".git",
+        run_rebuild,
+        base_b + [lf.evidence_verify(lf.SHA_A, "green"), c_obs, lf.rec("run.done", {"sha": lf.SHA_A})],
+    )
+    corrupt_ledger = lf.write_run(repo / ".git", run_corrupt, lf.base_run())
+    corrupt_ledger.write_bytes(corrupt_ledger.read_bytes() + b"{torn")
+
+    before_tree = _snapshot_tree(tmp_path)
+
+    sum_res = gh.af(af_bin, repo, "status", "--run", run_rework, "--summary")
+    assert sum_res.returncode == 0, sum_res.stderr
+    sum_body = json.loads(sum_res.stdout)
+    assert sum_body["summary"]["rounds"]["rework"] == 2
+
+    single_rework = gh.af(af_bin, repo, "retro", "--run", run_rework, "--json")
+    assert single_rework.returncode == 0, single_rework.stderr
+    rework_body = json.loads(single_rework.stdout)
+    assert rework_body["runs"][0]["summary_reused"] is True
+    assert rework_body["runs"][0]["rework_edges"] == sum_body["summary"]["rounds"]["rework"]
+    assert rework_body["observations"]["rework"]["total_edges"] == 2
+    assert rework_body["cost"]["usd"] is None
+    assert rework_body["cost"]["usd_missing"] == 1
+    assert rework_body["observations"]["cost"]["usd"] is None
+    assert rework_body["observations"]["cost"]["usd_missing"] == 1
+    assert rework_body["observations"]["cost"]["runs_without_cost"] == 1
+    assert rework_body["observations"]["cost"]["observed_calls"] == 0
+    assert any(r["code"] == "missing_cost_observations" for r in rework_body["recommendations"])
+
+    single_corrupt = gh.af(af_bin, repo, "retro", "--run", run_corrupt, "--json")
+    assert single_corrupt.returncode == 2 and single_corrupt.stdout == ""
+
+    repo_wide = gh.af(af_bin, repo, "retro", "--json")
+    assert repo_wide.returncode == 0, repo_wide.stderr
+    wide_body = json.loads(repo_wide.stdout)
+    assert wide_body["runs_analyzed"] == 2
+    assert wide_body["outcomes"]["done"] == 2
+    assert wide_body["outcomes"]["unreadable"] == 1
+    assert wide_body["observations"]["confirmed_started_runs"] == 2
+    assert wide_body["observations"]["unreadable_runs"] == 1
+    assert wide_body["observations"]["completion"]["missing"] == 1
+    assert wide_body["observations"]["unreadable_entries"][0]["run"] == run_corrupt
+    assert wide_body["observations"]["unreadable_entries"][0]["exclusion_reason"] == "unreadable_ledger"
+    assert len(wide_body["observations"]["cohorts"]) == 2
+    fps = {c["environment"]["af_build_fingerprint"] for c in wide_body["observations"]["cohorts"]}
+    assert len(fps) == 2
+    assert all(c["environment"]["af_build"] == "2.11.0" for c in wide_body["observations"]["cohorts"])
+
+    assert _snapshot_tree(tmp_path) == before_tree

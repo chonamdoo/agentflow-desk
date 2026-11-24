@@ -59,6 +59,7 @@ struct RunSummary {
     exec_args_digest: Option<String>,
     base_sha: String,
     af_build: String,
+    af_build_fingerprint: Option<String>,
     status: &'static str,
     abort_cause: Option<&'static str>,
     summary_reused: bool,
@@ -80,8 +81,10 @@ struct RunSummary {
     review_request_changes: u64,
     rework_renders: u64,
     calls: u64,
+    observed_calls: u64,
     known_usd: f64,
     usd_missing: u64,
+    runs_without_cost: bool,
     effort_drift_calls: u64,
     model_drift_calls: u64,
     model_missing: u64,
@@ -98,6 +101,11 @@ struct NoGenesisStart {
     cancelled: bool,
 }
 
+struct UnreadableRun {
+    run: String,
+    reason: String,
+}
+
 #[derive(Default)]
 struct RetroMetrics {
     done: u64,
@@ -105,6 +113,7 @@ struct RetroMetrics {
     aborted_by_cause: BTreeMap<&'static str, u64>,
     active: u64,
     unreadable: u64,
+    unreadable_entries: Vec<UnreadableRun>,
     no_genesis_starts: Vec<NoGenesisStart>,
     blocked_events: u64,
     task_failures: u64,
@@ -125,8 +134,10 @@ struct RetroMetrics {
     max_same_gate_failures_per_run: u64,
     max_verify_failed_per_run: u64,
     calls: u64,
+    observed_calls: u64,
     known_usd: f64,
     usd_missing: u64,
+    runs_without_cost: u64,
     effort_drift_calls: u64,
     effort_unknown_calls: u64,
     model_drift_calls: u64,
@@ -297,6 +308,16 @@ fn analyze_run_with_request(
     run_dir: Option<&RunDir>,
     start_req: Option<&StartRequested>,
 ) -> Result<(), (String, u8)> {
+    let cost_rows = calls(run_id, records)?;
+    let mut run_known_usd_check = metrics.known_usd;
+    for row in &cost_rows {
+        if let Some(usd) = row["usd"].as_f64() {
+            run_known_usd_check += usd;
+        }
+    }
+    if !run_known_usd_check.is_finite() {
+        return Err(("retro cost USD total overflow".to_owned(), 2));
+    }
     let mut per_run = RunSummary {
         run: run_id.to_owned(),
         host: start_req
@@ -331,6 +352,14 @@ fn analyze_run_with_request(
                 if !rc.kit_version.trim().is_empty() {
                     per_run.af_build = rc.kit_version.clone();
                 }
+                per_run.af_build_fingerprint =
+                    Some(sha256_hex(&af_core::ledger::canonical(&json!([
+                        rc.kit_version,
+                        rc.render_format,
+                        rc.prompt_protocol_digest,
+                        rc.pricing_digest,
+                        rc.security_digest
+                    ]))));
             }
             Payload::BundlePinned(b) => {
                 per_run.composition = Some(format!("{}@{}", b.graph.id, b.graph.version));
@@ -523,13 +552,20 @@ fn analyze_run_with_request(
         }
     }
 
-    let cost_rows = calls(run_id, records)?;
     let mut run_worker_models: Vec<(String, String)> = Vec::new();
     let mut run_reviewer_models: Vec<(String, String)> = Vec::new();
+    if cost_rows.is_empty() {
+        metrics.usd_missing = metrics.usd_missing.saturating_add(1);
+        per_run.usd_missing = per_run.usd_missing.saturating_add(1);
+        metrics.runs_without_cost = metrics.runs_without_cost.saturating_add(1);
+        per_run.runs_without_cost = true;
+    }
     for row in &cost_rows {
         metrics.calls = metrics.calls.saturating_add(1);
         per_run.calls = per_run.calls.saturating_add(1);
         if let Some(usd) = row["usd"].as_f64() {
+            metrics.observed_calls = metrics.observed_calls.saturating_add(1);
+            per_run.observed_calls = per_run.observed_calls.saturating_add(1);
             metrics.known_usd += usd;
             per_run.known_usd += usd;
         } else {
@@ -584,7 +620,12 @@ fn analyze_run_with_request(
     }
     if let Some(summary_card) = crate::summary::card_with_dir(run_id, records, run_dir) {
         per_run.summary_reused = true;
-        if let Some(rework_n) = summary_card["summary"]["rework"].as_u64() {
+        if let Some(rework_n) = summary_card
+            .get("summary")
+            .and_then(|s| s.get("rounds"))
+            .and_then(|r| r.get("rework"))
+            .and_then(Value::as_u64)
+        {
             per_run.rework_edges = per_run.rework_edges.max(rework_n);
         }
     }
@@ -767,8 +808,8 @@ fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
             severity: "medium",
             category: "cost",
             evidence: format!(
-                "{} of {} cost.call records are missing USD observations",
-                metrics.usd_missing, metrics.calls
+                "{} missing USD observation(s) across {} cost.call record(s) ({} run(s) without cost.call)",
+                metrics.usd_missing, metrics.calls, metrics.runs_without_cost
             ),
             action: "Verify transcript usage collection and pricing metadata so budget gates observe complete USD spend.",
         });
@@ -895,8 +936,10 @@ struct CohortAcc {
     independent_verify_green_runs: u64,
     independent_review_approve_runs: u64,
     calls: u64,
+    observed_calls: u64,
     known_usd: f64,
     usd_missing: u64,
+    runs_without_cost: u64,
 }
 
 type CohortKey = (
@@ -907,6 +950,7 @@ type CohortKey = (
     Option<String>,
     String,
     String,
+    Option<String>,
 );
 
 fn build_observations(metrics: &RetroMetrics) -> Value {
@@ -959,6 +1003,7 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
             r.exec_args_digest.clone(),
             r.base_sha.clone(),
             r.af_build.clone(),
+            r.af_build_fingerprint.clone(),
         );
         let acc = cohorts.entry(key).or_default();
         match r.status {
@@ -998,8 +1043,12 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
                 acc.independent_review_approve_runs.saturating_add(1);
         }
         acc.calls = acc.calls.saturating_add(r.calls);
+        acc.observed_calls = acc.observed_calls.saturating_add(r.observed_calls);
         acc.known_usd += r.known_usd;
         acc.usd_missing = acc.usd_missing.saturating_add(r.usd_missing);
+        if r.runs_without_cost {
+            acc.runs_without_cost = acc.runs_without_cost.saturating_add(1);
+        }
     }
 
     let cohort_rows: Vec<Value> = cohorts
@@ -1014,6 +1063,7 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
                     exec_args_digest,
                     base_sha,
                     af_build,
+                    af_build_fingerprint,
                 ),
                 acc,
             )| {
@@ -1035,6 +1085,7 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
                         "exec_args_digest": exec_args_digest,
                         "base_sha": base_sha,
                         "af_build": af_build,
+                        "af_build_fingerprint": af_build_fingerprint,
                     },
                     "runs_started": started,
                     "done": acc.done,
@@ -1065,10 +1116,11 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
                     },
                     "cost": {
                         "calls": acc.calls,
-                        "observed_calls": acc.calls.saturating_sub(acc.usd_missing),
+                        "observed_calls": acc.observed_calls,
                         "usd": cohort_usd,
                         "known_usd": acc.known_usd,
                         "usd_missing": acc.usd_missing,
+                        "runs_without_cost": acc.runs_without_cost,
                     },
                     "verdicts_vs_claims": {
                         "worker_claim_runs": acc.worker_claim_runs,
@@ -1081,6 +1133,18 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
                 })
             },
         )
+        .collect();
+
+    let unreadable_entry_rows: Vec<Value> = metrics
+        .unreadable_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "run": entry.run,
+                "exclusion_reason": "unreadable_ledger",
+                "detail": entry.reason,
+            })
+        })
         .collect();
 
     let no_genesis_rows: Vec<Value> = metrics
@@ -1105,6 +1169,7 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
     json!({
         "confirmed_started_runs": confirmed_started,
         "unreadable_runs": metrics.unreadable,
+        "unreadable_entries": unreadable_entry_rows,
         "no_genesis_starts": no_genesis_rows,
         "aborted_by_cause": metrics.aborted_by_cause,
         "completion": {
@@ -1130,10 +1195,11 @@ fn build_observations(metrics: &RetroMetrics) -> Value {
         },
         "cost": {
             "calls": metrics.calls,
-            "observed_calls": metrics.calls.saturating_sub(metrics.usd_missing),
+            "observed_calls": metrics.observed_calls,
             "usd": total_usd,
             "known_usd": metrics.known_usd,
             "usd_missing": metrics.usd_missing,
+            "runs_without_cost": metrics.runs_without_cost,
         },
         "verdicts_vs_claims": {
             "worker_claim_runs": worker_claim_runs,
@@ -1182,6 +1248,7 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
                 "exec_args_digest": r.exec_args_digest,
                 "base_sha": r.base_sha,
                 "af_build": r.af_build,
+                "af_build_fingerprint": r.af_build_fingerprint,
                 "status": r.status,
                 "abort_cause": r.abort_cause,
                 "summary_reused": r.summary_reused,
@@ -1233,6 +1300,7 @@ fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Valu
             "done": metrics.done,
             "aborted": metrics.aborted,
             "active": metrics.active,
+            "unreadable": metrics.unreadable,
             "blocked_events": metrics.blocked_events,
             "task_failures": metrics.task_failures,
             "provider_errors": metrics.provider_errors,
@@ -1397,12 +1465,53 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
     let ctl = crate::control::read(&common)
         .map_err(|e| (format!("cannot read control ledger: {e}"), 2))?;
     let mut metrics = RetroMetrics::default();
+    let single_run = opts.run.is_some();
     for run_id in &ids {
-        let records = snapshot(&common, run_id, "af retro")?;
-        let run_dir = RunDir::open(&common, run_id)
-            .map_err(|e| (format!("cannot open run {run_id}: {e}"), 2))?;
+        let records = match snapshot(&common, run_id, "af retro") {
+            Ok(records) => records,
+            Err((msg, code)) => {
+                if single_run
+                    || msg.contains("runtime_replaced")
+                    || msg.contains("ledger changed while reading")
+                {
+                    return Err((msg, code));
+                }
+                metrics.unreadable = metrics.unreadable.saturating_add(1);
+                metrics.unreadable_entries.push(UnreadableRun {
+                    run: run_id.clone(),
+                    reason: msg,
+                });
+                continue;
+            }
+        };
+        let run_dir = match RunDir::open(&common, run_id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                let msg = format!("cannot open run {run_id}: {e}");
+                if single_run {
+                    return Err((msg, 2));
+                }
+                metrics.unreadable = metrics.unreadable.saturating_add(1);
+                metrics.unreadable_entries.push(UnreadableRun {
+                    run: run_id.clone(),
+                    reason: msg,
+                });
+                continue;
+            }
+        };
         let start_req = ctl.as_ref().and_then(|c| c.request_for_run(run_id));
-        analyze_run_with_request(&mut metrics, run_id, &records, Some(&run_dir), start_req)?;
+        if let Err((msg, code)) =
+            analyze_run_with_request(&mut metrics, run_id, &records, Some(&run_dir), start_req)
+        {
+            if single_run {
+                return Err((msg, code));
+            }
+            metrics.unreadable = metrics.unreadable.saturating_add(1);
+            metrics.unreadable_entries.push(UnreadableRun {
+                run: run_id.clone(),
+                reason: msg,
+            });
+        }
     }
     if opts.run.is_none()
         && let Some(ctl_state) = &ctl
