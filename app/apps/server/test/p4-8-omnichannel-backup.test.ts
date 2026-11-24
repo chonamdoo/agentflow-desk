@@ -508,6 +508,13 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
             paired: true,
           }).code,
         ).toBe("policy_epoch_mismatch");
+
+        sqlStore3.bumpPolicyEpoch("bot-sql", 5);
+        const coreBotEpoch = db2
+          .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+          .get("bot-sql") as { policy_epoch: number };
+        expect(coreBotEpoch.policy_epoch).toBe(3);
+        expect(sqlStore3.getBotPolicyEpoch("bot-sql")).toBe(5);
       } finally {
         db2.close();
       }
@@ -946,6 +953,69 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
           bot_id TEXT NOT NULL,
           status TEXT NOT NULL
         );
+        CREATE TABLE bot_guards (
+          bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+          guard TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('ask_every_time','daily_allowance','deny')),
+          daily_cap INTEGER,
+          per_action_cap_minor INTEGER,
+          tz TEXT NOT NULL,
+          PRIMARY KEY (bot_id, guard)
+        );
+        CREATE TABLE bot_guard_ledger (
+          bot_id TEXT NOT NULL REFERENCES bots(bot_id),
+          guard TEXT NOT NULL,
+          day_key TEXT NOT NULL,
+          used INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
+          PRIMARY KEY (bot_id, guard, day_key)
+        );
+        CREATE TABLE af_delegations (
+          delegation_id TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL UNIQUE,
+          bot_id TEXT NOT NULL,
+          run_id TEXT NOT NULL,
+          step_id TEXT NOT NULL,
+          repo_id TEXT NOT NULL,
+          task_sha256 TEXT NOT NULL,
+          repeat_failed_task_key TEXT NOT NULL,
+          taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
+          af_run_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE TABLE p4_rooms (
+          room_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          coordinator_bot_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('IDLE', 'ROUTING', 'TURN_ACTIVE', 'AWAITING_OWNER', 'HALTED_LOOP', 'HALTED_BUDGET', 'ESTOPPED')),
+          turn_owner TEXT,
+          turn_seq INTEGER NOT NULL,
+          turn_deadline INTEGER,
+          policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
+          max_hops INTEGER NOT NULL,
+          chain_token_budget INTEGER NOT NULL,
+          active_chain_id TEXT,
+          active_turn_body TEXT,
+          active_turn_envelope_xml TEXT,
+          pending_bot_id TEXT,
+          pending_from_bot_id TEXT,
+          pending_delivery_body TEXT,
+          pending_delivery_envelope_xml TEXT,
+          pending_is_lease_retry INTEGER NOT NULL,
+          pending_pipeline_targets_json TEXT NOT NULL,
+          pending_pipeline_index INTEGER NOT NULL,
+          standup_next_index INTEGER NOT NULL,
+          lease_retry_bot_id TEXT,
+          lease_retry_count INTEGER NOT NULL,
+          interrupt_requested INTEGER NOT NULL,
+          ingress_queue_json TEXT NOT NULL,
+          recent_route_timestamps_json TEXT NOT NULL
+        );
+        CREATE TABLE p4_room_chains (
+          chain_id TEXT PRIMARY KEY,
+          room_id TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('open', 'closed', 'halted'))
+        );
         CREATE TABLE desk_flags (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL,
@@ -1108,6 +1178,98 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       srcDb
         .prepare("INSERT INTO vault_uses (use_id, bot_id, status) VALUES (?, ?, ?)")
         .run("vu-3", "chief", "committed");
+      srcDb
+        .prepare(
+          "INSERT INTO bot_guards (bot_id, guard, mode, daily_cap, per_action_cap_minor, tz) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run("chief", "send:email", "daily_allowance", 10, null, "UTC");
+      srcDb
+        .prepare("INSERT INTO bot_guard_ledger (bot_id, guard, day_key, used) VALUES (?, ?, ?, ?)")
+        .run("chief", "send:email", "2026-11-24", 2);
+      srcDb
+        .prepare(
+          `INSERT INTO af_delegations
+           (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "del-running",
+          "req-1",
+          "chief",
+          "r1",
+          "s1",
+          "repo-1",
+          livePayloadSha,
+          "k1",
+          0,
+          "af-1",
+          "RUNNING",
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO af_delegations
+           (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "del-done",
+          "req-2",
+          "chief",
+          "r0",
+          "s0",
+          "repo-1",
+          livePayloadSha,
+          "k0",
+          0,
+          "af-0",
+          "DONE_VERIFIED",
+        );
+      srcDb
+        .prepare(
+          `INSERT INTO p4_rooms (
+             room_id, name, mode, coordinator_bot_id, state, turn_owner, turn_seq, turn_deadline,
+             policy_epoch, max_hops, chain_token_budget, active_chain_id, active_turn_body,
+             active_turn_envelope_xml, pending_bot_id, pending_from_bot_id, pending_delivery_body,
+             pending_delivery_envelope_xml, pending_is_lease_retry, pending_pipeline_targets_json,
+             pending_pipeline_index, standup_next_index, lease_retry_bot_id, lease_retry_count,
+             interrupt_requested, ingress_queue_json, recent_route_timestamps_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "rm-1",
+          "Ops Room",
+          "coordinator",
+          "chief",
+          "TURN_ACTIVE",
+          "chief",
+          3,
+          99999,
+          4,
+          6,
+          10000,
+          "ch-open",
+          "turn-body",
+          "<env/>",
+          "chief",
+          "chief",
+          "pending-body",
+          "<env/>",
+          0,
+          '["chief"]',
+          1,
+          0,
+          null,
+          0,
+          0,
+          '[{"msg":"queued"}]',
+          "[]",
+        );
+      srcDb
+        .prepare("INSERT INTO p4_room_chains (chain_id, room_id, status) VALUES (?, ?, ?)")
+        .run("ch-open", "rm-1", "open");
+      srcDb
+        .prepare("INSERT INTO desk_flags (key, value, updated_at) VALUES (?, ?, ?)")
+        .run("estop", "0", 1000);
 
       const srcTicketStore = new ActionTicketStore({
         signingKey: ticketSigningKey,
@@ -1210,18 +1372,24 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
         targetDir: restoreOkDir,
         passphrase: "correct-horse-battery-staple",
         livePolicyEpochs: { chief: 12 },
+        liveEstopActive: true,
       });
       expect(restored.restoredFileCount).toBe(5);
       expect(restored.sqliteSanitization).toMatchObject({
         sanitizedDeskDb: true,
         bumpedBotEpochs: { chief: 13, constructor: 3 },
+        bumpedRoomEpochs: { "rm-1": 5 },
         voidedApprovals: 5,
         voidedTickets: 1,
         uncertainVaultUses: 2,
         pausedRoutines: 1,
         estoppedRuns: 1,
         uncertainRunSteps: 1,
+        cancelledDelegations: 1,
+        estoppedRooms: 1,
+        haltedRoomChains: 1,
       });
+      expect(restored.sqliteSanitization?.saturatedGuardLedgers).toBeGreaterThanOrEqual(3);
       expect(existsSync(join(restoreOkDir, "vault", "secret.bin"))).toBe(false);
       expect(existsSync(join(restoreOkDir, ".agent-flow"))).toBe(false);
       expect(existsSync(join(restoreOkDir, "bots", "chief", "browser-profile", "Cookies"))).toBe(
@@ -1295,6 +1463,50 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
           .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
           .get() as { value: string };
         expect(flagRow.value).toBe("1");
+
+        const estopRow = restoredDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value: string };
+        expect(estopRow.value).toBe("1");
+
+        const delegRows = restoredDb
+          .prepare("SELECT delegation_id, status FROM af_delegations ORDER BY delegation_id")
+          .all() as Array<{ delegation_id: string; status: string }>;
+        expect(delegRows).toEqual([
+          { delegation_id: "del-done", status: "DONE_VERIFIED" },
+          { delegation_id: "del-running", status: "CANCELLED" },
+        ]);
+
+        const roomRow = restoredDb
+          .prepare(
+            "SELECT state, policy_epoch, pending_bot_id, active_chain_id, ingress_queue_json FROM p4_rooms WHERE room_id = 'rm-1'",
+          )
+          .get() as {
+          state: string;
+          policy_epoch: number;
+          pending_bot_id: string | null;
+          active_chain_id: string | null;
+          ingress_queue_json: string;
+        };
+        expect(roomRow).toEqual({
+          state: "ESTOPPED",
+          policy_epoch: 5,
+          pending_bot_id: null,
+          active_chain_id: null,
+          ingress_queue_json: "[]",
+        });
+
+        const chainRow = restoredDb
+          .prepare("SELECT status FROM p4_room_chains WHERE chain_id = 'ch-open'")
+          .get() as { status: string };
+        expect(chainRow.status).toBe("halted");
+
+        const ledgerRow = restoredDb
+          .prepare(
+            "SELECT used FROM bot_guard_ledger WHERE bot_id = 'chief' AND guard = 'send:email' AND day_key = '2026-11-24'",
+          )
+          .get() as { used: number };
+        expect(ledgerRow.used).toBeGreaterThanOrEqual(10);
 
         const restoredTicketStore = new ActionTicketStore({
           signingKey: ticketSigningKey,

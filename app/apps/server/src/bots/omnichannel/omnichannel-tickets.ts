@@ -426,18 +426,12 @@ function readUnifiedBotEpoch(db: DatabaseSync, botId: string): number {
   return epoch;
 }
 
-function syncUnifiedBotEpoch(db: DatabaseSync, botId: string, nextEpoch: number): void {
+function syncTicketBotEpoch(db: DatabaseSync, botId: string, nextEpoch: number): void {
   db.prepare(
     `INSERT INTO action_ticket_bot_epochs (bot_id, policy_epoch)
      VALUES (?, ?)
      ON CONFLICT(bot_id) DO UPDATE SET policy_epoch = MAX(policy_epoch, excluded.policy_epoch)`,
   ).run(botId, nextEpoch);
-  if (hasTable(db, "bots")) {
-    db.prepare("UPDATE bots SET policy_epoch = MAX(policy_epoch, ?) WHERE bot_id = ?").run(
-      nextEpoch,
-      botId,
-    );
-  }
 }
 
 function validatePositiveLimit(value: number | undefined, fallback: number, name: string): number {
@@ -598,9 +592,9 @@ export class ActionTicketStore {
              SET status = 'void'
              WHERE bot_id = ? AND status = 'pending' AND policy_epoch < ?`,
           ).run(record.botId, record.policyEpoch);
-          syncUnifiedBotEpoch(db, record.botId, record.policyEpoch);
+          syncTicketBotEpoch(db, record.botId, record.policyEpoch);
         } else {
-          syncUnifiedBotEpoch(db, record.botId, currentEpoch);
+          syncTicketBotEpoch(db, record.botId, currentEpoch);
         }
         db.prepare(
           `INSERT INTO action_ticket_approvals
@@ -713,7 +707,7 @@ export class ActionTicketStore {
       return runImmediateTx(db, () => {
         const current = readUnifiedBotEpoch(db, botId);
         const next = Math.max(current + 1, newEpoch ?? current + 1);
-        syncUnifiedBotEpoch(db, botId, next);
+        syncTicketBotEpoch(db, botId, next);
         const voidedApprovals = db
           .prepare(
             `UPDATE action_ticket_approvals
@@ -747,9 +741,6 @@ export class ActionTicketStore {
       const db = this.db;
       return runImmediateTx(db, () => {
         db.prepare("UPDATE action_ticket_bot_epochs SET policy_epoch = policy_epoch + 1").run();
-        if (hasTable(db, "bots")) {
-          db.prepare("UPDATE bots SET policy_epoch = policy_epoch + 1").run();
-        }
         const voidedApprovals = db
           .prepare("UPDATE action_ticket_approvals SET status = 'void' WHERE status = 'pending'")
           .run();

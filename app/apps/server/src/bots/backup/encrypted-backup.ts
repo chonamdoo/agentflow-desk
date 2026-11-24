@@ -1018,12 +1018,17 @@ async function ensureNoSymlinkAncestors(
 export interface SqliteRestoreSanitizationReport {
   sanitizedDeskDb: boolean;
   bumpedBotEpochs: Record<string, number>;
+  bumpedRoomEpochs: Record<string, number>;
   voidedApprovals: number;
   voidedTickets: number;
   uncertainVaultUses: number;
   pausedRoutines: number;
   estoppedRuns: number;
   uncertainRunSteps: number;
+  cancelledDelegations: number;
+  estoppedRooms: number;
+  haltedRoomChains: number;
+  saturatedGuardLedgers: number;
 }
 
 function listSqliteTables(db: DatabaseSync): Set<string> {
@@ -1061,24 +1066,41 @@ function assertQuickCheckOk(db: DatabaseSync): void {
   }
 }
 
+function restoreSaturationDayKeys(nowMs: number): readonly string[] {
+  const dayMs = 86_400_000;
+  return [
+    new Date(nowMs - dayMs).toISOString().slice(0, 10),
+    new Date(nowMs).toISOString().slice(0, 10),
+    new Date(nowMs + dayMs).toISOString().slice(0, 10),
+  ];
+}
+
 async function sanitizeAndVerifyRestoredDeskDb(
   stagedDeskDbPath: string,
-  livePolicyEpochs: Readonly<Record<string, number>>,
+  liveMap: ReadonlyMap<string, number>,
+  liveEstopActive: boolean,
 ): Promise<SqliteRestoreSanitizationReport> {
-  const liveMap = normalizeLivePolicyEpochs(livePolicyEpochs);
   const isSqlite = await isSqliteDatabaseFile(stagedDeskDbPath);
   if (!isSqlite) {
     throw new Error("Restored desk.db is not a valid SQLite database");
   }
 
+  const nowMs = Date.now();
+  const saturationDays = restoreSaturationDayKeys(nowMs);
   const unifiedNextEpochs = new Map<string, number>();
+  const expectedRoomEpochs = new Map<string, number>();
   const bumpedBotEpochs: Record<string, number> = {};
+  const bumpedRoomEpochs: Record<string, number> = {};
   let voidedApprovals = 0;
   let voidedTickets = 0;
   let uncertainVaultUses = 0;
   let pausedRoutines = 0;
   let estoppedRuns = 0;
   let uncertainRunSteps = 0;
+  let cancelledDelegations = 0;
+  let estoppedRooms = 0;
+  let haltedRoomChains = 0;
+  let saturatedGuardLedgers = 0;
 
   const db = new DatabaseSync(stagedDeskDbPath);
   try {
@@ -1133,10 +1155,16 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
 
       if (tables.has("bots") && botIdsInBots.size > 0) {
-        const updateBot = db.prepare("UPDATE bots SET policy_epoch = ? WHERE bot_id = ?");
+        const botCols = listSqliteColumns(db, "bots");
+        const updateBot = botCols.has("updated_at")
+          ? db.prepare("UPDATE bots SET policy_epoch = ?, updated_at = ? WHERE bot_id = ?")
+          : db.prepare("UPDATE bots SET policy_epoch = ? WHERE bot_id = ?");
         for (const botId of botIdsInBots) {
           const nextEpoch = unifiedNextEpochs.get(botId);
-          if (nextEpoch !== undefined) updateBot.run(nextEpoch, botId);
+          if (nextEpoch !== undefined) {
+            if (botCols.has("updated_at")) updateBot.run(nextEpoch, nowMs, botId);
+            else updateBot.run(nextEpoch, botId);
+          }
         }
       }
 
@@ -1147,6 +1175,48 @@ async function sanitizeAndVerifyRestoredDeskDb(
         for (const botId of botIdsInTicketEpochs) {
           const nextEpoch = unifiedNextEpochs.get(botId);
           if (nextEpoch !== undefined) updateEpoch.run(nextEpoch, botId);
+        }
+      }
+
+      if (tables.has("bot_guard_ledger")) {
+        requireSqliteColumns(db, "bot_guard_ledger", ["bot_id", "guard", "day_key", "used"]);
+        if (tables.has("bot_guards")) {
+          requireSqliteColumns(db, "bot_guards", ["bot_id", "guard", "mode", "daily_cap"]);
+          const res = db
+            .prepare(
+              `UPDATE bot_guard_ledger
+               SET used = MAX(
+                 used,
+                 COALESCE(
+                   (SELECT daily_cap FROM bot_guards
+                    WHERE bot_guards.bot_id = bot_guard_ledger.bot_id
+                      AND bot_guards.guard = bot_guard_ledger.guard
+                      AND bot_guards.daily_cap IS NOT NULL),
+                   2147483647
+                 )
+               )`,
+            )
+            .run();
+          saturatedGuardLedgers += Number(res.changes);
+          const guards = db
+            .prepare(
+              "SELECT bot_id, guard, daily_cap FROM bot_guards WHERE mode = 'daily_allowance' AND daily_cap IS NOT NULL",
+            )
+            .all() as Array<{ bot_id: string; guard: string; daily_cap: number }>;
+          const upsertLedger = db.prepare(
+            `INSERT INTO bot_guard_ledger (bot_id, guard, day_key, used)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(bot_id, guard, day_key) DO UPDATE SET used = MAX(used, excluded.used)`,
+          );
+          for (const g of guards) {
+            for (const dayKey of saturationDays) {
+              const up = upsertLedger.run(g.bot_id, g.guard, dayKey, g.daily_cap);
+              saturatedGuardLedgers += Number(up.changes);
+            }
+          }
+        } else {
+          const res = db.prepare("UPDATE bot_guard_ledger SET used = MAX(used, 2147483647)").run();
+          saturatedGuardLedgers += Number(res.changes);
         }
       }
 
@@ -1174,6 +1244,79 @@ async function sanitizeAndVerifyRestoredDeskDb(
           .prepare("DELETE FROM af_delegation_approvals WHERE consumed_at IS NULL")
           .run();
         voidedApprovals += Number(res.changes);
+      }
+
+      if (tables.has("af_delegations")) {
+        requireSqliteColumns(db, "af_delegations", ["status"]);
+        const res = db
+          .prepare(
+            `UPDATE af_delegations
+             SET status = 'CANCELLED'
+             WHERE status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')`,
+          )
+          .run();
+        cancelledDelegations += Number(res.changes);
+      }
+
+      if (tables.has("p4_rooms")) {
+        requireSqliteColumns(db, "p4_rooms", [
+          "room_id",
+          "state",
+          "policy_epoch",
+          "turn_owner",
+          "turn_deadline",
+          "active_chain_id",
+          "active_turn_body",
+          "active_turn_envelope_xml",
+          "pending_bot_id",
+          "pending_from_bot_id",
+          "pending_delivery_body",
+          "pending_delivery_envelope_xml",
+          "pending_pipeline_targets_json",
+          "pending_pipeline_index",
+          "ingress_queue_json",
+        ]);
+        const roomRows = db.prepare("SELECT room_id, policy_epoch FROM p4_rooms").all() as Array<{
+          room_id: string;
+          policy_epoch: number;
+        }>;
+        const updateRoom = db.prepare(
+          `UPDATE p4_rooms
+           SET state = 'ESTOPPED',
+               policy_epoch = ?,
+               turn_owner = NULL,
+               turn_deadline = NULL,
+               active_chain_id = NULL,
+               active_turn_body = NULL,
+               active_turn_envelope_xml = NULL,
+               pending_bot_id = NULL,
+               pending_from_bot_id = NULL,
+               pending_delivery_body = NULL,
+               pending_delivery_envelope_xml = NULL,
+               pending_pipeline_targets_json = '[]',
+               pending_pipeline_index = 0,
+               ingress_queue_json = '[]'
+           WHERE room_id = ?`,
+        );
+        for (const room of roomRows) {
+          const epoch = Number(room.policy_epoch);
+          if (!Number.isSafeInteger(epoch) || epoch < 1) {
+            throw new Error(`Invalid p4_rooms.policy_epoch for ${room.room_id}`);
+          }
+          const nextEpoch = epoch + 1;
+          expectedRoomEpochs.set(room.room_id, nextEpoch);
+          bumpedRoomEpochs[room.room_id] = nextEpoch;
+          const res = updateRoom.run(nextEpoch, room.room_id);
+          estoppedRooms += Number(res.changes);
+        }
+      }
+
+      if (tables.has("p4_room_chains")) {
+        requireSqliteColumns(db, "p4_room_chains", ["status"]);
+        const res = db
+          .prepare("UPDATE p4_room_chains SET status = 'halted' WHERE status = 'open'")
+          .run();
+        haltedRoomChains += Number(res.changes);
       }
 
       if (tables.has("action_ticket_approvals")) {
@@ -1262,18 +1405,23 @@ async function sanitizeAndVerifyRestoredDeskDb(
 
       if (tables.has("desk_flags")) {
         const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
+        const upsertFlag = flagCols.has("updated_at")
+          ? db.prepare(
+              `INSERT INTO desk_flags (key, value, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+            )
+          : db.prepare(
+              `INSERT INTO desk_flags (key, value)
+               VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+            );
         if (flagCols.has("updated_at")) {
-          db.prepare(
-            `INSERT INTO desk_flags (key, value, updated_at)
-             VALUES ('post_restore_sanitized', '1', ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-          ).run(Date.now());
+          upsertFlag.run("post_restore_sanitized", "1", nowMs);
+          if (liveEstopActive) upsertFlag.run("estop", "1", nowMs);
         } else {
-          db.prepare(
-            `INSERT INTO desk_flags (key, value)
-             VALUES ('post_restore_sanitized', '1')
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          ).run();
+          upsertFlag.run("post_restore_sanitized", "1");
+          if (liveEstopActive) upsertFlag.run("estop", "1");
         }
       }
 
@@ -1329,6 +1477,27 @@ async function sanitizeAndVerifyRestoredDeskDb(
       }
     }
 
+    if (tables.has("bot_guard_ledger") && tables.has("bot_guards")) {
+      const guards = verifyDb
+        .prepare(
+          "SELECT bot_id, guard, daily_cap FROM bot_guards WHERE mode = 'daily_allowance' AND daily_cap IS NOT NULL",
+        )
+        .all() as Array<{ bot_id: string; guard: string; daily_cap: number }>;
+      const checkLedger = verifyDb.prepare(
+        "SELECT used FROM bot_guard_ledger WHERE bot_id = ? AND guard = ? AND day_key = ?",
+      );
+      for (const g of guards) {
+        for (const dayKey of saturationDays) {
+          const row = checkLedger.get(g.bot_id, g.guard, dayKey) as { used: number } | undefined;
+          if (!row || Number(row.used) < Number(g.daily_cap)) {
+            throw new Error(
+              `Post-restore verification failed: bot_guard_ledger not saturated for ${g.bot_id}/${g.guard}/${dayKey}`,
+            );
+          }
+        }
+      }
+    }
+
     if (tables.has("bot_approvals")) {
       const openCount = (
         verifyDb
@@ -1363,6 +1532,58 @@ async function sanitizeAndVerifyRestoredDeskDb(
         throw new Error(
           "Post-restore verification failed: unconsumed af_delegation_approvals remain",
         );
+      }
+    }
+
+    if (tables.has("af_delegations")) {
+      const activeCount = (
+        verifyDb
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM af_delegations
+             WHERE status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')`,
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeCount !== 0) {
+        throw new Error("Post-restore verification failed: non-terminal af_delegations remain");
+      }
+    }
+
+    if (tables.has("p4_rooms")) {
+      const activeCount = (
+        verifyDb
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM p4_rooms
+             WHERE state != 'ESTOPPED'
+                OR pending_bot_id IS NOT NULL
+                OR active_chain_id IS NOT NULL`,
+          )
+          .get() as { cnt: number }
+      ).cnt;
+      if (activeCount !== 0) {
+        throw new Error("Post-restore verification failed: active or pending p4_rooms remain");
+      }
+      const roomRows = verifyDb
+        .prepare("SELECT room_id, policy_epoch FROM p4_rooms")
+        .all() as Array<{ room_id: string; policy_epoch: number }>;
+      for (const room of roomRows) {
+        const expected = expectedRoomEpochs.get(room.room_id);
+        if (expected !== undefined && Number(room.policy_epoch) !== expected) {
+          throw new Error(
+            `Post-restore verification failed: p4_rooms.policy_epoch mismatch for ${room.room_id}`,
+          );
+        }
+      }
+    }
+
+    if (tables.has("p4_room_chains")) {
+      const openCount = (
+        verifyDb
+          .prepare("SELECT COUNT(*) AS cnt FROM p4_room_chains WHERE status = 'open'")
+          .get() as { cnt: number }
+      ).cnt;
+      if (openCount !== 0) {
+        throw new Error("Post-restore verification failed: open p4_room_chains remain");
       }
     }
 
@@ -1479,6 +1700,23 @@ async function sanitizeAndVerifyRestoredDeskDb(
         }
       }
     }
+
+    if (tables.has("desk_flags")) {
+      const sanitizedFlag = verifyDb
+        .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
+        .get() as { value: string } | undefined;
+      if (sanitizedFlag?.value !== "1") {
+        throw new Error("Post-restore verification failed: post_restore_sanitized flag not set");
+      }
+      if (liveEstopActive) {
+        const estopFlag = verifyDb
+          .prepare("SELECT value FROM desk_flags WHERE key = 'estop'")
+          .get() as { value: string } | undefined;
+        if (estopFlag?.value !== "1") {
+          throw new Error("Post-restore verification failed: live estop flag not preserved");
+        }
+      }
+    }
   } finally {
     verifyDb.close();
   }
@@ -1486,12 +1724,17 @@ async function sanitizeAndVerifyRestoredDeskDb(
   return {
     sanitizedDeskDb: true,
     bumpedBotEpochs,
+    bumpedRoomEpochs,
     voidedApprovals,
     voidedTickets,
     uncertainVaultUses,
     pausedRoutines,
     estoppedRuns,
     uncertainRunSteps,
+    cancelledDelegations,
+    estoppedRooms,
+    haltedRoomChains,
+    saturatedGuardLedgers,
   };
 }
 
@@ -1501,6 +1744,7 @@ export interface RestoreEncryptedBackupOptions {
   passphrase?: string;
   keychainKey?: Buffer;
   livePolicyEpochs?: Readonly<Record<string, number>>;
+  liveEstopActive?: boolean;
   postRestoreState?: RestoreSafetySnapshot;
 }
 
@@ -1515,6 +1759,7 @@ export interface RestoreEncryptedBackupResult {
 export async function restoreEncryptedBackup(
   options: RestoreEncryptedBackupOptions,
 ): Promise<RestoreEncryptedBackupResult> {
+  const livePolicyEpochMap = normalizeLivePolicyEpochs(options.livePolicyEpochs);
   if (!options.passphrase && !options.keychainKey) {
     throw new Error("Either passphrase or keychainKey is required to restore backup");
   }
@@ -1709,7 +1954,8 @@ export async function restoreEncryptedBackup(
       if (stagedDeskDbPath) {
         sqliteSanitization = await sanitizeAndVerifyRestoredDeskDb(
           stagedDeskDbPath,
-          options.livePolicyEpochs ?? {},
+          livePolicyEpochMap,
+          options.liveEstopActive === true,
         );
       }
 
