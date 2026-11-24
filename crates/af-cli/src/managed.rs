@@ -3480,7 +3480,7 @@ fn hold_cancelled_fanout_allocations<'a>(
         if crate::scope::latest_attempt_for_task(records, task) != Some(c.attempt) {
             continue;
         }
-        if crate::scope::task_leaf_has_members(lookup, common, run, task, c.attempt) {
+        if !crate::scope::task_leaf_proven_empty(lookup, common, run, task, c.attempt) {
             continue;
         }
         out.insert(task, c.attempt);

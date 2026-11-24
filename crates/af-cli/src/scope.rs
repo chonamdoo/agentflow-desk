@@ -9798,6 +9798,32 @@ pub fn task_leaf_has_members(
     }
 }
 
+pub fn task_leaf_proven_empty(
+    scope_lookup: &RunScopeLookup,
+    common: &Path,
+    run: &str,
+    task: &str,
+    attempt: u64,
+) -> bool {
+    let leaf_name = format!("task-{task}-{attempt}");
+    match scope_lookup {
+        RunScopeLookup::Active { scope, .. } => match scope.open_leaf(&leaf_name) {
+            Ok(Some(leaf)) => matches!(leaf.populated(), Ok(false)),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+        RunScopeLookup::ActiveGradeC { .. } => list_grade_c_receipts_checked(common, run)
+            .ok()
+            .is_some_and(|receipts| {
+                !receipts
+                    .into_iter()
+                    .any(|(_, rc)| rc.leaf == leaf_name && rc.child.is_some())
+            }),
+        RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped => true,
+        RunScopeLookup::Error(_) => false,
+    }
+}
+
 /// Kill and confirm removal of a `task-<task>-<attempt>` leaf; fails closed if still populated.
 pub fn kill_and_confirm_task_leaf(
     common: &Path,
