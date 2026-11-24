@@ -9,6 +9,7 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { type AfdeskFlags, DEFAULT_AFDESK_FLAGS, isAfdeskFeatureEnabled } from "../afdesk-flags";
+import { RESPONSE_EXECUTORS } from "../routes/af";
 import {
   badRequest,
   conflict,
@@ -21,10 +22,9 @@ import type { AfBoardProjectBoard, AfBoardRunRow } from "./projection-types";
 import {
   CardIdSchema,
   NonEmptyTextSchema,
-  ProviderOrPresetSchema,
+  refineFlowReason,
   SafeIdSchema,
-  SafeNonFlagTextSchema,
-  StartSchema,
+  StartBaseObject,
   UuidSchema,
 } from "./routes-schemas";
 import {
@@ -34,10 +34,13 @@ import {
   type AfCall,
   type AfInvokerLike,
   type AfResult,
+  type AfRouteEntry,
   type AfStartTarget,
   type BoardAction,
   extractRunActions,
   invokeAf,
+  isValidArgv,
+  toAfInvokeFn,
 } from "./routes-table";
 
 const ACTION_TOKEN_BYTES = 24;
@@ -46,45 +49,28 @@ const MIN_TOKEN_TTL_MS = 1;
 const MAX_TOKEN_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_TOKENS = 1024;
 const MAX_ALLOWED_TOKENS = 10_000;
-const OPAQUE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const MAX_TOKENS_PER_SLOT = 4;
+const OPAQUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$/;
+const VALID_DESIRED_STATES = new Set(["live", "paused", "held", "aborted", "done", "unknown"]);
 
 export const BridgeActionTokenSchema = z.string().regex(OPAQUE_TOKEN_RE);
 
-export const BridgeStartSchema = z
-  .object({
+export const BridgeStartSchema = StartBaseObject.omit({
+  request_id: true,
+  allowDirty: true,
+  reuseExistingWorktree: true,
+  noApproval: true,
+  budget: true,
+  managed: true,
+})
+  .extend({
     op: z.literal("start"),
-    project: SafeIdSchema,
-    card: CardIdSchema.optional(),
     request_id: UuidSchema.optional(),
-    title: NonEmptyTextSchema,
-    provider: ProviderOrPresetSchema,
-    task: SafeNonFlagTextSchema,
-    composition: SafeNonFlagTextSchema.optional(),
-    route: SafeNonFlagTextSchema.optional(),
-    flow: SafeNonFlagTextSchema.optional(),
-    reason: NonEmptyTextSchema.optional(),
-    spec: SafeNonFlagTextSchema.optional(),
-    profile: SafeNonFlagTextSchema.optional(),
-    model: z.union([SafeNonFlagTextSchema, z.array(SafeNonFlagTextSchema)]).optional(),
-    allowDirty: z.boolean().optional(),
-    reuseExistingWorktree: z.boolean().optional(),
-    noApproval: z.boolean().optional(),
-    budget: z.number().positive().finite().optional(),
-    managed: z.boolean().optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
     const { op: _op, ...startInput } = val;
-    const parsed = StartSchema.safeParse(startInput);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        ctx.addIssue({
-          code: "custom",
-          path: issue.path,
-          message: issue.message,
-        });
-      }
-    }
+    refineFlowReason(startInput, ctx, true);
   });
 
 export const BridgeAbortSchema = z.union([
@@ -140,6 +126,10 @@ export type BridgeAbortCommand = z.infer<typeof BridgeAbortSchema>;
 export type BridgeStatusCommand = z.infer<typeof BridgeStatusSchema>;
 export type BridgeActCommand = z.infer<typeof BridgeActSchema>;
 export type BridgeCommand = z.infer<typeof BridgeCommandSchema>;
+
+export interface BridgeCallerContext {
+  readonly human?: boolean;
+}
 
 export interface ExternalCompletionClaim {
   readonly claimedComplete?: boolean;
@@ -202,6 +192,10 @@ export interface AfControlBridgeOptions {
   readonly tokenTtlMs?: number;
   readonly maxTokens?: number;
   readonly now?: () => number;
+  readonly testMode?: boolean;
+  readonly newRequestId?: () => string;
+  readonly newCardId?: () => string;
+  readonly onBackgroundError?: (op: string, error: unknown) => void;
 }
 
 interface ActionTokenRecord {
@@ -210,6 +204,7 @@ interface ActionTokenRecord {
   readonly run: string;
   readonly op: "approve" | "spec_approve" | "spec_confirm" | "decide";
   readonly actionKey: string;
+  readonly slotKey: string;
   readonly argv: readonly string[];
   readonly choiceKey?: string;
   readonly choiceLabel?: string;
@@ -231,27 +226,40 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-function isValidArgv(argv: unknown): argv is readonly string[] {
-  return (
-    Array.isArray(argv) &&
-    argv.length > 0 &&
-    argv.every((item) => typeof item === "string" && item.length > 0)
-  );
+function isHumanApprovalOp(op: ActionTokenRecord["op"]): boolean {
+  return op === "approve" || op === "spec_approve" || op === "spec_confirm";
 }
 
-function defaultResolveStartTarget(candidate: unknown, card: string | undefined): AfStartTarget {
-  const parsed = UuidSchema.safeParse(candidate);
-  const requestId = parsed.success ? parsed.data : randomUUID();
-  return {
-    requestId,
-    origin: card !== undefined ? `card:${card}` : `request:${requestId}`,
-  };
+function actionLockKey(project: string, run: string, actionKey: string): string {
+  return `${project}\0${run}\0${actionKey}`;
+}
+
+function actionSlotKey(
+  project: string,
+  run: string,
+  actionKey: string,
+  choiceKey: string | undefined,
+): string {
+  return `${project}\0${run}\0${actionKey}\0${choiceKey ?? ""}`;
+}
+
+function isValidBoardRunRow(value: unknown): value is AfBoardRunRow {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Partial<AfBoardRunRow>;
+  return (
+    typeof row.run === "string" &&
+    row.run.length > 0 &&
+    typeof row.desired === "string" &&
+    VALID_DESIRED_STATES.has(row.desired) &&
+    typeof row.card_state === "string" &&
+    typeof row.waiting_on === "string"
+  );
 }
 
 export function isBoardRunComplete(
   row: Pick<AfBoardRunRow, "desired" | "card_state"> | null | undefined,
 ): boolean {
-  if (!row) return false;
+  if (!row || typeof row !== "object") return false;
   return row.desired === "done";
 }
 
@@ -260,7 +268,8 @@ export function evaluateBoardRunCompletion(
   runId: string,
   externalClaim?: ExternalCompletionClaim,
 ): BoardCompletionAuthority {
-  const row = board.runs.find((item) => item.run === runId);
+  const runs = Array.isArray(board?.runs) ? board.runs : [];
+  const row = runs.find((item) => isValidBoardRunRow(item) && item.run === runId);
   const complete = isBoardRunComplete(row);
   const hasExternalCompletionClaim =
     externalClaim !== undefined &&
@@ -285,18 +294,14 @@ function parseBoardOutput(result: AfResult): AfBoardProjectBoard {
     throw new ServiceError(
       502,
       "af_status_failed",
-      result.stderr.trim() || `af status --board exited with code ${result.code}`,
+      `af status --board failed with exit code ${result.code}`,
     );
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(result.stdout);
-  } catch (error) {
-    throw new ServiceError(
-      502,
-      "invalid_board_json",
-      error instanceof Error ? error.message : "Invalid JSON from af status --board",
-    );
+  } catch {
+    throw new ServiceError(502, "invalid_board_json", "Invalid JSON from af status --board");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new ServiceError(502, "invalid_board_json", "Expected object from af status --board");
@@ -305,7 +310,29 @@ function parseBoardOutput(result: AfResult): AfBoardProjectBoard {
   if (!Array.isArray(board.runs)) {
     throw new ServiceError(502, "invalid_board_json", "Expected runs array from af status --board");
   }
+  for (const row of board.runs) {
+    if (!isValidBoardRunRow(row)) {
+      throw new ServiceError(
+        502,
+        "invalid_board_json",
+        "Expected valid run rows from af status --board",
+      );
+    }
+  }
   return board as AfBoardProjectBoard;
+}
+
+function sanitizeStartErrorMessage(code: string): string {
+  if (code === "af_start_timeout") return "af start timed out";
+  if (code === "invalid_start_response") return "af start did not confirm the requested run";
+  return "af start failed";
+}
+
+function sanitizeOperationResult(result: AfOperationResult): AfOperationResult {
+  return {
+    ...result,
+    stderr: "",
+  };
 }
 
 function resolveLiveActionMatch(
@@ -381,7 +408,12 @@ export class AfControlBridge {
   private readonly tokenTtlMs: number;
   private readonly maxTokens: number;
   private readonly now: () => number;
+  private readonly testMode: boolean;
+  private readonly newRequestId: () => string;
+  private readonly newCardId: () => string;
+  private readonly onBackgroundError?: (op: string, error: unknown) => void;
   private readonly tokens = new Map<string, ActionTokenRecord>();
+  private readonly activeActions = new Set<string>();
 
   constructor(options: AfControlBridgeOptions) {
     this.invoker = options.invoker;
@@ -392,6 +424,10 @@ export class AfControlBridge {
     this.tokenTtlMs = clampTokenTtlMs(options.tokenTtlMs);
     this.maxTokens = clampMaxTokens(options.maxTokens);
     this.now = options.now ?? (() => Date.now());
+    this.testMode = options.testMode === true;
+    this.newRequestId = options.newRequestId ?? randomUUID;
+    this.newCardId = options.newCardId ?? randomUUID;
+    this.onBackgroundError = options.onBackgroundError;
   }
 
   private assertEnabled(): void {
@@ -404,50 +440,74 @@ export class AfControlBridge {
     }
   }
 
-  private pruneTokens(nowMs: number): void {
+  private pruneTokens(nowMs: number, slotKey: string): void {
     for (const [hash, record] of this.tokens) {
-      if (isTokenExpired(record, nowMs)) {
+      if (record.used || isTokenExpired(record, nowMs)) {
         this.tokens.delete(hash);
       }
     }
-    if (this.tokens.size >= this.maxTokens) {
-      for (const [hash, record] of this.tokens) {
-        if (record.used) {
-          this.tokens.delete(hash);
-          if (this.tokens.size < this.maxTokens) break;
-        }
+
+    const slotHashes: string[] = [];
+    for (const [hash, record] of this.tokens) {
+      if (record.slotKey === slotKey) {
+        slotHashes.push(hash);
       }
     }
-    while (this.tokens.size >= this.maxTokens) {
-      const oldestKey = this.tokens.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.tokens.delete(oldestKey);
+    while (slotHashes.length >= MAX_TOKENS_PER_SLOT) {
+      const oldestSlotHash = slotHashes.shift();
+      if (oldestSlotHash === undefined) break;
+      this.tokens.delete(oldestSlotHash);
+    }
+
+    if (this.tokens.size >= this.maxTokens) {
+      throw new ServiceError(
+        503,
+        "action_token_capacity",
+        "Action token capacity exhausted; retry after active tokens expire",
+      );
     }
   }
 
-  private mintToken(spec: Omit<ActionTokenRecord, "tokenHash" | "expiresAt" | "used">): {
+  private cancelSiblingTokens(project: string, run: string, actionKey: string): void {
+    for (const record of this.tokens.values()) {
+      if (record.project === project && record.run === run && record.actionKey === actionKey) {
+        record.used = true;
+      }
+    }
+  }
+
+  private mintToken(
+    spec: Omit<ActionTokenRecord, "tokenHash" | "slotKey" | "expiresAt" | "used">,
+  ): {
     token: string;
     expiresAt: number;
   } {
     const nowMs = this.now();
-    this.pruneTokens(nowMs);
-    const token = randomBytes(ACTION_TOKEN_BYTES).toString("base64url");
+    const slotKey = actionSlotKey(spec.project, spec.run, spec.actionKey, spec.choiceKey);
+    this.pruneTokens(nowMs, slotKey);
+    const token = `tok_${randomBytes(ACTION_TOKEN_BYTES).toString("base64url")}`;
     const tokenHash = hashToken(token);
     const expiresAt = nowMs + this.tokenTtlMs;
     this.tokens.set(tokenHash, {
       ...spec,
       tokenHash,
+      slotKey,
       expiresAt,
       used: false,
     });
     return { token, expiresAt };
   }
 
-  private issueActionsForRun(project: string, row: AfBoardRunRow): BridgeOfferedAction[] {
+  private issueActionsForRun(
+    project: string,
+    row: AfBoardRunRow,
+    isHuman: boolean,
+  ): BridgeOfferedAction[] {
     const actions = extractRunActions(row);
     const offered: BridgeOfferedAction[] = [];
     for (const action of actions) {
       if (action.op === "approve" || action.op === "spec_approve" || action.op === "spec_confirm") {
+        if (!isHuman) continue;
         const actionKey = afActionKey(action);
         if (!isValidArgv(action.argv) || actionKey === null) continue;
         const { token, expiresAt } = this.mintToken({
@@ -534,15 +594,47 @@ export class AfControlBridge {
     return offered;
   }
 
+  private resolveStartTarget(candidate: unknown, card: string | undefined): AfStartTarget {
+    let requestId: string;
+    if (candidate !== undefined) {
+      if (!this.testMode) {
+        throw badRequest(
+          "Client-supplied request_id is only allowed in testMode",
+          "client_request_id_forbidden",
+        );
+      }
+      const parsedReqId = UuidSchema.safeParse(candidate);
+      if (!parsedReqId.success) {
+        throw badRequest("Invalid request_id UUID", "invalid_request_id");
+      }
+      requestId = parsedReqId.data;
+    } else {
+      requestId = this.newRequestId();
+    }
+    const resolvedCard = card ?? this.newCardId();
+    if (!CardIdSchema.safeParse(resolvedCard).success) {
+      throw new ServiceError(500, "invalid_card_id", "Generated card ID is invalid");
+    }
+    return {
+      requestId,
+      origin: `card:${resolvedCard}`,
+    };
+  }
+
   private buildContext(
     cwd: string,
     readRunActions: (project: string, run: string) => Promise<readonly BoardAction[]>,
+    onStartTarget?: (target: AfStartTarget) => void,
   ): AfBuildContext {
     return {
       cwd,
       homeDir: this.homeDir,
       getHostId: this.getHostId,
-      resolveStartTarget: defaultResolveStartTarget,
+      resolveStartTarget: (candidate, card) => {
+        const target = this.resolveStartTarget(candidate, card);
+        onStartTarget?.(target);
+        return target;
+      },
       readRunActions,
     };
   }
@@ -554,30 +646,47 @@ export class AfControlBridge {
     return parseBoardOutput(result);
   }
 
-  private async executeWriteCall(
+  private async executeRouteWriteCall(
     op: "start" | "abort" | "act",
     project: string,
+    route: AfRouteEntry,
     call: AfCall,
-    mapResult?: (result: AfOperationResult, call: AfCall) => AfOperationResult,
+    isHuman: boolean,
+    expectedStartTarget?: AfStartTarget,
   ): Promise<BridgeMutationResult> {
-    const raw = await invokeAf(this.invoker, call);
-    const operationResult: AfOperationResult = {
-      code: raw.code,
-      stdout: raw.stdout,
-      stderr: raw.stderr,
-      timedOut: raw.timedOut,
-    };
-    const mapped = mapResult ? mapResult(operationResult, call) : operationResult;
+    const callWithPrincipal: AfCall = { ...call, human: isHuman };
+    const executed = await RESPONSE_EXECUTORS[route.responseMode](
+      toAfInvokeFn(this.invoker),
+      callWithPrincipal,
+      expectedStartTarget,
+      (error) => {
+        this.onBackgroundError?.(op, error);
+      },
+    );
+    if (executed.status !== 200) {
+      throw new ServiceError(
+        executed.status,
+        executed.body.error.code,
+        sanitizeStartErrorMessage(executed.body.error.code),
+      );
+    }
+    const mapped = route.mapResult
+      ? route.mapResult(executed.body, callWithPrincipal)
+      : executed.body;
     return {
       op,
       project,
-      result: mapped,
-      executedArgv: [...call.argv],
+      result: sanitizeOperationResult(mapped),
+      executedArgv: [...callWithPrincipal.argv],
     };
   }
 
-  async execute(rawCommand: unknown): Promise<BridgeExecuteResult> {
+  async execute(
+    rawCommand: unknown,
+    caller: BridgeCallerContext = {},
+  ): Promise<BridgeExecuteResult> {
     this.assertEnabled();
+    const isHuman = caller.human === true;
     const parsed = BridgeCommandSchema.safeParse(rawCommand);
     if (!parsed.success) {
       throw badRequest(
@@ -602,7 +711,7 @@ export class AfControlBridge {
         complete: isBoardRunComplete(row),
         authority: "af_status_board",
         waitingOn: row.waiting_on,
-        actions: this.issueActionsForRun(command.project, row),
+        actions: this.issueActionsForRun(command.project, row, isHuman),
       }));
       return {
         op: "status",
@@ -614,9 +723,23 @@ export class AfControlBridge {
     if (command.op === "start") {
       const { op: _op, ...startPayload } = command;
       const startInput = AF_ROUTES.start.schema.parse(startPayload);
-      const ctx = this.buildContext(cwd, async () => []);
+      let expectedStartTarget: AfStartTarget | undefined;
+      const ctx = this.buildContext(
+        cwd,
+        async () => [],
+        (target) => {
+          expectedStartTarget = target;
+        },
+      );
       const call = await AF_ROUTES.start.buildCall(startInput, ctx);
-      return this.executeWriteCall("start", command.project, call, AF_ROUTES.start.mapResult);
+      return this.executeRouteWriteCall(
+        "start",
+        command.project,
+        AF_ROUTES.start,
+        call,
+        isHuman,
+        expectedStartTarget,
+      );
     }
 
     if (command.op === "abort") {
@@ -625,13 +748,17 @@ export class AfControlBridge {
       const abortInput = route.schema.parse(abortPayload);
       const ctx = this.buildContext(cwd, async () => []);
       const call = await route.buildCall(abortInput, ctx);
-      return this.executeWriteCall("abort", command.project, call, route.mapResult);
+      return this.executeRouteWriteCall("abort", command.project, route, call, isHuman);
     }
 
-    return this.executeAct(command, cwd);
+    return this.executeAct(command, cwd, isHuman);
   }
 
-  private async executeAct(command: BridgeActCommand, cwd: string): Promise<BridgeMutationResult> {
+  private async executeAct(
+    command: BridgeActCommand,
+    cwd: string,
+    isHuman: boolean,
+  ): Promise<BridgeMutationResult> {
     const tokenHash = hashToken(command.action_id);
     const record = this.tokens.get(tokenHash);
     if (!record) {
@@ -641,6 +768,12 @@ export class AfControlBridge {
       throw forbidden(
         "Action token does not match requested project",
         "action_token_scope_mismatch",
+      );
+    }
+    if (isHumanApprovalOp(record.op) && !isHuman) {
+      throw forbidden(
+        "Approval actions require an authenticated human caller",
+        "human_principal_required",
       );
     }
     if (isTokenExpired(record, this.now())) {
@@ -657,36 +790,47 @@ export class AfControlBridge {
       throw badRequest("Unexpected text response for non-text action", "unexpected_action_text");
     }
 
+    const lockKey = actionLockKey(record.project, record.run, record.actionKey);
+    if (this.activeActions.has(lockKey)) {
+      throw conflict("Action is already in progress", "action_in_progress");
+    }
+
     record.used = true;
+    this.cancelSiblingTokens(record.project, record.run, record.actionKey);
+    this.activeActions.add(lockKey);
 
-    const board = await this.fetchLiveBoard(command.project, cwd);
-    const liveRow = board.runs.find((row) => row.run === record.run);
-    if (!liveRow) {
-      throw conflict("Run is no longer available on board", "action_unavailable");
+    try {
+      const board = await this.fetchLiveBoard(command.project, cwd);
+      const liveRow = board.runs.find((row) => row.run === record.run);
+      if (!liveRow) {
+        throw conflict("Run is no longer available on board", "action_unavailable");
+      }
+      const liveActions = extractRunActions(liveRow);
+      const matched = resolveLiveActionMatch(record, liveActions);
+      if (!matched) {
+        throw conflict("Action is no longer available on live board", "action_unavailable");
+      }
+
+      const actInput = AF_ROUTES.act.schema.parse({
+        project: record.project,
+        run: record.run,
+        op: record.op,
+        index: matched.index,
+        action_key: record.actionKey,
+        ...(matched.choice !== undefined ? { choice: matched.choice } : {}),
+        ...(record.choiceKey !== undefined ? { choice_key: record.choiceKey } : {}),
+        ...(record.requiresText ? { text: command.text } : {}),
+      });
+
+      const ctx = this.buildContext(cwd, async () => liveActions);
+      const call = await AF_ROUTES.act.buildCall(actInput, ctx);
+      if (!arraysEqual(call.argv, record.argv)) {
+        throw conflict("Resolved action argv diverged from issued token", "action_unavailable");
+      }
+
+      return await this.executeRouteWriteCall("act", command.project, AF_ROUTES.act, call, isHuman);
+    } finally {
+      this.activeActions.delete(lockKey);
     }
-    const liveActions = extractRunActions(liveRow);
-    const matched = resolveLiveActionMatch(record, liveActions);
-    if (!matched) {
-      throw conflict("Action is no longer available on live board", "action_unavailable");
-    }
-
-    const actInput = AF_ROUTES.act.schema.parse({
-      project: record.project,
-      run: record.run,
-      op: record.op,
-      index: matched.index,
-      action_key: record.actionKey,
-      ...(matched.choice !== undefined ? { choice: matched.choice } : {}),
-      ...(record.choiceKey !== undefined ? { choice_key: record.choiceKey } : {}),
-      ...(record.requiresText ? { text: command.text } : {}),
-    });
-
-    const ctx = this.buildContext(cwd, async () => liveActions);
-    const call = await AF_ROUTES.act.buildCall(actInput, ctx);
-    if (!arraysEqual(call.argv, record.argv)) {
-      throw conflict("Resolved action argv diverged from issued token", "action_unavailable");
-    }
-
-    return this.executeWriteCall("act", command.project, call, AF_ROUTES.act.mapResult);
   }
 }

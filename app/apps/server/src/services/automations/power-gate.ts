@@ -52,10 +52,10 @@ export type RunGateOutcome<TDelivered> =
       readonly wallElapsedMs: number;
     };
 
-export function createHostPowerStateProvider(): PowerStateProvider {
+export function createFailClosedPowerStateProvider(): PowerStateProvider {
   return {
-    isDarkWake: () => false,
-    isSettled: () => true,
+    isDarkWake: () => true,
+    isSettled: () => false,
     epoch: () => 0,
     holdAwake: (_reason: string) => () => {},
     awakeNow: () => Math.floor(process.uptime() * 1000),
@@ -66,7 +66,10 @@ export function createHostPowerStateProvider(): PowerStateProvider {
 export class BackgroundRunPower {
   private readonly provider: PowerStateProvider;
 
-  constructor(provider: PowerStateProvider = createHostPowerStateProvider()) {
+  constructor(provider: PowerStateProvider) {
+    if (!provider) {
+      throw new TypeError("BackgroundRunPower requires a PowerStateProvider");
+    }
     this.provider = provider;
   }
 

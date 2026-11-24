@@ -49,7 +49,7 @@ export interface AfRouteDeps {
 
 export type AfRouteResponse = AfOperationResult;
 
-type AfExecutionOutcome =
+export type AfExecutionOutcome =
   | { readonly status: 200; readonly body: AfRouteResponse }
   | {
       readonly status: 502 | 504;
@@ -142,7 +142,7 @@ function notifyBackgroundError(
 }
 
 async function invokeUntilExit(invoke: AfInvokeFn, call: AfCall): Promise<AfExecutionOutcome> {
-  const result = await invoke({ ...call, human: true });
+  const result = await invoke({ ...call, human: call.human ?? true });
   return {
     status: 200,
     body: {
@@ -166,7 +166,7 @@ function invokeUntilRequestedLine(
     const afPromise = Promise.resolve().then(() =>
       invoke({
         ...call,
-        human: true,
+        human: call.human ?? true,
         onLine: (line) => {
           call.onLine?.(line);
           if (httpSettled) return;
@@ -274,7 +274,7 @@ function invokeUntilRequestedLine(
   });
 }
 
-const RESPONSE_EXECUTORS: Readonly<
+export const RESPONSE_EXECUTORS: Readonly<
   Record<
     AfResponseMode,
     (

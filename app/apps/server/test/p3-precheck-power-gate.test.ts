@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BackgroundRunPower,
+  createFailClosedPowerStateProvider,
   type PowerStateProvider,
   runGate,
 } from "../src/services/automations/power-gate";
@@ -12,16 +16,40 @@ import {
 } from "../src/services/automations/precheck-runner";
 import { ServiceError } from "../src/services/errors";
 
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
-  it("allows only --model, --effort, and --add-dir and normalizes = forms", () => {
-    const res = validateExtraAgentArgs([
-      "--model",
-      "claude-sonnet-4-6",
-      "--effort=high",
-      "--add-dir",
-      "/tmp/extra-context",
-      "--add-dir=/tmp/second dir",
-    ]);
+  it("allows only --model, --effort, and confined --add-dir under allowedAddDirRoots and normalizes = forms", () => {
+    const root = createTempDir("p3-adddir-root-");
+    const extraDir = join(root, "extra-context");
+    const spacedDir = join(root, "second dir");
+    mkdirSync(extraDir);
+    mkdirSync(spacedDir);
+
+    const res = validateExtraAgentArgs(
+      [
+        "--model",
+        "claude-sonnet-4-6",
+        "--effort=high",
+        "--add-dir",
+        extraDir,
+        `--add-dir=${spacedDir}`,
+      ],
+      { allowedAddDirRoots: [root] },
+    );
     expect(res).toEqual({
       ok: true,
       args: [
@@ -30,11 +58,37 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
         "--effort",
         "high",
         "--add-dir",
-        "/tmp/extra-context",
+        realpathSync.native(extraDir),
         "--add-dir",
-        "/tmp/second dir",
+        realpathSync.native(spacedDir),
       ],
     });
+  });
+
+  it("rejects --add-dir path traversal, root, home tilde, unconfigured roots, files, and symlink escapes", () => {
+    const root = createTempDir("p3-adddir-allowed-");
+    const outside = createTempDir("p3-adddir-outside-");
+    const insideFile = join(root, "not-a-dir.txt");
+    writeFileSync(insideFile, "hi", "utf8");
+    const escapeLink = join(root, "escape-link");
+    symlinkSync(outside, escapeLink);
+
+    expect(validateExtraAgentArgs(["--add-dir", root]).ok).toBe(false);
+
+    const badDirs = [
+      "/",
+      "~",
+      "~/.ssh",
+      "../../..",
+      outside,
+      escapeLink,
+      insideFile,
+      join(root, "does-not-exist"),
+    ];
+    for (const dir of badDirs) {
+      const checked = validateExtraAgentArgs(["--add-dir", dir], { allowedAddDirRoots: [root] });
+      expect(checked.ok, `expected rejection for --add-dir ${dir}`).toBe(false);
+    }
   });
 
   it("rejects YOLO, permission, approval, sandbox, config, unknown flags, and flag smuggling (B11)", () => {
@@ -76,7 +130,36 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     );
   });
 
-  it("gates LLM launch on precheck exit-0 and skips launch on non-zero exit or timeout", async () => {
+  it("strips server secrets and restricted env vars from precheck child processes", async () => {
+    const prevApiKey = process.env.OPENAI_API_KEY;
+    const prevCodeden = process.env.CODEDEN_AUTH_TOKEN;
+    const prevHuman = process.env.AF_HUMAN_SURFACE;
+    process.env.OPENAI_API_KEY = "sk-should-not-leak";
+    process.env.CODEDEN_AUTH_TOKEN = "codeden-secret";
+    process.env.AF_HUMAN_SURFACE = "1";
+    try {
+      const res = await runPrecheck({
+        command: process.execPath,
+        args: [
+          "-e",
+          "process.stdout.write(JSON.stringify({k:process.env.OPENAI_API_KEY??null,c:process.env.CODEDEN_AUTH_TOKEN??null,h:process.env.AF_HUMAN_SURFACE??null,s:process.env.EXTRA_SECRET_TOKEN??null}))",
+        ],
+        cwd: process.cwd(),
+        env: { EXTRA_SECRET_TOKEN: "also-stripped" },
+      });
+      expect(res.shouldRun).toBe(true);
+      expect(JSON.parse(res.stdout)).toEqual({ k: null, c: null, h: null, s: null });
+    } finally {
+      if (prevApiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevApiKey;
+      if (prevCodeden === undefined) delete process.env.CODEDEN_AUTH_TOKEN;
+      else process.env.CODEDEN_AUTH_TOKEN = prevCodeden;
+      if (prevHuman === undefined) delete process.env.AF_HUMAN_SURFACE;
+      else process.env.AF_HUMAN_SURFACE = prevHuman;
+    }
+  });
+
+  it("gates LLM launch on precheck exit-0, re-checks abort before launch, and skips launch on non-zero exit", async () => {
     const launchSkipped = vi.fn(async () => "launched");
     const nonZero = await runWithPrecheck({
       precheck: {
@@ -122,17 +205,56 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: "disallowed_extra_agent_arg" });
     expect(launchOnDisallowed).not.toHaveBeenCalled();
+
+    let lateAborted = false;
+    const lateAbortSignal = {
+      get aborted() {
+        return lateAborted;
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {
+        lateAborted = true;
+      },
+    } as unknown as AbortSignal;
+    const launchOnLateAbort = vi.fn(async () => "never");
+    const lateAbortRes = await runWithPrecheck({
+      precheck: {
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        cwd: process.cwd(),
+        signal: lateAbortSignal,
+      },
+      launch: launchOnLateAbort,
+    });
+    expect(lateAbortRes.launched).toBe(false);
+    expect(lateAbortRes.precheck.aborted).toBe(true);
+    expect(lateAbortRes.precheck.shouldRun).toBe(false);
+    expect(launchOnLateAbort).not.toHaveBeenCalled();
   });
 
-  it("enforces timeout, AbortSignal, and maxOutputBytes bounds in runPrecheck", async () => {
-    const timedOut = await runPrecheck({
+  it("enforces timeout even with grandchild holding stdout open, handles signal-killed child, AbortSignal, spawn errors, and UTF-8 safe truncation", async () => {
+    const grandchildStarted = Date.now();
+    const grandchildTimedOut = await runPrecheck({
       command: process.execPath,
-      args: ["-e", "setTimeout(() => {}, 10000)"],
+      args: [
+        "-e",
+        "const cp = require('node:child_process'); cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'inherit' }); setTimeout(() => {}, 60000);",
+      ],
       cwd: process.cwd(),
-      timeoutMs: 120,
+      timeoutMs: 150,
     });
-    expect(timedOut.shouldRun).toBe(false);
-    expect(timedOut.timedOut).toBe(true);
+    expect(grandchildTimedOut.shouldRun).toBe(false);
+    expect(grandchildTimedOut.timedOut).toBe(true);
+    expect(Date.now() - grandchildStarted).toBeLessThan(4_000);
+
+    const signalKilled = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.kill(process.pid, 'SIGTERM')"],
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+    });
+    expect(signalKilled.shouldRun).toBe(false);
+    expect(signalKilled.signal).toBe("SIGTERM");
 
     const controller = new AbortController();
     const abortPromise = runPrecheck({
@@ -147,15 +269,16 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(aborted.shouldRun).toBe(false);
     expect(aborted.aborted).toBe(true);
 
-    const truncated = await runPrecheck({
+    const truncatedUtf8 = await runPrecheck({
       command: process.execPath,
-      args: ["-e", "process.stdout.write('x'.repeat(2048))"],
+      args: ["-e", "process.stdout.write('€'.repeat(200))"],
       cwd: process.cwd(),
       maxOutputBytes: 256,
     });
-    expect(truncated.shouldRun).toBe(true);
-    expect(truncated.truncated).toBe(true);
-    expect(truncated.stdout.length).toBeLessThanOrEqual(256);
+    expect(truncatedUtf8.shouldRun).toBe(true);
+    expect(truncatedUtf8.truncated).toBe(true);
+    expect(Buffer.byteLength(truncatedUtf8.stdout, "utf8")).toBeLessThanOrEqual(256);
+    expect(truncatedUtf8.stdout).not.toContain("\uFFFD");
 
     const nanOutputBound = await runPrecheck({
       command: process.execPath,
@@ -166,6 +289,14 @@ describe("P3-1 precheck runner & --extra-agent-args allowlist (B11)", () => {
     expect(nanOutputBound.shouldRun).toBe(true);
     expect(nanOutputBound.truncated).toBe(false);
     expect(nanOutputBound.stdout).toBe("ok");
+
+    const spawnErr = await runPrecheck({
+      command: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: join(tmpdir(), `nonexistent-precheck-cwd-${Date.now()}`),
+    });
+    expect(spawnErr.shouldRun).toBe(false);
+    expect(spawnErr.errorCode).toBeDefined();
   });
 });
 
@@ -226,6 +357,24 @@ describe("P3-1 BackgroundRunPower & runGate dark-wake epoch guard (B12b)", () =>
     };
   }
 
+  it("requires an explicit PowerStateProvider and fails closed with createFailClosedPowerStateProvider", async () => {
+    expect(() => new BackgroundRunPower(undefined as unknown as PowerStateProvider)).toThrow(
+      TypeError,
+    );
+
+    const failClosed = new BackgroundRunPower(createFailClosedPowerStateProvider());
+    expect(failClosed.settled()).toBe(false);
+    expect(failClosed.checkFullWake()).toBe(false);
+    const deliver = vi.fn(async () => "never");
+    const outcome = await runGate(failClosed, {
+      reason: "fail-closed-check",
+      prepare: async () => "prepared",
+      deliver,
+    });
+    expect(outcome.status).toBe("deferred");
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it("defers immediately during dark wake or unsettled state without acquiring holdAwake or calling deliver", async () => {
     const darkState = createFakePowerState({ darkWake: true, settled: true, epoch: 3 });
     const darkPower = new BackgroundRunPower(darkState.provider);
@@ -265,11 +414,22 @@ describe("P3-1 BackgroundRunPower & runGate dark-wake epoch guard (B12b)", () =>
     expect(unsettledState.stats().totalHoldsAcquired).toBe(0);
   });
 
-  it("defers delivery synchronously in beforeDelivery() when power epoch flips mid-prepare and always releases holdAwake (B12b)", async () => {
+  it("defers when lease is already released and defers when power epoch flips mid-prepare while releasing holdAwake (B12b)", async () => {
     const state = createFakePowerState({ darkWake: false, settled: true, epoch: 7 });
     const power = new BackgroundRunPower(state.provider);
-    const deliver = vi.fn(async () => "af-start-called");
 
+    const direct = power.beginRun("release-check");
+    expect(direct.ok).toBe(true);
+    if (!direct.ok) throw new Error("expected lease");
+    direct.lease.release();
+    expect(direct.lease.beforeDelivery()).toEqual({
+      allowed: false,
+      reason: "released",
+      initialEpoch: 7,
+      currentEpoch: 7,
+    });
+
+    const deliver = vi.fn(async () => "af-start-called");
     const outcome = await runGate(power, {
       reason: "automation-precheck",
       prepare: async () => {
@@ -292,8 +452,8 @@ describe("P3-1 BackgroundRunPower & runGate dark-wake epoch guard (B12b)", () =>
     expect(deliver).not.toHaveBeenCalled();
     expect(state.stats()).toEqual({
       activeHolds: 0,
-      totalHoldsAcquired: 1,
-      totalHoldsReleased: 1,
+      totalHoldsAcquired: 2,
+      totalHoldsReleased: 2,
     });
   });
 

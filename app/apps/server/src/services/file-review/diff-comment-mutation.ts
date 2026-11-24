@@ -1,4 +1,6 @@
+import { badRequest } from "../errors";
 import {
+  compareCodeUnits,
   compareDiffComments,
   type DiffComment,
   type DiffCommentAnchor,
@@ -22,6 +24,11 @@ export interface DiffCommentMergeResult {
   readonly preservedConcurrentIds: readonly string[];
 }
 
+export interface MergeDiffCommentMutationOptions {
+  readonly serverTimestamp?: string;
+  readonly now?: () => Date | string;
+}
+
 function anchorsEqual(a: DiffCommentAnchor, b: DiffCommentAnchor): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "line" && b.kind === "line") {
@@ -33,45 +40,48 @@ function anchorsEqual(a: DiffCommentAnchor, b: DiffCommentAnchor): boolean {
   return false;
 }
 
-function commentsEqual(a: DiffComment, b: DiffComment): boolean {
+function commentsMutableContentEqual(a: DiffComment, b: DiffComment): boolean {
   return (
     a.id === b.id &&
     a.filePath === b.filePath &&
     anchorsEqual(a.anchor, b.anchor) &&
     a.body === b.body &&
-    (a.resolved ?? false) === (b.resolved ?? false) &&
-    a.author === b.author &&
-    a.updatedAt === b.updatedAt
+    (a.resolved ?? false) === (b.resolved ?? false)
   );
 }
 
 function commentsContentEqual(a: DiffComment, b: DiffComment): boolean {
-  return (
-    a.id === b.id &&
-    a.filePath === b.filePath &&
-    anchorsEqual(a.anchor, b.anchor) &&
-    a.body === b.body &&
-    (a.resolved ?? false) === (b.resolved ?? false) &&
-    a.author === b.author
-  );
+  return commentsMutableContentEqual(a, b) && a.author === b.author;
 }
 
-function compareTimestamps(a: string, b: string): number {
-  const parsedA = Date.parse(a);
-  const parsedB = Date.parse(b);
-  if (Number.isFinite(parsedA) && Number.isFinite(parsedB) && parsedA !== parsedB) {
-    return parsedA < parsedB ? -1 : 1;
+function resolveServerTimestamp(options?: MergeDiffCommentMutationOptions): string {
+  if (typeof options?.serverTimestamp === "string" && options.serverTimestamp.trim().length > 0) {
+    return options.serverTimestamp;
   }
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
+  if (options?.now) {
+    const value = options.now();
+    return value instanceof Date ? value.toISOString() : value;
+  }
+  return new Date().toISOString();
 }
 
-function preferRequested(current: DiffComment, requested: DiffComment): boolean {
-  return compareTimestamps(requested.updatedAt, current.updatedAt) > 0;
-}
-
-function latestTimestamp(a: string, b: string): string {
-  return compareTimestamps(b, a) > 0 ? b : a;
+function withServerMetadata(
+  comment: DiffComment,
+  serverTimestamp: string,
+  immutableAuthor: string | undefined,
+  preserveAuthor: boolean,
+): DiffComment {
+  const resolved = comment.resolved === true;
+  const author = preserveAuthor ? immutableAuthor : comment.author;
+  return {
+    id: comment.id,
+    filePath: comment.filePath,
+    anchor: comment.anchor,
+    body: comment.body,
+    updatedAt: serverTimestamp,
+    ...(resolved ? { resolved: true } : {}),
+    ...(author !== undefined ? { author } : {}),
+  };
 }
 
 function diffCommentFields(a: DiffComment, b: DiffComment): string[] {
@@ -88,9 +98,10 @@ function mergeThreeWayComment(
   base: DiffComment,
   current: DiffComment,
   requested: DiffComment,
+  serverTimestamp: string,
 ): { merged: DiffComment; conflictFields: string[] } {
   const conflictFields: string[] = [];
-  const requestedWinsTie = preferRequested(current, requested);
+  let appliedRequestedChange = false;
 
   function mergeField<T>(
     fieldName: string,
@@ -103,10 +114,13 @@ function mergeThreeWayComment(
     const requestedChanged = !eq(requestedVal, baseVal);
     if (!currentChanged && !requestedChanged) return baseVal;
     if (currentChanged && !requestedChanged) return currentVal;
-    if (!currentChanged && requestedChanged) return requestedVal;
+    if (!currentChanged && requestedChanged) {
+      appliedRequestedChange = true;
+      return requestedVal;
+    }
     if (eq(currentVal, requestedVal)) return currentVal;
     conflictFields.push(fieldName);
-    return requestedWinsTie ? requestedVal : currentVal;
+    return currentVal;
   }
 
   const strictEq = <T>(x: T, y: T) => x === y;
@@ -126,8 +140,8 @@ function mergeThreeWayComment(
     requested.resolved ?? false,
     strictEq,
   );
-  const author = mergeField("author", base.author, current.author, requested.author, strictEq);
-  const updatedAt = latestTimestamp(current.updatedAt, requested.updatedAt);
+  const author = current.author ?? base.author;
+  const updatedAt = appliedRequestedChange ? serverTimestamp : current.updatedAt;
 
   const merged: DiffComment = {
     id: base.id,
@@ -142,9 +156,12 @@ function mergeThreeWayComment(
   return { merged, conflictFields };
 }
 
-function indexById(list: readonly DiffComment[]): Map<string, DiffComment> {
+function indexById(list: readonly DiffComment[], label: string): Map<string, DiffComment> {
   const map = new Map<string, DiffComment>();
   for (const item of list) {
+    if (map.has(item.id)) {
+      throw badRequest(`Duplicate comment id '${item.id}' in ${label}`, "duplicate_comment_id");
+    }
     map.set(item.id, item);
   }
   return map;
@@ -154,17 +171,19 @@ export function mergeDiffCommentMutation(
   base: readonly DiffComment[],
   current: readonly DiffComment[],
   requested: readonly DiffComment[],
+  options?: MergeDiffCommentMutationOptions,
 ): DiffCommentMergeResult {
-  const baseMap = indexById(base);
-  const currentMap = indexById(current);
-  const requestedMap = indexById(requested);
+  const serverTimestamp = resolveServerTimestamp(options);
+  const baseMap = indexById(base, "base");
+  const currentMap = indexById(current, "current");
+  const requestedMap = indexById(requested, "requested");
 
   const allIds = new Set<string>([...baseMap.keys(), ...currentMap.keys(), ...requestedMap.keys()]);
   const merged: DiffComment[] = [];
   const conflicts: DiffCommentConflict[] = [];
   const preservedConcurrentIds: string[] = [];
 
-  for (const id of [...allIds].sort((a, b) => a.localeCompare(b))) {
+  for (const id of [...allIds].sort(compareCodeUnits)) {
     const b = baseMap.get(id);
     const c = currentMap.get(id);
     const r = requestedMap.get(id);
@@ -176,31 +195,30 @@ export function mergeDiffCommentMutation(
     }
 
     if (!b && !c && r) {
-      merged.push(r);
+      merged.push(withServerMetadata(r, serverTimestamp, r.author, false));
       continue;
     }
 
     if (!b && c && r) {
       if (commentsContentEqual(c, r)) {
-        merged.push({ ...c, updatedAt: latestTimestamp(c.updatedAt, r.updatedAt) });
+        merged.push(c);
       } else {
-        const winner = preferRequested(c, r) ? r : c;
         const fields = diffCommentFields(c, r);
-        merged.push(winner);
+        merged.push(c);
         conflicts.push({
           id,
           kind: "add_add",
           fields,
           current: c,
           requested: r,
-          resolvedTo: winner,
+          resolvedTo: c,
         });
       }
       continue;
     }
 
     if (b && c && !r) {
-      if (commentsEqual(b, c)) {
+      if (commentsContentEqual(b, c)) {
         continue;
       }
       merged.push(c);
@@ -217,17 +235,18 @@ export function mergeDiffCommentMutation(
     }
 
     if (b && !c && r) {
-      if (commentsEqual(b, r)) {
+      if (commentsMutableContentEqual(b, r)) {
         continue;
       }
-      merged.push(r);
+      const restored = withServerMetadata(r, serverTimestamp, b.author, true);
+      merged.push(restored);
       conflicts.push({
         id,
         kind: "edit_delete",
         fields: ["deleted"],
         base: b,
         requested: r,
-        resolvedTo: r,
+        resolvedTo: restored,
       });
       continue;
     }
@@ -236,23 +255,23 @@ export function mergeDiffCommentMutation(
       continue;
     }
 
-    if (commentsEqual(c, r)) {
+    if (commentsMutableContentEqual(c, r)) {
       merged.push(c);
       continue;
     }
 
-    if (commentsEqual(b, c)) {
-      merged.push(r);
-      continue;
-    }
-
-    if (commentsEqual(b, r)) {
+    if (commentsMutableContentEqual(b, r)) {
       merged.push(c);
       preservedConcurrentIds.push(id);
       continue;
     }
 
-    const { merged: combined, conflictFields } = mergeThreeWayComment(b, c, r);
+    if (commentsContentEqual(b, c)) {
+      merged.push(withServerMetadata(r, serverTimestamp, b.author, true));
+      continue;
+    }
+
+    const { merged: combined, conflictFields } = mergeThreeWayComment(b, c, r, serverTimestamp);
     merged.push(combined);
     if (conflictFields.length > 0) {
       conflicts.push({

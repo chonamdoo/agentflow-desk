@@ -1,4 +1,7 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { agentEnv, isInsidePath } from "@codeden/providers";
 import { badRequest } from "../errors";
 
 const ALLOWED_EXTRA_AGENT_FLAGS = new Set(["--model", "--effort", "--add-dir"]);
@@ -12,6 +15,14 @@ const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
 const MIN_MAX_OUTPUT_BYTES = 256;
 const MAX_ALLOWED_OUTPUT_BYTES = 4 * 1024 * 1024;
 const KILL_GRACE_MS = 1_500;
+const CLOSE_DRAIN_FAST_MS = 50;
+const CLOSE_DRAIN_NORMAL_MS = 250;
+
+const isWindows = process.platform === "win32";
+
+export interface ValidateExtraAgentArgsOptions {
+  readonly allowedAddDirRoots?: readonly string[];
+}
 
 export type ExtraAgentArgsValidation =
   | { readonly ok: true; readonly args: readonly string[] }
@@ -52,26 +63,107 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-function validateFlagValue(flag: string, value: string): string | null {
-  if (value.length === 0 || value.trim().length === 0) {
-    return `${flag} requires a non-empty value`;
+function resolveAllowedRoots(roots: readonly string[] | undefined): string[] {
+  if (!roots || roots.length === 0) return [];
+  const resolved: string[] = [];
+  for (const root of roots) {
+    if (typeof root !== "string" || root.trim().length === 0 || hasControlChars(root)) continue;
+    try {
+      const real = realpathSync.native(resolve(root));
+      if (dirname(real) === real) continue;
+      if (statSync(real).isDirectory()) {
+        resolved.push(real);
+      }
+    } catch {
+      void 0;
+    }
   }
-  if (hasControlChars(value)) {
-    return `${flag} value must not contain control characters`;
-  }
-  if (value.trimStart().startsWith("-")) {
-    return `${flag} value must not start with '-'`;
-  }
-  if (flag === "--model" && !MODEL_VALUE_RE.test(value)) {
-    return "--model value contains unsupported characters";
-  }
-  if (flag === "--effort" && !ALLOWED_EFFORT_VALUES.has(value)) {
-    return `--effort value must be one of: ${[...ALLOWED_EFFORT_VALUES].join(", ")}`;
-  }
-  return null;
+  return resolved;
 }
 
-export function validateExtraAgentArgs(args: readonly string[]): ExtraAgentArgsValidation {
+function validateAddDirValue(
+  value: string,
+  allowedRoots: readonly string[],
+):
+  | { readonly ok: true; readonly canonical: string }
+  | { readonly ok: false; readonly reason: string } {
+  if (value === "~" || value.startsWith("~/") || value.startsWith("~\\")) {
+    return { ok: false, reason: "--add-dir must not use home-directory expansion (~)" };
+  }
+  if (allowedRoots.length === 0) {
+    return { ok: false, reason: "--add-dir requires configured allowedAddDirRoots" };
+  }
+  let candidate: string;
+  if (isAbsolute(value)) {
+    candidate = value;
+  } else if (allowedRoots.length === 1 && allowedRoots[0] !== undefined) {
+    candidate = resolve(allowedRoots[0], value);
+  } else {
+    return {
+      ok: false,
+      reason: "--add-dir requires an absolute path when multiple roots are configured",
+    };
+  }
+  let real: string;
+  try {
+    real = realpathSync.native(candidate);
+    if (!statSync(real).isDirectory()) {
+      return { ok: false, reason: "--add-dir target must be an existing directory" };
+    }
+  } catch {
+    return { ok: false, reason: "--add-dir target must be an existing directory" };
+  }
+  if (dirname(real) === real) {
+    return { ok: false, reason: "--add-dir must not target filesystem root" };
+  }
+  if (!allowedRoots.some((root) => isInsidePath(root, real))) {
+    return { ok: false, reason: "--add-dir target resolves outside allowed roots" };
+  }
+  return { ok: true, canonical: real };
+}
+
+function validateFlagValue(
+  flag: string,
+  value: string,
+  allowedRoots: readonly string[],
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: string } {
+  if (value.length === 0 || value.trim().length === 0) {
+    return { ok: false, reason: `${flag} requires a non-empty value` };
+  }
+  if (hasControlChars(value)) {
+    return { ok: false, reason: `${flag} value must not contain control characters` };
+  }
+  if (value.trimStart().startsWith("-")) {
+    return { ok: false, reason: `${flag} value must not start with '-'` };
+  }
+  if (flag === "--model") {
+    if (!MODEL_VALUE_RE.test(value)) {
+      return { ok: false, reason: "--model value contains unsupported characters" };
+    }
+    return { ok: true, value };
+  }
+  if (flag === "--effort") {
+    if (!ALLOWED_EFFORT_VALUES.has(value)) {
+      return {
+        ok: false,
+        reason: `--effort value must be one of: ${[...ALLOWED_EFFORT_VALUES].join(", ")}`,
+      };
+    }
+    return { ok: true, value };
+  }
+  if (flag === "--add-dir") {
+    const dirCheck = validateAddDirValue(value, allowedRoots);
+    if (!dirCheck.ok) return dirCheck;
+    return { ok: true, value: dirCheck.canonical };
+  }
+  return { ok: false, reason: `Flag '${flag}' is not permitted in --extra-agent-args` };
+}
+
+export function validateExtraAgentArgs(
+  args: readonly string[],
+  options?: ValidateExtraAgentArgsOptions,
+): ExtraAgentArgsValidation {
+  const allowedRoots = resolveAllowedRoots(options?.allowedAddDirRoots);
   const normalized: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
@@ -116,22 +208,25 @@ export function validateExtraAgentArgs(args: readonly string[]): ExtraAgentArgsV
       i += 1;
     }
 
-    const valueError = validateFlagValue(flag, value);
-    if (valueError !== null) {
+    const checked = validateFlagValue(flag, value, allowedRoots);
+    if (!checked.ok) {
       return {
         ok: false,
         rejectedArg: eqIndex >= 0 ? token : `${flag} ${value}`,
-        reason: valueError,
+        reason: checked.reason,
       };
     }
 
-    normalized.push(flag, value);
+    normalized.push(flag, checked.value);
   }
   return { ok: true, args: normalized };
 }
 
-export function assertValidExtraAgentArgs(args: readonly string[]): readonly string[] {
-  const result = validateExtraAgentArgs(args);
+export function assertValidExtraAgentArgs(
+  args: readonly string[],
+  options?: ValidateExtraAgentArgsOptions,
+): readonly string[] {
+  const result = validateExtraAgentArgs(args, options);
   if (!result.ok) {
     throw badRequest(`${result.reason}: ${result.rejectedArg}`, "disallowed_extra_agent_arg");
   }
@@ -161,14 +256,72 @@ function clampMaxOutputBytes(maxOutputBytes: number | undefined): number {
 function buildPrecheckEnv(
   override?: Readonly<Record<string, string | undefined>>,
 ): NodeJS.ProcessEnv {
-  const source = override ?? process.env;
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (value !== undefined) {
-      env[key] = value;
+  const base = agentEnv(
+    {
+      NO_COLOR: "1",
+      FORCE_COLOR: "0",
+      GIT_TERMINAL_PROMPT: "0",
+      GCM_INTERACTIVE: "never",
+    },
+    process.env,
+  );
+  if (!override) return base;
+  const filteredOverride = agentEnv({}, override);
+  return { ...base, ...filteredOverride };
+}
+
+function sliceValidUtf8Prefix(buf: Buffer, maxBytes: number): Buffer {
+  if (maxBytes <= 0) return Buffer.alloc(0);
+  if (buf.length <= maxBytes) return buf;
+  let end = maxBytes;
+  let leadIdx = end - 1;
+  while (leadIdx >= 0 && leadIdx >= end - 4 && ((buf[leadIdx] ?? 0) & 0xc0) === 0x80) {
+    leadIdx -= 1;
+  }
+  if (leadIdx >= 0) {
+    const lead = buf[leadIdx] ?? 0;
+    let expected = 1;
+    if ((lead & 0xe0) === 0xc0) expected = 2;
+    else if ((lead & 0xf0) === 0xe0) expected = 3;
+    else if ((lead & 0xf8) === 0xf0) expected = 4;
+    if (leadIdx + expected > end) {
+      end = leadIdx;
     }
   }
-  return env;
+  return buf.subarray(0, end);
+}
+
+function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (isWindows) {
+    if (signal === "SIGKILL") {
+      try {
+        spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+      } catch {
+        return;
+      }
+    }
+    try {
+      child.kill();
+    } catch {
+      return;
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+    return;
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      return;
+    }
+  }
 }
 
 export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> {
@@ -227,71 +380,44 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
   const timeoutMs = clampTimeoutMs(spec.timeoutMs);
   const maxOutputBytes = clampMaxOutputBytes(spec.maxOutputBytes);
 
-  return new Promise<PrecheckResult>((resolve) => {
-    const child = spawn(spec.command, [...args], {
-      cwd: spec.cwd,
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: buildPrecheckEnv(spec.env),
-    });
+  return new Promise<PrecheckResult>((resolvePromise) => {
+    let child: ChildProcess;
+    try {
+      child = spawn(spec.command, [...args], {
+        cwd: spec.cwd,
+        shell: false,
+        detached: !isWindows,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: buildPrecheckEnv(spec.env),
+      });
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      resolvePromise({
+        shouldRun: false,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        truncated: false,
+        stdout: "",
+        stderr: err?.message ?? String(error),
+        durationMs: Math.max(0, Date.now() - startedAt),
+        errorCode: err?.code ?? "spawn_error",
+      });
+      return;
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
-    let totalBytes = 0;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let truncated = false;
     let timedOut = false;
     let aborted = false;
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const terminateChild = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        return;
-      }
-      if (killTimer === undefined) {
-        killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            return;
-          }
-        }, KILL_GRACE_MS);
-        killTimer.unref();
-      }
-    };
-
-    const appendChunk = (target: Buffer[], chunk: Buffer) => {
-      if (totalBytes >= maxOutputBytes) {
-        truncated = true;
-        return;
-      }
-      const remaining = maxOutputBytes - totalBytes;
-      if (chunk.length <= remaining) {
-        target.push(chunk);
-        totalBytes += chunk.length;
-      } else {
-        target.push(chunk.subarray(0, remaining));
-        totalBytes += remaining;
-        truncated = true;
-      }
-    };
-
-    child.stdout?.on("data", (chunk: Buffer) => appendChunk(stdoutChunks, chunk));
-    child.stderr?.on("data", (chunk: Buffer) => appendChunk(stderrChunks, chunk));
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild();
-    }, timeoutMs);
-    timer.unref();
-
-    const onAbort = () => {
-      aborted = true;
-      terminateChild();
-    };
-    spec.signal?.addEventListener("abort", onAbort, { once: true });
+    let closeDrainTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (
       exitCode: number | null,
@@ -303,6 +429,7 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
       settled = true;
       clearTimeout(timer);
       if (killTimer !== undefined) clearTimeout(killTimer);
+      if (closeDrainTimer !== undefined) clearTimeout(closeDrainTimer);
       spec.signal?.removeEventListener("abort", onAbort);
       const stderrText = Buffer.concat(stderrChunks).toString("utf8");
       const finalStderr =
@@ -311,7 +438,7 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
             ? `${stderrText}\n${errorMessage}`
             : errorMessage
           : stderrText;
-      resolve({
+      resolvePromise({
         shouldRun:
           exitCode === 0 && signal === null && !timedOut && !aborted && errorCode === undefined,
         exitCode,
@@ -326,8 +453,93 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
       });
     };
 
+    const destroyStreams = () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    const scheduleForceSettle = (
+      delayMs: number,
+      exitCode: number | null,
+      signal: NodeJS.Signals | null,
+    ) => {
+      if (closeDrainTimer !== undefined) clearTimeout(closeDrainTimer);
+      closeDrainTimer = setTimeout(() => {
+        destroyStreams();
+        finish(exitCode, signal);
+      }, delayMs);
+      closeDrainTimer.unref();
+    };
+
+    const terminateChild = () => {
+      signalProcessTree(child, "SIGTERM");
+      if (killTimer === undefined) {
+        killTimer = setTimeout(() => {
+          signalProcessTree(child, "SIGKILL");
+          destroyStreams();
+          scheduleForceSettle(CLOSE_DRAIN_FAST_MS, null, "SIGKILL");
+        }, KILL_GRACE_MS);
+        killTimer.unref();
+      }
+    };
+
+    const appendChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
+      const totalBytes = stdoutBytes + stderrBytes;
+      if (totalBytes >= maxOutputBytes) {
+        truncated = true;
+        return;
+      }
+      const remaining = maxOutputBytes - totalBytes;
+      const target = stream === "stdout" ? stdoutChunks : stderrChunks;
+      const currentStreamBytes = stream === "stdout" ? stdoutBytes : stderrBytes;
+      if (chunk.length <= remaining) {
+        target.push(chunk);
+        if (stream === "stdout") stdoutBytes += chunk.length;
+        else stderrBytes += chunk.length;
+        return;
+      }
+      const combined = Buffer.concat([...target, chunk]);
+      const safe = sliceValidUtf8Prefix(combined, currentStreamBytes + remaining);
+      target.length = 0;
+      if (safe.length > 0) target.push(safe);
+      if (stream === "stdout") stdoutBytes = safe.length;
+      else stderrBytes = safe.length;
+      truncated = true;
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => appendChunk("stdout", chunk));
+    child.stderr?.on("data", (chunk: Buffer) => appendChunk("stderr", chunk));
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs);
+    timer.unref();
+
+    const onAbort = () => {
+      aborted = true;
+      terminateChild();
+    };
+    spec.signal?.addEventListener("abort", onAbort, { once: true });
+
     child.once("error", (error: NodeJS.ErrnoException) => {
       finish(null, null, error.code ?? "spawn_error", error.message);
+    });
+
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+      if (settled) return;
+      if (timedOut || aborted) {
+        signalProcessTree(child, "SIGKILL");
+        destroyStreams();
+        scheduleForceSettle(CLOSE_DRAIN_FAST_MS, code, signal);
+        return;
+      }
+      scheduleForceSettle(CLOSE_DRAIN_NORMAL_MS, code, signal);
     });
 
     child.once("close", (code, signal) => {
@@ -339,12 +551,25 @@ export function runPrecheck(spec: PrecheckCommandSpec): Promise<PrecheckResult> 
 export async function runWithPrecheck<T>(options: {
   readonly precheck: PrecheckCommandSpec;
   readonly extraAgentArgs?: readonly string[];
+  readonly allowedAddDirRoots?: readonly string[];
   readonly launch: (validatedExtraArgs: readonly string[]) => Promise<T>;
 }): Promise<PrecheckLaunchOutcome<T>> {
-  const validatedExtraArgs = assertValidExtraAgentArgs(options.extraAgentArgs ?? []);
+  const validatedExtraArgs = assertValidExtraAgentArgs(options.extraAgentArgs ?? [], {
+    allowedAddDirRoots: options.allowedAddDirRoots ?? [options.precheck.cwd],
+  });
   const precheck = await runPrecheck(options.precheck);
   if (!precheck.shouldRun) {
     return { launched: false, precheck };
+  }
+  if (options.precheck.signal?.aborted) {
+    return {
+      launched: false,
+      precheck: {
+        ...precheck,
+        shouldRun: false,
+        aborted: true,
+      },
+    };
   }
   const value = await options.launch(validatedExtraArgs);
   return { launched: true, precheck, value };

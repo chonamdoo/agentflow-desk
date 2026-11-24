@@ -33,6 +33,21 @@ export interface BuildDiffReworkPromptOptions extends FormatDiffCommentsOptions 
   readonly intro?: string;
 }
 
+export function compareCodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function isBidiControlCode(code: number): boolean {
+  return (
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0x200e ||
+    code === 0x200f ||
+    code === 0x061c
+  );
+}
+
 function stripDisallowedControlChars(input: string, preserveNewlines: boolean): string {
   let out = "";
   for (let i = 0; i < input.length; i += 1) {
@@ -50,11 +65,13 @@ function stripDisallowedControlChars(input: string, preserveNewlines: boolean): 
       }
       continue;
     }
-    if (code === 10 && !preserveNewlines) {
-      out += " ";
+    if (code === 10 || code === 0x85 || code === 0x2028 || code === 0x2029) {
+      out += preserveNewlines ? "\n" : " ";
       continue;
     }
-    if (code < 32 || code === 127) continue;
+    if (code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f) || isBidiControlCode(code)) {
+      continue;
+    }
     out += input[i];
   }
   return out;
@@ -90,12 +107,19 @@ export function quoteSafeFence(content: string, info = "text"): string {
   return `${fence}${safeInfo}\n${safeContent}\n${fence}`;
 }
 
+function toValidLineNumber(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const truncated = Math.trunc(value);
+  return truncated >= 1 ? truncated : undefined;
+}
+
 function normalizeLineRange(anchor: DiffLineAnchor): { start?: number; end?: number } {
-  if (anchor.startLine === undefined) return {};
-  const start = Math.max(1, Math.trunc(anchor.startLine));
-  if (anchor.endLine === undefined) return { start, end: start };
-  const rawEnd = Math.max(1, Math.trunc(anchor.endLine));
-  return rawEnd >= start ? { start, end: rawEnd } : { start: rawEnd, end: start };
+  const start = toValidLineNumber(anchor.startLine);
+  const end = toValidLineNumber(anchor.endLine);
+  if (start === undefined && end === undefined) return {};
+  if (start === undefined) return { start: end, end };
+  if (end === undefined) return { start, end: start };
+  return end >= start ? { start, end } : { start: end, end: start };
 }
 
 export function formatAnchorHeader(anchor: DiffCommentAnchor): string[] {
@@ -109,7 +133,7 @@ export function formatAnchorHeader(anchor: DiffCommentAnchor): string[] {
     } else {
       lines.push(`Lines: ${start}-${end}`);
     }
-    if (anchor.side !== undefined) {
+    if (anchor.side === "old" || anchor.side === "new") {
       lines.push(`Side: ${anchor.side}`);
     }
     return lines;
@@ -127,7 +151,7 @@ export function formatAnchorHeader(anchor: DiffCommentAnchor): string[] {
 }
 
 export function compareDiffComments(a: DiffComment, b: DiffComment): number {
-  const fileCmp = a.filePath.localeCompare(b.filePath);
+  const fileCmp = compareCodeUnits(a.filePath, b.filePath);
   if (fileCmp !== 0) return fileCmp;
   if (a.anchor.kind !== b.anchor.kind) {
     return a.anchor.kind === "line" ? -1 : 1;
@@ -142,10 +166,10 @@ export function compareDiffComments(a: DiffComment, b: DiffComment): number {
     const endB = rb.end ?? 0;
     if (endA !== endB) return endA - endB;
   } else if (a.anchor.kind === "excerpt" && b.anchor.kind === "excerpt") {
-    const excerptCmp = a.anchor.excerpt.localeCompare(b.anchor.excerpt);
+    const excerptCmp = compareCodeUnits(a.anchor.excerpt, b.anchor.excerpt);
     if (excerptCmp !== 0) return excerptCmp;
   }
-  return a.id.localeCompare(b.id);
+  return compareCodeUnits(a.id, b.id);
 }
 
 export function formatDiffComment(comment: DiffComment): string {
