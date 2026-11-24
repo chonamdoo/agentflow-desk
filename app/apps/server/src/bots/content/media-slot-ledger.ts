@@ -43,11 +43,11 @@ export const BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS: readonly string[] = [
 
 let savepointCounter = 0;
 
-export function runInMediaSavepoint<T>(db: DatabaseSync, fn: () => T): T {
+export function runInP45Savepoint<T>(db: DatabaseSync, fn: () => T): T {
   const isNested = (db as DatabaseSync & { isTransaction?: boolean }).isTransaction === true;
   if (isNested) {
     savepointCounter += 1;
-    const sp = `p45_media_sp_${savepointCounter}`;
+    const sp = `p45_sp_${savepointCounter}`;
     db.exec(`SAVEPOINT ${sp}`);
     try {
       const result = fn();
@@ -57,8 +57,8 @@ export function runInMediaSavepoint<T>(db: DatabaseSync, fn: () => T): T {
       try {
         db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         db.exec(`RELEASE SAVEPOINT ${sp}`);
-      } catch {
-        undefined;
+      } catch (rollbackError) {
+        void rollbackError;
       }
       throw error;
     }
@@ -71,12 +71,14 @@ export function runInMediaSavepoint<T>(db: DatabaseSync, fn: () => T): T {
   } catch (error) {
     try {
       db.exec("ROLLBACK");
-    } catch {
-      undefined;
+    } catch (rollbackError) {
+      void rollbackError;
     }
     throw error;
   }
 }
+
+export const runInMediaSavepoint = runInP45Savepoint;
 
 export function initBotExternalEffectsSchema(db: DatabaseSync): void {
   for (const stmt of BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS) {
@@ -93,6 +95,26 @@ export function computeExternalEffectId(rawInput: ExternalEffectKeyInput): strin
     parsed.artifactSha256,
   ]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+function normalizeOptionalRemoteId(
+  value: string | null | undefined,
+  fieldName: string,
+): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) {
+    throw new RangeError(`${fieldName} must be between 1 and 256 non-whitespace characters`);
+  }
+  return trimmed;
+}
+
+function normalizeRequiredRemoteId(value: string, fieldName: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) {
+    throw new RangeError(`${fieldName} must be between 1 and 256 non-whitespace characters`);
+  }
+  return trimmed;
 }
 
 interface EffectRow {
@@ -152,6 +174,11 @@ export type ReserveExternalEffectResult =
   | { readonly status: "already_committed"; readonly record: ExternalEffectRecord }
   | { readonly status: "blocked_uncertain"; readonly record: ExternalEffectRecord }
   | { readonly status: "rejected_slot_cap"; readonly message: string }
+  | {
+      readonly status: "rejected_slot_conflict";
+      readonly existingEffectId: string;
+      readonly message: string;
+    }
   | {
       readonly status: "rejected_budget_ceiling";
       readonly currentTotalMicros: number;
@@ -235,8 +262,8 @@ export class MediaSlotLedger {
   reserveEffect(input: ReserveExternalEffectInput): ReserveExternalEffectResult {
     const botId = input.botId.trim();
     const runId = input.runId.trim();
-    if (!botId || !runId) {
-      throw new RangeError("botId and runId must be non-empty");
+    if (!botId || !runId || botId.length > 128 || runId.length > 128) {
+      throw new RangeError("botId and runId must be 1..128 non-whitespace characters");
     }
     P45ExternalEffectKindSchema.parse(input.kind);
     if (
@@ -268,7 +295,7 @@ export class MediaSlotLedger {
     const effectId = computeExternalEffectId(keyFields);
     const now = input.nowMs ?? this.nowMs();
 
-    return runInMediaSavepoint(this.db, () => {
+    return runInP45Savepoint(this.db, () => {
       const existing = this.getEffect(effectId);
       if (existing) {
         if (existing.state === "committed") {
@@ -286,6 +313,19 @@ export class MediaSlotLedger {
         return {
           status: "rejected_slot_cap",
           message: `Slot index ${input.slotIndex} exceeds run slot cap ${requestedMaxSlots}`,
+        };
+      }
+
+      const occupiedSlot = this.db
+        .prepare(
+          "SELECT effect_id FROM bot_external_effects WHERE run_id = ? AND slot_index = ? AND effect_id != ?",
+        )
+        .get(runId, input.slotIndex, effectId) as { effect_id: string } | undefined;
+      if (occupiedSlot) {
+        return {
+          status: "rejected_slot_conflict",
+          existingEffectId: occupiedSlot.effect_id,
+          message: `Slot ${input.slotIndex} in run ${runId} is already bound to effect ${occupiedSlot.effect_id}`,
         };
       }
 
@@ -370,8 +410,9 @@ export class MediaSlotLedger {
     effectId: string,
     options?: { remoteJobId?: string | null; nowMs?: number },
   ): ExternalEffectRecord {
+    const normalizedJobId = normalizeOptionalRemoteId(options?.remoteJobId, "remoteJobId");
     const now = options?.nowMs ?? this.nowMs();
-    return runInMediaSavepoint(this.db, () => {
+    return runInP45Savepoint(this.db, () => {
       const res = this.db
         .prepare(
           `UPDATE bot_external_effects
@@ -380,7 +421,7 @@ export class MediaSlotLedger {
                updated_at = ?
            WHERE effect_id = ? AND state = 'reserved'`,
         )
-        .run(options?.remoteJobId ?? null, now, effectId);
+        .run(normalizedJobId, now, effectId);
       if (Number(res.changes) !== 1) {
         throw new Error(`Cannot transition effect ${effectId} to submitted`);
       }
@@ -399,12 +440,10 @@ export class MediaSlotLedger {
       nowMs?: number;
     },
   ): ExternalEffectRecord {
-    const receiptId = options.remoteReceiptId.trim();
-    if (!receiptId) {
-      throw new RangeError("remoteReceiptId must be non-empty");
-    }
+    const receiptId = normalizeRequiredRemoteId(options.remoteReceiptId, "remoteReceiptId");
+    const normalizedJobId = normalizeOptionalRemoteId(options.remoteJobId, "remoteJobId");
     const now = options.nowMs ?? this.nowMs();
-    return runInMediaSavepoint(this.db, () => {
+    return runInP45Savepoint(this.db, () => {
       const existing = this.getEffect(effectId);
       if (!existing) {
         throw new Error(`Unknown effect ${effectId}`);
@@ -422,9 +461,9 @@ export class MediaSlotLedger {
                remote_job_id = COALESCE(?, remote_job_id),
                remote_receipt_id = ?,
                updated_at = ?
-           WHERE effect_id = ? AND state IN ('submitted', 'uncertain')`,
+           WHERE effect_id = ? AND state IN ('reserved', 'submitted', 'uncertain')`,
         )
-        .run(confirmedCost, options.remoteJobId ?? null, receiptId, now, effectId);
+        .run(confirmedCost, normalizedJobId, receiptId, now, effectId);
       if (Number(res.changes) !== 1) {
         throw new Error(`Cannot transition effect ${effectId} from ${existing.state} to committed`);
       }
@@ -438,19 +477,20 @@ export class MediaSlotLedger {
     effectId: string,
     options?: { remoteJobId?: string | null; nowMs?: number },
   ): ExternalEffectRecord {
+    const normalizedJobId = normalizeOptionalRemoteId(options?.remoteJobId, "remoteJobId");
     const now = options?.nowMs ?? this.nowMs();
-    return runInMediaSavepoint(this.db, () => {
+    return runInP45Savepoint(this.db, () => {
       const existing = this.getEffect(effectId);
       if (!existing) {
         throw new Error(`Unknown effect ${effectId}`);
       }
       if (existing.state === "uncertain") {
-        if (options?.remoteJobId && existing.remoteJobId !== options.remoteJobId) {
+        if (normalizedJobId && existing.remoteJobId !== normalizedJobId) {
           this.db
             .prepare(
               "UPDATE bot_external_effects SET remote_job_id = ?, updated_at = ? WHERE effect_id = ?",
             )
-            .run(options.remoteJobId, now, effectId);
+            .run(normalizedJobId, now, effectId);
           return this.getEffect(effectId) ?? existing;
         }
         return existing;
@@ -464,7 +504,7 @@ export class MediaSlotLedger {
                updated_at = ?
            WHERE effect_id = ? AND state IN ('reserved', 'submitted')`,
         )
-        .run(options?.remoteJobId ?? null, now, effectId);
+        .run(normalizedJobId, now, effectId);
       if (Number(res.changes) !== 1) {
         throw new Error(`Cannot transition effect ${effectId} from ${existing.state} to uncertain`);
       }
@@ -476,7 +516,7 @@ export class MediaSlotLedger {
 
   releaseReservation(effectId: string, nowMs?: number): ExternalEffectRecord {
     const now = nowMs ?? this.nowMs();
-    return runInMediaSavepoint(this.db, () => {
+    return runInP45Savepoint(this.db, () => {
       const res = this.db
         .prepare(
           `UPDATE bot_external_effects

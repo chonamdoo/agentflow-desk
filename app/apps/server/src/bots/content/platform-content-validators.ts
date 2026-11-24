@@ -8,8 +8,12 @@ import {
 } from "../../../../../packages/contracts/src/p45-content-media";
 
 const GRAPHEME_SEGMENTER = new Intl.Segmenter("en", { granularity: "grapheme" });
-const URL_IN_TEXT_RE = /https?:\x2f\x2f[^\s]+/gi;
+const X_URL_OR_BARE_DOMAIN_RE =
+  /(?<![@\w.\x2f-])(?:https?:\x2f\x2f[^\s<>()[\]{}"']+|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|co|ai|dev|app|edu|gov|kr|jp|uk|de|fr|me|tv|gg|xyz|info|biz|tech|cloud|news|blog|shop|site|online|store|live|link|page|ly|to|cc|us|ca|au|in|cn|br|es|it|nl|se|ch|pl|ru|eu|mil)(?![a-z0-9-])(?::\d{1,5})?(?:\x2f[^\s<>()[\]{}"']*)?)/gi;
+const TRAILING_URL_PUNCT_RE = /[.,!?;:'")\]}]+$/;
 const HASHTAG_RE = /#[\p{L}\p{N}_]+/gu;
+const EMOJI_GRAPHEME_RE =
+  /\p{Extended_Pictographic}|^[#*0-9]\uFE0F?\u20E3$|^\p{Regional_Indicator}{2}$/u;
 const X_WEIGHTED_URL_LENGTH = 23;
 
 export function countGraphemes(text: string): number {
@@ -20,37 +24,45 @@ export function countGraphemes(text: string): number {
   return count;
 }
 
-function isDoubleWeightCodePoint(cp: number): boolean {
-  if (cp >= 0x1100 && cp <= 0x11ff) return true;
-  if (cp >= 0x2e80 && cp <= 0xa4cf) return true;
-  if (cp >= 0xac00 && cp <= 0xd7af) return true;
-  if (cp >= 0xf900 && cp <= 0xfaff) return true;
-  if (cp >= 0xfe10 && cp <= 0xfe6f) return true;
-  if (cp >= 0xff00 && cp <= 0xff60) return true;
-  if (cp >= 0xffe0 && cp <= 0xffe6) return true;
-  if (cp >= 0x1f000) return true;
-  return false;
+function isSingleWeightTwitterV3CodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x0000 && cp <= 0x10ff) ||
+    (cp >= 0x2000 && cp <= 0x200d) ||
+    (cp >= 0x2010 && cp <= 0x201f) ||
+    (cp >= 0x2032 && cp <= 0x2037)
+  );
+}
+
+function measurePlainXWeightedSlice(slice: string): number {
+  let weighted = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(slice)) {
+    if (EMOJI_GRAPHEME_RE.test(segment)) {
+      weighted += 2;
+      continue;
+    }
+    for (const cpChar of segment) {
+      const cp = cpChar.codePointAt(0) ?? 0;
+      weighted += isSingleWeightTwitterV3CodePoint(cp) ? 1 : 2;
+    }
+  }
+  return weighted;
 }
 
 export function computeXWeightedLength(text: string): number {
   let weighted = 0;
   let lastIndex = 0;
-  URL_IN_TEXT_RE.lastIndex = 0;
-  for (const match of text.matchAll(URL_IN_TEXT_RE)) {
+  X_URL_OR_BARE_DOMAIN_RE.lastIndex = 0;
+  for (const match of text.matchAll(X_URL_OR_BARE_DOMAIN_RE)) {
     const start = match.index ?? 0;
-    const before = text.slice(lastIndex, start);
-    for (const { segment } of GRAPHEME_SEGMENTER.segment(before)) {
-      const cp = segment.codePointAt(0) ?? 0;
-      weighted += isDoubleWeightCodePoint(cp) ? 2 : 1;
-    }
+    const rawMatched = match[0];
+    const trimmedUrl = rawMatched.replace(TRAILING_URL_PUNCT_RE, "");
+    const end = start + trimmedUrl.length;
+    if (trimmedUrl.length === 0) continue;
+    weighted += measurePlainXWeightedSlice(text.slice(lastIndex, start));
     weighted += X_WEIGHTED_URL_LENGTH;
-    lastIndex = start + match[0].length;
+    lastIndex = end;
   }
-  const tail = text.slice(lastIndex);
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(tail)) {
-    const cp = segment.codePointAt(0) ?? 0;
-    weighted += isDoubleWeightCodePoint(cp) ? 2 : 1;
-  }
+  weighted += measurePlainXWeightedSlice(text.slice(lastIndex));
   return weighted;
 }
 
@@ -59,7 +71,7 @@ function isRatioNear(ratio: number, target: number, tolerance = 0.04): boolean {
 }
 
 function isSupportedInstagramAspect(item: PlatformMediaItem): boolean {
-  if (item.widthPx === undefined || item.heightPx === undefined) return true;
+  if (item.widthPx === undefined || item.heightPx === undefined) return false;
   const ratio = item.widthPx / item.heightPx;
   return (
     isRatioNear(ratio, 1, 0.05) ||
@@ -69,7 +81,7 @@ function isSupportedInstagramAspect(item: PlatformMediaItem): boolean {
 }
 
 function isSupportedYouTubeShortAspect(item: PlatformMediaItem): boolean {
-  if (item.widthPx === undefined || item.heightPx === undefined) return true;
+  if (item.widthPx === undefined || item.heightPx === undefined) return false;
   const ratio = item.widthPx / item.heightPx;
   return isRatioNear(ratio, 9 / 16, 0.04) || isRatioNear(ratio, 1, 0.05);
 }
@@ -308,7 +320,15 @@ export function validatePlatformContent(
     }
     for (let idx = 0; idx < payload.media.length; idx += 1) {
       const item = payload.media[idx];
-      if (item && !isSupportedInstagramAspect(item)) {
+      if (!item || item.kind === "pdf") continue;
+      if (item.widthPx === undefined || item.heightPx === undefined) {
+        issues.push({
+          code: "instagram_media_dimensions_required",
+          severity: "error",
+          field: `media[${idx}]`,
+          message: `Instagram media[${idx}] requires widthPx and heightPx to verify aspect ratio`,
+        });
+      } else if (!isSupportedInstagramAspect(item)) {
         issues.push({
           code: "instagram_aspect_ratio_invalid",
           severity: "error",
@@ -365,7 +385,14 @@ export function validatePlatformContent(
         message: "YouTube Shorts requires a video item",
       });
     } else {
-      if (video.durationSec !== undefined && video.durationSec > 180) {
+      if (video.durationSec === undefined) {
+        issues.push({
+          code: "youtube_short_duration_required",
+          severity: "error",
+          field: "media[0].durationSec",
+          message: "YouTube Shorts video requires durationSec metadata to verify <= 180s limit",
+        });
+      } else if (video.durationSec > 180) {
         issues.push({
           code: "youtube_short_duration_exceeded",
           severity: "error",
@@ -373,7 +400,14 @@ export function validatePlatformContent(
           message: `YouTube Shorts duration ${video.durationSec}s exceeds 180s`,
         });
       }
-      if (!isSupportedYouTubeShortAspect(video)) {
+      if (video.widthPx === undefined || video.heightPx === undefined) {
+        issues.push({
+          code: "youtube_short_dimensions_required",
+          severity: "error",
+          field: "media[0]",
+          message: "YouTube Shorts video requires widthPx and heightPx to verify aspect ratio",
+        });
+      } else if (!isSupportedYouTubeShortAspect(video)) {
         issues.push({
           code: "youtube_short_aspect_invalid",
           severity: "error",

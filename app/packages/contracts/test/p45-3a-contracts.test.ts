@@ -115,5 +115,18 @@ describe("P4.5-3A Content, Media & Draft Fence Contracts", () => {
         tzid: "Asia/Seoul",
       }).success,
     ).toBe(true);
+
+    expect(
+      CalendarDraftRequestSchema.safeParse({
+        botId: "bot-inbox",
+        runId: "run-1",
+        accountId: "alice@example.com",
+        uid: "evt-2@agentflow",
+        summary: "Header Injection",
+        dtStart: "20261125T090000",
+        dtEnd: "20261125T100000",
+        tzid: "Asia/Seoul\rATTENDEE:mailto:victim@example.com",
+      }).success,
+    ).toBe(false);
   });
 });

@@ -212,9 +212,20 @@ export const P45_DELIVERABLE_TYPES = [
   "skill_patch",
   "external_effect",
   "af_run",
+  "calendar_ics",
 ] as const;
 
 export type P45DeliverableType = (typeof P45_DELIVERABLE_TYPES)[number];
+
+export interface P45ArtifactVaultBlob {
+  readonly vaultRef: string;
+  readonly bytes: Uint8Array;
+  readonly sha256: string;
+}
+
+export interface P45ArtifactVault {
+  get(vaultRef: string): P45ArtifactVaultBlob | null;
+}
 
 export interface P45ValidatorFinding {
   readonly code: string;
@@ -236,6 +247,7 @@ export interface P45ValidatableArtifact {
   readonly vaultRef: string;
   readonly bytes: Uint8Array;
   readonly expectedStepId?: string | null;
+  readonly vault?: P45ArtifactVault;
   readonly spec?: Readonly<Record<string, unknown>>;
 }
 
@@ -312,7 +324,17 @@ export const CalendarDraftRequestSchema = z
       .string()
       .trim()
       .regex(/^\d{8}T\d{6}Z?$/),
-    tzid: z.string().trim().min(1).max(96),
+    tzid: z
+      .string()
+      .trim()
+      .min(1)
+      .max(96)
+      .regex(/^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/),
+    dtStampUtc: z
+      .string()
+      .trim()
+      .regex(/^\d{8}T\d{6}Z$/)
+      .optional(),
     description: z.string().max(16_384).optional(),
     attendees: z.array(z.string().trim().min(1).max(256)).max(64).default([]),
   })

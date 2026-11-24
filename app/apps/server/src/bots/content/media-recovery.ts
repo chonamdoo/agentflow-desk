@@ -39,12 +39,18 @@ export interface UncertainEffectReconciliationCard {
   readonly reason: string;
 }
 
+export interface MediaRecoveryItemError {
+  readonly effectId: string;
+  readonly message: string;
+}
+
 export interface MediaRecoveryReport {
   readonly inspectedCount: number;
   readonly resolvedCommittedIds: readonly string[];
   readonly heldUncertainIds: readonly string[];
   readonly autoRepostedCount: 0;
   readonly needsYouCards: readonly UncertainEffectReconciliationCard[];
+  readonly errors: readonly MediaRecoveryItemError[];
 }
 
 function buildReconciliationCard(
@@ -79,64 +85,75 @@ export class MediaRecovery {
     readonly readbackPort?: ProviderEffectReadbackPort;
     readonly nowMs?: number;
   }): Promise<MediaRecoveryReport> {
-    const inFlight = this.ledger.listByStates(["submitted", "uncertain"], options?.botId);
+    const inFlight = this.ledger.listByStates(
+      ["reserved", "submitted", "uncertain"],
+      options?.botId,
+    );
     const resolvedCommittedIds: string[] = [];
     const heldUncertainIds: string[] = [];
     const needsYouCards: UncertainEffectReconciliationCard[] = [];
+    const errors: MediaRecoveryItemError[] = [];
 
     for (const record of inFlight) {
-      if (!options?.readbackPort) {
-        const held = this.ledger.markUncertain(record.effectId, { nowMs: options?.nowMs });
-        heldUncertainIds.push(held.effectId);
-        needsYouCards.push(
-          buildReconciliationCard(
-            held,
-            "Provider readback unavailable; holding uncertain effect with zero automatic retries",
-          ),
-        );
-        continue;
-      }
-
-      let verdict: ProviderEffectReadbackVerdict;
       try {
-        verdict = await options.readbackPort.queryEffectStatus({
-          effectId: record.effectId,
-          remoteJobId: record.remoteJobId,
-          kind: record.kind,
-          accountId: record.accountId,
-          targetChannelOrRecipient: record.targetChannelOrRecipient,
-        });
-      } catch {
+        if (!options?.readbackPort) {
+          const held = this.ledger.markUncertain(record.effectId, { nowMs: options?.nowMs });
+          heldUncertainIds.push(held.effectId);
+          needsYouCards.push(
+            buildReconciliationCard(
+              held,
+              "Provider readback unavailable; holding uncertain effect with zero automatic retries",
+            ),
+          );
+          continue;
+        }
+
+        let verdict: ProviderEffectReadbackVerdict;
+        try {
+          verdict = await options.readbackPort.queryEffectStatus({
+            effectId: record.effectId,
+            remoteJobId: record.remoteJobId,
+            kind: record.kind,
+            accountId: record.accountId,
+            targetChannelOrRecipient: record.targetChannelOrRecipient,
+          });
+        } catch {
+          const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
+          heldUncertainIds.push(held.effectId);
+          needsYouCards.push(
+            buildReconciliationCard(
+              held,
+              "Provider readback threw an error; holding uncertain effect with zero automatic retries",
+            ),
+          );
+          continue;
+        }
+
+        if (verdict.status === "committed" && verdict.remoteReceiptId.trim().length > 0) {
+          const committed = this.ledger.markCommitted(record.effectId, {
+            remoteReceiptId: verdict.remoteReceiptId,
+            confirmedCostMicros: verdict.confirmedCostMicros,
+            nowMs: options.nowMs,
+          });
+          resolvedCommittedIds.push(committed.effectId);
+          continue;
+        }
+
         const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
         heldUncertainIds.push(held.effectId);
-        needsYouCards.push(
-          buildReconciliationCard(
-            held,
-            "Provider readback threw an error; holding uncertain effect with zero automatic retries",
-          ),
-        );
-        continue;
-      }
-
-      if (verdict.status === "committed" && verdict.remoteReceiptId.trim().length > 0) {
-        const committed = this.ledger.markCommitted(record.effectId, {
-          remoteReceiptId: verdict.remoteReceiptId,
-          confirmedCostMicros: verdict.confirmedCostMicros,
-          nowMs: options.nowMs,
+        const reason =
+          verdict.status === "pending"
+            ? "Provider reports job still pending; holding uncertain effect without duplicate dispatch"
+            : verdict.status === "not_found_pre_execution"
+              ? "Provider did not confirm receipt; owner verification required before any re-dispatch"
+              : "Provider readback returned ambiguous status; holding uncertain effect";
+        needsYouCards.push(buildReconciliationCard(held, reason));
+      } catch (err) {
+        errors.push({
+          effectId: record.effectId,
+          message: err instanceof Error ? err.message : String(err),
         });
-        resolvedCommittedIds.push(committed.effectId);
-        continue;
       }
-
-      const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
-      heldUncertainIds.push(held.effectId);
-      const reason =
-        verdict.status === "pending"
-          ? "Provider reports job still pending; holding uncertain effect without duplicate dispatch"
-          : verdict.status === "not_found_pre_execution"
-            ? "Provider did not confirm receipt; owner verification required before any re-dispatch"
-            : "Provider readback returned ambiguous status; holding uncertain effect";
-      needsYouCards.push(buildReconciliationCard(held, reason));
     }
 
     return Object.freeze({
@@ -145,6 +162,7 @@ export class MediaRecovery {
       heldUncertainIds: Object.freeze(heldUncertainIds),
       autoRepostedCount: 0 as const,
       needsYouCards: Object.freeze(needsYouCards),
+      errors: Object.freeze(errors),
     });
   }
 
@@ -152,19 +170,32 @@ export class MediaRecovery {
     readonly botId?: string;
     readonly nowMs?: number;
   }): MediaRecoveryReport {
-    const inFlight = this.ledger.listByStates(["submitted", "uncertain"], options?.botId);
+    const inFlight = this.ledger.listByStates(
+      ["reserved", "submitted", "uncertain"],
+      options?.botId,
+    );
     const heldUncertainIds: string[] = [];
     const needsYouCards: UncertainEffectReconciliationCard[] = [];
+    const errors: MediaRecoveryItemError[] = [];
 
     for (const record of inFlight) {
-      const held = this.ledger.markUncertain(record.effectId, { nowMs: options?.nowMs });
-      heldUncertainIds.push(held.effectId);
-      needsYouCards.push(
-        buildReconciliationCard(
-          held,
-          "Post-restore safety hold: external effect remains uncertain with zero automatic reposts",
-        ),
-      );
+      try {
+        const held = this.ledger.markUncertain(record.effectId, { nowMs: options?.nowMs });
+        heldUncertainIds.push(held.effectId);
+        needsYouCards.push(
+          buildReconciliationCard(
+            held,
+            record.state === "reserved"
+              ? "Post-restore safety hold: pre-backup reserved effect quarantined as uncertain to prevent duplicate repost"
+              : "Post-restore safety hold: external effect remains uncertain with zero automatic reposts",
+          ),
+        );
+      } catch (err) {
+        errors.push({
+          effectId: record.effectId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     return Object.freeze({
@@ -173,6 +204,7 @@ export class MediaRecovery {
       heldUncertainIds: Object.freeze(heldUncertainIds),
       autoRepostedCount: 0 as const,
       needsYouCards: Object.freeze(needsYouCards),
+      errors: Object.freeze(errors),
     });
   }
 }

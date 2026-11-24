@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { deflateSync, inflateSync } from "node:zlib";
 import {
+  type P45DeliverableType,
   type P45DeliverableValidator,
   type P45ValidatableArtifact,
   type P45ValidatorFinding,
@@ -12,7 +13,13 @@ import {
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
-const PDF_ACTIVE_ACTION_RE = /\/(?:JavaScript|JS|Launch|OpenAction|AA|SubmitForm|ImportData)\b/;
+const PDF_FORBIDDEN_NAME_RE =
+  /\/(?:JavaScript|JS|Launch|OpenAction|AA|SubmitForm|ImportData|RichMedia|EmbeddedFile|XFA|URI|GoToR)(?![A-Za-z0-9])/i;
+const PDF_DISALLOWED_STRUCTURE_RE = /\/(?:ObjStm|XRef|Encrypt|Filter)(?![A-Za-z0-9])/i;
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const SAFE_ICS_TZID_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+const ICS_UTC_STAMP_RE = /^\d{8}T\d{6}Z$/;
+const ICS_DT_VALUE_RE = /^\d{8}T\d{6}Z?$/;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -58,14 +65,16 @@ function escapeXmlText(raw: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function escapePdfAscii(raw: string): string {
+function escapePdfText(raw: string): string {
   let out = "";
   for (const ch of raw) {
-    const code = ch.charCodeAt(0);
+    const code = ch.codePointAt(0) ?? 0;
     if (ch === "\\" || ch === "(" || ch === ")") {
       out += `\\${ch}`;
     } else if (code >= 0x20 && code <= 0x7e) {
       out += ch;
+    } else if (code > 0x7e) {
+      out += `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
     } else {
       out += " ";
     }
@@ -176,8 +185,8 @@ export function exportSlideDeckToPdf(rawDeck: SlideDeckSpec): Buffer {
     nextObjNum += 2;
     pageObjNums.push(pageObjNum);
 
-    const heading = escapePdfAscii(slide.heading);
-    const body = escapePdfAscii(slide.body.slice(0, 200));
+    const heading = escapePdfText(slide.heading);
+    const body = escapePdfText(slide.body.slice(0, 200));
     const streamBody = [
       "BT",
       "/F1 20 Tf",
@@ -236,6 +245,263 @@ function pngChannelsForColorType(colorType: number): number | null {
   return null;
 }
 
+interface DecodedPngCheck {
+  readonly findings: P45ValidatorFinding[];
+  readonly width: number;
+  readonly height: number;
+  readonly bitDepth: number;
+  readonly colorType: number;
+  readonly decodedBytes: number;
+}
+
+function decodeAndVerifyPngBuffer(
+  buf: Buffer,
+  options?: { expectedWidthPx?: number; expectedHeightPx?: number; pathPrefix?: string },
+): DecodedPngCheck {
+  const findings: P45ValidatorFinding[] = [];
+  const path = options?.pathPrefix;
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    findings.push({
+      code: "png_invalid_signature",
+      message: "Missing valid PNG magic signature",
+      ...(path ? { path } : {}),
+    });
+    return { findings, width: 0, height: 0, bitDepth: 0, colorType: -1, decodedBytes: 0 };
+  }
+
+  let offset = 8;
+  let chunkIndex = 0;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let compressionMethod = -1;
+  let filterMethod = -1;
+  let interlaceMethod = -1;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idatChunks: Buffer[] = [];
+
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcOffset = dataEnd;
+    if (crcOffset + 4 > buf.length) {
+      findings.push({
+        code: "png_truncated_chunk",
+        message: `Truncated PNG chunk ${type} at offset ${offset}`,
+        ...(path ? { path } : {}),
+      });
+      break;
+    }
+    const chunkData = buf.subarray(dataStart, dataEnd);
+    const expectedCrc = buf.readUInt32BE(crcOffset);
+    const computedCrc = crc32(buf.subarray(offset + 4, dataEnd));
+    if (expectedCrc !== computedCrc) {
+      findings.push({
+        code: "png_crc_mismatch",
+        message: `CRC-32 mismatch in PNG chunk ${type}`,
+        ...(path ? { path } : {}),
+      });
+    }
+
+    if (chunkIndex === 0 && type !== "IHDR") {
+      findings.push({
+        code: "png_ihdr_not_first",
+        message: `First PNG chunk must be IHDR, found ${type}`,
+        ...(path ? { path } : {}),
+      });
+    }
+
+    if (type === "IHDR") {
+      if (length !== 13 || sawIhdr) {
+        findings.push({
+          code: "png_invalid_ihdr",
+          message: "IHDR chunk length invalid or duplicated",
+          ...(path ? { path } : {}),
+        });
+      } else {
+        sawIhdr = true;
+        width = chunkData.readUInt32BE(0);
+        height = chunkData.readUInt32BE(4);
+        bitDepth = chunkData[8] ?? 0;
+        colorType = chunkData[9] ?? -1;
+        compressionMethod = chunkData[10] ?? -1;
+        filterMethod = chunkData[11] ?? -1;
+        interlaceMethod = chunkData[12] ?? -1;
+      }
+    } else if (type === "IDAT") {
+      idatChunks.push(chunkData);
+    } else if (type === "IEND") {
+      if (length !== 0) {
+        findings.push({
+          code: "png_invalid_iend",
+          message: `PNG IEND chunk must have length 0, found ${length}`,
+          ...(path ? { path } : {}),
+        });
+      }
+      sawIend = true;
+      offset = crcOffset + 4;
+      break;
+    }
+    offset = crcOffset + 4;
+    chunkIndex += 1;
+  }
+
+  if (!sawIhdr || width <= 0 || height <= 0) {
+    findings.push({
+      code: "png_missing_ihdr",
+      message: "Valid IHDR dimensions not found",
+      ...(path ? { path } : {}),
+    });
+  }
+  if (sawIhdr && (compressionMethod !== 0 || filterMethod !== 0 || interlaceMethod !== 0)) {
+    findings.push({
+      code: "png_unsupported_ihdr_methods",
+      message: `Unsupported PNG IHDR methods compression=${compressionMethod} filter=${filterMethod} interlace=${interlaceMethod}`,
+      ...(path ? { path } : {}),
+    });
+  }
+  if (!sawIend) {
+    findings.push({
+      code: "png_missing_iend",
+      message: "PNG missing IEND terminator chunk",
+      ...(path ? { path } : {}),
+    });
+  } else if (offset !== buf.length) {
+    findings.push({
+      code: "png_trailing_data_after_iend",
+      message: `PNG contains ${buf.length - offset} unexpected trailing bytes after IEND`,
+      ...(path ? { path } : {}),
+    });
+  }
+  if (idatChunks.length === 0) {
+    findings.push({
+      code: "png_missing_idat",
+      message: "PNG contains zero IDAT image chunks",
+      ...(path ? { path } : {}),
+    });
+  }
+
+  const channels = pngChannelsForColorType(colorType);
+  if (channels === null || (bitDepth !== 8 && bitDepth !== 16)) {
+    findings.push({
+      code: "png_unsupported_format",
+      message: `Unsupported PNG colorType=${colorType} bitDepth=${bitDepth}`,
+      ...(path ? { path } : {}),
+    });
+  }
+
+  let decodedBytes = 0;
+  if (findings.length === 0 && channels !== null) {
+    const bytesPerSample = bitDepth / 8;
+    const stride = 1 + width * channels * bytesPerSample;
+    const expectedScanlineBytes = stride * height;
+    if (expectedScanlineBytes > MAX_DECODED_PNG_BYTES) {
+      findings.push({
+        code: "png_decoded_size_exceeded",
+        message: `PNG uncompressed size ${expectedScanlineBytes} exceeds safety limit`,
+        ...(path ? { path } : {}),
+      });
+    } else {
+      try {
+        const inflated = inflateSync(Buffer.concat(idatChunks), {
+          maxOutputLength: MAX_DECODED_PNG_BYTES,
+        });
+        decodedBytes = inflated.length;
+        if (inflated.length !== expectedScanlineBytes) {
+          findings.push({
+            code: "png_idat_length_mismatch",
+            message: `Inflated IDAT bytes ${inflated.length} != expected ${expectedScanlineBytes}`,
+            ...(path ? { path } : {}),
+          });
+        } else {
+          for (let y = 0; y < height; y += 1) {
+            const filterByte = inflated[y * stride] ?? 255;
+            if (filterByte > 4) {
+              findings.push({
+                code: "png_invalid_scanline_filter",
+                message: `Invalid PNG scanline filter type ${filterByte} on row ${y}`,
+                ...(path ? { path } : {}),
+              });
+              break;
+            }
+          }
+        }
+      } catch {
+        findings.push({
+          code: "png_idat_inflate_failed",
+          message: "Failed to decompress PNG IDAT zlib stream",
+          ...(path ? { path } : {}),
+        });
+      }
+    }
+  }
+
+  if (options?.expectedWidthPx !== undefined && width !== options.expectedWidthPx) {
+    findings.push({
+      code: "png_width_mismatch",
+      message: `PNG width ${width} != expected ${options.expectedWidthPx}`,
+      ...(path ? { path } : {}),
+    });
+  }
+  if (options?.expectedHeightPx !== undefined && height !== options.expectedHeightPx) {
+    findings.push({
+      code: "png_height_mismatch",
+      message: `PNG height ${height} != expected ${options.expectedHeightPx}`,
+      ...(path ? { path } : {}),
+    });
+  }
+
+  return { findings, width, height, bitDepth, colorType, decodedBytes };
+}
+
+function tryParseImageSetManifest(buf: Buffer): ReadonlyArray<{
+  readonly vaultRef: string;
+  readonly sha256: string;
+  readonly width?: number;
+  readonly height?: number;
+}> | null {
+  const firstNonSpace = buf.toString("utf8", 0, Math.min(buf.length, 64)).trimStart();
+  if (!firstNonSpace.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(buf.toString("utf8")) as { images?: unknown };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.images)) return null;
+    const entries: Array<{
+      vaultRef: string;
+      sha256: string;
+      width?: number;
+      height?: number;
+    }> = [];
+    for (const item of parsed.images) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as { vaultRef?: unknown }).vaultRef === "string" &&
+        typeof (item as { sha256?: unknown }).sha256 === "string"
+      ) {
+        const rec = item as {
+          vaultRef: string;
+          sha256: string;
+          width?: unknown;
+          height?: unknown;
+        };
+        entries.push({
+          vaultRef: rec.vaultRef,
+          sha256: rec.sha256,
+          ...(typeof rec.width === "number" ? { width: rec.width } : {}),
+          ...(typeof rec.height === "number" ? { height: rec.height } : {}),
+        });
+      }
+    }
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
 export class PngImageValidator implements P45DeliverableValidator {
   readonly id = "p45.png-decoder";
   readonly version = "1.0.0";
@@ -245,146 +511,92 @@ export class PngImageValidator implements P45DeliverableValidator {
     const findings: P45ValidatorFinding[] = [];
     const buf = Buffer.from(artifact.bytes);
 
-    if (sha256Hex(buf) !== artifact.artifactSha256) {
+    if (sha256Hex(buf) !== artifact.artifactSha256.toLowerCase()) {
       findings.push({
         code: "png_sha256_mismatch",
         message: "Artifact bytes do not match declared artifactSha256",
       });
     }
-    if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
-      findings.push({
-        code: "png_invalid_signature",
-        message: "Missing valid PNG magic signature",
-      });
-      return { validatorId: this.id, version: this.version, pass: false, findings };
-    }
 
-    let offset = 8;
-    let width = 0;
-    let height = 0;
-    let bitDepth = 0;
-    let colorType = -1;
-    let sawIhdr = false;
-    let sawIend = false;
-    const idatChunks: Buffer[] = [];
+    const expectedWidthPx =
+      typeof artifact.spec?.expectedWidthPx === "number"
+        ? artifact.spec.expectedWidthPx
+        : typeof artifact.spec?.expectedWidth === "number"
+          ? artifact.spec.expectedWidth
+          : undefined;
+    const expectedHeightPx =
+      typeof artifact.spec?.expectedHeightPx === "number"
+        ? artifact.spec.expectedHeightPx
+        : typeof artifact.spec?.expectedHeight === "number"
+          ? artifact.spec.expectedHeight
+          : undefined;
 
-    while (offset + 12 <= buf.length) {
-      const length = buf.readUInt32BE(offset);
-      const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
-      const dataStart = offset + 8;
-      const dataEnd = dataStart + length;
-      const crcOffset = dataEnd;
-      if (crcOffset + 4 > buf.length) {
+    const manifestImages = tryParseImageSetManifest(buf);
+    if (manifestImages !== null) {
+      if (!artifact.vault) {
         findings.push({
-          code: "png_truncated_chunk",
-          message: `Truncated PNG chunk ${type} at offset ${offset}`,
+          code: "png_manifest_missing_vault",
+          message: "Vault is required to decode PNG blobs referenced by image_set manifest",
         });
-        break;
+        return { validatorId: this.id, version: this.version, pass: false, findings };
       }
-      const chunkData = buf.subarray(dataStart, dataEnd);
-      const expectedCrc = buf.readUInt32BE(crcOffset);
-      const computedCrc = crc32(buf.subarray(offset + 4, dataEnd));
-      if (expectedCrc !== computedCrc) {
-        findings.push({
-          code: "png_crc_mismatch",
-          message: `CRC-32 mismatch in PNG chunk ${type}`,
-        });
-      }
-
-      if (type === "IHDR") {
-        if (length !== 13 || sawIhdr) {
+      let pngCount = 0;
+      for (let i = 0; i < manifestImages.length; i += 1) {
+        const item = manifestImages[i];
+        if (!item) continue;
+        const blob = artifact.vault.get(item.vaultRef);
+        if (!blob) {
           findings.push({
-            code: "png_invalid_ihdr",
-            message: "IHDR chunk length invalid or duplicated",
+            code: "png_manifest_missing_blob",
+            message: `Image ${i} vaultRef '${item.vaultRef}' not found`,
+            path: `images[${i}].vaultRef`,
           });
-        } else {
-          sawIhdr = true;
-          width = chunkData.readUInt32BE(0);
-          height = chunkData.readUInt32BE(4);
-          bitDepth = chunkData[8] ?? 0;
-          colorType = chunkData[9] ?? -1;
+          continue;
         }
-      } else if (type === "IDAT") {
-        idatChunks.push(chunkData);
-      } else if (type === "IEND") {
-        sawIend = true;
-        offset = crcOffset + 4;
-        break;
-      }
-      offset = crcOffset + 4;
-    }
-
-    if (!sawIhdr || width <= 0 || height <= 0) {
-      findings.push({ code: "png_missing_ihdr", message: "Valid IHDR dimensions not found" });
-    }
-    if (!sawIend) {
-      findings.push({ code: "png_missing_iend", message: "PNG missing IEND terminator chunk" });
-    }
-    if (idatChunks.length === 0) {
-      findings.push({ code: "png_missing_idat", message: "PNG contains zero IDAT image chunks" });
-    }
-
-    const channels = pngChannelsForColorType(colorType);
-    if (channels === null || (bitDepth !== 8 && bitDepth !== 16)) {
-      findings.push({
-        code: "png_unsupported_format",
-        message: `Unsupported PNG colorType=${colorType} bitDepth=${bitDepth}`,
-      });
-    }
-
-    let decodedBytes = 0;
-    if (findings.length === 0 && channels !== null) {
-      const bytesPerSample = bitDepth / 8;
-      const expectedScanlineBytes = (1 + width * channels * bytesPerSample) * height;
-      if (expectedScanlineBytes > MAX_DECODED_PNG_BYTES) {
-        findings.push({
-          code: "png_decoded_size_exceeded",
-          message: `PNG uncompressed size ${expectedScanlineBytes} exceeds safety limit`,
-        });
-      } else {
-        try {
-          const inflated = inflateSync(Buffer.concat(idatChunks), {
-            maxOutputLength: MAX_DECODED_PNG_BYTES,
+        const blobBuf = Buffer.from(blob.bytes);
+        if (blobBuf.length >= 8 && blobBuf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+          pngCount += 1;
+          const decoded = decodeAndVerifyPngBuffer(blobBuf, {
+            expectedWidthPx: expectedWidthPx ?? item.width,
+            expectedHeightPx: expectedHeightPx ?? item.height,
+            pathPrefix: `images[${i}]`,
           });
-          decodedBytes = inflated.length;
-          if (inflated.length !== expectedScanlineBytes) {
-            findings.push({
-              code: "png_idat_length_mismatch",
-              message: `Inflated IDAT bytes ${inflated.length} != expected ${expectedScanlineBytes}`,
-            });
-          }
-        } catch {
-          findings.push({
-            code: "png_idat_inflate_failed",
-            message: "Failed to decompress PNG IDAT zlib stream",
-          });
+          findings.push(...decoded.findings);
         }
       }
+      return {
+        validatorId: this.id,
+        version: this.version,
+        pass: findings.length === 0,
+        findings,
+        metadata: { manifestImageCount: manifestImages.length, verifiedPngCount: pngCount },
+      };
     }
 
-    const expectedWidth = artifact.spec?.expectedWidthPx;
-    if (typeof expectedWidth === "number" && width !== expectedWidth) {
-      findings.push({
-        code: "png_width_mismatch",
-        message: `PNG width ${width} != expected ${expectedWidth}`,
-      });
-    }
-    const expectedHeight = artifact.spec?.expectedHeightPx;
-    if (typeof expectedHeight === "number" && height !== expectedHeight) {
-      findings.push({
-        code: "png_height_mismatch",
-        message: `PNG height ${height} != expected ${expectedHeight}`,
-      });
-    }
-
+    const decoded = decodeAndVerifyPngBuffer(buf, { expectedWidthPx, expectedHeightPx });
+    findings.push(...decoded.findings);
     return {
       validatorId: this.id,
       version: this.version,
       pass: findings.length === 0,
       findings,
-      metadata: { width, height, bitDepth, colorType, decodedBytes },
+      metadata: {
+        width: decoded.width,
+        height: decoded.height,
+        bitDepth: decoded.bitDepth,
+        colorType: decoded.colorType,
+        decodedBytes: decoded.decodedBytes,
+      },
     };
   }
+}
+
+function decodePdfNameHexEscapes(latin1: string): string {
+  return latin1.replace(/\/[^\s<>()[\]{}/%]+/g, (nameToken) =>
+    nameToken.replace(/#([0-9a-fA-F]{2})/g, (_match, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    ),
+  );
 }
 
 export class PdfDocumentValidator implements P45DeliverableValidator {
@@ -395,28 +607,42 @@ export class PdfDocumentValidator implements P45DeliverableValidator {
   validate(artifact: P45ValidatableArtifact): P45ValidatorResult {
     const findings: P45ValidatorFinding[] = [];
     const buf = Buffer.from(artifact.bytes);
-    if (sha256Hex(buf) !== artifact.artifactSha256) {
+    if (sha256Hex(buf) !== artifact.artifactSha256.toLowerCase()) {
       findings.push({
         code: "pdf_sha256_mismatch",
         message: "Artifact bytes do not match declared artifactSha256",
       });
     }
-    const text = buf.toString("latin1");
-    if (!text.startsWith("%PDF-1.") && !text.startsWith("%PDF-2.")) {
-      findings.push({ code: "pdf_invalid_header", message: "Missing valid %PDF- header" });
+    const rawText = buf.toString("latin1");
+    if (!/^%PDF-1\.[0-4](?:\r?\n|$)/.test(rawText)) {
+      findings.push({
+        code: "pdf_invalid_header",
+        message: "PDF must start with supported %PDF-1.0..1.4 header",
+      });
     }
-    if (!text.includes("%%EOF")) {
+    if (!rawText.includes("%%EOF")) {
       findings.push({ code: "pdf_missing_eof", message: "Missing %%EOF trailer marker" });
     }
-    if (PDF_ACTIVE_ACTION_RE.test(text)) {
+
+    const decodedNamesText = decodePdfNameHexEscapes(rawText);
+    if (PDF_DISALLOWED_STRUCTURE_RE.test(decodedNamesText)) {
+      findings.push({
+        code: "pdf_disallowed_structure_forbidden",
+        message: "PDF contains forbidden /ObjStm, /XRef, /Encrypt, or /Filter operator",
+      });
+    }
+    if (PDF_FORBIDDEN_NAME_RE.test(decodedNamesText)) {
       findings.push({
         code: "pdf_active_script_forbidden",
         message: "PDF contains forbidden active JavaScript/Launch/OpenAction operator",
       });
     }
-    const pagesMatch = /\/Type\s*\/Pages\b[\s\S]*?\/Count\s+(\d+)/.exec(text);
+
+    const pagesMatch = /\/Type\s*\/Pages(?![A-Za-z0-9])[\s\S]*?\/Count\s+(\d+)/.exec(
+      decodedNamesText,
+    );
     const declaredCount = pagesMatch ? Number(pagesMatch[1]) : 0;
-    const pageObjects = text.match(/\/Type\s*\/Page\b(?!s)/g) ?? [];
+    const pageObjects = decodedNamesText.match(/\/Type\s*\/Page(?![A-Za-z0-9])/g) ?? [];
     if (!pagesMatch || declaredCount < 1) {
       findings.push({
         code: "pdf_missing_pages_tree",
@@ -445,11 +671,13 @@ export class PdfDocumentValidator implements P45DeliverableValidator {
   }
 }
 
-export function parseRfc4180Csv(input: string): string[][] {
+export function parseRfc4180Csv(rawInput: string): string[][] {
+  const input = rawInput.startsWith("\uFEFF") ? rawInput.slice(1) : rawInput;
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let fieldStarted = false;
   let i = 0;
 
   while (i < input.length) {
@@ -463,6 +691,12 @@ export function parseRfc4180Csv(input: string): string[][] {
         }
         inQuotes = false;
         i += 1;
+        if (i < input.length) {
+          const after = input[i];
+          if (after !== "," && after !== "\r" && after !== "\n") {
+            throw new Error(`Unexpected character '${after ?? ""}' after closing quote`);
+          }
+        }
         continue;
       }
       field += ch;
@@ -471,16 +705,18 @@ export function parseRfc4180Csv(input: string): string[][] {
     }
 
     if (ch === '"') {
-      if (field.length > 0) {
+      if (fieldStarted) {
         throw new Error("Unexpected quote in unquoted CSV field");
       }
       inQuotes = true;
+      fieldStarted = true;
       i += 1;
       continue;
     }
     if (ch === ",") {
       row.push(field);
       field = "";
+      fieldStarted = false;
       i += 1;
       continue;
     }
@@ -490,17 +726,19 @@ export function parseRfc4180Csv(input: string): string[][] {
       rows.push(row);
       row = [];
       field = "";
+      fieldStarted = false;
       i += 1;
       continue;
     }
     field += ch;
+    fieldStarted = true;
     i += 1;
   }
 
   if (inQuotes) {
     throw new Error("Unterminated quoted CSV field");
   }
-  if (field.length > 0 || row.length > 0) {
+  if (fieldStarted || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
@@ -515,7 +753,7 @@ export class CsvReconcileValidator implements P45DeliverableValidator {
   validate(artifact: P45ValidatableArtifact): P45ValidatorResult {
     const findings: P45ValidatorFinding[] = [];
     const buf = Buffer.from(artifact.bytes);
-    if (sha256Hex(buf) !== artifact.artifactSha256) {
+    if (sha256Hex(buf) !== artifact.artifactSha256.toLowerCase()) {
       findings.push({
         code: "csv_sha256_mismatch",
         message: "Artifact bytes do not match declared artifactSha256",
@@ -576,40 +814,66 @@ export class CsvReconcileValidator implements P45DeliverableValidator {
         ? Math.max(0, artifact.spec.tolerance)
         : 1e-6;
 
-    if (reconcileTotals && typeof reconcileTotals === "object") {
-      for (const [colName, expectedVal] of Object.entries(
-        reconcileTotals as Record<string, unknown>,
-      )) {
-        if (typeof expectedVal !== "number" || !Number.isFinite(expectedVal)) continue;
-        const colIdx = header.indexOf(colName);
-        if (colIdx < 0) {
-          findings.push({
-            code: "csv_reconcile_column_missing",
-            message: `Reconciliation column ${colName} not found in CSV header`,
-          });
-          continue;
-        }
-        let sum = 0;
-        let badValue = false;
-        for (let r = 0; r < dataRows.length; r += 1) {
-          const rawCell = (dataRows[r]?.[colIdx] ?? "").trim();
-          const parsedNum = Number(rawCell);
-          if (rawCell === "" || !Number.isFinite(parsedNum)) {
+    if (reconcileTotals !== undefined) {
+      if (
+        !reconcileTotals ||
+        typeof reconcileTotals !== "object" ||
+        Array.isArray(reconcileTotals)
+      ) {
+        findings.push({
+          code: "csv_invalid_reconcile_spec",
+          message:
+            "reconcileTotals spec must be a plain object mapping column names to finite numbers",
+        });
+      } else {
+        for (const [colName, expectedVal] of Object.entries(
+          reconcileTotals as Record<string, unknown>,
+        )) {
+          if (typeof expectedVal !== "number" || !Number.isFinite(expectedVal)) {
             findings.push({
-              code: "csv_non_numeric_reconcile_cell",
-              message: `Non-numeric value "${rawCell}" in column ${colName} row ${r + 2}`,
+              code: "csv_invalid_reconcile_expected_total",
+              message: `Expected total for column ${colName} must be a finite number`,
             });
-            badValue = true;
-            break;
+            continue;
           }
-          sum += parsedNum;
-        }
-        computedTotals[colName] = sum;
-        if (!badValue && Math.abs(sum - expectedVal) > tolerance) {
-          findings.push({
-            code: "csv_reconcile_total_mismatch",
-            message: `Column ${colName} sum ${sum} does not match expected total ${expectedVal}`,
-          });
+          const colIdx = header.indexOf(colName);
+          if (colIdx < 0) {
+            findings.push({
+              code: "csv_reconcile_column_missing",
+              message: `Reconciliation column ${colName} not found in CSV header`,
+            });
+            continue;
+          }
+          let sum = 0;
+          let badValue = false;
+          for (let r = 0; r < dataRows.length; r += 1) {
+            const rawCell = (dataRows[r]?.[colIdx] ?? "").trim();
+            if (!STRICT_DECIMAL_RE.test(rawCell)) {
+              findings.push({
+                code: "csv_non_numeric_reconcile_cell",
+                message: `Non-numeric value "${rawCell}" in column ${colName} row ${r + 2}`,
+              });
+              badValue = true;
+              break;
+            }
+            const parsedNum = Number(rawCell);
+            if (!Number.isFinite(parsedNum)) {
+              findings.push({
+                code: "csv_non_numeric_reconcile_cell",
+                message: `Non-finite numeric value "${rawCell}" in column ${colName} row ${r + 2}`,
+              });
+              badValue = true;
+              break;
+            }
+            sum += parsedNum;
+          }
+          computedTotals[colName] = sum;
+          if (!badValue && Math.abs(sum - expectedVal) > tolerance) {
+            findings.push({
+              code: "csv_reconcile_total_mismatch",
+              message: `Column ${colName} sum ${sum} does not match expected total ${expectedVal}`,
+            });
+          }
         }
       }
     }
@@ -624,13 +888,74 @@ export class CsvReconcileValidator implements P45DeliverableValidator {
   }
 }
 
+function stripIcsControlChars(raw: string): string {
+  let out = "";
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0);
+    if (
+      (code >= 0x00 && code <= 0x08) ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f
+    ) {
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function escapeIcsText(raw: string): string {
-  return raw
+  const cleaned = stripIcsControlChars(raw);
+  return cleaned
     .replaceAll("\\", "\\\\")
     .replaceAll("\r\n", "\\n")
+    .replaceAll("\r", "\\n")
     .replaceAll("\n", "\\n")
     .replaceAll(";", "\\;")
     .replaceAll(",", "\\,");
+}
+
+function foldIcsLine(line: string): string {
+  if (Buffer.byteLength(line, "utf8") <= 75) return line;
+  const parts: string[] = [];
+  let current = "";
+  let currentLimit = 75;
+  for (const ch of line) {
+    const nextLen = Buffer.byteLength(current + ch, "utf8");
+    if (nextLen > currentLimit && current.length > 0) {
+      parts.push(current);
+      current = ` ${ch}`;
+      currentLimit = 75;
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) {
+    parts.push(current);
+  }
+  return parts.join("\r\n");
+}
+
+function resolveStandardIcsOffset(tzid: string): string {
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: tzid,
+      timeZoneName: "shortOffset",
+    });
+    const parts = formatter.formatToParts(new Date(Date.UTC(2026, 0, 1, 0, 0, 0)));
+    const tzPart = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT";
+    if (tzPart === "GMT" || tzPart === "UTC") return "+0000";
+    const match = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzPart);
+    if (!match) return "+0000";
+    const sign = match[1] ?? "+";
+    const hours = (match[2] ?? "00").padStart(2, "0");
+    const mins = (match[3] ?? "00").padStart(2, "0");
+    return `${sign}${hours}${mins}`;
+  } catch {
+    return "+0000";
+  }
 }
 
 export function buildLocalIcsCalendarDraft(input: {
@@ -639,33 +964,70 @@ export function buildLocalIcsCalendarDraft(input: {
   readonly dtStart: string;
   readonly dtEnd: string;
   readonly tzid: string;
+  readonly dtStampUtc?: string;
   readonly description?: string;
 }): string {
+  if (!SAFE_ICS_TZID_RE.test(input.tzid)) {
+    throw new RangeError(`Invalid ICS TZID: ${input.tzid}`);
+  }
+  if (!ICS_DT_VALUE_RE.test(input.dtStart) || !ICS_DT_VALUE_RE.test(input.dtEnd)) {
+    throw new RangeError("ICS dtStart and dtEnd must match YYYYMMDDTHHMMSS[Z]");
+  }
+  const dtStamp = input.dtStampUtc
+    ? input.dtStampUtc
+    : input.dtStart.endsWith("Z")
+      ? input.dtStart
+      : `${input.dtStart}Z`;
+  if (!ICS_UTC_STAMP_RE.test(dtStamp)) {
+    throw new RangeError("ICS dtStampUtc must match UTC YYYYMMDDTHHMMSSZ");
+  }
+
+  const usesTzid = !input.dtStart.endsWith("Z") || !input.dtEnd.endsWith("Z");
   const startProp = input.dtStart.endsWith("Z")
     ? `DTSTART:${input.dtStart}`
     : `DTSTART;TZID=${input.tzid}:${input.dtStart}`;
   const endProp = input.dtEnd.endsWith("Z")
     ? `DTEND:${input.dtEnd}`
     : `DTEND;TZID=${input.tzid}:${input.dtEnd}`;
+
   const lines = [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     "PRODID:AgentFlow-Desk-Local-Calendar-Draft-1.0",
+  ];
+  if (usesTzid) {
+    const offset = resolveStandardIcsOffset(input.tzid);
+    lines.push(
+      "BEGIN:VTIMEZONE",
+      `TZID:${input.tzid}`,
+      "BEGIN:STANDARD",
+      "DTSTART:19700101T000000",
+      `TZOFFSETFROM:${offset}`,
+      `TZOFFSETTO:${offset}`,
+      "END:STANDARD",
+      "END:VTIMEZONE",
+    );
+  }
+  lines.push(
     "BEGIN:VEVENT",
     `UID:${escapeIcsText(input.uid)}`,
+    `DTSTAMP:${dtStamp}`,
     startProp,
     endProp,
     `SUMMARY:${escapeIcsText(input.summary)}`,
-  ];
+  );
   if (input.description) {
     lines.push(`DESCRIPTION:${escapeIcsText(input.description)}`);
   }
-  lines.push("END:VEVENT", "END:VCALENDAR", "");
-  return lines.join("\r\n");
+  lines.push("END:VEVENT", "END:VCALENDAR");
+  return `${lines.map(foldIcsLine).join("\r\n")}\r\n`;
 }
 
-function unfoldIcsLines(raw: string): string[] {
-  const normalized = raw.replace(/\r\n/g, "\n");
+function splitAndUnfoldIcsLines(raw: string): {
+  readonly rawLines: readonly string[];
+  readonly unfolded: readonly string[];
+} {
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const rawLines = normalized.split("\n");
   const unfolded: string[] = [];
   for (const line of rawLines) {
@@ -676,58 +1038,141 @@ function unfoldIcsLines(raw: string): string[] {
       unfolded.push(line);
     }
   }
-  return unfolded;
+  return { rawLines, unfolded };
+}
+
+function parseIcsContentLine(line: string): {
+  readonly propName: string;
+  readonly params: string;
+  readonly value: string;
+} | null {
+  const colonIdx = line.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const head = line.slice(0, colonIdx);
+  const value = line.slice(colonIdx + 1);
+  const semiIdx = head.indexOf(";");
+  const propName = (semiIdx >= 0 ? head.slice(0, semiIdx) : head).trim().toUpperCase();
+  const params = semiIdx >= 0 ? head.slice(semiIdx + 1) : "";
+  return { propName, params, value };
+}
+
+function extractTzidParam(params: string): string | null {
+  const match = /(?:^|;)TZID=([^;]+)/i.exec(params);
+  return match?.[1]?.trim() ?? null;
 }
 
 export class IcsCalendarValidator implements P45DeliverableValidator {
   readonly id = "p45.ics-calendar";
   readonly version = "1.0.0";
-  readonly deliverableType = "email_draft" as const;
+  readonly deliverableType = "calendar_ics" as const;
 
   validate(artifact: P45ValidatableArtifact): P45ValidatorResult {
     const findings: P45ValidatorFinding[] = [];
     const buf = Buffer.from(artifact.bytes);
-    if (sha256Hex(buf) !== artifact.artifactSha256) {
+    if (sha256Hex(buf) !== artifact.artifactSha256.toLowerCase()) {
       findings.push({
         code: "ics_sha256_mismatch",
         message: "Artifact bytes do not match declared artifactSha256",
       });
     }
-    const lines = unfoldIcsLines(buf.toString("utf8"));
-    if (lines[0] !== "BEGIN:VCALENDAR" || lines[lines.length - 1] !== "END:VCALENDAR") {
+    const { rawLines, unfolded: lines } = splitAndUnfoldIcsLines(buf.toString("utf8"));
+    for (let idx = 0; idx < rawLines.length; idx += 1) {
+      const rawLine = rawLines[idx] ?? "";
+      if (rawLine.length > 0 && Buffer.byteLength(rawLine, "utf8") > 75) {
+        findings.push({
+          code: "ics_line_exceeds_75_octets",
+          message: `ICS raw line ${idx + 1} exceeds RFC-5545 75-octet limit`,
+        });
+        break;
+      }
+    }
+
+    const firstUpper = (lines[0] ?? "").trim().toUpperCase();
+    const lastUpper = (lines[lines.length - 1] ?? "").trim().toUpperCase();
+    if (firstUpper !== "BEGIN:VCALENDAR" || lastUpper !== "END:VCALENDAR") {
       findings.push({
         code: "ics_invalid_envelope",
         message: "ICS must start with BEGIN:VCALENDAR and end with END:VCALENDAR",
       });
     }
-    if (!lines.some((l) => l === "VERSION:2.0")) {
+    if (!lines.some((l) => l.trim().toUpperCase() === "VERSION:2.0")) {
       findings.push({ code: "ics_missing_version", message: "ICS missing VERSION:2.0" });
     }
 
     const sendApproved = artifact.spec?.sendApproved === true;
+    const definedTimezones = new Set<string>();
+    const referencedTimezones = new Set<string>();
+    let inTimezone = false;
     let inEvent = false;
     let eventCount = 0;
     let attendeeCount = 0;
     let curUid = "";
+    let curDtStamp = "";
     let curDtStart = "";
     let curDtEnd = "";
     let curSummary = "";
     let curHasTzOrUtc = false;
 
     for (const line of lines) {
-      if (line === "BEGIN:VEVENT") {
+      const parsed = parseIcsContentLine(line);
+      if (!parsed) continue;
+      const upperVal = parsed.value.trim().toUpperCase();
+
+      if (parsed.propName === "ATTENDEE") {
+        attendeeCount += 1;
+        if (!sendApproved) {
+          findings.push({
+            code: "ics_attendee_auto_invite_forbidden",
+            message: "ICS calendar draft forbids ATTENDEE auto-invites without send approval",
+          });
+        }
+      }
+      if (parsed.propName === "ORGANIZER" && !sendApproved) {
+        findings.push({
+          code: "ics_organizer_invite_forbidden",
+          message: "ICS calendar draft forbids ORGANIZER scheduling header without send approval",
+        });
+      }
+      if (parsed.propName === "METHOD" && !sendApproved && upperVal !== "PUBLISH") {
+        findings.push({
+          code: "ics_method_request_forbidden",
+          message: `ICS METHOD:${upperVal} is forbidden without send approval`,
+        });
+      }
+
+      if (parsed.propName === "BEGIN" && upperVal === "VTIMEZONE") {
+        inTimezone = true;
+        continue;
+      }
+      if (parsed.propName === "END" && upperVal === "VTIMEZONE") {
+        inTimezone = false;
+        continue;
+      }
+      if (inTimezone && parsed.propName === "TZID") {
+        definedTimezones.add(parsed.value.trim());
+        continue;
+      }
+
+      if (parsed.propName === "BEGIN" && upperVal === "VEVENT") {
         inEvent = true;
         eventCount += 1;
         curUid = "";
+        curDtStamp = "";
         curDtStart = "";
         curDtEnd = "";
         curSummary = "";
         curHasTzOrUtc = false;
         continue;
       }
-      if (line === "END:VEVENT") {
+      if (parsed.propName === "END" && upperVal === "VEVENT") {
         if (!curUid) {
           findings.push({ code: "ics_missing_uid", message: `VEVENT #${eventCount} missing UID` });
+        }
+        if (!curDtStamp || !ICS_UTC_STAMP_RE.test(curDtStamp)) {
+          findings.push({
+            code: "ics_missing_or_invalid_dtstamp",
+            message: `VEVENT #${eventCount} requires UTC DTSTAMP (YYYYMMDDTHHMMSSZ)`,
+          });
         }
         if (!curDtStart) {
           findings.push({
@@ -763,34 +1208,53 @@ export class IcsCalendarValidator implements P45DeliverableValidator {
         continue;
       }
       if (!inEvent) continue;
-      if (line.startsWith("UID:")) curUid = line.slice(4).trim();
-      if (line.startsWith("SUMMARY:")) curSummary = line.slice(8).trim();
-      if (line.startsWith("DTSTART")) {
-        const colonIdx = line.indexOf(":");
-        if (colonIdx > 0) {
-          curDtStart = line.slice(colonIdx + 1).trim();
-          const params = line.slice(0, colonIdx);
-          if (params.includes("TZID=") || curDtStart.endsWith("Z")) {
+
+      if (parsed.propName === "UID") curUid = parsed.value.trim();
+      if (parsed.propName === "DTSTAMP") curDtStamp = parsed.value.trim();
+      if (parsed.propName === "SUMMARY") curSummary = parsed.value.trim();
+      if (parsed.propName === "DTSTART") {
+        curDtStart = parsed.value.trim();
+        const tzid = extractTzidParam(parsed.params);
+        if (tzid) {
+          if (!SAFE_ICS_TZID_RE.test(tzid)) {
+            findings.push({
+              code: "ics_invalid_tzid",
+              message: `Invalid TZID parameter '${tzid}'`,
+            });
+          } else {
+            referencedTimezones.add(tzid);
             curHasTzOrUtc = true;
           }
+        } else if (curDtStart.endsWith("Z")) {
+          curHasTzOrUtc = true;
         }
       }
-      if (line.startsWith("DTEND")) {
-        const colonIdx = line.indexOf(":");
-        if (colonIdx > 0) curDtEnd = line.slice(colonIdx + 1).trim();
-      }
-      if (line.startsWith("ATTENDEE")) {
-        attendeeCount += 1;
-        if (!sendApproved) {
-          findings.push({
-            code: "ics_attendee_auto_invite_forbidden",
-            message: "ICS calendar draft forbids ATTENDEE auto-invites without send approval",
-          });
+      if (parsed.propName === "DTEND") {
+        curDtEnd = parsed.value.trim();
+        const tzid = extractTzidParam(parsed.params);
+        if (tzid) {
+          if (!SAFE_ICS_TZID_RE.test(tzid)) {
+            findings.push({
+              code: "ics_invalid_tzid",
+              message: `Invalid TZID parameter '${tzid}'`,
+            });
+          } else {
+            referencedTimezones.add(tzid);
+          }
         }
       }
     }
 
-    if (eventCount === 0 || inEvent) {
+    for (const tzid of referencedTimezones) {
+      if (!definedTimezones.has(tzid)) {
+        findings.push({
+          code: "ics_missing_vtimezone",
+          message: `ICS references TZID=${tzid} without a matching VTIMEZONE component`,
+        });
+      }
+    }
+
+    if (eventCount === 0 || inEvent || inTimezone) {
       findings.push({
         code: "ics_missing_or_unclosed_vevent",
         message: "ICS must contain at least one properly closed VEVENT",
@@ -802,7 +1266,7 @@ export class IcsCalendarValidator implements P45DeliverableValidator {
       version: this.version,
       pass: findings.length === 0,
       findings,
-      metadata: { eventCount, attendeeCount },
+      metadata: { eventCount, attendeeCount, definedTimezones: [...definedTimezones] },
     };
   }
 }
@@ -816,17 +1280,50 @@ export function createP45ContentDeliverableValidators(): readonly P45Deliverable
   ]);
 }
 
-export function composeDeliverableValidators<T extends { readonly id: string }>(
-  existing: readonly T[],
-  additional: readonly T[],
-): readonly T[] {
-  const seen = new Set(existing.map((v) => v.id));
-  const merged = [...existing];
+function createCompositeDeliverableValidator(
+  primary: P45DeliverableValidator,
+  secondary: P45DeliverableValidator,
+): P45DeliverableValidator {
+  return {
+    id: `${primary.id}+${secondary.id}`,
+    version: `${primary.version}+${secondary.version}`,
+    deliverableType: primary.deliverableType,
+    validate(artifact: P45ValidatableArtifact): P45ValidatorResult {
+      const primaryRes = primary.validate(artifact);
+      const secondaryRes = secondary.validate(artifact);
+      return {
+        validatorId: `${primary.id}+${secondary.id}`,
+        version: `${primary.version}+${secondary.version}`,
+        pass: primaryRes.pass && secondaryRes.pass,
+        findings: [...primaryRes.findings, ...secondaryRes.findings],
+        metadata: {
+          ...(primaryRes.metadata ?? {}),
+          ...(secondaryRes.metadata ?? {}),
+        },
+      };
+    },
+  };
+}
+
+export function composeDeliverableValidators(
+  existing: readonly P45DeliverableValidator[],
+  additional: readonly P45DeliverableValidator[],
+): readonly P45DeliverableValidator[] {
+  const byType = new Map<P45DeliverableType, P45DeliverableValidator>();
+  for (const validator of existing) {
+    const prev = byType.get(validator.deliverableType);
+    byType.set(
+      validator.deliverableType,
+      prev ? createCompositeDeliverableValidator(prev, validator) : validator,
+    );
+  }
   for (const validator of additional) {
-    if (!seen.has(validator.id)) {
-      seen.add(validator.id);
-      merged.push(validator);
+    const prev = byType.get(validator.deliverableType);
+    if (!prev) {
+      byType.set(validator.deliverableType, validator);
+    } else if (prev.id !== validator.id && !prev.id.split("+").includes(validator.id)) {
+      byType.set(validator.deliverableType, createCompositeDeliverableValidator(prev, validator));
     }
   }
-  return Object.freeze(merged);
+  return Object.freeze([...byType.values()]);
 }
