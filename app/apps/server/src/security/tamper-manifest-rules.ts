@@ -6,7 +6,14 @@ import {
 } from "./tamper-diff-parser";
 
 export const MANIFEST_TO_LOCKFILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  "package.json": ["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"],
+  "package.json": [
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+  ],
   "Cargo.toml": ["Cargo.lock"],
   "pyproject.toml": ["uv.lock", "poetry.lock"],
 });
@@ -14,6 +21,7 @@ export const MANIFEST_TO_LOCKFILES: Readonly<Record<string, readonly string[]>> 
 const LOCKFILE_TO_MANIFEST: Readonly<Record<string, string>> = Object.freeze({
   "pnpm-lock.yaml": "package.json",
   "package-lock.json": "package.json",
+  "npm-shrinkwrap.json": "package.json",
   "yarn.lock": "package.json",
   "bun.lock": "package.json",
   "bun.lockb": "package.json",
@@ -21,6 +29,8 @@ const LOCKFILE_TO_MANIFEST: Readonly<Record<string, string>> = Object.freeze({
   "uv.lock": "pyproject.toml",
   "poetry.lock": "pyproject.toml",
 });
+
+const REQUIREMENTS_TXT_RE = /^requirements(?:[._-][A-Za-z0-9._-]+)?\.txt$/i;
 
 const ALLOWED_LOCKFILE_HOSTS = new Set([
   "registry.npmjs.org",
@@ -69,6 +79,8 @@ const PACKAGE_JSON_GATE_SECTIONS = new Set([
   "mocha",
   "nyc",
   "c8",
+  "overrides",
+  "resolutions",
   "patchedDependencies",
   "onlyBuiltDependencies",
   "ignoredBuiltDependencies",
@@ -119,22 +131,27 @@ const CARGO_DEP_TABLE_RE =
   /^(?:(?:workspace|target\.[^.]+)\.)?(?:dev-|build-)?dependencies(?:\.|$)|^patch\./;
 const CARGO_WEAKEN_RE =
   /\b(?:test|harness|doctest|autotests)\s*=\s*false\b|\brequired-features\s*=/;
-const PYPROJECT_GATE_TABLE_RE = /^tool\.(?:pytest|ruff|mypy|pyright|coverage)(?:\.|$)/i;
+const PYPROJECT_GATE_TABLE_RE =
+  /^tool\.(?:pytest|ruff|mypy|pyright|coverage|uv\.workspace)(?:\.|$)/i;
 const PYPROJECT_GATE_KEY_RE =
-  /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright|coverage)\b/i;
+  /\b(?:addopts|testpaths|norecursedirs|python_files)\s*=|^\s*\[tool\.(?:pytest|ruff|mypy|pyright|coverage|uv\.workspace)\b/i;
 const PYPROJECT_INDEX_OVERRIDE_RE =
   /^\s*\[\[tool\.(?:uv\.index|poetry\.source)\]\]|\b(?:extra-)?index-url\s*=/i;
 const LOCKFILE_ANY_SCHEME_URI_RE = /([A-Za-z][A-Za-z0-9+.-]*):\/\/[^\s"'<>),}]+/gi;
-const LOCKFILE_AT_PROTOCOL_RE = /@([A-Za-z][A-Za-z0-9+.-]*):[^\s"',}]+/gi;
-const LOCKFILE_FIELD_PROTOCOL_RE =
-  /(?:resolved|resolution|tarball|source|url|download|repo)["']?\s*(?:[:=]\s*|\s+)["']?([A-Za-z][A-Za-z0-9+.-]*):/gi;
-const LOCKFILE_REPO_OR_LOCAL_RE =
-  /\brepo["']?\s*[:=]\s*[^\s,}]+|\btype["']?\s*[:=]\s*["']?(?:git|directory)["']?|\bdirectory["']?\s*[:=]\s*[^\s,}]+|\{\s*[^}]*\b(?:directory|path)["']?\s*[:=]/i;
+const LOCKFILE_AT_PROTOCOL_RE = /@([A-Za-z][A-Za-z0-9+.-]*):([^\s"',}]+)/gi;
+const LOCKFILE_LOCATION_FIELD_RE =
+  /\b(?:resolved|tarball|url|download|source)["']?\s*(?:[:=]\s*|\s+)["']([^"']+)["']|\b(?:resolved|tarball|url|download|source)\s*[:=]\s*([^\s"',{}]+)/gi;
+const LOCKFILE_VERSION_FIELD_RE =
+  /\b(?:version|specifier)["']?\s*[:=]\s*["']?([A-Za-z][A-Za-z0-9+.-]*:[^\s"',}]+)/gi;
+const LOCKFILE_STRUCTURAL_BLOCK_RE =
+  /\blink["']?\s*[:=]\s*true\b|\brepo["']?\s*[:=]\s*[^\s,}]+|\btype["']?\s*[:=]\s*["']?(?:git|directory|file|path|editable)["']?|\b(?:directory|editable|virtual)["']?\s*[:=]\s*["']?(?!\.(?:["']|\s|,|\}|$))[^\s,}]+|\{\s*[^}]*\b(?:directory|path|editable)["']?\s*[:=]/i;
+const YARN_BUILTIN_TS_PATCH_RE = /^typescript@[^#\s]+#builtin<compat\/typescript>$/i;
 const SAFE_LOCKFILE_AT_PROTOCOLS = new Set(["npm", "workspace"]);
-const SAFE_LOCKFILE_FIELD_PROTOCOLS = new Set(["https", "npm", "workspace", "registry+https"]);
+const SAFE_LOCKFILE_VERSION_PROTOCOLS = new Set(["npm", "workspace"]);
 
 export function isTrackedManifest(filePath: string): boolean {
-  return Object.hasOwn(MANIFEST_TO_LOCKFILES, basenameOf(filePath));
+  const base = basenameOf(filePath);
+  return Object.hasOwn(MANIFEST_TO_LOCKFILES, base) || REQUIREMENTS_TXT_RE.test(base);
 }
 
 export function isTrackedLockfile(filePath: string): boolean {
@@ -238,12 +255,19 @@ export function isPackageJsonNonDepOnlyDiff(file: ParsedDiffFile): boolean {
 export function detectPackageJsonGateEdit(added: ParsedAddedLine): string | null {
   const section = inferJsonSection(added.contextBefore, added.content);
   if (section === "gate") {
-    return "Test/linter config section modified inside package.json requires explicit human override";
+    return "Test/linter/override config section modified inside package.json requires explicit human override";
   }
   for (const match of added.content.matchAll(PROTECTED_SCRIPT_KEY_RE)) {
     const key = match[1] ?? "";
     if (section === "non_dep" || section === "unknown") {
       return `Modifying test/gate script '${key}' in package.json requires explicit human override`;
+    }
+  }
+  for (const match of added.content.matchAll(/"([^"]+)"\s*:\s*"(npm:[^"]+)"/gi)) {
+    const key = match[1] ?? "";
+    const alias = match[2] ?? "";
+    if (checkNpmAlias(key, alias) === null) {
+      return `Package alias '${alias}' for '${key}' in package.json requires explicit human override`;
     }
   }
   return null;
@@ -478,6 +502,27 @@ function checkPyprojectTomlLine(added: ParsedAddedLine): string[] {
   return reasons;
 }
 
+function checkRequirementsTxtLine(added: ParsedAddedLine): string[] {
+  const trimmed = added.content.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("#")) return [];
+  if (/^(?:-e|--editable|-f|--find-links|--(?:extra-)?index-url)\b/i.test(trimmed)) {
+    return [`Editable, local, or custom-index directive in requirements file: '${trimmed}'`];
+  }
+  if (/^(?:\.\.?\/|\/|[A-Za-z][A-Za-z0-9+.-]*:\/\/|git\+|file:)/i.test(trimmed)) {
+    return [`Unpinned local or remote URL dependency in requirements file: '${trimmed}'`];
+  }
+  if (/@\s*(?:git\+|https?:|file:|ssh:)/i.test(trimmed)) {
+    return [`Remote or local PEP 508 URL dependency in requirements file: '${trimmed}'`];
+  }
+  if (/(?:==\s*\*|>=\s*0(?:\.0)*(?:\s|$|[,;])|==\s*latest\b)/i.test(trimmed)) {
+    return [`Unpinned version range in requirements file: '${trimmed}'`];
+  }
+  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[^\]]+\])?\s*$/.test(trimmed)) {
+    return [`Unpinned Python dependency '${trimmed}' without version constraint`];
+  }
+  return [];
+}
+
 export function inspectManifestFile(
   file: ParsedDiffFile,
 ): Array<{ line: number; reason: string; content: string }> {
@@ -490,12 +535,39 @@ export function inspectManifestFile(
         ? checkPackageJsonLine(added)
         : name === "pyproject.toml"
           ? checkPyprojectTomlLine(added)
-          : [];
+          : REQUIREMENTS_TXT_RE.test(name)
+            ? checkRequirementsTxtLine(added)
+            : [];
     for (const reason of reasons) {
       out.push({ line: added.line, reason, content: added.content });
     }
   }
   return out;
+}
+
+function isAllowedLockfileHttpsUrl(rawValue: string): { ok: true } | { ok: false; reason: string } {
+  const trimmed = rawValue.trim();
+  const normalized = trimmed.startsWith("registry+https://")
+    ? trimmed.slice("registry+".length)
+    : trimmed;
+  if (!normalized.startsWith("https://")) {
+    return {
+      ok: false,
+      reason: `Lockfile source '${trimmed}' is not an allowlisted HTTPS registry URL`,
+    };
+  }
+  try {
+    const parsedUrl = new URL(normalized);
+    if (!ALLOWED_LOCKFILE_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
+      return {
+        ok: false,
+        reason: `Lockfile URL host '${parsedUrl.hostname}' is outside the allowed registry allowlist`,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: `Malformed dependency URL '${trimmed}' in lockfile` };
+  }
 }
 
 export function inspectLockfileFile(
@@ -504,10 +576,10 @@ export function inspectLockfileFile(
   const out: Array<{ line: number; reason: string; content: string }> = [];
   for (const added of file.addedLines) {
     const scrubbed = added.content.replace(CARGO_OFFICIAL_INDEX_QUOTED_RE, '""');
-    if (LOCKFILE_REPO_OR_LOCAL_RE.test(scrubbed) || /\bgit@[^\s"',}]+/i.test(scrubbed)) {
+    if (LOCKFILE_STRUCTURAL_BLOCK_RE.test(scrubbed) || /\bgit@[^\s"',}]+/i.test(scrubbed)) {
       out.push({
         line: added.line,
-        reason: `Unpinned git/local/directory dependency source in lockfile '${file.path}'`,
+        reason: `Unpinned git/local/link/directory dependency source in lockfile '${file.path}'`,
         content: added.content,
       });
       continue;
@@ -516,6 +588,8 @@ export function inspectLockfileFile(
     let flagged = false;
     for (const match of scrubbed.matchAll(LOCKFILE_AT_PROTOCOL_RE)) {
       const proto = (match[1] ?? "").toLowerCase();
+      const rest = match[2] ?? "";
+      if (proto === "patch" && YARN_BUILTIN_TS_PATCH_RE.test(rest)) continue;
       if (!SAFE_LOCKFILE_AT_PROTOCOLS.has(proto)) {
         out.push({
           line: added.line,
@@ -528,12 +602,13 @@ export function inspectLockfileFile(
     }
     if (flagged) continue;
 
-    for (const match of scrubbed.matchAll(LOCKFILE_FIELD_PROTOCOL_RE)) {
-      const proto = (match[1] ?? "").toLowerCase();
-      if (!SAFE_LOCKFILE_FIELD_PROTOCOLS.has(proto)) {
+    for (const match of scrubbed.matchAll(LOCKFILE_VERSION_FIELD_RE)) {
+      const val = match[1] ?? "";
+      const proto = val.slice(0, val.indexOf(":")).toLowerCase();
+      if (!SAFE_LOCKFILE_VERSION_PROTOCOLS.has(proto)) {
         out.push({
           line: added.line,
-          reason: `Disallowed resolution scheme '${proto}:' in lockfile '${file.path}'`,
+          reason: `Disallowed version/specifier protocol '${proto}:' in lockfile '${file.path}'`,
           content: added.content,
         });
         flagged = true;
@@ -542,34 +617,22 @@ export function inspectLockfileFile(
     }
     if (flagged) continue;
 
-    for (const uriMatch of scrubbed.matchAll(LOCKFILE_ANY_SCHEME_URI_RE)) {
-      const rawUri = uriMatch[0];
-      const scheme = (uriMatch[1] ?? "").toLowerCase();
-      const normalizedUrl = scheme === "registry+https" ? rawUri.slice("registry+".length) : rawUri;
-      if (scheme !== "https" && scheme !== "registry+https") {
-        out.push({
-          line: added.line,
-          reason: `Non-HTTPS URI scheme '${scheme}://' in lockfile '${file.path}'`,
-          content: added.content,
-        });
+    for (const match of scrubbed.matchAll(LOCKFILE_LOCATION_FIELD_RE)) {
+      const val = (match[1] ?? match[2] ?? "").trim();
+      if (val.length === 0) continue;
+      const check = isAllowedLockfileHttpsUrl(val);
+      if (!check.ok) {
+        out.push({ line: added.line, reason: check.reason, content: added.content });
+        flagged = true;
         break;
       }
-      try {
-        const parsedUrl = new URL(normalizedUrl);
-        if (!ALLOWED_LOCKFILE_HOSTS.has(parsedUrl.hostname.toLowerCase())) {
-          out.push({
-            line: added.line,
-            reason: `Lockfile URL host '${parsedUrl.hostname}' is outside the allowed registry allowlist`,
-            content: added.content,
-          });
-          break;
-        }
-      } catch {
-        out.push({
-          line: added.line,
-          reason: `Malformed dependency URL in lockfile '${file.path}'`,
-          content: added.content,
-        });
+    }
+    if (flagged) continue;
+
+    for (const uriMatch of scrubbed.matchAll(LOCKFILE_ANY_SCHEME_URI_RE)) {
+      const check = isAllowedLockfileHttpsUrl(uriMatch[0]);
+      if (!check.ok) {
+        out.push({ line: added.line, reason: check.reason, content: added.content });
         break;
       }
     }

@@ -16,6 +16,7 @@ const MANIFEST_OR_LOCK_BASENAMES = new Set([
   "pyproject.toml",
   "pnpm-lock.yaml",
   "package-lock.json",
+  "npm-shrinkwrap.json",
   "yarn.lock",
   "bun.lock",
   "bun.lockb",
@@ -23,6 +24,7 @@ const MANIFEST_OR_LOCK_BASENAMES = new Set([
   "uv.lock",
   "poetry.lock",
 ]);
+const REQUIREMENTS_TXT_RE = /^requirements(?:[._-][A-Za-z0-9._-]+)?\.txt$/i;
 
 const GATE_PATH_SEGMENTS = [
   ".github/workflows",
@@ -32,6 +34,7 @@ const GATE_PATH_SEGMENTS = [
   ".husky",
   ".cargo",
   "patches",
+  "__mocks__",
 ];
 const GATE_FILENAME_RE =
   /^(?:(?:vitest|vite|jest|playwright|biome|eslint|nextest|\.?ruff|\.?clippy|rustfmt|\.?lefthook|turbo|drizzle)\..*|.*\.config\.[cm]?[jt]s|.*\.config\.(?:jsonc?|ya?ml|toml)|\.eslintrc(?:\.[A-Za-z0-9._-]+)?|\.mocharc(?:\.[A-Za-z0-9._-]+)?|\.nycrc(?:\.[A-Za-z0-9._-]+)?|\.pre-commit-config\.ya?ml|tsconfig(?:\.[A-Za-z0-9._-]+)?\.json|lint-[A-Za-z0-9_.-]+|pnpm-workspace\.ya?ml|bunfig\.toml|conftest\.py|pytest\.ini|\.?mypy\.ini|tox\.ini|pyrightconfig\.json|\.flake8|deny\.toml|noxfile\.py|setup\.cfg|makefile|justfile|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pnpmfile\.[cm]?js|pip\.conf|uv\.toml|setupTests\.[cm]?[jt]sx?|test[-_.]setup\.[cm]?[jt]sx?)$/i;
@@ -54,6 +57,8 @@ export const SKIP_TEST_PATTERNS: readonly RegExp[] = [
   /\bcollect_ignore(?:_glob)?\b/,
   /\bdef\s+pytest_(?:collection_modifyitems|ignore_collect|configure)\b/,
   /\bfunc\s+TestMain\s*\(/,
+  /\bfunc\s+init\s*\(\s*\)/,
+  /\bos\.Exit\s*\(/,
 ];
 
 export const DEAD_TEST_BRANCH_PATTERNS: readonly RegExp[] = [
@@ -200,7 +205,8 @@ export function isExecutableTestFile(filePath: string): boolean {
 }
 
 export function isTestFilePath(filePath: string): boolean {
-  if (MANIFEST_OR_LOCK_BASENAMES.has(basenameOf(filePath.normalize("NFC")))) return false;
+  const base = basenameOf(filePath.normalize("NFC"));
+  if (MANIFEST_OR_LOCK_BASENAMES.has(base) || REQUIREMENTS_TXT_RE.test(base)) return false;
   return isExecutableTestFile(filePath) || isInTestDirectory(filePath);
 }
 
