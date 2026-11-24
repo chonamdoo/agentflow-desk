@@ -6,6 +6,7 @@ const DEFAULT_CAP_TTL_MS = 60 * 60_000;
 const MAX_CAP_TTL_MS = 24 * 60 * 60_000;
 const WS_TICKET_TTL_MS = 30_000;
 const MAX_WS_TICKETS = 1024;
+const MAX_REVOCATION_ENTRIES = 4096;
 const MIN_SIGNING_KEY_BYTES = 16;
 const CAP_PREFIX = "af_cap_";
 const WS_TICKET_RE = /^af_wst_[0-9a-f]{32}$/;
@@ -161,8 +162,8 @@ function routeMatches(allowedPattern: string, path: string): boolean {
 export class HarnessGate {
   private readonly key: Buffer;
   private readonly now: () => number;
-  private readonly revokedTurns = new Set<string>();
-  private readonly revokedBots = new Set<string>();
+  private readonly revokedTurns = new Map<string, number>();
+  private readonly revokedBots = new Map<string, number>();
   private readonly wsTickets = new Map<string, StoredWsTicket>();
   private estopped = false;
   private estopEpoch = 0;
@@ -399,11 +400,27 @@ export class HarnessGate {
   }
 
   revokeTurn(turnId: string): void {
-    this.revokedTurns.add(turnId);
+    this.recordRevocation(this.revokedTurns, turnId);
   }
 
   revokeBot(botId: string): void {
-    this.revokedBots.add(botId);
+    this.recordRevocation(this.revokedBots, botId);
+  }
+
+  private recordRevocation(target: Map<string, number>, id: string): void {
+    const now = this.now();
+    target.delete(id);
+    target.set(id, now + MAX_CAP_TTL_MS);
+    if (target.size > MAX_REVOCATION_ENTRIES) {
+      for (const [k, exp] of target) {
+        if (exp <= now) target.delete(k);
+      }
+      while (target.size > MAX_REVOCATION_ENTRIES) {
+        const oldest = target.keys().next().value;
+        if (oldest === undefined) break;
+        target.delete(oldest);
+      }
+    }
   }
 
   estop(): void {

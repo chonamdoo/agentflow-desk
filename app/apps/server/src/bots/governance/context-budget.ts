@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { DatabaseSync, constants as sqliteConstants } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 
 export const MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384;
 export const TOOL_PREVIEW_BYTES = 2_048;
@@ -9,6 +13,8 @@ export const MAX_INGEST_CSV_ROWS = 100_000;
 export const MAX_DATA_QUERY_ROWS = 50;
 export const MAX_DATA_QUERY_BYTES = 8_192;
 export const MAX_SQL_QUERY_LENGTH = 4_096;
+export const DEFAULT_DATA_QUERY_TIMEOUT_MS = 1_000;
+export const MAX_DATA_QUERY_TIMEOUT_MS = 10_000;
 export const MAX_INLINE_DOC_PAGES = 5;
 export const MAX_INLINE_DOC_BYTES = 32_768;
 
@@ -16,7 +22,55 @@ const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const FORBIDDEN_SQL_RE =
   /\b(?:insert|update|delete|drop|alter|create|replace|attach|detach|pragma|pragma_[a-z0-9_]+|vacuum|reindex|begin|commit|rollback|savepoint|release|load_extension|recursive|randomblob|zeroblob|printf|format|sqlite_[a-z0-9_]+)\b/i;
 
-const FORBIDDEN_SQL_FUNCTIONS = new Set([
+const QUERY_WORKER_SCRIPT = [
+  'const { parentPort, workerData } = require("node:worker_threads");',
+  'const { DatabaseSync, constants } = require("node:sqlite");',
+  "const forbiddenFns = new Set(workerData.forbiddenFns);",
+  "const db = new DatabaseSync(workerData.dbPath, { readOnly: true });",
+  "try {",
+  "  db.setAuthorizer((actionCode, arg1, arg2) => {",
+  "    if (actionCode === constants.SQLITE_SELECT) return constants.SQLITE_OK;",
+  "    if (actionCode === constants.SQLITE_READ) {",
+  '      const table = (arg1 ?? "").toLowerCase();',
+  '      if (table.startsWith("sqlite_") || table.startsWith("pragma_")) return constants.SQLITE_DENY;',
+  "      return constants.SQLITE_OK;",
+  "    }",
+  "    if (actionCode === constants.SQLITE_FUNCTION) {",
+  '      const fn = (arg2 ?? "").toLowerCase();',
+  '      if (forbiddenFns.has(fn) || fn.startsWith("sqlite_") || fn.startsWith("pragma_")) {',
+  "        return constants.SQLITE_DENY;",
+  "      }",
+  "      return constants.SQLITE_OK;",
+  "    }",
+  "    return constants.SQLITE_DENY;",
+  "  });",
+  '  const wrapped = "SELECT * FROM (" + workerData.sql + ") LIMIT " + (workerData.maxRows + 1);',
+  "  const rawRows = db.prepare(wrapped).all(...workerData.params);",
+  "  const rows = [];",
+  "  let truncated = rawRows.length > workerData.maxRows;",
+  "  let totalBytes = 2;",
+  "  const limit = Math.min(rawRows.length, workerData.maxRows);",
+  "  for (let i = 0; i < limit; i += 1) {",
+  "    const candidate = rawRows[i];",
+  "    if (!candidate) continue;",
+  '    const rowBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") + 1;',
+  "    if (totalBytes + rowBytes > workerData.maxBytes) {",
+  "      truncated = true;",
+  "      break;",
+  "    }",
+  "    rows.push(candidate);",
+  "    totalBytes += rowBytes;",
+  "  }",
+  "  parentPort.postMessage({ ok: true, result: { rows, rowCount: rows.length, truncated, bytes: totalBytes } });",
+  "} catch (err) {",
+  "  parentPort.postMessage({ ok: false, message: err instanceof Error ? err.message : String(err) });",
+  "} finally {",
+  "  db.setAuthorizer(null);",
+  "  db.close();",
+  "}",
+].join("\n");
+
+const FORBIDDEN_SQL_FUNCTIONS = [
   "load_extension",
   "randomblob",
   "zeroblob",
@@ -27,13 +81,7 @@ const FORBIDDEN_SQL_FUNCTIONS = new Set([
   "last_insert_rowid",
   "fts5",
   "fts5_source_id",
-]);
-
-const SQLITE_OK = sqliteConstants.SQLITE_OK;
-const SQLITE_DENY = sqliteConstants.SQLITE_DENY;
-const SQLITE_READ = sqliteConstants.SQLITE_READ;
-const SQLITE_SELECT = sqliteConstants.SQLITE_SELECT;
-const SQLITE_FUNCTION = sqliteConstants.SQLITE_FUNCTION;
+];
 
 export interface BlobStorePort {
   put(content: string): string;
@@ -171,13 +219,21 @@ export interface DataQueryResult {
 }
 
 export class TabularDataSandbox {
-  private readonly db: DatabaseSync;
+  private readonly tempDir: string;
+  private readonly dbPath: string;
+  private readonly activeWorkers = new Set<Worker>();
   private closed = false;
 
   constructor() {
-    this.db = new DatabaseSync(":memory:");
-    this.db.exec("PRAGMA temp_store = MEMORY;");
-    this.db.exec("PRAGMA max_page_count = 4096;");
+    this.tempDir = mkdtempSync(join(tmpdir(), "af-tabular-"));
+    this.dbPath = join(this.tempDir, "sandbox.sqlite");
+    const initDb = new DatabaseSync(this.dbPath);
+    try {
+      initDb.exec("PRAGMA journal_mode = DELETE;");
+      initDb.exec("PRAGMA max_page_count = 4096;");
+    } finally {
+      initDb.close();
+    }
   }
 
   ingestCsv(input: {
@@ -186,6 +242,9 @@ export class TabularDataSandbox {
     maxInlineRows?: number;
     maxInlineBytes?: number;
   }): CsvIngestResult {
+    if (this.closed) {
+      throw new Error("TabularDataSandbox is closed");
+    }
     if (!SAFE_IDENT_RE.test(input.tableName)) {
       throw new Error(`Invalid table name: ${input.tableName}`);
     }
@@ -223,27 +282,27 @@ export class TabularDataSandbox {
       return name;
     });
     const colDefs = columns.map((c) => `"${c}" TEXT`).join(", ");
-    this.db.setAuthorizer(null);
-    this.db.exec("PRAGMA query_only = OFF;");
+    const db = new DatabaseSync(this.dbPath);
     try {
-      this.db.exec(`DROP TABLE IF EXISTS "${input.tableName}";`);
-      this.db.exec(`CREATE TABLE "${input.tableName}" (${colDefs});`);
+      db.exec("PRAGMA max_page_count = 4096;");
+      db.exec(`DROP TABLE IF EXISTS "${input.tableName}";`);
+      db.exec(`CREATE TABLE "${input.tableName}" (${colDefs});`);
       const placeholders = columns.map(() => "?").join(", ");
-      const insert = this.db.prepare(`INSERT INTO "${input.tableName}" VALUES (${placeholders})`);
-      this.db.exec("BEGIN;");
+      const insert = db.prepare(`INSERT INTO "${input.tableName}" VALUES (${placeholders})`);
+      db.exec("BEGIN;");
       try {
         for (let r = 1; r < parsed.length; r += 1) {
           const row = parsed[r] ?? [];
           const values = columns.map((_, c) => row[c] ?? "");
           insert.run(...values);
         }
-        this.db.exec("COMMIT;");
+        db.exec("COMMIT;");
       } catch (err) {
-        this.db.exec("ROLLBACK;");
+        db.exec("ROLLBACK;");
         throw err;
       }
     } finally {
-      this.db.exec("PRAGMA query_only = ON;");
+      db.close();
     }
     return {
       mode: "indexed",
@@ -255,7 +314,14 @@ export class TabularDataSandbox {
     };
   }
 
-  query(sql: string, params: Array<string | number | null> = []): DataQueryResult {
+  async query(
+    sql: string,
+    params: Array<string | number | null> = [],
+    opts: { timeoutMs?: number } = {},
+  ): Promise<DataQueryResult> {
+    if (this.closed) {
+      throw new Error("TabularDataSandbox is closed");
+    }
     const trimmed = sql.trim();
     if (!trimmed) throw new Error("SQL query is empty");
     if (trimmed.length > MAX_SQL_QUERY_LENGTH) {
@@ -270,59 +336,70 @@ export class TabularDataSandbox {
     if (FORBIDDEN_SQL_RE.test(trimmed)) {
       throw new Error("Forbidden SQL keyword in read-only query");
     }
-    this.db.setAuthorizer(null);
-    this.db.exec("PRAGMA query_only = ON;");
-    this.db.setAuthorizer((actionCode, arg1, arg2) => {
-      if (actionCode === SQLITE_SELECT) return SQLITE_OK;
-      if (actionCode === SQLITE_READ) {
-        const table = (arg1 ?? "").toLowerCase();
-        if (table.startsWith("sqlite_") || table.startsWith("pragma_")) return SQLITE_DENY;
-        return SQLITE_OK;
-      }
-      if (actionCode === SQLITE_FUNCTION) {
-        const fn = (arg2 ?? "").toLowerCase();
-        if (
-          FORBIDDEN_SQL_FUNCTIONS.has(fn) ||
-          fn.startsWith("sqlite_") ||
-          fn.startsWith("pragma_")
-        ) {
-          return SQLITE_DENY;
+    const timeoutMs = Math.max(
+      10,
+      Math.min(opts.timeoutMs ?? DEFAULT_DATA_QUERY_TIMEOUT_MS, MAX_DATA_QUERY_TIMEOUT_MS),
+    );
+    return await new Promise<DataQueryResult>((resolve, reject) => {
+      let settled = false;
+      const worker = new Worker(QUERY_WORKER_SCRIPT, {
+        eval: true,
+        workerData: {
+          dbPath: this.dbPath,
+          sql: trimmed,
+          params,
+          maxRows: MAX_DATA_QUERY_ROWS,
+          maxBytes: MAX_DATA_QUERY_BYTES,
+          forbiddenFns: FORBIDDEN_SQL_FUNCTIONS,
+        },
+        resourceLimits: {
+          maxOldGenerationSizeMb: 64,
+        },
+      });
+      this.activeWorkers.add(worker);
+
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeWorkers.delete(worker);
+        void worker.terminate();
+        cb();
+      };
+
+      const timer = setTimeout(() => {
+        finish(() => reject(new Error(`SQL query timed out after ${timeoutMs}ms`)));
+      }, timeoutMs);
+
+      worker.on(
+        "message",
+        (msg: { ok: true; result: DataQueryResult } | { ok: false; message: string }) => {
+          if (msg.ok) {
+            finish(() => resolve(msg.result));
+          } else {
+            finish(() => reject(new Error(msg.message)));
+          }
+        },
+      );
+      worker.on("error", (err) => {
+        finish(() => reject(err));
+      });
+      worker.on("exit", (code) => {
+        if (!settled) {
+          finish(() => reject(new Error(`SQL query worker exited unexpectedly (${code})`)));
         }
-        return SQLITE_OK;
-      }
-      return SQLITE_DENY;
+      });
     });
-    let rawRows: Array<Record<string, unknown>>;
-    try {
-      const wrapped = `SELECT * FROM (${trimmed}) LIMIT ${MAX_DATA_QUERY_ROWS + 1}`;
-      rawRows = this.db.prepare(wrapped).all(...params) as Array<Record<string, unknown>>;
-    } finally {
-      this.db.setAuthorizer(null);
-    }
-    const rows: Array<Record<string, unknown>> = [];
-    let truncated = rawRows.length > MAX_DATA_QUERY_ROWS;
-    let totalBytes = 2;
-    const limit = Math.min(rawRows.length, MAX_DATA_QUERY_ROWS);
-    for (let i = 0; i < limit; i += 1) {
-      const candidate = rawRows[i];
-      if (!candidate) continue;
-      const rowBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") + 1;
-      if (totalBytes + rowBytes > MAX_DATA_QUERY_BYTES) {
-        truncated = true;
-        break;
-      }
-      rows.push(candidate);
-      totalBytes += rowBytes;
-    }
-    return { rows, rowCount: rows.length, truncated, bytes: totalBytes };
   }
 
   close(): void {
-    if (!this.closed && this.db.isOpen) {
-      this.closed = true;
-      this.db.setAuthorizer(null);
-      this.db.close();
+    if (this.closed) return;
+    this.closed = true;
+    for (const worker of this.activeWorkers) {
+      void worker.terminate();
     }
+    this.activeWorkers.clear();
+    rmSync(this.tempDir, { recursive: true, force: true });
   }
 }
 
@@ -455,6 +532,7 @@ export function assembleTurnContext(input: {
 }): {
   prompt: string;
   totalBytes: number;
+  exceededMaxBytes: boolean;
   replacedEventIds: string[];
   droppedEventIds: string[];
 } {
@@ -494,9 +572,11 @@ export function assembleTurnContext(input: {
   }
 
   const prompt = renderParts().join("\n\n");
+  const totalBytes = Buffer.byteLength(prompt, "utf8");
   return {
     prompt,
-    totalBytes: Buffer.byteLength(prompt, "utf8"),
+    totalBytes,
+    exceededMaxBytes: totalBytes > input.maxBytes,
     replacedEventIds,
     droppedEventIds,
   };

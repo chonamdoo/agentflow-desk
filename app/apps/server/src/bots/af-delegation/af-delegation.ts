@@ -63,6 +63,7 @@ export interface ControlBridgePort {
     taskSha256: string;
   }): Promise<AfSubmitResult>;
   readRunStatus(afRunId: string): Promise<AfFreshStatusRead>;
+  cancelRun?(afRunId: string): Promise<void> | void;
 }
 
 export interface TamperGateVerdict {
@@ -177,6 +178,7 @@ export class AfDelegationManager {
   private readonly records = new Map<string, AfDelegationRecord>();
   private readonly failedTaskKeys = new Set<string>();
   private readonly ownerApprovals = new Map<string, OwnerApprovalGrant>();
+  private readonly consumedApprovalIds = new Set<string>();
   private readonly now: () => number;
   private estopped = false;
   private seq = 0;
@@ -203,9 +205,9 @@ export class AfDelegationManager {
     repoId: string;
     taskSha256: string;
   }): Promise<boolean> {
-    if (!input.approvalId) return false;
+    if (!input.approvalId || this.consumedApprovalIds.has(input.approvalId)) return false;
     if (this.opts.verifyOwnerApproval) {
-      return Boolean(
+      const ok = Boolean(
         await this.opts.verifyOwnerApproval({
           approvalId: input.approvalId,
           botId: input.botId,
@@ -213,6 +215,9 @@ export class AfDelegationManager {
           taskSha256: input.taskSha256,
         }),
       );
+      if (!ok || this.estopped || this.consumedApprovalIds.has(input.approvalId)) return false;
+      this.consumedApprovalIds.add(input.approvalId);
+      return true;
     }
     const grant = this.ownerApprovals.get(input.approvalId);
     if (!grant) return false;
@@ -228,6 +233,7 @@ export class AfDelegationManager {
       return false;
     }
     this.ownerApprovals.delete(input.approvalId);
+    this.consumedApprovalIds.add(input.approvalId);
     return true;
   }
 
@@ -307,13 +313,25 @@ export class AfDelegationManager {
     record.observedAt = this.now();
     if (this.estopped) {
       record.status = "CANCELLED";
+      this.notifyCancelRun(submitted.afRunId);
       return { outcome: "denied", reason: "estop_active" };
     }
     if (record.status === "CANCELLED") {
+      this.notifyCancelRun(submitted.afRunId);
       return { outcome: "denied", reason: "delegation_cancelled" };
     }
     record.status = "RUNNING";
     return { outcome: "submitted", delegation: { ...record } };
+  }
+
+  private notifyCancelRun(afRunId: string | null): void {
+    if (!afRunId || !this.opts.controlBridge.cancelRun) return;
+    try {
+      const res = this.opts.controlBridge.cancelRun(afRunId);
+      if (res && typeof res.catch === "function") {
+        void res.catch(() => {});
+      }
+    } catch {}
   }
 
   private checkImmutableOrAborted(record: AfDelegationRecord): DelegationVerifyOutcome | null {
@@ -503,6 +521,7 @@ export class AfDelegationManager {
       return false;
     }
     rec.status = "CANCELLED";
+    this.notifyCancelRun(rec.afRunId);
     return true;
   }
 
@@ -513,6 +532,7 @@ export class AfDelegationManager {
     for (const rec of this.records.values()) {
       if (rec.status === "PENDING" || rec.status === "SUBMITTED" || rec.status === "RUNNING") {
         rec.status = "CANCELLED";
+        this.notifyCancelRun(rec.afRunId);
         cancelled += 1;
       }
     }

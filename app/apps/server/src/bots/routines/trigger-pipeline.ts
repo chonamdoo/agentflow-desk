@@ -470,24 +470,34 @@ export class TriggerPipeline {
 
   private checkRateLimit(req: IncomingTriggerRequest, now: number): boolean {
     const windowStart = now - 60_000;
-    let bucketKey: string | null = null;
-    let limit = 0;
+    const checks: Array<{ key: string; limit: number }> = [];
     if (req.source === "webhook") {
-      bucketKey = `wh:${req.routineId}`;
-      limit = WEBHOOK_RATE_LIMIT_PER_MIN;
+      checks.push({ key: `wh:${req.routineId}`, limit: WEBHOOK_RATE_LIMIT_PER_MIN });
     } else if (req.source === "email" || req.source === "channel") {
-      bucketKey = `sender:${req.source}:${req.senderId ?? "anon"}`;
-      limit = SENDER_RATE_LIMIT_PER_MIN;
+      checks.push({
+        key: `sender:${req.source}:${req.routineId}:${req.senderId ?? "anon"}`,
+        limit: SENDER_RATE_LIMIT_PER_MIN,
+      });
+      checks.push({
+        key: `routine:${req.source}:${req.routineId}`,
+        limit: WEBHOOK_RATE_LIMIT_PER_MIN,
+      });
     }
-    if (!bucketKey) return true;
-    const entries = (this.rateBuckets.get(bucketKey) ?? []).filter((t) => t > windowStart);
-    if (entries.length >= limit) {
-      this.rateBuckets.set(bucketKey, entries);
-      return false;
+    if (checks.length === 0) return true;
+    const freshByKey = new Map<string, number[]>();
+    for (const check of checks) {
+      const entries = (this.rateBuckets.get(check.key) ?? []).filter((t) => t > windowStart);
+      if (entries.length >= check.limit) {
+        this.rateBuckets.set(check.key, entries);
+        return false;
+      }
+      freshByKey.set(check.key, entries);
     }
-    entries.push(now);
-    this.rateBuckets.delete(bucketKey);
-    this.rateBuckets.set(bucketKey, entries);
+    for (const [key, entries] of freshByKey) {
+      entries.push(now);
+      this.rateBuckets.delete(key);
+      this.rateBuckets.set(key, entries);
+    }
     if (this.rateBuckets.size > MAX_RATE_BUCKETS) {
       for (const [k, ts] of this.rateBuckets) {
         const fresh = ts.filter((t) => t > windowStart);

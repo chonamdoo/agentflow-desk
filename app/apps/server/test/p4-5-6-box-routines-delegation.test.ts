@@ -207,19 +207,17 @@ describe("P4-5 Tier-2 CredentialBroker, HarnessGate and EgressGate", () => {
       secretValue: realSecret,
       peerSocketId: "unix-peer-3",
     });
-    const midFetchEstop = await broker.forward(
+    expect(broker.estop()).toBe(1);
+    const preFetchEstop = await broker.forward(
       {
         token: issued3.token,
         peerSocketId: "unix-peer-3",
         method: "GET",
         path: "/v1/models",
       },
-      async () => {
-        broker.estop();
-        return { status: 200, body: "should-be-discarded" };
-      },
+      async () => ({ status: 200, body: "should-not-run" }),
     );
-    expect(midFetchEstop).toMatchObject({ ok: false, status: 401, code: "estop_active" });
+    expect(preFetchEstop).toMatchObject({ ok: false, status: 401, code: "estop_active" });
     expect(() =>
       broker.issueToken({
         botId: "bot-1",
@@ -231,6 +229,30 @@ describe("P4-5 Tier-2 CredentialBroker, HarnessGate and EgressGate", () => {
         peerSocketId: "unix-peer-4",
       }),
     ).toThrow(/estopped/);
+
+    broker.clearEstop();
+    const issuedMid = broker.issueToken({
+      botId: "bot-1",
+      runId: "run-5",
+      turnId: "turn_05",
+      provider: "openai",
+      upstreamHost: "api.openai.com",
+      secretValue: realSecret,
+      peerSocketId: "unix-peer-5",
+    });
+    const midFetchEstop = await broker.forward(
+      {
+        token: issuedMid.token,
+        peerSocketId: "unix-peer-5",
+        method: "GET",
+        path: "/v1/models",
+      },
+      async () => {
+        broker.estop();
+        return { status: 200, body: "should-be-discarded" };
+      },
+    );
+    expect(midFetchEstop).toMatchObject({ ok: false, status: 401, code: "estop_active" });
 
     const guardOffBroker = new CredentialBroker({ disableSecretSwapForTest: true });
     const guardOffIssued = guardOffBroker.issueToken({
@@ -1152,7 +1174,7 @@ describe("P4-6 GovernanceDetectors and ContextBudget guardrails", () => {
     expect(conv.webhookPath).toContain("/hooks/routines/rt-poll/");
   });
 
-  it("caps 16 KiB tool outputs, blocks recursive/pragma SQL via authorizer, indexes large small-page docs, and enforces exact context maxBytes", () => {
+  it("caps 16 KiB tool outputs, isolates SQL in a timed-out read-only worker blocking cross-join DoS, indexes large small-page docs, and enforces exact context maxBytes", async () => {
     const blobs = new MemoryBlobStore();
     const bigToolOut = "line-content-".repeat(2_000);
     const capped = capToolOutput(bigToolOut, blobs);
@@ -1175,25 +1197,45 @@ describe("P4-6 GovernanceDetectors and ContextBudget guardrails", () => {
         expect(ingested.promptSummary).not.toContain("CLM-4999");
       }
 
-      const q = sandbox.query("SELECT id, claim_no, amount FROM eob_claims");
+      const q = await sandbox.query("SELECT id, claim_no, amount FROM eob_claims");
       expect(q.rowCount).toBeLessThanOrEqual(MAX_DATA_QUERY_ROWS);
       expect(q.bytes).toBeLessThanOrEqual(MAX_DATA_QUERY_BYTES);
       expect(q.truncated).toBe(true);
 
-      const agg = sandbox.query("SELECT COUNT(*) AS cnt FROM eob_claims");
+      const agg = await sandbox.query("SELECT COUNT(*) AS cnt FROM eob_claims");
       expect(agg.rows).toEqual([{ cnt: 5_000 }]);
 
-      expect(() => sandbox.query("DELETE FROM eob_claims")).toThrow();
-      expect(() => sandbox.query("SELECT 1; DROP TABLE eob_claims")).toThrow();
-      expect(() => sandbox.query("SELECT * FROM sqlite_master")).toThrow();
-      expect(() => sandbox.query("SELECT 1 -- comment")).toThrow();
-      expect(() =>
+      await expect(sandbox.query("DELETE FROM eob_claims")).rejects.toThrow();
+      await expect(sandbox.query("SELECT 1; DROP TABLE eob_claims")).rejects.toThrow();
+      await expect(sandbox.query("SELECT * FROM sqlite_master")).rejects.toThrow();
+      await expect(sandbox.query("SELECT 1 -- comment")).rejects.toThrow();
+      await expect(
         sandbox.query(
           "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT x FROM c",
         ),
-      ).toThrow();
-      expect(() => sandbox.query("SELECT * FROM pragma_table_info('eob_claims')")).toThrow();
-      expect(() => sandbox.query("SELECT randomblob(10000000)")).toThrow();
+      ).rejects.toThrow();
+      await expect(
+        sandbox.query("SELECT * FROM pragma_table_info('eob_claims')"),
+      ).rejects.toThrow();
+      await expect(sandbox.query("SELECT randomblob(10000000)")).rejects.toThrow();
+
+      const vals = Array.from({ length: 60 }, (_, i) => `(${i})`).join(",");
+      const crossJoinDos = `WITH x(v) AS (VALUES ${vals}) SELECT sum(a.v + b.v + c.v + d.v + e.v) FROM x a, x b, x c, x d, x e`;
+      let mainLoopTicks = 0;
+      const ticker = setInterval(() => {
+        mainLoopTicks += 1;
+      }, 20);
+      try {
+        await expect(sandbox.query(crossJoinDos, [], { timeoutMs: 120 })).rejects.toThrow(
+          /timed out/i,
+        );
+      } finally {
+        clearInterval(ticker);
+      }
+      expect(mainLoopTicks).toBeGreaterThanOrEqual(2);
+
+      const afterTimeout = await sandbox.query("SELECT COUNT(*) AS cnt FROM eob_claims");
+      expect(afterTimeout.rows).toEqual([{ cnt: 5_000 }]);
     } finally {
       sandbox.close();
     }
@@ -1236,10 +1278,22 @@ describe("P4-6 GovernanceDetectors and ContextBudget guardrails", () => {
       blobs,
     });
     expect(assembled.totalBytes).toBeLessThanOrEqual(1_000);
+    expect(assembled.exceededMaxBytes).toBe(false);
     expect(assembled.replacedEventIds).toEqual(["e1", "e2"]);
     expect(assembled.droppedEventIds).toContain("e3");
     expect(assembled.prompt).toContain("SOUL: Operations assistant");
     expect(assembled.prompt).toContain("Please summarize");
+
+    const tinyBudget = assembleTurnContext({
+      soul: "S".repeat(100),
+      memoryPack: "M".repeat(100),
+      skillSummary: "K".repeat(100),
+      events: [{ id: "e1", kind: "user", text: "hi" }],
+      maxBytes: 50,
+      blobs,
+    });
+    expect(tinyBudget.exceededMaxBytes).toBe(true);
+    expect(tinyBudget.droppedEventIds).toEqual(["e1"]);
   });
 });
 
@@ -1401,6 +1455,44 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
     ).toMatchObject({ outcome: "ask", reason: "repeat_failed_task" });
 
     nextStatus = {
+      afRunId: "af-run-tamper",
+      fresh: true,
+      state: "done",
+      headCommit: "3".repeat(40),
+      runDoneEventSha256: "4".repeat(64),
+      diffSnapshot: "+console.log('tampered')",
+      evidence: { diffSummary: "1 file", scopeExecOutputSha256: "5".repeat(64) },
+    };
+    tamperPass = false;
+    manager.registerOwnerApproval({
+      approvalId: "appr-tamper",
+      botId: "bot-chief",
+      repoId: "repo-app",
+      taskSha256: taskSha,
+    });
+    const tamperRun = await manager.delegate({
+      botId: "bot-chief",
+      runId: "run-tamper",
+      stepId: "step-tamper",
+      repoId: "repo-app",
+      allowedRepoIds: ["repo-app"],
+      task: "Implement feature from email",
+      acceptance: "Tests pass",
+      taint: 0,
+      autonomyLevel: 3,
+      ownerApprovalId: "appr-tamper",
+    });
+    expect(tamperRun.outcome).toBe("submitted");
+    if (tamperRun.outcome !== "submitted") return;
+
+    const tampered = await manager.verifyCompletion(tamperRun.delegation.delegationId);
+    expect(tampered).toMatchObject({
+      status: "FAILED",
+      reason: "tamper_gate_failed",
+      countsTowardFailureStreak: true,
+    });
+
+    nextStatus = {
       afRunId: "af-run-2",
       fresh: true,
       state: "done",
@@ -1443,7 +1535,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
     expect(immutableVerified.status).toBe("DONE_VERIFIED");
 
     expect(hashDirectory(afDir)).toBe(beforeAfHash);
-    expect(bridgeCalls.filter((c) => c.startsWith("submit:"))).toHaveLength(2);
+    expect(bridgeCalls.filter((c) => c.startsWith("submit:"))).toHaveLength(3);
 
     const guardOffManager = new AfDelegationManager({
       controlBridge,
@@ -1477,6 +1569,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
       read?: (v: AfFreshStatusRead) => void;
       tamper?: (v: { passed: boolean; verdictSha256: string }) => void;
     } = {};
+    const cancelledAfRuns: string[] = [];
 
     const manager = new AfDelegationManager({
       controlBridge: {
@@ -1488,6 +1581,9 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
           new Promise((resolve) => {
             pending.read = resolve;
           }),
+        cancelRun: (afRunId) => {
+          cancelledAfRuns.push(afRunId);
+        },
       },
       tamperGate: {
         evaluate: () =>
@@ -1512,6 +1608,7 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
     pending.submit?.({ afRunId: "af-1" });
     expect(await pSub1).toMatchObject({ outcome: "denied", reason: "estop_active" });
     expect(manager.get("afdel_1")?.status).toBe("CANCELLED");
+    expect(cancelledAfRuns).toContain("af-1");
 
     manager.clearEstop();
     const pSub2 = manager.delegate({
@@ -1545,5 +1642,6 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
     pending.tamper?.({ passed: true, verdictSha256: "d".repeat(64) });
     expect(await pVer2).toMatchObject({ status: "CANCELLED", reason: "delegation_cancelled" });
     expect(manager.get(sub2.delegation.delegationId)?.status).toBe("CANCELLED");
+    expect(cancelledAfRuns).toContain("af-2");
   });
 });
