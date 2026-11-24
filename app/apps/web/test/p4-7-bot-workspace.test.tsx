@@ -211,7 +211,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
   it("renders 4 sidebar groups with Work collapsed by default, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, and exercises all 7 Inspector tabs", () => {
     const dispatched: CardTicketDispatch[] = [];
     const unsubscribeSpy = vi.fn();
-    const subscribeSpy = vi.fn(() => unsubscribeSpy);
+    const subscribeSpy = vi.fn((_botId: string) => unsubscribeSpy);
     const takeControlSpy = vi.fn();
     const handBackSpy = vi.fn();
     const autonomySpy = vi.fn();
@@ -336,7 +336,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         onTakeControl={takeControlSpy}
         onHandBackControl={handBackSpy}
         onAutonomyChange={autonomySpy}
-        onSubscribeComputerFrames={subscribeSpy}
+        onSubscribeComputerFrames={(botId) => subscribeSpy(botId)}
       />,
     );
     expect(subscribeSpy).toHaveBeenCalledTimes(1);

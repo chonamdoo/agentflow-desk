@@ -16,12 +16,14 @@ import {
   BOT_RUNTIME_STATE_FILENAME,
   createEncryptedBackup,
   ENCRYPTED_BACKUP_SCHEMA_ID,
+  isSafeEncryptedBackupRelPath,
   restoreEncryptedBackup,
 } from "../src/bots/backup/encrypted-backup";
 import {
   BOT_RECIPE_V2_SCHEMA_ID,
   exportBotRecipeV2,
   importBotRecipeV2,
+  isPublicHttpsSkillUrl,
   MAX_BOT_RECIPE_V2_BYTES,
 } from "../src/bots/backup/recipe-v2";
 import {
@@ -80,7 +82,7 @@ async function buildCraftedEncryptedBundle(
   const dek = randomBytes(32);
   const salt = randomBytes(16);
   const kek = await new Promise<Buffer>((res, rej) =>
-    scrypt(passphrase, salt, 32, { N: 16_384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (err, k) =>
+    scrypt(passphrase, salt, 32, { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (err, k) =>
       err ? rej(err) : res(k),
     ),
   );
@@ -98,7 +100,7 @@ async function buildCraftedEncryptedBundle(
     manifestSha256: createHash("sha256").update(manifestBuf).digest("hex"),
     createdAt: "2026-11-24T00:00:00.000Z",
     vaultIncluded: false,
-    kdf: { algorithm: "scrypt", saltHex: salt.toString("hex"), N: 16_384, r: 8, p: 1 },
+    kdf: { algorithm: "scrypt", saltHex: salt.toString("hex"), N: 32_768, r: 8, p: 1 },
     wrappedKeys: [
       {
         slot: "passphrase",
@@ -283,6 +285,98 @@ describe("P4-8 Omnichannel ActionTicket, Channel Tiers & Secret-Free Push", () =
         paired: true,
       }).code,
     ).toBe("policy_epoch_mismatch");
+
+    const boundedStore = new ActionTicketStore({
+      signingKey: randomBytes(32),
+      nowSec: () => nowSec,
+      maxTrackedApprovals: 2,
+      maxTrackedBots: 2,
+    });
+    boundedStore.registerApproval({
+      approvalId: "cap-1",
+      cardId: "c1",
+      botId: "b1",
+      payloadSha256: finHash,
+      policyEpoch: 1,
+      riskClass: "read",
+    });
+    const cap1Ticket = boundedStore.issueTicket({
+      approvalId: "cap-1",
+      action: "approve",
+      channel: "desktop",
+      deviceBinding: "local",
+    });
+    const cap1Consumed = boundedStore.consumeTicket(cap1Ticket, {
+      channel: "desktop",
+      deviceBinding: "local",
+      paired: true,
+    });
+    expect(cap1Consumed).toMatchObject({
+      ok: true,
+      code: "consumed",
+      approvalId: "cap-1",
+      cardId: "c1",
+      botId: "b1",
+      action: "approve",
+    });
+
+    boundedStore.registerApproval({
+      approvalId: "cap-2",
+      cardId: "c2",
+      botId: "b1",
+      payloadSha256: finHash,
+      policyEpoch: 1,
+      riskClass: "read",
+    });
+    expect(() =>
+      boundedStore.registerApproval({
+        approvalId: "cap-3",
+        cardId: "c3",
+        botId: "b1",
+        payloadSha256: finHash,
+        policyEpoch: 1,
+        riskClass: "read",
+      }),
+    ).toThrow(/Approval store capacity/);
+
+    boundedStore.bumpPolicyEpoch("b1", 2);
+    expect(boundedStore.getApproval("cap-2")?.status).toBe("void");
+    boundedStore.registerApproval({
+      approvalId: "cap-3-after-epoch",
+      cardId: "c3",
+      botId: "b1",
+      payloadSha256: finHash,
+      policyEpoch: 2,
+      riskClass: "read",
+    });
+    boundedStore.registerApproval({
+      approvalId: "cap-4-higher-epoch",
+      cardId: "c4",
+      botId: "b1",
+      payloadSha256: finHash,
+      policyEpoch: 3,
+      riskClass: "read",
+    });
+    expect(boundedStore.getApproval("cap-3-after-epoch")?.status).toBe("void");
+
+    boundedStore.registerApproval({
+      approvalId: "cap-b2",
+      cardId: "c5",
+      botId: "b2",
+      payloadSha256: finHash,
+      policyEpoch: 1,
+      riskClass: "read",
+    });
+    expect(() =>
+      boundedStore.registerApproval({
+        approvalId: "cap-b3",
+        cardId: "c6",
+        botId: "b3",
+        payloadSha256: finHash,
+        policyEpoch: 1,
+        riskClass: "read",
+      }),
+    ).toThrow(/Tracked bot epoch capacity/);
   });
 
   it("enforces channel tier authorization matrix and unpaired guest classification", () => {
@@ -645,6 +739,13 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
       keychainKey,
       chunkSizeBytes: 2048,
     });
+    expect(isPublicHttpsSkillUrl(["https:", "", "0.1.2.3/s.git"].join("/"))).toBe(false);
+    expect(isPublicHttpsSkillUrl(["https:", "", "198.18.0.1/s.git"].join("/"))).toBe(false);
+    expect(isPublicHttpsSkillUrl(["https:", "", "[::7f00:1]/s.git"].join("/"))).toBe(false);
+    expect(isSafeEncryptedBackupRelPath(".Agent-Flow/runs.jsonl")).toBe(false);
+    expect(isSafeEncryptedBackupRelPath(".GIT/config")).toBe(false);
+
+    expect(created.header.kdf.N).toBe(32_768);
     expect(created.header.chunkCount).toBeGreaterThanOrEqual(3);
     expect(created.header.vaultIncluded).toBe(false);
     expect(created.manifest.files.map((f) => f.relativePath)).toEqual([
@@ -691,13 +792,16 @@ describe("P4-8 BotRecipeV2 Export/Import & Streaming Encrypted Backup", () => {
     });
     expect(restoredViaFallback.restoredFileCount).toBe(3);
 
+    const foreignFileDir = makeTempDir("afdesk-enc-foreign-");
+    writeFileSync(join(foreignFileDir, "precious.txt"), "DO_NOT_DELETE", "utf8");
     await expect(
       restoreEncryptedBackup({
         bundleFilePath: bundlePath,
-        targetDir: restoreOkDir,
+        targetDir: foreignFileDir,
         passphrase: "correct-horse-battery-staple",
       }),
     ).rejects.toThrow(/non-empty/);
+    expect(readFileSync(join(foreignFileDir, "precious.txt"), "utf8")).toBe("DO_NOT_DELETE");
 
     const raw = readFileSync(bundlePath);
     const headerLen = raw.readUInt32BE(7);

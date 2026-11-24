@@ -6,6 +6,8 @@ export const HIGH_RISK_TICKET_TTL_SECONDS = 300;
 export const MAX_CALLBACK_DATA_BYTES = 64;
 const MAX_ISSUED_TICKETS = 4096;
 const MAX_CONSUMED_RECORDS = 16_384;
+const DEFAULT_MAX_TRACKED_APPROVALS = 4096;
+const DEFAULT_MAX_TRACKED_BOTS = 2048;
 
 export const ActionTicketActionSchema = z.enum([
   "approve",
@@ -258,6 +260,10 @@ export interface ConsumeTicketResult {
     | "channel_tier_denied"
     | "biometric_required";
   trustLevel?: "owner" | "guest";
+  approvalId?: string;
+  cardId?: string;
+  botId?: string;
+  action?: ActionTicketAction;
   message: string;
 }
 
@@ -321,13 +327,20 @@ function addBoundedSet(set: Set<string>, value: string, maxSize: number): void {
 export class ActionTicketStore {
   private readonly signingKey: Buffer;
   private readonly nowSec: () => number;
+  private readonly maxTrackedApprovals: number;
+  private readonly maxTrackedBots: number;
   private readonly approvals = new Map<string, PendingApprovalRecord>();
   private readonly botEpochs = new Map<string, number>();
   private readonly issuedTickets = new Map<string, ActionTicket>();
   private readonly consumedTickets = new Set<string>();
   private readonly consumedNonces = new Set<string>();
 
-  constructor(options: { signingKey: Buffer | string; nowSec?: () => number }) {
+  constructor(options: {
+    signingKey: Buffer | string;
+    nowSec?: () => number;
+    maxTrackedApprovals?: number;
+    maxTrackedBots?: number;
+  }) {
     const keyBuf =
       typeof options.signingKey === "string"
         ? Buffer.from(options.signingKey, "utf8")
@@ -337,10 +350,26 @@ export class ActionTicketStore {
     }
     this.signingKey = keyBuf;
     this.nowSec = options.nowSec ?? (() => Math.floor(Date.now() / 1000));
+    this.maxTrackedApprovals = Math.max(
+      1,
+      Math.trunc(options.maxTrackedApprovals ?? DEFAULT_MAX_TRACKED_APPROVALS),
+    );
+    this.maxTrackedBots = Math.max(
+      1,
+      Math.trunc(options.maxTrackedBots ?? DEFAULT_MAX_TRACKED_BOTS),
+    );
   }
 
   getBotPolicyEpoch(botId: string): number {
     return this.botEpochs.get(botId) ?? 0;
+  }
+
+  private pruneStaleSettledApprovals(): void {
+    for (const [id, rec] of this.approvals.entries()) {
+      if (rec.status !== "pending" && rec.policyEpoch < this.getBotPolicyEpoch(rec.botId)) {
+        this.approvals.delete(id);
+      }
+    }
   }
 
   registerApproval(record: Omit<PendingApprovalRecord, "status">): PendingApprovalRecord {
@@ -350,14 +379,34 @@ export class ActionTicketStore {
     if (this.approvals.has(record.approvalId)) {
       throw new Error(`Approval ${record.approvalId} already exists and cannot be overwritten`);
     }
+    if (!this.botEpochs.has(record.botId) && this.botEpochs.size >= this.maxTrackedBots) {
+      throw new Error(`Tracked bot epoch capacity (${this.maxTrackedBots}) reached`);
+    }
     const currentEpoch = this.getBotPolicyEpoch(record.botId);
     if (record.policyEpoch < currentEpoch) {
       throw new Error(
         `Approval policyEpoch ${record.policyEpoch} is behind bot current epoch ${currentEpoch}`,
       );
     }
+    if (this.approvals.size >= this.maxTrackedApprovals) {
+      this.pruneStaleSettledApprovals();
+      if (this.approvals.size >= this.maxTrackedApprovals) {
+        throw new Error(`Approval store capacity (${this.maxTrackedApprovals}) reached`);
+      }
+    }
     if (record.policyEpoch > currentEpoch) {
+      for (const rec of this.approvals.values()) {
+        if (
+          rec.botId === record.botId &&
+          rec.status === "pending" &&
+          rec.policyEpoch < record.policyEpoch
+        ) {
+          rec.status = "void";
+        }
+      }
       this.botEpochs.set(record.botId, record.policyEpoch);
+    } else if (!this.botEpochs.has(record.botId)) {
+      this.botEpochs.set(record.botId, currentEpoch);
     }
     const stored: PendingApprovalRecord = { ...record, status: "pending" };
     this.approvals.set(record.approvalId, stored);
@@ -528,6 +577,10 @@ export class ActionTicketStore {
       ok: true,
       code: "consumed",
       trustLevel: "owner",
+      approvalId: ticket.approvalId,
+      cardId: ticket.cardId,
+      botId: ticket.botId,
+      action: ticket.action,
       message: "Action ticket consumed",
     };
   }

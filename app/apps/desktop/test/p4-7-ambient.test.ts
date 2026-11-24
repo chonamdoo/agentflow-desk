@@ -74,13 +74,12 @@ class FakeShortcuts implements ShortcutRegistrar {
 }
 
 describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Shortcuts)", () => {
-  it("coalesces 1,000 rapid status updates at 1 Hz last-write-wins under 1 KiB with 0 renderer windows spawned", () => {
+  it("coalesces 1,000 rapid status updates at 1 Hz last-write-wins under 1 KiB without triggering card jumps", () => {
     const clock = new FakeClock();
     const shortcuts = new FakeShortcuts();
     const trayUpdates: Array<{ status: AmbientStatus; payload: string }> = [];
     const notchPayloads: string[] = [];
     const jumpedCards: string[] = [];
-    let spawnedRenderers = 0;
 
     const controller = new AmbientStatusController({
       clock,
@@ -88,7 +87,6 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
       onTrayUpdate: (status, payload) => trayUpdates.push({ status, payload }),
       onNotchSocketWrite: (payload) => notchPayloads.push(payload),
       onJumpToCard: (cardId) => {
-        spawnedRenderers += 1;
         jumpedCards.push(cardId);
       },
       onEstopTriggered: () => undefined,
@@ -111,12 +109,12 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
       if (i % 100 === 99) clock.advanceBy(100);
     }
 
-    expect(spawnedRenderers).toBe(0);
+    expect(jumpedCards).toEqual([]);
     expect(trayUpdates.length).toBeLessThanOrEqual(2);
     expect(notchPayloads.length).toBe(trayUpdates.length);
 
     clock.advanceBy(1000);
-    expect(spawnedRenderers).toBe(0);
+    expect(jumpedCards).toEqual([]);
     expect(trayUpdates.at(-1)?.status.pendingApprovals).toBe(999);
     expect(trayUpdates.at(-1)?.status.needsYou).toBe(1000);
     expect(controller.stats().pushCount).toBe(1000);
@@ -140,7 +138,6 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
     expect(oversized.byteLength).toBeLessThanOrEqual(MAX_AMBIENT_STATUS_BYTES);
 
     controller.jumpToCard("card-urgent-1");
-    expect(spawnedRenderers).toBe(1);
     expect(jumpedCards).toEqual(["card-urgent-1"]);
     controller.dispose();
   });
@@ -203,6 +200,17 @@ describe("P4-7 AmbientStatusController (1 Hz coalesced Tray/Notch IPC & Estop Sh
     expect(failedController.stats().globalShortcutActive).toBe(false);
     expect(failedController.stats().shortcutRegistrationWarning).toContain(
       DEFAULT_GLOBAL_ESTOP_ACCELERATOR,
+    );
+
+    occupiedShortcuts.failNextAccelerator = FOCUSED_ESTOP_ACCELERATOR;
+    failedController.setDeskOrNotchFocused(true);
+    expect(failedAccelerators).toEqual([
+      DEFAULT_GLOBAL_ESTOP_ACCELERATOR,
+      FOCUSED_ESTOP_ACCELERATOR,
+    ]);
+    expect(failedController.stats().focusedShortcutActive).toBe(false);
+    expect(failedController.stats().shortcutRegistrationWarning).toContain(
+      FOCUSED_ESTOP_ACCELERATOR,
     );
     failedController.dispose();
   });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 
 export type BotInspectorTab =
@@ -128,20 +128,25 @@ export function BotWorkspace({
     [rooms, selectedRoomId],
   );
 
+  const subscribeFramesRef = useRef(onSubscribeComputerFrames);
+  subscribeFramesRef.current = onSubscribeComputerFrames;
+  const hasFrameSubscriber = Boolean(onSubscribeComputerFrames);
+
   useEffect(() => {
     if (
       !inspectorOpen ||
       inspectorTab !== "live_computer" ||
       !activeBotId ||
-      !onSubscribeComputerFrames
+      !hasFrameSubscriber ||
+      !subscribeFramesRef.current
     ) {
       return;
     }
-    const unsubscribe = onSubscribeComputerFrames(activeBotId);
+    const unsubscribe = subscribeFramesRef.current(activeBotId);
     return () => {
       unsubscribe();
     };
-  }, [inspectorOpen, inspectorTab, activeBotId, onSubscribeComputerFrames]);
+  }, [inspectorOpen, inspectorTab, activeBotId, hasFrameSubscriber]);
 
   const visibleStudios = useMemo(() => {
     const q = workSearch.trim().toLowerCase();

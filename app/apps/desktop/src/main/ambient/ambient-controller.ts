@@ -241,6 +241,10 @@ export class AmbientStatusController {
       this.focusedShortcutActive = this.shortcuts.register(FOCUSED_ESTOP_ACCELERATOR, () => {
         this.triggerEstop("focused_shortcut");
       });
+      if (!this.focusedShortcutActive) {
+        this.shortcutRegistrationWarning = `Failed to register focused estop shortcut: ${FOCUSED_ESTOP_ACCELERATOR}`;
+        this.onShortcutRegistrationFailed?.(FOCUSED_ESTOP_ACCELERATOR);
+      }
     } else if (!isFocused && this.focusedShortcutActive) {
       this.shortcuts.unregister(FOCUSED_ESTOP_ACCELERATOR);
       this.focusedShortcutActive = false;

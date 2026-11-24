@@ -6,7 +6,7 @@ import {
   scrypt,
   timingSafeEqual,
 } from "node:crypto";
-import { createReadStream, constants as fsConstants } from "node:fs";
+import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   type FileHandle,
@@ -16,7 +16,7 @@ import {
   readdir,
   realpath,
   rename,
-  rm,
+  rmdir,
   unlink,
 } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
@@ -32,7 +32,7 @@ export const MAX_ENCRYPTED_BACKUP_PLAINTEXT_BYTES = 128 * 1024 * 1024;
 
 const MAGIC_HEADER = Buffer.from("AFBK01\n", "utf8");
 const STREAM_READ_BYTES = 64 * 1024;
-const SCRYPT_N = 16_384;
+const SCRYPT_N = 32_768;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const KEY_BYTES = 32;
@@ -257,7 +257,8 @@ export function isSafeEncryptedBackupRelPath(relativePath: string): boolean {
   }
   const segments = relativePath.split("/");
   for (const seg of segments) {
-    if (!seg || seg === "." || seg === ".." || seg === ".agent-flow" || seg === ".git") {
+    const lower = seg.toLowerCase();
+    if (!seg || seg === "." || seg === ".." || lower === ".agent-flow" || lower === ".git") {
       return false;
     }
   }
@@ -300,14 +301,35 @@ function validateManifestPathsStrict(paths: readonly string[]): void {
   }
 }
 
+async function streamRegularFileNoFollow(
+  absPath: string,
+  onChunk: (slice: Buffer) => Promise<void> | void,
+): Promise<void> {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const fh = await open(absPath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error(`Refusing to read non-regular file during backup: ${absPath}`);
+    }
+    const buf = Buffer.allocUnsafe(STREAM_READ_BYTES);
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      await onChunk(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
 async function hashFileStreaming(absPath: string): Promise<{ sizeBytes: number; sha256: string }> {
   const hasher = createHash("sha256");
   let sizeBytes = 0;
-  for await (const chunk of createReadStream(absPath, { highWaterMark: STREAM_READ_BYTES })) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-    sizeBytes += buf.length;
-    hasher.update(buf);
-  }
+  await streamRegularFileNoFollow(absPath, (slice) => {
+    sizeBytes += slice.length;
+    hasher.update(slice);
+  });
   return { sizeBytes, sha256: hasher.digest("hex") };
 }
 
@@ -330,8 +352,9 @@ async function indexSourceFilesStreaming(
     const entries = await readdir(absDir);
     entries.sort(compareAscii);
     for (const name of entries) {
-      if (name === ".agent-flow" || name === ".git") continue;
-      if (!includeVault && relPrefix === "" && name === "vault") continue;
+      const lower = name.toLowerCase();
+      if (lower === ".agent-flow" || lower === ".git") continue;
+      if (!includeVault && relPrefix === "" && lower === "vault") continue;
       const rel = relPrefix ? `${relPrefix}/${name}` : name;
       if (!isSafeEncryptedBackupRelPath(rel)) {
         throw new Error(`Unsafe relative path in backup source: ${rel}`);
@@ -412,8 +435,14 @@ class StreamingChunkEncryptor {
   async feed(data: Buffer): Promise<void> {
     let offset = 0;
     while (offset < data.length) {
+      if (this.chunkIndex >= this.totalChunks) {
+        throw new Error("Streaming backup overflow: chunk count exceeded planned totalChunks");
+      }
       const space = this.chunkSize - this.pendingLen;
       const take = Math.min(space, data.length - offset);
+      if (take <= 0) {
+        throw new Error("Streaming backup overflow: input exceeded planned plaintextBytes");
+      }
       data.copy(this.pendingBuf, this.pendingLen, offset, offset + take);
       this.pendingLen += take;
       offset += take;
@@ -722,14 +751,14 @@ export async function createEncryptedBackup(
     for (const file of files) {
       let streamedBytes = 0;
       const rehash = createHash("sha256");
-      for await (const chunk of createReadStream(file.absPath, {
-        highWaterMark: STREAM_READ_BYTES,
-      })) {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-        streamedBytes += buf.length;
-        rehash.update(buf);
-        await encryptor.feed(buf);
-      }
+      await streamRegularFileNoFollow(file.absPath, async (slice) => {
+        streamedBytes += slice.length;
+        if (streamedBytes > file.sizeBytes) {
+          throw new Error(`Source file grew during streaming backup: ${file.relativePath}`);
+        }
+        rehash.update(slice);
+        await encryptor.feed(slice);
+      });
       if (streamedBytes !== file.sizeBytes || !safeTextEqual(rehash.digest("hex"), file.sha256)) {
         throw new Error(`Source file modified during streaming backup: ${file.relativePath}`);
       }
@@ -780,7 +809,11 @@ export function applyPostRestoreSafetyState(
   };
 }
 
-async function ensureNoSymlinkAncestors(rootReal: string, relDir: string): Promise<void> {
+async function ensureNoSymlinkAncestors(
+  rootReal: string,
+  relDir: string,
+  createdDirs: string[],
+): Promise<void> {
   if (!relDir || relDir === ".") return;
   const parts = relDir.split("/");
   let current = rootReal;
@@ -789,6 +822,7 @@ async function ensureNoSymlinkAncestors(rootReal: string, relDir: string): Promi
     const st = await lstat(current).catch(() => null);
     if (!st) {
       await mkdir(current, { mode: 0o700 });
+      createdDirs.push(current);
     } else if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new Error(`Refusing to restore through symlink or non-directory: ${relDir}`);
     }
@@ -960,15 +994,17 @@ export async function restoreEncryptedBackup(
     });
     await writeReader.readExactBytes(4 + manifestLen);
 
+    const recheckTarget = await readdir(realTarget);
+    if (recheckTarget.length > 0) {
+      throw new Error("Refusing to restore into non-empty target directory");
+    }
+
     const writtenEntries: string[] = [];
+    const createdDirs: string[] = [];
     try {
-      const recheckTarget = await readdir(realTarget);
-      if (recheckTarget.length > 0) {
-        throw new Error("Refusing to restore into non-empty target directory");
-      }
       for (const entry of manifest.files) {
         const relDir = dirname(entry.relativePath);
-        await ensureNoSymlinkAncestors(realTarget, relDir);
+        await ensureNoSymlinkAncestors(realTarget, relDir, createdDirs);
         const destPath = resolve(realTarget, entry.relativePath);
         if (!destPath.startsWith(`${realTarget}${sep}`)) {
           throw new Error(`Restore path escaped target root: ${entry.relativePath}`);
@@ -999,12 +1035,10 @@ export async function restoreEncryptedBackup(
       await writeReader.verifyEof();
     } catch (writeError) {
       for (const written of writtenEntries.reverse()) {
-        await rm(written, { force: true }).catch(() => undefined);
+        await unlink(written).catch(() => undefined);
       }
-      for (const topEntry of await readdir(realTarget).catch(() => [])) {
-        await rm(join(realTarget, topEntry), { recursive: true, force: true }).catch(
-          () => undefined,
-        );
+      for (const dirPath of createdDirs.reverse()) {
+        await rmdir(dirPath).catch(() => undefined);
       }
       throw writeError;
     }
