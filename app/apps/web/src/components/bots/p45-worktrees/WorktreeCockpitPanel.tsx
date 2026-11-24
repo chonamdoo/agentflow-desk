@@ -171,15 +171,27 @@ export function WorktreeCockpitPanel({
             Diff Hunks ({Math.min(filteredHunks.length, MAX_COCKPIT_VISIBLE_FILES)} shown /{" "}
             {filteredHunks.length} total)
           </h3>
-          {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES ||
-          snapshot.conflictPreview?.truncatedHunks ? (
-            <span
-              data-testid="hunk-overflow-badge"
-              className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
-            >
-              +{Math.max(0, filteredHunks.length - MAX_COCKPIT_VISIBLE_FILES)} more hunks
-            </span>
-          ) : null}
+          <div className="flex items-center gap-2">
+            {snapshot.conflictPreview?.truncatedFiles ? (
+              <span
+                data-testid="file-overflow-badge"
+                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+              >
+                File list truncated
+              </span>
+            ) : null}
+            {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES ||
+            snapshot.conflictPreview?.truncatedHunks ? (
+              <span
+                data-testid="hunk-overflow-badge"
+                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+              >
+                {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES
+                  ? `+${filteredHunks.length - MAX_COCKPIT_VISIBLE_FILES} more hunks`
+                  : "Additional hunks truncated"}
+              </span>
+            ) : null}
+          </div>
         </div>
         <div data-testid="cockpit-hunk-list" className="flex flex-col gap-2">
           {filteredHunks.slice(0, MAX_COCKPIT_VISIBLE_FILES).map((hunk) => (

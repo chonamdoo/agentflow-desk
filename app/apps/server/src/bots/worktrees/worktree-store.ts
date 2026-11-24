@@ -448,13 +448,19 @@ export class WorktreeStore {
           .prepare(
             `UPDATE bot_worktrees
              SET status = 'RELEASED', updated_at = ?
-             WHERE worktree_id = ? AND status IN ('PREPARING', 'ACTIVE', 'RELEASING', 'RESTORE_QUARANTINE', 'FAILED')`,
+             WHERE worktree_id = ? AND status = 'RELEASING'`,
           )
           .run(now, worktreeId);
         if (res.changes === 0) {
+          if (existing.status === "RELEASED") {
+            throw new WorktreeStoreError(
+              "E_RETIRED_SLUG_OR_PATH_REUSE",
+              `Worktree "${worktreeId}" is already retired`,
+            );
+          }
           throw new WorktreeStoreError(
-            "E_RETIRED_SLUG_OR_PATH_REUSE",
-            `Worktree "${worktreeId}" is already retired`,
+            "E_INVALID_STATE_TRANSITION",
+            `Cannot retire worktree "${worktreeId}" from status "${existing.status}"; must transition to RELEASING first`,
           );
         }
         const tombstone = RetiredWorktreeSlugSchema.parse({
@@ -675,6 +681,19 @@ export class WorktreeStore {
         throw new WorktreeStoreError("E_FOLLOWUP_NOT_FOUND", `Follow-up "${followUpId}" not found`);
       }
       return mapFollowUpRow(row);
+    });
+  }
+
+  recoverStuckDispatchingFollowUps(): number {
+    return this.runInSavepoint(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE bot_worktree_followups
+           SET status = 'queued'
+           WHERE status = 'dispatching'`,
+        )
+        .run();
+      return Number(res.changes);
     });
   }
 

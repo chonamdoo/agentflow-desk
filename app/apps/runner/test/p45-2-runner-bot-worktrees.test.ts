@@ -258,6 +258,12 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     expect(cleanRemoval.inspection.reason).toBe("clean");
     expect(existsSync(checkout.checkoutPath)).toBe(false);
     expect(existsSync(markerFile)).toBe(false);
+    expect(existsSync(join(codingRepo, ".git", "worktrees"))).toBe(beforeWorktreesExists);
+    expect(execFileSync("git", ["-C", codingRepo, "show-ref"], { encoding: "utf8" })).toBe(
+      beforeRefs,
+    );
+    expect(statSync(join(codingRepo, ".git")).mtimeMs).toBe(beforeCommonMtime);
+    expect(statSync(afLedgerFile).mtimeMs).toBe(beforeAfMtime);
 
     execFileSync("git", ["-C", codingRepo, "diff", "HEAD~1", "HEAD"], { stdio: "pipe" });
     expect(existsSync(markerFile)).toBe(true);
@@ -429,7 +435,11 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     const deskHome = join(root, "desk-home");
     const scratchDir = join(root, "scratch");
     mkdirSync(scratchDir, { recursive: true });
+    const koreanName = "보고서 요약.md";
+    const spacedName = "  spaced name.txt ";
     writeFileSync(join(scratchDir, "notes.md"), "v1 content\n");
+    writeFileSync(join(scratchDir, koreanName), "한글 본문 v1\n");
+    writeFileSync(join(scratchDir, spacedName), "spaced v1\n");
 
     const checkpointer = new ShadowGitCheckpointer({
       deskHome,
@@ -443,9 +453,11 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
     const chk1 = await checkpointer.createCheckpoint("step-1");
     expect(chk1.completeUndoGuaranteed).toBe(true);
     expect(chk1.skippedLargeFiles).toEqual([]);
-    expect(chk1.fileCount).toBe(1);
+    expect(chk1.fileCount).toBe(3);
 
     writeFileSync(join(scratchDir, "notes.md"), "v2 modified\n");
+    writeFileSync(join(scratchDir, koreanName), "한글 본문 v2\n");
+    writeFileSync(join(scratchDir, spacedName), "spaced v2\n");
     writeFileSync(join(scratchDir, "temp-extra.txt"), "untracked small file\n");
     writeFileSync(join(scratchDir, "huge.bin"), Buffer.alloc(2048, 0x41));
 
@@ -460,6 +472,8 @@ describe("P4.5-2 Runner Desk-Private Inspection Git, Hostile Guards, Shadow Chec
       { relativePath: "huge.bin", sizeBytes: 2048 },
     ]);
     expect(readFileSync(join(scratchDir, "notes.md"), "utf8")).toBe("v1 content\n");
+    expect(readFileSync(join(scratchDir, koreanName), "utf8")).toBe("한글 본문 v1\n");
+    expect(readFileSync(join(scratchDir, spacedName), "utf8")).toBe("spaced v1\n");
     expect(existsSync(join(scratchDir, "temp-extra.txt"))).toBe(false);
     expect(existsSync(join(scratchDir, "huge.bin"))).toBe(true);
 

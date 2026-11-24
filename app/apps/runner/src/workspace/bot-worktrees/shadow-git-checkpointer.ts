@@ -190,14 +190,12 @@ export class ShadowGitCheckpointer {
       ...gitPrefix,
       "ls-tree",
       "-r",
+      "-z",
       "--name-only",
       safeCommit,
     ]);
     const trackedInTarget = new Set(
-      trackedRes.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0),
+      trackedRes.stdout.split("\0").filter((entry) => entry.length > 0),
     );
     const preRestoreScan = this.scanScratchFiles();
     const largePathSet = new Set(preRestoreScan.skippedLargeFiles.map((f) => f.relativePath));

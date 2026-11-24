@@ -113,13 +113,22 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, CAS FSM, Boot Reconc
     });
     expect(wt.status).toBe("PREPARING");
 
+    expect(() => store.retireWorktree(wt.worktreeId, "too_early_preparing")).toThrowError(
+      expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }),
+    );
+
     const active = store.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "ACTIVE");
     expect(active.status).toBe("ACTIVE");
+
+    expect(() => store.retireWorktree(wt.worktreeId, "too_early_active")).toThrowError(
+      expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }),
+    );
 
     expect(() =>
       store.transitionWorktreeStatus(wt.worktreeId, ["PREPARING"], "FAILED"),
     ).toThrowError(expect.objectContaining({ code: "E_INVALID_STATE_TRANSITION" }));
 
+    store.transitionWorktreeStatus(wt.worktreeId, ["ACTIVE"], "RELEASING");
     now += 1000;
     const tombstone = store.retireWorktree(wt.worktreeId, "completed_inspection");
     expect(tombstone.slug).toBe("wt_alpha");
@@ -310,12 +319,35 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, CAS FSM, Boot Reconc
       }),
     });
 
+    const stuckItem = store.enqueueFollowUp({
+      worktreeId: created.worktreeId,
+      botId: "bot_1",
+      repoId: "repo_1",
+      rawTask: "Crash-interrupted follow-up",
+      rawAcceptance: "pnpm test",
+      briefSha256: computeLosslessBriefSha256("repo_1", "Crash-interrupted follow-up", "pnpm test"),
+      taint: 0,
+      approvalId: null,
+    }).item;
+    const stuckUuid = computeDeterministicDelegationRequestId(
+      "repo_1",
+      "Crash-interrupted follow-up",
+      "pnpm test",
+    );
+    store.beginDispatchFollowUp(stuckItem.followUpId, stuckUuid);
+    expect(store.listQueuedFollowUps(created.worktreeId)).toHaveLength(0);
+
     const bootReport = await reconcileWorktreesOnBoot({
       deskHome: "/desk",
       store,
       runner: perRowRunner,
       pathExists: (p) => p !== preparingRow.canonicalPath,
     });
+    expect(bootReport.recoveredFollowUps).toBe(1);
+    const recoveredQueue = store.listQueuedFollowUps(created.worktreeId);
+    expect(recoveredQueue).toHaveLength(1);
+    expect(recoveredQueue[0]?.followUpId).toBe(stuckItem.followUpId);
+    expect(recoveredQueue[0]?.delegatedRequestId).toBe(stuckUuid);
     expect(bootReport.retiredCount).toBe(2);
     expect(bootReport.quarantinedCount).toBe(3);
     expect(store.getWorktree(foreignRow.worktreeId)?.status).toBe("RESTORE_QUARANTINE");
@@ -360,6 +392,14 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, CAS FSM, Boot Reconc
       sessionAlive = false;
     });
 
+    const ptyRegistryWithTerminate = {
+      getLiveSession: (sessionId: string) =>
+        sessionId === "pty_sess_1"
+          ? { sessionId, generation: sessionGeneration, alive: sessionAlive }
+          : null,
+      terminate: terminateSpy,
+    };
+
     const router = new FollowUpRouter({
       store,
       controlBridge: {
@@ -387,12 +427,7 @@ describe("P4.5-2 Server WorktreeStore Permanent Tombstones, CAS FSM, Boot Reconc
           return { afRunId: "af_run_2" };
         }),
       },
-      ptyRegistry: {
-        getLiveSession: (sessionId) =>
-          sessionId === "pty_sess_1"
-            ? { sessionId, generation: sessionGeneration, alive: sessionAlive }
-            : null,
-      },
+      ptyRegistry: ptyRegistryWithTerminate,
       clock: () => now,
     });
 

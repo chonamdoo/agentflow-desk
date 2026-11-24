@@ -297,6 +297,22 @@ export function verifyWorktreeGitdirInsideMirror(
       reason: `Untrusted gitdir "${worktreeGitDir}" points outside mirror worktrees "${expectedWorktreesDir}"`,
     };
   }
+  const commonDirFile = join(worktreeGitDir, "commondir");
+  if (!existsSync(commonDirFile)) {
+    return { ok: false, reason: "Missing commondir pointer inside worktree gitdir" };
+  }
+  const commonStat = lstatSync(commonDirFile);
+  if (commonStat.isSymbolicLink() || !commonStat.isFile()) {
+    return { ok: false, reason: "Worktree commondir pointer must be a regular file" };
+  }
+  const commonRel = readFileSync(commonDirFile, "utf8").trim();
+  const resolvedCommon = canonicalizeIfExists(resolve(worktreeGitDir, commonRel));
+  if (resolvedCommon !== absMirror) {
+    return {
+      ok: false,
+      reason: `Worktree commondir "${resolvedCommon}" does not match mirror "${absMirror}"`,
+    };
+  }
   const mirrorConfigPath = join(absMirror, "config");
   if (!existsSync(mirrorConfigPath)) {
     return { ok: false, reason: "Mirror config file missing" };
@@ -621,6 +637,7 @@ export async function inspectDirtyState(
   const configPaths = [
     verifiedGitdir.mirrorConfigPath,
     join(verifiedGitdir.worktreeGitDir, "config"),
+    join(verifiedGitdir.worktreeGitDir, "config.worktree"),
   ];
   const configSha256Before = hashGitConfigFiles(configPaths);
   if (!configSha256Before) {

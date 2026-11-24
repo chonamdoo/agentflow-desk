@@ -228,9 +228,13 @@ export async function previewMergeConflicts(params: {
     },
     params.gitOptions,
   );
+  const sortedConflictingPaths = parsedMerge.conflictingPaths;
+  const conflictingPathsTruncated = sortedConflictingPaths.length > MAX_CONFLICT_PREVIEW_FILES;
+  const boundedConflictingPaths = sortedConflictingPaths.slice(0, MAX_CONFLICT_PREVIEW_FILES);
+
   const { files, hunks, truncatedFiles, truncatedHunks } = parseUnifiedDiff(
     diffRes.stdout,
-    new Set(parsedMerge.conflictingPaths),
+    new Set(sortedConflictingPaths),
   );
 
   return ConflictPreviewResultSchema.parse({
@@ -238,10 +242,10 @@ export async function previewMergeConflicts(params: {
     headCommitSha,
     hasConflicts: parsedMerge.hasConflicts,
     treeSha: parsedMerge.treeSha,
-    conflictingPaths: parsedMerge.conflictingPaths,
+    conflictingPaths: boundedConflictingPaths,
     files,
     hunks,
-    truncatedFiles,
+    truncatedFiles: truncatedFiles || conflictingPathsTruncated,
     truncatedHunks,
   });
 }

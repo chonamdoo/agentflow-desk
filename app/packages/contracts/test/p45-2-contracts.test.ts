@@ -4,6 +4,9 @@ import { describe, expect, it } from "vitest";
 import {
   BotWorktreeRecordSchema,
   CodingStatusProbeResultSchema,
+  ConflictPreviewResultSchema,
+  DirtyInspectionResultSchema,
+  FollowUpItemSchema,
   InspectionGitCommandSchema,
   MAX_WALKTHROUGH_VISIBLE_NODES,
   NestedRepoScanResultSchema,
@@ -154,5 +157,51 @@ describe("P4.5-2 worktrees contracts", () => {
         complete: true,
       }).complete,
     ).toBe(true);
+
+    expect(
+      DirtyInspectionResultSchema.parse({
+        safeToRemove: false,
+        reason: "gitdir_tampered",
+        untrackedFiles: [],
+        modifiedFiles: [],
+        unpushedCommitCount: 0,
+        submoduleDirty: false,
+        configSha256Before: null,
+        configSha256After: null,
+        gitVersion: "git version 2.45.0",
+      }).reason,
+    ).toBe("gitdir_tampered");
+
+    expect(
+      FollowUpItemSchema.parse({
+        followUpId: "fu_1",
+        worktreeId: "wt_1",
+        botId: "bot_1",
+        repoId: "repo_1",
+        rawTask: "Follow up",
+        rawAcceptance: "pnpm test",
+        briefSha256: "e".repeat(64),
+        taint: 0,
+        approvalId: null,
+        status: "dispatching",
+        delegatedRequestId: "00000000-0000-5000-8000-000000000001",
+        createdAt: 100,
+        dispatchedAt: null,
+      }).status,
+    ).toBe("dispatching");
+
+    const preview = ConflictPreviewResultSchema.parse({
+      baseCommitSha: "a".repeat(40),
+      headCommitSha: "b".repeat(40),
+      hasConflicts: false,
+      treeSha: "c".repeat(40),
+      conflictingPaths: [],
+      files: [],
+      hunks: [],
+      truncatedFiles: true,
+      truncatedHunks: true,
+    });
+    expect(preview.truncatedFiles).toBe(true);
+    expect(preview.truncatedHunks).toBe(true);
   });
 });
