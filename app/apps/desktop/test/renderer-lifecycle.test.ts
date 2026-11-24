@@ -6,6 +6,7 @@ import {
   type RendererStateSnapshot,
   type RendererWindowHandle,
 } from "../src/main/renderer-lifecycle";
+import { sanitizeInternalRoute, sanitizeSessionId } from "../src/main/renderer-lifecycle-helpers";
 
 interface FakeTimerEntry {
   readonly id: number;
@@ -270,6 +271,16 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     expect(canRecycle).toHaveBeenCalledTimes(2);
     externalAllow = true;
 
+    initialWindow.devToolsOpened = true;
+    canRecycle.mockClear();
+    clock.advanceBy(15_000);
+    expect(initialWindow.destroyed).toBe(false);
+    expect(canRecycle).not.toHaveBeenCalled();
+    expect(clock.pendingCount()).toBe(1);
+    clock.advanceBy(10_000);
+    expect(initialWindow.destroyed).toBe(false);
+    initialWindow.devToolsOpened = false;
+
     controller.pause();
     expect(controller.forceRecycleIfHidden()).toEqual({
       recycled: false,
@@ -297,12 +308,18 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     liveWin.visible = false;
     liveWin.focused = false;
 
+    const liveWakeRoutes: Array<string | null> = [];
     const liveController = new RendererLifecycleController({
       idleRecycleMs: 5_000,
       antiThrashCooldownMs: 0,
       scheduler: clock,
       createWindow: () => new FakeBrowserWindow("unused"),
-      restoreUiState: async () => liveRestoreGate.promise,
+      restoreUiState: async (_win, snapshot) => {
+        liveWakeRoutes.push(snapshot.route);
+        if (snapshot.route === "/inbox") {
+          await liveRestoreGate.promise;
+        }
+      },
     });
     liveController.attachWindow(liveWin);
     expect(() => liveController.attachWindow(new FakeBrowserWindow("dup"))).toThrowError(
@@ -310,6 +327,7 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     );
 
     const liveWakePromise = liveController.wake("tray_activate", { route: "/inbox" });
+    const coalescedLiveOverride = liveController.wake("deep_link", { route: "/urgent" });
     expect(liveController.forceRecycleIfHidden()).toEqual({
       recycled: false,
       blockedBy: "wake_in_flight",
@@ -319,6 +337,8 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     );
     liveRestoreGate.resolve();
     expect(await liveWakePromise).toBe(liveWin);
+    expect(await coalescedLiveOverride).toBe(liveWin);
+    expect(liveWakeRoutes).toEqual(["/inbox", "/urgent"]);
 
     let failCreateOnce = true;
     const createGate = Promise.withResolvers<FakeBrowserWindow>();
@@ -366,6 +386,27 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     expect(r1).toBe(freshWin);
     expect(r2).toBe(freshWin);
     expect(restoredRoutes).toEqual(["/inbox"]);
+
+    const midRestoreGate = Promise.withResolvers<void>();
+    const midRestoreRoutes: Array<string | null> = [];
+    const midRestoreController = new RendererLifecycleController({
+      idleRecycleMs: 5_000,
+      antiThrashCooldownMs: 0,
+      scheduler: clock,
+      createWindow: () => new FakeBrowserWindow("win-mid-restore"),
+      restoreUiState: async (_win, snapshot) => {
+        midRestoreRoutes.push(snapshot.route);
+        if (snapshot.route === "/first") {
+          await midRestoreGate.promise;
+        }
+      },
+    });
+    const wakeFirst = midRestoreController.wake("tray_activate", { route: "/first" });
+    await Promise.resolve();
+    const wakeLate = midRestoreController.wake("deep_link", { route: "/second" });
+    midRestoreGate.resolve();
+    await Promise.all([wakeFirst, wakeLate]);
+    expect(midRestoreRoutes).toEqual(["/first", "/second"]);
 
     const failRestoreWin = new FakeBrowserWindow("win-fail-restore");
     const failRestoreController = new RendererLifecycleController({
@@ -457,5 +498,27 @@ describe("Electron E3 Tray Hide / Idle Renderer Destruction & Memory Reclamation
     expect(await pendingWake).toBeNull();
     expect(zombieCandidate.destroyed).toBe(true);
     expect(await controller.wake("tray_activate")).toBeNull();
+
+    const invalidRoutes = [
+      "javascript:alert(1)",
+      "//evil.example/path",
+      "/a\\b",
+      "/a/../b",
+      "/a/./b",
+      "/a//b",
+      "/a/%2e%2e/b",
+      "/inbox\u202E",
+      "/inbox\u0007",
+    ];
+    for (const badRoute of invalidRoutes) {
+      expect(sanitizeInternalRoute(badRoute)).toBeNull();
+    }
+    expect(sanitizeInternalRoute("/sessions/sess-42?tab=logs")).toBe("/sessions/sess-42?tab=logs");
+
+    const invalidSessionIds = ["../x", "a/b", "a b", "sess\u202E", ""];
+    for (const badSessionId of invalidSessionIds) {
+      expect(sanitizeSessionId(badSessionId)).toBeNull();
+    }
+    expect(sanitizeSessionId("sess_42:run-1")).toBe("sess_42:run-1");
   });
 });

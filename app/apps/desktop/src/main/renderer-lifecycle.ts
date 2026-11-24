@@ -302,22 +302,28 @@ export class RendererLifecycleController {
     reason: WakeReason,
     generation: number,
   ): Promise<RendererWindowHandle | null> {
-    const override = this.pendingWakeOverride;
-    const appliedSnapshot = override ? this.buildSnapshot(live, "live_wake", override) : null;
-    if (appliedSnapshot && this.opts.restoreUiState) {
-      await this.opts.restoreUiState(live, appliedSnapshot);
-      if (this.isGenerationStale(generation) || live.isDestroyed()) {
-        return null;
+    let appliedSnapshot: RendererStateSnapshot | null = null;
+    while (this.pendingWakeOverride !== null) {
+      const batchOverride = this.pendingWakeOverride;
+      const nextSnapshot = this.buildSnapshot(live, "live_wake", batchOverride);
+      if (this.opts.restoreUiState) {
+        await this.opts.restoreUiState(live, nextSnapshot);
+        if (this.isGenerationStale(generation) || live.isDestroyed()) {
+          return null;
+        }
+      }
+      appliedSnapshot = nextSnapshot;
+      if (this.pendingWakeOverride === batchOverride) {
+        this.pendingWakeOverride = null;
       }
     }
-    this.pendingWakeOverride = null;
     this.lastWakeAtMs = this.scheduler.nowMs();
     this.wakeCount += 1;
     if (!live.isDestroyed()) {
       if (live.isMinimized()) live.restore();
       live.show();
       live.focus();
-      this.notifyRestoredSafely(live, appliedSnapshot ?? this.lastSnapshot, reason);
+      this.notifyRestoredSafely(live, appliedSnapshot, reason);
       return live;
     }
     return null;
@@ -335,23 +341,32 @@ export class RendererLifecycleController {
       return null;
     }
 
-    const restoreSnapshot = this.buildEffectiveRestoreSnapshot(this.pendingWakeOverride);
-    if (restoreSnapshot && this.opts.restoreUiState) {
-      try {
-        await this.opts.restoreUiState(created, restoreSnapshot);
-      } catch (err) {
-        if (!created.isDestroyed()) created.destroy();
-        if (this.isGenerationStale(generation)) return null;
-        throw err;
+    let appliedSnapshot = initialSnapshot;
+    let appliedInitialRestore = false;
+    while (!appliedInitialRestore || this.pendingWakeOverride !== null) {
+      appliedInitialRestore = true;
+      const batchOverride = this.pendingWakeOverride;
+      const restoreSnapshot = this.buildEffectiveRestoreSnapshot(batchOverride);
+      if (restoreSnapshot && this.opts.restoreUiState) {
+        try {
+          await this.opts.restoreUiState(created, restoreSnapshot);
+        } catch (err) {
+          if (!created.isDestroyed()) created.destroy();
+          if (this.isGenerationStale(generation)) return null;
+          throw err;
+        }
+        if (this.isGenerationStale(generation)) {
+          if (!created.isDestroyed()) created.destroy();
+          return null;
+        }
       }
-      if (this.isGenerationStale(generation)) {
-        if (!created.isDestroyed()) created.destroy();
-        return null;
+      appliedSnapshot = restoreSnapshot;
+      if (this.pendingWakeOverride === batchOverride) {
+        this.pendingWakeOverride = null;
       }
     }
 
     if (created.isDestroyed()) return null;
-    this.pendingWakeOverride = null;
     this.window = created;
     this.lastWakeAtMs = this.scheduler.nowMs();
     this.hiddenSinceMs = null;
@@ -359,7 +374,7 @@ export class RendererLifecycleController {
     if (created.isMinimized()) created.restore();
     created.show();
     created.focus();
-    this.notifyRestoredSafely(created, restoreSnapshot, reason);
+    this.notifyRestoredSafely(created, appliedSnapshot, reason);
     return created;
   }
 

@@ -100,8 +100,15 @@ export function sanitizeInternalRoute(raw: string | null | undefined): string | 
   const pathPart = trimmed.split(/[?#]/, 1)[0] ?? "";
   const segments = pathPart.split("/");
   for (let i = 1; i < segments.length; i += 1) {
-    const seg = segments[i];
-    if (seg === "." || seg === "..") return null;
+    const seg = segments[i] ?? "";
+    let decodedSeg = seg;
+    try {
+      decodedSeg = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (seg === "." || seg === ".." || decodedSeg === "." || decodedSeg === "..") return null;
+    if (decodedSeg.includes("/") || decodedSeg.includes("\\")) return null;
     if (seg === "" && i < segments.length - 1) return null;
   }
   return trimmed;
