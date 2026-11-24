@@ -2803,7 +2803,7 @@ pub(crate) fn list_grade_c_receipts_until(
             leaf_names.push(leaf.to_owned());
         }
     }
-    leaf_names.sort();
+    af_core::sort::ord(&mut leaf_names);
     let mut out = Vec::with_capacity(leaf_names.len());
     for lname in leaf_names {
         check_deadline(deadline)?;
@@ -3691,7 +3691,7 @@ pub fn list_receipt_names(common: &Path, run: &str) -> io::Result<Vec<String>> {
             names.push(leaf.to_owned());
         }
     }
-    names.sort();
+    af_core::sort::ord(&mut names);
     Ok(names)
 }
 

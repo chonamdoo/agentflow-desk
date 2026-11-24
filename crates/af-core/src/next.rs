@@ -82,7 +82,7 @@ struct LeaderAxes {
     baseline_security: Option<String>,
     baseline_report: Option<String>,
     /// `observation_seq → report_digest` of every recorded observation.
-    reports: BTreeMap<u64, String>,
+    reports: Vec<(u64, String)>,
     latest: Option<crate::record::LeaderObserved>,
 }
 
@@ -432,9 +432,18 @@ impl State {
                     self.leader.baseline_security = Some(observed.security_digest.clone());
                     self.leader.baseline_report = Some(observed.report_digest.clone());
                 }
-                self.leader
+                if let Some((_, digest)) = self
+                    .leader
                     .reports
-                    .insert(observed.observation_seq, observed.report_digest.clone());
+                    .iter_mut()
+                    .find(|(seq, _)| *seq == observed.observation_seq)
+                {
+                    *digest = observed.report_digest.clone();
+                } else {
+                    self.leader
+                        .reports
+                        .push((observed.observation_seq, observed.report_digest.clone()));
+                }
                 self.leader.latest = Some(observed.clone());
                 self.leader_unmeasured = false;
             }
@@ -454,7 +463,14 @@ impl State {
             Payload::ApprovalLeaderDriftAck(ack)
                 if ack.authorized_by.kind != crate::record::PrincipalKind::Worker =>
             {
-                if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
+                if self
+                    .leader
+                    .reports
+                    .iter()
+                    .find(|(seq, _)| *seq == ack.observation_seq)
+                    .map(|(_, d)| d)
+                    == Some(&ack.report_digest)
+                {
                     self.leader.baseline_report = Some(ack.report_digest.clone());
                 }
             }
@@ -1930,14 +1946,20 @@ impl State {
         let (paths, truncated) = self.latest_tree_paths().unwrap_or((Vec::new(), true));
         let observed = self.observed_tree_hash();
         let stacks = affected(&policy.stacks, &paths, truncated, policy.verify_stacks);
-        let mut latest: BTreeMap<Option<String>, (Seq, VerifyResult, Option<String>)> =
-            BTreeMap::new();
+        type LatestVerify<'a> = (Option<&'a str>, (Seq, VerifyResult, Option<String>));
+        let mut latest: Vec<LatestVerify<'_>> = Vec::new();
         for r in self.records.iter().filter(|r| r.seq > window_from) {
             if let Payload::EvidenceVerify(v) = &r.payload
                 && v.sha == sha
                 && Some(&v.tree_hash) == observed.as_ref()
             {
-                latest.insert(v.stack_id.clone(), (r.seq, v.result, v.reason.clone()));
+                let key = v.stack_id.as_deref();
+                let val = (r.seq, v.result, v.reason.clone());
+                if let Some(entry) = latest.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 = val;
+                } else {
+                    latest.push((key, val));
+                }
             }
         }
         let mut st = VerifyState {
@@ -1949,8 +1971,11 @@ impl State {
         };
         let mut rank: Option<u8> = None;
         for id in stacks {
-            let own = latest.get(&Some(id.clone()));
-            let any = latest.get(&None);
+            let own = latest
+                .iter()
+                .find(|(k, _)| *k == Some(id.as_str()))
+                .map(|(_, v)| v);
+            let any = latest.iter().find(|(k, _)| k.is_none()).map(|(_, v)| v);
             let found = match (own, any) {
                 (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
                 (a, b) => a.or(b),
@@ -2146,7 +2171,7 @@ impl State {
         }
         let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
         let min = node.param_u64("min_approvals").unwrap_or(2).max(2);
-        let mut latest: BTreeMap<String, (Seq, ReviewVerdict)> = BTreeMap::new();
+        let mut latest: Vec<(&str, (Seq, ReviewVerdict))> = Vec::new();
         let mut unavailable = 0u64;
         for r in self.window(inv) {
             if let Payload::EvidenceReview(v) = &r.payload
@@ -2155,14 +2180,17 @@ impl State {
             {
                 if v.verdict == ReviewVerdict::Unavailable {
                     unavailable += 1;
+                } else if let Some(entry) = latest.iter_mut().find(|(k, _)| *k == v.reviewer) {
+                    entry.1 = (r.seq, v.verdict);
                 } else {
-                    latest.insert(v.reviewer.clone(), (r.seq, v.verdict));
+                    latest.push((v.reviewer.as_str(), (r.seq, v.verdict)));
                 }
             }
         }
-        if let Some((seq, _)) = latest
-            .values()
-            .find(|(_, v)| *v == ReviewVerdict::RequestChanges)
+        crate::sort::by(&mut latest, &mut |a, b| a.0.cmp(b.0));
+        if let Some((_, (seq, _))) = latest
+            .iter()
+            .find(|(_, (_, v))| *v == ReviewVerdict::RequestChanges)
         {
             return Step::Emit {
                 key: "request-changes",
@@ -2172,9 +2200,9 @@ impl State {
             };
         }
         let approvals: Vec<Seq> = latest
-            .values()
-            .filter(|(_, v)| *v == ReviewVerdict::Approve)
-            .map(|(s, _)| *s)
+            .iter()
+            .filter(|(_, (_, v))| *v == ReviewVerdict::Approve)
+            .map(|(_, (s, _))| *s)
             .collect();
         if approvals.len() as u64 >= min {
             let adopted = approvals.iter().map(|s| (*s, sha.clone())).collect();
@@ -2305,20 +2333,25 @@ impl State {
         missing.extend(spec_missing.into_iter().map(|id| format!("spec:{id}")));
         adopted.extend(met.iter().map(|s| (*s, sha.clone())));
         let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
-        let mut reviewers: BTreeMap<&str, (Seq, ReviewVerdict)> = BTreeMap::new();
+        let mut reviewers: Vec<(&str, (Seq, ReviewVerdict))> = Vec::new();
         for r in &self.records {
             if let Payload::EvidenceReview(v) = &r.payload
                 && v.sha == sha
                 && v.tree_hash == tree_hash
                 && v.verdict != ReviewVerdict::Unavailable
             {
-                reviewers.insert(v.reviewer.as_str(), (r.seq, v.verdict));
+                let key = v.reviewer.as_str();
+                if let Some((_, slot)) = reviewers.iter_mut().find(|(k, _)| *k == key) {
+                    *slot = (r.seq, v.verdict);
+                } else {
+                    reviewers.push((key, (r.seq, v.verdict)));
+                }
             }
         }
         let approvals: Vec<Seq> = reviewers
-            .values()
-            .filter(|(_, v)| *v == ReviewVerdict::Approve)
-            .map(|(s, _)| *s)
+            .iter()
+            .filter(|(_, (_, v))| *v == ReviewVerdict::Approve)
+            .map(|(_, (s, _))| *s)
             .collect();
         if approvals.len() < 2 {
             missing.push("review".to_owned());
@@ -3483,14 +3516,20 @@ impl State {
             return Inst::Blocked(Blocked::BundleInvalid);
         };
         // The task-scope receipts of exactly this candidate and tree (INV-5).
-        let mut latest: BTreeMap<Option<String>, (Seq, VerifyResult, Option<String>)> =
-            BTreeMap::new();
+        type LatestVerify<'a> = (Option<&'a str>, (Seq, VerifyResult, Option<String>));
+        let mut latest: Vec<LatestVerify<'_>> = Vec::new();
         for r in self.records.iter().filter(|r| r.seq > p.seq) {
             if let Payload::EvidenceVerify(v) = &r.payload
                 && v.sha == p.candidate
                 && v.tree_hash == p.tree_hash
             {
-                latest.insert(v.stack_id.clone(), (r.seq, v.result, v.reason.clone()));
+                let key = v.stack_id.as_deref();
+                let val = (r.seq, v.result, v.reason.clone());
+                if let Some(entry) = latest.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1 = val;
+                } else {
+                    latest.push((key, val));
+                }
             }
         }
         let stacks = affected(
@@ -3506,8 +3545,11 @@ impl State {
         let (mut pending, mut keys, mut receipts, mut held) =
             (Vec::new(), BTreeSet::new(), Vec::new(), None);
         for id in stacks {
-            let own = latest.get(&Some(id.clone()));
-            let any = latest.get(&None);
+            let own = latest
+                .iter()
+                .find(|(k, _)| *k == Some(id.as_str()))
+                .map(|(_, v)| v);
+            let any = latest.iter().find(|(k, _)| k.is_none()).map(|(_, v)| v);
             let found = match (own, any) {
                 (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
                 (a, b) => a.or(b),

@@ -430,7 +430,10 @@ fn decision_blocks(records: &[Record], budget: usize) -> (String, Vec<Seq>, usiz
     let mut used = 0usize;
     let mut shown = Vec::new();
     for (k, (seq, d)) in opened.iter().enumerate() {
-        let answer = answers.get(d.id.as_str());
+        let answer = answers
+            .iter()
+            .find(|(id, _, _)| *id == d.id.as_str())
+            .map(|(_, seq, a)| (*seq, *a));
         let mut body = data(&d.question);
         body.push('\n');
         for (i, o) in d.options.iter().enumerate() {
@@ -463,7 +466,7 @@ fn decision_blocks(records: &[Record], budget: usize) -> (String, Vec<Seq>, usiz
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default();
-            out.push_str(&answer_open(&d.id, *aseq, &source));
+            out.push_str(&answer_open(&d.id, aseq, &source));
             out.push_str(&answer_body);
             out.push_str(ANSWER_CLOSE);
         }
