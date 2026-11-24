@@ -39,6 +39,13 @@ const PreviewInstallBodySchema = z.object({
   gitCommit: z.string().optional(),
 });
 
+const HandbackObservationSchema = z.object({
+  url: z.string().trim().min(1).max(2048),
+  title: z.string().max(512).optional(),
+  bodyText: z.string().max(4096).optional(),
+  httpStatus: z.number().int().min(100).max(599).optional(),
+});
+
 const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("control"),
@@ -46,9 +53,14 @@ const TicketDispatchBodySchema = z.discriminatedUnion("kind", [
     site: z.string().trim().min(1).max(255).optional(),
   }),
   z.object({
+    kind: z.literal("verify_handback"),
+    observation: HandbackObservationSchema,
+    pinnedOrigins: z.array(z.string().trim().min(1).max(512)).min(1).max(32),
+    requireExplicitMaskRegistration: z.boolean().optional(),
+  }),
+  z.object({
     kind: z.literal("ticket"),
     ticket: ActionTicketSchema,
-    biometricVerified: z.boolean().optional(),
   }),
 ]);
 
@@ -479,7 +491,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      if (parsed.data.kind === "control") {
+      if (parsed.data.kind === "control" || parsed.data.kind === "verify_handback") {
         if (actor.kind !== "desktop_owner") {
           return c.json(
             {
@@ -500,6 +512,20 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           );
         }
         try {
+          if (parsed.data.kind === "verify_handback") {
+            const verified = deps.botPlatform.takeover.completeHandbackVerification({
+              observation: parsed.data.observation,
+              pinnedOrigins: parsed.data.pinnedOrigins,
+              requireExplicitMaskRegistration: parsed.data.requireExplicitMaskRegistration,
+            });
+            return c.json({
+              dispatched: true as const,
+              kind: "verify_handback" as const,
+              verified,
+              arbiterOwner: deps.botPlatform.arbiter.getOwner(),
+              takeoverState: deps.botPlatform.takeover.getState(),
+            });
+          }
           if (parsed.data.action === "take_control") {
             deps.botPlatform.takeover.humanTake({
               source: "desktop_local",
@@ -527,7 +553,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         channel: actor.kind === "desktop_owner" ? "desktop" : "mobile",
         deviceBinding: actor.id,
         paired: true,
-        biometricVerified: parsed.data.biometricVerified === true,
+        biometricVerified: false,
       });
       if (!consumed.ok) {
         const status =
@@ -561,8 +587,16 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const delegationId = c.req.param("delegationId");
-      const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
-      return c.json(result);
+      try {
+        const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
+        return c.json(result);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Delegation verification failed";
+        if (/not found|unknown delegation/i.test(message)) {
+          return c.json({ error: { code: "delegation_not_found", message } }, 404);
+        }
+        return c.json({ error: { code: "delegation_verify_failed", message } }, 409);
+      }
     })
     .post("/workspace/scan", async (c) => {
       const actor = requireDesktopOwner(c);

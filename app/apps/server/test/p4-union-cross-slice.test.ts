@@ -585,11 +585,14 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
       const driver = new P45RunDriver({
         db: db.client,
         clock: { nowMs: () => now + 2200 },
+        onRunQueued: (runId) => {
+          driver.advanceQueuedRunToPrecheck(runId);
+        },
       });
       const drained = await driver.drainOnce();
       expect(drained.claimedDeliveries).toBe(1);
       expect(drained.completedDeliveries).toBe(1);
-      expect(runtime.getRun(recorded.runId)?.state).toBe("QUEUED");
+      expect(runtime.getRun(recorded.runId)?.state).toBe("PRECHECK");
       const delRow = db.client
         .prepare("SELECT state FROM bot_outbox_deliveries WHERE delivery_id = ?")
         .get(recorded.deliveryId) as { state: string };
@@ -1042,6 +1045,14 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
           resolveActor: resolveBotRouteActor,
         });
 
+        const mobTakeReq = new Request("http://127.0.0.1/tickets/dispatch", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ kind: "control", action: "take_control" }),
+        });
+        setRequestMobileSession(mobTakeReq, { id: "mob-owner-1", scope: "mobile:standard" });
+        expect((await fullRoutes.request(mobTakeReq)).status).toBe(403);
+
         const takeControlRes = await fullRoutes.request(
           "/tickets/dispatch",
           {
@@ -1074,6 +1085,85 @@ describe("P4 + P4.5 Final Desk Union Cross-Slice Integration", () => {
         expect(handBackRes.status).toBe(200);
         expect(botPlatform.takeover.getState()).toBe("HANDBACK_VERIFIED");
         expect(botPlatform.arbiter.getOwner()).toBe("none");
+
+        const verifyHandbackRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "verify_handback",
+              observation: { url: "https://example.com/dashboard", httpStatus: 200 },
+              pinnedOrigins: ["https://example.com"],
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(verifyHandbackRes.status).toBe(200);
+        expect(botPlatform.takeover.getState()).toBe("BLOCKED_RECOVERY");
+
+        const secondTakeControlRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              kind: "control",
+              action: "take_control",
+              site: "example.com",
+            }),
+          },
+          loopbackEnv,
+        );
+        expect(secondTakeControlRes.status).toBe(200);
+        expect(botPlatform.takeover.getState()).toBe("HUMAN_CONTROL");
+
+        db.client
+          .prepare("UPDATE desk_flags SET value = '1', updated_at = ? WHERE key = 'estop'")
+          .run(Date.now());
+        const estopHandBackRes = await fullRoutes.request(
+          "/tickets/dispatch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ kind: "control", action: "hand_back" }),
+          },
+          loopbackEnv,
+        );
+        expect(estopHandBackRes.status).toBe(409);
+        db.client
+          .prepare("UPDATE desk_flags SET value = '0', updated_at = ? WHERE key = 'estop'")
+          .run(Date.now());
+
+        const highRiskSha = sha256Hex("send-wire-transfer");
+        botPlatform.ticketStore.registerApproval({
+          approvalId: "appr-bio-1",
+          cardId: "card-bio-1",
+          botId: "bot-disc-1",
+          payloadSha256: highRiskSha,
+          policyEpoch: 1,
+          riskClass: "financial",
+        });
+        const mobileBioTicket = botPlatform.ticketStore.issueTicket({
+          approvalId: "appr-bio-1",
+          action: "approve",
+          channel: "mobile",
+          deviceBinding: "mob-owner-1",
+        });
+        const forgedBioReq = new Request("http://127.0.0.1/tickets/dispatch", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            kind: "ticket",
+            ticket: mobileBioTicket,
+            biometricVerified: true,
+          }),
+        });
+        setRequestMobileSession(forgedBioReq, { id: "mob-owner-1", scope: "mobile:standard" });
+        const forgedBioRes = await fullRoutes.request(forgedBioReq);
+        expect(forgedBioRes.status).toBe(403);
+        const forgedBioJson = (await forgedBioRes.json()) as { error?: { code?: string } };
+        expect(forgedBioJson.error?.code).toBe("biometric_required");
 
         const ticketPayloadSha = sha256Hex("approve-action-1");
         botPlatform.ticketStore.registerApproval({

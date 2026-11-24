@@ -128,7 +128,6 @@ export function BotsPage({
   }, []);
 
   const handleDispatchTicket = (ticket: CardTicketDispatch) => {
-    setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
     setDispatchError(null);
     if (ticket.action === "take_control" || ticket.action === "hand_back") {
       void fetch(`${serverOrigin}/api/bots/tickets/dispatch`, {
@@ -141,18 +140,27 @@ export function BotsPage({
         }),
       })
         .then(async (res) => {
-          if (!res.ok) {
-            const err = (await res.json().catch(() => null)) as {
-              error?: { message?: string };
-            } | null;
-            setDispatchError(err?.error?.message ?? `Dispatch failed (${res.status})`);
+          if (res.ok) {
+            setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
+            onTicketDispatched?.(ticket);
+            return;
           }
+          const err = (await res.json().catch(() => null)) as {
+            error?: { message?: string };
+          } | null;
+          setDispatchError(err?.error?.message ?? `Dispatch failed (${res.status})`);
         })
         .catch(() => {
           setDispatchError("Failed to reach Desk server");
         });
+      return;
     }
-    onTicketDispatched?.(ticket);
+    if (onTicketDispatched) {
+      setLastDispatchedTicket(`${ticket.cardId}:${ticket.action}`);
+      onTicketDispatched(ticket);
+      return;
+    }
+    setDispatchError(`Signed action ticket required for "${ticket.action}"`);
   };
 
   return (
