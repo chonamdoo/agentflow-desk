@@ -32,11 +32,11 @@ pub mod txn;
 pub mod uninstall;
 pub mod v1;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-
-use include_dir::{Dir, DirEntry, include_dir};
+use std::sync::OnceLock;
 
 use kitjson::{Installed, KitRecord, Layout};
 
@@ -327,40 +327,52 @@ pub fn relay_with_caps(cwd: &Path, required_caps: &[&str]) -> Relay {
     }
 }
 
-/// The embedded `assets/` tree.
-pub static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../assets");
+const PACK_MAGIC: &[u8; 8] = b"AFPACK01";
+const PACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-fn collect<'a>(dir: &'a Dir<'a>, out: &mut Vec<String>) {
-    for entry in dir.entries() {
-        match entry {
-            DirEntry::Dir(child) => collect(child, out),
-            DirEntry::File(file) => {
-                let path = file.path();
-                let parts: Vec<&str> = path
-                    .components()
-                    .map(|c| {
-                        c.as_os_str()
-                            .to_str()
-                            .expect("embedded asset paths are UTF-8")
-                    })
-                    .collect();
-                out.push(parts.join("/"));
-            }
-        }
+static PACKED_ASSETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/assets.pack.gz"));
+static ASSETS_MAP: OnceLock<BTreeMap<String, Vec<u8>>> = OnceLock::new();
+
+fn unpack_assets(compressed: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let raw = inflate::gunzip(compressed, PACK_MAX_BYTES)
+        .expect("embedded assets.pack.gz must decompress cleanly");
+    assert!(
+        raw.len() >= 12 && &raw[..8] == PACK_MAGIC,
+        "embedded assets pack has invalid magic"
+    );
+    let count = u32::from_le_bytes(raw[8..12].try_into().expect("count")) as usize;
+    let mut pos = 12usize;
+    let mut map = BTreeMap::new();
+    for _ in 0..count {
+        let path_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("path_len")) as usize;
+        pos += 4;
+        let path = std::str::from_utf8(&raw[pos..pos + path_len])
+            .expect("embedded asset path is UTF-8")
+            .to_owned();
+        pos += path_len;
+        let data_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().expect("data_len")) as usize;
+        pos += 4;
+        let data = raw[pos..pos + data_len].to_vec();
+        pos += data_len;
+        let prev = map.insert(path, data);
+        assert!(prev.is_none(), "duplicate embedded asset path");
     }
+    assert_eq!(pos, raw.len(), "trailing bytes in embedded assets pack");
+    map
+}
+
+fn assets_map() -> &'static BTreeMap<String, Vec<u8>> {
+    ASSETS_MAP.get_or_init(|| unpack_assets(PACKED_ASSETS))
 }
 
 /// Relative POSIX paths of every embedded asset file, sorted bytewise.
 pub fn asset_paths() -> Vec<String> {
-    let mut paths = Vec::new();
-    collect(&ASSETS, &mut paths);
-    paths.sort();
-    paths
+    assets_map().keys().cloned().collect()
 }
 
 /// The bytes of one embedded asset.
 pub fn asset_bytes(path: &str) -> Option<&'static [u8]> {
-    ASSETS.get_file(path).map(|file| file.contents())
+    assets_map().get(path).map(Vec::as_slice)
 }
 
 #[cfg(test)]
@@ -481,5 +493,23 @@ mod tests {
         ] {
             assert!(asset_bytes(path).is_some(), "{path}");
         }
+    }
+
+    #[test]
+    fn packed_assets_round_trip_matches_disk_and_compresses() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let mut raw_total = 0usize;
+        for path in asset_paths() {
+            let embedded = asset_bytes(&path).expect("listed asset");
+            let on_disk = std::fs::read(root.join(&path)).expect("asset file on disk");
+            assert_eq!(embedded, on_disk.as_slice(), "mismatch for {path}");
+            raw_total += on_disk.len();
+        }
+        assert!(
+            PACKED_ASSETS.len() < raw_total / 2,
+            "expected >50% compression: packed={} raw={}",
+            PACKED_ASSETS.len(),
+            raw_total
+        );
     }
 }

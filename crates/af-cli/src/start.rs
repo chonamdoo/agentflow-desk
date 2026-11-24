@@ -2467,7 +2467,7 @@ pub(crate) fn hook_warning(
 /// skill directories (§32.x `feat/1b-skill-index`): companion files go into
 /// `skills[name].files`, and SKILL.md, the inject files and the companions
 /// are copied at `bundle/skills/<name>/<path>`.
-fn index_overlay(ctx: &Ctx, overlay: &mut Overlay, loaded: &crate::compose::Loaded) {
+fn index_overlay(overlay: &mut Overlay, loaded: &crate::compose::Loaded) {
     let steps: Vec<&str> = loaded
         .expanded
         .graph
@@ -2486,7 +2486,7 @@ fn index_overlay(ctx: &Ctx, overlay: &mut Overlay, loaded: &crate::compose::Load
     let mut copies = Vec::new();
     let mut banners = Vec::new();
     for s in overlay.set.indexed(&overlay.forms) {
-        let (files, mut skipped) = crate::skillset::companions(&ctx.leader, s);
+        let (files, mut skipped) = overlay.set.companions_in(s);
         // T, the pin and the copies must describe the same captured bytes.
         // A second directory scan can race a local companion edit.
         file_inputs.insert(
@@ -4197,7 +4197,7 @@ fn plan(
         limits.max_parallel = Some(2);
         policy_pinned["max_parallel"] = json!(2);
     }
-    index_overlay(ctx, &mut overlay, &loaded);
+    index_overlay(&mut overlay, &loaded);
     banners.extend(overlay.banners.iter().cloned());
     // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
     // profile angle would never be delivered, so it is refused (V26).

@@ -41,6 +41,7 @@ use crate::{principal, runsel};
 pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--composition <id@ver>] \
                          [--local] [--dry-run] | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
                          | af skill add <name>@<source> [<name>@<source> …] [--path <dir> (one subject)] [--node <path>] [--dry-run] \
+                         | af skill import --from-host <name> [--user] [--dry-run] \
                          | af skill source add <id> --kind git|tarball|path --url <url> [--ref <ref>] [--sha256 <hex>] [--dry-run] \
                          | af skill source remove <id> [--dry-run] | af skill source list [--json] \
                          | af skill sync [--refresh] [--dry-run] | af skill update <name>|--all [--to <ref>] [--dry-run] \
@@ -80,6 +81,13 @@ pub enum Verb {
     Add {
         paths: Vec<String>,
         node: Option<String>,
+        dry_run: bool,
+    },
+    /// Copy-promote a user-global host skill (`~/.agents/skills/<name>` or
+    /// `~/.claude/skills/<name>`) through `safe_tree` into local or user tier.
+    Import {
+        from_host: String,
+        user: bool,
         dry_run: bool,
     },
     List {
@@ -153,6 +161,7 @@ fn composition_arg(value: &str) -> Result<String, String> {
 const HELP_VALUE_FLAGS: &[&str] = &[
     "--node",
     "--composition",
+    "--from-host",
     "--path",
     "--run",
     "--kind",
@@ -278,6 +287,24 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
                 detach,
                 dry_run,
             }))
+        }
+        "import" => {
+            let (mut from_host, mut user, mut dry_run) = (None, false, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--from-host" if from_host.is_none() => {
+                        from_host = Some(name_arg(&value(&mut it, a)?)?);
+                    }
+                    "--user" if !user => user = true,
+                    "--dry-run" if !dry_run => dry_run = true,
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Import {
+                from_host: from_host.ok_or_else(|| "import needs --from-host <name>".to_owned())?,
+                user,
+                dry_run,
+            })
         }
         "list" => {
             let (mut node, mut composition, mut run, mut all, mut json) =
@@ -552,7 +579,7 @@ fn render_preview(
         .indexed(&forms)
         .iter()
         .map(|s| {
-            let files = skillset::companions(&set.leader, s).0;
+            let files = set.companions_in(s).0;
             (
                 s.name.clone(),
                 json!({"files": skillset::companion_pin(&files)}),
@@ -1354,10 +1381,144 @@ pub fn pending(common: &Path) -> Option<usize> {
         .map(|s| s.entries.len())
 }
 
+const GLOBAL_HOST_SKILL_ROOTS: [&str; 2] = [".agents/skills", ".claude/skills"];
+
+fn validate_imported_tree(name: &str, tree: &af_install::skill_source::Tree) -> Result<(), String> {
+    let body = tree
+        .get("SKILL.md")
+        .ok_or_else(|| "no SKILL.md at the skill directory's top".to_owned())?;
+    if let Some(problem) = skillset::text_problem(body) {
+        return Err(format!("SKILL.md {problem}"));
+    }
+    if let Some(manifest) = tree.get("manifest.yaml") {
+        let label = format!("skill {name:?} manifest.yaml");
+        let mut cx = af_decl::schema::Cx::new();
+        let src = cx.add(label.clone());
+        af_decl::yaml::load(manifest, &label, src)
+            .and_then(|node| af_decl::skills::manifest(&cx, &node))
+            .map_err(|e| format!("manifest.yaml: {e}"))?;
+    }
+    Ok(())
+}
+
+fn find_host_skill(
+    home: &Path,
+    name: &str,
+) -> Result<(String, af_install::skill_source::Tree), (String, u8)> {
+    use af_install::skill_source as ss;
+    let mut found: Vec<(String, ss::Tree)> = Vec::new();
+    for root in GLOBAL_HOST_SKILL_ROOTS {
+        let rel = format!("{root}/{name}");
+        let entries = match ss::dir_entries(home, &rel) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
+            Err(why) => {
+                return Err((format!("skill import: ~/{rel} is refused: {why}"), 2));
+            }
+        };
+        let tree = ss::safe_tree(entries)
+            .map_err(|why| (format!("skill import: ~/{rel} is refused: {why}"), 2))?;
+        validate_imported_tree(name, &tree)
+            .map_err(|why| (format!("skill import: ~/{rel} is refused: {why}"), 2))?;
+        found.push((format!("~/{rel}"), tree));
+    }
+    match found.len() {
+        0 => Err((
+            format!(
+                "skill import: {name:?} not found under ~/.agents/skills/{name} or ~/.claude/skills/{name}"
+            ),
+            2,
+        )),
+        1 => Ok(found.remove(0)),
+        _ => {
+            if ss::tree_digest(&found[0].1) == ss::tree_digest(&found[1].1) {
+                Ok(found.remove(0))
+            } else {
+                Err((
+                    format!(
+                        "skill import: {name:?} exists with different contents in both {} and {} — remove or reconcile one before importing",
+                        found[0].0, found[1].0
+                    ),
+                    2,
+                ))
+            }
+        }
+    }
+}
+
+fn import_from_host(name: &str, user: bool, dry_run: bool) -> Outcome {
+    use af_install::{fsutil::Root, skill_source as ss, state_root};
+    let env = state_root::Env::from_process();
+    let home = state_root::home(&env).map_err(|e| (format!("skill import: {e}"), 2))?;
+    let (from, tree) = find_host_skill(&home, name)?;
+    let (tier, dest_base, dest_rel, dest_display) = if user {
+        let root = state_root::state_root(&env).map_err(|e| (format!("skill import: {e}"), 2))?;
+        let rel = format!("{}/{name}", skillset::USER_DIR);
+        let display = root.join(&rel).display().to_string();
+        ("user", root, rel, display)
+    } else {
+        let h = here()?;
+        let rel = format!("{}/{name}", skillset::LOCAL_DIR);
+        ("local", h.leader, rel.clone(), rel)
+    };
+    let existing = if dest_base.exists() {
+        ss::dir_entries(&dest_base, &dest_rel)
+            .map_err(|why| (format!("skill import: {dest_display}: {why}"), 2))?
+    } else {
+        None
+    };
+    let unchanged = match existing {
+        Some(entries) if !entries.is_empty() => {
+            if ss::safe_tree(entries).ok().as_ref() == Some(&tree) {
+                true
+            } else {
+                return Err((
+                    format!(
+                        "skill import: {dest_display} already exists with different files — move or remove it first"
+                    ),
+                    2,
+                ));
+            }
+        }
+        _ => false,
+    };
+    if !dry_run && !unchanged {
+        if user {
+            std::fs::create_dir_all(&dest_base)
+                .map_err(|e| (format!("skill import: {}: {e}", dest_base.display()), 1))?;
+        }
+        let root = Root::open(&dest_base)
+            .map_err(|e| (format!("skill import: {}: {e}", dest_base.display()), 1))?;
+        for (rel, bytes) in &tree {
+            let target = format!("{dest_rel}/{rel}");
+            root.write_checked(Path::new(&target), bytes, 0o644, Some(None))
+                .map_err(|e| (format!("skill import: {target}: {e}"), 1))?;
+        }
+    }
+    let out = json!({
+        "ok": true,
+        "op": "import",
+        "name": name,
+        "tier": tier,
+        "from": from,
+        "to": dest_display,
+        "digest": ss::tree_digest(&tree),
+        "files": tree.len(),
+        "dry_run": dry_run,
+        "unchanged": unchanged,
+    });
+    Ok((line(&out), 0))
+}
+
 /// `af skill <verb> …`.
 pub fn run(args: &[String]) -> Outcome {
     let verb = parse(args).map_err(usage)?;
     match &verb {
+        Verb::Import {
+            from_host,
+            user,
+            dry_run,
+        } => import_from_host(from_host, *user, *dry_run),
         Verb::List {
             node,
             composition,
@@ -1489,5 +1650,43 @@ mod tests {
         assert!(under_host_root(".claude/skills/x"));
         assert!(under_host_root(".agents/skills"));
         assert!(!under_host_root(".agent-flow/local-skills/x"));
+    }
+
+    #[test]
+    fn import_from_host_options_are_exact() {
+        assert_eq!(
+            parse(&words(&["import", "--from-host", "compose-perf"])),
+            Ok(Verb::Import {
+                from_host: "compose-perf".into(),
+                user: false,
+                dry_run: false,
+            })
+        );
+        assert_eq!(
+            parse(&words(&[
+                "import",
+                "--user",
+                "--from-host",
+                "compose-perf",
+                "--dry-run"
+            ])),
+            Ok(Verb::Import {
+                from_host: "compose-perf".into(),
+                user: true,
+                dry_run: true,
+            })
+        );
+        for bad in [
+            &["import"][..],
+            &["import", "--from-host"],
+            &["import", "--from-host", "../escape"],
+            &["import", "--from-host", "Bad_Name"],
+            &["import", "--from-host", "a/b"],
+            &["import", "--from-host", "x", "--from-host", "y"],
+            &["import", "--from-host", "x", "--user", "--user"],
+            &["import", "--from-host", "x", "--local"],
+        ] {
+            assert!(parse(&words(bad)).is_err(), "{bad:?}");
+        }
     }
 }

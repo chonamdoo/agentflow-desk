@@ -1,0 +1,7 @@
+name: qa
+host_delivery: none
+inject: []
+skip_when:
+  mode:
+  - doc
+  - general

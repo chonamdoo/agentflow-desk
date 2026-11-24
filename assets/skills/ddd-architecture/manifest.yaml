@@ -1,0 +1,12 @@
+name: ddd-architecture
+host_delivery: none
+inject: []
+skip_when:
+  mode:
+  - doc
+  - general
+  architecture:
+  - none
+  - custom
+  - compiler
+  - cli
