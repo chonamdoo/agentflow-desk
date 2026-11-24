@@ -208,7 +208,6 @@ const STRICT_INTEGER_RE = /^-?\d+$/;
 const FORMULA_PREFIX_CHARS = new Set(["=", "+", "-", "@", "\t", "\r"]);
 const MAX_PDF_INFLATE_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_TOTAL_INFLATE_BYTES = 4 * 1024 * 1024;
-const PDF_HEADER_LOOKBACK_BYTES = 16 * 1024;
 
 function parseRfc4180Csv(input: string): {
   readonly rows: readonly (readonly string[])[];
@@ -571,43 +570,44 @@ function isPdfStreamPreBoundary(byteVal: number): boolean {
   );
 }
 
-function extractOuterStreamDict(headerSlice: string): string {
-  const closeIdx = headerSlice.lastIndexOf(">>");
-  if (closeIdx === -1) return headerSlice;
-  let depth = 0;
-  for (let i = closeIdx + 1; i >= 1; i -= 1) {
-    const pair = headerSlice.slice(i - 1, i + 1);
-    if (pair === ">>") {
-      depth += 1;
-      i -= 1;
-      continue;
-    }
-    if (pair === "<<") {
-      depth -= 1;
-      i -= 1;
-      if (depth === 0) {
-        return headerSlice.slice(i, closeIdx + 2);
-      }
+const PDF_DISALLOWED_STREAM_FEATURE_RE =
+  /\/(?:DecodeParms|Predictor|ASCIIHexDecode|ASCII85Decode|LZWDecode|RunLengthDecode|Crypt|JBIG2Decode|JPXDecode)(?![A-Za-z0-9])/i;
+const PDF_FILTER_OCCURRENCE_RE = /\/Filter(?![A-Za-z0-9])\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)?/gi;
+
+function hasUnsupportedPdfFilterFeatures(decodedPdf: string): {
+  readonly unsupported: boolean;
+  readonly hasCompressedStreams: boolean;
+} {
+  if (PDF_DISALLOWED_STREAM_FEATURE_RE.test(decodedPdf)) {
+    return { unsupported: true, hasCompressedStreams: true };
+  }
+  let sawFilter = false;
+  for (const match of decodedPdf.matchAll(PDF_FILTER_OCCURRENCE_RE)) {
+    sawFilter = true;
+    const rawArg = (match[1] ?? "").trim();
+    const isPlainFlate =
+      /^\/FlateDecode$/i.test(rawArg) ||
+      (rawArg.startsWith("[") && /^\/FlateDecode$/i.test(rawArg.slice(1, -1).trim()));
+    if (!isPlainFlate) {
+      return { unsupported: true, hasCompressedStreams: true };
     }
   }
-  return headerSlice;
+  const hasObjStm = /\/ObjStm(?![A-Za-z0-9])/i.test(decodedPdf);
+  return { unsupported: false, hasCompressedStreams: sawFilter || hasObjStm };
 }
 
-function isPlainFlateOnlyFilter(dictText: string): boolean {
-  const filterMatch = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/i.exec(dictText);
-  if (!filterMatch?.[1]) return false;
-  const rawFilter = filterMatch[1].trim();
-  if (rawFilter.startsWith("[")) {
-    const inner = rawFilter.slice(1, -1).trim();
-    return /^\/FlateDecode$/i.test(inner);
-  }
-  return /^\/FlateDecode$/i.test(rawFilter);
-}
-
-function decompressPdfStreams(rawBytes: Buffer): {
+function decompressPdfStreams(
+  rawBytes: Buffer,
+  decodedPdf: string,
+): {
   readonly decompressedTexts: readonly string[];
   readonly unreadableCompressedStream: boolean;
 } {
+  const filterCheck = hasUnsupportedPdfFilterFeatures(decodedPdf);
+  if (filterCheck.unsupported) {
+    return { decompressedTexts: [], unreadableCompressedStream: true };
+  }
+
   const decompressedTexts: string[] = [];
   let unreadableCompressedStream = false;
   let totalInflatedBytes = 0;
@@ -641,26 +641,9 @@ function decompressPdfStreams(rawBytes: Buffer): {
     ) {
       bodyEnd -= 1;
     }
-    const headerStart = Math.max(0, startIdx - PDF_HEADER_LOOKBACK_BYTES);
-    const headerSlice = decodePdfNameHexEscapes(
-      rawBytes.subarray(headerStart, startIdx).toString("latin1"),
-    );
-    const outerDict = extractOuterStreamDict(headerSlice);
-    const hasFilter = /\/Filter(?![A-Za-z0-9])/i.test(outerDict);
-    const hasDecodeParmsOrPredictor =
-      /\/DecodeParms(?![A-Za-z0-9])/i.test(outerDict) ||
-      /\/Predictor(?![A-Za-z0-9])/i.test(outerDict);
-    const isObjStm = /\/ObjStm(?![A-Za-z0-9])/i.test(outerDict);
-    const plainFlateOnly = hasFilter && isPlainFlateOnlyFilter(outerDict);
-
-    if (hasDecodeParmsOrPredictor || (hasFilter && !plainFlateOnly)) {
-      unreadableCompressedStream = true;
-      cursor = endIdx + endStreamToken.length;
-      continue;
-    }
 
     const compressed = rawBytes.subarray(bodyStart, bodyEnd);
-    if (compressed.length > 0) {
+    if (compressed.length > 0 && filterCheck.hasCompressedStreams) {
       const remainingBudget = MAX_PDF_TOTAL_INFLATE_BYTES - totalInflatedBytes;
       if (remainingBudget <= 0) {
         unreadableCompressedStream = true;
@@ -675,14 +658,16 @@ function decompressPdfStreams(rawBytes: Buffer): {
         try {
           inflated = inflateRawSync(compressed, { maxOutputLength: cap });
         } catch {
-          if (hasFilter || isObjStm) {
-            unreadableCompressedStream = true;
-          }
+          unreadableCompressedStream = true;
         }
       }
       if (inflated) {
         totalInflatedBytes += inflated.byteLength;
-        decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
+        const decodedStream = decodePdfNameHexEscapes(inflated.toString("latin1"));
+        if (hasUnsupportedPdfFilterFeatures(decodedStream).unsupported) {
+          unreadableCompressedStream = true;
+        }
+        decompressedTexts.push(decodedStream);
       }
     }
     cursor = endIdx + endStreamToken.length;
@@ -729,7 +714,10 @@ const pdfValidator: DeliverableValidator = {
     }
 
     const decoded = decodePdfNameHexEscapes(rawLatin1);
-    const { decompressedTexts, unreadableCompressedStream } = decompressPdfStreams(artifact.bytes);
+    const { decompressedTexts, unreadableCompressedStream } = decompressPdfStreams(
+      artifact.bytes,
+      decoded,
+    );
     if (unreadableCompressedStream) {
       findings.push({
         code: "pdf_unreadable_compressed_stream",

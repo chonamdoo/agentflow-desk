@@ -1656,6 +1656,42 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
         .findings.some((f) => f.code === "pdf_unreadable_compressed_stream"),
     ).toBe(true);
 
+    for (const [label, bypassPdf] of [
+      [
+        "string-literal <<",
+        Buffer.from(
+          "%PDF-1.7\n1 0 obj << /Type /Page /Filter /ASCIIHexDecode /X (<<) /Length 6 >>\nstream\n2F4A53\nendstream endobj\n%%EOF\n",
+          "latin1",
+        ),
+      ],
+      [
+        "comment %<<",
+        Buffer.from(
+          "%PDF-1.7\n1 0 obj << /Type /Page /Filter /ASCIIHexDecode %<<\n /Length 6 >>\nstream\n2F4A53\nendstream endobj\n%%EOF\n",
+          "latin1",
+        ),
+      ],
+      [
+        "17KB padded dict",
+        Buffer.from(
+          `%PDF-1.7\n1 0 obj << /Type /Page /Filter /ASCIIHexDecode /Pad (${"A".repeat(17_000)}) /Length 6 >>\nstream\n2F4A53\nendstream endobj\n%%EOF\n`,
+          "latin1",
+        ),
+      ],
+    ] as const) {
+      expect(
+        registry
+          .validate({
+            type: "pdf",
+            artifactSha256: sha256Hex(bypassPdf),
+            vaultRef: `v://r4/${label}`,
+            bytes: bypassPdf,
+          })
+          .findings.some((f) => f.code === "pdf_unreadable_compressed_stream"),
+        label,
+      ).toBe(true);
+    }
+
     const predictorFlatePdf = Buffer.concat([
       Buffer.from(
         `%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1 >> /Length ${compressedJs.length} >>\nstream\n`,
