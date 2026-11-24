@@ -30,7 +30,14 @@ export interface AfLegacyGuardBacking {
   closeRun?(runId: string, session: Session): Promise<void> | void;
 }
 
-export type AfGuardedSessionAction = "fork" | "handoff" | "review" | "restore" | "commit" | "push";
+export type AfGuardedSessionAction =
+  | "fork"
+  | "handoff"
+  | "review"
+  | "promote"
+  | "restore"
+  | "commit"
+  | "push";
 
 export interface AfLegacyRouteGuard {
   sessionRun(session: Session): string | null;

@@ -16,6 +16,7 @@ import { asc, eq } from "drizzle-orm";
 import type { Db } from "../../db/client";
 import { checkpoints } from "../../db/schema";
 import { badRequest, conflict, notFound, type ServiceError } from "../errors";
+import { assertNotEverydayGitAction } from "../everyday/everyday-studio";
 import type { GitBroker } from "../git-broker";
 import { sameRealPath } from "../projects/detect";
 import type { ProjectService } from "../projects/project-service";
@@ -83,7 +84,8 @@ export class WorkbenchService {
   }
 
   checkpoints(sessionId: string): Checkpoint[] {
-    this.deps.repo.get(sessionId);
+    const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "checkpoints");
     return this.deps.db
       .select()
       .from(checkpoints)
@@ -94,6 +96,7 @@ export class WorkbenchService {
 
   async diff(sessionId: string, scope: DiffScope): Promise<DiffResult> {
     const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "diff");
     const cwd = workdir(session);
     const all = this.checkpoints(sessionId);
     const turns = all
@@ -151,6 +154,7 @@ export class WorkbenchService {
       throw badRequest("Pick another session to compare with", "compare_same_session");
     }
     const other = this.deps.repo.get(otherId);
+    assertNotEverydayGitAction(other, "compare");
     const name = other.title ?? other.purpose;
     if (!session.projectId || other.projectId !== session.projectId) {
       throw badRequest(
@@ -179,6 +183,7 @@ export class WorkbenchService {
   /** Restore files to a checkpoint; `turnId` means the state before that turn. */
   async restore(sessionId: string, req: RestoreFilesRequest): Promise<RestoreFilesResponse> {
     const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "restore");
     let index = req.index;
     if (req.turnId !== undefined) {
       const all = this.checkpoints(sessionId);
@@ -205,6 +210,7 @@ export class WorkbenchService {
 
   async status(sessionId: string): Promise<GitStatusResponse> {
     const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "git.status");
     const result = await this.runner(sessionId)
       .request({ name: "git.status", cwd: workdir(session) }, GIT_TIMEOUT_MS)
       .catch(rethrow);
@@ -213,6 +219,7 @@ export class WorkbenchService {
 
   async commit(sessionId: string, req: GitCommitRequest): Promise<GitCommitResponse> {
     const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "git.commit");
     return this.runner(sessionId)
       .request({ name: "git.commit", cwd: workdir(session), ...req }, GIT_TIMEOUT_MS)
       .catch(rethrow);
@@ -220,6 +227,7 @@ export class WorkbenchService {
 
   async push(sessionId: string, req: GitPushRequest): Promise<GitPushResponse> {
     const session = this.deps.repo.get(sessionId);
+    assertNotEverydayGitAction(session, "git.push");
     const runner = this.runner(sessionId);
     // The token goes with a push to the session's own `origin` only, never to another remote.
     const toOrigin = (req.remote ?? "origin") === "origin";

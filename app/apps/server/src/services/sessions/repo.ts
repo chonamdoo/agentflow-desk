@@ -164,6 +164,8 @@ export class SessionRepo {
       ...startMeta,
       ...(session.afScope ? { afScope: session.afScope } : {}),
       ...(session.af_run ? { af_run: session.af_run } : {}),
+      ...(session.sessionMode !== undefined ? { sessionMode: session.sessionMode } : {}),
+      ...(session.lens !== undefined ? { lens: session.lens } : {}),
     };
     this.store.append(
       [
@@ -228,7 +230,7 @@ export class SessionRepo {
     if (query.workKey) conditions.push(eq(sessions.workKey, query.workKey));
     if (query.role) conditions.push(eq(sessions.role, query.role));
     if (query.ids?.length) conditions.push(inArray(sessions.id, query.ids));
-    return this.db
+    const rows = this.db
       .select()
       .from(sessions)
       .where(and(...conditions))
@@ -236,6 +238,9 @@ export class SessionRepo {
       .limit(1000)
       .all()
       .map(rowToSession);
+    if (!query.sessionMode?.length) return rows;
+    const allowed = new Set(query.sessionMode);
+    return rows.filter((session) => allowed.has(session.sessionMode ?? "code"));
   }
 
   /**

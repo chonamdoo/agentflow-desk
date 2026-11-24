@@ -353,6 +353,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     sandboxes,
     projectChecks: redetector,
     legacyGuard: opts.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD,
+    home: opts.paths.home,
   });
   const checksLoop = new ChecksLoop({
     db: opts.db,

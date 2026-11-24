@@ -1,4 +1,5 @@
 import {
+  ACTIVE_SESSION_STATUSES,
   ArchiveSessionRequest,
   type CompactSessionResponse,
   EditQueuedMessageRequest,
@@ -6,7 +7,10 @@ import {
   type ForkSessionResponse,
   HandoffSessionRequest,
   type HandoffSessionResponse,
+  isEverydaySession,
   ListSessionsQuery,
+  PromoteSessionRequest,
+  type PromoteSessionResponse,
   type QueuedMessageList,
   RespondRequest,
   ReviewSessionRequest,
@@ -20,6 +24,7 @@ import {
   UpdateSessionRequest,
 } from "@codeden/contracts";
 import { Hono } from "hono";
+import { af } from "../af/invoke";
 import {
   type AfLegacyRouteGuard,
   DEFAULT_AF_LEGACY_GUARD,
@@ -27,8 +32,13 @@ import {
   isSessionTurnActive,
 } from "../af/legacy-guard";
 import type { ProjectionProjectRecord } from "../af/projection-db";
+import { type AfInvokeFn, toAfInvokeFn } from "../af/routes-table";
 import type { AppServices } from "../services/container";
 import { badRequest, conflict, notFound, ServiceError } from "../services/errors";
+import {
+  assertNotEverydayGitAction,
+  promoteEverydaySession,
+} from "../services/everyday/everyday-studio";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
 import { archivedRoleRefusal, isArchivedRoleSession } from "../services/sessions/archived-role";
 import { clientItemRecord } from "../services/sessions/client-items";
@@ -45,8 +55,11 @@ export function sessionRoutes(
   installToken: string,
   guard?: AfLegacyRouteGuard,
   prepareProjectGit?: PrepareProjectGit,
+  afInvoke?: AfInvokeFn,
 ) {
   const afGuard = guard ?? s.afLegacyGuard ?? DEFAULT_AF_LEGACY_GUARD;
+  const invokeAf: AfInvokeFn =
+    afInvoke ?? (s.afInvoker ? toAfInvokeFn(s.afInvoker) : (call) => af(call));
   const projectView = () =>
     afProjectView(s.projects.list({ includeArchived: true }), s.projectionDb, s.db, s.store);
   return (
@@ -200,22 +213,45 @@ export function sessionRoutes(
       // A new session continuing this one's conversation and code (§9); 409 when it can't.
       .post("/:id/fork", jsonBody(ForkSessionRequest), async (c) => {
         const id = c.req.param("id");
-        afGuard.assertNotAfSession(s.sessionRepo.get(id), "fork");
+        const session = s.sessionRepo.get(id);
+        assertNotEverydayGitAction(session, "fork");
+        afGuard.assertNotAfSession(session, "fork");
         const body: ForkSessionResponse = await s.sessions.fork(id, c.req.valid("json"));
         return c.json(body);
       })
       // A new session, on any provider, with this one's code and a brief of its work (§9).
       .post("/:id/handoff", jsonBody(HandoffSessionRequest), async (c) => {
         const id = c.req.param("id");
-        afGuard.assertNotAfSession(s.sessionRepo.get(id), "handoff");
+        const session = s.sessionRepo.get(id);
+        assertNotEverydayGitAction(session, "handoff");
+        afGuard.assertNotAfSession(session, "handoff");
         const body: HandoffSessionResponse = await s.sessions.handoff(id, c.req.valid("json"));
         return c.json(body);
       })
       // A read-only session, on any provider, that reviews this one's changes (§9).
       .post("/:id/review", jsonBody(ReviewSessionRequest), async (c) => {
         const id = c.req.param("id");
-        afGuard.assertNotAfSession(s.sessionRepo.get(id), "review");
+        const session = s.sessionRepo.get(id);
+        assertNotEverydayGitAction(session, "review");
+        afGuard.assertNotAfSession(session, "review");
         const body: ReviewSessionResponse = await s.sessions.review(id, c.req.valid("json"));
+        return c.json(body);
+      })
+      .post("/:id/promote", jsonBody(PromoteSessionRequest), async (c) => {
+        const id = c.req.param("id");
+        afGuard.assertNotAfSession(s.sessionRepo.get(id), "promote");
+        const body: PromoteSessionResponse = await promoteEverydaySession(
+          {
+            db: s.db,
+            sessionRepo: s.sessionRepo,
+            projects: s.projects,
+            home: s.paths.home,
+            afInvoke: invokeAf,
+            knownSecrets: [installToken],
+          },
+          id,
+          c.req.valid("json"),
+        );
         return c.json(body);
       })
       // The transcript as Markdown, secrets redacted, to copy or download and share (§13).
@@ -228,6 +264,18 @@ export function sessionRoutes(
       .post("/:id/archive", jsonBody(ArchiveSessionRequest), async (c) => {
         const id = c.req.param("id");
         const session = s.sessionRepo.get(id);
+        if (isEverydaySession(session)) {
+          if (ACTIVE_SESSION_STATUSES.includes(session.status) || session.status === "idle") {
+            await s.sessions.stop(id);
+          }
+          const updated = s.sessionRepo.update(id, (curr) =>
+            curr.archivedAt ? curr : { ...curr, archivedAt: new Date().toISOString() },
+          );
+          return c.json({
+            session: projectView().publicSession(updated),
+            worktree: { status: "none" as const, message: null },
+          });
+        }
         const afRun = afGuard.assertAfArchiveAllowed(session);
         if (afRun) {
           await afGuard.closeRun(afRun, session);

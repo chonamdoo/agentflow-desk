@@ -1,28 +1,30 @@
 import { randomUUID } from "node:crypto";
-import type {
-  AutonomyLevel,
-  CompactSessionResponse,
-  ForkSessionRequest,
-  ForkSessionResponse,
-  HandoffSessionRequest,
-  HandoffSessionResponse,
-  JsonValue,
-  ProviderInfo,
-  QueuedMessage,
-  QueueSender,
-  RespondRequest,
-  ReviewSessionRequest,
-  ReviewSessionResponse,
-  RoleDefaults,
-  SendMessageRequest,
-  SendMessageResponse,
-  Session,
-  SessionDetail,
-  StartSessionRequest,
-  StartSessionResponse,
-  UpdateSessionRequest,
-  UserInput,
-  WorkspaceRequest,
+import { homedir } from "node:os";
+import {
+  type AutonomyLevel,
+  type CompactSessionResponse,
+  type ForkSessionRequest,
+  type ForkSessionResponse,
+  type HandoffSessionRequest,
+  type HandoffSessionResponse,
+  isEverydaySessionMode,
+  type JsonValue,
+  type ProviderInfo,
+  type QueuedMessage,
+  type QueueSender,
+  type RespondRequest,
+  type ReviewSessionRequest,
+  type ReviewSessionResponse,
+  type RoleDefaults,
+  type SendMessageRequest,
+  type SendMessageResponse,
+  type Session,
+  type SessionDetail,
+  type StartSessionRequest,
+  type StartSessionResponse,
+  type UpdateSessionRequest,
+  type UserInput,
+  type WorkspaceRequest,
 } from "@codeden/contracts";
 import type { AfLegacyRouteGuard } from "../../af/legacy-guard";
 import type { SandboxService } from "../../execution/sandboxes";
@@ -30,6 +32,11 @@ import type { McpTokenStore } from "../../mcp/tokens";
 import type { SettingsStore } from "../../settings-store";
 import type { ArtifactService } from "../artifacts";
 import { badRequest, conflict, ServiceError } from "../errors";
+import {
+  assertNotEverydayGitAction,
+  ensureEverydayWorkspace,
+  validateEverydayStartRequest,
+} from "../everyday/everyday-studio";
 import type { InboxService } from "../inbox-service";
 import { projectDefaultProvider } from "../projects/project-config";
 import type { ProjectService } from "../projects/project-service";
@@ -89,6 +96,7 @@ export interface SessionServiceDeps extends RunnerDeps {
    */
   projectChecks?: Pick<ProjectRedetector, "current">;
   legacyGuard?: AfLegacyRouteGuard;
+  home?: string;
 }
 
 /** What the session service needs from the checks loop (`ChecksLoop`). */
@@ -219,16 +227,21 @@ export class SessionService {
 
   async start(req: StartSessionRequest): Promise<StartSessionResponse> {
     const { repo, projects } = this.deps;
+    validateEverydayStartRequest(req);
+    const isEveryday =
+      req.projectId === null && req.role === "agent" && isEverydaySessionMode(req.sessionMode);
     // The workspace follows `isGitRepo`: read it once the folder has been checked since start.
     if (req.projectId) await this.deps.projectChecks?.current(req.projectId);
     const project = req.projectId ? projects.get(req.projectId) : null;
     if (project?.archivedAt) throw badRequest("The project is archived", "project_archived");
-    if (!project && req.role !== "orchestrator") {
+    if (!project && req.role !== "orchestrator" && !isEveryday) {
       throw badRequest("projectId is required for this role", "project_required");
     }
     this.deps.legacyGuard?.assertCreateSessionAllowed(req, project?.path ?? null);
     // Refused before the conflict check: a worktree that can't be made is never queued either.
-    const workspace = startWorkspace(req.workspace, project);
+    const workspace: WorkspaceRequest = isEveryday
+      ? { mode: "none" }
+      : startWorkspace(req.workspace, project);
     const purpose = derivePurpose(req.purpose, req.input?.text);
     const workKey = deriveWorkKey({
       workKey: req.workKey,
@@ -237,7 +250,9 @@ export class SessionService {
     });
     const scope = { projectId: req.projectId, ...req.scope };
 
-    const conflicts = findConflicts({ workKey, scope }, repo.activeWork(req.projectId));
+    const conflicts = isEveryday
+      ? []
+      : findConflicts({ workKey, scope }, repo.activeWork(req.projectId));
     let queuedBehind: string[] = [];
     let forced: StoredStartMeta["forced"] = null;
     if (conflicts.length > 0) {
@@ -310,6 +325,7 @@ export class SessionService {
    */
   async fork(id: string, req: ForkSessionRequest): Promise<ForkSessionResponse> {
     const { repo, projects } = this.deps;
+    assertNotEverydayGitAction(repo.get(id), "fork");
     await this.sourceProjectChecked(id);
     const plan = await planFork({ repo, projects, runner: this.runnerOf(id) }, id, req);
     repo.create(plan.session, plan.meta);
@@ -325,6 +341,7 @@ export class SessionService {
    */
   async handoff(id: string, req: HandoffSessionRequest): Promise<HandoffSessionResponse> {
     const { repo, projects, utility } = this.deps;
+    assertNotEverydayGitAction(repo.get(id), "handoff");
     this.assertProviderEnabled(req.provider);
     await this.sourceProjectChecked(id);
     const plan = await planHandoff({ repo, projects, runner: this.runnerOf(id), utility }, id, req);
@@ -341,6 +358,7 @@ export class SessionService {
    */
   async review(id: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse> {
     const { repo, projects } = this.deps;
+    assertNotEverydayGitAction(repo.get(id), "review");
     this.assertProviderEnabled(req.provider);
     await this.sourceProjectChecked(id);
     const plan = await planReview({ repo, projects, runner: this.runnerOf(id) }, id, req);
@@ -955,22 +973,29 @@ export class SessionService {
       provider,
       this.provider(provider),
     );
+    const isEveryday =
+      req.projectId === null && req.role === "agent" && isEverydaySessionMode(req.sessionMode);
     if (req.autonomy !== undefined) {
       this.assertAutonomySupported(provider, req.autonomy);
     }
-    const autonomy =
-      req.autonomy ??
-      clampAutonomyForProvider(provider, project?.autonomy ?? settings.autonomy.default);
+    const defaultAutonomy: AutonomyLevel = isEveryday
+      ? this.provider(provider)?.capabilities.readOnly
+        ? "read_only"
+        : "supervised"
+      : clampAutonomyForProvider(provider, project?.autonomy ?? settings.autonomy.default);
+    const autonomy = req.autonomy ?? defaultAutonomy;
     // A `docker` project's sessions run in containers, which no provider credentials reach yet.
     this.deps.sandboxes?.assertStartable(req.role, project, this.provider(provider));
     this.assertReadOnlySupported(req.role, provider, autonomy);
     // Either value is refused where plan mode doesn't exist, as for PATCH.
     if (req.planMode !== undefined) this.assertPlanModeSupported(req.role, provider);
     const afRun = req.af_run ?? req.afScope?.run;
+    const everydayCwd = isEveryday ? ensureEverydayWorkspace(this.deps.home ?? homedir()) : null;
     return {
       id: randomUUID(),
       projectId: req.projectId,
       role: req.role,
+      ...(isEveryday ? { sessionMode: req.sessionMode, lens: req.lens ?? null } : {}),
       parentSessionId: req.parentSessionId ?? null,
       startedBy: req.startedBy,
       purpose: work.purpose,
@@ -984,12 +1009,14 @@ export class SessionService {
       autonomy,
       planMode: req.planMode ?? false,
       // Frozen now, from the project's own folder (§9 Project checks).
-      checks: freezeChecks(project?.path, req.role, {
-        untilPass: req.untilChecksPass,
-        maxRounds: req.checkRounds,
-      }),
+      checks: isEveryday
+        ? null
+        : freezeChecks(project?.path, req.role, {
+            untilPass: req.untilChecksPass,
+            maxRounds: req.checkRounds,
+          }),
       status: work.queued ? "queued" : "starting",
-      cwd: project?.path ?? ".",
+      cwd: everydayCwd ?? project?.path ?? ".",
       worktreePath: null,
       branch: null,
       baseBranch: null,

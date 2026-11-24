@@ -25,6 +25,7 @@ import {
   LoginCommandResponse,
   Project,
   ProjectChecksResponse,
+  PromoteSessionResponse,
   ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
@@ -164,6 +165,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       post(`/sessions/${enc(id)}/handoff`, req, (v) => HandoffSessionResponse.parse(v)),
     reviewSession: (id, req) =>
       post(`/sessions/${enc(id)}/review`, req, (v) => ReviewSessionResponse.parse(v)),
+    promoteSession: (id, req) =>
+      post(`/sessions/${enc(id)}/promote`, req, (v) => PromoteSessionResponse.parse(v)),
     exportSession: (id) =>
       get(`/sessions/${enc(id)}/export`, (v) => SessionTranscriptExport.parse(v)),
     queue: httpQueueApi(http),

@@ -37,6 +37,8 @@ import type {
   LoginToolId,
   Project,
   ProjectCheck,
+  PromoteSessionRequestInit,
+  PromoteSessionResponse,
   ProviderHistoryResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
@@ -194,6 +196,10 @@ export interface CodeDenClient {
    * code and a review brief. The source is unchanged.
    */
   reviewSession(sessionId: string, req: ReviewSessionRequest): Promise<ReviewSessionResponse>;
+  promoteSession(
+    sessionId: string,
+    req: PromoteSessionRequestInit,
+  ): Promise<PromoteSessionResponse>;
   /**
    * The session's transcript as Markdown, with a file name, to copy or download and share
    * outside CodeDen (§13). Every thread is included; reasoning, tool output and diffs aren't.

@@ -55,6 +55,7 @@ const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPa
 const SessionPage = lazyRouteComponent(() => import("@/routes/session"), "SessionPage");
 const SettingsPage = lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage");
 const SetupPage = lazyRouteComponent(() => import("@/routes/setup"), "SetupPage");
+const ThinkPage = lazyRouteComponent(() => import("@/routes/think"), "ThinkPage");
 const VisionPage = lazyRouteComponent(() => import("@/routes/vision"), "VisionPage");
 
 /**
@@ -321,6 +322,7 @@ const routeTree = rootRoute.addChildren([
   shell.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/", component: HomePage }),
     inboxRoute,
+    createRoute({ getParentRoute: () => shell, path: "/think", component: ThinkPage }),
     createRoute({ getParentRoute: () => shell, path: "/incidents", component: IncidentsPage }),
     reportsRoute,
     searchRoute,

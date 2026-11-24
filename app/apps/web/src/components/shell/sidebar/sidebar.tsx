@@ -5,6 +5,7 @@ import {
   ChartColumnBig,
   FolderPlus,
   Inbox,
+  Lightbulb,
   PanelLeftClose,
   Pin,
   Plus,
@@ -169,6 +170,10 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <NavRow href="/incidents" link={{ to: "/incidents" }}>
           <ShieldAlert className="size-4 text-muted-foreground" />
           <span className="flex-1">장애 접수</span>
+        </NavRow>
+        <NavRow href="/think" link={{ to: "/think" }}>
+          <Lightbulb className="size-4 text-muted-foreground" />
+          <span className="flex-1">Think / Ideas</span>
         </NavRow>
       </nav>
 
