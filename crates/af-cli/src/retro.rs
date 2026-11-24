@@ -1,0 +1,1282 @@
+use std::fmt::Write as _;
+
+use af_core::ledger::Record;
+use af_core::record::{
+    GateOutcome, Payload, ReadCoverage, ReviewCoverageState, ReviewVerdict, VerifyResult,
+};
+use serde_json::{Map, Value, json};
+
+use crate::cost::{RunIndex, calls, snapshot};
+use crate::{Outcome, line};
+
+pub(crate) const USAGE: &str = "usage: af retro [--run <uuidv7>] [--json]\nRead-only ledger analysis and factory self-improvement recommendations.\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Opts {
+    pub(crate) run: Option<String>,
+    pub(crate) json: bool,
+}
+
+pub(crate) fn parse(args: &[&str]) -> Option<Opts> {
+    let mut run = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if run.is_none() => {
+                let val = *args.get(i + 1)?;
+                if !crate::is_uuidv7(val) {
+                    return None;
+                }
+                run = Some(val.to_owned());
+                i += 2;
+            }
+            "--json" if !json_out => {
+                json_out = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(Opts {
+        run,
+        json: json_out,
+    })
+}
+
+#[derive(Default)]
+struct RunSummary {
+    run: String,
+    composition: Option<String>,
+    status: &'static str,
+    verify_total: u64,
+    verify_failed: u64,
+    verify_error: u64,
+    verify_unavailable: u64,
+    verify_incomplete: u64,
+    verify_invalid: u64,
+    verify_flaky: u64,
+    review_request_changes: u64,
+    rework_renders: u64,
+    calls: u64,
+    known_usd: f64,
+    usd_missing: u64,
+    effort_drift_calls: u64,
+    skill_reads: u64,
+    duplicate_skill_reads: u64,
+    budget_over_renders: u64,
+}
+
+#[derive(Default)]
+struct RetroMetrics {
+    done: u64,
+    aborted: u64,
+    active: u64,
+    blocked_events: u64,
+    task_failures: u64,
+    provider_errors: u64,
+    verify_total: u64,
+    verify_green: u64,
+    verify_failed: u64,
+    verify_error: u64,
+    verify_unavailable: u64,
+    verify_incomplete: u64,
+    verify_invalid: u64,
+    verify_flaky: u64,
+    contract_broken: u64,
+    test_first: u64,
+    failing_gates: Vec<(String, u64)>,
+    max_verify_failed_per_run: u64,
+    calls: u64,
+    known_usd: f64,
+    usd_missing: u64,
+    effort_drift_calls: u64,
+    effort_unknown_calls: u64,
+    model_drift_calls: u64,
+    review_total: u64,
+    review_approve: u64,
+    review_request_changes: u64,
+    review_unavailable: u64,
+    rework_renders: u64,
+    max_rework_renders_per_run: u64,
+    ungrounded_findings: u64,
+    partial_or_failed_coverage: u64,
+    review_limit_reached: u64,
+    max_request_changes_per_run: u64,
+    renders: u64,
+    budget_over_renders: u64,
+    truncated_renders: u64,
+    total_render_bytes: u64,
+    total_skill_bytes: u64,
+    skipped_skill_events: u64,
+    skill_reads: u64,
+    full_reads: u64,
+    partial_reads: u64,
+    duplicate_reads: u64,
+    max_duplicate_reads_per_run: u64,
+    has_partial_heavy_run: bool,
+    read_files: Vec<((String, String), u64)>,
+    runs: Vec<RunSummary>,
+}
+
+type SkillReadDupKey = (
+    Option<u64>,
+    String,
+    String,
+    String,
+    Option<u64>,
+    Option<u64>,
+);
+
+fn bump_count<K: PartialEq>(counts: &mut Vec<(K, u64)>, key: K) -> u64 {
+    if let Some((_, n)) = counts.iter_mut().find(|(k, _)| *k == key) {
+        *n = n.saturating_add(1);
+        return *n;
+    }
+    counts.push((key, 1));
+    1
+}
+
+struct Recommendation {
+    code: &'static str,
+    severity: &'static str,
+    category: &'static str,
+    evidence: String,
+    action: &'static str,
+}
+
+fn analyze_run(
+    metrics: &mut RetroMetrics,
+    run_id: &str,
+    records: &[Record],
+) -> Result<(), (String, u8)> {
+    let mut per_run = RunSummary {
+        run: run_id.to_owned(),
+        status: "active",
+        ..RunSummary::default()
+    };
+    let mut run_skill_reads: Vec<(SkillReadDupKey, u64)> = Vec::new();
+    let mut run_full_reads = 0u64;
+    let mut run_partial_reads = 0u64;
+
+    for record in records {
+        match &record.payload {
+            Payload::BundlePinned(b) => {
+                per_run.composition = Some(format!("{}@{}", b.graph.id, b.graph.version));
+            }
+            Payload::RunDone(_) => per_run.status = "done",
+            Payload::RunAborted(_) => per_run.status = "aborted",
+            Payload::RunBlocked(_) => {
+                metrics.blocked_events = metrics.blocked_events.saturating_add(1);
+            }
+            Payload::TaskFailed(_) => {
+                metrics.task_failures = metrics.task_failures.saturating_add(1);
+            }
+            Payload::ProviderError(e) if e.provider_reported() => {
+                metrics.provider_errors = metrics.provider_errors.saturating_add(1);
+            }
+            Payload::EvidenceVerify(v) => {
+                metrics.verify_total = metrics.verify_total.saturating_add(1);
+                per_run.verify_total = per_run.verify_total.saturating_add(1);
+                let any_flaky = v.flaky || v.observed.iter().any(|g| g.flaky == Some(true));
+                if any_flaky {
+                    metrics.verify_flaky = metrics.verify_flaky.saturating_add(1);
+                    per_run.verify_flaky = per_run.verify_flaky.saturating_add(1);
+                }
+                match v.result {
+                    VerifyResult::Green => {
+                        metrics.verify_green = metrics.verify_green.saturating_add(1);
+                    }
+                    VerifyResult::Fail => {
+                        metrics.verify_failed = metrics.verify_failed.saturating_add(1);
+                        per_run.verify_failed = per_run.verify_failed.saturating_add(1);
+                        let mut recorded_gate = false;
+                        for g in &v.observed {
+                            if g.outcome == GateOutcome::Fail {
+                                bump_count(&mut metrics.failing_gates, g.gate.clone());
+                                recorded_gate = true;
+                            }
+                        }
+                        if !recorded_gate {
+                            let fallback = v.stack_id.as_deref().unwrap_or("verify");
+                            bump_count(&mut metrics.failing_gates, fallback.to_owned());
+                        }
+                    }
+                    VerifyResult::Error => {
+                        metrics.verify_error = metrics.verify_error.saturating_add(1);
+                        per_run.verify_error = per_run.verify_error.saturating_add(1);
+                    }
+                    VerifyResult::Unavailable => {
+                        metrics.verify_unavailable = metrics.verify_unavailable.saturating_add(1);
+                        per_run.verify_unavailable = per_run.verify_unavailable.saturating_add(1);
+                    }
+                    VerifyResult::Incomplete => {
+                        metrics.verify_incomplete = metrics.verify_incomplete.saturating_add(1);
+                        per_run.verify_incomplete = per_run.verify_incomplete.saturating_add(1);
+                    }
+                    VerifyResult::Invalid => {
+                        metrics.verify_invalid = metrics.verify_invalid.saturating_add(1);
+                        per_run.verify_invalid = per_run.verify_invalid.saturating_add(1);
+                    }
+                }
+            }
+            Payload::EvidenceTestFirst(_) => {
+                metrics.test_first = metrics.test_first.saturating_add(1);
+            }
+            Payload::EvidenceContract(c) if !c.broken.is_empty() || c.cases_lost > 0 => {
+                metrics.contract_broken = metrics.contract_broken.saturating_add(1);
+            }
+            Payload::EvidenceReview(rev) => {
+                metrics.review_total = metrics.review_total.saturating_add(1);
+                match rev.verdict {
+                    ReviewVerdict::Approve => {
+                        metrics.review_approve = metrics.review_approve.saturating_add(1);
+                    }
+                    ReviewVerdict::RequestChanges => {
+                        metrics.review_request_changes =
+                            metrics.review_request_changes.saturating_add(1);
+                        per_run.review_request_changes =
+                            per_run.review_request_changes.saturating_add(1);
+                    }
+                    ReviewVerdict::Unavailable => {
+                        metrics.review_unavailable = metrics.review_unavailable.saturating_add(1);
+                    }
+                }
+                if let Some(g) = &rev.grounding {
+                    metrics.ungrounded_findings = metrics
+                        .ungrounded_findings
+                        .saturating_add(g.findings_ungrounded);
+                }
+                if let Some(cov) = &rev.coverage
+                    && cov.terminal_state != ReviewCoverageState::Complete
+                {
+                    metrics.partial_or_failed_coverage =
+                        metrics.partial_or_failed_coverage.saturating_add(1);
+                }
+                if rev.review_limit_reached {
+                    metrics.review_limit_reached = metrics.review_limit_reached.saturating_add(1);
+                }
+            }
+            Payload::RenderEmitted(r) => {
+                metrics.renders = metrics.renders.saturating_add(1);
+                metrics.total_render_bytes = metrics
+                    .total_render_bytes
+                    .saturating_add(r.prefix_bytes.saturating_add(r.suffix_bytes));
+                for skill in &r.skills {
+                    metrics.total_skill_bytes =
+                        metrics.total_skill_bytes.saturating_add(skill.bytes);
+                }
+                metrics.skipped_skill_events = metrics
+                    .skipped_skill_events
+                    .saturating_add(r.skipped_skills.len() as u64);
+                if r.budget.over {
+                    metrics.budget_over_renders = metrics.budget_over_renders.saturating_add(1);
+                    per_run.budget_over_renders = per_run.budget_over_renders.saturating_add(1);
+                }
+                if !r.truncated.is_empty() {
+                    metrics.truncated_renders = metrics.truncated_renders.saturating_add(1);
+                }
+                if let Some(rr) = &r.rework_reasons
+                    && (!rr.reviews.is_empty() || !rr.verify.is_empty())
+                {
+                    metrics.rework_renders = metrics.rework_renders.saturating_add(1);
+                    per_run.rework_renders = per_run.rework_renders.saturating_add(1);
+                }
+            }
+            Payload::SkillRead(sr) => {
+                metrics.skill_reads = metrics.skill_reads.saturating_add(1);
+                per_run.skill_reads = per_run.skill_reads.saturating_add(1);
+                match sr.coverage {
+                    ReadCoverage::Full => {
+                        metrics.full_reads = metrics.full_reads.saturating_add(1);
+                        run_full_reads = run_full_reads.saturating_add(1);
+                    }
+                    ReadCoverage::Partial => {
+                        metrics.partial_reads = metrics.partial_reads.saturating_add(1);
+                        run_partial_reads = run_partial_reads.saturating_add(1);
+                    }
+                }
+                bump_count(&mut metrics.read_files, (sr.skill.clone(), sr.file.clone()));
+                let dup_key = (
+                    sr.attempt,
+                    sr.skill.clone(),
+                    sr.file.clone(),
+                    sr.sha256.clone(),
+                    sr.offset,
+                    sr.limit,
+                );
+                if bump_count(&mut run_skill_reads, dup_key) > 1 {
+                    metrics.duplicate_reads = metrics.duplicate_reads.saturating_add(1);
+                    per_run.duplicate_skill_reads = per_run.duplicate_skill_reads.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cost_rows = calls(run_id, records)?;
+    for row in &cost_rows {
+        metrics.calls = metrics.calls.saturating_add(1);
+        per_run.calls = per_run.calls.saturating_add(1);
+        if let Some(usd) = row["usd"].as_f64() {
+            metrics.known_usd += usd;
+            per_run.known_usd += usd;
+        } else {
+            metrics.usd_missing = metrics.usd_missing.saturating_add(1);
+            per_run.usd_missing = per_run.usd_missing.saturating_add(1);
+        }
+        if row["effort_drift"].as_bool() == Some(true) {
+            metrics.effort_drift_calls = metrics.effort_drift_calls.saturating_add(1);
+            per_run.effort_drift_calls = per_run.effort_drift_calls.saturating_add(1);
+        } else if !row["effort"].is_null() && row["effort_observed"].is_null() {
+            metrics.effort_unknown_calls = metrics.effort_unknown_calls.saturating_add(1);
+        }
+        if let (Some(req), Some(obs)) = (
+            row["model_requested"].as_str(),
+            row["model_observed"].as_str(),
+        ) && req != obs
+        {
+            metrics.model_drift_calls = metrics.model_drift_calls.saturating_add(1);
+        }
+    }
+    if !metrics.known_usd.is_finite() {
+        return Err(("retro cost USD total overflow".to_owned(), 2));
+    }
+
+    match per_run.status {
+        "done" => metrics.done = metrics.done.saturating_add(1),
+        "aborted" => metrics.aborted = metrics.aborted.saturating_add(1),
+        _ => metrics.active = metrics.active.saturating_add(1),
+    }
+    metrics.max_verify_failed_per_run =
+        metrics.max_verify_failed_per_run.max(per_run.verify_failed);
+    metrics.max_request_changes_per_run = metrics
+        .max_request_changes_per_run
+        .max(per_run.review_request_changes);
+    metrics.max_rework_renders_per_run = metrics
+        .max_rework_renders_per_run
+        .max(per_run.rework_renders);
+    metrics.max_duplicate_reads_per_run = metrics
+        .max_duplicate_reads_per_run
+        .max(per_run.duplicate_skill_reads);
+    if run_partial_reads > run_full_reads && run_partial_reads >= 3 {
+        metrics.has_partial_heavy_run = true;
+    }
+    metrics.runs.push(per_run);
+    Ok(())
+}
+
+fn ranked_counts<K: Clone + Ord>(counts: &[(K, u64)], limit: usize) -> Vec<(K, u64)> {
+    let mut ranked = counts.to_vec();
+    af_core::sort::by(&mut ranked, &mut |a, b| {
+        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn recommendations(metrics: &RetroMetrics) -> Vec<Recommendation> {
+    let mut out = Vec::new();
+    let gates = ranked_counts(&metrics.failing_gates, 3);
+    if metrics.max_verify_failed_per_run >= 2 || gates.first().is_some_and(|(_, c)| *c >= 2) {
+        let top = gates
+            .iter()
+            .map(|(g, c)| format!("{g} ({c})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(Recommendation {
+            code: "repeated_verify_failures",
+            severity: "high",
+            category: "verify",
+            evidence: format!(
+                "{} failed verify runs across {} total (max {}/run; top gates: {})",
+                metrics.verify_failed,
+                metrics.verify_total,
+                metrics.max_verify_failed_per_run,
+                if top.is_empty() { "none".to_owned() } else { top }
+            ),
+            action: "Isolate the failing verify gate, add a fast targeted pre-check, or capture the fix pattern into a reusable skill runbook.",
+        });
+    }
+    if metrics.verify_flaky > 0 {
+        out.push(Recommendation {
+            code: "flaky_verify_gates",
+            severity: "high",
+            category: "verify",
+            evidence: format!("{} flaky verify observations recorded", metrics.verify_flaky),
+            action: "Stabilize or quarantine flaky test targets so verify retries do not burn rework rounds.",
+        });
+    }
+    if metrics.contract_broken > 0 {
+        out.push(Recommendation {
+            code: "contract_regressions",
+            severity: "high",
+            category: "verify",
+            evidence: format!(
+                "{} broken contract probes recorded",
+                metrics.contract_broken
+            ),
+            action: "Tighten task write scopes or run contract checks earlier before integration.",
+        });
+    }
+    if metrics.effort_drift_calls > 0 {
+        out.push(Recommendation {
+            code: "effort_drift_detected",
+            severity: "medium",
+            category: "cost",
+            evidence: format!(
+                "{} of {} cost.call records drifted between requested and observed effort",
+                metrics.effort_drift_calls, metrics.calls
+            ),
+            action: "Align provider launch flags and profile effort settings so observed effort matches requested effort.",
+        });
+    }
+    if metrics.usd_missing > 0 {
+        out.push(Recommendation {
+            code: "missing_cost_observations",
+            severity: "medium",
+            category: "cost",
+            evidence: format!(
+                "{} of {} cost.call records are missing USD observations",
+                metrics.usd_missing, metrics.calls
+            ),
+            action: "Verify transcript usage collection and pricing metadata so budget gates observe complete USD spend.",
+        });
+    }
+    if metrics.max_request_changes_per_run >= 2 || metrics.max_rework_renders_per_run >= 2 {
+        out.push(Recommendation {
+            code: "high_review_rework",
+            severity: "medium",
+            category: "review",
+            evidence: format!(
+                "{} request-changes verdicts (max {}/run) and {} rework renders (max {}/run)",
+                metrics.review_request_changes,
+                metrics.max_request_changes_per_run,
+                metrics.rework_renders,
+                metrics.max_rework_renders_per_run
+            ),
+            action: "Promote recurring review findings into deterministic lint gates, repo review rules, or scoped worker skills.",
+        });
+    }
+    if metrics.review_unavailable > 0
+        || metrics.partial_or_failed_coverage > 0
+        || metrics.ungrounded_findings > 0
+    {
+        out.push(Recommendation {
+            code: "review_quality_gaps",
+            severity: "medium",
+            category: "review",
+            evidence: format!(
+                "unavailable: {}, partial/failed coverage: {}, ungrounded findings: {}",
+                metrics.review_unavailable,
+                metrics.partial_or_failed_coverage,
+                metrics.ungrounded_findings
+            ),
+            action: "Tighten review diff chunking/angles and inspect reviewer provider health to keep coverage complete and grounded.",
+        });
+    }
+    if metrics.budget_over_renders > 0 || metrics.truncated_renders > 0 {
+        out.push(Recommendation {
+            code: "skill_budget_or_truncation",
+            severity: "medium",
+            category: "skills",
+            evidence: format!(
+                "{} over-budget renders and {} truncated renders across {} total",
+                metrics.budget_over_renders, metrics.truncated_renders, metrics.renders
+            ),
+            action: "Convert oversized inline skills to index form or narrow applicability with skip_when guards.",
+        });
+    }
+    if metrics.max_duplicate_reads_per_run >= 2 || metrics.has_partial_heavy_run {
+        let top = ranked_counts(&metrics.read_files, 1)
+            .into_iter()
+            .next()
+            .map(|((s, f), n)| format!("{s}/{f} ({n}x)"))
+            .unwrap_or_else(|| "none".to_owned());
+        out.push(Recommendation {
+            code: "repeated_skill_read_overhead",
+            severity: "low",
+            category: "skills",
+            evidence: format!(
+                "{} duplicate reads (max {}/run), {} partial vs {} full reads (top: {top})",
+                metrics.duplicate_reads,
+                metrics.max_duplicate_reads_per_run,
+                metrics.partial_reads,
+                metrics.full_reads
+            ),
+            action: "Trim or split frequently re-read skill companions so workers can absorb them in a single full read.",
+        });
+    }
+    if metrics.provider_errors > 0 || metrics.task_failures > 0 {
+        out.push(Recommendation {
+            code: "provider_or_task_failures",
+            severity: "medium",
+            category: "reliability",
+            evidence: format!(
+                "{} provider errors and {} task failures recorded",
+                metrics.provider_errors, metrics.task_failures
+            ),
+            action: "Review provider rate limits/retries and break failing tasks into smaller bounded steps.",
+        });
+    }
+    out
+}
+
+fn to_json(opts: &Opts, metrics: &RetroMetrics, recs: &[Recommendation]) -> Value {
+    let usd = if metrics.usd_missing == 0 {
+        json!(metrics.known_usd)
+    } else {
+        Value::Null
+    };
+    let top_reads: Vec<Value> = ranked_counts(&metrics.read_files, 10)
+        .into_iter()
+        .map(|((skill, file), reads)| json!({"skill": skill, "file": file, "reads": reads}))
+        .collect();
+    let mut failing_gates_map = Map::new();
+    let mut sorted_gates = metrics.failing_gates.clone();
+    af_core::sort::by(&mut sorted_gates, &mut |a, b| a.0.cmp(&b.0));
+    for (gate, count) in sorted_gates {
+        failing_gates_map.insert(gate, json!(count));
+    }
+    let run_rows: Vec<Value> = metrics
+        .runs
+        .iter()
+        .map(|r| {
+            json!({
+                "run": r.run,
+                "composition": r.composition,
+                "status": r.status,
+                "verify_total": r.verify_total,
+                "verify_failed": r.verify_failed,
+                "verify_error": r.verify_error,
+                "verify_unavailable": r.verify_unavailable,
+                "verify_incomplete": r.verify_incomplete,
+                "verify_invalid": r.verify_invalid,
+                "verify_flaky": r.verify_flaky,
+                "review_request_changes": r.review_request_changes,
+                "rework_renders": r.rework_renders,
+                "calls": r.calls,
+                "known_usd": r.known_usd,
+                "usd_missing": r.usd_missing,
+                "effort_drift_calls": r.effort_drift_calls,
+                "skill_reads": r.skill_reads,
+                "duplicate_skill_reads": r.duplicate_skill_reads,
+                "budget_over_renders": r.budget_over_renders,
+            })
+        })
+        .collect();
+    let rec_rows: Vec<Value> = recs
+        .iter()
+        .map(|r| {
+            json!({
+                "code": r.code,
+                "severity": r.severity,
+                "category": r.category,
+                "evidence": r.evidence,
+                "action": r.action,
+            })
+        })
+        .collect();
+    json!({
+        "format": "af-retro/1",
+        "read_only": true,
+        "run": opts.run,
+        "runs_analyzed": metrics.runs.len(),
+        "outcomes": {
+            "done": metrics.done,
+            "aborted": metrics.aborted,
+            "active": metrics.active,
+            "blocked_events": metrics.blocked_events,
+            "task_failures": metrics.task_failures,
+            "provider_errors": metrics.provider_errors,
+        },
+        "verify": {
+            "total": metrics.verify_total,
+            "green": metrics.verify_green,
+            "failed": metrics.verify_failed,
+            "error": metrics.verify_error,
+            "unavailable": metrics.verify_unavailable,
+            "incomplete": metrics.verify_incomplete,
+            "invalid": metrics.verify_invalid,
+            "flaky": metrics.verify_flaky,
+            "contract_broken": metrics.contract_broken,
+            "test_first": metrics.test_first,
+            "failing_gates": Value::Object(failing_gates_map),
+        },
+        "cost": {
+            "calls": metrics.calls,
+            "usd": usd,
+            "known_usd": metrics.known_usd,
+            "usd_missing": metrics.usd_missing,
+            "effort_drift_calls": metrics.effort_drift_calls,
+            "effort_unknown_calls": metrics.effort_unknown_calls,
+            "model_drift_calls": metrics.model_drift_calls,
+        },
+        "review": {
+            "total": metrics.review_total,
+            "approve": metrics.review_approve,
+            "request_changes": metrics.review_request_changes,
+            "unavailable": metrics.review_unavailable,
+            "rework_renders": metrics.rework_renders,
+            "ungrounded_findings": metrics.ungrounded_findings,
+            "partial_or_failed_coverage": metrics.partial_or_failed_coverage,
+            "limit_reached": metrics.review_limit_reached,
+            "max_request_changes_per_run": metrics.max_request_changes_per_run,
+        },
+        "skills": {
+            "renders": metrics.renders,
+            "budget_over_renders": metrics.budget_over_renders,
+            "truncated_renders": metrics.truncated_renders,
+            "total_render_bytes": metrics.total_render_bytes,
+            "total_skill_bytes": metrics.total_skill_bytes,
+            "skipped_skill_events": metrics.skipped_skill_events,
+            "skill_reads": metrics.skill_reads,
+            "full_reads": metrics.full_reads,
+            "partial_reads": metrics.partial_reads,
+            "duplicate_reads": metrics.duplicate_reads,
+            "top_read_files": top_reads,
+        },
+        "runs": run_rows,
+        "recommendations": rec_rows,
+    })
+}
+
+fn to_text(metrics: &RetroMetrics, recs: &[Recommendation]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "af retro (runs: {}, done: {}, aborted: {}, active: {})",
+        metrics.runs.len(),
+        metrics.done,
+        metrics.aborted,
+        metrics.active
+    );
+    let gates = ranked_counts(&metrics.failing_gates, 3)
+        .into_iter()
+        .map(|(g, c)| format!("{g} ({c})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(
+        out,
+        "verify: {} total ({} green, {} failed, {} error, {} unavailable, {} incomplete, {} invalid, {} flaky, {} contract broken){}",
+        metrics.verify_total,
+        metrics.verify_green,
+        metrics.verify_failed,
+        metrics.verify_error,
+        metrics.verify_unavailable,
+        metrics.verify_incomplete,
+        metrics.verify_invalid,
+        metrics.verify_flaky,
+        metrics.contract_broken,
+        if gates.is_empty() {
+            String::new()
+        } else {
+            format!(" | top failing gates: {gates}")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "cost: {} calls | known_usd: ${:.4} | usd_missing: {} | effort_drift: {} | model_drift: {}",
+        metrics.calls,
+        metrics.known_usd,
+        metrics.usd_missing,
+        metrics.effort_drift_calls,
+        metrics.model_drift_calls
+    );
+    let _ = writeln!(
+        out,
+        "review: {} total ({} approve, {} request-changes, {} unavailable) | rework_renders: {} | ungrounded: {}",
+        metrics.review_total,
+        metrics.review_approve,
+        metrics.review_request_changes,
+        metrics.review_unavailable,
+        metrics.rework_renders,
+        metrics.ungrounded_findings
+    );
+    let _ = writeln!(
+        out,
+        "skills: {} renders ({} over-budget, {} truncated) | {} reads ({} full, {} partial, {} duplicate)",
+        metrics.renders,
+        metrics.budget_over_renders,
+        metrics.truncated_renders,
+        metrics.skill_reads,
+        metrics.full_reads,
+        metrics.partial_reads,
+        metrics.duplicate_reads
+    );
+    if recs.is_empty() {
+        out.push_str("recommendations: none\n");
+    } else {
+        let _ = writeln!(out, "recommendations ({}):", recs.len());
+        for rec in recs {
+            let _ = writeln!(
+                out,
+                "- [{}] {}: {} -> {}",
+                rec.severity, rec.code, rec.evidence, rec.action
+            );
+        }
+    }
+    out
+}
+
+pub(crate) fn run(opts: &Opts) -> Outcome {
+    let cwd = crate::cwd()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let runtime = common.join("agent-flow");
+    if let Some(replaced) = af_install::active::replaced_runtime(&runtime) {
+        return Err((format!("runtime replaced: {}", replaced.path.display()), 2));
+    }
+    let index = if opts.run.is_none() {
+        Some(RunIndex::open(&common).map_err(|e| (format!("cannot open run index: {e}"), 2))?)
+    } else {
+        None
+    };
+    let mut ids = match (&opts.run, &index) {
+        (Some(run), _) => vec![run.clone()],
+        (None, Some(index)) => index
+            .ids()
+            .map_err(|e| (format!("cannot enumerate runs: {e}"), 2))?,
+        _ => Vec::new(),
+    };
+    af_core::sort::ord(&mut ids);
+    let mut metrics = RetroMetrics::default();
+    for run_id in &ids {
+        let records = snapshot(&common, run_id, "af retro")?;
+        analyze_run(&mut metrics, run_id, &records)?;
+    }
+    if let Some(index) = index {
+        index
+            .validate()
+            .map_err(|e| (format!("run index changed: {e}; retry `af retro`"), 2))?;
+    }
+    let recs = recommendations(&metrics);
+    if opts.json {
+        Ok((line(&to_json(opts, &metrics, &recs)), 0))
+    } else {
+        Ok((to_text(&metrics, &recs), 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_core::ledger::{read, seal_genesis, seal_next};
+
+    const RUN1: &str = "0192f3a4-5b6c-7000-8000-000000000001";
+    const RUN2: &str = "0192f3a4-5b6c-7000-8000-000000000002";
+    const RUN3: &str = "0192f3a4-5b6c-7000-8000-000000000003";
+    const DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn rec(run: &str, kind: &str, payload: Value) -> Map<String, Value> {
+        json!({
+            "ts": "2026-11-24T00:00:00Z",
+            "type": kind,
+            "run": run,
+            "schema": 1,
+            "actor": {"kind": "controller"},
+            "payload": payload
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn seal_all(run: &str, rows: Vec<(&str, Value)>) -> Vec<Record> {
+        let mut bytes = Vec::new();
+        for (idx, (kind, payload)) in rows.into_iter().enumerate() {
+            let line = if idx == 0 {
+                seal_genesis(run, rec(run, kind, payload)).unwrap()
+            } else {
+                seal_next(&bytes, run, rec(run, kind, payload)).unwrap()
+            };
+            bytes.extend_from_slice(&line);
+        }
+        let parsed = read(&bytes, run);
+        assert!(parsed.error.is_none(), "{:?}", parsed.error);
+        parsed.ledger.records
+    }
+
+    fn run_created() -> Value {
+        json!({
+            "kit_version": crate::VERSION,
+            "render_format": "1",
+            "pricing_digest": DIGEST,
+            "prompt_protocol_digest": DIGEST,
+            "providers": [],
+            "host_compat": {"host": "claude", "registered": true, "roles": ["worker"]},
+            "enforcement": "none",
+            "integration_base_oid": SHA,
+            "cost": {"coverage": "none"}
+        })
+    }
+
+    #[test]
+    fn parse_validates_flags_and_rejects_invalid_invocations() {
+        assert_eq!(
+            parse(&[]),
+            Some(Opts {
+                run: None,
+                json: false
+            })
+        );
+        assert_eq!(
+            parse(&["--json"]),
+            Some(Opts {
+                run: None,
+                json: true
+            })
+        );
+        assert_eq!(
+            parse(&["--run", RUN1]),
+            Some(Opts {
+                run: Some(RUN1.to_owned()),
+                json: false
+            })
+        );
+        assert_eq!(
+            parse(&["--json", "--run", RUN1]),
+            Some(Opts {
+                run: Some(RUN1.to_owned()),
+                json: true
+            })
+        );
+        for bad in [
+            &["--run"][..],
+            &["--run", "not-a-uuid"],
+            &["--run", RUN1, "--run", RUN2],
+            &["--json", "--json"],
+            &["--unknown"],
+            &["extra"],
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn analyzes_failures_drift_rework_skill_overhead_and_clean_runs() {
+        let troubled = seal_all(
+            RUN1,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "node.entered",
+                    json!({
+                        "invocation": "i3", "path": "implement/work", "kind": "agent_step",
+                        "scope": "run", "cause": "start", "inputs": {}
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": true, "rerun_seq": null,
+                        "observed": [{"gate": "unit", "outcome": "fail", "flaky": true}]
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "observed": [{"gate": "unit", "outcome": "fail", "flaky": false}]
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "c1", "kind": "worker", "model_requested": "claude-opus-5-5",
+                        "model_observed": "claude-sonnet-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "low",
+                        "model_origin": "explicit", "usd": 0.42, "status": "observed"
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "c2", "kind": "reviewer", "model_requested": "codex-5-3",
+                        "model_observed": "codex-5-3", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "medium", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": null,
+                        "model_origin": "explicit", "usd": null, "status": "unobserved"
+                    }),
+                ),
+                (
+                    "evidence.review",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "verdict": "request-changes",
+                        "reviewer": "codex", "angle": "generalist",
+                        "provenance": {
+                            "provider_path": "/bin/codex", "provider_version": "1",
+                            "provider_digest": DIGEST, "template_digest": DIGEST,
+                            "render_format": "1"
+                        },
+                        "coverage": {
+                            "total": 4, "reviewed": 2, "skipped": 1, "unmentioned": 1,
+                            "excluded": 0, "terminal_state": "partial",
+                            "require_full_coverage": true
+                        },
+                        "grounding": {
+                            "findings_total": 3, "findings_grounded": 1,
+                            "findings_relocated": 0, "findings_ungrounded": 2,
+                            "contradiction_overridden": false
+                        }
+                    }),
+                ),
+                (
+                    "evidence.review",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "verdict": "request-changes",
+                        "reviewer": "codex", "angle": "generalist",
+                        "provenance": {
+                            "provider_path": "/bin/codex", "provider_version": "1",
+                            "provider_digest": DIGEST, "template_digest": DIGEST,
+                            "render_format": "1"
+                        }
+                    }),
+                ),
+                (
+                    "render.emitted",
+                    json!({
+                        "invocation": "i3", "attempt": 2, "role": "worker",
+                        "render_digest": DIGEST, "prefix_digest": DIGEST, "suffix_digest": DIGEST,
+                        "prefix_bytes": 1200, "suffix_bytes": 300, "est_tokens": 400,
+                        "placement": "user_message", "delivery": "offered",
+                        "channel": "continue_context",
+                        "render_ref": {"path": "runs/x/render/i3.md", "sha256": DIGEST},
+                        "prompt_ref": {"ref": "prompts/work.md", "sha256": DIGEST},
+                        "skills": [{"name": "security-audit", "sha256": DIGEST, "bytes": 900, "cause": "attach"}],
+                        "budget": {"per_node_max": 500, "used": 900, "over": true},
+                        "truncated": ["references/big.md"],
+                        "kit_version": crate::VERSION,
+                        "rework_reasons": {"reviews": [6], "verify": [2], "withheld_lines": 0, "truncated": false}
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i3", "attempt": 1, "skill": "security-audit",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "partial", "line": 1
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i3", "attempt": 1, "skill": "security-audit",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "partial", "line": 2
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i3", "attempt": 1, "skill": "security-audit",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "partial", "line": 3
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+
+        let mut metrics = RetroMetrics::default();
+        analyze_run(&mut metrics, RUN1, &troubled).unwrap();
+        let recs = recommendations(&metrics);
+        let codes: Vec<&str> = recs.iter().map(|r| r.code).collect();
+        for expected in [
+            "repeated_verify_failures",
+            "flaky_verify_gates",
+            "effort_drift_detected",
+            "missing_cost_observations",
+            "high_review_rework",
+            "review_quality_gaps",
+            "skill_budget_or_truncation",
+            "repeated_skill_read_overhead",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
+        }
+        let body = to_json(
+            &Opts {
+                run: Some(RUN1.to_owned()),
+                json: true,
+            },
+            &metrics,
+            &recs,
+        );
+        assert_eq!(body["format"], "af-retro/1");
+        assert_eq!(body["read_only"], true);
+        assert_eq!(body["outcomes"]["done"], 1);
+        assert_eq!(body["verify"]["failing_gates"]["unit"], 2);
+        assert_eq!(body["cost"]["usd"], Value::Null);
+        assert_eq!(body["cost"]["effort_drift_calls"], 1);
+        assert_eq!(body["cost"]["model_drift_calls"], 1);
+        assert_eq!(body["review"]["ungrounded_findings"], 2);
+        assert_eq!(body["skills"]["duplicate_reads"], 2);
+        let text = to_text(&metrics, &recs);
+        assert!(text.contains("repeated_verify_failures"), "{text}");
+        assert!(text.contains("effort_drift: 1"), "{text}");
+
+        let clean = seal_all(
+            RUN2,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "green", "reason": null,
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null
+                    }),
+                ),
+                (
+                    "cost.call",
+                    json!({
+                        "call_id": "ok1", "kind": "worker", "model_requested": "claude-opus-5-5",
+                        "model_observed": "claude-opus-5-5", "fallback": null,
+                        "kit_version": crate::VERSION, "effort": "high", "format": 2,
+                        "effort_origin": "explicit", "effort_observed": "high",
+                        "model_origin": "explicit", "usd": 0.15, "status": "observed"
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+        let mut clean_metrics = RetroMetrics::default();
+        analyze_run(&mut clean_metrics, RUN2, &clean).unwrap();
+        let clean_recs = recommendations(&clean_metrics);
+        assert!(
+            clean_recs.is_empty(),
+            "{:?}",
+            clean_recs.iter().map(|r| r.code).collect::<Vec<_>>()
+        );
+        assert!(to_text(&clean_metrics, &clean_recs).contains("recommendations: none"));
+    }
+
+    #[test]
+    fn non_fail_verify_outcomes_do_not_trigger_repeated_verify_failures() {
+        let records = seal_all(
+            RUN1,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "error", "reason": "timeout",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "observed": [{"gate": "unit", "outcome": "error", "flaky": false}]
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "unavailable", "reason": "missing tool",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null,
+                        "observed": [{"gate": "unit", "outcome": "unavailable", "flaky": false}]
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "incomplete", "reason": "interrupted",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null
+                    }),
+                ),
+                (
+                    "evidence.verify",
+                    json!({
+                        "sha": SHA, "tree_hash": SHA, "result": "invalid", "reason": "bad receipt",
+                        "stack_id": "rust", "flaky": false, "rerun_seq": null
+                    }),
+                ),
+            ],
+        );
+        let mut metrics = RetroMetrics::default();
+        analyze_run(&mut metrics, RUN1, &records).unwrap();
+        assert_eq!(metrics.active, 1);
+        assert_eq!(metrics.verify_total, 4);
+        assert_eq!(metrics.verify_failed, 0);
+        assert_eq!(metrics.verify_error, 1);
+        assert_eq!(metrics.verify_unavailable, 1);
+        assert_eq!(metrics.verify_incomplete, 1);
+        assert_eq!(metrics.verify_invalid, 1);
+        assert!(metrics.failing_gates.is_empty());
+        let recs = recommendations(&metrics);
+        assert!(
+            !recs.iter().any(|r| r.code == "repeated_verify_failures"),
+            "{:?}",
+            recs.iter().map(|r| r.code).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn chunked_and_cross_attempt_skill_reads_are_not_counted_as_duplicates() {
+        let r1 = seal_all(
+            RUN1,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "node.entered",
+                    json!({
+                        "invocation": "i1", "path": "implement/work", "kind": "agent_step",
+                        "scope": "run", "cause": "start", "inputs": {}
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 1, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "full", "line": 1
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 1, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 51, "limit": 50,
+                        "coverage": "partial", "line": 2
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 2, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "full", "line": 3
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 2, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "full", "line": 4
+                    }),
+                ),
+                (
+                    "render.emitted",
+                    json!({
+                        "invocation": "i1", "attempt": 2, "role": "worker",
+                        "render_digest": DIGEST, "prefix_digest": DIGEST, "suffix_digest": DIGEST,
+                        "prefix_bytes": 100, "suffix_bytes": 50, "est_tokens": 40,
+                        "placement": "user_message", "delivery": "offered",
+                        "channel": "continue_context",
+                        "render_ref": {"path": "runs/x/render/i1.md", "sha256": DIGEST},
+                        "prompt_ref": {"ref": "prompts/work.md", "sha256": DIGEST},
+                        "skills": [],
+                        "budget": {"per_node_max": 500, "used": 100, "over": false},
+                        "truncated": [],
+                        "kit_version": crate::VERSION,
+                        "rework_reasons": {"reviews": [1], "verify": [], "withheld_lines": 0, "truncated": false}
+                    }),
+                ),
+                (
+                    "run.aborted",
+                    json!({
+                        "authorized_by": {"kind": "human", "channel": "chat", "session_id": "s1", "turn_ref": null},
+                        "recorded_by": {"kind": "agent", "session_id": "s1", "host": "claude"}
+                    }),
+                ),
+            ],
+        );
+        let r2 = seal_all(
+            RUN2,
+            vec![
+                ("run.created", run_created()),
+                (
+                    "node.entered",
+                    json!({
+                        "invocation": "i1", "path": "implement/work", "kind": "agent_step",
+                        "scope": "run", "cause": "start", "inputs": {}
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 1, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "full", "line": 1
+                    }),
+                ),
+                (
+                    "skill.read",
+                    json!({
+                        "invocation": "i1", "attempt": 1, "skill": "sec\0a",
+                        "file": "SKILL.md", "sha256": DIGEST, "offset": 1, "limit": 50,
+                        "coverage": "full", "line": 2
+                    }),
+                ),
+                (
+                    "render.emitted",
+                    json!({
+                        "invocation": "i1", "attempt": 2, "role": "worker",
+                        "render_digest": DIGEST, "prefix_digest": DIGEST, "suffix_digest": DIGEST,
+                        "prefix_bytes": 100, "suffix_bytes": 50, "est_tokens": 40,
+                        "placement": "user_message", "delivery": "offered",
+                        "channel": "continue_context",
+                        "render_ref": {"path": "runs/x/render/i1.md", "sha256": DIGEST},
+                        "prompt_ref": {"ref": "prompts/work.md", "sha256": DIGEST},
+                        "skills": [],
+                        "budget": {"per_node_max": 500, "used": 100, "over": false},
+                        "truncated": [],
+                        "kit_version": crate::VERSION,
+                        "rework_reasons": {"reviews": [1], "verify": [], "withheld_lines": 0, "truncated": false}
+                    }),
+                ),
+                (
+                    "evidence.contract",
+                    json!({
+                        "task": "t1", "node_invocation": "i1", "closure_digest": DIGEST,
+                        "base": {"sha": SHA, "verify_seq": 1},
+                        "head": {"sha": SHA, "verify_seq": 2},
+                        "base_cases": 3, "cases_lost": 1, "broken": ["head_not_green"]
+                    }),
+                ),
+                (
+                    "provider.error",
+                    json!({
+                        "call_id": "c1", "kind": "reviewer", "category": "rate_limit",
+                        "observed_from": "result", "observed_at": "2026-11-24T00:00:00Z"
+                    }),
+                ),
+                ("run.done", json!({"sha": SHA})),
+            ],
+        );
+        let r3 = seal_all(RUN3, vec![("run.created", run_created())]);
+
+        let mut metrics = RetroMetrics::default();
+        analyze_run(&mut metrics, RUN1, &r1).unwrap();
+        analyze_run(&mut metrics, RUN2, &r2).unwrap();
+        analyze_run(&mut metrics, RUN3, &r3).unwrap();
+
+        assert_eq!(metrics.done, 1);
+        assert_eq!(metrics.aborted, 1);
+        assert_eq!(metrics.active, 1);
+        assert_eq!(metrics.duplicate_reads, 2);
+        assert_eq!(metrics.max_duplicate_reads_per_run, 1);
+        assert_eq!(metrics.rework_renders, 2);
+        assert_eq!(metrics.max_rework_renders_per_run, 1);
+
+        let recs = recommendations(&metrics);
+        let codes: Vec<&str> = recs.iter().map(|r| r.code).collect();
+        assert!(codes.contains(&"contract_regressions"), "{codes:?}");
+        assert!(codes.contains(&"provider_or_task_failures"), "{codes:?}");
+        assert!(!codes.contains(&"high_review_rework"), "{codes:?}");
+        assert!(
+            !codes.contains(&"repeated_skill_read_overhead"),
+            "{codes:?}"
+        );
+
+        let body = to_json(
+            &Opts {
+                run: None,
+                json: true,
+            },
+            &metrics,
+            &recs,
+        );
+        assert_eq!(body["skills"]["top_read_files"][0]["skill"], "sec\0a");
+        assert_eq!(body["skills"]["top_read_files"][0]["file"], "SKILL.md");
+    }
+}

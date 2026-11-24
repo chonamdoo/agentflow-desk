@@ -75,6 +75,7 @@ mod reconcile;
 mod recorder;
 mod registry;
 mod render_cmd;
+mod retro;
 mod review;
 mod review_excerpt;
 mod roles;
@@ -130,6 +131,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
                      | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
+                     | af retro [--run <uuidv7>] [--json] \
                      | af abort [--run <uuidv7>] \
                      | af pause [--run <uuidv7>] [--cause user|hold|request] \
                      | af resume [--run <uuidv7>] \
@@ -164,7 +166,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 50] = [
+const KNOWN: [&str; 51] = [
     "abort",
     "boundary",
     "cancel",
@@ -194,6 +196,7 @@ const KNOWN: [&str; 50] = [
     "render",
     "replay",
     "resume",
+    "retro",
     "review",
     "run",
     "run-tasks",
@@ -276,6 +279,7 @@ enum Command {
     ReplayExport(String),
     Export(export::ExportOpts),
     Cost(cost::Opts),
+    Retro(retro::Opts),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
@@ -405,6 +409,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["help", "sandbox", ..] => Some(Command::Help(sandbox_cmd::USAGE)),
         ["help", "install", ..] => Some(Command::Help(inst::USAGE)),
         ["help", "merge", ..] | ["merge", "--help" | "-h"] => Some(Command::Help(merge::USAGE)),
+        ["help", "retro", ..] | ["retro", "--help" | "-h"] => Some(Command::Help(retro::USAGE)),
         ["help", "incident", ..] => Some(Command::Help(incident::USAGE)),
         ["help", "uninstall", ..] => Some(Command::Help(af_install::uninstall::USAGE)),
         ["help", "pause", ..] => Some(Command::Help(lifecycle::PAUSE_USAGE)),
@@ -423,6 +428,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
         ["cost", rest @ ..] => cost::parse(rest).map(Command::Cost),
+        ["retro", rest @ ..] => retro::parse(rest).map(Command::Retro),
         ["run-tasks", rest @ ..] => managed::parse_run(rest).map(Command::Managed),
         ["cancel", rest @ ..] => managed::parse_cancel(rest).map(Command::Managed),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
@@ -569,6 +575,7 @@ fn is_help_request(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("help" | "--help" | "-h") => true,
         Some("merge") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
+        Some("retro") => matches!(args, [_, flag] if matches!(flag.as_str(), "--help" | "-h")),
         Some("skill") => skill_cmd::is_help_args(&args[1..]),
         Some("install") => install_help(&args[1..]),
         Some("run") if args.get(1).is_some_and(|arg| arg == "install") => install_help(&args[2..]),
@@ -1329,6 +1336,7 @@ fn run(
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
+        Command::Retro(opts) => retro::run(opts),
         Command::Managed(opts) => managed::run(opts),
         Command::Start(args) => {
             start::run(args, last_arg).map(|(t, c)| (with_receipt("start", t, c), c))
