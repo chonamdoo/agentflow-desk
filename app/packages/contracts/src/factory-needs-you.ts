@@ -71,14 +71,14 @@ const LIVE: ReadonlySet<FactoryItemStage> = new Set([
 const WORK_REF_RE = /(?:^|[^\w])(pr\s*)?#(\d+)\b/i;
 const SUPERSEDED_PATTERNS: readonly RegExp[] = [
   /\bsuperseded\b/i,
-  /\bduplicate\b/i,
+  /\b(?:duplicate\s+(?:of\s+(?:(?:pr|pull\s+request|issue|item|work|ticket)\s+)?#\d+|(?:pr|pull\s+request|issue|item|work|ticket)\b)|(?:marked|closed|stopped|dismissed|cancell?ed)\s+as\s+(?:a\s+)?duplicate\b)/i,
   /\breplaced\s+by\s+(?:pr\s*)?#\d+\b/i,
   /\balready\s+(?:covered|resolved|fixed)\s+by\s+(?:pr\s*)?#\d+\b/i,
-  /\b(?:intentionally\s+stopped|stopped\s+intentionally|stopped\s+by\s+(?:operator|user|human)|cancell?ed\s+as\s+duplicate)\b/i,
+  /\b(?:intentionally\s+stopped|stopped\s+intentionally|stopped\s+by\s+(?:operator|user|human))\b/i,
 ];
 const DEPENDENCY_WAIT_PATTERNS: readonly RegExp[] = [
   /\b(?:waiting\s+(?:on|for)|awaiting|blocked\s+by|depends\s+on)\s+(?:a\s+|the\s+)?(?:prerequisite\w*|dependenc\w*|upstream|base\s+pr|parent\s+pr|earlier\s+pr|(?:pr\s*)?#\d+)/i,
-  /\b(?:prerequisite|dependency)\s+(?:check|checks|pr|issue|merge|not\s+met|pending|waiting)\b/i,
+  /\b(?:(?:unmet|pending)\s+(?:prerequisite|dependency)\b|(?:prerequisite|dependency)(?:\s+(?:check|checks|pr|pull\s+request|issue|merge)(?:\s+#\d+)?)?\s+(?:(?:is|are)\s+)?(?:not\s+(?:yet\s+)?(?:met|merged|ready|satisfied|landed)|unmet|pending|waiting|still\s+open)\b)/i,
 ];
 
 export function extractWorkReference(text: string | null | undefined): string | null {
@@ -92,7 +92,9 @@ export function classifySupersededStop(
   item: Pick<FactoryNeedItem, "stage" | "reason" | "note">,
   ctx?: Pick<FactoryNeedContext, "superseded" | "prSuperseded" | "prNote">,
 ): FactorySupersededStop | null {
-  if (item.stage === "merged" || item.stage === "watching") return null;
+  if (item.stage === "merged" || item.stage === "watching" || item.stage === "escalated") {
+    return null;
+  }
   const texts = [ctx?.prNote, item.reason, item.note].filter(
     (t): t is string => typeof t === "string" && t.trim().length > 0,
   );

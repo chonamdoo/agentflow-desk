@@ -359,4 +359,85 @@ describe("Factory View Needs you vs non-actionable waits & superseded stops (#65
     expect(supersededStrip.textContent).toContain("#55");
     expect(supersededStrip.textContent).toContain("Superseded by #42");
   });
+
+  it("keeps escalated items and technical duplicate/dependency failures in Needs you", () => {
+    const escalatedPrRef = {
+      number: 601,
+      url: "https://github.com/acme/shop/pull/601",
+      state: "open" as const,
+    };
+    const dupFailPrRef = {
+      number: 602,
+      url: "https://github.com/acme/shop/pull/602",
+      state: "open" as const,
+    };
+    const depCheckFailPrRef = {
+      number: 603,
+      url: "https://github.com/acme/shop/pull/603",
+      state: "open" as const,
+    };
+
+    const f = emptyStatus({
+      inProgress: [
+        item("escalated-superseded-pr", 61, {
+          stage: "escalated",
+          step: "review",
+          pr: escalatedPrRef,
+          ownedPr: null,
+          reason: "Escalated after superseded PR #601",
+        }),
+      ],
+      recent: [
+        item("duplicate-key-fail", 62, {
+          stage: "failed",
+          step: "stopped",
+          failureKind: "checks",
+          pr: dupFailPrRef,
+          ownedPr: dupFailPrRef,
+          reason: "Migration failed: duplicate key value violates unique constraint",
+          finishedAt: minutesAgo(12),
+        }),
+        item("dep-check-fail", 63, {
+          stage: "failed",
+          step: "stopped",
+          failureKind: "checks",
+          pr: depCheckFailPrRef,
+          ownedPr: depCheckFailPrRef,
+          reason: "Dependency check failed: vulnerability found in lockfile",
+          finishedAt: minutesAgo(8),
+        }),
+      ],
+      pullRequests: [
+        prEntry("escalated-superseded-pr", 601, {
+          pr: escalatedPrRef,
+          state: "superseded",
+          note: "Superseded by PR #699",
+        }),
+        prEntry("duplicate-key-fail", 602, {
+          pr: dupFailPrRef,
+          state: "waiting_for_you",
+        }),
+        prEntry("dep-check-fail", 603, {
+          pr: depCheckFailPrRef,
+          state: "waiting_for_you",
+        }),
+      ],
+    });
+
+    const p = viewPipeline(f, new Map(), NOW);
+    expect(p.needsYou.map((c) => c.item.id)).toEqual([
+      "escalated-superseded-pr",
+      "duplicate-key-fail",
+      "dep-check-fail",
+    ]);
+    expect(p.needsPerson).toBe(3);
+    expect(p.superseded).toHaveLength(0);
+    expect(p.stages.reviewing).toHaveLength(0);
+    expect(p.failed).toBe(2);
+    expect(p.needsYou.map((c) => [c.item.id, c.state, c.waitBadge])).toEqual([
+      ["escalated-superseded-pr", "person", null],
+      ["duplicate-key-fail", "failed", null],
+      ["dep-check-fail", "failed", null],
+    ]);
+  });
 });
