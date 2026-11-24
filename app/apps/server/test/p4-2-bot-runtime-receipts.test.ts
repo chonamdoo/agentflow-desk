@@ -2278,7 +2278,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
   });
 
   it("enforces M-03 atomic CAS approvals, M-06 forced side_effect & RUNNING-only startStep, F-14 DDL/Zod/private eventLog, and F-04 shared-connection SAVEPOINT transactions", () => {
-    const { db, vault, approvals, runtime, now, advanceClock } = createRuntimeHarness();
+    const { db, vault, approvals, runtime, emitted, now, advanceClock } = createRuntimeHarness();
 
     expect(
       () =>
@@ -2646,6 +2646,15 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
         .run(),
     ).toThrow(/CHECK constraint failed/);
 
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_run_steps (step_id, run_id, seq, kind, action_class, side_effect, state)
+           VALUES ('sql-fin-se0', 'run-m06', 100, 'tool', 'financial', 0, 'planned')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
     const sideEffectClasses = [
       "write_scoped",
       "write_external",
@@ -2708,6 +2717,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     expect(m06Recovery.markedUncertainStepIds).toContain("step-af-default");
     expect(m06Recovery.requeuedStepIds).toContain("step-readonly");
 
+    let emittedDuringOuterTx = -1;
     const outerCreated = runInSavepointTx(db, () => {
       const r = runtime.createRun({
         runId: "run-sp-ok",
@@ -2716,10 +2726,18 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
         chainId: "chain-sp",
         rootPrincipal: "owner",
       });
-      return runtime.transitionRun(r.runId, "RUNNING");
+      const running = runtime.transitionRun(r.runId, "RUNNING", {
+        approvalId: "forged-non-needs-you-id",
+      });
+      emittedDuringOuterTx = emitted.filter((e) => e.topic === "bot.run.run-sp-ok").length;
+      return running;
     });
+    expect(emittedDuringOuterTx).toBe(0);
     expect(outerCreated.state).toBe("RUNNING");
     expect(runtime.getRun("run-sp-ok")?.state).toBe("RUNNING");
+    expect(emitted.filter((e) => e.topic === "bot.run.run-sp-ok")).toHaveLength(2);
+    const spEvents = runtime.listRunEvents("run-sp-ok");
+    expect(spEvents[1]?.payloadJson).not.toContain("forged-non-needs-you-id");
 
     expect(() =>
       runInSavepointTx(db, () => {
@@ -2734,6 +2752,31 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       }),
     ).toThrow(/outer tx aborted/);
     expect(runtime.getRun("run-sp-rollback")).toBeNull();
+    expect(emitted.filter((e) => e.topic === "bot.run.run-sp-rollback")).toHaveLength(0);
+
+    db.exec("BEGIN IMMEDIATE;");
+    runtime.createRun({
+      runId: "run-raw-tx-rollback",
+      botId: "bot-sp",
+      domain: "research",
+      chainId: "chain-raw-rb",
+      rootPrincipal: "owner",
+    });
+    expect(emitted.filter((e) => e.topic === "bot.run.run-raw-tx-rollback")).toHaveLength(0);
+    expect(() => runtime.flushDeferredEvents()).toThrow(/still active/);
+    db.exec("ROLLBACK;");
+    expect(runtime.getRun("run-raw-tx-rollback")).toBeNull();
+    expect(runtime.discardDeferredEvents()).toBe(1);
+    expect(emitted.filter((e) => e.topic === "bot.run.run-raw-tx-rollback")).toHaveLength(0);
+
+    const fkRuntime = new BotRunRuntime(db, {
+      vault,
+      approvalConsumer: approvals,
+      skipSchemaInit: true,
+    });
+    expect(fkRuntime.getRun("run-sp-ok")?.state).toBe("RUNNING");
+    const fkCheck = db.prepare("PRAGMA foreign_keys").get() as { readonly foreign_keys: number };
+    expect(fkCheck.foreign_keys).toBe(1);
 
     db.close();
   });

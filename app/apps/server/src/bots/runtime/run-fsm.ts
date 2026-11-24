@@ -177,14 +177,24 @@ export function computeUncertainStepReconcilePayloadSha256(input: {
 }
 
 let nextSavepointSeq = 0;
+const activeTxPostCommitHooks = new WeakMap<DatabaseSync, Array<() => void>>();
+
+export function registerPostCommitHook(db: DatabaseSync, hook: () => void): boolean {
+  const hooks = activeTxPostCommitHooks.get(db);
+  if (!hooks) return false;
+  hooks.push(hook);
+  return true;
+}
 
 export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
   if (!db.isTransaction) {
+    const postCommitHooks: Array<() => void> = [];
+    activeTxPostCommitHooks.set(db, postCommitHooks);
     db.exec("BEGIN IMMEDIATE;");
+    let result: T;
     try {
-      const result = fn();
+      result = fn();
       db.exec("COMMIT;");
-      return result;
     } catch (err) {
       if (db.isTransaction) {
         try {
@@ -192,14 +202,30 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
         } catch {}
       }
       throw err;
+    } finally {
+      activeTxPostCommitHooks.delete(db);
     }
+    for (const hook of postCommitHooks) {
+      try {
+        hook();
+      } catch {}
+    }
+    return result;
   }
   nextSavepointSeq += 1;
   const sp = `af_bot_sp_${nextSavepointSeq}`;
+  const parentHooks = activeTxPostCommitHooks.get(db);
+  const localHooks: Array<() => void> = [];
+  if (parentHooks) {
+    activeTxPostCommitHooks.set(db, localHooks);
+  }
   db.exec(`SAVEPOINT ${sp};`);
   try {
     const result = fn();
     db.exec(`RELEASE SAVEPOINT ${sp};`);
+    if (parentHooks) {
+      parentHooks.push(...localHooks);
+    }
     return result;
   } catch (err) {
     try {
@@ -207,6 +233,10 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
       db.exec(`RELEASE SAVEPOINT ${sp};`);
     } catch {}
     throw err;
+  } finally {
+    if (parentHooks) {
+      activeTxPostCommitHooks.set(db, parentHooks);
+    }
   }
 }
 
@@ -667,7 +697,26 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
       memory_pack_sha256 TEXT,
       started_at INTEGER,
       ended_at INTEGER,
-      CHECK (kind != 'af_delegate' OR side_effect = 1),
+      CHECK (
+        side_effect = 1 OR (
+          kind != 'af_delegate'
+          AND (
+            action_class IS NULL
+            OR (
+              lower(trim(action_class)) NOT LIKE 'write_%'
+              AND lower(trim(action_class)) NOT IN (
+                'send','financial','destructive','credential_fill','af_delegate','bot_contact'
+              )
+              AND lower(trim(action_class)) NOT LIKE 'send:%'
+              AND lower(trim(action_class)) NOT LIKE 'financial:%'
+              AND lower(trim(action_class)) NOT LIKE 'destructive:%'
+              AND lower(trim(action_class)) NOT LIKE 'credential_fill:%'
+              AND lower(trim(action_class)) NOT LIKE 'af_delegate:%'
+              AND lower(trim(action_class)) NOT LIKE 'bot_contact:%'
+            )
+          )
+        )
+      ),
       UNIQUE (run_id, seq)
     );
 
@@ -860,6 +909,7 @@ export class BotRunRuntime {
   private readonly now: () => number;
   private readonly onEvent?: (topic: string, event: BotRunEventRecord) => void;
   private inTransactionDepth = 0;
+  readonly #deferredExternalEvents: Array<{ topic: string; record: BotRunEventRecord }> = [];
 
   constructor(db: DatabaseSync, opts: BotRunRuntimeOptions) {
     const cap = opts.maxConsecutiveFailures ?? DEFAULT_RUNTIME_MAX_CONSECUTIVE_FAILURES;
@@ -876,6 +926,7 @@ export class BotRunRuntime {
     this.validators = opts.validators ?? createDefaultValidatorRegistry();
     this.maxConsecutiveFailures = cap;
     this.onEvent = opts.onEvent;
+    this.db.exec("PRAGMA foreign_keys = ON;");
     if (!opts.skipSchemaInit) {
       ensureBotRuntimeSchema(this.db);
     }
@@ -885,6 +936,25 @@ export class BotRunRuntime {
     });
   }
 
+  flushDeferredEvents(): number {
+    if (this.db.isTransaction) {
+      throw new Error("Cannot flush deferred events while SQLite transaction is still active");
+    }
+    const items = this.#deferredExternalEvents.splice(0, this.#deferredExternalEvents.length);
+    if (this.onEvent) {
+      for (const item of items) {
+        try {
+          this.onEvent(item.topic, item.record);
+        } catch {}
+      }
+    }
+    return items.length;
+  }
+
+  discardDeferredEvents(): number {
+    return this.#deferredExternalEvents.splice(0, this.#deferredExternalEvents.length).length;
+  }
+
   private runInTransaction<T>(fn: () => T): T {
     const localEvents: Array<{ topic: string; record: BotRunEventRecord }> = [];
     const prevQueue = this.pendingEventQueue;
@@ -892,24 +962,31 @@ export class BotRunRuntime {
     this.pendingEventQueue = localEvents;
     this.inTransactionDepth += 1;
     let result: T;
+    let registeredPostCommit = false;
     try {
-      result = runInSavepointTx(this.db, fn);
+      result = runInSavepointTx(this.db, () => {
+        const inner = fn();
+        if (isOutermost && localEvents.length > 0 && this.onEvent) {
+          const snapshot = localEvents.slice();
+          const onEvent = this.onEvent;
+          registeredPostCommit = registerPostCommitHook(this.db, () => {
+            for (const item of snapshot) {
+              try {
+                onEvent(item.topic, item.record);
+              } catch {}
+            }
+          });
+        }
+        return inner;
+      });
     } finally {
       this.inTransactionDepth -= 1;
       this.pendingEventQueue = prevQueue;
     }
-    if (!isOutermost) {
-      if (prevQueue) {
-        prevQueue.push(...localEvents);
-      }
-      return result;
-    }
-    if (this.onEvent) {
-      for (const item of localEvents) {
-        try {
-          this.onEvent(item.topic, item.record);
-        } catch {}
-      }
+    if (!isOutermost && prevQueue) {
+      prevQueue.push(...localEvents);
+    } else if (isOutermost && localEvents.length > 0 && this.onEvent && !registeredPostCommit) {
+      this.#deferredExternalEvents.push(...localEvents);
     }
     return result;
   }
@@ -1092,14 +1169,13 @@ export class BotRunRuntime {
         )
         .run(to, nextFailures, ts, finishedAt, runId);
 
-      const emittedApproval = cleanApprovalId ?? opts.approvalId?.trim();
       this.emit(
         runId,
         "run.state_changed",
         {
           from: current.state,
           to,
-          ...(emittedApproval ? { approvalId: emittedApproval } : {}),
+          ...(cleanApprovalId ? { approvalId: cleanApprovalId } : {}),
           ...(opts.reasonCode ? { reasonCode: opts.reasonCode } : {}),
           ...(opts.metadata ? { metadata: opts.metadata } : {}),
         },

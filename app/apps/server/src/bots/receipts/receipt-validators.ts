@@ -1928,6 +1928,7 @@ export const TrustedAfVerificationSchema = z
     tamperGatePassed: z.boolean(),
     tamperVerdictSha256: z.string().regex(LOWER_HEX_64_RE),
     scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
+    visualEvidenceSha256: z.string().regex(LOWER_HEX_64_RE).optional(),
   })
   .strict();
 
@@ -1998,7 +1999,9 @@ const afRunValidator: DeliverableValidator = {
       ev.runDoneEventSha256 !== trusted.runDoneEventSha256 ||
       ev.tamperVerdictSha256 !== trusted.tamperVerdictSha256 ||
       ev.scopeExecOutputSha256 !== trusted.scopeExecOutputSha256 ||
-      (ev.evidence && ev.evidence.scopeExecOutputSha256 !== ev.scopeExecOutputSha256)
+      (ev.evidence && ev.evidence.scopeExecOutputSha256 !== ev.scopeExecOutputSha256) ||
+      (trusted.visualEvidenceSha256 !== undefined &&
+        ev.evidence?.visualEvidenceSha256 !== trusted.visualEvidenceSha256)
     ) {
       findings.push({
         code: "af_run_verification_mismatch",
