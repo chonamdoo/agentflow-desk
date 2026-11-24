@@ -27,7 +27,15 @@ import {
   runInP45Savepoint,
 } from "../../src/bots/content/media-slot-ledger";
 import {
+  BrandToneGuard,
+  computeBrandDictionarySha256,
+  computeContentSignoffDigest,
   computeXWeightedLength,
+  createBrandDictionary,
+  isValidKoreanRrn,
+  isValidLuhnCardNumber,
+  PLATFORM_VALIDATOR_RULES_VERSION,
+  validateByPlatformValidatorId,
   validatePlatformContent,
 } from "../../src/bots/content/platform-content-validators";
 import {
@@ -288,6 +296,54 @@ describe("P4.5-3A Cross-Run MediaSlotLedger & MediaRecovery (D-12)", () => {
         }).status,
       ).toBe("blocked_uncertain");
 
+      const malformedCommitRes = ledger.reserveEffect({
+        botId: "bot-malformed-commit",
+        runId: "run-malformed-1",
+        slotIndex: 0,
+        kind: "post",
+        accountId: "acct-x-10",
+        targetChannelOrRecipient: "@handle",
+        approvedIntentSha256: sha256Hex("malformed-commit-intent"),
+        artifactSha256: sha256Hex("malformed-commit-art"),
+        estimatedCostMicros: 150_000,
+        budgetCeilingMicros: 1_000_000,
+      });
+      expect(malformedCommitRes.status).toBe("reserved");
+      if (malformedCommitRes.status !== "reserved") throw new Error("Expected reserved");
+      const malformedReport = await recovery.reconcileInFlightEffects({
+        botId: "bot-malformed-commit",
+        readbackPort: {
+          async queryEffectStatus() {
+            return {
+              status: "committed",
+              remoteReceiptId: "r".repeat(257),
+              confirmedCostMicros: 5.5,
+            };
+          },
+        },
+      });
+      expect(malformedReport.heldUncertainIds).toEqual([malformedCommitRes.record.effectId]);
+      expect(malformedReport.needsYouCards).toHaveLength(1);
+      expect(malformedReport.errors).toHaveLength(1);
+      expect(ledger.getEffect(malformedCommitRes.record.effectId)?.state).toBe("uncertain");
+      expect(() => ledger.releaseReservation(malformedCommitRes.record.effectId)).toThrow(
+        /only pre-network reserved effects/,
+      );
+      expect(
+        ledger.reserveEffect({
+          botId: "bot-malformed-commit",
+          runId: "run-malformed-2",
+          slotIndex: 0,
+          kind: "post",
+          accountId: "acct-x-10",
+          targetChannelOrRecipient: "@handle",
+          approvedIntentSha256: sha256Hex("malformed-commit-intent"),
+          artifactSha256: sha256Hex("malformed-commit-art"),
+          estimatedCostMicros: 150_000,
+          budgetCeilingMicros: 1_000_000,
+        }).status,
+      ).toBe("blocked_uncertain");
+
       db.exec("BEGIN IMMEDIATE");
       try {
         const kept = ledger.reserveEffect({
@@ -371,6 +427,8 @@ describe("P4.5-3A 5-Platform Content Validators (D-12)", () => {
     const longUrl = ["https:", "", "example.com", "very", "long", "path", "a".repeat(80)].join("/");
     expect(computeXWeightedLength(`Check ${longUrl}`)).toBe(6 + 23);
     expect(computeXWeightedLength("Visit example.com.")).toBe(6 + 23 + 1);
+    expect(computeXWeightedLength("Listen at a.fm")).toBe(10 + 23);
+    expect(computeXWeightedLength("e\u0301")).toBe(computeXWeightedLength("\u00e9"));
     expect(computeXWeightedLength("bob@example.com")).toBe(15);
     expect(computeXWeightedLength("€")).toBe(2);
     expect(computeXWeightedLength("•")).toBe(2);
@@ -486,6 +544,157 @@ describe("P4.5-3A 5-Platform Content Validators (D-12)", () => {
     expect(ytKoreanBytesOver.issues.map((i) => i.code)).toContain(
       "youtube_short_duration_exceeded",
     );
+
+    const ytNoVideo = validatePlatformContent({
+      platform: "youtube",
+      title: "Missing Video",
+      description: "Desc",
+      isShort: false,
+      media: [],
+    });
+    expect(ytNoVideo.valid).toBe(false);
+    expect(ytNoVideo.issues.map((i) => i.code)).toContain("youtube_video_required");
+  });
+
+  it("enforces BrandToneGuard (NFKC/whitespace/dictSha256, deterministic RRN/Luhn/email/phone PII, SecretScanPort fail-closed), 5 closed PlatformValidatorId entrypoints, blog_article https/citations/lengthRuleAbsent, and signoff digest", async () => {
+    expect(isValidKoreanRrn("900101", "1234568")).toBe(true);
+    expect(isValidKoreanRrn("900101", "1234569")).toBe(false);
+    expect(isValidLuhnCardNumber("4532015112830366")).toBe(true);
+    expect(isValidLuhnCardNumber("4532015112830367")).toBe(false);
+
+    const allowedEmailHash = sha256Hex("press@company.com");
+    const dict = createBrandDictionary({
+      forbiddenTerms: ["CompetitorBrand", "guaranteed returns"],
+      piiAllowlistSha256: [allowedEmailHash],
+    });
+    expect(dict.dictSha256).toBe(
+      computeBrandDictionarySha256(["CompetitorBrand", "guaranteed returns"]),
+    );
+
+    const guard = new BrandToneGuard({
+      dictionaryPort: {
+        active: async () => dict,
+      },
+    });
+
+    const cleanRes = await guard.evaluate({
+      botId: "bot-studio",
+      text: "Product launch notes from press@company.com with verified metrics.",
+    });
+    expect(cleanRes.verdict).toBe("pass");
+    expect(cleanRes.dictSha256).toBe(dict.dictSha256);
+
+    const nfkcBypassAttempt = await guard.evaluate({
+      botId: "bot-studio",
+      text: "Try \uFF23 o m p e t i t o r  B r a n d today!",
+    });
+    expect(nfkcBypassAttempt.verdict).toBe("fail");
+    expect(nfkcBypassAttempt.findings.some((f) => f.code === "brand_tone_forbidden_term")).toBe(
+      true,
+    );
+
+    const piiRes = await guard.evaluate({
+      botId: "bot-studio",
+      text: "Contact leak@private.io or 010-1234-5678, RRN 900101-1234568, card 4532-0151-1283-0366",
+    });
+    expect(piiRes.verdict).toBe("fail");
+    expect(piiRes.findings.map((f) => f.code)).toContain("pii_email_detected");
+    expect(piiRes.findings.map((f) => f.code)).toContain("pii_phone_detected");
+    expect(piiRes.findings.map((f) => f.code)).toContain("pii_rrn_detected");
+    expect(piiRes.findings.map((f) => f.code)).toContain("pii_card_detected");
+
+    const tamperedDictRes = guard.evaluateSync({
+      text: "Safe copy",
+      dictionary: { ...dict, dictSha256: "f".repeat(64) },
+    });
+    expect(tamperedDictRes.verdict).toBe("fail");
+    expect(
+      tamperedDictRes.findings.some((f) => f.code === "brand_dictionary_sha256_mismatch"),
+    ).toBe(true);
+
+    const throwingScannerGuard = new BrandToneGuard({
+      secretScanner: {
+        scan() {
+          throw new Error("scanner crashed");
+        },
+      },
+    });
+    const scannerFail = throwingScannerGuard.evaluateSync({ text: "Normal text" });
+    expect(scannerFail.verdict).toBe("fail");
+    expect(scannerFail.findings.some((f) => f.code === "secret_scanner_error")).toBe(true);
+
+    const throwingDictGuard = new BrandToneGuard({
+      dictionaryPort: {
+        async active() {
+          throw new Error("sqlite busy");
+        },
+      },
+    });
+    const dictFail = await throwingDictGuard.evaluate({ botId: "bot-1", text: "Normal text" });
+    expect(dictFail.verdict).toBe("fail");
+    expect(dictFail.findings.some((f) => f.code === "brand_dictionary_unavailable")).toBe(true);
+
+    const xThreadRes = validateByPlatformValidatorId("x_thread", {
+      platform: "x_thread",
+      posts: [
+        { text: "1/ Launch thread", media: [] },
+        { text: "2/ ".concat("가".repeat(141)), media: [] },
+      ],
+    });
+    expect(xThreadRes.valid).toBe(false);
+    expect(xThreadRes.issues[0]?.field).toBe("posts[1].text");
+
+    const httpsDocsUrl = ["https:", "", "docs.example.com"].join("/");
+    const httpsSpecUrl = ["https:", "", "docs.example.com", "spec"].join("/");
+    const httpBadUrl = ["http:", "", "insecure.example.com"].join("/");
+    const blogOk = validateByPlatformValidatorId("blog_article", {
+      platform: "blog_article",
+      title: "Architecture Notes",
+      bodyMarkdown: `See [Docs](${httpsDocsUrl}) and reference [1].`,
+      citations: [{ label: "Spec", url: httpsSpecUrl }],
+      requireCitations: true,
+      media: [],
+    });
+    expect(blogOk.valid).toBe(true);
+    expect(blogOk.lengthRuleAbsent).toBe(true);
+
+    const blogInsecure = validateByPlatformValidatorId("blog_article", {
+      platform: "blog_article",
+      title: "Bad Blog",
+      bodyMarkdown: `Read [Bad](${httpBadUrl}) with ungrounded [2] and sk-proj-abcdef0123456789xyz`,
+      citations: [{ label: "Spec", url: httpsSpecUrl }],
+      requireCitations: true,
+      media: [],
+    });
+    expect(blogInsecure.valid).toBe(false);
+    expect(blogInsecure.issues.map((i) => i.code)).toContain("blog_article_non_https_link");
+    expect(blogInsecure.issues.map((i) => i.code)).toContain("blog_article_ungrounded_citation");
+    expect(blogInsecure.issues.map((i) => i.code)).toContain("secret_provider_key");
+
+    const artifactSha = sha256Hex("sealed-post-artifact");
+    const d1 = computeContentSignoffDigest({
+      artifactSha256: artifactSha,
+      reportSha256: cleanRes.reportSha256,
+      rulesVersion: PLATFORM_VALIDATOR_RULES_VERSION,
+      dictSha256: dict.dictSha256,
+    });
+    const d2 = computeContentSignoffDigest({
+      artifactSha256: artifactSha,
+      reportSha256: cleanRes.reportSha256,
+      rulesVersion: PLATFORM_VALIDATOR_RULES_VERSION,
+      dictSha256: null,
+    });
+    expect(d1).toBe(
+      sha256Hex(
+        JSON.stringify([
+          artifactSha,
+          cleanRes.reportSha256,
+          PLATFORM_VALIDATOR_RULES_VERSION,
+          dict.dictSha256,
+        ]),
+      ),
+    );
+    expect(d1).not.toBe(d2);
   });
 });
 
@@ -604,6 +813,11 @@ describe("P4.5-3A Deterministic Exporters, Synchronous Validators & Registry Com
         mutated: pdfBytes.toString("latin1").replace("/Length ", "/Filter /FlateDecode /Length "),
         expectedCode: "pdf_disallowed_structure_forbidden",
       },
+      {
+        label: "/GoToE embedded goto",
+        mutated: pdfBytes.toString("latin1").replace("/Count 2", "/Count 2 /GoToE 1"),
+        expectedCode: "pdf_active_script_forbidden",
+      },
     ];
     for (const attack of pdfAttacks) {
       const attackBuf = Buffer.from(attack.mutated, "latin1");
@@ -684,7 +898,8 @@ describe("P4.5-3A Deterministic Exporters, Synchronous Validators & Registry Com
       tzid: "Asia/Seoul",
     });
     expect(icsStr).toContain("BEGIN:VTIMEZONE");
-    expect(icsStr).toContain("DTSTAMP:");
+    expect(icsStr).toContain("TZOFFSETTO:+0900");
+    expect(icsStr).toContain("DTSTAMP:20261125T000000Z");
     for (const rawLine of icsStr.split("\r\n")) {
       expect(Buffer.byteLength(rawLine, "utf8")).toBeLessThanOrEqual(75);
     }
@@ -696,6 +911,47 @@ describe("P4.5-3A Deterministic Exporters, Synchronous Validators & Registry Com
         vaultRef: "vault:ics-1",
         bytes: icsBytes,
       }).pass,
+    ).toBe(true);
+
+    const nyDstIcs = buildLocalIcsCalendarDraft({
+      uid: "evt-ny-dst@agentflow",
+      summary: "July NY Sync",
+      dtStart: "20260715T140000",
+      dtEnd: "20260715T150000",
+      tzid: "America/New_York",
+    });
+    expect(nyDstIcs).toContain("BEGIN:DAYLIGHT");
+    expect(nyDstIcs).toContain("TZOFFSETTO:-0400");
+    expect(nyDstIcs).toContain("DTSTAMP:20260715T180000Z");
+    expect(
+      icsValidator.validate({
+        type: "calendar_ics",
+        artifactSha256: sha256Hex(nyDstIcs),
+        vaultRef: "vault:ics-ny-dst",
+        bytes: Buffer.from(nyDstIcs, "utf8"),
+      }).pass,
+    ).toBe(true);
+
+    expect(() =>
+      buildLocalIcsCalendarDraft({
+        uid: "evt-mars@agentflow",
+        summary: "Bogus TZ",
+        dtStart: "20261125T090000",
+        dtEnd: "20261125T093000",
+        tzid: "Mars/Olympus",
+      }),
+    ).toThrow(RangeError);
+
+    const marsIcs = Buffer.from(icsStr.replaceAll("Asia/Seoul", "Mars/Olympus"), "utf8");
+    expect(
+      icsValidator
+        .validate({
+          type: "calendar_ics",
+          artifactSha256: sha256Hex(marsIcs),
+          vaultRef: "vault:ics-mars",
+          bytes: marsIcs,
+        })
+        .findings.some((f) => f.code === "ics_invalid_tzid"),
     ).toBe(true);
 
     expect(() =>
@@ -847,9 +1103,11 @@ describe("P4.5-3A Deterministic Exporters, Synchronous Validators & Registry Com
     expect(composedCsvRes?.pass).toBe(false);
     expect(composedCsvRes?.findings.some((f) => f.code === "csv_formula_injection")).toBe(true);
 
+    const htmlBlob = Buffer.from("<html><body>not an image</body></html>", "utf8");
     const vaultBlobs = new Map<string, Buffer>([
       ["vault:good-png", png0],
       ["vault:corrupt-png", badPng],
+      ["vault:html-blob", htmlBlob],
     ]);
     const vault: P45ArtifactVault = {
       get(ref) {
@@ -858,6 +1116,56 @@ describe("P4.5-3A Deterministic Exporters, Synchronous Validators & Registry Com
         return { vaultRef: ref, bytes: b, sha256: sha256Hex(b) };
       },
     };
+    const emptyManifest = Buffer.from(JSON.stringify({ images: [] }), "utf8");
+    expect(
+      pngValidator
+        .validate({
+          type: "image_set",
+          artifactSha256: sha256Hex(emptyManifest),
+          vaultRef: "vault:imgset-empty",
+          bytes: emptyManifest,
+          vault,
+        })
+        .findings.some((f) => f.code === "png_manifest_empty_images"),
+    ).toBe(true);
+
+    const htmlManifest = Buffer.from(
+      JSON.stringify({
+        images: [
+          { width: 320, height: 400, vaultRef: "vault:html-blob", sha256: sha256Hex(htmlBlob) },
+        ],
+      }),
+      "utf8",
+    );
+    expect(
+      pngValidator
+        .validate({
+          type: "image_set",
+          artifactSha256: sha256Hex(htmlManifest),
+          vaultRef: "vault:imgset-html",
+          bytes: htmlManifest,
+          vault,
+        })
+        .findings.some((f) => f.code === "png_manifest_unsupported_image_format"),
+    ).toBe(true);
+
+    const wrongHashManifest = Buffer.from(
+      JSON.stringify({
+        images: [{ width: 320, height: 400, vaultRef: "vault:good-png", sha256: "0".repeat(64) }],
+      }),
+      "utf8",
+    );
+    expect(
+      pngValidator
+        .validate({
+          type: "image_set",
+          artifactSha256: sha256Hex(wrongHashManifest),
+          vaultRef: "vault:imgset-bad-hash",
+          bytes: wrongHashManifest,
+          vault,
+        })
+        .findings.some((f) => f.code === "png_manifest_hash_mismatch"),
+    ).toBe(true);
     const goodManifest = Buffer.from(
       JSON.stringify({
         images: [{ width: 320, height: 400, vaultRef: "vault:good-png", sha256: sha256Hex(png0) }],

@@ -69,9 +69,37 @@ export const ExternalEffectRecordSchema = z
 
 export type ExternalEffectRecord = z.infer<typeof ExternalEffectRecordSchema>;
 
-export const P45_CONTENT_PLATFORMS = ["x", "threads", "linkedin", "instagram", "youtube"] as const;
+export const P45_CONTENT_PLATFORMS = [
+  "x",
+  "threads",
+  "linkedin",
+  "instagram",
+  "youtube",
+  "blog_article",
+] as const;
 export type P45ContentPlatform = (typeof P45_CONTENT_PLATFORMS)[number];
 export const P45ContentPlatformSchema = z.enum(P45_CONTENT_PLATFORMS);
+
+export const P45_PLATFORM_VALIDATOR_IDS = [
+  "x_thread",
+  "linkedin",
+  "instagram_carousel",
+  "youtube_shorts",
+  "blog_article",
+] as const;
+export type PlatformValidatorId = (typeof P45_PLATFORM_VALIDATOR_IDS)[number];
+export const PlatformValidatorIdSchema = z.enum(P45_PLATFORM_VALIDATOR_IDS);
+
+export const PLATFORM_VALIDATOR_RULES_VERSION = "2026-11-25.v1";
+export const MAX_BRAND_DICTIONARY_ENTRIES = 2_000;
+
+export const THREADS_RULE_TABLE_DATA = Object.freeze({
+  platform: "threads" as const,
+  maxBodyChars: 500,
+  carouselMinItems: 2,
+  carouselMaxItems: 20,
+  maxTextAttachmentChars: 10_000,
+});
 
 export const PlatformMediaItemSchema = z
   .object({
@@ -129,12 +157,47 @@ export const YouTubeContentPayloadSchema = z
   })
   .strict();
 
+export const BlogArticleCitationSchema = z
+  .object({
+    label: z.string().trim().min(1).max(200),
+    url: z.string().trim().min(1).max(2048),
+  })
+  .strict();
+
+export const BlogArticleContentPayloadSchema = z
+  .object({
+    platform: z.literal("blog_article"),
+    title: z.string(),
+    bodyMarkdown: z.string(),
+    citations: z.array(BlogArticleCitationSchema).max(100).default([]),
+    requireCitations: z.boolean().default(false),
+    media: z.array(PlatformMediaItemSchema).max(32).default([]),
+  })
+  .strict();
+
+export const XThreadPostSchema = z
+  .object({
+    text: z.string(),
+    media: z.array(PlatformMediaItemSchema).max(32).default([]),
+  })
+  .strict();
+
+export const XThreadPayloadSchema = z
+  .object({
+    platform: z.literal("x_thread"),
+    posts: z.array(XThreadPostSchema).min(1).max(25),
+  })
+  .strict();
+
+export type XThreadPayload = z.infer<typeof XThreadPayloadSchema>;
+
 export const PlatformContentPayloadSchema = z.discriminatedUnion("platform", [
   XContentPayloadSchema,
   ThreadsContentPayloadSchema,
   LinkedInContentPayloadSchema,
   InstagramContentPayloadSchema,
   YouTubeContentPayloadSchema,
+  BlogArticleContentPayloadSchema,
 ]);
 
 export type PlatformContentPayload = z.infer<typeof PlatformContentPayloadSchema>;
@@ -152,10 +215,12 @@ export type PlatformValidationIssue = z.infer<typeof PlatformValidationIssueSche
 
 export const PlatformValidationReportSchema = z
   .object({
-    platform: P45ContentPlatformSchema,
+    platform: z.union([P45ContentPlatformSchema, PlatformValidatorIdSchema]),
+    rulesVersion: z.string().trim().min(1).max(64).default(PLATFORM_VALIDATOR_RULES_VERSION),
     valid: z.boolean(),
     issues: z.array(PlatformValidationIssueSchema),
     hook210Advisory: z.boolean().optional(),
+    lengthRuleAbsent: z.boolean().optional(),
     metrics: z
       .object({
         weightedLength: z.number().int().nonnegative().optional(),
@@ -164,6 +229,8 @@ export const PlatformValidationReportSchema = z
         titleLength: z.number().int().nonnegative().optional(),
         descriptionUtf8Bytes: z.number().int().nonnegative().optional(),
         hashtagCount: z.number().int().nonnegative().optional(),
+        citationCount: z.number().int().nonnegative().optional(),
+        postCount: z.number().int().nonnegative().optional(),
         mediaCount: z.number().int().nonnegative(),
       })
       .strict(),
@@ -171,6 +238,28 @@ export const PlatformValidationReportSchema = z
   .strict();
 
 export type PlatformValidationReport = z.infer<typeof PlatformValidationReportSchema>;
+
+export const BrandDictionarySchema = z
+  .object({
+    dictSha256: P45Sha256HexSchema,
+    forbiddenTerms: z.array(z.string().trim().min(1).max(200)).max(MAX_BRAND_DICTIONARY_ENTRIES),
+    piiAllowlistSha256: z.array(P45Sha256HexSchema).max(500).default([]),
+  })
+  .strict();
+
+export type BrandDictionary = z.infer<typeof BrandDictionarySchema>;
+
+export const BrandToneGuardReportSchema = z
+  .object({
+    verdict: z.enum(["pass", "fail"]),
+    rulesVersion: z.string().trim().min(1).max(64),
+    dictSha256: P45Sha256HexSchema.nullable(),
+    reportSha256: P45Sha256HexSchema,
+    findings: z.array(PlatformValidationIssueSchema),
+  })
+  .strict();
+
+export type BrandToneGuardReport = z.infer<typeof BrandToneGuardReportSchema>;
 
 export const RgbTupleSchema = z.tuple([
   z.number().int().min(0).max(255),

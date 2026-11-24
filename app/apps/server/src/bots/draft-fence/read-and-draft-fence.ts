@@ -376,15 +376,27 @@ export class ReadAndDraftFence {
         });
       }
 
-      const icsContent = buildLocalIcsCalendarDraft({
-        uid: req.uid,
-        summary: req.summary,
-        dtStart: req.dtStart,
-        dtEnd: req.dtEnd,
-        tzid: req.tzid,
-        dtStampUtc: req.dtStampUtc,
-        description: req.description,
-      });
+      let icsContent: string;
+      try {
+        icsContent = buildLocalIcsCalendarDraft({
+          uid: req.uid,
+          summary: req.summary,
+          dtStart: req.dtStart,
+          dtEnd: req.dtEnd,
+          tzid: req.tzid,
+          dtStampUtc: req.dtStampUtc,
+          description: req.description,
+        });
+      } catch (err) {
+        return DraftFenceDecisionSchema.parse({
+          decision: "deny",
+          actionClass: "draft_local",
+          code: "ics_invalid_calendar_parameters",
+          message: clampMessage(
+            err instanceof Error ? err.message : "Invalid ICS calendar parameters",
+          ),
+        });
+      }
       const icsBytes = Buffer.from(icsContent, "utf8");
       const bodySha256 = sha256Hex(icsBytes);
       const validation = this.icsValidator.validate({

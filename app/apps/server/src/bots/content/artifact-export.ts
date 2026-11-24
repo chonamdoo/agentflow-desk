@@ -14,7 +14,7 @@ import {
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
 const PDF_FORBIDDEN_NAME_RE =
-  /\/(?:JavaScript|JS|Launch|OpenAction|AA|SubmitForm|ImportData|RichMedia|EmbeddedFile|XFA|URI|GoToR)(?![A-Za-z0-9])/i;
+  /\/(?:JavaScript|JS|Launch|OpenAction|AA|SubmitForm|ImportData|RichMedia|EmbeddedFile|XFA|URI|GoToR|GoToE|Named|Rendition|Movie|Sound)(?![A-Za-z0-9])/i;
 const PDF_DISALLOWED_STRUCTURE_RE = /\/(?:ObjStm|XRef|Encrypt|Filter)(?![A-Za-z0-9])/i;
 const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const SAFE_ICS_TZID_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
@@ -533,6 +533,13 @@ export class PngImageValidator implements P45DeliverableValidator {
 
     const manifestImages = tryParseImageSetManifest(buf);
     if (manifestImages !== null) {
+      if (manifestImages.length === 0) {
+        findings.push({
+          code: "png_manifest_empty_images",
+          message: "image_set manifest must contain at least one image entry",
+        });
+        return { validatorId: this.id, version: this.version, pass: false, findings };
+      }
       if (!artifact.vault) {
         findings.push({
           code: "png_manifest_missing_vault",
@@ -554,7 +561,26 @@ export class PngImageValidator implements P45DeliverableValidator {
           continue;
         }
         const blobBuf = Buffer.from(blob.bytes);
-        if (blobBuf.length >= 8 && blobBuf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+        if (sha256Hex(blobBuf) !== item.sha256.toLowerCase()) {
+          findings.push({
+            code: "png_manifest_hash_mismatch",
+            message: `Image ${i} blob SHA-256 does not match manifest entry`,
+            path: `images[${i}].sha256`,
+          });
+        }
+        const isPng = blobBuf.length >= 8 && blobBuf.subarray(0, 8).equals(PNG_SIGNATURE);
+        const isJpeg =
+          blobBuf.length >= 4 &&
+          blobBuf[0] === 0xff &&
+          blobBuf[1] === 0xd8 &&
+          blobBuf[2] === 0xff &&
+          blobBuf[blobBuf.length - 2] === 0xff &&
+          blobBuf[blobBuf.length - 1] === 0xd9;
+        const isWebp =
+          blobBuf.length >= 12 &&
+          blobBuf.subarray(0, 4).toString("ascii") === "RIFF" &&
+          blobBuf.subarray(8, 12).toString("ascii") === "WEBP";
+        if (isPng) {
           pngCount += 1;
           const decoded = decodeAndVerifyPngBuffer(blobBuf, {
             expectedWidthPx: expectedWidthPx ?? item.width,
@@ -562,6 +588,12 @@ export class PngImageValidator implements P45DeliverableValidator {
             pathPrefix: `images[${i}]`,
           });
           findings.push(...decoded.findings);
+        } else if (!isJpeg && !isWebp) {
+          findings.push({
+            code: "png_manifest_unsupported_image_format",
+            message: `Image ${i} blob lacks valid PNG, JPEG, or WebP binary signature`,
+            path: `images[${i}].vaultRef`,
+          });
         }
       }
       return {
@@ -938,24 +970,57 @@ function foldIcsLine(line: string): string {
   return parts.join("\r\n");
 }
 
-function resolveStandardIcsOffset(tzid: string): string {
+function isValidIanaTimeZone(tzid: string): boolean {
+  if (!SAFE_ICS_TZID_RE.test(tzid)) return false;
   try {
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: tzid,
-      timeZoneName: "shortOffset",
-    });
-    const parts = formatter.formatToParts(new Date(Date.UTC(2026, 0, 1, 0, 0, 0)));
-    const tzPart = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT";
-    if (tzPart === "GMT" || tzPart === "UTC") return "+0000";
-    const match = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzPart);
-    if (!match) return "+0000";
-    const sign = match[1] ?? "+";
-    const hours = (match[2] ?? "00").padStart(2, "0");
-    const mins = (match[3] ?? "00").padStart(2, "0");
-    return `${sign}${hours}${mins}`;
+    new Intl.DateTimeFormat("en-US", { timeZone: tzid });
+    return true;
   } catch {
-    return "+0000";
+    return false;
   }
+}
+
+function parseOffsetMinutes(offsetStr: string): number {
+  const match = /^([+-])(\d{2})(\d{2})$/.exec(offsetStr);
+  if (!match) return 0;
+  const sign = match[1] === "-" ? -1 : 1;
+  return sign * (Number(match[2]) * 60 + Number(match[3]));
+}
+
+function resolveIcsOffsetAt(tzid: string, utcDate: Date): string {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: tzid,
+    timeZoneName: "shortOffset",
+  });
+  const parts = formatter.formatToParts(utcDate);
+  const tzPart = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT";
+  if (tzPart === "GMT" || tzPart === "UTC") return "+0000";
+  const match = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzPart);
+  if (!match) return "+0000";
+  const sign = match[1] ?? "+";
+  const hours = (match[2] ?? "00").padStart(2, "0");
+  const mins = (match[3] ?? "00").padStart(2, "0");
+  return `${sign}${hours}${mins}`;
+}
+
+function parseIcsDateTimeUtcApprox(dt: string): Date {
+  const year = Number(dt.slice(0, 4));
+  const month = Number(dt.slice(4, 6));
+  const day = Number(dt.slice(6, 8));
+  const hour = Number(dt.slice(9, 11));
+  const minute = Number(dt.slice(11, 13));
+  const second = Number(dt.slice(13, 15));
+  return new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+}
+
+function formatUtcIcsStamp(date: Date): string {
+  const yyyy = String(date.getUTCFullYear()).padStart(4, "0");
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mi = String(date.getUTCMinutes()).padStart(2, "0");
+  const ss = String(date.getUTCSeconds()).padStart(2, "0");
+  return `${yyyy}${mm}${dd}T${hh}${mi}${ss}Z`;
 }
 
 export function buildLocalIcsCalendarDraft(input: {
@@ -967,17 +1032,21 @@ export function buildLocalIcsCalendarDraft(input: {
   readonly dtStampUtc?: string;
   readonly description?: string;
 }): string {
-  if (!SAFE_ICS_TZID_RE.test(input.tzid)) {
-    throw new RangeError(`Invalid ICS TZID: ${input.tzid}`);
+  if (!isValidIanaTimeZone(input.tzid)) {
+    throw new RangeError(`Invalid IANA ICS TZID: ${input.tzid}`);
   }
   if (!ICS_DT_VALUE_RE.test(input.dtStart) || !ICS_DT_VALUE_RE.test(input.dtEnd)) {
     throw new RangeError("ICS dtStart and dtEnd must match YYYYMMDDTHHMMSS[Z]");
   }
-  const dtStamp = input.dtStampUtc
-    ? input.dtStampUtc
-    : input.dtStart.endsWith("Z")
-      ? input.dtStart
-      : `${input.dtStart}Z`;
+
+  const refDate = parseIcsDateTimeUtcApprox(input.dtStart);
+  const eventOffset = input.dtStart.endsWith("Z")
+    ? "+0000"
+    : resolveIcsOffsetAt(input.tzid, refDate);
+  const derivedStamp = input.dtStart.endsWith("Z")
+    ? input.dtStart
+    : formatUtcIcsStamp(new Date(refDate.getTime() - parseOffsetMinutes(eventOffset) * 60_000));
+  const dtStamp = input.dtStampUtc ?? derivedStamp;
   if (!ICS_UTC_STAMP_RE.test(dtStamp)) {
     throw new RangeError("ICS dtStampUtc must match UTC YYYYMMDDTHHMMSSZ");
   }
@@ -996,17 +1065,31 @@ export function buildLocalIcsCalendarDraft(input: {
     "PRODID:AgentFlow-Desk-Local-Calendar-Draft-1.0",
   ];
   if (usesTzid) {
-    const offset = resolveStandardIcsOffset(input.tzid);
+    const year = refDate.getUTCFullYear();
+    const janOffset = resolveIcsOffsetAt(input.tzid, new Date(Date.UTC(year, 0, 1, 12, 0, 0)));
+    const julOffset = resolveIcsOffsetAt(input.tzid, new Date(Date.UTC(year, 6, 1, 12, 0, 0)));
+    const stdOffset =
+      parseOffsetMinutes(janOffset) <= parseOffsetMinutes(julOffset) ? janOffset : julOffset;
+    const isDaylightAtEvent = eventOffset !== stdOffset;
+
+    lines.push("BEGIN:VTIMEZONE", `TZID:${input.tzid}`);
     lines.push(
-      "BEGIN:VTIMEZONE",
-      `TZID:${input.tzid}`,
       "BEGIN:STANDARD",
       "DTSTART:19700101T000000",
-      `TZOFFSETFROM:${offset}`,
-      `TZOFFSETTO:${offset}`,
+      `TZOFFSETFROM:${stdOffset}`,
+      `TZOFFSETTO:${stdOffset}`,
       "END:STANDARD",
-      "END:VTIMEZONE",
     );
+    if (isDaylightAtEvent) {
+      lines.push(
+        "BEGIN:DAYLIGHT",
+        `DTSTART:${input.dtStart.slice(0, 8)}T000000`,
+        `TZOFFSETFROM:${stdOffset}`,
+        `TZOFFSETTO:${eventOffset}`,
+        "END:DAYLIGHT",
+      );
+    }
+    lines.push("END:VTIMEZONE");
   }
   lines.push(
     "BEGIN:VEVENT",
@@ -1216,10 +1299,10 @@ export class IcsCalendarValidator implements P45DeliverableValidator {
         curDtStart = parsed.value.trim();
         const tzid = extractTzidParam(parsed.params);
         if (tzid) {
-          if (!SAFE_ICS_TZID_RE.test(tzid)) {
+          if (!isValidIanaTimeZone(tzid)) {
             findings.push({
               code: "ics_invalid_tzid",
-              message: `Invalid TZID parameter '${tzid}'`,
+              message: `Invalid IANA TZID parameter '${tzid}'`,
             });
           } else {
             referencedTimezones.add(tzid);
@@ -1233,10 +1316,10 @@ export class IcsCalendarValidator implements P45DeliverableValidator {
         curDtEnd = parsed.value.trim();
         const tzid = extractTzidParam(parsed.params);
         if (tzid) {
-          if (!SAFE_ICS_TZID_RE.test(tzid)) {
+          if (!isValidIanaTimeZone(tzid)) {
             findings.push({
               code: "ics_invalid_tzid",
-              message: `Invalid TZID parameter '${tzid}'`,
+              message: `Invalid IANA TZID parameter '${tzid}'`,
             });
           } else {
             referencedTimezones.add(tzid);

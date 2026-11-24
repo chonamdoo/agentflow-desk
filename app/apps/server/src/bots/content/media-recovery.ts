@@ -130,13 +130,29 @@ export class MediaRecovery {
         }
 
         if (verdict.status === "committed" && verdict.remoteReceiptId.trim().length > 0) {
-          const committed = this.ledger.markCommitted(record.effectId, {
-            remoteReceiptId: verdict.remoteReceiptId,
-            confirmedCostMicros: verdict.confirmedCostMicros,
-            nowMs: options.nowMs,
-          });
-          resolvedCommittedIds.push(committed.effectId);
-          continue;
+          try {
+            const committed = this.ledger.markCommitted(record.effectId, {
+              remoteReceiptId: verdict.remoteReceiptId,
+              confirmedCostMicros: verdict.confirmedCostMicros,
+              nowMs: options.nowMs,
+            });
+            resolvedCommittedIds.push(committed.effectId);
+            continue;
+          } catch (commitErr) {
+            const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
+            heldUncertainIds.push(held.effectId);
+            needsYouCards.push(
+              buildReconciliationCard(
+                held,
+                "Provider committed readback failed validation; quarantined as uncertain with zero automatic retries",
+              ),
+            );
+            errors.push({
+              effectId: record.effectId,
+              message: commitErr instanceof Error ? commitErr.message : String(commitErr),
+            });
+            continue;
+          }
         }
 
         const held = this.ledger.markUncertain(record.effectId, { nowMs: options.nowMs });
