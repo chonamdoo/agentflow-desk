@@ -1,17 +1,39 @@
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, constants as sqliteConstants } from "node:sqlite";
 
 export const MAX_INLINE_TOOL_OUTPUT_BYTES = 16_384;
 export const TOOL_PREVIEW_BYTES = 2_048;
 export const MAX_INLINE_CSV_ROWS = 200;
 export const MAX_INLINE_CSV_BYTES = 32_768;
+export const MAX_INGEST_CSV_ROWS = 100_000;
 export const MAX_DATA_QUERY_ROWS = 50;
 export const MAX_DATA_QUERY_BYTES = 8_192;
+export const MAX_SQL_QUERY_LENGTH = 4_096;
 export const MAX_INLINE_DOC_PAGES = 5;
+export const MAX_INLINE_DOC_BYTES = 32_768;
 
 const SAFE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const FORBIDDEN_SQL_RE =
-  /\b(?:insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|reindex|begin|commit|rollback|savepoint|release|load_extension)\b/i;
+  /\b(?:insert|update|delete|drop|alter|create|replace|attach|detach|pragma|pragma_[a-z0-9_]+|vacuum|reindex|begin|commit|rollback|savepoint|release|load_extension|recursive|randomblob|zeroblob|printf|format|sqlite_[a-z0-9_]+)\b/i;
+
+const FORBIDDEN_SQL_FUNCTIONS = new Set([
+  "load_extension",
+  "randomblob",
+  "zeroblob",
+  "printf",
+  "format",
+  "changes",
+  "total_changes",
+  "last_insert_rowid",
+  "fts5",
+  "fts5_source_id",
+]);
+
+const SQLITE_OK = sqliteConstants.SQLITE_OK;
+const SQLITE_DENY = sqliteConstants.SQLITE_DENY;
+const SQLITE_READ = sqliteConstants.SQLITE_READ;
+const SQLITE_SELECT = sqliteConstants.SQLITE_SELECT;
+const SQLITE_FUNCTION = sqliteConstants.SQLITE_FUNCTION;
 
 export interface BlobStorePort {
   put(content: string): string;
@@ -40,6 +62,7 @@ export interface CappedToolOutput {
 }
 
 export function truncateUtf8Safe(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   let bytes = 0;
   let end = 0;
@@ -154,6 +177,7 @@ export class TabularDataSandbox {
   constructor() {
     this.db = new DatabaseSync(":memory:");
     this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.db.exec("PRAGMA max_page_count = 4096;");
   }
 
   ingestCsv(input: {
@@ -168,6 +192,9 @@ export class TabularDataSandbox {
     const bytes = Buffer.byteLength(input.csvText, "utf8");
     const parsed = parseCsvRows(input.csvText);
     const dataRowCount = Math.max(0, parsed.length - 1);
+    if (dataRowCount > MAX_INGEST_CSV_ROWS) {
+      throw new Error(`CSV exceeds maximum row limit of ${MAX_INGEST_CSV_ROWS}`);
+    }
     const maxRows = input.maxInlineRows ?? MAX_INLINE_CSV_ROWS;
     const maxBytes = input.maxInlineBytes ?? MAX_INLINE_CSV_BYTES;
     if (dataRowCount <= maxRows && bytes <= maxBytes) {
@@ -196,6 +223,7 @@ export class TabularDataSandbox {
       return name;
     });
     const colDefs = columns.map((c) => `"${c}" TEXT`).join(", ");
+    this.db.setAuthorizer(null);
     this.db.exec("PRAGMA query_only = OFF;");
     try {
       this.db.exec(`DROP TABLE IF EXISTS "${input.tableName}";`);
@@ -230,6 +258,9 @@ export class TabularDataSandbox {
   query(sql: string, params: Array<string | number | null> = []): DataQueryResult {
     const trimmed = sql.trim();
     if (!trimmed) throw new Error("SQL query is empty");
+    if (trimmed.length > MAX_SQL_QUERY_LENGTH) {
+      throw new Error("SQL query exceeds maximum length");
+    }
     if (trimmed.includes(";") || trimmed.includes("--") || trimmed.includes("/*")) {
       throw new Error("Multi-statement or commented SQL is forbidden");
     }
@@ -239,12 +270,35 @@ export class TabularDataSandbox {
     if (FORBIDDEN_SQL_RE.test(trimmed)) {
       throw new Error("Forbidden SQL keyword in read-only query");
     }
-    if (/sqlite_(?:master|schema|temp_master)/i.test(trimmed)) {
-      throw new Error("System catalog access is forbidden");
-    }
+    this.db.setAuthorizer(null);
     this.db.exec("PRAGMA query_only = ON;");
-    const wrapped = `SELECT * FROM (${trimmed}) LIMIT ${MAX_DATA_QUERY_ROWS + 1}`;
-    const rawRows = this.db.prepare(wrapped).all(...params) as Array<Record<string, unknown>>;
+    this.db.setAuthorizer((actionCode, arg1, arg2) => {
+      if (actionCode === SQLITE_SELECT) return SQLITE_OK;
+      if (actionCode === SQLITE_READ) {
+        const table = (arg1 ?? "").toLowerCase();
+        if (table.startsWith("sqlite_") || table.startsWith("pragma_")) return SQLITE_DENY;
+        return SQLITE_OK;
+      }
+      if (actionCode === SQLITE_FUNCTION) {
+        const fn = (arg2 ?? "").toLowerCase();
+        if (
+          FORBIDDEN_SQL_FUNCTIONS.has(fn) ||
+          fn.startsWith("sqlite_") ||
+          fn.startsWith("pragma_")
+        ) {
+          return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+      }
+      return SQLITE_DENY;
+    });
+    let rawRows: Array<Record<string, unknown>>;
+    try {
+      const wrapped = `SELECT * FROM (${trimmed}) LIMIT ${MAX_DATA_QUERY_ROWS + 1}`;
+      rawRows = this.db.prepare(wrapped).all(...params) as Array<Record<string, unknown>>;
+    } finally {
+      this.db.setAuthorizer(null);
+    }
     const rows: Array<Record<string, unknown>> = [];
     let truncated = rawRows.length > MAX_DATA_QUERY_ROWS;
     let totalBytes = 2;
@@ -266,6 +320,7 @@ export class TabularDataSandbox {
   close(): void {
     if (!this.closed && this.db.isOpen) {
       this.closed = true;
+      this.db.setAuthorizer(null);
       this.db.close();
     }
   }
@@ -301,13 +356,21 @@ export class PageDocumentIndex {
     );
   }
 
-  ingestPages(docId: string, pages: readonly string[]): DocIngestResult {
-    if (pages.length <= MAX_INLINE_DOC_PAGES) {
+  ingestPages(
+    docId: string,
+    pages: readonly string[],
+    opts: { maxInlinePages?: number; maxInlineBytes?: number } = {},
+  ): DocIngestResult {
+    const maxPages = opts.maxInlinePages ?? MAX_INLINE_DOC_PAGES;
+    const maxBytes = opts.maxInlineBytes ?? MAX_INLINE_DOC_BYTES;
+    const inlineText = pages.map((p, idx) => `[Page ${idx + 1}]\n${p}`).join("\n\n");
+    const totalBytes = Buffer.byteLength(inlineText, "utf8");
+    if (pages.length <= maxPages && totalBytes <= maxBytes) {
       return {
         mode: "inline",
         docId,
         pageCount: pages.length,
-        inlineText: pages.map((p, idx) => `[Page ${idx + 1}]\n${p}`).join("\n\n"),
+        inlineText,
       };
     }
     const del = this.db.prepare("DELETE FROM doc_pages WHERE doc_id = ?");
@@ -329,7 +392,7 @@ export class PageDocumentIndex {
       mode: "indexed",
       docId,
       pageCount: pages.length,
-      promptSummary: `Document "${docId}" indexed (${pages.length} pages). Use doc.search and doc.read_page.`,
+      promptSummary: `Document "${docId}" indexed (${pages.length} pages, ${totalBytes} bytes). Use doc.search and doc.read_page.`,
     };
   }
 
@@ -373,6 +436,15 @@ export interface TurnContextEvent {
   outputRef?: string;
 }
 
+function measureJoinedParts(parts: readonly string[]): number {
+  if (parts.length === 0) return 0;
+  let total = (parts.length - 1) * 2;
+  for (const part of parts) {
+    total += Buffer.byteLength(part, "utf8");
+  }
+  return total;
+}
+
 export function assembleTurnContext(input: {
   soul: string;
   memoryPack: string;
@@ -384,18 +456,15 @@ export function assembleTurnContext(input: {
   prompt: string;
   totalBytes: number;
   replacedEventIds: string[];
+  droppedEventIds: string[];
 } {
   const fixedParts = [input.soul, input.memoryPack, input.skillSummary];
-  const fixedBytes = fixedParts.reduce((acc, s) => acc + Buffer.byteLength(s, "utf8") + 2, 0);
   const working = input.events.map((e) => ({ ...e }));
   const replacedEventIds: string[] = [];
+  const droppedEventIds: string[] = [];
 
-  const measure = () =>
-    fixedBytes +
-    working.reduce(
-      (acc, e) => acc + Buffer.byteLength(`[${e.kind}:${e.id}] ${e.text}`, "utf8") + 1,
-      0,
-    );
+  const renderParts = () => [...fixedParts, ...working.map((e) => `[${e.kind}:${e.id}] ${e.text}`)];
+  const measure = () => measureJoinedParts(renderParts());
 
   if (measure() > input.maxBytes) {
     for (const ev of working) {
@@ -408,12 +477,27 @@ export function assembleTurnContext(input: {
     }
   }
 
-  const prompt = [...fixedParts, ...working.map((e) => `[${e.kind}:${e.id}] ${e.text}`)].join(
-    "\n\n",
-  );
+  if (measure() > input.maxBytes) {
+    for (const ev of working) {
+      if (measure() <= input.maxBytes) break;
+      if (ev.kind !== "external_data") continue;
+      const ref = ev.outputRef ?? input.blobs.put(ev.text);
+      ev.outputRef = ref;
+      ev.text = `[evicted external_data output_ref=${ref}]`;
+      replacedEventIds.push(ev.id);
+    }
+  }
+
+  while (working.length > 0 && measure() > input.maxBytes) {
+    const oldest = working.shift();
+    if (oldest) droppedEventIds.push(oldest.id);
+  }
+
+  const prompt = renderParts().join("\n\n");
   return {
     prompt,
     totalBytes: Buffer.byteLength(prompt, "utf8"),
     replacedEventIds,
+    droppedEventIds,
   };
 }

@@ -3,10 +3,15 @@ import { z } from "zod";
 
 export const MAX_TRIGGER_PAYLOAD_BYTES = 262_144;
 export const DEDUP_WINDOW_MS = 24 * 60 * 60_000;
+export const MAX_WEBHOOK_SKEW_MS = 5 * 60_000;
 export const WEBHOOK_RATE_LIMIT_PER_MIN = 10;
 export const SENDER_RATE_LIMIT_PER_MIN = 5;
 export const MAX_ROUTINE_INFLIGHT = 3;
 export const PRECHECK_FAIL_CAP = 3;
+const MAX_BLOBS = 256;
+const MAX_DEDUP_ENTRIES = 4096;
+const MAX_RATE_BUCKETS = 1024;
+const MAX_TICKS = 2000;
 
 export const TriggerSourceSchema = z.enum([
   "webhook",
@@ -51,6 +56,7 @@ export interface RoutineConfig {
   webhookSecret?: string;
   hasPrecheck?: boolean;
   precheckRef?: string;
+  allowUnpairedChannel?: boolean;
   state: "enabled" | "paused" | "needs_you";
 }
 
@@ -76,6 +82,7 @@ export interface IncomingTriggerRequest {
   routineId: string;
   source: TriggerSource;
   dedupKey: string;
+  timestampMs?: number;
   senderId?: string;
   payloadText?: string;
   hmacSignatureHex?: string;
@@ -150,8 +157,15 @@ function timingSafeHexEqual(aHex: string, bHex: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-export function computeWebhookHmacHex(secret: string, payload: string): string {
-  return createHmac("sha256", secret).update(payload, "utf8").digest("hex");
+export function computeWebhookHmacHex(
+  secret: string,
+  payload: string,
+  timestampMs: number,
+  dedupKey: string,
+): string {
+  return createHmac("sha256", secret)
+    .update(`${timestampMs}.${dedupKey}.${payload}`, "utf8")
+    .digest("hex");
 }
 
 export function frameExternalData(input: {
@@ -179,7 +193,8 @@ export function frameExternalData(input: {
   const delimiterToken = input.delimiterToken ?? randomBytes(16).toString("hex");
   const escaped = input.payloadText
     .replaceAll(delimiterToken, "[ESCAPED_BOUNDARY]")
-    .replace(/<\/?external_data\b/gi, (m) => `[ESCAPED_${m.slice(1)}]`);
+    .replace(/<\s*\/?\s*external_data\b/gi, (m) => `[ESCAPED_${m.replace(/^<\s*/, "")}]`)
+    .replace(/&lt;\s*\/?\s*external_data\b/gi, "[ESCAPED_ENTITY_external_data]");
   const sha = input.payloadSha256 ?? sha256Hex(input.payloadText);
   const externalDataBlock = `<external_data boundary="${delimiterToken}" source="${input.source}" trust="${input.trust}" sha256="${sha}">\n${escaped}\n</external_data boundary="${delimiterToken}">`;
   return {
@@ -201,6 +216,7 @@ interface RoutineRuntimeState {
 export class TriggerPipeline {
   private readonly routines = new Map<string, RoutineRuntimeState>();
   private readonly dedupSeen = new Map<string, number>();
+  private readonly inFlightDedupKeys = new Set<string>();
   private readonly rateBuckets = new Map<string, number[]>();
   private readonly blobs = new Map<string, string>();
   private readonly ticks: TriggerTickRecord[] = [];
@@ -218,6 +234,13 @@ export class TriggerPipeline {
       consecutivePrecheckFailures: 0,
       inFlightRunIds: new Set(),
     });
+  }
+
+  setRoutineState(routineId: string, state: RoutineConfig["state"]): boolean {
+    const st = this.routines.get(routineId);
+    if (!st) return false;
+    st.config.state = state;
+    return true;
   }
 
   getRoutine(routineId: string): RoutineConfig | undefined {
@@ -257,22 +280,23 @@ export class TriggerPipeline {
       return { accepted: false, status: 413, code: "payload_too_large" };
     }
 
-    const authCheck = this.verifyAuth(req, state.config, payloadText ?? "");
+    const now = this.now();
+    const authCheck = this.verifyAuth(req, state.config, payloadText ?? "", now);
     if (!authCheck.ok) {
       return { accepted: false, status: 401, code: authCheck.code };
     }
 
-    const now = this.now();
     this.pruneExpiredDedup(now);
-    const dedupComposite = `${req.routineId}:${req.dedupKey}`;
-    if (!this.opts.disableDedupForTest && this.dedupSeen.has(dedupComposite)) {
+    const dedupKeys = [`${req.routineId}:k:${req.dedupKey}`];
+    if (req.source === "webhook" && req.hmacSignatureHex) {
+      dedupKeys.push(`${req.routineId}:sig:${req.hmacSignatureHex.toLowerCase()}`);
+    }
+    if (
+      !this.opts.disableDedupForTest &&
+      dedupKeys.some((k) => this.dedupSeen.has(k) || this.inFlightDedupKeys.has(k))
+    ) {
       this.recordTick(req.routineId, req.triggerId, now, "deduped", null);
       return { accepted: false, status: 409, code: "deduped" };
-    }
-
-    if (!this.checkRateLimit(req, now)) {
-      this.recordTick(req.routineId, req.triggerId, now, "rate_limited", null);
-      return { accepted: false, status: 429, code: "rate_limited" };
     }
 
     if (state.inFlightRunIds.size >= MAX_ROUTINE_INFLIGHT) {
@@ -280,10 +304,15 @@ export class TriggerPipeline {
       return { accepted: false, status: 429, code: "inflight_limit" };
     }
 
+    if (!this.checkRateLimit(req, now)) {
+      this.recordTick(req.routineId, req.triggerId, now, "rate_limited", null);
+      return { accepted: false, status: 429, code: "rate_limited" };
+    }
+
     let payloadRef: string | null = null;
     if (payloadText !== null) {
       payloadRef = sha256Hex(payloadText);
-      this.blobs.set(payloadRef, payloadText);
+      this.storeBlobBounded(payloadRef, payloadText);
     }
 
     const envelope = TriggerEnvelopeSchema.parse({
@@ -298,48 +327,68 @@ export class TriggerPipeline {
       payloadBytes,
     });
 
-    this.dedupSeen.set(dedupComposite, now + DEDUP_WINDOW_MS);
-
-    if (state.config.hasPrecheck) {
-      if (!this.opts.precheck) {
-        return this.failPrecheck(state, req.triggerId, now);
-      }
-      let precheckRes: PrecheckExecutionResult;
-      try {
-        precheckRes = await this.opts.precheck(state.config, envelope);
-      } catch {
-        precheckRes = { ok: false, reason: "error" };
-      }
-      if (!precheckRes.ok) {
-        return this.failPrecheck(state, req.triggerId, now);
-      }
-      state.consecutivePrecheckFailures = 0;
-      if (
-        state.lastPrecheckSha256 !== null &&
-        timingSafeHexEqual(state.lastPrecheckSha256, precheckRes.stdoutSha256)
-      ) {
-        this.recordTick(req.routineId, req.triggerId, now, "quiet_skip", null);
-        return { accepted: true, result: "quiet_skip", envelope };
-      }
-      state.lastPrecheckSha256 = precheckRes.stdoutSha256;
-    }
-
     this.runSeq += 1;
     const runId = `run_${req.routineId}_${this.runSeq}`;
     state.inFlightRunIds.add(runId);
+    if (!this.opts.disableDedupForTest) {
+      for (const k of dedupKeys) this.inFlightDedupKeys.add(k);
+    }
 
-    const turnInput = frameExternalData({
-      instruction: state.config.instruction,
-      source: envelope.source,
-      trust: envelope.trust,
-      routineAuthorityCeiling: state.config.authorityCeiling,
-      payloadText,
-      payloadSha256: payloadRef,
-    });
+    try {
+      if (state.config.hasPrecheck) {
+        let precheckRes: PrecheckExecutionResult;
+        if (!this.opts.precheck) {
+          precheckRes = { ok: false, reason: "error" };
+        } else {
+          try {
+            precheckRes = await this.opts.precheck(state.config, envelope);
+          } catch {
+            precheckRes = { ok: false, reason: "error" };
+          }
+        }
+        if (!precheckRes.ok) {
+          state.inFlightRunIds.delete(runId);
+          return this.failPrecheck(state, req.triggerId, this.now());
+        }
+        if (state.config.state !== "enabled") {
+          state.inFlightRunIds.delete(runId);
+          return {
+            accepted: false,
+            status: 409,
+            code: "routine_not_enabled",
+            routineState: state.config.state,
+          };
+        }
+        state.consecutivePrecheckFailures = 0;
+        if (
+          state.lastPrecheckSha256 !== null &&
+          timingSafeHexEqual(state.lastPrecheckSha256, precheckRes.stdoutSha256)
+        ) {
+          state.inFlightRunIds.delete(runId);
+          this.recordDedupKeys(dedupKeys, now + DEDUP_WINDOW_MS);
+          this.recordTick(req.routineId, req.triggerId, this.now(), "quiet_skip", null);
+          return { accepted: true, result: "quiet_skip", envelope };
+        }
+        state.lastPrecheckSha256 = precheckRes.stdoutSha256;
+      }
 
-    this.recordTick(req.routineId, req.triggerId, now, "run", runId);
-    this.opts.onRunQueued?.(runId, envelope, turnInput);
-    return { accepted: true, result: "run", envelope, turnInput, runId };
+      this.recordDedupKeys(dedupKeys, now + DEDUP_WINDOW_MS);
+
+      const turnInput = frameExternalData({
+        instruction: state.config.instruction,
+        source: envelope.source,
+        trust: envelope.trust,
+        routineAuthorityCeiling: state.config.authorityCeiling,
+        payloadText,
+        payloadSha256: payloadRef,
+      });
+
+      this.recordTick(req.routineId, req.triggerId, this.now(), "run", runId);
+      this.opts.onRunQueued?.(runId, envelope, turnInput);
+      return { accepted: true, result: "run", envelope, turnInput, runId };
+    } finally {
+      for (const k of dedupKeys) this.inFlightDedupKeys.delete(k);
+    }
   }
 
   private failPrecheck(
@@ -364,15 +413,27 @@ export class TriggerPipeline {
     req: IncomingTriggerRequest,
     config: RoutineConfig,
     payloadText: string,
+    now: number,
   ):
     | { ok: true; auth: TriggerEnvelope["auth"]; trust: "trusted" | "untrusted" }
     | { ok: false; code: "invalid_signature" | "auth_failed" } {
     switch (req.source) {
       case "webhook": {
-        if (!config.webhookSecret || !req.hmacSignatureHex) {
+        if (!config.webhookSecret || !req.hmacSignatureHex || req.timestampMs === undefined) {
           return { ok: false, code: "invalid_signature" };
         }
-        const expected = computeWebhookHmacHex(config.webhookSecret, payloadText);
+        if (
+          !Number.isFinite(req.timestampMs) ||
+          Math.abs(now - req.timestampMs) > MAX_WEBHOOK_SKEW_MS
+        ) {
+          return { ok: false, code: "invalid_signature" };
+        }
+        const expected = computeWebhookHmacHex(
+          config.webhookSecret,
+          payloadText,
+          req.timestampMs,
+          req.dedupKey,
+        );
         if (!timingSafeHexEqual(expected, req.hmacSignatureHex)) {
           return { ok: false, code: "invalid_signature" };
         }
@@ -385,6 +446,9 @@ export class TriggerPipeline {
         return { ok: true, auth: { method: "dmarc", verified: true }, trust: "untrusted" };
       }
       case "channel": {
+        if (req.pairedOwner !== true && config.allowUnpairedChannel !== true) {
+          return { ok: false, code: "auth_failed" };
+        }
         const trust = req.pairedOwner === true ? "trusted" : "untrusted";
         return {
           ok: true,
@@ -422,8 +486,43 @@ export class TriggerPipeline {
       return false;
     }
     entries.push(now);
+    this.rateBuckets.delete(bucketKey);
     this.rateBuckets.set(bucketKey, entries);
+    if (this.rateBuckets.size > MAX_RATE_BUCKETS) {
+      for (const [k, ts] of this.rateBuckets) {
+        const fresh = ts.filter((t) => t > windowStart);
+        if (fresh.length === 0) this.rateBuckets.delete(k);
+        else this.rateBuckets.set(k, fresh);
+      }
+      while (this.rateBuckets.size > MAX_RATE_BUCKETS) {
+        const oldest = this.rateBuckets.keys().next().value;
+        if (oldest === undefined) break;
+        this.rateBuckets.delete(oldest);
+      }
+    }
     return true;
+  }
+
+  private recordDedupKeys(keys: readonly string[], exp: number): void {
+    for (const k of keys) {
+      this.dedupSeen.delete(k);
+      this.dedupSeen.set(k, exp);
+    }
+    while (this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
+      const oldest = this.dedupSeen.keys().next().value;
+      if (oldest === undefined) break;
+      this.dedupSeen.delete(oldest);
+    }
+  }
+
+  private storeBlobBounded(sha: string, text: string): void {
+    this.blobs.delete(sha);
+    this.blobs.set(sha, text);
+    while (this.blobs.size > MAX_BLOBS) {
+      const oldest = this.blobs.keys().next().value;
+      if (oldest === undefined) break;
+      this.blobs.delete(oldest);
+    }
   }
 
   private pruneExpiredDedup(now: number): void {
@@ -440,5 +539,8 @@ export class TriggerPipeline {
     runId: string | null,
   ): void {
     this.ticks.push({ routineId, tickId, at, result, runId });
+    if (this.ticks.length > MAX_TICKS) {
+      this.ticks.splice(0, this.ticks.length - MAX_TICKS);
+    }
   }
 }

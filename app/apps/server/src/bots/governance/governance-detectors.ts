@@ -76,6 +76,7 @@ export interface EventConversionPlan {
 }
 
 const CARD_DEDUP_WINDOW_MS = 24 * 60 * 60_000;
+const MAX_DEDUP_ENTRIES = 4096;
 const SPIKE_FLOOR_TOKENS = 50_000;
 const CHURN_RUN_COUNT = 5;
 const POLLING_SMELL_MAX_INTERVAL = 15;
@@ -92,8 +93,9 @@ export function nextSlowerInterval(currentMinutes: number): number {
 }
 
 export function medianOf(values: readonly number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (finite.length === 0) return 0;
+  const sorted = [...finite].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
   return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
@@ -104,7 +106,12 @@ export function evaluateDailyTokenGuard(input: {
   dailyTokenCap: number;
   origin: "routine" | "owner";
 }): DailyTokenGuardResult {
-  if (input.dailyTokenCap <= 0) {
+  if (
+    !Number.isFinite(input.dailyTokensUsed) ||
+    !Number.isFinite(input.dailyTokenCap) ||
+    input.dailyTokensUsed < 0 ||
+    input.dailyTokenCap <= 0
+  ) {
     return {
       allowed: input.origin === "owner",
       warning: true,
@@ -113,14 +120,18 @@ export function evaluateDailyTokenGuard(input: {
     };
   }
   const usageRatio = input.dailyTokensUsed / input.dailyTokenCap;
-  if (usageRatio >= 1) {
+  if (!Number.isFinite(usageRatio) || usageRatio >= 1) {
     if (input.origin === "owner") {
-      return { allowed: true, warning: true, usageRatio };
+      return {
+        allowed: true,
+        warning: true,
+        usageRatio: Number.isFinite(usageRatio) ? usageRatio : 1,
+      };
     }
     return {
       allowed: false,
       warning: true,
-      usageRatio,
+      usageRatio: Number.isFinite(usageRatio) ? usageRatio : 1,
       nextState: "NEEDS_YOU",
     };
   }
@@ -158,7 +169,7 @@ export class GovernanceDetectorEngine {
 
     const median7d = medianOf(metrics.last7dDailyTokens);
     const spikeThreshold = Math.max(3 * median7d, SPIKE_FLOOR_TOKENS);
-    if (metrics.todayTokens > spikeThreshold) {
+    if (Number.isFinite(metrics.todayTokens) && metrics.todayTokens > spikeThreshold) {
       const card = this.maybeEmit(
         "spike",
         metrics.botId,
@@ -201,7 +212,7 @@ export class GovernanceDetectorEngine {
       metrics.recentTickCount >= POLLING_SMELL_MIN_TICKS
     ) {
       const ratio = metrics.recentQuietSkipCount / metrics.recentTickCount;
-      if (ratio >= POLLING_SMELL_QUIET_RATIO) {
+      if (Number.isFinite(ratio) && ratio >= POLLING_SMELL_QUIET_RATIO) {
         const actions: GovernanceActionKind[] = metrics.connectorSupportsEvents
           ? ["convert_to_event", "run_less_often"]
           : ["run_less_often"];
@@ -245,11 +256,19 @@ export class GovernanceDetectorEngine {
 
   evaluateActiveRun(run: ActiveRunMetrics): GovernanceCard | null {
     const maxTurns = run.maxTurns ?? DEFAULT_MAX_RUN_TURNS;
-    if (run.tokensUsed <= run.tokenBudget && run.turnsUsed <= maxTurns) {
+    const validNumbers =
+      Number.isFinite(run.tokensUsed) &&
+      Number.isFinite(run.tokenBudget) &&
+      Number.isFinite(run.turnsUsed) &&
+      Number.isFinite(maxTurns) &&
+      run.tokenBudget > 0 &&
+      maxTurns > 0;
+    if (validNumbers && run.tokensUsed <= run.tokenBudget && run.turnsUsed <= maxTurns) {
       return null;
     }
-    const reason =
-      run.tokensUsed > run.tokenBudget
+    const reason = !validNumbers
+      ? "non-finite or invalid active run counters"
+      : run.tokensUsed > run.tokenBudget
         ? `token budget exceeded (${run.tokensUsed}/${run.tokenBudget})`
         : `turn limit exceeded (${run.turnsUsed}/${maxTurns})`;
     const now = this.now();
@@ -273,12 +292,26 @@ export class GovernanceDetectorEngine {
     now: number,
     extra: Partial<GovernanceCard> = {},
   ): GovernanceCard | null {
-    const dedupKey = `${detector}:${routineId}`;
+    const dedupKey =
+      detector === "runaway" && extra.runId
+        ? `${detector}:${botId}:${routineId}:${extra.runId}`
+        : `${detector}:${botId}:${routineId}`;
     const last = this.lastEmitted.get(dedupKey);
     if (last !== undefined && now - last < CARD_DEDUP_WINDOW_MS) {
       return null;
     }
+    this.lastEmitted.delete(dedupKey);
     this.lastEmitted.set(dedupKey, now);
+    if (this.lastEmitted.size > MAX_DEDUP_ENTRIES) {
+      for (const [k, ts] of this.lastEmitted) {
+        if (now - ts >= CARD_DEDUP_WINDOW_MS) this.lastEmitted.delete(k);
+      }
+      while (this.lastEmitted.size > MAX_DEDUP_ENTRIES) {
+        const oldest = this.lastEmitted.keys().next().value;
+        if (oldest === undefined) break;
+        this.lastEmitted.delete(oldest);
+      }
+    }
     this.cardSeq += 1;
     return {
       cardId: `gov_${detector}_${this.cardSeq}`,

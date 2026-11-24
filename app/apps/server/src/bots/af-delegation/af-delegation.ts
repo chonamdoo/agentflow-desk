@@ -22,6 +22,21 @@ export interface AfDelegationRequest {
   ownerApprovalId?: string;
 }
 
+export interface OwnerApprovalGrant {
+  approvalId: string;
+  botId: string;
+  repoId: string;
+  taskSha256: string;
+  expiresAt?: number;
+}
+
+export type OwnerApprovalVerifier = (input: {
+  approvalId: string;
+  botId: string;
+  repoId: string;
+  taskSha256: string;
+}) => boolean | Promise<boolean>;
+
 export interface AfSubmitResult {
   afRunId: string;
 }
@@ -104,7 +119,7 @@ export type DelegationStartOutcome =
     }
   | {
       outcome: "denied";
-      reason: "repo_not_allowed" | "estop_active";
+      reason: "repo_not_allowed" | "estop_active" | "delegation_cancelled";
     };
 
 export type DelegationVerifyOutcome =
@@ -123,6 +138,7 @@ export type DelegationVerifyOutcome =
 export interface AfDelegationManagerOptions {
   controlBridge: ControlBridgePort;
   tamperGate: TamperGatePort;
+  verifyOwnerApproval?: OwnerApprovalVerifier;
   now?: () => number;
   allowSelfReportDoneForTest?: boolean;
 }
@@ -141,17 +157,26 @@ function repoInScope(repoId: string, allowed: ReadonlySet<string> | readonly str
   return (allowed as ReadonlySet<string>).has(repoId);
 }
 
+function normalizeTaskText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 export function computeTaskSha256(input: {
   repoId: string;
   task: string;
   acceptance: string;
 }): string {
-  return sha256Hex([input.repoId.trim(), input.task.trim(), input.acceptance.trim()]);
+  return sha256Hex([
+    input.repoId.trim(),
+    normalizeTaskText(input.task),
+    normalizeTaskText(input.acceptance),
+  ]);
 }
 
 export class AfDelegationManager {
   private readonly records = new Map<string, AfDelegationRecord>();
   private readonly failedTaskKeys = new Set<string>();
+  private readonly ownerApprovals = new Map<string, OwnerApprovalGrant>();
   private readonly now: () => number;
   private estopped = false;
   private seq = 0;
@@ -163,6 +188,47 @@ export class AfDelegationManager {
   get(delegationId: string): AfDelegationRecord | undefined {
     const rec = this.records.get(delegationId);
     return rec ? { ...rec } : undefined;
+  }
+
+  registerOwnerApproval(grant: OwnerApprovalGrant): void {
+    if (!grant.approvalId || !grant.botId || !grant.repoId || !grant.taskSha256) {
+      throw new Error("Invalid owner approval grant");
+    }
+    this.ownerApprovals.set(grant.approvalId, { ...grant });
+  }
+
+  private async consumeOwnerApproval(input: {
+    approvalId: string | undefined;
+    botId: string;
+    repoId: string;
+    taskSha256: string;
+  }): Promise<boolean> {
+    if (!input.approvalId) return false;
+    if (this.opts.verifyOwnerApproval) {
+      return Boolean(
+        await this.opts.verifyOwnerApproval({
+          approvalId: input.approvalId,
+          botId: input.botId,
+          repoId: input.repoId,
+          taskSha256: input.taskSha256,
+        }),
+      );
+    }
+    const grant = this.ownerApprovals.get(input.approvalId);
+    if (!grant) return false;
+    if (grant.expiresAt !== undefined && this.now() >= grant.expiresAt) {
+      this.ownerApprovals.delete(input.approvalId);
+      return false;
+    }
+    if (
+      grant.botId !== input.botId ||
+      grant.repoId !== input.repoId ||
+      grant.taskSha256 !== input.taskSha256
+    ) {
+      return false;
+    }
+    this.ownerApprovals.delete(input.approvalId);
+    return true;
   }
 
   async delegate(req: AfDelegationRequest): Promise<DelegationStartOutcome> {
@@ -179,29 +245,37 @@ export class AfDelegationManager {
     });
     const repeatKey = `${req.botId}:${req.repoId}:${taskSha256}`;
 
-    if (req.taint === 1 && !req.ownerApprovalId) {
-      return {
-        outcome: "ask",
-        reason: "tainted_chain",
-        taskSha256,
+    const requiredAskReason:
+      | "tainted_chain"
+      | "repeat_failed_task"
+      | "autonomy_requires_approval"
+      | null =
+      req.taint === 1
+        ? "tainted_chain"
+        : this.failedTaskKeys.has(repeatKey)
+          ? "repeat_failed_task"
+          : req.autonomyLevel < 2
+            ? "autonomy_requires_approval"
+            : null;
+
+    if (requiredAskReason !== null) {
+      const approved = await this.consumeOwnerApproval({
+        approvalId: req.ownerApprovalId,
+        botId: req.botId,
         repoId: req.repoId,
-      };
-    }
-    if (this.failedTaskKeys.has(repeatKey) && !req.ownerApprovalId) {
-      return {
-        outcome: "ask",
-        reason: "repeat_failed_task",
         taskSha256,
-        repoId: req.repoId,
-      };
-    }
-    if (req.autonomyLevel < 2 && !req.ownerApprovalId) {
-      return {
-        outcome: "ask",
-        reason: "autonomy_requires_approval",
-        taskSha256,
-        repoId: req.repoId,
-      };
+      });
+      if (!approved) {
+        return {
+          outcome: "ask",
+          reason: requiredAskReason,
+          taskSha256,
+          repoId: req.repoId,
+        };
+      }
+      if (this.estopped) {
+        return { outcome: "denied", reason: "estop_active" };
+      }
     }
 
     this.seq += 1;
@@ -230,9 +304,52 @@ export class AfDelegationManager {
       taskSha256,
     });
     record.afRunId = submitted.afRunId;
-    record.status = "RUNNING";
     record.observedAt = this.now();
+    if (this.estopped) {
+      record.status = "CANCELLED";
+      return { outcome: "denied", reason: "estop_active" };
+    }
+    if (record.status === "CANCELLED") {
+      return { outcome: "denied", reason: "delegation_cancelled" };
+    }
+    record.status = "RUNNING";
     return { outcome: "submitted", delegation: { ...record } };
+  }
+
+  private checkImmutableOrAborted(record: AfDelegationRecord): DelegationVerifyOutcome | null {
+    if (record.status === "DONE_VERIFIED" && record.receipt) {
+      return {
+        status: "DONE_VERIFIED",
+        delegation: { ...record },
+        receipt: record.receipt,
+      };
+    }
+    if (record.status === "FAILED") {
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "delegation_already_failed",
+        countsTowardFailureStreak: false,
+      };
+    }
+    if (this.estopped) {
+      record.status = "CANCELLED";
+      return {
+        status: "CANCELLED",
+        delegation: { ...record },
+        reason: "estop_active",
+        countsTowardFailureStreak: false,
+      };
+    }
+    if (record.status === "CANCELLED") {
+      return {
+        status: "CANCELLED",
+        delegation: { ...record },
+        reason: "delegation_cancelled",
+        countsTowardFailureStreak: false,
+      };
+    }
+    return null;
   }
 
   async verifyCompletion(
@@ -243,14 +360,8 @@ export class AfDelegationManager {
     if (!record?.afRunId) {
       throw new Error(`Unknown or unsubmitted delegation: ${delegationId}`);
     }
-    if (record.status === "CANCELLED") {
-      return {
-        status: "CANCELLED",
-        delegation: { ...record },
-        reason: "delegation_cancelled",
-        countsTowardFailureStreak: false,
-      };
-    }
+    const preGuard = this.checkImmutableOrAborted(record);
+    if (preGuard) return preGuard;
 
     if (this.opts.allowSelfReportDoneForTest && opts.botSelfReportedDone) {
       const receipt: AfRunDeliverableReceipt = {
@@ -270,6 +381,8 @@ export class AfDelegationManager {
 
     const freshRead = await this.opts.controlBridge.readRunStatus(record.afRunId);
     record.observedAt = this.now();
+    const postReadGuard = this.checkImmutableOrAborted(record);
+    if (postReadGuard) return postReadGuard;
 
     if (!freshRead.fresh) {
       return {
@@ -330,10 +443,24 @@ export class AfDelegationManager {
       };
     }
 
+    if (typeof freshRead.diffSnapshot !== "string" || freshRead.diffSnapshot.trim().length === 0) {
+      record.status = "FAILED";
+      this.failedTaskKeys.add(repeatKey);
+      return {
+        status: "FAILED",
+        delegation: { ...record },
+        reason: "missing_diff_snapshot",
+        countsTowardFailureStreak: true,
+      };
+    }
+
     const tamper = await this.opts.tamperGate.evaluate({
       afRunId: record.afRunId,
-      diffSnapshot: freshRead.diffSnapshot ?? "",
+      diffSnapshot: freshRead.diffSnapshot,
     });
+    const postTamperGuard = this.checkImmutableOrAborted(record);
+    if (postTamperGuard) return postTamperGuard;
+
     if (!tamper.passed) {
       record.status = "FAILED";
       record.tamperVerdictSha256 = tamper.verdictSha256;
@@ -372,13 +499,16 @@ export class AfDelegationManager {
   cancelWaiting(delegationId: string): boolean {
     const rec = this.records.get(delegationId);
     if (!rec) return false;
-    if (rec.status === "DONE_VERIFIED" || rec.status === "FAILED") return false;
+    if (rec.status === "DONE_VERIFIED" || rec.status === "FAILED" || rec.status === "CANCELLED") {
+      return false;
+    }
     rec.status = "CANCELLED";
     return true;
   }
 
   estop(): number {
     this.estopped = true;
+    this.ownerApprovals.clear();
     let cancelled = 0;
     for (const rec of this.records.values()) {
       if (rec.status === "PENDING" || rec.status === "SUBMITTED" || rec.status === "RUNNING") {

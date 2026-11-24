@@ -9,9 +9,11 @@ import {
 
 const TURN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const TOKEN_RE = /^af_tok_([A-Za-z0-9_-]{1,64})_([0-9a-f]{32})$/;
-const HOST_PORT_RE = /^[a-z0-9.-]+(?::[0-9]{1,5})?$/;
 const DEFAULT_TTL_MS = 60 * 60_000;
 const MAX_TTL_MS = 24 * 60 * 60_000;
+const MAX_GRANTS = 4096;
+
+const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 
 const CLIENT_AUTH_HEADERS = new Set([
   "authorization",
@@ -61,6 +63,7 @@ export interface UpstreamFetchCall {
   method: string;
   headers: Record<string, string>;
   body?: string;
+  redirect: "manual";
 }
 
 export interface UpstreamFetchResponse {
@@ -89,6 +92,7 @@ export type BrokerForwardResult =
         | "token_revoked"
         | "token_expired"
         | "peer_mismatch"
+        | "invalid_method"
         | "invalid_path"
         | "upstream_override_rejected"
         | "redirect_blocked";
@@ -134,20 +138,66 @@ function hasControlBytes(value: string): boolean {
   return false;
 }
 
-function extractHostWithoutPort(hostPort: string): string {
-  const idx = hostPort.lastIndexOf(":");
-  return idx >= 0 ? hostPort.slice(0, idx) : hostPort;
+function canonicalizeUpstreamHost(
+  rawHost: string,
+  protocol: "https" | "http",
+): { host: string; hostname: string } {
+  if (!rawHost || hasControlBytes(rawHost) || /[/@\\?\s#]/.test(rawHost)) {
+    throw new Error(`Invalid upstreamHost: ${rawHost}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`${protocol}://${rawHost}/`);
+  } catch {
+    throw new Error(`Invalid upstreamHost: ${rawHost}`);
+  }
+  if (parsed.username || parsed.password || parsed.pathname !== "/") {
+    throw new Error(`Invalid upstreamHost: ${rawHost}`);
+  }
+  const host = normalizeHostname(parsed.host);
+  const hostname = normalizeHostname(parsed.hostname).replace(/^\[|\]$/g, "");
+  if (!host || !hostname) {
+    throw new Error(`Invalid upstreamHost: ${rawHost}`);
+  }
+  if (
+    isMetadataOrLocalHostname(hostname) ||
+    isSolverBlockedHost(hostname) ||
+    (isIP(hostname) !== 0 && isPrivateOrReservedIp(hostname))
+  ) {
+    throw new Error(`Upstream host rejected by egress policy: ${rawHost}`);
+  }
+  return { host, hostname };
 }
 
 function secretVariants(secret: string): string[] {
   if (!secret || secret.length < 4) return [];
   const rawBuf = Buffer.from(secret, "utf8");
+  const urlEnc = encodeURIComponent(secret);
+  const jsonEsc = JSON.stringify(secret).slice(1, -1);
+  const hexLower = rawBuf.toString("hex");
   const variants = new Set<string>([
     secret,
     rawBuf.toString("base64"),
     rawBuf.toString("base64url"),
-    encodeURIComponent(secret),
+    urlEnc,
+    urlEnc.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()),
+    jsonEsc,
+    hexLower,
+    hexLower.toUpperCase(),
   ]);
+  if (rawBuf.length >= 9) {
+    for (const prefixLen of [0, 1, 2]) {
+      const padded = Buffer.concat([Buffer.alloc(prefixLen, 0x41), rawBuf]);
+      const fullB64 = padded.toString("base64");
+      const start = prefixLen === 0 ? 0 : 4;
+      const end = fullB64.length - (fullB64.endsWith("==") ? 4 : fullB64.endsWith("=") ? 4 : 0);
+      const core = fullB64.slice(start, end);
+      if (core.length >= 8) {
+        variants.add(core);
+        variants.add(core.replaceAll("+", "-").replaceAll("/", "_"));
+      }
+    }
+  }
   return [...variants].filter((v) => v.length >= 4);
 }
 
@@ -198,6 +248,7 @@ export class CredentialBroker {
     if (this.estopped) {
       throw new Error("CredentialBroker is estopped");
     }
+    this.pruneInactiveGrants();
     if (!TURN_ID_RE.test(input.turnId)) {
       throw new Error("Invalid turnId");
     }
@@ -207,18 +258,8 @@ export class CredentialBroker {
     if (!input.secretValue) {
       throw new Error("Secret value is required");
     }
-    const upstreamHost = normalizeHostname(input.upstreamHost);
-    if (!HOST_PORT_RE.test(upstreamHost)) {
-      throw new Error(`Invalid upstreamHost: ${input.upstreamHost}`);
-    }
-    const hostOnly = extractHostWithoutPort(upstreamHost);
-    if (
-      isMetadataOrLocalHostname(hostOnly) ||
-      isSolverBlockedHost(hostOnly) ||
-      (isIP(hostOnly) !== 0 && isPrivateOrReservedIp(hostOnly))
-    ) {
-      throw new Error(`Upstream host rejected by egress policy: ${upstreamHost}`);
-    }
+    const protocol = input.upstreamProtocol ?? "https";
+    const { host: upstreamHost } = canonicalizeUpstreamHost(input.upstreamHost, protocol);
 
     const ttl = Math.max(1_000, Math.min(input.ttlMs ?? DEFAULT_TTL_MS, MAX_TTL_MS));
     const token = `af_tok_${input.turnId}_${randomBytes(16).toString("hex")}`;
@@ -235,7 +276,7 @@ export class CredentialBroker {
       turnId: input.turnId,
       provider: input.provider,
       upstreamHost,
-      upstreamProtocol: input.upstreamProtocol ?? "https",
+      upstreamProtocol: protocol,
       authHeaderName,
       authScheme,
       secretBuf: Buffer.from(input.secretValue, "utf8"),
@@ -280,6 +321,7 @@ export class CredentialBroker {
       grant.secretBuf.fill(0);
       revoked += 1;
     }
+    this.pruneInactiveGrants();
     return revoked;
   }
 
@@ -292,6 +334,7 @@ export class CredentialBroker {
       grant.secretBuf.fill(0);
       revoked += 1;
     }
+    this.pruneInactiveGrants();
     return revoked;
   }
 
@@ -314,6 +357,7 @@ export class CredentialBroker {
   }
 
   activeGrantCount(): number {
+    this.pruneInactiveGrants();
     const now = this.now();
     let count = 0;
     for (const g of this.grants.values()) {
@@ -332,6 +376,15 @@ export class CredentialBroker {
         status: 401,
         code: "estop_active",
         message: "Broker is estopped",
+      };
+    }
+    const method = request.method.trim().toUpperCase();
+    if (!ALLOWED_METHODS.has(method)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_method",
+        message: `Unsupported HTTP method: ${request.method}`,
       };
     }
     if (!TOKEN_RE.test(request.token)) {
@@ -409,7 +462,12 @@ export class CredentialBroker {
       for (const [k, v] of Object.entries(incomingHeaders)) {
         const lower = k.toLowerCase();
         if (!OVERRIDE_HEADERS.has(lower)) continue;
-        if (lower === "host" && normalizeHostname(v) === grant.upstreamHost) continue;
+        if (lower === "host") {
+          try {
+            const parsedHost = new URL(`${grant.upstreamProtocol}://${v.trim()}/`);
+            if (normalizeHostname(parsedHost.host) === grant.upstreamHost) continue;
+          } catch {}
+        }
         return {
           ok: false,
           status: 403,
@@ -467,12 +525,41 @@ export class CredentialBroker {
         };
       }
     }
+
     const response = await upstreamFetch({
       url: upstreamUrl,
-      method: request.method.toUpperCase(),
+      method,
       headers: sanitizedHeaders,
       body: request.body,
+      redirect: "manual",
     });
+
+    if (this.estopped) {
+      return {
+        ok: false,
+        status: 401,
+        code: "estop_active",
+        message: "Broker estopped during upstream request",
+      };
+    }
+    if (grant.revokedAt !== null) {
+      return {
+        ok: false,
+        status: 401,
+        code: "token_revoked",
+        message: "Broker token revoked during upstream request",
+      };
+    }
+    if (this.now() >= grant.expiresAt) {
+      grant.revokedAt = this.now();
+      grant.secretBuf.fill(0);
+      return {
+        ok: false,
+        status: 401,
+        code: "token_expired",
+        message: "Broker token expired during upstream request",
+      };
+    }
 
     if (response.status >= 300 && response.status < 400) {
       const loc = Object.entries(response.headers ?? {}).find(
@@ -481,12 +568,16 @@ export class CredentialBroker {
       if (loc && !this.opts.disableUpstreamPinForTest) {
         try {
           const resolved = new URL(loc, upstreamUrl);
-          if (normalizeHostname(resolved.host) !== grant.upstreamHost) {
+          const expectedProtocol = `${grant.upstreamProtocol}:`;
+          if (
+            normalizeHostname(resolved.host) !== grant.upstreamHost ||
+            resolved.protocol !== expectedProtocol
+          ) {
             return {
               ok: false,
               status: 403,
               code: "redirect_blocked",
-              message: "Upstream redirect to non-pinned host rejected",
+              message: "Upstream redirect to non-pinned host or downgraded scheme rejected",
             };
           }
         } catch {
@@ -521,10 +612,24 @@ export class CredentialBroker {
     };
   }
 
+  private pruneInactiveGrants(): void {
+    const now = this.now();
+    for (const [hash, grant] of this.grants) {
+      if (grant.revokedAt === null && now >= grant.expiresAt) {
+        grant.revokedAt = now;
+        grant.secretBuf.fill(0);
+      }
+      if (this.grants.size > MAX_GRANTS && grant.revokedAt !== null) {
+        this.grants.delete(hash);
+      }
+    }
+  }
+
   private collectActiveSecrets(currentSecret: string): string[] {
     const out = new Set<string>([currentSecret]);
+    const now = this.now();
     for (const grant of this.grants.values()) {
-      if (grant.revokedAt === null) {
+      if (grant.revokedAt === null && now < grant.expiresAt) {
         const s = grant.secretBuf.toString("utf8");
         if (s) out.add(s);
       }

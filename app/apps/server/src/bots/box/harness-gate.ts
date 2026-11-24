@@ -5,6 +5,8 @@ const INTERNAL_BOT_PREFIX = "/api/internal/bot/";
 const DEFAULT_CAP_TTL_MS = 60 * 60_000;
 const MAX_CAP_TTL_MS = 24 * 60 * 60_000;
 const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_TICKETS = 1024;
+const MIN_SIGNING_KEY_BYTES = 16;
 const CAP_PREFIX = "af_cap_";
 const WS_TICKET_RE = /^af_wst_[0-9a-f]{32}$/;
 
@@ -15,6 +17,8 @@ const CapPayloadSchema = z
     runId: z.string().min(1).max(128),
     turnId: z.string().min(1).max(128),
     routes: z.array(z.string().min(1).max(256)).min(1).max(64),
+    epoch: z.number().int().nonnegative(),
+    iat: z.number().int().nonnegative(),
     exp: z.number().int().positive(),
   })
   .strict();
@@ -87,7 +91,9 @@ interface StoredWsTicket {
   runId: string;
   turnId: string;
   path: string;
-  peerSocketId?: string;
+  peerSocketBuf: Buffer;
+  epoch: number;
+  issuedAt: number;
   expiresAt: number;
   consumed: boolean;
 }
@@ -106,6 +112,11 @@ function hasControlOrBadChars(value: string): boolean {
   return value.includes("\\");
 }
 
+function safeEqualBuf(a: Buffer, b: Buffer): boolean {
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 export function normalizeInternalBotPath(rawPath: string): string | null {
   if (!rawPath || hasControlOrBadChars(rawPath)) return null;
   const queryIdx = rawPath.indexOf("?");
@@ -118,14 +129,16 @@ export function normalizeInternalBotPath(rawPath: string): string | null {
         : hashIdx;
   const pathOnly = cut >= 0 ? rawPath.slice(0, cut) : rawPath;
   if (!pathOnly.startsWith("/") || pathOnly.includes("//")) return null;
-  if (/%2e|%2f|%5c|%00/i.test(pathOnly)) return null;
+  if (/%2e|%2f|%5c|%00|%25/i.test(pathOnly)) return null;
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathOnly);
   } catch {
     return null;
   }
-  if (hasControlOrBadChars(decoded) || decoded.includes("//")) return null;
+  if (hasControlOrBadChars(decoded) || decoded.includes("//") || decoded.includes("%")) {
+    return null;
+  }
   const segments = decoded.split("/");
   for (const seg of segments) {
     if (seg === "." || seg === "..") return null;
@@ -152,12 +165,19 @@ export class HarnessGate {
   private readonly revokedBots = new Set<string>();
   private readonly wsTickets = new Map<string, StoredWsTicket>();
   private estopped = false;
+  private estopEpoch = 0;
 
   constructor(private readonly opts: HarnessGateOptions = {}) {
-    this.key =
-      typeof opts.signingKey === "string"
-        ? Buffer.from(opts.signingKey, "utf8")
-        : (opts.signingKey ?? randomBytes(32));
+    const resolvedKey =
+      opts.signingKey === undefined
+        ? randomBytes(32)
+        : typeof opts.signingKey === "string"
+          ? Buffer.from(opts.signingKey, "utf8")
+          : opts.signingKey;
+    if (resolvedKey.length < MIN_SIGNING_KEY_BYTES) {
+      throw new Error(`signingKey must be at least ${MIN_SIGNING_KEY_BYTES} bytes`);
+    }
+    this.key = resolvedKey;
     this.now = opts.now ?? Date.now;
   }
 
@@ -176,6 +196,7 @@ export class HarnessGate {
       }
       normalizedRoutes.push(r);
     }
+    const issuedAt = this.now();
     const ttl = Math.max(1_000, Math.min(input.ttlMs ?? DEFAULT_CAP_TTL_MS, MAX_CAP_TTL_MS));
     const claims: CapabilityPayload = {
       jti: randomBytes(16).toString("hex"),
@@ -183,7 +204,9 @@ export class HarnessGate {
       runId: input.runId,
       turnId: input.turnId,
       routes: normalizedRoutes,
-      exp: this.now() + ttl,
+      epoch: this.estopEpoch,
+      iat: issuedAt,
+      exp: issuedAt + ttl,
     };
     const encoded = Buffer.from(JSON.stringify(claims), "utf8").toString("base64url");
     const sig = this.sign(encoded);
@@ -242,20 +265,27 @@ export class HarnessGate {
   issueWsTicket(input: {
     capToken: string;
     path: string;
-    peerSocketId?: string;
+    peerSocketId: string;
   }): { ok: true; ticket: IssuedWsTicket } | { ok: false; status: 401 | 403 | 404; code: string } {
+    if (!input.peerSocketId || hasControlOrBadChars(input.peerSocketId)) {
+      return { ok: false, status: 401, code: "invalid_peer" };
+    }
     const auth = this.authorizeRequest({ token: input.capToken, path: input.path });
     if (!auth.ok) {
       return { ok: false, status: auth.status, code: auth.code };
     }
+    this.pruneWsTickets();
     const ticket = `af_wst_${randomBytes(16).toString("hex")}`;
-    const expiresAt = this.now() + WS_TICKET_TTL_MS;
+    const issuedAt = this.now();
+    const expiresAt = issuedAt + WS_TICKET_TTL_MS;
     this.wsTickets.set(ticket, {
       botId: auth.claims.botId,
       runId: auth.claims.runId,
       turnId: auth.claims.turnId,
       path: auth.normalizedPath,
-      peerSocketId: input.peerSocketId,
+      peerSocketBuf: Buffer.from(input.peerSocketId, "utf8"),
+      epoch: this.estopEpoch,
+      issuedAt,
       expiresAt,
       consumed: false,
     });
@@ -275,7 +305,7 @@ export class HarnessGate {
   consumeWsTicket(input: {
     ticket: string;
     path: string;
-    peerSocketId?: string;
+    peerSocketId: string;
   }): WsTicketConsumeResult {
     const normalizedPath = normalizeInternalBotPath(input.path);
     if (!this.opts.disableRouteFenceForTest && normalizedPath === null) {
@@ -319,7 +349,11 @@ export class HarnessGate {
         message: "WS ticket already consumed",
       };
     }
-    if (this.revokedTurns.has(stored.turnId) || this.revokedBots.has(stored.botId)) {
+    if (
+      this.revokedTurns.has(stored.turnId) ||
+      this.revokedBots.has(stored.botId) ||
+      stored.epoch !== this.estopEpoch
+    ) {
       stored.consumed = true;
       return {
         ok: false,
@@ -346,7 +380,7 @@ export class HarnessGate {
         message: "WS ticket path mismatch",
       };
     }
-    if (stored.peerSocketId !== undefined && stored.peerSocketId !== input.peerSocketId) {
+    if (!safeEqualBuf(Buffer.from(input.peerSocketId, "utf8"), stored.peerSocketBuf)) {
       return {
         ok: false,
         status: 401,
@@ -374,11 +408,20 @@ export class HarnessGate {
 
   estop(): void {
     this.estopped = true;
+    this.estopEpoch += 1;
     for (const t of this.wsTickets.values()) t.consumed = true;
   }
 
   clearEstop(): void {
     this.estopped = false;
+  }
+
+  private pruneWsTickets(): void {
+    if (this.wsTickets.size < MAX_WS_TICKETS) return;
+    const now = this.now();
+    for (const [k, v] of this.wsTickets) {
+      if (v.consumed || now >= v.expiresAt) this.wsTickets.delete(k);
+    }
   }
 
   private sign(encoded: string): string {
@@ -440,11 +483,25 @@ export class HarnessGate {
       };
     }
     const claims = parsed.data;
-    if (this.revokedTurns.has(claims.turnId) || this.revokedBots.has(claims.botId)) {
-      return { ok: false, status: 401, code: "token_revoked", message: "Capability token revoked" };
+    if (
+      this.revokedTurns.has(claims.turnId) ||
+      this.revokedBots.has(claims.botId) ||
+      claims.epoch !== this.estopEpoch
+    ) {
+      return {
+        ok: false,
+        status: 401,
+        code: "token_revoked",
+        message: "Capability token revoked",
+      };
     }
     if (this.now() >= claims.exp) {
-      return { ok: false, status: 401, code: "token_expired", message: "Capability token expired" };
+      return {
+        ok: false,
+        status: 401,
+        code: "token_expired",
+        message: "Capability token expired",
+      };
     }
     return { ok: true, claims };
   }

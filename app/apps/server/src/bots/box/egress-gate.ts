@@ -106,6 +106,7 @@ function isPrivateIpv4Uint32(ip: number): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 0 && c === 0) return true;
   if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
   if (a === 192 && b === 168) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
   if (a === 198 && b === 51 && c === 100) return true;
@@ -172,6 +173,10 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     if (w0 === 0x0100 && w1 === 0 && w2 === 0 && w3 === 0) return true;
     if (w0 === 0x2001 && w1 === 0x0db8) return true;
     if ((w0 | w1 | w2 | w3 | w4) === 0 && (w5 === 0xffff || w5 === 0x0000)) {
+      const embedded = ((w6 << 16) | w7) >>> 0;
+      return isPrivateIpv4Uint32(embedded);
+    }
+    if ((w0 | w1 | w2 | w3) === 0 && w4 === 0xffff && w5 === 0x0000) {
       const embedded = ((w6 << 16) | w7) >>> 0;
       return isPrivateIpv4Uint32(embedded);
     }
