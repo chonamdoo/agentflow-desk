@@ -114,7 +114,8 @@ export interface ProgressiveSkillLoaderOptions {
   readonly approvals: ApprovalsPort;
   readonly jail: JailSpawnPort;
   readonly clock: ClockPort;
-  readonly scratchRoot?: string;
+  readonly scratchRoot: string;
+  readonly scriptActionClass?: "write_scoped" | "write_external" | "destructive";
   readonly secretScanner?: SecretScanPort;
   readonly blobSpill?: BlobSpillPort;
   readonly activationBudgetBytes?: number;
@@ -187,7 +188,8 @@ export class ProgressiveSkillLoader {
   private readonly approvals: ApprovalsPort;
   private readonly jail: JailSpawnPort;
   private readonly clock: ClockPort;
-  private readonly scratchRoot?: string;
+  private readonly scratchRoot: string;
+  private readonly scriptActionClass: "write_scoped" | "write_external" | "destructive";
   private readonly secretScanner: SecretScanPort;
   private readonly blobSpill?: BlobSpillPort;
   private readonly activationBudgetBytes: number;
@@ -203,6 +205,14 @@ export class ProgressiveSkillLoader {
         `activationBudgetBytes must be between 1 and ${P45_SKILL_LIMITS.maxActivationBudgetBytes}`,
       );
     }
+    const cleanScratch = opts.scratchRoot.trim();
+    if (cleanScratch.length === 0) {
+      throw new Error("scratchRoot must be a non-empty path");
+    }
+    const actionClass = opts.scriptActionClass ?? "write_scoped";
+    if (!ALLOWED_SCRIPT_ACTION_CLASSES.has(actionClass)) {
+      throw new Error(`Invalid scriptActionClass '${actionClass}'`);
+    }
     this.store = opts.store;
     this.fs = opts.fs;
     this.estop = opts.estop;
@@ -210,7 +220,8 @@ export class ProgressiveSkillLoader {
     this.approvals = opts.approvals;
     this.jail = opts.jail;
     this.clock = opts.clock;
-    this.scratchRoot = opts.scratchRoot;
+    this.scratchRoot = cleanScratch;
+    this.scriptActionClass = actionClass;
     this.secretScanner = opts.secretScanner ?? defaultP45SecretScanner;
     this.blobSpill = opts.blobSpill;
     this.activationBudgetBytes = budget;
@@ -639,9 +650,7 @@ export class ProgressiveSkillLoader {
     readonly botId: string;
     readonly skillId: string;
     readonly relPath: string;
-    readonly scratchRoot?: string;
     readonly cwd: string;
-    readonly actionClass?: "write_scoped" | "write_external" | "destructive";
     readonly taint: 0 | 1;
     readonly policyEpoch: number;
     readonly args?: Readonly<Record<string, string>>;
@@ -714,17 +723,9 @@ export class ProgressiveSkillLoader {
       return { status: "refused", code: "E_SKILL_SCRIPT_CHANGED" };
     }
 
-    const effectiveScratchRoot = this.scratchRoot ?? input.scratchRoot;
-    if (!effectiveScratchRoot) {
-      return { status: "refused", code: "E_WF_CODE_IN_REPO" };
-    }
-    if (this.scratchRoot && input.scratchRoot && input.scratchRoot !== this.scratchRoot) {
-      return { status: "refused", code: "E_WF_CODE_IN_REPO" };
-    }
-
     const env: Record<string, string> = {
       PATH: "/usr/bin:/bin",
-      HOME: effectiveScratchRoot,
+      HOME: this.scratchRoot,
       LANG: "C.UTF-8",
     };
     const seenEnvKeys = new Set<string>();
@@ -750,15 +751,18 @@ export class ProgressiveSkillLoader {
       env[envKey] = v;
     }
 
-    const cwdCheck = assertNonRepoScratchCwd(input.cwd, effectiveScratchRoot);
+    const cwdCheck = assertNonRepoScratchCwd(input.cwd, this.scratchRoot);
     if (!cwdCheck.ok) {
       return { status: "refused", code: "E_WF_CODE_IN_REPO" };
     }
 
-    const actionClass: P45ActionClass =
-      input.actionClass && ALLOWED_SCRIPT_ACTION_CLASSES.has(input.actionClass)
-        ? input.actionClass
-        : "write_scoped";
+    const safeTimeout =
+      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+        ? Math.floor(input.timeoutMs)
+        : 30_000;
+    const timeoutMs = Math.max(100, Math.min(safeTimeout, P45_SKILL_LIMITS.maxScriptTimeoutMs));
+
+    const actionClass: P45ActionClass = this.scriptActionClass;
     const execPayloadSha256 = sha256Hex(
       canonicalJson([
         "skill_run_script",
@@ -767,6 +771,8 @@ export class ProgressiveSkillLoader {
         input.skillId,
         cleanRel,
         liveRead.sha256,
+        cwdCheck.realCwd,
+        timeoutMs,
         rawArgs,
       ]),
     );
@@ -801,11 +807,6 @@ export class ProgressiveSkillLoader {
       }
     }
 
-    const safeTimeout =
-      typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
-        ? Math.floor(input.timeoutMs)
-        : 30_000;
-    const timeoutMs = Math.max(100, Math.min(safeTimeout, P45_SKILL_LIMITS.maxScriptTimeoutMs));
     const spawnRes = await this.jail.run({
       file: cleanRel,
       scriptBytes: liveRead.bytes,

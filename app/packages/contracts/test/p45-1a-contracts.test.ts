@@ -129,6 +129,9 @@ describe("P4.5-1A Contracts (Scenarios, 12 ActionClass, PinnedLanEndpoint & Prog
     expect(isPublicHttpsUrl("https://10.0.0.1.sslip.io/v1")).toBe(false);
     expect(isPublicHttpsUrl("https://[::ffff:7f00:1]/v1")).toBe(false);
     expect(isPublicHttpsUrl("https://[ff02::1]/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://[64:ff9b::1.2.3.4]/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://[2002:7f00:1::1]/v1")).toBe(false);
+    expect(isPublicHttpsUrl("https://[2001::1]/v1")).toBe(false);
     expect(isPublicHttpsUrl("https://user:pass@api.example.com/v1")).toBe(false);
 
     expect(isValidPinnedEndpointIp("192.168.1.10", "http_pinned_lan")).toBe(true);
@@ -268,6 +271,29 @@ describe("P4.5-1A Contracts (Scenarios, 12 ActionClass, PinnedLanEndpoint & Prog
         executionProfile: "af_delegate_only",
         deliverables: [
           { deliverableId: "af", type: "af_run", required: true, signoffRequired: false },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      ScenarioPackV1Schema.safeParse({
+        ...validBase,
+        routines: [
+          {
+            routineId: "dup-rt",
+            title: "One",
+            triggerKind: "cron",
+            promptMd: "A",
+            paused: true,
+            authorityCeiling: 0,
+          },
+          {
+            routineId: "dup-rt",
+            title: "Two",
+            triggerKind: "cron",
+            promptMd: "B",
+            paused: true,
+            authorityCeiling: 0,
+          },
         ],
       }).success,
     ).toBe(false);

@@ -5,7 +5,12 @@ import {
   SkillManifestEntrySchema,
   type SkillOrigin,
 } from "../../../../../packages/contracts/src/p45-skills";
-import { canonicalJson, defaultP45SecretScanner, runInP45SavepointTx } from "./scenario-ports";
+import {
+  canonicalJson,
+  defaultP45SecretScanner,
+  runInP45SavepointTx,
+  type SecretScanPort,
+} from "./scenario-ports";
 import { stripHiddenUnicode } from "./skill-frontmatter";
 
 export interface BotSkillCatalogRecord {
@@ -191,9 +196,14 @@ function mapActivationRow(row: RawActivationRow): BotRunSkillActivationRecord {
 
 export class SkillCatalogStore {
   private readonly db: DatabaseSync;
+  private readonly secretScanner: SecretScanPort;
 
-  constructor(db: DatabaseSync, opts: { readonly skipSchemaInit?: boolean } = {}) {
+  constructor(
+    db: DatabaseSync,
+    opts: { readonly skipSchemaInit?: boolean; readonly secretScanner?: SecretScanPort } = {},
+  ) {
     this.db = db;
+    this.secretScanner = opts.secretScanner ?? defaultP45SecretScanner;
     this.db.exec("PRAGMA foreign_keys = ON;");
     if (!opts.skipSchemaInit) {
       ensureP45SkillCatalogSchema(this.db);
@@ -226,7 +236,7 @@ export class SkillCatalogStore {
         .cleaned.replace(/[\r\n\t]+/g, " ")
         .trim(),
     );
-    const metaCheck = defaultP45SecretScanner.scan(
+    const metaCheck = this.secretScanner.scan(
       `${cleanName}\n${cleanDesc}\n${cleanTriggers.join(" ")}`,
     );
     if (!metaCheck.clean) {

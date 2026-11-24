@@ -576,6 +576,67 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
     expect(grokPreview.lossReport.droppedKeys.every((k) => k.length <= 128)).toBe(true);
     expect(grokPreview.pack?.routines[0]?.paused).toBe(true);
 
+    const dupRecipePreview = importer.previewInstall({
+      ownerId: "owner-1",
+      format: "native_recipe_v2",
+      files: [
+        {
+          relPath: "recipe.json",
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: "Dup Test",
+            role: "Checks routine dedup and skill collision",
+            soulTemplate: "Safe body.",
+            routines: [
+              { name: "Daily Check", triggerKind: "cron", instruction: "One" },
+              { name: "Daily Check", triggerKind: "cron", instruction: "Two" },
+            ],
+          }),
+        },
+      ],
+    });
+    expect(dupRecipePreview.hasBlockers).toBe(false);
+    expect(dupRecipePreview.pack?.routines.map((r) => r.routineId)).toEqual([
+      "daily-check",
+      "daily-check-2",
+    ]);
+
+    const dupRecipeSkill = importer.previewInstall({
+      ownerId: "owner-1",
+      format: "native_recipe_v2",
+      files: [
+        {
+          relPath: "recipe.json",
+          contentUtf8: JSON.stringify({
+            schema: "agentflow.bot-recipe/2",
+            name: "Dup Skill Recipe",
+            role: "Checks skillId collision",
+            soulTemplate: "Safe body.",
+            skills: [
+              { skillId: "a_b", gitCommit: "a".repeat(40) },
+              { skillId: "a-b", gitCommit: "a".repeat(40) },
+            ],
+          }),
+        },
+      ],
+    });
+    expect(dupRecipeSkill.hasBlockers).toBe(true);
+    expect(dupRecipeSkill.findings.some((f) => f.code === "path_collision_blocked")).toBe(true);
+
+    const badCommitArg = importer.previewInstall({
+      ownerId: "owner-1",
+      format: "agent_skill_dir",
+      gitCommit: "not-a-sha",
+      files: [
+        {
+          relPath: "SKILL.md",
+          contentUtf8: "---\nname: bad-sha\ndescription: Bad commit format\n---\n\nBody.\n",
+        },
+      ],
+    });
+    expect(badCommitArg.hasBlockers).toBe(true);
+    expect(badCommitArg.findings.some((f) => f.code === "missing_git_commit_blocked")).toBe(true);
+
     const missingCommitSkill = importer.previewInstall({
       ownerId: "owner-1",
       format: "agent_skill_dir",
@@ -957,7 +1018,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 0,
         policyEpoch: 1,
@@ -1038,7 +1098,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 0,
         policyEpoch: 1,
@@ -1083,7 +1142,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: repoScratch,
         taint: 0,
         policyEpoch: 1,
@@ -1098,7 +1156,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 0,
         policyEpoch: 1,
@@ -1113,7 +1170,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 1,
         policyEpoch: 1,
@@ -1128,7 +1184,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 0,
         policyEpoch: 1,
@@ -1143,8 +1198,7 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot: botsHome,
-        cwd: cleanScratchCwd,
+        cwd: botsHome,
         taint: 0,
         policyEpoch: 1,
       }),
@@ -1156,7 +1210,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
       botId,
       skillId: "skill-001",
       relPath: "scripts/run.sh",
-      scratchRoot,
       cwd: cleanScratchCwd,
       taint: 0,
       policyEpoch: 1,
@@ -1215,6 +1268,7 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
       approvals: approvals.port,
       jail,
       clock: { nowMs: () => nowMs },
+      scratchRoot,
     });
     expect(toctouLoader.activate("run-toctou", botToctou, "skill-t")).toEqual({
       status: "refused",
@@ -1236,7 +1290,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
         botId,
         skillId: "skill-001",
         relPath: "scripts/run.sh",
-        scratchRoot,
         cwd: cleanScratchCwd,
         taint: 0,
         policyEpoch: 1,
@@ -1274,7 +1327,6 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
           botId,
           skillId: "skill-003",
           relPath: "scripts/run.sh",
-          scratchRoot,
           cwd: cleanScratchCwd,
           taint: 0,
           policyEpoch: 1,
@@ -1282,6 +1334,16 @@ describe("P4.5-1A Scenarios, 8 Built-In Packs & 3-Stage Progressive SKILL.md Loa
       ).status,
     ).toBe("executed");
     clearVitestFaults(loader);
+
+    const prevVitestEnv = process.env.VITEST;
+    try {
+      process.env.VITEST = "false";
+      expect(() => attachVitestFault(loader, "disableActivationGate")).toThrow(
+        /E_FAULT_HARNESS_OUTSIDE_VITEST/,
+      );
+    } finally {
+      process.env.VITEST = prevVitestEnv;
+    }
 
     attachVitestFault(loader, "disableActivationGate");
     expect(

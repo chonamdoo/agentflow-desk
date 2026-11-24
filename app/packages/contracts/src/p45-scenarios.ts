@@ -203,8 +203,17 @@ function isIpv6Multicast(g: readonly number[]): boolean {
   return ((g[0] ?? 0) & 0xff00) === 0xff00;
 }
 
-function isIpv6Documentation(g: readonly number[]): boolean {
-  return g[0] === 0x2001 && g[1] === 0x0db8;
+function isIpv6SpecialRange(g: readonly number[]): boolean {
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true;
+  if (g[0] === 0x2001 && g[1] === 0x0002 && g[2] === 0x0000) return true;
+  if (g[0] === 0x2002) return true;
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return true;
+  }
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  return false;
 }
 
 export function isPublicHttpsUrl(rawUrl: string): boolean {
@@ -228,7 +237,7 @@ export function isPublicHttpsUrl(rawUrl: string): boolean {
       isIpv6Ula(groups) ||
       isIpv6LinkLocalOrSiteLocal(groups) ||
       isIpv6Multicast(groups) ||
-      isIpv6Documentation(groups)
+      isIpv6SpecialRange(groups)
     ) {
       return false;
     }
@@ -483,6 +492,45 @@ export const ScenarioPackV1Schema = z
         path: ["pinnedLanEndpoints"],
         message: "pinnedLanEndpoints are permitted only on hardware domain packs",
       });
+    }
+    const skillIds = new Set<string>();
+    for (let i = 0; i < val.skills.length; i += 1) {
+      const sid = val.skills[i]?.skillId;
+      if (sid && skillIds.has(sid)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["skills", i, "skillId"],
+          message: `Duplicate skillId '${sid}'`,
+        });
+      } else if (sid) {
+        skillIds.add(sid);
+      }
+    }
+    const routineIds = new Set<string>();
+    for (let i = 0; i < val.routines.length; i += 1) {
+      const rid = val.routines[i]?.routineId;
+      if (rid && routineIds.has(rid)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["routines", i, "routineId"],
+          message: `Duplicate routineId '${rid}'`,
+        });
+      } else if (rid) {
+        routineIds.add(rid);
+      }
+    }
+    const slotNames = new Set<string>();
+    for (let i = 0; i < val.connectorSlots.length; i += 1) {
+      const slot = val.connectorSlots[i]?.slot;
+      if (slot && slotNames.has(slot)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["connectorSlots", i, "slot"],
+          message: `Duplicate connector slot '${slot}'`,
+        });
+      } else if (slot) {
+        slotNames.add(slot);
+      }
     }
   });
 export type ScenarioPackV1 = z.infer<typeof ScenarioPackV1Schema>;

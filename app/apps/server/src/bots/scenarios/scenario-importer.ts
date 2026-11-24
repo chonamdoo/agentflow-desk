@@ -68,7 +68,6 @@ export const IMPORT_KEY_MAPS = Object.freeze({
     "description",
     "setupNote",
     "brief",
-    "scope",
     "agents",
     "bots",
     "chiefOfStaff",
@@ -102,16 +101,10 @@ export const IMPORT_KEY_MAPS = Object.freeze({
     "name",
     "version",
     "description",
-    "author",
-    "license",
-    "keywords",
-    "homepage",
-    "repository",
     "resolvedSha",
     "gitCommit",
     "skills",
     "mcpServers",
-    "guards",
   ] as const),
 });
 
@@ -125,7 +118,21 @@ function clampText(raw: string, maxChars: number): string {
   const cleaned = stripHiddenUnicode(raw)
     .cleaned.replace(/[\r\n\t]+/g, " ")
     .trim();
-  return cleaned.length <= maxChars ? cleaned : cleaned.slice(0, maxChars);
+  const points = Array.from(cleaned);
+  return points.length <= maxChars ? cleaned : points.slice(0, maxChars).join("");
+}
+
+function allocateUniqueSlug(desired: string, fallback: string, seen: Set<string>): string {
+  const base = toSlug(desired, fallback);
+  let candidate = base;
+  let suffix = 2;
+  while (seen.has(candidate)) {
+    const stem = base.slice(0, 42).replace(/[-_]+$/g, "");
+    candidate = toSlug(`${stem || fallback}-${suffix}`, `${fallback}-${suffix}`);
+    suffix += 1;
+  }
+  seen.add(candidate);
+  return candidate;
 }
 
 function pushFinding(
@@ -408,10 +415,14 @@ export class ScenarioImporter {
     let droppedMultiAgentTopology = false;
     let droppedChiefOfStaff = false;
 
-    const suppliedGitCommit =
-      typeof input.gitCommit === "string" && GIT_COMMIT_RE.test(input.gitCommit)
-        ? input.gitCommit
-        : null;
+    let suppliedGitCommit: string | null = null;
+    if (input.gitCommit !== undefined) {
+      if (GIT_COMMIT_RE.test(input.gitCommit)) {
+        suppliedGitCommit = input.gitCommit;
+      } else {
+        pushFinding(findings, "missing_git_commit_blocked", "blocker", "input.gitCommit");
+      }
+    }
 
     const decoded = decodeBundleFiles(input.files, findings);
     const bundleSha256 = decoded
@@ -786,6 +797,7 @@ export class ScenarioImporter {
     }
 
     const routines: ScenarioRoutineSpec[] = [];
+    const seenRoutineIds = new Set<string>();
     if (Array.isArray(parsed.routines)) {
       for (
         let i = 0;
@@ -826,9 +838,10 @@ export class ScenarioImporter {
             120,
           ) || `Routine ${i + 1}`;
         routines.push({
-          routineId: toSlug(
+          routineId: allocateUniqueSlug(
             typeof obj.name === "string" ? obj.name : `routine-${i + 1}`,
             `routine-${i + 1}`,
+            seenRoutineIds,
           ),
           title: routineTitle,
           triggerKind:
@@ -848,6 +861,7 @@ export class ScenarioImporter {
     }
 
     const skills: ScenarioSkillPin[] = [];
+    const seenSkillIds = new Set<string>();
     if (Array.isArray(parsed.skills)) {
       for (
         let i = 0;
@@ -861,6 +875,11 @@ export class ScenarioImporter {
           typeof obj.skillId === "string" ? obj.skillId : `skill-${i + 1}`,
           `skill-${i + 1}`,
         );
+        if (seenSkillIds.has(skillId)) {
+          pushFinding(ctx.findings, "path_collision_blocked", "blocker", `skills[${i}].skillId`);
+          continue;
+        }
+        seenSkillIds.add(skillId);
         const gitCommit =
           typeof obj.gitCommit === "string" && GIT_COMMIT_RE.test(obj.gitCommit)
             ? obj.gitCommit
@@ -1084,9 +1103,15 @@ export class ScenarioImporter {
         ? frontmatterValues.summary
         : typeof frontmatterValues.description === "string"
           ? frontmatterValues.description
-          : "Imported BotMRR Markdown scenario";
+          : typeof frontmatterValues.tagline === "string"
+            ? frontmatterValues.tagline
+            : "Imported BotMRR Markdown scenario";
     const setupRaw =
-      typeof frontmatterValues.setupNote === "string" ? frontmatterValues.setupNote : "";
+      typeof frontmatterValues.setupNote === "string"
+        ? frontmatterValues.setupNote
+        : typeof frontmatterValues.brief === "string"
+          ? frontmatterValues.brief
+          : "";
 
     const title = truncateUtf8Safe(
       sanitizeImportedText(titleRaw, "title", this.secretScanner, ctx.findings, true),
@@ -1264,6 +1289,7 @@ export class ScenarioImporter {
     }
 
     const routines: ScenarioRoutineSpec[] = [];
+    const seenRoutineIds = new Set<string>();
     if (Array.isArray(parsed.routines)) {
       for (
         let i = 0;
@@ -1294,9 +1320,10 @@ export class ScenarioImporter {
             120,
           ) || `Routine ${i + 1}`;
         routines.push({
-          routineId: toSlug(
+          routineId: allocateUniqueSlug(
             typeof obj.id === "string" ? obj.id : `routine-${i + 1}`,
             `routine-${i + 1}`,
+            seenRoutineIds,
           ),
           title: routineTitle,
           triggerKind:
