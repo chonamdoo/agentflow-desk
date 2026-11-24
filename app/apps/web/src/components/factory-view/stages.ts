@@ -314,6 +314,8 @@ export function placeOf(
     case "merged":
       return sameLocalDay(w.mergedAt ?? w.updatedAt, now) ? "merged" : null;
     case "failed":
+      // A failure outside its code goes back by itself, to review when its PR is open (and
+      // within the last day, as the server keeps them); others that need nothing are old news.
       if (w.recovering) {
         if (ownsOpenPr(w, pr)) return "reviewing";
         return now - Date.parse(w.finishedAt ?? w.updatedAt) < DAY_MS ? "building" : null;
@@ -321,6 +323,8 @@ export function placeOf(
       if (ownsOpenPr(w, pr) && nonActionableWaitOf(w, pr, session)) return "reviewing";
       return null;
     default:
+      // Ignored (counted on Intake), rejected and reverted (counted in the stats); escalated
+      // work always needs you.
       return null;
   }
 }
@@ -339,7 +343,9 @@ export function stateOf(
   }
   if (nonActionableWaitOf(w, pr, session)) return "waiting";
   if (w.stage === "failed") return "failed";
+  // Its spec waits for a person's approval before it is built.
   if (w.stage === "building" && w.specApproval === "pending") return "person";
+  // Done: nothing left for anyone to do.
   if (w.stage === "merged") return "waiting";
   if (pr?.state === "waiting_for_you") return "person";
   if (w.stage === "watching") return "running";
@@ -382,6 +388,7 @@ export function viewPipeline(
   const needsYou: ViewCard[] = [];
   const superseded: ViewSupersededItem[] = [];
   const seen = new Set<string>();
+  // `viewRecent` holds the finished work the view needs beyond the capped `recent` list.
   for (const w of [...f.backlog, ...f.inProgress, ...f.viewRecent, ...f.recent]) {
     if (seen.has(w.id)) continue;
     seen.add(w.id);
@@ -423,9 +430,11 @@ export function viewPipeline(
     };
     (place === "needs_you" ? needsYou : stages[place]).push(card);
   }
+  // Longest-waiting first where the server's order doesn't already say who goes next.
   const oldest = (a: ViewCard, b: ViewCard) => Date.parse(a.since) - Date.parse(b.since);
   stages.building.sort(oldest);
   stages.reviewing.sort(oldest);
+  // The merge queue in the order it merges, then the other PRs in the server's order.
   const inf = Number.POSITIVE_INFINITY;
   const listed = (c: ViewCard) => {
     const at = c.pr ? f.pullRequests.indexOf(c.pr) : -1;

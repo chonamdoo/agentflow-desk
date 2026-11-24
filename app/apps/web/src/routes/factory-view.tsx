@@ -94,6 +94,8 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       ).length,
     [sessionList, projectId, factoryOwnedSet],
   );
+  // The items' sessions by id, in one request: finished work's are archived and may be out of
+  // the snapshot (§6).
   const itemSessions = useSessionLookups(factoryOwnedIds);
   const providers = useSnapshotData((s) => s.runner.providers, noProviders);
   const sessions = useMemo(() => {

@@ -311,6 +311,7 @@ function SupersededStrip({ items }: { items: ViewSupersededItem[] }) {
   );
 }
 
+/** The Factory view's pipeline: Intake → Identify type → Building → Reviewing → Merge queue → Merged. */
 export function PipelineBoard({
   f,
   pipeline,

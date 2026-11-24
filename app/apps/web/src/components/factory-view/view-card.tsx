@@ -122,6 +122,7 @@ export function ViewCardButton({
   const number = cardNumber(w);
   const rawPr = prLabel(card.pr, PR_LABELS);
   const pr = card.waitBadge && card.pr?.state === "waiting_for_you" ? null : rawPr;
+  // The checks matter while it's reviewed and queued; elsewhere they're old news.
   const checks = card.place === "reviewing" || card.place === "merge" ? w.checks : null;
   const cost = hasCost(w.cost) ? w.cost : null;
   const since = ageShort(card.since, now);
