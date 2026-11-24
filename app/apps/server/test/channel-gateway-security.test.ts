@@ -1,4 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +26,7 @@ import {
   ChannelGatewayError,
   ChannelPairingStore,
   hashChannelToken,
+  isExpiredTimestamp,
 } from "../src/channels/pairing-store";
 
 const tempDirs: string[] = [];
@@ -458,5 +467,179 @@ describe("P3-3 Stateless Paired Channel Gateway Security (B6, B7, B8)", () => {
     });
     expect(optInGateway.desiredBindHost()).toBe("0.0.0.0");
     expect(() => optInGateway.assertBindHostAllowed("0.0.0.0")).not.toThrow();
+  });
+
+  it("rejects unauthenticated text/command probes before parsing, bounds action tickets, fails closed on NaN expiry/ttl, and does not commit memory on disk write failure", async () => {
+    let nowMs = Date.parse("2026-11-24T04:00:00.000Z");
+    const store = new ChannelPairingStore({ now: () => nowMs });
+    const req = store.requestPairing({
+      provider: "telegram",
+      senderId: "tg_auth",
+      displayName: "Authed",
+      requestedScopes: ["board:read", "action:approve"],
+    });
+
+    expect(() =>
+      store.confirmPairingLocally({
+        pairingId: req.pairingId,
+        confirmationCode: req.confirmationCode,
+        approvedBy: "local_ui",
+        ttlMs: Number.NaN,
+      }),
+    ).toThrowError(/positive finite number/);
+    expect(() =>
+      store.confirmPairingLocally({
+        pairingId: req.pairingId,
+        confirmationCode: req.confirmationCode,
+        approvedBy: "local_ui",
+        ttlMs: Number.POSITIVE_INFINITY,
+      }),
+    ).toThrowError(/positive finite number/);
+    expect(store.listPending()).toHaveLength(1);
+
+    const { token } = store.confirmPairingLocally({
+      pairingId: req.pairingId,
+      confirmationCode: req.confirmationCode,
+      approvedBy: "local_ui",
+    });
+
+    const { bridge } = createFakeBridge();
+    const gateway = new ChannelGateway({ pairingStore: store, bridge, now: () => nowMs });
+
+    await expect(
+      gateway.handleInbound({
+        token: undefined,
+        payload: {
+          provider: "telegram",
+          senderId: "tg_unpaired",
+          channelId: "chat-1",
+          messageId: "m-unauth-text",
+          text: "plain text from unpaired attacker",
+        },
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "channel_unauthorized" });
+
+    await expect(
+      gateway.handleInbound({
+        token: undefined,
+        payload: {
+          provider: "telegram",
+          senderId: "tg_unpaired",
+          channelId: "chat-1",
+          messageId: "m-unauth-cmd",
+          text: "/shell whoami",
+        },
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "channel_unauthorized" });
+
+    await expect(
+      gateway.handleInbound({
+        token,
+        payload: {
+          provider: "telegram",
+          senderId: "tg_other_sender",
+          channelId: "chat-1",
+          messageId: "m-mismatch-text",
+          text: "impersonated plain text",
+        },
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "channel_sender_mismatch" });
+
+    expect(() =>
+      gateway.actionTickets.issue({
+        project: "proj-core",
+        run: "run-1",
+        actionKey: "ak-dec",
+        op: "decide",
+      }),
+    ).toThrowError(/explicit choiceIndex or choiceKey/);
+
+    expect(() =>
+      gateway.actionTickets.issue({
+        project: "proj-core",
+        run: "run-1",
+        actionKey: "ak-nan",
+        op: "approve",
+        ttlMs: Number.NaN,
+      }),
+    ).toThrowError(/positive finite number/);
+
+    for (let i = 0; i < 256; i += 1) {
+      gateway.actionTickets.issue({
+        project: "proj-core",
+        run: `run-${i}`,
+        actionKey: `ak-${i}`,
+        op: "approve",
+        ttlMs: 10_000,
+      });
+    }
+    expect(() =>
+      gateway.actionTickets.issue({
+        project: "proj-core",
+        run: "run-overflow",
+        actionKey: "ak-overflow",
+        op: "approve",
+      }),
+    ).toThrowError(/Too many active/);
+
+    nowMs += 20_000;
+    const afterPrune = gateway.actionTickets.issue({
+      project: "proj-core",
+      run: "run-fresh",
+      actionKey: "ak-fresh",
+      op: "approve",
+    });
+    expect(afterPrune.actionId.startsWith("act_")).toBe(true);
+
+    expect(isExpiredTimestamp("not-a-timestamp", nowMs)).toBe(true);
+    const dir = mkdtempSync(join(tmpdir(), "afdesk-p3-corrupt-"));
+    tempDirs.push(dir);
+    const corruptPath = join(dir, "corrupt.json");
+    writeFileSync(
+      corruptPath,
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            id: "r1",
+            provider: "telegram",
+            senderId: "tg_1",
+            displayName: "Bad",
+            provenance: "channel:telegram",
+            scopes: ["board:read"],
+            tokenHash: "a".repeat(64),
+            createdAt: "2026-11-24T00:00:00.000Z",
+            expiresAt: "not-a-timestamp",
+            revokedAt: null,
+          },
+        ],
+      }),
+    );
+    expect(() => new ChannelPairingStore({ filePath: corruptPath })).toThrow();
+
+    const failDir = mkdtempSync(join(tmpdir(), "afdesk-p3-diskfail-"));
+    tempDirs.push(failDir);
+    const blockedTargetPath = join(failDir, "paired-store.json");
+    const dirAsFileStore = new ChannelPairingStore({
+      filePath: blockedTargetPath,
+      now: () => nowMs,
+    });
+    const failReq = dirAsFileStore.requestPairing({
+      provider: "telegram",
+      senderId: "tg_disk_fail",
+      displayName: "Disk Fail",
+      requestedScopes: ["board:read"],
+    });
+    mkdirSync(blockedTargetPath);
+    expect(() =>
+      dirAsFileStore.confirmPairingLocally({
+        pairingId: failReq.pairingId,
+        confirmationCode: failReq.confirmationCode,
+        approvedBy: "local_ui",
+      }),
+    ).toThrow();
+    expect(dirAsFileStore.listPaired()).toHaveLength(0);
+    expect(dirAsFileStore.listPending()).toHaveLength(1);
+    expect(readdirSync(failDir).filter((name) => name.includes(".tmp."))).toEqual([]);
   });
 });

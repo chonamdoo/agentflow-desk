@@ -20,6 +20,12 @@ import {
 } from "./goal-types";
 
 const HIGH_RISK_SET: ReadonlySet<string> = new Set(HIGH_RISK_GOAL_CATEGORIES);
+const COMPLETED_CARD_STATES: ReadonlySet<string> = new Set([
+  "DONE",
+  "READY_TO_MERGE",
+  "PR_OPEN",
+  "MERGED",
+]);
 
 const DB_MIGRATION_PATH_RE =
   /(?:^|[\\/])(?:migrations?|drizzle|prisma[\\/]migrations)(?:[\\/]|$)|(?:^|[\\/])schema\.(?:ts|sql)$/i;
@@ -28,7 +34,7 @@ const SECURITY_BOUNDARY_PATH_RE =
   /(?:^|[\\/])(?:security|auth|vault|secrets?|permissions?)(?:[\\/._-]|$)|afdesk-flags\.ts$|(?:^|[\\/])\.env(?:\.|$)/i;
 
 const AF_LEDGER_PATH_RE =
-  /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|tools\.lock\.json|run\.lock)$/i;
+  /(?:^|[\\/])\.?agent-flow(?:[\\/]|$)|(?:^|[\\/])(?:ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)$/i;
 
 function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
@@ -157,7 +163,7 @@ export class GoalLoopEngine {
     this.recordedCallIds.add(validated.callId);
     this.spentCostUsd = roundUsd(this.spentCostUsd + validated.costUsd);
     const exhausted = this.spentCostUsd >= this.definition.budget.maxCostUsd;
-    if (exhausted && this.status !== "achieved") {
+    if (exhausted && this.status !== "achieved" && this.status !== "stopped") {
       this.status = "budget_exhausted";
     }
     return {
@@ -180,6 +186,43 @@ export class GoalLoopEngine {
     const evidence = input.completionEvidence
       ? GoalLedgerCompletionEvidenceSchema.parse(input.completionEvidence)
       : undefined;
+    const kpiMet = isKpiTargetMet(this.definition.kpi, input.value);
+    const progressRatio = computeKpiProgressRatio(this.definition.kpi, input.value);
+    const completionVerified =
+      evidence !== undefined &&
+      evidence.hasRunDoneEvent === true &&
+      COMPLETED_CARD_STATES.has(evidence.cardState);
+
+    if (this.status === "achieved") {
+      return {
+        status: this.status,
+        kpiMet: true,
+        progressRatio: 1,
+        completionVerified: true,
+        reasonCode: "goal_already_achieved",
+      };
+    }
+
+    if (this.status === "stopped") {
+      return {
+        status: this.status,
+        kpiMet,
+        progressRatio,
+        completionVerified,
+        reasonCode: "goal_stopped",
+      };
+    }
+
+    if (this.status === "budget_exhausted") {
+      return {
+        status: this.status,
+        kpiMet,
+        progressRatio,
+        completionVerified,
+        reasonCode: "budget_cap_exceeded",
+      };
+    }
+
     const measuredAt = input.measuredAt ?? new Date(this.now()).toISOString();
     this.measurements.push(
       Object.freeze({
@@ -192,11 +235,18 @@ export class GoalLoopEngine {
     this.currentValue = input.value;
     this.iterationsCompleted += 1;
 
-    const kpiMet = isKpiTargetMet(this.definition.kpi, input.value);
-    const progressRatio = computeKpiProgressRatio(this.definition.kpi, input.value);
+    if (this.status === "needs_you" || this.pendingEscalations.size > 0) {
+      return {
+        status: this.status,
+        kpiMet,
+        progressRatio,
+        completionVerified,
+        reasonCode: "pending_escalation_unresolved",
+      };
+    }
 
     if (kpiMet) {
-      if (evidence && !evidence.hasRunDoneEvent) {
+      if (!completionVerified) {
         return {
           status: this.status,
           kpiMet: true,
@@ -221,7 +271,7 @@ export class GoalLoopEngine {
         status: this.status,
         kpiMet: false,
         progressRatio,
-        completionVerified: evidence ? evidence.hasRunDoneEvent : true,
+        completionVerified,
         reasonCode: "max_iterations_reached",
       };
     }
@@ -230,7 +280,7 @@ export class GoalLoopEngine {
       status: this.status,
       kpiMet: false,
       progressRatio,
-      completionVerified: evidence ? evidence.hasRunDoneEvent : true,
+      completionVerified,
       reasonCode: "iteration_recorded",
     };
   }
@@ -358,11 +408,13 @@ export class GoalLoopEngine {
 
   resolveEscalation(actionId: string, resolution: "approved" | "rejected"): boolean {
     if (!this.pendingEscalations.delete(actionId)) return false;
-    if (
-      resolution === "approved" &&
-      this.pendingEscalations.size === 0 &&
-      this.status === "needs_you"
-    ) {
+    if (resolution === "rejected") {
+      if (this.status !== "achieved") {
+        this.status = "stopped";
+      }
+      return true;
+    }
+    if (this.pendingEscalations.size === 0 && this.status === "needs_you") {
       this.status = "running";
     }
     return true;

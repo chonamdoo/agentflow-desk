@@ -1,5 +1,16 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
 
@@ -39,6 +50,7 @@ const CHANNEL_TOKEN_PREFIX = "cdc_";
 const DEFAULT_PAIRING_TTL_MS = 5 * 60_000;
 const MAX_PAIRING_TTL_MS = 15 * 60_000;
 const DEFAULT_TOKEN_TTL_MS = 30 * 24 * 60 * 60_000;
+const MAX_TOKEN_TTL_MS = 90 * 24 * 60 * 60_000;
 const MAX_PENDING_PAIRINGS = 64;
 const MAX_CONFIRM_ATTEMPTS = 5;
 const SENDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
@@ -109,6 +121,13 @@ interface StoredPairingFile {
   readonly records: readonly PairedChannelRecord[];
 }
 
+const FiniteIsoTimestampSchema = z
+  .string()
+  .min(1)
+  .refine((value) => Number.isFinite(Date.parse(value)), {
+    message: "Invalid ISO timestamp",
+  });
+
 const StoredRecordSchema = z.object({
   id: z.string().min(1),
   provider: ChannelProviderSchema,
@@ -117,9 +136,9 @@ const StoredRecordSchema = z.object({
   provenance: z.string().startsWith("channel:"),
   scopes: z.array(ChannelScopeSchema).min(1),
   tokenHash: z.string().regex(/^[0-9a-f]{64}$/),
-  createdAt: z.string().min(1),
-  expiresAt: z.string().min(1),
-  revokedAt: z.string().nullable(),
+  createdAt: FiniteIsoTimestampSchema,
+  expiresAt: FiniteIsoTimestampSchema,
+  revokedAt: FiniteIsoTimestampSchema.nullable(),
 });
 
 const StoredFileSchema = z.object({
@@ -188,6 +207,24 @@ function validateSenderId(senderId: string): string {
   return trimmed;
 }
 
+export function isExpiredTimestamp(iso: string, nowMs: number): boolean {
+  const expiresMs = Date.parse(iso);
+  return !Number.isFinite(expiresMs) || !Number.isFinite(nowMs) || nowMs >= expiresMs;
+}
+
+export function resolveBoundedTtlMs(
+  rawTtlMs: number | undefined,
+  defaultMs: number,
+  minMs: number,
+  maxMs: number,
+): number {
+  if (rawTtlMs === undefined) return defaultMs;
+  if (typeof rawTtlMs !== "number" || !Number.isFinite(rawTtlMs) || rawTtlMs <= 0) {
+    throw new ChannelGatewayError(400, "invalid_ttl", "TTL must be a positive finite number");
+  }
+  return Math.min(Math.max(minMs, Math.floor(rawTtlMs)), maxMs);
+}
+
 function validateDisplayName(displayName: string): string {
   const trimmed = displayName.trim();
   if (trimmed.length === 0 || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
@@ -230,8 +267,10 @@ export class ChannelPairingStore {
         "Too many pending channel pairing requests",
       );
     }
-    const ttlMs = Math.min(
-      Math.max(1_000, input.ttlMs ?? DEFAULT_PAIRING_TTL_MS),
+    const ttlMs = resolveBoundedTtlMs(
+      input.ttlMs,
+      DEFAULT_PAIRING_TTL_MS,
+      1_000,
       MAX_PAIRING_TTL_MS,
     );
     const request: PendingPairingRequest = Object.freeze({
@@ -268,7 +307,7 @@ export class ChannelPairingStore {
         "Pending channel pairing request not found",
       );
     }
-    if (nowMs >= Date.parse(request.expiresAt)) {
+    if (isExpiredTimestamp(request.expiresAt, nowMs)) {
       this.pending.delete(request.pairingId);
       this.pendingFailures.delete(request.pairingId);
       throw new ChannelGatewayError(
@@ -277,6 +316,7 @@ export class ChannelPairingStore {
         "Pending channel pairing request has expired",
       );
     }
+    const ttlMs = resolveBoundedTtlMs(input.ttlMs, DEFAULT_TOKEN_TTL_MS, 60_000, MAX_TOKEN_TTL_MS);
     const expectedHash = hashChannelToken(request.confirmationCode);
     const candidateHash = hashChannelToken(input.confirmationCode.trim().toUpperCase());
     if (!constantTimeHexEqual(expectedHash, candidateHash)) {
@@ -310,11 +350,8 @@ export class ChannelPairingStore {
         );
       }
     }
-    this.pending.delete(request.pairingId);
-    this.pendingFailures.delete(request.pairingId);
     const token = `${CHANNEL_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const tokenHash = hashChannelToken(token);
-    const ttlMs = Math.max(60_000, input.ttlMs ?? DEFAULT_TOKEN_TTL_MS);
     const record: PairedChannelRecord = Object.freeze({
       id: randomUUID(),
       provider: request.provider,
@@ -327,9 +364,11 @@ export class ChannelPairingStore {
       expiresAt: new Date(nowMs + ttlMs).toISOString(),
       revokedAt: null,
     });
+    this.persistRecordsToDisk([...this.recordsById.values(), record]);
+    this.pending.delete(request.pairingId);
+    this.pendingFailures.delete(request.pairingId);
     this.recordsById.set(record.id, record);
     this.recordsByHash.set(record.tokenHash, record);
-    this.persistToDisk();
     return { token, record };
   }
 
@@ -340,7 +379,7 @@ export class ChannelPairingStore {
     if (!record) return null;
     if (!constantTimeHexEqual(record.tokenHash, digest)) return null;
     if (record.revokedAt !== null) return null;
-    if (nowMs >= Date.parse(record.expiresAt)) return null;
+    if (isExpiredTimestamp(record.expiresAt, nowMs)) return null;
     return record;
   }
 
@@ -381,9 +420,12 @@ export class ChannelPairingStore {
       ...existing,
       revokedAt: new Date(this.now()).toISOString(),
     });
+    const nextRecords = [...this.recordsById.values()].map((item) =>
+      item.id === id ? updated : item,
+    );
+    this.persistRecordsToDisk(nextRecords);
     this.recordsById.set(id, updated);
     this.recordsByHash.set(updated.tokenHash, updated);
-    this.persistToDisk();
     return true;
   }
 
@@ -419,7 +461,7 @@ export class ChannelPairingStore {
 
   private pruneExpiredPending(nowMs: number): void {
     for (const [id, req] of this.pending.entries()) {
-      if (nowMs >= Date.parse(req.expiresAt)) {
+      if (isExpiredTimestamp(req.expiresAt, nowMs)) {
         this.pending.delete(id);
         this.pendingFailures.delete(id);
       }
@@ -446,16 +488,35 @@ export class ChannelPairingStore {
     }
   }
 
-  private persistToDisk(): void {
+  private persistRecordsToDisk(records: readonly PairedChannelRecord[]): void {
     if (!this.filePath) return;
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const payload: StoredPairingFile = {
       version: 1,
-      records: [...this.recordsById.values()],
+      records,
     };
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, this.filePath);
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomBytes(8).toString("hex")}`;
+    const openFlags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    let fd: number | null = null;
+    try {
+      fd = openSync(tmpPath, openFlags, 0o600);
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+      renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+      try {
+        unlinkSync(tmpPath);
+      } catch {}
+      throw err;
+    }
   }
 }

@@ -12,7 +12,9 @@ import {
 import {
   ChannelGatewayError,
   type ChannelPairingStore,
+  isExpiredTimestamp,
   type PairedChannelRecord,
+  resolveBoundedTtlMs,
 } from "./pairing-store";
 
 export type ChannelActionOp = "approve" | "decide";
@@ -132,9 +134,17 @@ const LOOPBACK_BIND_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "l
 const ALLOWED_CHANNEL_ACTION_OPS: ReadonlySet<string> = new Set(["approve", "decide"]);
 const DEFAULT_TICKET_TTL_MS = 10 * 60_000;
 const MAX_TICKET_TTL_MS = 60 * 60_000;
+const MAX_ACTIVE_ACTION_TICKETS = 256;
+
+const COMPLETED_BOARD_CARD_STATES: ReadonlySet<string> = new Set([
+  "DONE",
+  "READY_TO_MERGE",
+  "PR_OPEN",
+  "MERGED",
+]);
 
 export function isRunCompletedFromBoard(card: ChannelBoardCardView): boolean {
-  return card.runDone === true && card.cardState === "DONE";
+  return card.runDone === true && COMPLETED_BOARD_CARD_STATES.has(card.cardState);
 }
 
 export class ChannelActionTicketStore {
@@ -160,11 +170,27 @@ export class ChannelActionTicketStore {
         "Action ticket requires project, run, and actionKey",
       );
     }
+    if (
+      input.op === "decide" &&
+      input.choiceIndex === undefined &&
+      !(input.choiceKey && input.choiceKey.trim().length > 0)
+    ) {
+      throw new ChannelGatewayError(
+        400,
+        "invalid_decide_ticket",
+        "Decision action ticket requires explicit choiceIndex or choiceKey",
+      );
+    }
+    const ttlMs = resolveBoundedTtlMs(input.ttlMs, DEFAULT_TICKET_TTL_MS, 5_000, MAX_TICKET_TTL_MS);
     const nowMs = this.now();
-    const ttlMs = Math.min(
-      Math.max(5_000, input.ttlMs ?? DEFAULT_TICKET_TTL_MS),
-      MAX_TICKET_TTL_MS,
-    );
+    this.pruneExpiredAndConsumed(nowMs);
+    if (this.tickets.size >= MAX_ACTIVE_ACTION_TICKETS) {
+      throw new ChannelGatewayError(
+        429,
+        "action_ticket_queue_full",
+        "Too many active channel action tickets",
+      );
+    }
     const ticket: ChannelActionTicket = Object.freeze({
       actionId: `act_${randomBytes(18).toString("base64url")}`,
       project: input.project,
@@ -182,6 +208,7 @@ export class ChannelActionTicketStore {
   }
 
   consume(actionId: string): ChannelActionTicket {
+    const nowMs = this.now();
     const existing = this.tickets.get(actionId);
     if (!existing) {
       throw new ChannelGatewayError(
@@ -197,8 +224,8 @@ export class ChannelActionTicketStore {
         "Opaque action_id has already been consumed",
       );
     }
-    const nowMs = this.now();
-    if (nowMs >= Date.parse(existing.expiresAt)) {
+    if (isExpiredTimestamp(existing.expiresAt, nowMs)) {
+      this.tickets.delete(actionId);
       throw new ChannelGatewayError(409, "action_ticket_expired", "Opaque action_id has expired");
     }
     const consumed: ChannelActionTicket = Object.freeze({
@@ -207,6 +234,21 @@ export class ChannelActionTicketStore {
     });
     this.tickets.set(actionId, consumed);
     return consumed;
+  }
+
+  private pruneExpiredAndConsumed(nowMs: number): void {
+    for (const [id, ticket] of this.tickets.entries()) {
+      if (isExpiredTimestamp(ticket.expiresAt, nowMs)) {
+        this.tickets.delete(id);
+      }
+    }
+    if (this.tickets.size >= MAX_ACTIVE_ACTION_TICKETS) {
+      for (const [id, ticket] of this.tickets.entries()) {
+        if (ticket.consumedAt !== null) {
+          this.tickets.delete(id);
+        }
+      }
+    }
   }
 }
 
@@ -264,6 +306,23 @@ export class ChannelGateway {
     this.assertRequestHeadersAllowed(request.headers);
     const nowMs = this.now();
     const taggedMessage = tagInboundChannelMessage(request.payload, new Date(nowMs).toISOString());
+
+    const caller = this.pairingStore.verifyToken(request.token, nowMs);
+    if (!caller) {
+      throw new ChannelGatewayError(
+        401,
+        "channel_unauthorized",
+        "Missing, expired, or revoked channel token",
+      );
+    }
+    if (caller.provider !== taggedMessage.provider || caller.senderId !== taggedMessage.senderId) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_sender_mismatch",
+        "Channel token does not match inbound sender identity",
+      );
+    }
+
     const parsed = parseChannelCommand(taggedMessage.rawText);
 
     if (parsed.kind === "untrusted_text") {
