@@ -17,6 +17,8 @@
 //! Pure: no IO. The caller (`af continue`) materializes the checkout, runs
 //! the provider under the Landlock reviewer profile and records the facts.
 
+pub mod diff_index;
+pub mod grounding;
 pub mod launch;
 pub mod parse;
 pub mod prompt;

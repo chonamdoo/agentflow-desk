@@ -19,6 +19,7 @@ pub mod edit;
 pub mod error;
 pub mod policy;
 pub mod profile;
+pub mod review_rules;
 pub mod schema;
 pub mod skills;
 pub mod stacks;

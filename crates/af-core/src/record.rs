@@ -1061,6 +1061,42 @@ pub struct EvidenceReview {
     /// in older runs (no key: their bytes are unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<ReviewOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ReviewCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding: Option<ReviewGrounding>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewCoverageState {
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCoverage {
+    pub total: u64,
+    pub reviewed: u64,
+    pub skipped: u64,
+    pub unmentioned: u64,
+    pub excluded: u64,
+    pub terminal_state: ReviewCoverageState,
+    pub require_full_coverage: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewGrounding {
+    pub findings_total: u64,
+    pub findings_grounded: u64,
+    pub findings_relocated: u64,
+    pub findings_ungrounded: u64,
+    pub contradiction_overridden: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1728,6 +1764,8 @@ pub struct RenderEmitted {
     /// What a reviewer render's `Worker notes` section carried (§35 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_notes: Option<WorkerNotes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_config_sha256: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -2506,5 +2544,83 @@ mod tests {
         let inst: EntryCause = serde_json::from_value(json!({"instance": 4})).unwrap();
         assert_eq!(inst, EntryCause::Instance(4));
         assert!(serde_json::from_value::<EntryCause>(json!("instance")).is_err());
+    }
+
+    #[test]
+    fn evidence_review_and_render_emitted_optional_fields_are_backward_compatible() {
+        let legacy_review = json!({
+            "sha": "s1",
+            "tree_hash": "t1",
+            "verdict": "approve",
+            "reviewer": "claude",
+            "angle": "correctness",
+            "provenance": {
+                "provider_path": "/bin/claude",
+                "provider_version": "1",
+                "provider_digest": "d",
+                "template_digest": "td",
+                "render_format": "1",
+                "managed_hooks_present": null
+            }
+        });
+        let Ok(Payload::EvidenceReview(parsed)) =
+            parse_payload("evidence.review", legacy_review.clone())
+        else {
+            panic!("legacy evidence.review parses");
+        };
+        assert_eq!(parsed.coverage, None);
+        assert_eq!(parsed.grounding, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy_review);
+
+        let mut extended = legacy_review;
+        extended["coverage"] = json!({
+            "total": 2,
+            "reviewed": 2,
+            "skipped": 0,
+            "unmentioned": 0,
+            "excluded": 1,
+            "terminal_state": "complete",
+            "require_full_coverage": true
+        });
+        extended["grounding"] = json!({
+            "findings_total": 1,
+            "findings_grounded": 1,
+            "findings_relocated": 0,
+            "findings_ungrounded": 0,
+            "contradiction_overridden": false
+        });
+        let Ok(Payload::EvidenceReview(ext)) = parse_payload("evidence.review", extended.clone())
+        else {
+            panic!("extended evidence.review parses");
+        };
+        assert_eq!(serde_json::to_value(&ext).unwrap(), extended);
+
+        let legacy_render = json!({
+            "invocation": "i1",
+            "attempt": null,
+            "role": "reviewer",
+            "render_digest": "d",
+            "prefix_digest": "d",
+            "suffix_digest": "d",
+            "prefix_bytes": 10,
+            "suffix_bytes": 20,
+            "est_tokens": 5,
+            "placement": "system_append",
+            "delivery": "guaranteed",
+            "channel": "argv",
+            "render_ref": {"path": "runs/r/render/a.md", "sha256": "d"},
+            "prompt_ref": {"ref": "templates/_shared/review/correctness.md", "sha256": "d"},
+            "skills": [],
+            "budget": {"per_node_max": 1024, "used": 0, "over": false},
+            "truncated": [],
+            "kit_version": "2.0.0-alpha.2"
+        });
+        let Ok(Payload::RenderEmitted(rem)) =
+            parse_payload("render.emitted", legacy_render.clone())
+        else {
+            panic!("legacy render.emitted parses");
+        };
+        assert_eq!(rem.rule_config_sha256, None);
+        assert_eq!(serde_json::to_value(&rem).unwrap(), legacy_render);
     }
 }

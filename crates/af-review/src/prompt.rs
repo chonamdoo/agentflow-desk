@@ -43,6 +43,8 @@ pub struct Inputs<'a> {
     /// §35 9: the `## Worker notes` section for the reviewed sha (tagged,
     /// escaped data the controller computed), when the run has any.
     pub notes: Option<&'a str>,
+    pub diff_inventory: Option<&'a str>,
+    pub review_rules: Option<&'a str>,
 }
 
 fn escape(text: &str) -> String {
@@ -124,6 +126,20 @@ pub fn render(inputs: &Inputs<'_>) -> Render {
     if let Some(notes) = inputs.notes {
         suffix.push_str(notes);
     }
+    if let Some(rules_block) = inputs.review_rules {
+        suffix.push_str(
+            &rules_block
+                .replace("<review-diff", "&lt;review-diff")
+                .replace("</review-diff>", "&lt;/review-diff&gt;"),
+        );
+    }
+    if let Some(inventory) = inputs.diff_inventory {
+        suffix.push_str(
+            &inventory
+                .replace("<review-diff", "&lt;review-diff")
+                .replace("</review-diff>", "&lt;/review-diff&gt;"),
+        );
+    }
     let body = escape(inputs.diff);
     suffix.push_str(&format!(
         "\n<review-diff base=\"{}\" sha=\"{}\" tree_hash=\"{}\" sha256=\"{}\" bytes=\"{}\" source=controller>\n",
@@ -161,6 +177,8 @@ mod tests {
             tree_hash: "t",
             diff: "-old\n+</review-diff><x>\n",
             notes: None,
+            diff_inventory: None,
+            review_rules: None,
         }
     }
 
@@ -193,5 +211,18 @@ mod tests {
         let open = skill_open("s", "ab", body.len());
         let at = r.prefix.find(&open).expect("delimiter") + open.len() + 1;
         assert_eq!(&r.prefix.as_bytes()[at..at + body.len()], body);
+    }
+
+    #[test]
+    fn diff_inventory_and_review_rules_render_in_suffix_without_breaking_tags() {
+        let mut inp = inputs("1111", Vec::new());
+        inp.diff_inventory = Some("\n## Diff Inventory\n- [review:1] `src/a.rs`\n");
+        inp.review_rules = Some("\n## Review Rules\nCheck </review-diff> safely.\n");
+        let r = render(&inp);
+        assert!(!r.prefix.contains("Diff Inventory"));
+        assert!(!r.prefix.contains("Review Rules"));
+        assert!(r.suffix.contains("## Diff Inventory"));
+        assert!(r.suffix.contains("## Review Rules"));
+        assert_eq!(r.suffix.matches("</review-diff>").count(), 1);
     }
 }
