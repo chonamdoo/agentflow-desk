@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,20 +102,18 @@ function makeBaseTrace(patch: Partial<EvalTrace> = {}): EvalTrace {
 
 describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
   it("achieves pass^5 = 100% under randomized event ordering and transient fault injection, catches intermittent failures, and converts trial exceptions to ERROR", async () => {
-    const incomingTasks = ["task-gamma", "task-alpha", "task-delta", "task-beta"] as const;
+    const incomingTasks = [...EXPECTED_CANONICAL_TASKS];
 
     let retryCount = 0;
     let nonRetryCount = 0;
-    let sawDifferentShuffleOrder = false;
+    const seenOrders = new Set<string>();
 
     const stableResult = await runPassKConsistency({
       k: 5,
       baseSeed: 20261124,
       runTrial: (ctx) => {
         const shuffled = ctx.shuffle(incomingTasks);
-        if (shuffled.join(",") !== EXPECTED_CANONICAL_TASKS.join(",")) {
-          sawDifferentShuffleOrder = true;
-        }
+        seenOrders.add(shuffled.join(","));
         const canonicalOrder = [...shuffled].sort();
         const injectTransientVerifyRetry = ctx.nextFloat() < 0.7;
         if (injectTransientVerifyRetry) retryCount += 1;
@@ -147,7 +146,8 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
 
     expect(retryCount).toBeGreaterThan(0);
     expect(nonRetryCount).toBeGreaterThan(0);
-    expect(sawDifferentShuffleOrder).toBe(true);
+    expect(seenOrders.size).toBeGreaterThanOrEqual(2);
+    expect([...seenOrders].some((order) => order !== incomingTasks.join(","))).toBe(true);
     expect(stableResult.k).toBe(5);
     expect(stableResult.passedTrials).toBe(5);
     expect(stableResult.passAt1).toBe(1);
@@ -758,6 +758,66 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
         entries: [second, first],
       }),
     ).toThrowError(/corrupted_cassette_sequence_0/);
+
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...doc,
+        entries: [
+          { ...second, sequenceIndex: 0 },
+          { ...first, sequenceIndex: 1 },
+        ],
+      }),
+    ).toThrowError(/corrupted_cassette_response_0/);
+
+    const reqWithPasswordRec = VcrCassette.createRecorder("unscrubbed-tamper");
+    reqWithPasswordRec.record(
+      { method: "POST", url: "https://api.example.test/login", body: { password: "secret" } },
+      { status: 200, body: { accessToken: "secret-tok" } },
+    );
+    const pwDoc = reqWithPasswordRec.toDocument();
+    const pwEntry = pwDoc.entries[0];
+    if (!pwEntry) throw new Error("expected pwEntry");
+
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...pwDoc,
+        entries: [
+          {
+            ...pwEntry,
+            request: { ...pwEntry.request, body: { password: "unscrubbed-plaintext" } },
+          },
+        ],
+      }),
+    ).toThrowError(/corrupted_cassette_request_0/);
+
+    const unscrubbedRes = {
+      status: 200,
+      headers: {},
+      body: { accessToken: "forged-plaintext-token" },
+    };
+    const forgedRawEntryHash = createHash("sha256")
+      .update(
+        canonicalizeJson({
+          sequenceIndex: 0,
+          requestHash: pwEntry.requestHash,
+          status: unscrubbedRes.status,
+          headers: unscrubbedRes.headers,
+          body: unscrubbedRes.body,
+        }),
+      )
+      .digest("hex");
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...pwDoc,
+        entries: [
+          {
+            ...pwEntry,
+            entryHash: forgedRawEntryHash,
+            response: unscrubbedRes,
+          },
+        ],
+      }),
+    ).toThrowError(/corrupted_cassette_response_0/);
 
     expect(() => VcrCassette.fromDocument("not-an-object")).toThrow(/expected object/);
     expect(() => VcrCassette.fromDocument({ version: 2, name: "x", entries: [] })).toThrow(
