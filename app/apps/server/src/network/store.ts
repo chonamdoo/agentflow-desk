@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  type MobileScope,
   passwordProblem,
   REMOTE_SESSION_DAYS,
   RemoteAccessFile,
@@ -93,12 +94,19 @@ export class RemoteAccessStore {
   }
 
   /** Start a 90-day session for a device; returns the token for its cookie (stored hashed). */
-  createSession(device: { label: string; address: string | null }): {
+  createSession(device: {
+    label: string;
+    address: string | null;
+    scope?: MobileScope;
+    boundHost?: string;
+    ttlDays?: number;
+  }): {
     token: string;
     session: RemoteSessionRecord;
   } {
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
     const now = this.now();
+    const ttlMs = device.ttlDays !== undefined ? device.ttlDays * 24 * 60 * 60_000 : SESSION_MS;
     const session: RemoteSessionRecord = {
       id: randomUUID(),
       tokenHash: sha256(token),
@@ -106,7 +114,9 @@ export class RemoteAccessStore {
       address: device.address,
       createdAt: new Date(now).toISOString(),
       lastSeenAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + SESSION_MS).toISOString(),
+      expiresAt: new Date(now + ttlMs).toISOString(),
+      ...(device.scope !== undefined ? { scope: device.scope } : {}),
+      ...(device.boundHost !== undefined ? { boundHost: device.boundHost } : {}),
     };
     this.data = { ...this.data, sessions: [...this.liveSessions(), session] };
     this.save();

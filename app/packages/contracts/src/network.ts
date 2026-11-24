@@ -231,6 +231,98 @@ export const SignInError = z.object({
 });
 export type SignInError = z.infer<typeof SignInError>;
 
+export const MOBILE_SESSION_DAYS = 30;
+
+export const MobileScope = z.enum(["mobile:standard", "mobile:readonly"]);
+export type MobileScope = z.infer<typeof MobileScope>;
+
+export const TailscaleEnvironmentInfo = z.object({
+  schema: z.literal(1),
+  environmentId: z.string().min(1),
+  serverVersion: z.string().min(1),
+  tailscaleIngress: z.literal(true),
+});
+export type TailscaleEnvironmentInfo = z.infer<typeof TailscaleEnvironmentInfo>;
+
+export const TailscaleServeState = z.enum([
+  "disabled",
+  "checking",
+  "serve_ready",
+  "pairing_open",
+  "paired_active",
+]);
+export type TailscaleServeState = z.infer<typeof TailscaleServeState>;
+
+export const TailscaleStatus = z.object({
+  featureEnabled: z.boolean(),
+  state: TailscaleServeState,
+  enabled: z.boolean(),
+  magicDnsName: z.string().nullable(),
+  servePort: z.int().min(1).max(65535),
+  baseUrl: z.string().nullable(),
+  tsIngressPort: z.int().nonnegative().nullable(),
+  activePairing: z
+    .object({
+      pairId: z.string(),
+      scope: MobileScope,
+      expiresAt: Timestamp,
+    })
+    .nullable(),
+  pairedDeviceCount: z.int().nonnegative(),
+  lastError: z
+    .object({
+      code: z.string(),
+      message: z.string(),
+    })
+    .nullable(),
+});
+export type TailscaleStatus = z.infer<typeof TailscaleStatus>;
+
+export const TailscaleEnableRequest = z.object({
+  servePort: z.int().min(1).max(65535).optional(),
+});
+export type TailscaleEnableRequest = z.infer<typeof TailscaleEnableRequest>;
+
+export const TailscalePairRequest = z.object({
+  label: z.string().max(120).optional(),
+  scope: MobileScope.default("mobile:standard"),
+});
+export type TailscalePairRequest = z.infer<typeof TailscalePairRequest>;
+
+export const TailscalePairResponse = z.object({
+  pairId: z.string(),
+  code: z.string(),
+  qrUri: z.string(),
+  scope: MobileScope,
+  host: z.string(),
+  expiresAt: Timestamp,
+});
+export type TailscalePairResponse = z.infer<typeof TailscalePairResponse>;
+
+export const PairExchangeRequest = z.object({
+  code: z.string().min(1).max(256),
+  deviceLabel: z.string().min(1).max(200),
+  env: z.string().min(1).max(128),
+});
+export type PairExchangeRequest = z.infer<typeof PairExchangeRequest>;
+
+export const PairExchangeResponse = z.object({
+  sessionId: z.string(),
+  sessionToken: z.string(),
+  scope: MobileScope,
+  boundHost: z.string(),
+  expiresAt: Timestamp,
+  hostId: z.string(),
+  serverVersion: z.string(),
+});
+export type PairExchangeResponse = z.infer<typeof PairExchangeResponse>;
+
+export const WsTicketResponse = z.object({
+  ticket: z.string(),
+  expiresAt: Timestamp,
+});
+export type WsTicketResponse = z.infer<typeof WsTicketResponse>;
+
 /** A stored remote session: only the SHA-256 hash of its token is kept. */
 export const RemoteSessionRecord = z.object({
   id: z.string(),
@@ -240,6 +332,8 @@ export const RemoteSessionRecord = z.object({
   createdAt: Timestamp,
   lastSeenAt: Timestamp,
   expiresAt: Timestamp,
+  scope: MobileScope.optional(),
+  boundHost: z.string().optional(),
 });
 export type RemoteSessionRecord = z.infer<typeof RemoteSessionRecord>;
 

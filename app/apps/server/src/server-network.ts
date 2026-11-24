@@ -9,6 +9,7 @@ import type { EventStore } from "./events/store";
 import { NetworkAccess } from "./network/access";
 import { HttpListener } from "./network/listener";
 import { RemoteAccessStore } from "./network/store";
+import { TailscaleMobileManager } from "./network/tailscale-mobile";
 import type { HomePaths } from "./paths";
 import { BROWSER_LOOPBACK_ONLY_PATHS } from "./realtime/browser-routes";
 import type { RunnerClient } from "./runner/client";
@@ -27,6 +28,9 @@ export function createServerHttpHost(opts: {
   log: (message: string) => void;
   getPort: () => number;
   getBaseOrigins: () => Set<string>;
+  getHostId?: () => Promise<string> | string;
+  onCloseSessionWs?: (sessionId: string) => void;
+  onCloseAllMobileWs?: () => void;
 }) {
   const { serverOpts, flags, paths, store, log, getPort, getBaseOrigins } = opts;
   const app = new Hono();
@@ -35,15 +39,29 @@ export function createServerHttpHost(opts: {
   const listener = new HttpListener(
     httpServer as Server,
     isAfdeskFeatureEnabled(flags, "remoteAccess"),
+    "local",
+  );
+  const remoteStore = new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
+    reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),
   );
   const network = new NetworkAccess({
-    store: new RemoteAccessStore(paths.remoteAccess, Date.now, (reset) =>
-      reportFileReset(reset, FILE_RESET_NOTICES.remoteAccess, { store, log }),
-    ),
+    store: remoteStore,
     listener,
     interfaces: serverOpts.networkInterfaces,
     securityLogFile: paths.remoteAccessLog,
     enabled: isAfdeskFeatureEnabled(flags, "remoteAccess"),
+    log,
+  });
+  const tailscale = new TailscaleMobileManager({
+    httpServer: httpServer as Server,
+    store: remoteStore,
+    featureEnabled: isAfdeskFeatureEnabled(flags, "tailscaleMobile"),
+    getHostId: opts.getHostId ?? (() => ""),
+    adapterOptions: serverOpts.tailscaleMobile?.adapter,
+    now: serverOpts.tailscaleMobile?.now,
+    onRecordSecurityEvent: (address, reason) => network.recordFailedSignIn(address, reason),
+    onCloseSessionWs: opts.onCloseSessionWs,
+    onCloseAllMobileWs: opts.onCloseAllMobileWs,
     log,
   });
   const sessionCookie = () => `codeden_session_${getPort()}`;
@@ -68,9 +86,17 @@ export function createServerHttpHost(opts: {
         sessionCookieName: sessionCookie,
         verifySession: (token) => network.store.verifySession(token),
       },
+      tailscale: {
+        enabled: () => tailscale.enabled,
+        probing: () => tailscale.probing,
+        expectedHost: () => tailscale.expectedHost(),
+        expectedOrigin: () => tailscale.expectedOrigin(),
+        verifyBearerSession: (token, host) => tailscale.verifyBearerSession(token, host),
+        consumeWsTicket: (ticket, host) => tailscale.consumeWsTicket(ticket, host),
+      },
     }),
   );
-  return { app, wss, httpServer, listener, network, sessionCookie, tokenCookie };
+  return { app, wss, httpServer, listener, network, tailscale, sessionCookie, tokenCookie };
 }
 
 export async function startHomeRunner(opts: {

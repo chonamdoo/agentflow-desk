@@ -1,9 +1,29 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 import { isLoopbackAddress, normalizeAddress } from "./network/addresses";
+import {
+  type AuthenticatedMobileSession,
+  getSocketIngress,
+  setRequestMobileSession,
+} from "./network/ingress";
 import { tokensEqual } from "./token";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+const FORBIDDEN_LOCAL_PROXY_HEADERS = [
+  "tailscale-user-login",
+  "tailscale-user-name",
+  "tailscale-user-profile-pic",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+] as const;
+
+const TAILSCALE_DENIED_AF_OPS = new Set([
+  "/api/af/project-add",
+  "/api/af/project-remove",
+  "/api/af/install",
+]);
 
 /** Files a browser fetches without cookies to install the app (manifest, icons). */
 const PWA_FILES = new Set([
@@ -33,6 +53,18 @@ export interface RemoteAuth {
   verifySession(token: string | undefined): { id: string } | undefined;
 }
 
+export interface TailscaleIngressAuth {
+  enabled(): boolean;
+  probing?(): boolean;
+  expectedHost(): string | null;
+  expectedOrigin(): string | null;
+  verifyBearerSession(
+    token: string | undefined,
+    host: string,
+  ): AuthenticatedMobileSession | undefined;
+  consumeWsTicket(ticket: string | undefined, host: string): AuthenticatedMobileSession | undefined;
+}
+
 export interface SecurityOptions {
   /** The per-install token. */
   token: string;
@@ -46,6 +78,7 @@ export interface SecurityOptions {
   loopbackOnlyPaths?: ReadonlySet<string>;
   /** Network access; omitted means loopback only. */
   remote?: RemoteAuth;
+  tailscale?: TailscaleIngressAuth;
 }
 
 /** Hostname part of a Host header (`127.0.0.1:4317` -> `127.0.0.1`, `[::1]:80` -> `[::1]`). */
@@ -69,9 +102,45 @@ export function peerAddress(c: Context): string {
   return normalizeAddress(env?.incoming?.socket?.remoteAddress);
 }
 
+export function isTailscaleIngress(c: Context): boolean {
+  const env = c.env as { incoming?: { socket?: object } } | undefined;
+  return getSocketIngress(env?.incoming?.socket) === "tailscale-remote";
+}
+
 /** Did this request come from another device? */
 export function isRemoteRequest(c: Context): boolean {
-  return !isLoopbackAddress(peerAddress(c));
+  return isTailscaleIngress(c) || !isLoopbackAddress(peerAddress(c));
+}
+
+function hasForbiddenLocalProxyHeader(c: Context): boolean {
+  for (const header of FORBIDDEN_LOCAL_PROXY_HEADERS) {
+    if (c.req.header(header) !== undefined) return true;
+  }
+  return false;
+}
+
+function extractBearerToken(c: Context): string | undefined {
+  const auth = c.req.header("authorization");
+  return auth?.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
+}
+
+function isLoopbackOnlyPath(path: string, loopbackOnlyPaths?: ReadonlySet<string>): boolean {
+  if (path === "/mcp" || path.startsWith("/mcp/")) return true;
+  if (path === "/api/browser" || path.startsWith("/api/browser/")) return true;
+  if (path === "/ws/browser" || path.startsWith("/ws/browser/")) return true;
+  return Boolean(loopbackOnlyPaths?.has(path));
+}
+
+function isTailscaleDeniedPath(method: string, path: string): boolean {
+  if (path === "/ws/terminal" || path.startsWith("/ws/terminal/")) return true;
+  if (path === "/api/shutdown" || path.startsWith("/api/shutdown/")) return true;
+  if (path === "/api/secrets" || path.startsWith("/api/secrets/")) return true;
+  if (path === "/api/network/tailscale" || path.startsWith("/api/network/tailscale/")) return true;
+  if (path === "/api/network/password") return true;
+  if (path === "/api/network" && method !== "GET" && method !== "HEAD") return true;
+  if (TAILSCALE_DENIED_AF_OPS.has(path)) return true;
+  if (method !== "GET" && method !== "HEAD" && path.startsWith("/api/af/incidents/")) return true;
+  return false;
 }
 
 /** `Host` values for the machine's own addresses on `port`. */
@@ -110,9 +179,17 @@ function isShellRequest(c: Context): boolean {
  */
 export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
   return async (c, next) => {
+    if (isTailscaleIngress(c)) {
+      return tailscaleGate(c, next, opts);
+    }
+
     const remote = isRemoteRequest(c);
     const networkOn = opts.remote?.enabled() ?? false;
     if (remote && !networkOn) return c.text("Network access is off", 403);
+
+    if (!remote && hasForbiddenLocalProxyHeader(c)) {
+      return c.text("Forbidden proxy header", 403);
+    }
 
     const host = c.req.header("host");
     const hostName = host ? hostnameOf(host).toLowerCase() : "";
@@ -148,8 +225,7 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
       return next();
     }
 
-    const auth = c.req.header("authorization");
-    const bearer = auth?.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : undefined;
+    const bearer = extractBearerToken(c);
     if (
       tokensEqual(bearer, opts.token) ||
       tokensEqual(getCookie(c, opts.cookieName()), opts.token)
@@ -162,6 +238,111 @@ export function securityMiddleware(opts: SecurityOptions): MiddlewareHandler {
     }
     return c.json({ error: { code: "unauthorized", message: "Missing or invalid token" } }, 401);
   };
+}
+
+async function tailscaleGate(
+  c: Context,
+  next: () => Promise<void>,
+  opts: SecurityOptions,
+): Promise<Response | undefined> {
+  const ts = opts.tailscale;
+  const isEnabled = ts?.enabled() ?? false;
+  const isProbing = ts?.probing?.() ?? false;
+  if (!ts || (!isEnabled && !isProbing)) {
+    return c.text("Tailscale mobile ingress is off", 403);
+  }
+  const expectedHost = ts.expectedHost();
+  const host = c.req.header("host")?.trim().toLowerCase() ?? "";
+  if (!expectedHost || host !== expectedHost) {
+    return c.text("Forbidden host", 403);
+  }
+  const origin = c.req.header("origin");
+  if (origin !== undefined) {
+    const expectedOrigin = ts.expectedOrigin();
+    if (!expectedOrigin || origin !== expectedOrigin) {
+      return c.text("Forbidden origin", 403);
+    }
+  }
+
+  const path = c.req.path;
+  const method = c.req.method.toUpperCase();
+  if (isProbing) {
+    if (method === "GET" && path === "/.well-known/afdesk/environment") {
+      await next();
+      return;
+    }
+    return c.text("Tailscale mobile ingress is off", 403);
+  }
+  if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
+    return c.text("Not found", 404);
+  }
+  if (
+    (method === "GET" && (path === "/.well-known/afdesk/environment" || path === "/api/health")) ||
+    (method === "POST" && path === "/api/auth/pair/exchange")
+  ) {
+    await next();
+    return;
+  }
+  if (isTailscaleDeniedPath(method, path)) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "This endpoint is restricted to the local machine.",
+        },
+      },
+      403,
+    );
+  }
+
+  if (path === "/ws") {
+    if (c.req.query("token") !== undefined) {
+      return c.json(
+        { error: { code: "sign_in_required", message: "WebSocket requires a one-time ticket." } },
+        401,
+      );
+    }
+    const ticket = c.req.query("ticket");
+    const session = ts.consumeWsTicket(ticket, host);
+    if (!session) {
+      return c.json(
+        { error: { code: "sign_in_required", message: "Missing or invalid WebSocket ticket." } },
+        401,
+      );
+    }
+    setRequestMobileSession(c.req.raw, session);
+    await next();
+    return;
+  }
+
+  const bearer = extractBearerToken(c);
+  const session = ts.verifyBearerSession(bearer, host);
+  if (!session) {
+    return c.json(
+      { error: { code: "sign_in_required", message: "Sign in to AgentFlow Desk" } },
+      401,
+    );
+  }
+  if (
+    session.scope === "mobile:readonly" &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    path !== "/api/auth/ws-ticket" &&
+    path !== "/api/auth/sign-out"
+  ) {
+    return c.json(
+      {
+        error: {
+          code: "mobile_scope_denied",
+          message: "Read-only mobile session cannot perform mutations.",
+        },
+      },
+      403,
+    );
+  }
+  setRequestMobileSession(c.req.raw, session);
+  await next();
+  return;
 }
 
 /** Remote peers: loopback-only paths are hidden, everything else needs a session. */

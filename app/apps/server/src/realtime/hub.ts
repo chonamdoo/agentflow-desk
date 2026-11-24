@@ -29,6 +29,7 @@ interface Watch {
 
 interface Client {
   ws: WSContext;
+  sessionId?: string;
   /** Highest seq delivered on the global stream; `undefined` until subscribed. */
   lastSent: number | undefined;
   sessionIds: Set<string> | undefined;
@@ -84,12 +85,13 @@ export class WsHub {
   }
 
   /** Handlers for `upgradeWebSocket`. */
-  handlers(): WSEvents {
+  handlers(meta?: { sessionId?: string }): WSEvents {
     let client: Client | undefined;
     return {
       onOpen: (_event, ws) => {
         client = {
           ws,
+          sessionId: meta?.sessionId,
           lastSent: undefined,
           sessionIds: undefined,
           agentEvents: true,
@@ -261,6 +263,34 @@ export class WsHub {
     collectDirty(watch.dirty, events, sessionId, watch.threadIds);
     watch.dirty.seq = head;
     this.sendTranscript(client, sessionId, watch);
+  }
+
+  closeSession(sessionId: string): number {
+    let closed = 0;
+    for (const client of [...this.clients]) {
+      if (client.sessionId !== sessionId) continue;
+      if (client.timer) clearTimeout(client.timer);
+      this.clients.delete(client);
+      try {
+        client.ws.close(4001, "session_revoked");
+      } catch {}
+      closed += 1;
+    }
+    return closed;
+  }
+
+  closeMobileSessions(): number {
+    let closed = 0;
+    for (const client of [...this.clients]) {
+      if (!client.sessionId) continue;
+      if (client.timer) clearTimeout(client.timer);
+      this.clients.delete(client);
+      try {
+        client.ws.close(4001, "session_revoked");
+      } catch {}
+      closed += 1;
+    }
+    return closed;
   }
 
   private visible(client: Client, e: RawEventEnvelope): boolean {

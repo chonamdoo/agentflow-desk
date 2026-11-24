@@ -2,6 +2,7 @@ import type { Server as HttpServer } from "node:http";
 import { createServer, type Server, type Socket } from "node:net";
 import { DEFAULT_AFDESK_FLAGS } from "../afdesk-flags";
 import { isLoopbackAddress } from "./addresses";
+import { type RequestIngress, setSocketIngress } from "./ingress";
 
 export type BindHost = "127.0.0.1" | "0.0.0.0";
 
@@ -23,6 +24,7 @@ export class HttpListener {
   constructor(
     private readonly http: HttpServer,
     private readonly allowNonLoopback = DEFAULT_AFDESK_FLAGS.remoteAccess,
+    private readonly ingress: RequestIngress = "local",
   ) {}
 
   private assertHostAllowed(host: BindHost): void {
@@ -80,7 +82,7 @@ export class HttpListener {
   dropRemote(): number {
     let dropped = 0;
     for (const socket of this.sockets) {
-      if (!isLoopbackAddress(socket.remoteAddress)) {
+      if (this.ingress === "tailscale-remote" || !isLoopbackAddress(socket.remoteAddress)) {
         socket.destroy();
         dropped++;
       }
@@ -88,10 +90,21 @@ export class HttpListener {
     return dropped;
   }
 
+  dropAll(): number {
+    let dropped = 0;
+    for (const socket of this.sockets) {
+      socket.destroy();
+      dropped++;
+    }
+    this.sockets.clear();
+    return dropped;
+  }
+
   /** Stop listening and close every connection. */
   async close(): Promise<void> {
     const server = this.server;
     this.server = undefined;
+    this.boundPort = 0;
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -100,6 +113,7 @@ export class HttpListener {
   private bind(port: number, host: BindHost): Promise<Server> {
     return new Promise((resolve, reject) => {
       const server = createServer((socket) => {
+        setSocketIngress(socket, this.ingress);
         this.sockets.add(socket);
         socket.once("close", () => this.sockets.delete(socket));
         this.http.emit("connection", socket);

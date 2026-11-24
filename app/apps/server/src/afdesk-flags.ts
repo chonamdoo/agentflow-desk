@@ -3,6 +3,7 @@ export interface AfdeskFlags {
   readonly automations: boolean;
   readonly lessonsAutoInject: boolean;
   readonly remoteAccess: boolean;
+  readonly tailscaleMobile: boolean;
   readonly dockerBackend: boolean;
   readonly selfUpdate: boolean;
 }
@@ -27,6 +28,7 @@ export const DEFAULT_AFDESK_FLAGS: Readonly<AfdeskFlags> = Object.freeze({
   automations: false,
   lessonsAutoInject: false,
   remoteAccess: false,
+  tailscaleMobile: false,
   dockerBackend: false,
   selfUpdate: false,
 });
@@ -42,6 +44,7 @@ export function resolveAfdeskFlags(overrides?: AfdeskFlagOverrides): Readonly<Af
     automations: overrides.automations ?? DEFAULT_AFDESK_FLAGS.automations,
     lessonsAutoInject: overrides.lessonsAutoInject ?? DEFAULT_AFDESK_FLAGS.lessonsAutoInject,
     remoteAccess: overrides.remoteAccess ?? DEFAULT_AFDESK_FLAGS.remoteAccess,
+    tailscaleMobile: overrides.tailscaleMobile ?? DEFAULT_AFDESK_FLAGS.tailscaleMobile,
     dockerBackend: overrides.dockerBackend ?? DEFAULT_AFDESK_FLAGS.dockerBackend,
     selfUpdate: overrides.selfUpdate ?? DEFAULT_AFDESK_FLAGS.selfUpdate,
   });
