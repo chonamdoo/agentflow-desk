@@ -309,11 +309,11 @@ def test_retro_handles_empty_repo_and_fails_closed_on_corrupt_ledger_or_bad_args
     assert ledger.read_bytes() == before
 
 
-def _receipt_bytes(gates: list[tuple[str, str]]) -> tuple[bytes, dict]:
+def _receipt_bytes(gates: list[dict]) -> tuple[bytes, dict]:
     raw = json.dumps(
         {
             "result": "fail",
-            "gates": [{"id": gid, "outcome": outcome, "required": True} for gid, outcome in gates],
+            "gates": gates,
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -331,7 +331,7 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     thrash_verifies = []
     thrash_receipts: list[tuple[int, bytes]] = []
     for idx in range(3):
-        raw, ref = _receipt_bytes([("unit", "fail")])
+        raw, ref = _receipt_bytes([{"id": "unit", "outcome": "fail", "required": True}])
         v = lf.evidence_verify(lf.SHA_A, "fail")
         v["payload"]["stack_id"] = "rust"
         v["payload"]["receipt"] = ref
@@ -359,13 +359,13 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     rerun_receipts: list[tuple[int, bytes]] = []
     for pair in range(2):
         first_seq = base_len + pair * 2 + 1
-        raw1, ref1 = _receipt_bytes([("lint", "fail")])
+        raw1, ref1 = _receipt_bytes([{"id": "lint", "outcome": "fail", "required": True}])
         v1 = lf.evidence_verify(lf.SHA_A, "fail")
         v1["payload"]["stack_id"] = "rust"
         v1["payload"]["receipt"] = ref1
         rerun_verifies.append(v1)
         rerun_receipts.append((first_seq, raw1))
-        raw2, ref2 = _receipt_bytes([("lint", "fail")])
+        raw2, ref2 = _receipt_bytes([{"id": "lint", "outcome": "fail", "required": True}])
         v2 = lf.evidence_verify(lf.SHA_A, "fail")
         v2["payload"]["stack_id"] = "rust"
         v2["payload"]["rerun_seq"] = first_seq
@@ -385,10 +385,15 @@ def test_retro_emits_drift_missing_model_thrash_and_same_model_with_2x_idempoten
     distinct_verifies = []
     distinct_receipts: list[tuple[int, bytes]] = []
     for idx, gate_name in enumerate(("fmt", "clippy", "cargo-test")):
-        raw, ref = _receipt_bytes([(gate_name, "fail")])
+        raw, ref = _receipt_bytes([
+            {"id": gate_name, "outcome": "fail", "required": True},
+            {"id": "e2e-observe", "outcome": "fail", "required": False, "mode": "observe"},
+            {"id": "opt-lint", "outcome": "fail", "required": False},
+        ])
         v = lf.evidence_verify(lf.SHA_A, "fail")
         v["payload"]["stack_id"] = "rust"
         v["payload"]["receipt"] = ref
+        v["payload"]["observed"] = [{"gate": "e2e-observe", "outcome": "fail", "flaky": False}]
         distinct_verifies.append(v)
         distinct_receipts.append((base_len + idx + 1, raw))
     wb = lf.cost_call("wb", kind="worker", status="observed", node_invocation="i3", model_requested="gpt-5.3-codex")

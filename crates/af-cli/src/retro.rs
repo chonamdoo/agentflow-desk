@@ -188,25 +188,61 @@ fn model_provider_key(model_observed: &str) -> (String, String) {
     (provider.to_owned(), trimmed.to_owned())
 }
 
+fn read_pinned_receipt(dir: &RunDir, seq: u64, expected: &ReceiptRef) -> Option<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+
+    if expected.bytes > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let verify_fd = openat(
+        dir.directory_fd(),
+        "verify",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let fd = openat(
+        &verify_fd,
+        format!("{seq}.json"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    let st_size = u64::try_from(st.st_size).ok()?;
+    if st_size != expected.bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(expected.bytes).ok()?);
+    std::fs::File::from(fd)
+        .take(MAX_RECEIPT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != expected.bytes || sha256_hex(&bytes) != expected.sha256 {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn receipt_failed_gates(dir: &RunDir, seq: u64, expected: Option<&ReceiptRef>) -> Vec<String> {
     let Some(receipt_ref) = expected else {
         return Vec::new();
     };
-    if receipt_ref.bytes > MAX_RECEIPT_BYTES {
-        return Vec::new();
-    }
-    let Some(bytes) = dir.read_in("verify", &format!("{seq}.json")).ok().flatten() else {
+    let Some(bytes) = read_pinned_receipt(dir, seq, receipt_ref) else {
         return Vec::new();
     };
-    if bytes.len() as u64 != receipt_ref.bytes || sha256_hex(&bytes) != receipt_ref.sha256 {
-        return Vec::new();
-    }
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
         return Vec::new();
     };
     let mut gates = Vec::new();
     for g in val["gates"].as_array().into_iter().flatten() {
         if g["outcome"].as_str() == Some("fail")
+            && g["required"].as_bool() == Some(true)
+            && g["mode"].as_str() != Some("observe")
             && let Some(id) = g["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
             && !gates.iter().any(|seen| seen == id)
         {
@@ -264,26 +300,29 @@ fn analyze_run(
                         metrics.verify_failed = metrics.verify_failed.saturating_add(1);
                         per_run.verify_failed = per_run.verify_failed.saturating_add(1);
                         if v.rerun_seq.is_none() {
-                            let mut attempt_gates = run_dir
+                            let required_gates = run_dir
                                 .map(|dir| {
                                     receipt_failed_gates(dir, record.seq, v.receipt.as_ref())
                                 })
                                 .unwrap_or_default();
+                            let mut failing_gates = required_gates.clone();
                             for g in &v.observed {
                                 if g.outcome == GateOutcome::Fail
-                                    && !attempt_gates.iter().any(|seen| seen == &g.gate)
+                                    && !failing_gates.iter().any(|seen| seen == &g.gate)
                                 {
-                                    attempt_gates.push(g.gate.clone());
+                                    failing_gates.push(g.gate.clone());
                                 }
                             }
-                            if attempt_gates.is_empty() {
+                            if failing_gates.is_empty() {
                                 let fallback = v.stack_id.as_deref().unwrap_or("verify").to_owned();
                                 bump_count(&mut metrics.failing_gates, fallback);
                             } else {
-                                for gate in attempt_gates {
-                                    bump_count(&mut metrics.failing_gates, gate.clone());
-                                    bump_count(&mut run_gate_failures, gate);
+                                for gate in failing_gates {
+                                    bump_count(&mut metrics.failing_gates, gate);
                                 }
+                            }
+                            for gate in required_gates {
+                                bump_count(&mut run_gate_failures, gate);
                             }
                         }
                     }
@@ -1703,9 +1742,46 @@ mod tests {
             ],
         );
 
-        let r3_rec2 = write_receipt(RUN3, 2, &[("fmt", "fail")]);
-        let r3_rec3 = write_receipt(RUN3, 3, &[("clippy", "fail")]);
-        let r3_rec4 = write_receipt(RUN3, 4, &[("cargo-test", "fail")]);
+        let write_receipt_full = |run: &str, seq: u64, gates: Value| -> Value {
+            let verify_dir = common.join("agent-flow/runs").join(run).join("verify");
+            std::fs::create_dir_all(&verify_dir).unwrap();
+            let body = af_core::ledger::canonical(&json!({
+                "result": "fail",
+                "gates": gates,
+            }));
+            std::fs::write(verify_dir.join(format!("{seq}.json")), &body).unwrap();
+            json!({
+                "sha256": sha256_hex(&body),
+                "bytes": body.len() as u64,
+            })
+        };
+        let r3_rec2 = write_receipt_full(
+            RUN3,
+            2,
+            json!([
+                {"id": "fmt", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": false, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
+        let r3_rec3 = write_receipt_full(
+            RUN3,
+            3,
+            json!([
+                {"id": "clippy", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": true, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
+        let r3_rec4 = write_receipt_full(
+            RUN3,
+            4,
+            json!([
+                {"id": "cargo-test", "outcome": "fail", "required": true},
+                {"id": "e2e-observe", "outcome": "fail", "required": false, "mode": "observe"},
+                {"id": "lint-opt", "outcome": "fail", "required": false}
+            ]),
+        );
         let r_b = seal_all(
             RUN3,
             vec![
@@ -1715,7 +1791,8 @@ mod tests {
                     json!({
                         "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
                         "stack_id": "rust", "flaky": false, "rerun_seq": null,
-                        "receipt": r3_rec2
+                        "receipt": r3_rec2,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
                     }),
                 ),
                 (
@@ -1723,7 +1800,8 @@ mod tests {
                     json!({
                         "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
                         "stack_id": "rust", "flaky": false, "rerun_seq": null,
-                        "receipt": r3_rec3
+                        "receipt": r3_rec3,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
                     }),
                 ),
                 (
@@ -1731,7 +1809,8 @@ mod tests {
                     json!({
                         "sha": SHA, "tree_hash": SHA, "result": "fail", "reason": "exit 1",
                         "stack_id": "rust", "flaky": false, "rerun_seq": null,
-                        "receipt": r3_rec4
+                        "receipt": r3_rec4,
+                        "observed": [{"gate": "e2e-observe", "outcome": "fail", "flaky": false}]
                     }),
                 ),
                 (
