@@ -325,6 +325,12 @@ function assertReadOnlyTabularSql(sql: string): string {
   if (stripped.includes("||")) {
     throw new Error("E_TABULAR_SQL_CONCAT_FORBIDDEN");
   }
+  if (/[`[\]]/.test(stripped)) {
+    throw new Error("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
+  }
+  if (/["`\]']\s*\(/.test(stripped)) {
+    throw new Error("E_TABULAR_SQL_QUOTED_FUNCTION_FORBIDDEN");
+  }
   if (FORBIDDEN_SQL_TOKENS_RE.test(stripped)) {
     throw new Error("E_TABULAR_SQL_FORBIDDEN_KEYWORD");
   }

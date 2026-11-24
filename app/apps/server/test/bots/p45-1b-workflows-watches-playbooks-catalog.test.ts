@@ -492,6 +492,36 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
         }),
       ).toThrow("E_TABULAR_SQL_CONCAT_FORBIDDEN");
 
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: `SELECT "printf"('%.*c', 50000000, 'x') AS s FROM rows ORDER BY s`,
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_QUOTED_FUNCTION_FORBIDDEN");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT `zeroblob`(50000000) AS b FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
+
+      expect(() =>
+        executeBoundedTabularQuery({
+          format: "csv",
+          source: bigCsv,
+          sql: "SELECT [concat](id, id) AS s FROM rows",
+          maxRows: 50,
+          maxOutputBytes: 8_192,
+        }),
+      ).toThrow("E_TABULAR_SQL_UNSUPPORTED_QUOTE");
+
       const csvCollisionRes = executeBoundedTabularQuery({
         format: "csv",
         source: "a-b,a_b\n10,20\n",
@@ -822,21 +852,23 @@ describe("P4.5-1B WorkflowRunner & Generational CAS HandoffDispatch", () => {
       expect(expiredAttempt.failureCode).toBe("E_HANDOFF_EXPIRED");
       expect(expiredAttempt.run.status).toBe("NEEDS_YOU");
 
-      const expIssued = handoffs.issueHandoff({
-        workflowRunId: "wfr_hoff_1",
-        stepIndex: 1,
-        kind: "review",
-        goal: { check: true },
-        deadlineAt: 30_000,
+      const sweepRunRes = await runner.startRun({
+        workflowRunId: "wfr_hoff_sweep_exp",
+        definition: handoffDef,
+        initialState: { metrics: { errors: 3 } },
+        taint: 0,
+        authorityCeiling: 3,
+        policyEpoch: 1,
         nowMs: 25_000,
-        dispatchImmediately: true,
       });
-      const swept = handoffs.sweepExpiredHandoffs(31_000, (ev) => {
+      expect(sweepRunRes.run.status).toBe("WAITING_HANDOFF");
+      const swept = handoffs.sweepExpiredHandoffs(95_000, (ev) => {
         escalationCards.push(ev.cardId);
       });
       expect(swept).toHaveLength(1);
-      expect(swept[0]?.handoffId).toBe(expIssued.record.handoffId);
-      expect(escalationCards.length).toBeGreaterThanOrEqual(2);
+      expect(swept[0]?.handoffId).toBe(sweepRunRes.pendingHandoff?.handoffId);
+      expect(store.getRun("wfr_hoff_sweep_exp")?.status).toBe("NEEDS_YOU");
+      expect(escalationCards).toHaveLength(2);
     } finally {
       db.close();
     }
