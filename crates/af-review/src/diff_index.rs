@@ -434,6 +434,64 @@ impl DiffIndex {
             .find(|f| f.path == norm || f.old_path == norm)
     }
 
+    pub fn deleted_files(&self) -> Vec<&DiffFile> {
+        self.reviewable
+            .iter()
+            .filter(|f| f.status == FileStatus::Deleted)
+            .collect()
+    }
+
+    pub fn render_deleted_context(&self) -> Option<String> {
+        let deleted = self.deleted_files();
+        if deleted.is_empty() {
+            return None;
+        }
+        let mut out = String::from("\n## Deleted Files (Interface-Removal Context)\n");
+        out.push_str("Check callers in the detached checkout for every removed file/interface below; distinguish unintended regressions (must-fix) from intentional breaking changes.\n");
+        let mut total_preview = 0usize;
+        for f in deleted {
+            out.push_str(&format!(
+                "- `{}` (deleted, -{} lines)\n",
+                f.path, f.deletions
+            ));
+            let mut per_file = 0usize;
+            for hunk in &f.hunks {
+                for line in &hunk.lines {
+                    if total_preview >= 24 || per_file >= 6 {
+                        break;
+                    }
+                    if let HunkLine::Deleted { text, .. } = line {
+                        let trimmed = text.trim();
+                        let looks_like_decl = [
+                            "pub ",
+                            "export ",
+                            "fn ",
+                            "struct ",
+                            "enum ",
+                            "trait ",
+                            "class ",
+                            "interface ",
+                            "type ",
+                            "def ",
+                            "func ",
+                            "fun ",
+                            "const ",
+                        ]
+                        .iter()
+                        .any(|prefix| trimmed.starts_with(prefix));
+                        if looks_like_decl {
+                            let clipped: String = trimmed.chars().take(120).collect();
+                            out.push_str(&format!("  - removed: `{clipped}`\n"));
+                            per_file += 1;
+                            total_preview += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
     pub fn render_inventory(&self) -> Option<String> {
         if self.reviewable.is_empty() && self.excluded.is_empty() {
             return None;
@@ -610,5 +668,30 @@ Binary files a/logo.png and b/logo.png differ
         );
         assert_eq!(complete.terminal_state, ReviewCoverageState::Complete);
         assert!(!complete.blocks_approval());
+    }
+
+    #[test]
+    fn deleted_files_emit_interface_removal_context() {
+        let idx_no_del = DiffIndex::parse(SAMPLE_DIFF, &[]);
+        assert_eq!(idx_no_del.render_deleted_context(), None);
+
+        let del_diff = "\
+diff --git a/src/legacy_api.rs b/src/legacy_api.rs
+deleted file mode 100644
+--- a/src/legacy_api.rs
++++ /dev/null
+@@ -1,4 +0,0 @@
+-pub fn legacy_verify(id: &str) -> bool {
+-    !id.is_empty()
+-}
+-pub struct LegacyHandle;
+";
+        let idx = DiffIndex::parse(del_diff, &[]);
+        assert_eq!(idx.deleted_files().len(), 1);
+        let ctx = idx.render_deleted_context().expect("deleted context");
+        assert!(ctx.contains("## Deleted Files (Interface-Removal Context)"));
+        assert!(ctx.contains("`src/legacy_api.rs`"));
+        assert!(ctx.contains("pub fn legacy_verify"));
+        assert!(ctx.contains("pub struct LegacyHandle"));
     }
 }

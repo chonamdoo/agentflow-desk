@@ -1065,6 +1065,12 @@ pub struct EvidenceReview {
     pub coverage: Option<ReviewCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding: Option<ReviewGrounding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub review_limit_reached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_limit_reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -2570,6 +2576,9 @@ mod tests {
         };
         assert_eq!(parsed.coverage, None);
         assert_eq!(parsed.grounding, None);
+        assert_eq!(parsed.angles, None);
+        assert!(!parsed.review_limit_reached);
+        assert_eq!(parsed.review_limit_reason, None);
         assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy_review);
 
         let mut extended = legacy_review;
@@ -2589,6 +2598,9 @@ mod tests {
             "findings_ungrounded": 0,
             "contradiction_overridden": false
         });
+        extended["angles"] = json!(["correctness", "security"]);
+        extended["review_limit_reached"] = json!(true);
+        extended["review_limit_reason"] = json!("max_budget_usd");
         let Ok(Payload::EvidenceReview(ext)) = parse_payload("evidence.review", extended.clone())
         else {
             panic!("extended evidence.review parses");
