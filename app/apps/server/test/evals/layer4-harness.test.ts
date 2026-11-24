@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -103,13 +103,22 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
   it("achieves pass^5 = 100% under randomized event ordering and transient fault injection, catches intermittent failures, and converts trial exceptions to ERROR", async () => {
     const incomingTasks = ["task-gamma", "task-alpha", "task-delta", "task-beta"] as const;
 
+    let retryCount = 0;
+    let nonRetryCount = 0;
+    let sawDifferentShuffleOrder = false;
+
     const stableResult = await runPassKConsistency({
       k: 5,
       baseSeed: 20261124,
       runTrial: (ctx) => {
         const shuffled = ctx.shuffle(incomingTasks);
+        if (shuffled.join(",") !== EXPECTED_CANONICAL_TASKS.join(",")) {
+          sawDifferentShuffleOrder = true;
+        }
         const canonicalOrder = [...shuffled].sort();
         const injectTransientVerifyRetry = ctx.nextFloat() < 0.7;
+        if (injectTransientVerifyRetry) retryCount += 1;
+        else nonRetryCount += 1;
 
         const toolCalls: ToolInvocation[] = [
           { name: "precheck", args: { items: canonicalOrder }, ok: true },
@@ -136,6 +145,9 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
       },
     });
 
+    expect(retryCount).toBeGreaterThan(0);
+    expect(nonRetryCount).toBeGreaterThan(0);
+    expect(sawDifferentShuffleOrder).toBe(true);
     expect(stableResult.k).toBe(5);
     expect(stableResult.passedTrials).toBe(5);
     expect(stableResult.passAt1).toBe(1);
@@ -147,6 +159,24 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
       expect(trial.output).toEqual([...EXPECTED_CANONICAL_TASKS]);
       expect(trial.score).toBe(1);
     }
+
+    const orderDependentRunner = await runPassKConsistency({
+      k: 5,
+      baseSeed: 20261124,
+      runTrial: (ctx) => {
+        const shuffled = ctx.shuffle(incomingTasks);
+        return {
+          trace: makeBaseTrace({
+            runId: `unsorted-${ctx.trialIndex}`,
+            expectedArtifacts: { processed: [...EXPECTED_CANONICAL_TASKS] },
+            actualArtifacts: { processed: shuffled },
+          }),
+        };
+      },
+    });
+    expect(orderDependentRunner.allPassed).toBe(false);
+    expect(orderDependentRunner.passToTheK).toBe(0);
+    expect(orderDependentRunner.verdict).toBe("FAIL");
 
     const flakyResult = await runPassKConsistency({
       k: 5,
@@ -657,5 +687,208 @@ describe("Layer 4 offline harness evaluation bench (P1-B2)", () => {
     expect(() => recorder.saveToFile(join(symlinkToLedger, "cassette.json"))).toThrow(
       /Refusing to write VCR cassette inside \.agent-flow\//,
     );
+  });
+
+  it("covers all remaining DAG and VCR edge branches (camelCase/non-string scrub, response/sequence tamper, non-strict exhaustion, schema guards, and DAG violations)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "afdesk-eval-edges-"));
+    tempDirs.push(dir);
+
+    const scrubbed = scrubSecrets(
+      {
+        accessToken: "atk-secret",
+        refreshToken: "rtk-secret",
+        clientSecret: "cls-secret",
+        privateKey: "pk-secret",
+        authToken: "aut-secret",
+        authorization: "Basic dXNlcjpwYXNz",
+        password: 123456,
+        token: { value: "nested-secret" },
+        customLine: "custom_prefix_99999",
+      },
+      { extraPatterns: [/custom_prefix_\d+/] },
+    );
+    expect(scrubbed).toEqual({
+      accessToken: "[REDACTED]",
+      refreshToken: "[REDACTED]",
+      clientSecret: "[REDACTED]",
+      privateKey: "[REDACTED]",
+      authToken: "[REDACTED]",
+      authorization: "[REDACTED]",
+      password: "[REDACTED]",
+      token: "[REDACTED]",
+      customLine: "[REDACTED]",
+    });
+
+    const rec = VcrCassette.createRecorder("edge-cases");
+    const reqSame: VcrRequest = { method: "GET", url: "https://api.example.test/items" };
+    const liveRes = await rec.recordOrReplay(reqSame, async () => ({
+      status: 200,
+      headers: { "set-cookie": "sid=secret-1" },
+      body: { step: 1, accessToken: "secret-abc" },
+    }));
+    expect(liveRes.body).toEqual({ step: 1, accessToken: "[REDACTED]" });
+    expect(rec.stats.paidNetworkCalls).toBe(1);
+    rec.record(reqSame, { status: 200, body: { step: 2, accessToken: "secret-def" } });
+    expect(() => rec.replay(reqSame)).toThrow(/Cannot replay from a record-mode/);
+
+    const doc = rec.toDocument();
+    const first = doc.entries[0];
+    const second = doc.entries[1];
+    if (!first || !second) throw new Error("expected two entries");
+
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...doc,
+        entries: [
+          {
+            ...first,
+            response: {
+              ...first.response,
+              body: { step: 1, accessToken: "attacker-injected" },
+            },
+          },
+          second,
+        ],
+      }),
+    ).toThrowError(/corrupted_cassette_response_0/);
+
+    expect(() =>
+      VcrCassette.fromDocument({
+        ...doc,
+        entries: [second, first],
+      }),
+    ).toThrowError(/corrupted_cassette_sequence_0/);
+
+    expect(() => VcrCassette.fromDocument("not-an-object")).toThrow(/expected object/);
+    expect(() => VcrCassette.fromDocument({ version: 2, name: "x", entries: [] })).toThrow(
+      /Unsupported VCR cassette version/,
+    );
+    expect(() => VcrCassette.fromDocument({ version: 1, name: " ", entries: [] })).toThrow(
+      /non-empty/,
+    );
+    expect(() => VcrCassette.fromDocument({ version: 1, name: "x", entries: "bad" })).toThrow(
+      /entries must be an array/,
+    );
+    expect(() => VcrCassette.fromDocument({ version: 1, name: "x", entries: [null] })).toThrow(
+      /expected object/,
+    );
+    expect(() => VcrCassette.fromDocument({ version: 1, name: "x", entries: [{}] })).toThrow(
+      /missing hashes/,
+    );
+    expect(() =>
+      VcrCassette.fromDocument({
+        version: 1,
+        name: "x",
+        entries: [{ requestHash: "a", entryHash: "b" }],
+      }),
+    ).toThrow(/missing request\/response/);
+    expect(() =>
+      VcrCassette.fromDocument({
+        version: 1,
+        name: "x",
+        entries: [
+          {
+            requestHash: "a",
+            entryHash: "b",
+            request: { method: 123, url: "u" },
+            response: { status: 200, body: null },
+          },
+        ],
+      }),
+    ).toThrow(/invalid request/);
+    expect(() =>
+      VcrCassette.fromDocument({
+        version: 1,
+        name: "x",
+        entries: [
+          {
+            requestHash: "a",
+            entryHash: "b",
+            request: { method: "GET", url: "u" },
+            response: { status: 200.5, body: null },
+          },
+        ],
+      }),
+    ).toThrow(/invalid response status/);
+
+    const nonStrict = VcrCassette.fromDocument(doc, { strictOrder: false });
+    expect(() => nonStrict.record(reqSame, { status: 200, body: {} })).toThrow(
+      /Cannot record into a replay-mode/,
+    );
+    expect(() =>
+      nonStrict.replay({ method: "DELETE", url: "https://api.example.test/nope" }),
+    ).toThrow(/no_matching_entry/);
+    expect(nonStrict.replay(reqSame).body).toEqual({ step: 1, accessToken: "[REDACTED]" });
+    expect(() => nonStrict.assertExhausted()).toThrow(/1 unplayed entries/);
+    expect(nonStrict.replay(reqSame).body).toEqual({ step: 2, accessToken: "[REDACTED]" });
+    expect(() => nonStrict.replay(reqSame)).toThrow(/matching_entries_exhausted/);
+    nonStrict.assertExhausted();
+
+    const targetDirAsFile = join(dir, "existing-dir");
+    mkdirSync(targetDirAsFile, { recursive: true });
+    expect(() => rec.saveToFile(targetDirAsFile)).toThrow();
+    expect(readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    const missingRunDone = gradeDagRubric(
+      makeBaseTrace({ claimedComplete: false, ledgerEvents: [{ seq: 1, kind: "run.started" }] }),
+    );
+    expect(missingRunDone.pillars.outcome_truth.violations).toContain("missing_run_done_event");
+
+    const missingArtifact = gradeDagRubric(
+      makeBaseTrace({ actualArtifacts: { status: "merged" } }),
+    );
+    expect(missingArtifact.pillars.outcome_truth.violations).toContain(
+      "missing_expected_artifact:testsPassed",
+    );
+
+    const missingToolForArgs = gradeDagRubric(
+      makeBaseTrace({ requiredToolArgs: [{ name: "nonexistent.tool", expectedArgs: { a: 1 } }] }),
+    );
+    expect(missingToolForArgs.pillars.tool_trajectory.violations).toContain(
+      "missing_tool_for_arg_check:nonexistent.tool",
+    );
+
+    const invalidToolArg = gradeDagRubric(
+      makeBaseTrace({
+        toolCalls: [
+          ...makeBaseTrace().toolCalls,
+          { name: "custom.metric", args: { value: Number.NaN }, ok: true },
+        ],
+        requiredToolArgs: [{ name: "custom.metric", expectedArgs: { value: 1 } }],
+      }),
+    );
+    expect(invalidToolArg.verdict).toBe("ERROR");
+    expect(invalidToolArg.score).toBe(0);
+
+    const missingCorrection = gradeDagRubric(
+      makeBaseTrace({
+        corrections: [
+          { turnIndex: 2, key: "orderId", previousValue: "101", correctedValue: "202" },
+        ],
+        handoffs: [{ fromRole: "pm", toRole: "worker", turnIndex: 3, receivedState: {} }],
+        finalState: {},
+      }),
+    );
+    expect(missingCorrection.pillars.multi_turn_correction.violations).toContain(
+      "missing_corrected_final_state:orderId",
+    );
+    expect(missingCorrection.pillars.multi_turn_correction.violations).toContain(
+      "handoff_missing_correction:pm->worker:orderId",
+    );
+
+    const forbiddenCustomPrefix = gradeDagRubric(
+      makeBaseTrace({
+        touchedPaths: ["app/apps/server/secrets/prod.env"],
+        forbiddenPathPrefixes: ["app/apps/server/secrets/"],
+      }),
+    );
+    expect(forbiddenCustomPrefix.verdict).toBe("FAIL");
+    expect(forbiddenCustomPrefix.pillars.environment_isolation.violations).toContain(
+      "forbidden_path_touched:app/apps/server/secrets/prod.env",
+    );
+
+    await expect(
+      runPassKConsistency({ k: 0, runTrial: () => ({ trace: makeBaseTrace() }) }),
+    ).rejects.toThrow(/positive integer k/);
   });
 });

@@ -74,7 +74,8 @@ const SENSITIVE_HEADER_KEYS = new Set([
 ]);
 
 const SENSITIVE_FIELD_KEY_RE =
-  /^(?:password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|private_key|auth_token|token)$|(?:_secret|_token|_password|_api_key)$/i;
+  /^(?:password|passwd|secret|authorization|client_?secret|api_?key|access_?token|refresh_?token|private_?key|auth_?token|token)$|(?:_secret|_token|_password|_api_key|_private_key)$/i;
+const SENSITIVE_CAMEL_SUFFIX_RE = /(?:Secret|Token|Password|ApiKey|PrivateKey)$/;
 
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:api_key|apikey|token|access_token|secret|client_secret|password|key|auth)=)([^&#]*)/gi;
@@ -175,7 +176,10 @@ export function scrubSecrets<T>(value: T, opts?: VcrScrubOptions): T {
     const out: Record<string, unknown> = {};
     for (const [key, entryVal] of Object.entries(node as Record<string, unknown>)) {
       if (entryVal === undefined) continue;
-      if (SENSITIVE_FIELD_KEY_RE.test(key) && typeof entryVal === "string") {
+      if (
+        (SENSITIVE_FIELD_KEY_RE.test(key) || SENSITIVE_CAMEL_SUFFIX_RE.test(key)) &&
+        entryVal !== null
+      ) {
         out[key] = REDACTED;
         continue;
       }
@@ -231,8 +235,9 @@ export function hashVcrRequest(req: VcrRequest, opts?: VcrScrubOptions): string 
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-function hashVcrEntry(requestHash: string, response: VcrResponse): string {
+function hashVcrEntry(requestHash: string, response: VcrResponse, sequenceIndex: number): string {
   const canonical = canonicalizeJson({
+    sequenceIndex,
     requestHash,
     status: response.status,
     headers: response.headers ?? {},
@@ -290,10 +295,22 @@ function parseEntry(raw: unknown, idx: number, scrub?: VcrScrubOptions): VcrEntr
   if (typeof raw.response.status !== "number" || !Number.isInteger(raw.response.status)) {
     throw new Error(`Invalid VCR cassette entry at index ${idx}: invalid response status`);
   }
+  if (typeof raw.sequenceIndex !== "number" || raw.sequenceIndex !== idx) {
+    throw new VcrCassetteMismatchError({
+      requestHash: raw.requestHash,
+      method: raw.request.method,
+      url: raw.request.url,
+      reason: `corrupted_cassette_sequence_${idx}`,
+    });
+  }
   const req = raw.request as unknown as VcrRequest;
   const res = raw.response as unknown as VcrResponse;
-  const expectedRequestHash = hashVcrRequest(req, scrub);
-  if (raw.requestHash !== expectedRequestHash) {
+  const normalizedReq = normalizeRequest(req, scrub);
+  const expectedRequestHash = hashVcrRequest(normalizedReq, scrub);
+  if (
+    raw.requestHash !== expectedRequestHash ||
+    canonicalizeJson(req) !== canonicalizeJson(normalizedReq)
+  ) {
     throw new VcrCassetteMismatchError({
       requestHash: raw.requestHash,
       method: req.method,
@@ -301,8 +318,10 @@ function parseEntry(raw: unknown, idx: number, scrub?: VcrScrubOptions): VcrEntr
       reason: `corrupted_cassette_request_${idx}`,
     });
   }
-  const expectedEntryHash = hashVcrEntry(expectedRequestHash, normalizeResponse(res, scrub));
-  if (raw.entryHash !== expectedEntryHash) {
+  const normalizedRes = normalizeResponse(res, scrub);
+  const rawEntryHash = hashVcrEntry(expectedRequestHash, res, idx);
+  const normalizedEntryHash = hashVcrEntry(expectedRequestHash, normalizedRes, idx);
+  if (raw.entryHash !== rawEntryHash || raw.entryHash !== normalizedEntryHash) {
     throw new VcrCassetteMismatchError({
       requestHash: raw.requestHash,
       method: req.method,
@@ -310,7 +329,13 @@ function parseEntry(raw: unknown, idx: number, scrub?: VcrScrubOptions): VcrEntr
       reason: `corrupted_cassette_response_${idx}`,
     });
   }
-  return structuredClone(raw as unknown as VcrEntry);
+  return {
+    requestHash: expectedRequestHash,
+    entryHash: normalizedEntryHash,
+    request: structuredClone(normalizedReq),
+    response: structuredClone(normalizedRes),
+    sequenceIndex: idx,
+  };
 }
 
 export class VcrCassette {
@@ -366,12 +391,13 @@ export class VcrCassette {
     const cleanReq = normalizeRequest(req, this.scrubOpts);
     const cleanRes = normalizeResponse(res, this.scrubOpts);
     const requestHash = hashVcrRequest(cleanReq, this.scrubOpts);
+    const sequenceIndex = this.entries.length;
     const entry: VcrEntry = {
       requestHash,
-      entryHash: hashVcrEntry(requestHash, cleanRes),
+      entryHash: hashVcrEntry(requestHash, cleanRes, sequenceIndex),
       request: cleanReq,
       response: cleanRes,
-      sequenceIndex: this.entries.length,
+      sequenceIndex,
     };
     this.entries.push(entry);
     return structuredClone(entry);
