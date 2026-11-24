@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DiffFileStat } from "@codeden/contracts";
 import { CommandError } from "../errors";
-import { diffTrees, parseNameStatus } from "./diff";
+import { diffTrees, diffWorkingTree, parseNameStatus } from "./diff";
 import { git, gitOutLine, gitText } from "./exec";
 
 /** Root of all checkpoint refs. */
@@ -168,11 +168,14 @@ export async function diffCheckpoints(
   to?: number,
 ): Promise<{ diff: string; files: DiffFileStat[] }> {
   const fromCommit = await checkpointCommit(cwd, sessionId, from);
-  const target =
-    to === undefined
-      ? await snapshotTree(cwd, sessionId)
-      : await checkpointCommit(cwd, sessionId, to);
-  return diffTrees(cwd, fromCommit, target);
+  if (to === undefined) {
+    return diffWorkingTree(cwd, fromCommit, {
+      sessionId,
+      fallbackSnapshot: () => snapshotTree(cwd, sessionId),
+    });
+  }
+  const target = await checkpointCommit(cwd, sessionId, to);
+  return diffTrees(cwd, fromCommit, target, [], sessionId);
 }
 
 /**

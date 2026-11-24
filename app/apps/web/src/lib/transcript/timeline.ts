@@ -135,6 +135,13 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
       }
       continue;
     }
+    if (
+      item.kind === "assistant_message" &&
+      item.status !== "in_progress" &&
+      item.text.trim().length === 0
+    ) {
+      continue;
+    }
     flush();
     if (item.kind === "user_message") {
       const timestamp = entry.createdAt ?? state.turns[turnId]?.startedAt;
@@ -194,11 +201,15 @@ export function finalAssistantText(state: TranscriptState, turnId: string): stri
   const turn = state.turns[turnId];
   if (!turn) return null;
   const items = threadItems(state, turn.threadId).filter((e) => e.turnId === turnId);
+  let fallback: string | null = null;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]?.item;
-    if (item?.kind === "assistant_message") return item.text;
+    if (item?.kind === "assistant_message") {
+      if (item.text.trim().length > 0) return item.text;
+      if (fallback === null) fallback = item.text;
+    }
   }
-  return null;
+  return fallback;
 }
 
 const KIND_VERBS: Record<ToolKind, [string, string, string]> = {

@@ -4,6 +4,7 @@ import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { git, gitText } from "../git/exec";
 import { isInside } from "../util/paths";
+import { clearPendingPrune, recordPendingPrune, retryPendingPrunes } from "./pending-prunes";
 import { discardFolder, isManagedWorktreePath } from "./trash";
 
 /**
@@ -113,9 +114,44 @@ export async function assertRemovable(
   return info;
 }
 
+export interface PruneWorktreesOptions {
+  home?: string;
+  targetPath?: string;
+  log?: (message: string) => void;
+  runPrune?: (repo: string) => Promise<unknown>;
+}
+
 /** Drop git's records of worktrees whose folders are gone. */
-export async function pruneWorktrees(repo: string): Promise<void> {
-  await git(repo, ["worktree", "prune"]).catch(() => undefined);
+export async function pruneWorktrees(
+  repo: string,
+  opts: PruneWorktreesOptions = {},
+): Promise<boolean> {
+  const runPrune = opts.runPrune ?? ((dir: string) => git(dir, ["worktree", "prune"]));
+  try {
+    await runPrune(repo);
+  } catch (error) {
+    opts.log?.(
+      `worktree prune deferred for ${repo}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    if (opts.home) await recordPendingPrune(opts.home, repo);
+    return false;
+  }
+  if (opts.targetPath) {
+    const target = await canonical(opts.targetPath);
+    let remaining = false;
+    for (const wt of await listWorktrees(repo)) {
+      if ((await canonical(wt.path)) === target) {
+        remaining = true;
+        break;
+      }
+    }
+    if (remaining) {
+      if (opts.home) await recordPendingPrune(opts.home, repo);
+      return false;
+    }
+  }
+  if (opts.home) await clearPendingPrune(opts.home, repo);
+  return true;
 }
 
 /**
@@ -141,7 +177,8 @@ export async function removeWorkspace(
   } finally {
     // Also after a failure: if an in-place delete got past `.git`, the record is stale and the
     // leftover folder is an orphan the next attempt deletes.
-    await pruneWorktrees(cmd.repoPath);
+    await pruneWorktrees(cmd.repoPath, { home, targetPath: path, log });
+    await retryPendingPrunes(home, { log, skip: [cmd.repoPath] });
   }
   if (cmd.deleteBranch) {
     await git(cmd.repoPath, ["branch", "-D", cmd.deleteBranch]).catch(() => undefined);

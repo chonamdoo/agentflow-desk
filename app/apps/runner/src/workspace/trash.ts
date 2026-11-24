@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { CommandError } from "../errors";
 import { type EndProcessesOptions, endProcessesInside } from "../process/worktree-processes";
 import { deleteFailed, deleteTree, errorCode, retry } from "./delete-tree";
+import { retryPendingPrunes } from "./pending-prunes";
 
 /**
  * True for a session folder CodeDen created and owns: exactly `<home>/wt/<project>/<session>`.
@@ -131,6 +132,7 @@ export function emptyTrash(home: string, opts: TrashOptions = {}): Promise<void>
             opts.log?.(`worktree trash: ${error instanceof Error ? error.message : String(error)}`),
           );
         }
+        await retryPendingPrunes(home, { log: opts.log }).catch(() => undefined);
       }
     } finally {
       runs.delete(trash);
