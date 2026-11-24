@@ -1,5 +1,3 @@
-const UTF8_ENCODER = new TextEncoder();
-
 export const DEFAULT_MAX_MOUNTED_SESSIONS = 3;
 export const DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_URLS_PER_SESSION = 32;
@@ -29,7 +27,26 @@ function assertSessionId(sessionId: string): string {
 }
 
 export function utf8ByteLength(text: string): number {
-  return UTF8_ENCODER.encode(text).byteLength;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 export function estimateEntryBytes(entry: unknown): number {
@@ -56,6 +73,7 @@ export interface BoundedRingBufferOptions<T> {
 
 export interface RingPushResult {
   accepted: boolean;
+  offset: number;
   evictedCount: number;
   evictedBytes: number;
   oversized: boolean;
@@ -71,10 +89,15 @@ export interface RingPageWindow<T> {
 }
 
 export interface RingPrependResult {
+  accepted: boolean;
+  stale: boolean;
   prependedCount: number;
   evictedTailCount: number;
   byteSize: number;
   droppedHeadCount: number;
+  droppedTailCount: number;
+  startOffset: number;
+  endOffset: number;
 }
 
 export interface RingBufferSnapshot {
@@ -83,6 +106,7 @@ export interface RingBufferSnapshot {
   maxEntries: number;
   maxBytes: number;
   droppedHeadCount: number;
+  droppedTailCount: number;
   droppedOversizeCount: number;
   totalAppendedCount: number;
   startOffset: number;
@@ -95,14 +119,17 @@ export class BoundedStreamRingBuffer<T> {
   private readonly measureBytes: (entry: T) => number;
   private readonly oversizePolicy: "drop" | "reject";
   private slots: Array<T | undefined>;
-  private slotBytes: Uint32Array | number[];
+  private slotBytes: number[];
+  private slotOffsets: number[];
   private capacity: number;
   private head = 0;
   private count = 0;
   private totalBytes = 0;
   private droppedHead = 0;
+  private droppedTail = 0;
   private droppedOversize = 0;
   private appended = 0;
+  private streamEnd = 0;
 
   constructor(options: BoundedRingBufferOptions<T>) {
     this.maxEntries = assertPositiveSafeInt(options.maxEntries, "maxEntries");
@@ -112,6 +139,7 @@ export class BoundedStreamRingBuffer<T> {
     this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
     this.slots = new Array<T | undefined>(this.capacity);
     this.slotBytes = new Array<number>(this.capacity).fill(0);
+    this.slotOffsets = new Array<number>(this.capacity).fill(0);
   }
 
   get length(): number {
@@ -126,6 +154,10 @@ export class BoundedStreamRingBuffer<T> {
     return this.droppedHead;
   }
 
+  get droppedTailCount(): number {
+    return this.droppedTail;
+  }
+
   get droppedOversizeCount(): number {
     return this.droppedOversize;
   }
@@ -135,11 +167,12 @@ export class BoundedStreamRingBuffer<T> {
   }
 
   get startOffset(): number {
-    return this.droppedHead;
+    if (this.count === 0) return this.streamEnd;
+    return this.slotOffsets[this.head] ?? this.streamEnd;
   }
 
   get endOffset(): number {
-    return this.droppedHead + this.count;
+    return this.streamEnd;
   }
 
   get hasDroppedHead(): boolean {
@@ -151,13 +184,16 @@ export class BoundedStreamRingBuffer<T> {
     const nextCapacity = Math.min(this.maxEntries, this.capacity * 2);
     const nextSlots = new Array<T | undefined>(nextCapacity);
     const nextBytes = new Array<number>(nextCapacity).fill(0);
+    const nextOffsets = new Array<number>(nextCapacity).fill(0);
     for (let i = 0; i < this.count; i++) {
       const idx = (this.head + i) % this.capacity;
       nextSlots[i] = this.slots[idx];
       nextBytes[i] = this.slotBytes[idx] ?? 0;
+      nextOffsets[i] = this.slotOffsets[idx] ?? 0;
     }
     this.slots = nextSlots;
     this.slotBytes = nextBytes;
+    this.slotOffsets = nextOffsets;
     this.capacity = nextCapacity;
     this.head = 0;
   }
@@ -166,6 +202,7 @@ export class BoundedStreamRingBuffer<T> {
     const evicted = this.slotBytes[this.head] ?? 0;
     this.slots[this.head] = undefined;
     this.slotBytes[this.head] = 0;
+    this.slotOffsets[this.head] = 0;
     this.head = (this.head + 1) % this.capacity;
     this.count -= 1;
     this.totalBytes -= evicted;
@@ -178,8 +215,10 @@ export class BoundedStreamRingBuffer<T> {
     const evicted = this.slotBytes[tailIdx] ?? 0;
     this.slots[tailIdx] = undefined;
     this.slotBytes[tailIdx] = 0;
+    this.slotOffsets[tailIdx] = 0;
     this.count -= 1;
     this.totalBytes -= evicted;
+    this.droppedTail += 1;
     return evicted;
   }
 
@@ -189,8 +228,10 @@ export class BoundedStreamRingBuffer<T> {
       if (this.oversizePolicy === "reject") {
         throw new RangeError(`Entry byte size ${bytes} exceeds maxBytes ${this.maxBytes}`);
       }
+      const offset = this.streamEnd;
+      this.streamEnd += 1;
       this.droppedOversize += 1;
-      return { accepted: false, evictedCount: 0, evictedBytes: 0, oversized: true };
+      return { accepted: false, offset, evictedCount: 0, evictedBytes: 0, oversized: true };
     }
     let evictedCount = 0;
     let evictedBytes = 0;
@@ -202,13 +243,16 @@ export class BoundedStreamRingBuffer<T> {
       evictedCount += 1;
     }
     this.growIfNeeded();
+    const offset = this.streamEnd;
     const tailIdx = (this.head + this.count) % this.capacity;
     this.slots[tailIdx] = entry;
     this.slotBytes[tailIdx] = bytes;
+    this.slotOffsets[tailIdx] = offset;
     this.count += 1;
     this.totalBytes += bytes;
     this.appended += 1;
-    return { accepted: true, evictedCount, evictedBytes, oversized: false };
+    this.streamEnd += 1;
+    return { accepted: true, offset, evictedCount, evictedBytes, oversized: false };
   }
 
   pushMany(entries: Iterable<T>): {
@@ -231,11 +275,32 @@ export class BoundedStreamRingBuffer<T> {
     return { acceptedCount, evictedCount, evictedBytes, oversizedCount };
   }
 
-  prependOlderPage(olderEntries: readonly T[]): RingPrependResult {
-    const measured: Array<{ entry: T; bytes: number }> = [];
-    for (const entry of olderEntries) {
+  prependOlderPage(beforeOffset: number, olderEntries: readonly T[]): RingPrependResult {
+    const safeBefore = assertNonNegativeSafeInt(beforeOffset, "beforeOffset");
+    if (olderEntries.length > safeBefore) {
+      throw new RangeError(
+        `olderEntries length ${olderEntries.length} exceeds beforeOffset ${safeBefore}`,
+      );
+    }
+    if (safeBefore !== this.startOffset) {
+      return {
+        accepted: false,
+        stale: true,
+        prependedCount: 0,
+        evictedTailCount: 0,
+        byteSize: this.totalBytes,
+        droppedHeadCount: this.droppedHead,
+        droppedTailCount: this.droppedTail,
+        startOffset: this.startOffset,
+        endOffset: this.streamEnd,
+      };
+    }
+    const measured: Array<{ entry: T; bytes: number; offset: number }> = [];
+    const baseOffset = safeBefore - olderEntries.length;
+    for (let i = 0; i < olderEntries.length; i++) {
+      const entry = olderEntries[i] as T;
       const bytes = assertNonNegativeSafeInt(this.measureBytes(entry), "entryBytes");
-      measured.push({ entry, bytes });
+      measured.push({ entry, bytes, offset: baseOffset + i });
     }
     let prependedCount = 0;
     let evictedTailCount = 0;
@@ -256,16 +321,22 @@ export class BoundedStreamRingBuffer<T> {
       this.head = (this.head - 1 + this.capacity) % this.capacity;
       this.slots[this.head] = item.entry;
       this.slotBytes[this.head] = item.bytes;
+      this.slotOffsets[this.head] = item.offset;
       this.count += 1;
       this.totalBytes += item.bytes;
       prependedCount += 1;
     }
     this.droppedHead = Math.max(0, this.droppedHead - prependedCount);
     return {
+      accepted: true,
+      stale: false,
       prependedCount,
       evictedTailCount,
       byteSize: this.totalBytes,
       droppedHeadCount: this.droppedHead,
+      droppedTailCount: this.droppedTail,
+      startOffset: this.startOffset,
+      endOffset: this.streamEnd,
     };
   }
 
@@ -275,8 +346,20 @@ export class BoundedStreamRingBuffer<T> {
   }
 
   getByOffset(logicalOffset: number): T | undefined {
-    if (!Number.isSafeInteger(logicalOffset)) return undefined;
-    return this.at(logicalOffset - this.droppedHead);
+    if (!Number.isSafeInteger(logicalOffset) || logicalOffset < 0 || this.count === 0) {
+      return undefined;
+    }
+    let lo = 0;
+    let hi = this.count - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const idx = (this.head + mid) % this.capacity;
+      const offset = this.slotOffsets[idx] ?? -1;
+      if (offset === logicalOffset) return this.slots[idx];
+      if (offset < logicalOffset) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return undefined;
   }
 
   slice(start = 0, end = this.count): T[] {
@@ -296,19 +379,41 @@ export class BoundedStreamRingBuffer<T> {
   getPageWindow(beforeOffset: number, limit: number): RingPageWindow<T> {
     const safeLimit = assertPositiveSafeInt(limit, "limit");
     const safeBefore = assertNonNegativeSafeInt(beforeOffset, "beforeOffset");
-    const clampedEnd = Math.min(safeBefore, this.endOffset);
+    const clampedEnd = Math.min(safeBefore, this.streamEnd);
     const requestedStart = Math.max(0, clampedEnd - safeLimit);
-    const availableStart = Math.max(requestedStart, this.startOffset);
-    const availableEnd = Math.max(availableStart, clampedEnd);
-    const entries = this.slice(availableStart - this.startOffset, availableEnd - this.startOffset);
-    const needsRemoteFetch = requestedStart < this.startOffset && this.droppedHead > 0;
+    const expectedCount = clampedEnd - requestedStart;
+    const entries: T[] = [];
+    const matchedOffsets: number[] = [];
+    for (let i = 0; i < this.count; i++) {
+      const idx = (this.head + i) % this.capacity;
+      const offset = this.slotOffsets[idx] ?? -1;
+      if (offset >= requestedStart && offset < clampedEnd) {
+        entries.push(this.slots[idx] as T);
+        matchedOffsets.push(offset);
+      } else if (offset >= clampedEnd) {
+        break;
+      }
+    }
+    const firstOffset = matchedOffsets[0];
+    const lastOffset = matchedOffsets[matchedOffsets.length - 1];
+    const windowStart = firstOffset !== undefined ? firstOffset : clampedEnd;
+    const windowEnd = lastOffset !== undefined ? lastOffset + 1 : clampedEnd;
+    const needsRemoteFetch = entries.length < expectedCount;
+    let missingBeforeOffset: number | null = null;
+    if (needsRemoteFetch) {
+      if (firstOffset === undefined || windowEnd < clampedEnd) {
+        missingBeforeOffset = clampedEnd;
+      } else {
+        missingBeforeOffset = firstOffset;
+      }
+    }
     return {
       entries,
-      startOffset: availableStart,
-      endOffset: availableEnd,
-      hasMoreBefore: availableStart > 0,
+      startOffset: windowStart,
+      endOffset: windowEnd,
+      hasMoreBefore: windowStart > 0,
       needsRemoteFetch,
-      missingBeforeOffset: needsRemoteFetch ? this.startOffset : null,
+      missingBeforeOffset,
     };
   }
 
@@ -319,10 +424,11 @@ export class BoundedStreamRingBuffer<T> {
       maxEntries: this.maxEntries,
       maxBytes: this.maxBytes,
       droppedHeadCount: this.droppedHead,
+      droppedTailCount: this.droppedTail,
       droppedOversizeCount: this.droppedOversize,
       totalAppendedCount: this.appended,
       startOffset: this.startOffset,
-      endOffset: this.endOffset,
+      endOffset: this.streamEnd,
     };
   }
 
@@ -330,16 +436,24 @@ export class BoundedStreamRingBuffer<T> {
     this.capacity = Math.min(this.maxEntries, INITIAL_RING_CAPACITY);
     this.slots = new Array<T | undefined>(this.capacity);
     this.slotBytes = new Array<number>(this.capacity).fill(0);
+    this.slotOffsets = new Array<number>(this.capacity).fill(0);
     this.head = 0;
     this.count = 0;
     this.totalBytes = 0;
     this.droppedHead = 0;
+    this.droppedTail = 0;
     this.droppedOversize = 0;
     this.appended = 0;
+    this.streamEnd = 0;
   }
 }
 
-export type SessionEvictionReason = "lru_session_cap" | "lru_byte_cap" | "unmount" | "dispose";
+export type SessionEvictionReason =
+  | "lru_session_cap"
+  | "lru_byte_cap"
+  | "replace"
+  | "unmount"
+  | "dispose";
 
 export interface SessionEvictionEvent<TState = unknown> {
   sessionId: string;
@@ -377,6 +491,7 @@ export interface SessionMemoryStats {
   maxTotalBytes: number;
   activeSessionId: string | null;
   evictedCount: number;
+  unmountedCount: number;
   mountedSessionIds: string[];
   disposed: boolean;
 }
@@ -391,6 +506,7 @@ export class SessionMemoryManager<TState = unknown> {
   private activeId: string | null = null;
   private totalBytes = 0;
   private evictedCount = 0;
+  private unmountedCount = 0;
   private isDisposed = false;
 
   constructor(options: SessionMemoryManagerOptions<TState> = {}) {
@@ -442,6 +558,9 @@ export class SessionMemoryManager<TState = unknown> {
     if (this.isDisposed) throw new Error("SessionMemoryManager is disposed");
     if (sessionId !== null) assertSessionId(sessionId);
     this.activeId = sessionId;
+    if (this.objectUrls && !this.objectUrls.disposed) {
+      this.objectUrls.setPinnedSession(sessionId);
+    }
     if (sessionId !== null) {
       const existing = this.sessions.get(sessionId);
       if (existing) this.promoteLru(existing);
@@ -462,13 +581,33 @@ export class SessionMemoryManager<TState = unknown> {
     const sessionId = assertSessionId(input.sessionId);
     const byteSize = assertNonNegativeSafeInt(input.byteSize ?? 0, "byteSize");
     const existing = this.sessions.get(sessionId);
+    const replaced: Array<{
+      event: SessionEvictionEvent<TState>;
+      entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+      revokeUrls: boolean;
+    }> = [];
     if (existing) {
-      this.totalBytes -= existing.byteSize;
+      const prevState = existing.state;
+      const prevOnEvict = existing.onEvict;
+      const prevBytes = existing.byteSize;
+      this.totalBytes -= prevBytes;
       existing.state = input.state;
       existing.byteSize = byteSize;
       existing.onEvict = input.onEvict;
       this.totalBytes += byteSize;
       this.promoteLru(existing);
+      if (!Object.is(prevState, input.state)) {
+        replaced.push({
+          event: {
+            sessionId,
+            reason: "replace",
+            freedBytes: prevBytes,
+            state: prevState,
+          },
+          entryOnEvict: prevOnEvict,
+          revokeUrls: false,
+        });
+      }
     } else {
       const rec: MountedSessionRecord<TState> = {
         sessionId,
@@ -479,7 +618,10 @@ export class SessionMemoryManager<TState = unknown> {
       this.sessions.set(sessionId, rec);
       this.totalBytes += byteSize;
     }
-    return this.evictToLimits(sessionId);
+    const pendingEvictions = this.collectEvictions(sessionId);
+    const allPending = [...replaced, ...pendingEvictions];
+    if (allPending.length > 0) this.runEvictionCallbacks(allPending);
+    return allPending.map((item) => item.event);
   }
 
   updateBytes(sessionId: string, byteSize: number): SessionEvictionEvent<TState>[] {
@@ -492,14 +634,18 @@ export class SessionMemoryManager<TState = unknown> {
     this.totalBytes -= existing.byteSize;
     existing.byteSize = nextBytes;
     this.totalBytes += nextBytes;
-    this.promoteLru(existing);
-    return this.evictToLimits(sessionId);
+    return this.evictToLimits();
   }
 
   unmount(sessionId: string): boolean {
     const existing = this.sessions.get(sessionId);
     if (!existing) return false;
-    if (this.activeId === sessionId) this.activeId = null;
+    if (this.activeId === sessionId) {
+      this.activeId = null;
+      if (this.objectUrls && !this.objectUrls.disposed) {
+        this.objectUrls.setPinnedSession(null);
+      }
+    }
     const evicted = this.detachRecord(existing, "unmount");
     this.runEvictionCallbacks([evicted]);
     return true;
@@ -509,9 +655,13 @@ export class SessionMemoryManager<TState = unknown> {
     if (this.isDisposed) return [];
     this.isDisposed = true;
     this.activeId = null;
+    if (this.objectUrls && !this.objectUrls.disposed) {
+      this.objectUrls.setPinnedSession(null);
+    }
     const pending: Array<{
       event: SessionEvictionEvent<TState>;
       entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+      revokeUrls: boolean;
     }> = [];
     for (const rec of Array.from(this.sessions.values())) {
       pending.push(this.detachRecord(rec, "dispose"));
@@ -522,8 +672,7 @@ export class SessionMemoryManager<TState = unknown> {
       try {
         this.objectUrls.dispose();
       } catch (error) {
-        if (this.onEvictError) this.onEvictError(error, "*");
-        else errors.push(error);
+        this.reportEvictError(error, "*", errors);
       }
     }
     if (errors.length === 1) throw errors[0];
@@ -539,6 +688,7 @@ export class SessionMemoryManager<TState = unknown> {
       maxTotalBytes: this.maxTotalBytes,
       activeSessionId: this.activeId,
       evictedCount: this.evictedCount,
+      unmountedCount: this.unmountedCount,
       mountedSessionIds: Array.from(this.sessions.keys()),
       disposed: this.isDisposed,
     };
@@ -555,10 +705,15 @@ export class SessionMemoryManager<TState = unknown> {
   ): {
     event: SessionEvictionEvent<TState>;
     entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+    revokeUrls: boolean;
   } {
     this.sessions.delete(rec.sessionId);
     this.totalBytes -= rec.byteSize;
-    this.evictedCount += 1;
+    if (reason === "lru_session_cap" || reason === "lru_byte_cap") {
+      this.evictedCount += 1;
+    } else if (reason === "unmount" || reason === "dispose") {
+      this.unmountedCount += 1;
+    }
     return {
       event: {
         sessionId: rec.sessionId,
@@ -567,13 +722,19 @@ export class SessionMemoryManager<TState = unknown> {
         state: rec.state,
       },
       entryOnEvict: rec.onEvict,
+      revokeUrls: true,
     };
   }
 
-  private evictToLimits(preferKeepSessionId?: string): SessionEvictionEvent<TState>[] {
+  private collectEvictions(preferKeepSessionId?: string): Array<{
+    event: SessionEvictionEvent<TState>;
+    entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+    revokeUrls: boolean;
+  }> {
     const pending: Array<{
       event: SessionEvictionEvent<TState>;
       entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+      revokeUrls: boolean;
     }> = [];
     const pickReason = (): SessionEvictionReason | null => {
       if (this.sessions.size > this.maxMountedSessions) return "lru_session_cap";
@@ -595,41 +756,56 @@ export class SessionMemoryManager<TState = unknown> {
         reason = pickReason();
       }
     }
+    return pending;
+  }
+
+  private evictToLimits(preferKeepSessionId?: string): SessionEvictionEvent<TState>[] {
+    const pending = this.collectEvictions(preferKeepSessionId);
     if (pending.length > 0) this.runEvictionCallbacks(pending);
     return pending.map((item) => item.event);
+  }
+
+  private reportEvictError(error: unknown, sessionId: string, errors: unknown[]): void {
+    if (!this.onEvictError) {
+      errors.push(error);
+      return;
+    }
+    try {
+      this.onEvictError(error, sessionId);
+    } catch (handlerError) {
+      errors.push(handlerError);
+    }
   }
 
   private runEvictionCallbacks(
     pending: ReadonlyArray<{
       event: SessionEvictionEvent<TState>;
       entryOnEvict?: (event: SessionEvictionEvent<TState>) => void;
+      revokeUrls: boolean;
     }>,
     collector?: unknown[],
   ): void {
     const errors = collector ?? [];
-    for (const { event, entryOnEvict } of pending) {
-      if (this.objectUrls && !this.objectUrls.disposed) {
+    for (const { event, entryOnEvict, revokeUrls } of pending) {
+      if (revokeUrls && this.objectUrls && !this.objectUrls.disposed) {
         try {
           this.objectUrls.revokeSession(event.sessionId);
         } catch (error) {
-          if (this.onEvictError) this.onEvictError(error, event.sessionId);
-          else errors.push(error);
+          this.reportEvictError(error, event.sessionId, errors);
         }
       }
       if (entryOnEvict) {
         try {
           entryOnEvict(event);
         } catch (error) {
-          if (this.onEvictError) this.onEvictError(error, event.sessionId);
-          else errors.push(error);
+          this.reportEvictError(error, event.sessionId, errors);
         }
       }
       if (this.managerOnEvict) {
         try {
           this.managerOnEvict(event);
         } catch (error) {
-          if (this.onEvictError) this.onEvictError(error, event.sessionId);
-          else errors.push(error);
+          this.reportEvictError(error, event.sessionId, errors);
         }
       }
     }
@@ -681,7 +857,9 @@ export interface ObjectUrlRegistryStats {
   totalBytes: number;
   createdCount: number;
   revokedCount: number;
+  revokeFailedCount: number;
   evictedCount: number;
+  pinnedSessionId: string | null;
   disposed: boolean;
 }
 
@@ -708,9 +886,11 @@ export class TrackedObjectUrlRegistry {
   private readonly onRevokeError?: (error: unknown, url: string, sessionId: string) => void;
   private readonly globalRecords = new Map<string, TrackedUrlRecord>();
   private readonly sessionRecords = new Map<string, Map<string, TrackedUrlRecord>>();
+  private pinnedSession: string | null = null;
   private totalBytes = 0;
   private createdCount = 0;
   private revokedCount = 0;
+  private revokeFailedCount = 0;
   private evictedCount = 0;
   private isDisposed = false;
 
@@ -744,6 +924,15 @@ export class TrackedObjectUrlRegistry {
     return this.totalBytes;
   }
 
+  get pinnedSessionId(): string | null {
+    return this.pinnedSession;
+  }
+
+  setPinnedSession(sessionId: string | null): void {
+    if (sessionId !== null) assertSessionId(sessionId);
+    this.pinnedSession = sessionId;
+  }
+
   has(url: string): boolean {
     return this.globalRecords.has(url);
   }
@@ -763,6 +952,34 @@ export class TrackedObjectUrlRegistry {
     if (this.maxTotalBytes !== null && bytes > this.maxTotalBytes) {
       throw new RangeError(`Object byte size ${bytes} exceeds maxTotalBytes ${this.maxTotalBytes}`);
     }
+
+    const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
+    const existingBucket = this.sessionRecords.get(safeSessionId);
+    if (existingBucket) {
+      while (existingBucket.size >= this.maxPerSession) {
+        const oldest = existingBucket.values().next().value;
+        if (!oldest) break;
+        this.detachUrl(oldest);
+        this.evictedCount += 1;
+        toRevoke.push({ record: oldest, reason: "session_lru" });
+      }
+    }
+    while (this.globalRecords.size >= this.maxGlobal) {
+      const oldest = this.findEvictableGlobal();
+      if (!oldest) break;
+      this.detachUrl(oldest);
+      this.evictedCount += 1;
+      toRevoke.push({ record: oldest, reason: "global_lru" });
+    }
+    while (this.maxTotalBytes !== null && this.totalBytes + bytes > this.maxTotalBytes) {
+      const oldest = this.findEvictableGlobal();
+      if (!oldest) break;
+      this.detachUrl(oldest);
+      this.evictedCount += 1;
+      toRevoke.push({ record: oldest, reason: "byte_cap" });
+    }
+    if (toRevoke.length > 0) this.finishRevocations(toRevoke);
+
     const url = this.adapter.createObjectURL(obj);
     if (typeof url !== "string" || url.length === 0) {
       throw new Error("createObjectURL returned an empty URL");
@@ -780,30 +997,6 @@ export class TrackedObjectUrlRegistry {
     this.globalRecords.set(url, record);
     this.totalBytes += bytes;
     this.createdCount += 1;
-
-    const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
-    while (bucket.size > this.maxPerSession) {
-      const oldest = this.findOldest(bucket, url);
-      if (!oldest) break;
-      this.detachUrl(oldest);
-      this.evictedCount += 1;
-      toRevoke.push({ record: oldest, reason: "session_lru" });
-    }
-    while (this.globalRecords.size > this.maxGlobal) {
-      const oldest = this.findOldest(this.globalRecords, url);
-      if (!oldest) break;
-      this.detachUrl(oldest);
-      this.evictedCount += 1;
-      toRevoke.push({ record: oldest, reason: "global_lru" });
-    }
-    while (this.maxTotalBytes !== null && this.totalBytes > this.maxTotalBytes) {
-      const oldest = this.findOldest(this.globalRecords, url);
-      if (!oldest) break;
-      this.detachUrl(oldest);
-      this.evictedCount += 1;
-      toRevoke.push({ record: oldest, reason: "byte_cap" });
-    }
-    if (toRevoke.length > 0) this.finishRevocations(toRevoke);
     return url;
   }
 
@@ -844,6 +1037,7 @@ export class TrackedObjectUrlRegistry {
   dispose(): number {
     if (this.isDisposed) return 0;
     this.isDisposed = true;
+    this.pinnedSession = null;
     const toRevoke: Array<{ record: TrackedUrlRecord; reason: ObjectUrlRevokeReason }> = [];
     for (const record of Array.from(this.globalRecords.values())) {
       this.detachUrl(record);
@@ -860,19 +1054,20 @@ export class TrackedObjectUrlRegistry {
       totalBytes: this.totalBytes,
       createdCount: this.createdCount,
       revokedCount: this.revokedCount,
+      revokeFailedCount: this.revokeFailedCount,
       evictedCount: this.evictedCount,
+      pinnedSessionId: this.pinnedSession,
       disposed: this.isDisposed,
     };
   }
 
-  private findOldest(
-    map: Map<string, TrackedUrlRecord>,
-    skipUrl: string,
-  ): TrackedUrlRecord | undefined {
-    for (const record of map.values()) {
-      if (record.url !== skipUrl) return record;
+  private findEvictableGlobal(): TrackedUrlRecord | undefined {
+    if (this.pinnedSession !== null) {
+      for (const record of this.globalRecords.values()) {
+        if (record.sessionId !== this.pinnedSession) return record;
+      }
     }
-    return undefined;
+    return this.globalRecords.values().next().value;
   }
 
   private detachUrl(record: TrackedUrlRecord): void {
@@ -883,7 +1078,23 @@ export class TrackedObjectUrlRegistry {
       if (bucket.size === 0) this.sessionRecords.delete(record.sessionId);
     }
     this.totalBytes -= record.byteSize;
-    this.revokedCount += 1;
+  }
+
+  private reportRevokeError(
+    error: unknown,
+    url: string,
+    sessionId: string,
+    errors: unknown[],
+  ): void {
+    if (!this.onRevokeError) {
+      errors.push(error);
+      return;
+    }
+    try {
+      this.onRevokeError(error, url, sessionId);
+    } catch (handlerError) {
+      errors.push(handlerError);
+    }
   }
 
   private finishRevocations(
@@ -891,13 +1102,16 @@ export class TrackedObjectUrlRegistry {
   ): void {
     const errors: unknown[] = [];
     for (const { record, reason } of items) {
+      let revokedOk = false;
       try {
         this.adapter.revokeObjectURL(record.url);
+        this.revokedCount += 1;
+        revokedOk = true;
       } catch (error) {
-        if (this.onRevokeError) this.onRevokeError(error, record.url, record.sessionId);
-        else errors.push(error);
+        this.revokeFailedCount += 1;
+        this.reportRevokeError(error, record.url, record.sessionId, errors);
       }
-      if (this.onRevoke) {
+      if (revokedOk && this.onRevoke) {
         try {
           this.onRevoke({
             url: record.url,
@@ -906,8 +1120,7 @@ export class TrackedObjectUrlRegistry {
             reason,
           });
         } catch (error) {
-          if (this.onRevokeError) this.onRevokeError(error, record.url, record.sessionId);
-          else errors.push(error);
+          this.reportRevokeError(error, record.url, record.sessionId, errors);
         }
       }
     }
