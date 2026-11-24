@@ -910,12 +910,11 @@ pub(crate) fn kit_skill_names() -> Vec<String> {
     let mut names: Vec<String> = crate::asset_paths()
         .iter()
         .filter_map(|p| {
-            p.strip_prefix("skills/")?
-                .split('/')
-                .next()
-                .map(str::to_owned)
+            let rest = p.strip_prefix("skills/")?.strip_suffix("/SKILL.md")?;
+            (!rest.contains('/')).then(|| rest.to_owned())
         })
         .collect();
+    names.sort();
     names.dedup();
     names
 }

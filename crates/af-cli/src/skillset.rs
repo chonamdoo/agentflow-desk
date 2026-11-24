@@ -211,6 +211,8 @@ pub struct Set {
     pub per_node: u64,
     /// The leader the skill directories were read from (companion files).
     pub leader: std::path::PathBuf,
+    /// The user state root when available (companion files of `user` tier).
+    pub user_root: Option<std::path::PathBuf>,
 }
 
 impl Set {
@@ -269,10 +271,14 @@ impl Set {
         names.iter().filter_map(|n| self.skills.get(*n)).collect()
     }
 
+    /// Companion files of `skill` resolved against this set's leader and user root.
+    pub fn companions_in(&self, skill: &Skill) -> Companions {
+        companions_with_root(&self.leader, self.user_root.as_deref(), skill)
+    }
+
     /// The T inputs an index node adds (§32.x `feat/1b-skill-index`):
     /// `None` when every node is inline (T as before).
     pub fn index_inputs(&self, forms: &serde_json::Map<String, Value>) -> Option<Value> {
-        let leader = self.leader.as_path();
         if forms.is_empty() {
             return None;
         }
@@ -282,7 +288,7 @@ impl Set {
             .map(|s| {
                 (
                     s.name.clone(),
-                    json!(companion_digest(&companions(leader, s).0)),
+                    json!(companion_digest(&self.companions_in(s).0)),
                 )
             })
             .collect();
@@ -967,6 +973,7 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     let max = &envelope["skills"]["max_bytes"];
     let mut set = Set {
         leader: leader.to_path_buf(),
+        user_root: decls.user_root.clone(),
         per_skill: max["per_skill"].as_u64().unwrap_or(PER_SKILL_DEFAULT),
         per_node: max["per_node"].as_u64().unwrap_or(PER_NODE_DEFAULT),
         ..Set::default()
@@ -1317,22 +1324,85 @@ pub const COMPANION_MAX_TOTAL: usize = 1024 * 1024;
 /// beyond SKILL.md, `manifest.yaml` and the inject files, sorted by path —
 /// and the ones left out with their reason (§32.x `feat/1b-skill-index`).
 /// Symlinks and `.git` are never followed; each file is read through
-/// [`read_under`]. A kit skill has none.
+/// [`read_under`]. Embedded `kit` skills enumerate `references/**`,
+/// `scripts/**`, and `assets/**` from `af_install::asset_paths()` under the
+/// exact same size and plain-text guards.
 pub type Companions = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
 
-pub fn companions(leader: &Path, skill: &Skill) -> Companions {
+fn collect_companion(
+    path: String,
+    bytes: Option<Vec<u8>>,
+    total: &mut usize,
+    kept: &mut Vec<(String, Vec<u8>)>,
+    skipped: &mut Vec<(String, String)>,
+) {
+    let reason = match bytes {
+        Some(bytes) if bytes.len() > COMPANION_MAX_FILE => "too_large",
+        Some(bytes) if text_problem(&bytes).is_some() => "not_text",
+        Some(_) if kept.len() == COMPANION_MAX_COUNT => "too_many",
+        Some(bytes) if *total + bytes.len() > COMPANION_MAX_TOTAL => "total_too_large",
+        Some(bytes) => {
+            *total += bytes.len();
+            kept.push((path, bytes));
+            return;
+        }
+        None => "unreadable",
+    };
+    skipped.push((path, reason.to_owned()));
+}
+
+fn is_kit_companion_path(path: &str) -> bool {
+    ["references/", "scripts/", "assets/"]
+        .iter()
+        .any(|prefix| path.len() > prefix.len() && path.starts_with(prefix))
+}
+
+fn kit_companions(skill: &Skill) -> Companions {
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    let mut total = 0usize;
+    let prefix = format!("skills/{}/", skill.name);
+    for asset in af_install::asset_paths() {
+        let Some(path) = asset.strip_prefix(&prefix) else {
+            continue;
+        };
+        if path == "SKILL.md"
+            || path == "manifest.yaml"
+            || !is_kit_companion_path(path)
+            || skill.inject.iter().any(|(p, _)| p == path)
+        {
+            continue;
+        }
+        let bytes = af_install::asset_bytes(&asset).map(<[u8]>::to_vec);
+        collect_companion(path.to_owned(), bytes, &mut total, &mut kept, &mut skipped);
+    }
+    (kept, skipped)
+}
+
+pub fn companions_with_root(leader: &Path, user_root: Option<&Path>, skill: &Skill) -> Companions {
+    if skill.tier == "kit" {
+        return kit_companions(skill);
+    }
     let mut kept = Vec::new();
     let mut skipped = Vec::new();
     let Some(rel) = skill.path.as_deref() else {
         return (kept, skipped);
     };
+    let root = if skill.tier == "user" {
+        let Some(user) = user_root else {
+            return (kept, skipped);
+        };
+        user
+    } else {
+        leader
+    };
     let mut found = Vec::new();
     let mut stack = vec![String::new()];
     while let Some(sub) = stack.pop() {
         let dir = if sub.is_empty() {
-            leader.join(rel)
+            root.join(rel)
         } else {
-            leader.join(rel).join(&sub)
+            root.join(rel).join(&sub)
         };
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -1370,21 +1440,8 @@ pub fn companions(leader: &Path, skill: &Skill) -> Companions {
         {
             continue;
         }
-        let reason = match read_under(leader, &format!("{rel}/{path}")) {
-            Ok(Some(bytes)) if bytes.len() > COMPANION_MAX_FILE => Some("too_large"),
-            Ok(Some(bytes)) if text_problem(&bytes).is_some() => Some("not_text"),
-            Ok(Some(_)) if kept.len() == COMPANION_MAX_COUNT => Some("too_many"),
-            Ok(Some(bytes)) if total + bytes.len() > COMPANION_MAX_TOTAL => Some("total_too_large"),
-            Ok(Some(bytes)) => {
-                total += bytes.len();
-                kept.push((path.clone(), bytes));
-                None
-            }
-            Ok(None) | Err(_) => Some("unreadable"),
-        };
-        if let Some(reason) = reason {
-            skipped.push((path, reason.to_owned()));
-        }
+        let bytes = read_under(root, &format!("{rel}/{path}")).ok().flatten();
+        collect_companion(path, bytes, &mut total, &mut kept, &mut skipped);
     }
     (kept, skipped)
 }

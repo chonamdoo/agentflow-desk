@@ -21,6 +21,7 @@
 - 요청하지 않은 리팩터·문서를 추가하지 않는다.
 - v1(`chonamdoo/agent-flow`) 코드를 복사해 오지 않는다. 재사용 모듈은 계약 테스트(설계 §18 guard)를 먼저 옮기고 통과하는 범위만 가져온다.
 - 모든 개발 작업 전에 `references/v1@b421c977/README.md`의 절차대로 회귀 원장(`references/v1@b421c977/regression-ledger/ledger.md`)을 대조한다. PR 본문에 건드리는 원장 항목을 `원장 #N — 유지|변경(사유)`로 적는다. 유지하는 계약은 `guards-index.md`의 원문 guard를 읽고 v2 `tests/`에 같은 의미의 테스트를 먼저 쓴다.
+- 코드 작성·수정·리뷰 시 `docs/adr/0001-coding-and-design-principles.md`(기본 점검 기준 10항목·8가지 설계·작성 원칙·주석 작성 금지 원칙)를 함께 적용한다.
 - `references/`는 읽기 전용 스냅샷이다. import·실행·수정하지 않는다.
 
 ## 불변식 (설계 §4.3, 테스트로 고정)
