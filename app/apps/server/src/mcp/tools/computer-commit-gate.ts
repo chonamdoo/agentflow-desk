@@ -18,18 +18,7 @@ const DEFAULT_APPROVAL_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TTL_MS = 30 * 60_000;
 const DEFAULT_MAX_APPROVALS = 1_024;
 const MAX_APPROVALS_CAP = 10_000;
-const SAFE_NON_COMMITTING_KEYS: ReadonlySet<string> = new Set([
-  "ArrowUp",
-  "ArrowDown",
-  "ArrowLeft",
-  "ArrowRight",
-  "PageUp",
-  "PageDown",
-  "Home",
-  "End",
-  "Tab",
-  "Escape",
-]);
+const SAFE_NON_COMMITTING_KEYS: ReadonlySet<string> = new Set(["Tab", "Escape"]);
 
 export const ComputerBrowserStepAction = z.enum([
   "navigate",
@@ -132,6 +121,7 @@ function canonicalJson(value: unknown): string {
 export function commits(step: ComputerBrowserStep): boolean {
   if (
     step.vaultId !== undefined ||
+    (step.method !== undefined && step.method !== "GET") ||
     (Array.isArray(step.fileNames) && step.fileNames.length > 0) ||
     (typeof step.formAction === "string" && step.formAction.trim().length > 0)
   ) {

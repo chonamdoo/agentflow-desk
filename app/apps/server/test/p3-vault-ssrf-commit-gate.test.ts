@@ -76,7 +76,6 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
       { action: "type", url: "https://example.com/", selector: "#q", text: "plain query" },
       { action: "press", url: "https://example.com/", key: "Tab" },
       { action: "press", url: "https://example.com/", key: "Escape" },
-      { action: "press", url: "https://example.com/", key: "ArrowDown" },
     ];
     for (const step of nonCommitting) {
       expect(commits(step)).toBe(false);
@@ -100,8 +99,17 @@ describe("B3: deterministic commits(step) and browser commit target-binding gate
       { action: "press", url: "https://example.com/form", key: "Return" },
       { action: "press", url: "https://example.com/form", key: "NumpadEnter" },
       { action: "press", url: "https://example.com/form", key: "Space" },
+      { action: "press", url: "https://example.com/form", key: "ArrowDown" },
+      {
+        action: "press",
+        url: "https://example.com/form",
+        selector: "#amount-select",
+        key: "ArrowDown",
+      },
+      { action: "press", url: "https://example.com/form", key: "Home" },
       { action: "press", url: "https://example.com/form" },
       { action: "navigate", url: "https://example.com/submit", method: "POST" },
+      { action: "snapshot", url: "https://example.com/submit", method: "POST" },
       { action: "evaluate", url: "https://example.com/", readOnly: true, scriptWrites: false },
       { action: "evaluate", url: "https://example.com/", readOnly: true, scriptWrites: true },
       { action: "evaluate", url: "https://example.com/" },
@@ -575,6 +583,9 @@ describe("B4: AES-256-GCM AAD vault crypto, worker env scrubbing, and secret red
     expect(scrubbed).toBe(
       "raw=[vault-redacted] b64=[vault-redacted] b64url=[vault-redacted] hex=[vault-redacted] HEX=[vault-redacted] url=[vault-redacted] form=[vault-redacted] json=[vault-redacted] html1=[vault-redacted] html2=[vault-redacted]",
     );
+    expect(redactVaultSecrets("tok=vault next=redacted", ["vault", "redacted"])).toBe(
+      "tok=[vault-redacted] next=[vault-redacted]",
+    );
   });
 });
 
@@ -615,6 +626,7 @@ describe("B5 + B12a: hardened SSRF destination policy and live lookup guard", ()
       "http://[::ffff:169.254.169.254]/",
       "http://[0:0:0:0:0:ffff:a9fe:a9fe]/",
       "http://[::127.0.0.1]/",
+      "http://[::93.184.216.34]/",
       "http://[64:ff9b::a9fe:a9fe]/",
       "http://[64:ff9b::169.254.169.254]/",
       "http://[64:ff9b::7f00:1]/",
@@ -931,6 +943,7 @@ describe("B7: ToolRegistry role isolation and secret-redacting commit tool", () 
       makeCaller("agent", "sess-1"),
     );
     expect(spoofedRes.isError).toBe(true);
+    expect(spoofedRes.text).toMatch(/unrecognized key|liveTarget/i);
     expect(dispatches).toBe(4);
 
     let driftedLiveTarget: Partial<BrowserTargetBinding> | undefined;

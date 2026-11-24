@@ -250,8 +250,11 @@ function htmlEscapeSecret(raw: string, apostropheEntity: string): string {
     .replaceAll("'", apostropheEntity);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function redactVaultSecrets(text: string, secrets: readonly string[]): string {
-  let out = text;
   const variants = new Set<string>();
   for (const raw of secrets) {
     if (typeof raw !== "string" || raw.length < MIN_VAULT_SECRET_LENGTH) continue;
@@ -276,12 +279,9 @@ export function redactVaultSecrets(text: string, secrets: readonly string[]): st
     }
   }
   const ordered = [...variants].sort((a, b) => b.length - a.length);
-  for (const needle of ordered) {
-    if (out.includes(needle)) {
-      out = out.split(needle).join("[vault-redacted]");
-    }
-  }
-  return out;
+  if (ordered.length === 0) return text;
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
+  return text.replace(pattern, "[vault-redacted]");
 }
 
 export function isSensitiveEnvName(name: string): boolean {

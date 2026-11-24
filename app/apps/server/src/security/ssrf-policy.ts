@@ -205,9 +205,7 @@ export function isBlockedIPv6Bytes(bytes: Uint8Array): boolean {
 
   if (bytesPrefixZero(bytes, 16)) return true;
   if (bytesPrefixZero(bytes, 15) && bytes[15] === 1) return true;
-  if (bytesPrefixZero(bytes, 12)) {
-    return isBlockedIPv4Int(readU32(bytes, 12));
-  }
+  if (bytesPrefixZero(bytes, 12)) return true;
   if (bytesPrefixZero(bytes, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
     return isBlockedIPv4Int(readU32(bytes, 12));
   }
