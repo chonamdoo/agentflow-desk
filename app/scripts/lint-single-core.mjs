@@ -36,7 +36,6 @@ export const SINGLE_CORE_RULES = Object.freeze([
 ]);
 
 const AF_SPAWN_ALLOWLIST = new Set([
-  "apps/server/src/af/control-bridge.ts",
   "apps/server/src/af/invoke.ts",
   "scripts/lint-af-boundaries.mjs",
   "scripts/lint-single-core.mjs",

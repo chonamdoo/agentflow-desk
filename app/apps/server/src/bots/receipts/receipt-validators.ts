@@ -137,17 +137,17 @@ export function computeSealedSha256(parts: {
   return sha256Hex(canonical);
 }
 
-export function computeAfRunArtifactSha256(parts: {
+export function computeAfRunCompositeSha256(parts: {
   readonly afRunId: string;
-  readonly headCommit: string;
+  readonly headCommitSha: string;
   readonly runDoneEventSha256: string;
-  readonly tamperVerdictSha256: string;
+  readonly scopeExecOutputSha256: string;
 }): string {
   const canonical = JSON.stringify([
     parts.afRunId,
-    parts.headCommit,
+    parts.headCommitSha,
     parts.runDoneEventSha256,
-    parts.tamperVerdictSha256,
+    parts.scopeExecOutputSha256,
   ]);
   return sha256Hex(canonical);
 }
@@ -202,7 +202,8 @@ export function detectSecretLeaks(text: string): readonly ValidatorFinding[] {
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
-const HEX_40_RE = /^[a-f0-9]{40}$/i;
+const LOWER_HEX_64_RE = /^[a-f0-9]{64}$/;
+const LOWER_HEX_40_RE = /^[a-f0-9]{40}$/;
 const STRICT_NUMBER_RE = /^-?\d+(?:\.\d+)?$/;
 const STRICT_INTEGER_RE = /^-?\d+$/;
 const FORMULA_PREFIX_CHARS = new Set(["=", "+", "-", "@", "\t", "\r"]);
@@ -1891,28 +1892,42 @@ const externalEffectValidator: DeliverableValidator = {
   },
 };
 
-const AfRunPayloadSchema = z
+export const AfRunReceiptPayloadSchema = z
   .object({
+    type: z.literal("af_run").optional(),
+    delegationId: z.string().trim().min(1).optional(),
     stepId: z.string().trim().min(1),
     afRunId: z.string().trim().min(1),
-    headCommit: z.string().regex(HEX_40_RE),
-    runDoneEventSha256: z.string().regex(HEX_64_RE),
-    tamperVerdictSha256: z.string().regex(HEX_64_RE),
-    scopeExecOutputSha256: z.string().regex(HEX_64_RE),
-    compositeArtifactSha256: z.string().regex(HEX_64_RE),
+    repoId: z.string().trim().min(1),
+    headCommitSha: z.string().regex(LOWER_HEX_40_RE),
+    runDoneEventSha256: z.string().regex(LOWER_HEX_64_RE),
+    tamperVerdictSha256: z.string().regex(LOWER_HEX_64_RE),
+    scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
+    compositeArtifactSha256: z.string().regex(LOWER_HEX_64_RE),
+    evidence: z
+      .object({
+        diffSummary: z.string().min(1),
+        scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
+        visualEvidenceSha256: z.string().regex(LOWER_HEX_64_RE).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
-const TrustedAfVerificationSchema = z
+export type AfRunReceiptPayload = z.infer<typeof AfRunReceiptPayloadSchema>;
+
+export const TrustedAfVerificationSchema = z
   .object({
     stepId: z.string().trim().min(1),
     afRunId: z.string().trim().min(1),
-    headCommit: z.string().regex(HEX_40_RE),
+    repoId: z.string().trim().min(1),
+    headCommitSha: z.string().regex(LOWER_HEX_40_RE),
     runDoneVerified: z.boolean(),
-    runDoneEventSha256: z.string().regex(HEX_64_RE),
+    runDoneEventSha256: z.string().regex(LOWER_HEX_64_RE),
     tamperGatePassed: z.boolean(),
-    tamperVerdictSha256: z.string().regex(HEX_64_RE),
-    scopeExecOutputSha256: z.string().regex(HEX_64_RE),
+    tamperVerdictSha256: z.string().regex(LOWER_HEX_64_RE),
+    scopeExecOutputSha256: z.string().regex(LOWER_HEX_64_RE),
   })
   .strict();
 
@@ -1935,7 +1950,7 @@ const afRunValidator: DeliverableValidator = {
       findings.push({ code: "af_run_invalid_json", message: "Invalid af_run evidence JSON" });
       return { validatorId: this.id, version: this.version, pass: false, findings };
     }
-    const payloadResult = AfRunPayloadSchema.safeParse(parsedJson);
+    const payloadResult = AfRunReceiptPayloadSchema.safeParse(parsedJson);
     if (!payloadResult.success) {
       findings.push({
         code: "af_run_invalid_schema",
@@ -1978,10 +1993,12 @@ const afRunValidator: DeliverableValidator = {
     if (
       ev.stepId !== trusted.stepId ||
       ev.afRunId !== trusted.afRunId ||
-      ev.headCommit.toLowerCase() !== trusted.headCommit.toLowerCase() ||
-      ev.runDoneEventSha256.toLowerCase() !== trusted.runDoneEventSha256.toLowerCase() ||
-      ev.tamperVerdictSha256.toLowerCase() !== trusted.tamperVerdictSha256.toLowerCase() ||
-      ev.scopeExecOutputSha256.toLowerCase() !== trusted.scopeExecOutputSha256.toLowerCase()
+      ev.repoId !== trusted.repoId ||
+      ev.headCommitSha !== trusted.headCommitSha ||
+      ev.runDoneEventSha256 !== trusted.runDoneEventSha256 ||
+      ev.tamperVerdictSha256 !== trusted.tamperVerdictSha256 ||
+      ev.scopeExecOutputSha256 !== trusted.scopeExecOutputSha256 ||
+      (ev.evidence && ev.evidence.scopeExecOutputSha256 !== ev.scopeExecOutputSha256)
     ) {
       findings.push({
         code: "af_run_verification_mismatch",
@@ -1989,13 +2006,13 @@ const afRunValidator: DeliverableValidator = {
       });
     }
 
-    const expectedComposite = computeAfRunArtifactSha256({
+    const expectedComposite = computeAfRunCompositeSha256({
       afRunId: trusted.afRunId,
-      headCommit: trusted.headCommit,
+      headCommitSha: trusted.headCommitSha,
       runDoneEventSha256: trusted.runDoneEventSha256,
-      tamperVerdictSha256: trusted.tamperVerdictSha256,
+      scopeExecOutputSha256: trusted.scopeExecOutputSha256,
     });
-    if (ev.compositeArtifactSha256.toLowerCase() !== expectedComposite) {
+    if (ev.compositeArtifactSha256 !== expectedComposite) {
       findings.push({
         code: "af_run_composite_hash_mismatch",
         message: "af_run compositeArtifactSha256 does not match deterministic binding",
@@ -2007,7 +2024,7 @@ const afRunValidator: DeliverableValidator = {
       version: this.version,
       pass: findings.length === 0,
       findings,
-      metadata: { afRunId: ev.afRunId, stepId: ev.stepId },
+      metadata: { afRunId: ev.afRunId, stepId: ev.stepId, repoId: ev.repoId },
     };
   },
 };

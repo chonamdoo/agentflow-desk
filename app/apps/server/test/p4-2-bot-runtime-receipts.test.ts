@@ -12,7 +12,7 @@ import {
   parseFakeHarnessJsonl,
 } from "../src/bots/harness/fake-harness";
 import {
-  computeAfRunArtifactSha256,
+  computeAfRunCompositeSha256,
   createDefaultValidatorRegistry,
   MemoryArtifactVault,
   ReceiptTamperError,
@@ -25,14 +25,23 @@ import {
 } from "../src/bots/runtime/event-log";
 import {
   ALLOWED_RUN_TRANSITIONS,
+  type ApprovalConsumePort,
+  type ApprovalConsumeRequest,
+  type ApprovalConsumeResult,
+  ApprovalRejectedError,
   BOT_RUN_STATES,
   BotRunRuntime,
   type BotRunState,
   canTransitionRunState,
+  computeNeedsYouResumePayloadSha256,
+  computeUncertainStepReconcilePayloadSha256,
   DoneGuardViolationError,
   evaluateDoneGuard,
   InvalidRunTransitionError,
+  isSideEffectActionClass,
   MAX_RUNTIME_FAILURE_EVIDENCE_BYTES,
+  type RuntimeApprovalActionClass,
+  runInSavepointTx,
 } from "../src/bots/runtime/run-fsm";
 
 const lintSingleCorePath = resolve(
@@ -84,13 +93,140 @@ function hashDirectoryTree(rootDir: string): string {
   return createHash("sha256").update(entries.join("\n"), "utf8").digest("hex");
 }
 
+class TestSqlApprovalStore implements ApprovalConsumePort {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS test_bot_approvals (
+        approval_id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        action_class TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        policy_epoch INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER
+      );
+    `);
+  }
+
+  grant(input: {
+    readonly approvalId: string;
+    readonly botId: string;
+    readonly runId: string;
+    readonly actionClass: RuntimeApprovalActionClass;
+    readonly payloadSha256: string;
+    readonly policyEpoch: number;
+    readonly expiresAt: number;
+    readonly status?: "pending" | "approved" | "consumed" | "expired" | "void";
+  }): void {
+    runInSavepointTx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO test_bot_approvals (
+            approval_id, bot_id, run_id, action_class, payload_sha256, policy_epoch, status, expires_at, consumed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(
+          input.approvalId,
+          input.botId,
+          input.runId,
+          input.actionClass,
+          input.payloadSha256,
+          input.policyEpoch,
+          input.status ?? "approved",
+          input.expiresAt,
+        );
+    });
+  }
+
+  getStatus(
+    approvalId: string,
+  ): { readonly status: string; readonly consumedAt: number | null } | null {
+    const row = this.db
+      .prepare("SELECT status, consumed_at FROM test_bot_approvals WHERE approval_id = ?")
+      .get(approvalId) as
+      | { readonly status: string; readonly consumed_at: number | null }
+      | undefined;
+    return row ? { status: row.status, consumedAt: row.consumed_at } : null;
+  }
+
+  consume(req: ApprovalConsumeRequest): ApprovalConsumeResult {
+    return runInSavepointTx(this.db, () => {
+      const upd = this.db
+        .prepare(
+          `UPDATE test_bot_approvals
+              SET status = 'consumed', consumed_at = ?
+            WHERE approval_id = ?
+              AND bot_id = ?
+              AND run_id = ?
+              AND action_class = ?
+              AND payload_sha256 = ?
+              AND policy_epoch = ?
+              AND status = 'approved'
+              AND consumed_at IS NULL
+              AND expires_at > ?`,
+        )
+        .run(
+          req.nowMs,
+          req.approvalId,
+          req.botId,
+          req.runId,
+          req.actionClass,
+          req.payloadSha256,
+          req.policyEpoch,
+          req.nowMs,
+        );
+      if (Number(upd.changes) === 1) {
+        return { consumed: true };
+      }
+      const existing = this.db
+        .prepare(
+          "SELECT bot_id, run_id, action_class, payload_sha256, policy_epoch, status, expires_at FROM test_bot_approvals WHERE approval_id = ?",
+        )
+        .get(req.approvalId) as
+        | {
+            readonly bot_id: string;
+            readonly run_id: string;
+            readonly action_class: string;
+            readonly payload_sha256: string;
+            readonly policy_epoch: number;
+            readonly status: string;
+            readonly expires_at: number;
+          }
+        | undefined;
+      if (!existing) return { consumed: false, reason: "approval_not_found" };
+      if (existing.status !== "approved")
+        return { consumed: false, reason: `status_${existing.status}` };
+      if (existing.expires_at <= req.nowMs) return { consumed: false, reason: "approval_expired" };
+      if (existing.bot_id !== req.botId) return { consumed: false, reason: "bot_mismatch" };
+      if (existing.run_id !== req.runId) return { consumed: false, reason: "run_mismatch" };
+      if (existing.action_class !== req.actionClass) {
+        return { consumed: false, reason: "action_class_mismatch" };
+      }
+      if (existing.payload_sha256 !== req.payloadSha256) {
+        return { consumed: false, reason: "payload_mismatch" };
+      }
+      if (existing.policy_epoch !== req.policyEpoch) {
+        return { consumed: false, reason: "epoch_mismatch" };
+      }
+      return { consumed: false, reason: "not_consumable" };
+    });
+  }
+}
+
 function createRuntimeHarness(opts: { maxConsecutiveFailures?: number; dbPath?: string } = {}) {
   let clock = 1_700_000_000_000;
   const db = new DatabaseSync(opts.dbPath ?? ":memory:");
   const vault = new MemoryArtifactVault();
+  const approvals = new TestSqlApprovalStore(db);
   const emitted: Array<{ topic: string; type: string; seq: number }> = [];
   const runtime = new BotRunRuntime(db, {
     vault,
+    approvalConsumer: approvals,
     maxConsecutiveFailures: opts.maxConsecutiveFailures,
     now: () => {
       clock += 1000;
@@ -100,7 +236,18 @@ function createRuntimeHarness(opts: { maxConsecutiveFailures?: number; dbPath?: 
       emitted.push({ topic, type: ev.type, seq: ev.seq });
     },
   });
-  return { db, vault, runtime, emitted };
+  return {
+    db,
+    vault,
+    approvals,
+    runtime,
+    emitted,
+    now: () => clock,
+    advanceClock: (ms: number) => {
+      clock += ms;
+      return clock;
+    },
+  };
 }
 
 function makeTestPng(width: number, height: number): Buffer {
@@ -152,7 +299,7 @@ afterEach(() => {
 
 describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single-Core Lint", () => {
   it("enforces exhaustive 14x14 FSM transition matrix, NEEDS_YOU approval requirement, atomic rollback, and domain 'coding' rejection", () => {
-    const { db, runtime } = createRuntimeHarness();
+    const { db, approvals, runtime, now } = createRuntimeHarness();
 
     expect(() =>
       runtime.createRun({
@@ -199,7 +346,26 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
           expect(() => runtime.transitionRun(runId, "DONE")).toThrow(DoneGuardViolationError);
         } else if (from === "NEEDS_YOU" && (to === "RUNNING" || to === "AWAITING_SIGNOFF")) {
           expect(() => runtime.transitionRun(runId, to)).toThrow(InvalidRunTransitionError);
-          const approved = runtime.transitionRun(runId, to, { approvalId: "appr-fsm-1" });
+          expect(() => runtime.transitionRun(runId, to, { approvalId: "forged-fsm-id" })).toThrow(
+            ApprovalRejectedError,
+          );
+          const snap = runtime.requireRun(runId);
+          const apprId = `appr-fsm-${to}`;
+          approvals.grant({
+            approvalId: apprId,
+            botId: snap.botId,
+            runId: snap.runId,
+            actionClass: "needs_you_resume",
+            payloadSha256: computeNeedsYouResumePayloadSha256({
+              runId: snap.runId,
+              to,
+              lastEventSeq: snap.lastEventSeq,
+              lastEventSha256: snap.lastEventSha256,
+            }),
+            policyEpoch: snap.policyEpoch,
+            expiresAt: now() + 60_000,
+          });
+          const approved = runtime.transitionRun(runId, to, { approvalId: apprId });
           expect(approved.state).toBe(to);
         } else {
           const updated = runtime.transitionRun(runId, to);
@@ -322,10 +488,14 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       sideEffect: true,
       idempotencyKey: "idem-send-1",
     });
+    expect(() => runtime.startStep(sideEffect1.stepId)).toThrow(/VERIFYING/);
+    runtime.transitionRun("run-prose", "RUNNING");
     runtime.startStep(sideEffect1.stepId);
+    runtime.transitionRun("run-prose", "VERIFYING");
     expect(() => runtime.transitionRun("run-prose", "DONE")).toThrow(/not finished/);
     runtime.completeStep(sideEffect1.stepId);
 
+    runtime.transitionRun("run-prose", "RUNNING");
     const sideEffect2 = runtime.planStep({
       stepId: "step-send-2",
       runId: "run-prose",
@@ -335,6 +505,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     runtime.startStep(sideEffect2.stepId);
     runtime.completeStep(sideEffect2.stepId);
+    runtime.transitionRun("run-prose", "VERIFYING");
 
     const payloadSha1 = sha256Hex("send-payload-1");
     const effect1Blob = vault.put(
@@ -432,7 +603,7 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
   });
 
   it("rejects sealing AND post-seal DONE when artifact or member image bytes are tampered, and forbids missing signoff or reusing INVALID rows", () => {
-    const { db, vault, runtime } = createRuntimeHarness();
+    const { db, vault, approvals, runtime, now } = createRuntimeHarness();
     runtime.createRun({
       runId: "run-tamper",
       botId: "bot-1",
@@ -515,6 +686,15 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     });
     expect(runtime.validateDeliverable("deliv-cards-1").result.pass).toBe(true);
     expect(() => runtime.sealDeliverable("deliv-cards-1")).toThrow(/requires SIGNED_OFF/);
+    approvals.grant({
+      approvalId: "appr-cards-1",
+      botId: "bot-studio",
+      runId: "run-member-tamper",
+      actionClass: "deliverable_signoff",
+      payloadSha256: manifestBlob.sha256,
+      policyEpoch: 1,
+      expiresAt: now() + 60_000,
+    });
     runtime.signOffDeliverable("deliv-cards-1", "appr-cards-1");
     runtime.sealDeliverable("deliv-cards-1");
 
@@ -611,6 +791,26 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
         artifactSha256: sha256Hex(goodPdf),
         vaultRef: "v://pdf-ok",
         bytes: goodPdf,
+      }).pass,
+    ).toBe(true);
+
+    const cleanCompressedBody = deflateSync(
+      Buffer.from("BT (Clean Compressed Report) Tj ET", "latin1"),
+    );
+    const cleanFlatePdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n4 0 obj << /Filter /FlateDecode /Length ${cleanCompressedBody.length} >>\nstream\n`,
+        "latin1",
+      ),
+      cleanCompressedBody,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    expect(
+      registry.validate({
+        type: "pdf",
+        artifactSha256: sha256Hex(cleanFlatePdf),
+        vaultRef: "v://pdf-clean-flate",
+        bytes: cleanFlatePdf,
       }).pass,
     ).toBe(true);
 
@@ -921,18 +1121,22 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     const runDoneSha = sha256Hex("run.done.event");
     const tamperSha = sha256Hex("tamper.verdict.pass");
     const scopeSha = sha256Hex("scope.exec.output");
-    const headCommit = "a".repeat(40);
-    const compositeSha = computeAfRunArtifactSha256({
+    const headCommitSha = "a".repeat(40);
+    const compositeSha = computeAfRunCompositeSha256({
       afRunId: "af-run-123",
-      headCommit,
+      headCommitSha,
       runDoneEventSha256: runDoneSha,
-      tamperVerdictSha256: tamperSha,
+      scopeExecOutputSha256: scopeSha,
     });
+    expect(compositeSha).toBe(
+      sha256Hex(JSON.stringify(["af-run-123", headCommitSha, runDoneSha, scopeSha])),
+    );
     const afRunBuf = Buffer.from(
       JSON.stringify({
         stepId: "step-af-1",
         afRunId: "af-run-123",
-        headCommit,
+        repoId: "repo-desk",
+        headCommitSha,
         runDoneEventSha256: runDoneSha,
         tamperVerdictSha256: tamperSha,
         scopeExecOutputSha256: scopeSha,
@@ -959,7 +1163,8 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
           trustedAfVerification: {
             stepId: "step-af-1",
             afRunId: "af-run-123",
-            headCommit,
+            repoId: "repo-desk",
+            headCommitSha,
             runDoneVerified: true,
             runDoneEventSha256: runDoneSha,
             tamperGatePassed: true,
@@ -969,10 +1174,116 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
         },
       }).pass,
     ).toBe(true);
+
+    const legacyNulComposite = createHash("sha256")
+      .update("af-run-123\0", "utf8")
+      .update(`${headCommitSha}\0`, "utf8")
+      .update(`${runDoneSha}\0`, "utf8")
+      .update(`${scopeSha}\0`, "utf8")
+      .digest("hex");
+    const afRunLegacyHashBuf = Buffer.from(
+      JSON.stringify({
+        stepId: "step-af-1",
+        afRunId: "af-run-123",
+        repoId: "repo-desk",
+        headCommitSha,
+        runDoneEventSha256: runDoneSha,
+        tamperVerdictSha256: tamperSha,
+        scopeExecOutputSha256: scopeSha,
+        compositeArtifactSha256: legacyNulComposite,
+      }),
+    );
+    expect(
+      registry
+        .validate({
+          type: "af_run",
+          artifactSha256: sha256Hex(afRunLegacyHashBuf),
+          vaultRef: "v://af-nul-hash-mismatch",
+          bytes: afRunLegacyHashBuf,
+          spec: {
+            trustedAfVerification: {
+              stepId: "step-af-1",
+              afRunId: "af-run-123",
+              repoId: "repo-desk",
+              headCommitSha,
+              runDoneVerified: true,
+              runDoneEventSha256: runDoneSha,
+              tamperGatePassed: true,
+              tamperVerdictSha256: tamperSha,
+              scopeExecOutputSha256: scopeSha,
+            },
+          },
+        })
+        .findings.some((f) => f.code === "af_run_composite_hash_mismatch"),
+    ).toBe(true);
+
+    const afRunWithProducerMetaBuf = Buffer.from(
+      JSON.stringify({
+        type: "af_run",
+        delegationId: "del-1",
+        stepId: "step-af-1",
+        afRunId: "af-run-123",
+        repoId: "repo-desk",
+        headCommitSha,
+        runDoneEventSha256: runDoneSha,
+        tamperVerdictSha256: tamperSha,
+        scopeExecOutputSha256: scopeSha,
+        compositeArtifactSha256: compositeSha,
+        evidence: {
+          diffSummary: "2 files changed",
+          scopeExecOutputSha256: scopeSha,
+        },
+      }),
+    );
+    expect(
+      registry.validate({
+        type: "af_run",
+        artifactSha256: sha256Hex(afRunWithProducerMetaBuf),
+        vaultRef: "v://af-ok-meta",
+        bytes: afRunWithProducerMetaBuf,
+        spec: {
+          trustedAfVerification: {
+            stepId: "step-af-1",
+            afRunId: "af-run-123",
+            repoId: "repo-desk",
+            headCommitSha,
+            runDoneVerified: true,
+            runDoneEventSha256: runDoneSha,
+            tamperGatePassed: true,
+            tamperVerdictSha256: tamperSha,
+            scopeExecOutputSha256: scopeSha,
+          },
+        },
+      }).pass,
+    ).toBe(true);
+
+    expect(
+      registry
+        .validate({
+          type: "af_run",
+          artifactSha256: sha256Hex(afRunWithProducerMetaBuf),
+          vaultRef: "v://af-repo-mismatch",
+          bytes: afRunWithProducerMetaBuf,
+          spec: {
+            trustedAfVerification: {
+              stepId: "step-af-1",
+              afRunId: "af-run-123",
+              repoId: "repo-other",
+              headCommitSha,
+              runDoneVerified: true,
+              runDoneEventSha256: runDoneSha,
+              tamperGatePassed: true,
+              tamperVerdictSha256: tamperSha,
+              scopeExecOutputSha256: scopeSha,
+            },
+          },
+        })
+        .findings.some((f) => f.code === "af_run_verification_mismatch"),
+    ).toBe(true);
   });
 
   it("recovers after crash marking side_effect=1 uncertain (blocking DONE until reconciled with approval) and requeuing side_effect=0", () => {
-    const { db, vault, runtime } = createRuntimeHarness();
+    const { db, vault, approvals, runtime, now } = createRuntimeHarness();
     runtime.createRun({
       runId: "run-crash",
       botId: "bot-ops",
@@ -1020,12 +1331,40 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     runtime.validateDeliverable("deliv-crash-csv");
     runtime.sealDeliverable("deliv-crash-csv");
 
+    const crashSnap = runtime.requireRun("run-crash");
+    approvals.grant({
+      approvalId: "appr-resume-1",
+      botId: crashSnap.botId,
+      runId: crashSnap.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: computeNeedsYouResumePayloadSha256({
+        runId: crashSnap.runId,
+        to: "RUNNING",
+        lastEventSeq: crashSnap.lastEventSeq,
+        lastEventSha256: crashSnap.lastEventSha256,
+      }),
+      policyEpoch: crashSnap.policyEpoch,
+      expiresAt: now() + 60_000,
+    });
     runtime.resolveNeedsYou("run-crash", "resume", "appr-resume-1");
     runtime.startStep("step-read");
     runtime.completeStep("step-read");
     runtime.transitionRun("run-crash", "VERIFYING");
     expect(() => runtime.transitionRun("run-crash", "DONE")).toThrow(/step-pay:uncertain/);
 
+    approvals.grant({
+      approvalId: "appr-reconcile-pay",
+      botId: crashSnap.botId,
+      runId: crashSnap.runId,
+      actionClass: "uncertain_step_reconcile",
+      payloadSha256: computeUncertainStepReconcilePayloadSha256({
+        runId: crashSnap.runId,
+        stepId: "step-pay",
+        outcome: "skipped",
+      }),
+      policyEpoch: crashSnap.policyEpoch,
+      expiresAt: now() + 60_000,
+    });
     runtime.reconcileUncertainStep("step-pay", "skipped", "appr-reconcile-pay");
     expect(runtime.getStep("step-pay")?.state).toBe("skipped");
     const done = runtime.transitionRun("run-crash", "DONE");
@@ -1035,7 +1374,9 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
   });
 
   it("enforces consecutive_failure_cap (blocking optional-seal reset bypass), token cap, and SHA-256 chain middle-tamper + tail-truncation detection", () => {
-    const { db, vault, runtime } = createRuntimeHarness({ maxConsecutiveFailures: 3 });
+    const { db, vault, approvals, runtime, now } = createRuntimeHarness({
+      maxConsecutiveFailures: 3,
+    });
     runtime.createRun({
       runId: "run-cb",
       botId: "bot-fin",
@@ -1081,6 +1422,21 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     expect(f3.run.consecutiveFailures).toBe(3);
 
     expect(() => runtime.resolveNeedsYou("run-cb", "resume")).toThrow(/approvalId/);
+    const cbSnap = runtime.requireRun("run-cb");
+    approvals.grant({
+      approvalId: "appr-cb-1",
+      botId: cbSnap.botId,
+      runId: cbSnap.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: computeNeedsYouResumePayloadSha256({
+        runId: cbSnap.runId,
+        to: "RUNNING",
+        lastEventSeq: cbSnap.lastEventSeq,
+        lastEventSha256: cbSnap.lastEventSha256,
+      }),
+      policyEpoch: cbSnap.policyEpoch,
+      expiresAt: now() + 60_000,
+    });
     const resumed = runtime.resolveNeedsYou("run-cb", "resume", "appr-cb-1");
     expect(resumed.state).toBe("RUNNING");
     expect(resumed.consecutiveFailures).toBe(0);
@@ -1103,8 +1459,11 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     const overTokens = runtime.recordTokenUsage("run-cb", 1000);
     expect(overTokens.state).toBe("NEEDS_YOU");
 
+    expect("eventLog" in runtime).toBe(false);
+    expect(runtime.listRunEvents("run-cb").length).toBe(overTokens.lastEventSeq);
+    const directLog = new BotRunEventLog(db);
     expect(() =>
-      runtime.eventLog.append("run-cb", "oversized.event", {
+      directLog.append("run-cb-oversized", "oversized.event", {
         blob: "X".repeat(MAX_BOT_RUN_EVENT_PAYLOAD_BYTES + 100),
       }),
     ).toThrow(EventPayloadTooLargeError);
@@ -1303,6 +1662,18 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
       ),
     ).toEqual([]);
 
+    const controlBridgeSpawnHits = lintSingleCoreMod.scanSourceForSingleCore(
+      `import { execFileSync } from "node:child_process"; execFileSync("af", ["status"]);`,
+      "apps/server/src/af/control-bridge.ts",
+    );
+    expect(controlBridgeSpawnHits.some((v) => v.rule === "no-af-spawn-outside-bridge")).toBe(true);
+    expect(
+      lintSingleCoreMod.scanSourceForSingleCore(
+        `import { execFileSync } from "node:child_process"; execFileSync("af", ["status"]);`,
+        "apps/server/src/af/invoke.ts",
+      ),
+    ).toEqual([]);
+
     const pkgViolationDir = makeTempDir("afdesk-p4-2-pkg-scan-");
     mkdirSync(join(pkgViolationDir, "packages", "contracts", "src"), { recursive: true });
     mkdirSync(join(pkgViolationDir, "apps", "server", "src", "fixtures"), { recursive: true });
@@ -1370,9 +1741,11 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
   it("blocks receipt reuse across steps, hex/padded PDF bypasses, namespace destructuring lint evasions, throwing event listeners, INVALID superseding, mandatory signoff floor, email attachment tamper, and PNG dimension forgery", () => {
     const db = new DatabaseSync(":memory:");
     const vault = new MemoryArtifactVault();
+    const approvals = new TestSqlApprovalStore(db);
     let clock = 1_700_100_000_000;
     const runtime = new BotRunRuntime(db, {
       vault,
+      approvalConsumer: approvals,
       now: () => {
         clock += 1000;
         return clock;
@@ -1506,6 +1879,15 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     expect(emailDraft.signoffRequired).toBe(true);
     expect(runtime.validateDeliverable("deliv-r2-email").result.pass).toBe(true);
     expect(() => runtime.sealDeliverable("deliv-r2-email")).toThrow(/requires SIGNED_OFF/);
+    approvals.grant({
+      approvalId: "appr-email-r2",
+      botId: "bot-r2",
+      runId: "run-r2-all",
+      actionClass: "deliverable_signoff",
+      payloadSha256: emailBlob.sha256,
+      policyEpoch: 1,
+      expiresAt: clock + 60_000,
+    });
     runtime.signOffDeliverable("deliv-r2-email", "appr-email-r2");
     runtime.sealDeliverable("deliv-r2-email");
 
@@ -1891,6 +2273,467 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
     expect(termRecovery.markedUncertainStepIds).toEqual(["step-stray-se"]);
     expect(runtime.getStep("step-stray-se")?.state).toBe("uncertain");
     expect(runtime.requireRun("run-term-crash").state).toBe("CANCELLED");
+
+    db.close();
+  });
+
+  it("enforces M-03 atomic CAS approvals, M-06 forced side_effect & RUNNING-only startStep, F-14 DDL/Zod/private eventLog, and F-04 shared-connection SAVEPOINT transactions", () => {
+    const { db, vault, approvals, runtime, now, advanceClock } = createRuntimeHarness();
+
+    expect(
+      () =>
+        new BotRunRuntime(db, {
+          vault,
+          approvalConsumer: null as unknown as ApprovalConsumePort,
+        }),
+    ).toThrow(/ApprovalConsumePort/);
+
+    expect(() =>
+      runtime.createRun({
+        runId: "run-bad-ceiling",
+        botId: "bot-1",
+        domain: "research",
+        chainId: "c1",
+        rootPrincipal: "owner",
+        authorityCeiling: 4,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      runtime.createRun({
+        runId: "run-bad-epoch",
+        botId: "bot-1",
+        domain: "research",
+        chainId: "c1",
+        rootPrincipal: "owner",
+        policyEpoch: 0,
+      }),
+    ).toThrow();
+
+    const defaultRun = runtime.createRun({
+      runId: "run-defaults",
+      botId: "bot-1",
+      domain: "research",
+      chainId: "c-def",
+      rootPrincipal: "owner",
+    });
+    expect(defaultRun.authorityCeiling).toBe(0);
+    expect(defaultRun.policyEpoch).toBe(1);
+    expect(defaultRun.taint).toBe(false);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-c4', 'bot-1', 'research', 'c', 'owner', 0, 4, 1, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-e0', 'bot-1', 'research', 'c', 'owner', 0, 1, 0, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-t2', 'bot-1', 'research', 'c', 'owner', 2, 1, 1, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-no-taint', 'bot-1', 'research', 'c', 'owner', 1, 1, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/NOT NULL constraint failed/);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, chain_id, root_principal, taint,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-empty-bot', '   ', 'research', 'c', 'owner', 0, 1, 1, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_runs (
+            run_id, bot_id, domain, parent_run_id, chain_id, root_principal, taint,
+            authority_ceiling, policy_epoch, state, consecutive_failures,
+            token_budget, tokens_used, created_at, updated_at
+          ) VALUES ('sql-bad-parent', 'bot-1', 'research', 'missing-parent', 'c', 'owner', 0, 1, 1, 'QUEUED', 0, 1000, 0, 1, 1)`,
+        )
+        .run(),
+    ).toThrow(/FOREIGN KEY constraint failed/);
+
+    const m03Run = runtime.createRun({
+      runId: "run-m03",
+      botId: "bot-alpha",
+      domain: "finance",
+      chainId: "chain-m03",
+      rootPrincipal: "owner",
+      policyEpoch: 3,
+    });
+    runtime.transitionRun("run-m03", "RUNNING");
+
+    const draftBlob1 = vault.put(
+      "v://m03/email1.json",
+      JSON.stringify({
+        from: "ops@acme.test",
+        to: ["finance@acme.test"],
+        subject: "Invoice 1",
+        body: "Clean body 1.",
+      }),
+    );
+    const draftBlob2 = vault.put(
+      "v://m03/email2.json",
+      JSON.stringify({
+        from: "ops@acme.test",
+        to: ["finance@acme.test"],
+        subject: "Invoice 2",
+        body: "Clean body 2.",
+      }),
+    );
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-m03-1",
+      runId: "run-m03",
+      type: "email_draft",
+      vaultRef: draftBlob1.vaultRef,
+      artifactSha256: draftBlob1.sha256,
+    });
+    runtime.validateDeliverable("deliv-m03-1");
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-m03-2",
+      runId: "run-m03",
+      type: "email_draft",
+      vaultRef: draftBlob2.vaultRef,
+      artifactSha256: draftBlob2.sha256,
+    });
+    runtime.validateDeliverable("deliv-m03-2");
+
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "forged-id")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-expired",
+      botId: m03Run.botId,
+      runId: m03Run.runId,
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 3,
+      expiresAt: now() - 1,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-expired")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-wrong-bot",
+      botId: "bot-other",
+      runId: m03Run.runId,
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-wrong-bot")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-wrong-run",
+      botId: m03Run.botId,
+      runId: "run-other",
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-wrong-run")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-wrong-class",
+      botId: m03Run.botId,
+      runId: m03Run.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-wrong-class")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-wrong-payload",
+      botId: m03Run.botId,
+      runId: m03Run.runId,
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob2.sha256,
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-wrong-payload")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-wrong-epoch",
+      botId: m03Run.botId,
+      runId: m03Run.runId,
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 2,
+      expiresAt: now() + 60_000,
+    });
+    expect(() => runtime.signOffDeliverable("deliv-m03-1", "appr-wrong-epoch")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    approvals.grant({
+      approvalId: "appr-valid-signoff-1",
+      botId: m03Run.botId,
+      runId: m03Run.runId,
+      actionClass: "deliverable_signoff",
+      payloadSha256: draftBlob1.sha256,
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(runtime.signOffDeliverable("deliv-m03-1", "appr-valid-signoff-1").receiptState).toBe(
+      "SIGNED_OFF",
+    );
+    expect(approvals.getStatus("appr-valid-signoff-1")?.status).toBe("consumed");
+
+    expect(() => runtime.signOffDeliverable("deliv-m03-2", "appr-valid-signoff-1")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    runtime.transitionRun("run-m03", "NEEDS_YOU", { reasonCode: "manual_gate" });
+    const nySnap = runtime.requireRun("run-m03");
+
+    approvals.grant({
+      approvalId: "appr-ny-wrong-target",
+      botId: nySnap.botId,
+      runId: nySnap.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: computeNeedsYouResumePayloadSha256({
+        runId: nySnap.runId,
+        to: "AWAITING_SIGNOFF",
+        lastEventSeq: nySnap.lastEventSeq,
+        lastEventSha256: nySnap.lastEventSha256,
+      }),
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() =>
+      runtime.transitionRun("run-m03", "RUNNING", { approvalId: "appr-ny-wrong-target" }),
+    ).toThrow(ApprovalRejectedError);
+    expect(approvals.getStatus("appr-ny-wrong-target")?.status).toBe("approved");
+
+    approvals.grant({
+      approvalId: "appr-ny-atomic",
+      botId: nySnap.botId,
+      runId: nySnap.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: computeNeedsYouResumePayloadSha256({
+        runId: nySnap.runId,
+        to: "RUNNING",
+        lastEventSeq: nySnap.lastEventSeq,
+        lastEventSha256: nySnap.lastEventSha256,
+      }),
+      policyEpoch: 3,
+      expiresAt: now() + 60_000,
+    });
+    expect(() =>
+      runtime.transitionRun("run-m03", "RUNNING", {
+        approvalId: "appr-ny-atomic",
+        metadata: { overflow: "Z".repeat(MAX_BOT_RUN_EVENT_PAYLOAD_BYTES + 100) },
+      }),
+    ).toThrow(EventPayloadTooLargeError);
+    expect(runtime.requireRun("run-m03").state).toBe("NEEDS_YOU");
+    expect(approvals.getStatus("appr-ny-atomic")?.status).toBe("approved");
+
+    expect(
+      runtime.transitionRun("run-m03", "RUNNING", { approvalId: "appr-ny-atomic" }).state,
+    ).toBe("RUNNING");
+    expect(approvals.getStatus("appr-ny-atomic")?.status).toBe("consumed");
+
+    runtime.transitionRun("run-m03", "NEEDS_YOU");
+    expect(() => runtime.resolveNeedsYou("run-m03", "resume", "appr-ny-atomic")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    const nySnap2 = runtime.requireRun("run-m03");
+    approvals.grant({
+      approvalId: "appr-ny-expiring",
+      botId: nySnap2.botId,
+      runId: nySnap2.runId,
+      actionClass: "needs_you_resume",
+      payloadSha256: computeNeedsYouResumePayloadSha256({
+        runId: nySnap2.runId,
+        to: "RUNNING",
+        lastEventSeq: nySnap2.lastEventSeq,
+        lastEventSha256: nySnap2.lastEventSha256,
+      }),
+      policyEpoch: 3,
+      expiresAt: now() + 500,
+    });
+    advanceClock(2000);
+    expect(() => runtime.resolveNeedsYou("run-m03", "resume", "appr-ny-expiring")).toThrow(
+      ApprovalRejectedError,
+    );
+
+    const m06Run = runtime.createRun({
+      runId: "run-m06",
+      botId: "bot-m06",
+      domain: "browser_ops",
+      chainId: "chain-m06",
+      rootPrincipal: "owner",
+    });
+    expect(m06Run.state).toBe("QUEUED");
+
+    const afStepDefault = runtime.planStep({
+      stepId: "step-af-default",
+      runId: "run-m06",
+      kind: "af_delegate",
+    });
+    expect(afStepDefault.sideEffect).toBe(true);
+
+    const afStepExplicitFalse = runtime.planStep({
+      stepId: "step-af-false",
+      runId: "run-m06",
+      kind: "af_delegate",
+      sideEffect: false,
+    });
+    expect(afStepExplicitFalse.sideEffect).toBe(true);
+
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO bot_run_steps (step_id, run_id, seq, kind, side_effect, state)
+           VALUES ('sql-af-se0', 'run-m06', 99, 'af_delegate', 0, 'planned')`,
+        )
+        .run(),
+    ).toThrow(/CHECK constraint failed/);
+
+    const sideEffectClasses = [
+      "write_scoped",
+      "write_external",
+      "write_custom",
+      "send",
+      "financial",
+      "financial:wire",
+      "destructive",
+      "credential_fill",
+      "af_delegate",
+      "bot_contact",
+    ];
+    for (let i = 0; i < sideEffectClasses.length; i += 1) {
+      const cls = sideEffectClasses[i] ?? "";
+      expect(isSideEffectActionClass(cls), cls).toBe(true);
+      const forcedStep = runtime.planStep({
+        stepId: `step-se-cls-${i}`,
+        runId: "run-m06",
+        kind: "tool",
+        actionClass: cls,
+        sideEffect: false,
+      });
+      expect(forcedStep.sideEffect, cls).toBe(true);
+    }
+
+    const readOnlyStep = runtime.planStep({
+      stepId: "step-readonly",
+      runId: "run-m06",
+      kind: "tool",
+      actionClass: "read_local",
+      sideEffect: false,
+    });
+    expect(readOnlyStep.sideEffect).toBe(false);
+
+    for (const blockedState of [
+      "QUEUED",
+      "PRECHECK",
+      "WAITING_APPROVAL",
+      "WAITING_HUMAN_WALL",
+      "WAITING_DELEGATION",
+      "VERIFYING",
+      "AWAITING_SIGNOFF",
+      "NEEDS_YOU",
+      "DONE",
+      "FAILED",
+      "CANCELLED",
+      "ESTOPPED",
+      "QUIET_SKIP",
+    ] as const) {
+      db.prepare("UPDATE bot_runs SET state = ? WHERE run_id = 'run-m06'").run(blockedState);
+      expect(() => runtime.startStep(readOnlyStep.stepId), blockedState).toThrow(
+        /Cannot execute step/,
+      );
+    }
+
+    db.prepare("UPDATE bot_runs SET state = 'RUNNING' WHERE run_id = 'run-m06'").run();
+    expect(runtime.startStep(readOnlyStep.stepId).state).toBe("executing");
+    expect(runtime.startStep(afStepDefault.stepId).state).toBe("executing");
+    const m06Recovery = runtime.recoverAfterCrash("run-m06");
+    expect(m06Recovery.markedUncertainStepIds).toContain("step-af-default");
+    expect(m06Recovery.requeuedStepIds).toContain("step-readonly");
+
+    const outerCreated = runInSavepointTx(db, () => {
+      const r = runtime.createRun({
+        runId: "run-sp-ok",
+        botId: "bot-sp",
+        domain: "research",
+        chainId: "chain-sp",
+        rootPrincipal: "owner",
+      });
+      return runtime.transitionRun(r.runId, "RUNNING");
+    });
+    expect(outerCreated.state).toBe("RUNNING");
+    expect(runtime.getRun("run-sp-ok")?.state).toBe("RUNNING");
+
+    expect(() =>
+      runInSavepointTx(db, () => {
+        runtime.createRun({
+          runId: "run-sp-rollback",
+          botId: "bot-sp",
+          domain: "research",
+          chainId: "chain-sp-rb",
+          rootPrincipal: "owner",
+        });
+        throw new Error("outer tx aborted");
+      }),
+    ).toThrow(/outer tx aborted/);
+    expect(runtime.getRun("run-sp-rollback")).toBeNull();
 
     db.close();
   });

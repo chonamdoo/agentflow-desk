@@ -93,6 +93,123 @@ export type BotStepState = (typeof BOT_STEP_STATES)[number];
 
 const FINISHED_STEP_STATES: ReadonlySet<BotStepState> = new Set(["succeeded", "failed", "skipped"]);
 
+const SIDE_EFFECT_ACTION_CLASSES: ReadonlySet<string> = new Set([
+  "send",
+  "financial",
+  "destructive",
+  "credential_fill",
+  "af_delegate",
+  "bot_contact",
+]);
+
+export function isSideEffectActionClass(actionClass: string | null | undefined): boolean {
+  if (!actionClass) return false;
+  const normalized = actionClass.trim().toLowerCase();
+  if (normalized.length === 0) return false;
+  const base = normalized.split(":")[0] ?? normalized;
+  return base.startsWith("write_") || SIDE_EFFECT_ACTION_CLASSES.has(base);
+}
+
+export function isSideEffectStep(kind: BotStepKind, actionClass?: string | null): boolean {
+  return kind === "af_delegate" || isSideEffectActionClass(actionClass);
+}
+
+export type RuntimeApprovalActionClass =
+  | "deliverable_signoff"
+  | "needs_you_resume"
+  | "uncertain_step_reconcile";
+
+export interface ApprovalConsumeRequest {
+  readonly approvalId: string;
+  readonly botId: string;
+  readonly runId: string;
+  readonly actionClass: RuntimeApprovalActionClass;
+  readonly payloadSha256: string;
+  readonly policyEpoch: number;
+  readonly nowMs: number;
+}
+
+export type ApprovalConsumeResult =
+  | { readonly consumed: true }
+  | { readonly consumed: false; readonly reason: string };
+
+export interface ApprovalConsumePort {
+  consume(input: ApprovalConsumeRequest): ApprovalConsumeResult;
+}
+
+export class ApprovalRejectedError extends Error {
+  readonly approvalId: string;
+  readonly reason: string;
+
+  constructor(approvalId: string, reason: string) {
+    super(`Approval '${approvalId}' rejected: ${reason}`);
+    this.name = "ApprovalRejectedError";
+    this.approvalId = approvalId;
+    this.reason = reason;
+  }
+}
+
+export function computeNeedsYouResumePayloadSha256(input: {
+  readonly runId: string;
+  readonly to: "RUNNING" | "AWAITING_SIGNOFF";
+  readonly lastEventSeq: number;
+  readonly lastEventSha256: string;
+}): string {
+  return sha256Hex(
+    JSON.stringify([
+      "needs_you_resume",
+      input.runId,
+      input.to,
+      input.lastEventSeq,
+      input.lastEventSha256,
+    ]),
+  );
+}
+
+export function computeUncertainStepReconcilePayloadSha256(input: {
+  readonly runId: string;
+  readonly stepId: string;
+  readonly outcome: "succeeded" | "failed" | "skipped";
+}): string {
+  return sha256Hex(
+    JSON.stringify(["uncertain_step_reconcile", input.runId, input.stepId, input.outcome]),
+  );
+}
+
+let nextSavepointSeq = 0;
+
+export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
+  if (!db.isTransaction) {
+    db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn();
+      db.exec("COMMIT;");
+      return result;
+    } catch (err) {
+      if (db.isTransaction) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {}
+      }
+      throw err;
+    }
+  }
+  nextSavepointSeq += 1;
+  const sp = `af_bot_sp_${nextSavepointSeq}`;
+  db.exec(`SAVEPOINT ${sp};`);
+  try {
+    const result = fn();
+    db.exec(`RELEASE SAVEPOINT ${sp};`);
+    return result;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+      db.exec(`RELEASE SAVEPOINT ${sp};`);
+    } catch {}
+    throw err;
+  }
+}
+
 export type DeliverableIssuer = "bot" | "desk";
 
 export const DEFAULT_RUNTIME_MAX_CONSECUTIVE_FAILURES = 3;
@@ -173,8 +290,8 @@ export const CreateBotRunInputSchema = z.object({
   studioId: z.string().trim().min(1).max(128).optional(),
   rootPrincipal: z.string().trim().min(1).max(128),
   taint: z.boolean().default(false),
-  authorityCeiling: z.number().int().min(0).max(4).default(1),
-  policyEpoch: z.number().int().min(0).default(1),
+  authorityCeiling: z.number().int().min(0).max(3).default(0),
+  policyEpoch: z.number().int().min(1).default(1),
   tokenBudget: z.number().int().positive().default(100_000),
 });
 
@@ -503,42 +620,42 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
   ensureBotRunEventsSchema(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS bot_runs (
-      run_id TEXT PRIMARY KEY,
-      bot_id TEXT NOT NULL,
+      run_id TEXT PRIMARY KEY CHECK (length(trim(run_id)) > 0),
+      bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       domain TEXT NOT NULL CHECK (domain IN (
         'research','browser_ops','studio','inbox','calendar',
         'finance','crm','hardware','custom'
       )),
-      parent_run_id TEXT,
-      chain_id TEXT NOT NULL,
+      parent_run_id TEXT REFERENCES bot_runs(run_id),
+      chain_id TEXT NOT NULL CHECK (length(trim(chain_id)) > 0),
       routine_id TEXT,
       studio_id TEXT,
-      root_principal TEXT NOT NULL,
-      taint INTEGER NOT NULL DEFAULT 0,
-      authority_ceiling INTEGER NOT NULL,
-      policy_epoch INTEGER NOT NULL,
+      root_principal TEXT NOT NULL CHECK (length(trim(root_principal)) > 0),
+      taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
+      authority_ceiling INTEGER NOT NULL CHECK (authority_ceiling BETWEEN 0 AND 3),
+      policy_epoch INTEGER NOT NULL CHECK (policy_epoch >= 1),
       state TEXT NOT NULL CHECK (state IN (
         'QUEUED','PRECHECK','QUIET_SKIP','RUNNING','WAITING_APPROVAL','WAITING_HUMAN_WALL',
         'WAITING_DELEGATION','VERIFYING','AWAITING_SIGNOFF','DONE','NEEDS_YOU','FAILED',
         'CANCELLED','ESTOPPED'
       )),
-      consecutive_failures INTEGER NOT NULL DEFAULT 0,
-      token_budget INTEGER NOT NULL,
-      tokens_used INTEGER NOT NULL DEFAULT 0,
-      last_event_seq INTEGER NOT NULL DEFAULT 0,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+      token_budget INTEGER NOT NULL CHECK (token_budget > 0),
+      tokens_used INTEGER NOT NULL DEFAULT 0 CHECK (tokens_used >= 0),
+      last_event_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_event_seq >= 0),
       last_event_sha256 TEXT NOT NULL DEFAULT '${GENESIS_EVENT_SHA256}',
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL CHECK (created_at >= 0),
+      updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
       finished_at INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS bot_run_steps (
-      step_id TEXT PRIMARY KEY,
+      step_id TEXT PRIMARY KEY CHECK (length(trim(step_id)) > 0),
       run_id TEXT NOT NULL REFERENCES bot_runs(run_id),
-      seq INTEGER NOT NULL,
+      seq INTEGER NOT NULL CHECK (seq >= 1),
       kind TEXT NOT NULL CHECK (kind IN ('llm_turn','tool','precheck','validate','af_delegate','wait')),
       action_class TEXT,
-      side_effect INTEGER NOT NULL DEFAULT 0,
+      side_effect INTEGER NOT NULL DEFAULT 0 CHECK (side_effect IN (0, 1)),
       idempotency_key TEXT UNIQUE,
       state TEXT NOT NULL CHECK (state IN (
         'planned','gated','executing','succeeded','failed','uncertain','skipped','blocked_wall'
@@ -550,13 +667,14 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
       memory_pack_sha256 TEXT,
       started_at INTEGER,
       ended_at INTEGER,
+      CHECK (kind != 'af_delegate' OR side_effect = 1),
       UNIQUE (run_id, seq)
     );
 
     CREATE TABLE IF NOT EXISTS bot_deliverables (
-      deliverable_id TEXT PRIMARY KEY,
+      deliverable_id TEXT PRIMARY KEY CHECK (length(trim(deliverable_id)) > 0),
       run_id TEXT NOT NULL REFERENCES bot_runs(run_id),
-      bot_id TEXT NOT NULL,
+      bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
       step_id TEXT REFERENCES bot_run_steps(step_id),
       issuer TEXT NOT NULL DEFAULT 'bot' CHECK (issuer IN ('bot','desk')),
       type TEXT NOT NULL CHECK (type IN (
@@ -564,15 +682,15 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
         'ledger_entry','skill_patch','external_effect','af_run'
       )),
       artifact_sha256 TEXT NOT NULL,
-      bytes INTEGER NOT NULL,
-      vault_ref TEXT NOT NULL,
+      bytes INTEGER NOT NULL CHECK (bytes >= 0),
+      vault_ref TEXT NOT NULL CHECK (length(trim(vault_ref)) > 0),
       receipt_state TEXT NOT NULL CHECK (receipt_state IN (
         'DRAFT','VALIDATED','INVALID','SIGNED_OFF','SEALED'
       )),
-      required INTEGER NOT NULL DEFAULT 1,
+      required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
       validators_json TEXT,
       validators_sha256 TEXT,
-      signoff_required INTEGER NOT NULL,
+      signoff_required INTEGER NOT NULL CHECK (signoff_required IN (0, 1)),
       signoff_approval_id TEXT,
       external_effect_ref TEXT,
       superseded_by TEXT REFERENCES bot_deliverables(deliverable_id),
@@ -724,16 +842,19 @@ function mapDeliverableRow(row: RawDeliverableRow): BotDeliverableRecord {
 
 export interface BotRunRuntimeOptions {
   readonly vault: ArtifactVault;
+  readonly approvalConsumer: ApprovalConsumePort;
   readonly validators?: DeliverableValidatorRegistry;
   readonly maxConsecutiveFailures?: number;
   readonly now?: () => number;
   readonly onEvent?: (topic: string, event: BotRunEventRecord) => void;
+  readonly skipSchemaInit?: boolean;
 }
 
 export class BotRunRuntime {
   private readonly db: DatabaseSync;
-  readonly eventLog: BotRunEventLog;
+  readonly #eventLog: BotRunEventLog;
   private readonly vault: ArtifactVault;
+  private readonly approvalConsumer: ApprovalConsumePort;
   private readonly validators: DeliverableValidatorRegistry;
   readonly maxConsecutiveFailures: number;
   private readonly now: () => number;
@@ -745,40 +866,46 @@ export class BotRunRuntime {
     if (!Number.isInteger(cap) || cap < 1 || cap > 10) {
       throw new Error("maxConsecutiveFailures must be an integer between 1 and 10");
     }
+    if (!opts.approvalConsumer || typeof opts.approvalConsumer.consume !== "function") {
+      throw new Error("BotRunRuntime requires an ApprovalConsumePort");
+    }
     this.db = db;
     this.now = opts.now ?? Date.now;
     this.vault = opts.vault;
+    this.approvalConsumer = opts.approvalConsumer;
     this.validators = opts.validators ?? createDefaultValidatorRegistry();
     this.maxConsecutiveFailures = cap;
     this.onEvent = opts.onEvent;
-    ensureBotRuntimeSchema(this.db);
-    this.eventLog = new BotRunEventLog(this.db, { now: this.now });
+    if (!opts.skipSchemaInit) {
+      ensureBotRuntimeSchema(this.db);
+    }
+    this.#eventLog = new BotRunEventLog(this.db, {
+      now: this.now,
+      skipSchemaInit: opts.skipSchemaInit,
+    });
   }
 
   private runInTransaction<T>(fn: () => T): T {
-    if (this.inTransactionDepth > 0) {
-      return fn();
-    }
-    const pendingEvents: Array<{ topic: string; record: BotRunEventRecord }> = [];
-    this.db.exec("BEGIN IMMEDIATE;");
-    this.inTransactionDepth += 1;
+    const localEvents: Array<{ topic: string; record: BotRunEventRecord }> = [];
     const prevQueue = this.pendingEventQueue;
-    this.pendingEventQueue = pendingEvents;
+    const isOutermost = this.inTransactionDepth === 0;
+    this.pendingEventQueue = localEvents;
+    this.inTransactionDepth += 1;
     let result: T;
     try {
-      result = fn();
-      this.db.exec("COMMIT;");
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK;");
-      } catch {}
-      throw err;
+      result = runInSavepointTx(this.db, fn);
     } finally {
       this.inTransactionDepth -= 1;
       this.pendingEventQueue = prevQueue;
     }
+    if (!isOutermost) {
+      if (prevQueue) {
+        prevQueue.push(...localEvents);
+      }
+      return result;
+    }
     if (this.onEvent) {
-      for (const item of pendingEvents) {
+      for (const item of localEvents) {
         try {
           this.onEvent(item.topic, item.record);
         } catch {}
@@ -789,8 +916,15 @@ export class BotRunRuntime {
 
   private pendingEventQueue: Array<{ topic: string; record: BotRunEventRecord }> | null = null;
 
+  private consumeApprovalOrThrow(request: ApprovalConsumeRequest): void {
+    const result = this.approvalConsumer.consume(request);
+    if (!result.consumed) {
+      throw new ApprovalRejectedError(request.approvalId, result.reason);
+    }
+  }
+
   private emit(runId: string, type: string, payload: unknown, at?: number): BotRunEventRecord {
-    const record = this.eventLog.append(runId, type, payload, at);
+    const record = this.#eventLog.append(runId, type, payload, at);
     this.db
       .prepare("UPDATE bot_runs SET last_event_seq = ?, last_event_sha256 = ? WHERE run_id = ?")
       .run(record.seq, record.sha256, runId);
@@ -802,9 +936,13 @@ export class BotRunRuntime {
     return record;
   }
 
+  listRunEvents(runId: string): readonly BotRunEventRecord[] {
+    return this.#eventLog.list(runId);
+  }
+
   verifyRunEventChain(runId: string): EventChainVerificationResult {
     const run = this.requireRun(runId);
-    return this.eventLog.verifyChain(runId, {
+    return this.#eventLog.verifyChain(runId, {
       expectedSeq: run.lastEventSeq,
       expectedHeadSha256: run.lastEventSha256,
     });
@@ -908,12 +1046,31 @@ export class BotRunRuntime {
 
       const isNeedsYouResume =
         current.state === "NEEDS_YOU" && (to === "RUNNING" || to === "AWAITING_SIGNOFF");
-      if (isNeedsYouResume && (!opts.approvalId || opts.approvalId.trim().length === 0)) {
-        throw new InvalidRunTransitionError(
-          current.state,
-          to,
-          "Explicit approvalId is required to resume from NEEDS_YOU",
-        );
+      const ts = this.now();
+      let cleanApprovalId: string | undefined;
+      if (isNeedsYouResume) {
+        cleanApprovalId = opts.approvalId?.trim();
+        if (!cleanApprovalId || cleanApprovalId.length === 0) {
+          throw new InvalidRunTransitionError(
+            current.state,
+            to,
+            "Explicit approvalId is required to resume from NEEDS_YOU",
+          );
+        }
+        this.consumeApprovalOrThrow({
+          approvalId: cleanApprovalId,
+          botId: current.botId,
+          runId: current.runId,
+          actionClass: "needs_you_resume",
+          payloadSha256: computeNeedsYouResumePayloadSha256({
+            runId: current.runId,
+            to,
+            lastEventSeq: current.lastEventSeq,
+            lastEventSha256: current.lastEventSha256,
+          }),
+          policyEpoch: current.policyEpoch,
+          nowMs: ts,
+        });
       }
 
       if (to === "DONE") {
@@ -927,7 +1084,6 @@ export class BotRunRuntime {
         }
       }
 
-      const ts = this.now();
       const finishedAt = TERMINAL_BOT_RUN_STATES.has(to) ? ts : null;
       const nextFailures = isNeedsYouResume ? 0 : current.consecutiveFailures;
       this.db
@@ -936,13 +1092,14 @@ export class BotRunRuntime {
         )
         .run(to, nextFailures, ts, finishedAt, runId);
 
+      const emittedApproval = cleanApprovalId ?? opts.approvalId?.trim();
       this.emit(
         runId,
         "run.state_changed",
         {
           from: current.state,
           to,
-          ...(opts.approvalId ? { approvalId: opts.approvalId.trim() } : {}),
+          ...(emittedApproval ? { approvalId: emittedApproval } : {}),
           ...(opts.reasonCode ? { reasonCode: opts.reasonCode } : {}),
           ...(opts.metadata ? { metadata: opts.metadata } : {}),
         },
@@ -972,6 +1129,8 @@ export class BotRunRuntime {
         .prepare("SELECT MAX(seq) AS max_seq FROM bot_run_steps WHERE run_id = ?")
         .get(input.runId) as { readonly max_seq: number | null } | undefined;
       const seq = (maxRow?.max_seq ?? 0) + 1;
+      const effectiveSideEffect =
+        Boolean(input.sideEffect) || isSideEffectStep(input.kind, input.actionClass);
 
       this.db
         .prepare(
@@ -987,7 +1146,7 @@ export class BotRunRuntime {
           seq,
           input.kind,
           input.actionClass ?? null,
-          input.sideEffect ? 1 : 0,
+          effectiveSideEffect ? 1 : 0,
           input.idempotencyKey ?? null,
           input.inputSha256 ?? null,
           input.approvalId ?? null,
@@ -998,7 +1157,7 @@ export class BotRunRuntime {
         stepId: input.stepId,
         seq,
         kind: input.kind,
-        sideEffect: Boolean(input.sideEffect),
+        sideEffect: effectiveSideEffect,
       });
       const created = this.getStep(input.stepId);
       if (!created) throw new Error("Failed to reload planned step");
@@ -1017,7 +1176,7 @@ export class BotRunRuntime {
         throw new Error(`Step '${stepId}' cannot transition from '${step.state}' to 'executing'`);
       }
       const run = this.requireRun(step.runId);
-      if (TERMINAL_BOT_RUN_STATES.has(run.state) || run.state === "NEEDS_YOU") {
+      if (run.state !== "RUNNING") {
         throw new Error(`Cannot execute step while run '${run.runId}' is ${run.state}`);
       }
       const ts = this.now();
@@ -1129,6 +1288,19 @@ export class BotRunRuntime {
         throw new Error(`Step '${stepId}' is '${step.state}', not 'uncertain'`);
       }
       const ts = this.now();
+      this.consumeApprovalOrThrow({
+        approvalId: cleanApproval,
+        botId: run.botId,
+        runId: run.runId,
+        actionClass: "uncertain_step_reconcile",
+        payloadSha256: computeUncertainStepReconcilePayloadSha256({
+          runId: run.runId,
+          stepId: step.stepId,
+          outcome,
+        }),
+        policyEpoch: run.policyEpoch,
+        nowMs: ts,
+      });
       this.db
         .prepare(
           "UPDATE bot_run_steps SET state = ?, approval_id = ?, ended_at = ? WHERE step_id = ?",
@@ -1196,22 +1368,24 @@ export class BotRunRuntime {
     resolution: "resume" | "cancel" | "fail",
     approvalId?: string,
   ): BotRunRecord {
-    const run = this.requireRun(runId);
-    if (run.state !== "NEEDS_YOU") {
-      throw new InvalidRunTransitionError(run.state, "RUNNING", "Run is not in NEEDS_YOU");
-    }
-    if (resolution === "cancel") {
-      return this.transitionRun(runId, "CANCELLED", { reasonCode: "human_cancelled" });
-    }
-    if (resolution === "fail") {
-      return this.transitionRun(runId, "FAILED", { reasonCode: "human_rejected" });
-    }
-    if (!approvalId || approvalId.trim().length === 0) {
-      throw new Error("Resuming a NEEDS_YOU run requires an explicit approvalId");
-    }
-    return this.transitionRun(runId, "RUNNING", {
-      approvalId,
-      reasonCode: "human_approved_resume",
+    return this.runInTransaction(() => {
+      const run = this.requireRun(runId);
+      if (run.state !== "NEEDS_YOU") {
+        throw new InvalidRunTransitionError(run.state, "RUNNING", "Run is not in NEEDS_YOU");
+      }
+      if (resolution === "cancel") {
+        return this.transitionRun(runId, "CANCELLED", { reasonCode: "human_cancelled" });
+      }
+      if (resolution === "fail") {
+        return this.transitionRun(runId, "FAILED", { reasonCode: "human_rejected" });
+      }
+      if (!approvalId || approvalId.trim().length === 0) {
+        throw new Error("Resuming a NEEDS_YOU run requires an explicit approvalId");
+      }
+      return this.transitionRun(runId, "RUNNING", {
+        approvalId,
+        reasonCode: "human_approved_resume",
+      });
     });
   }
 
@@ -1505,16 +1679,31 @@ export class BotRunRuntime {
           `Artifact tampered before sign-off for deliverable '${deliverableId}'`,
         );
       }
+      const ts = this.now();
+      this.consumeApprovalOrThrow({
+        approvalId: cleanApproval,
+        botId: run.botId,
+        runId: run.runId,
+        actionClass: "deliverable_signoff",
+        payloadSha256: deliverable.artifactSha256,
+        policyEpoch: run.policyEpoch,
+        nowMs: ts,
+      });
       this.db
         .prepare(
           "UPDATE bot_deliverables SET receipt_state = 'SIGNED_OFF', signoff_approval_id = ? WHERE deliverable_id = ?",
         )
         .run(cleanApproval, deliverableId);
 
-      this.emit(deliverable.runId, "deliverable.signed_off", {
-        deliverableId,
-        signoffApprovalId: cleanApproval,
-      });
+      this.emit(
+        deliverable.runId,
+        "deliverable.signed_off",
+        {
+          deliverableId,
+          signoffApprovalId: cleanApproval,
+        },
+        ts,
+      );
       const updated = this.getDeliverable(deliverableId);
       if (!updated) throw new Error("Failed to reload signed-off deliverable");
       return updated;

@@ -70,13 +70,13 @@ interface HeadRow {
 export function ensureBotRunEventsSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS bot_run_events (
-      run_id TEXT NOT NULL,
-      seq INTEGER NOT NULL,
-      type TEXT NOT NULL,
+      run_id TEXT NOT NULL CHECK (length(trim(run_id)) > 0),
+      seq INTEGER NOT NULL CHECK (seq >= 1),
+      type TEXT NOT NULL CHECK (length(trim(type)) > 0),
       payload_json TEXT NOT NULL CHECK (length(CAST(payload_json AS BLOB)) <= 8192),
       prev_sha256 TEXT NOT NULL,
       sha256 TEXT NOT NULL,
-      at INTEGER NOT NULL,
+      at INTEGER NOT NULL CHECK (at >= 0),
       PRIMARY KEY (run_id, seq)
     );
   `);
@@ -86,10 +86,15 @@ export class BotRunEventLog {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
 
-  constructor(db: DatabaseSync, opts: { readonly now?: () => number } = {}) {
+  constructor(
+    db: DatabaseSync,
+    opts: { readonly now?: () => number; readonly skipSchemaInit?: boolean } = {},
+  ) {
     this.db = db;
     this.now = opts.now ?? Date.now;
-    ensureBotRunEventsSchema(this.db);
+    if (!opts.skipSchemaInit) {
+      ensureBotRunEventsSchema(this.db);
+    }
   }
 
   append(runId: string, type: string, payload: unknown, atOverride?: number): BotRunEventRecord {
