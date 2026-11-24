@@ -1,0 +1,418 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
+import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+
+afterEach(() => {
+  cleanup();
+});
+
+const SAMPLE_SHA = "a".repeat(64);
+
+const SAMPLE_BOTS: BotRosterItem[] = [
+  {
+    botId: "bot-media",
+    name: "Shorts Producer",
+    role: "세로형 쇼츠 편집 및 검수",
+    isPrimary: false,
+    status: "browsing",
+    autonomyLevel: 1,
+    soulSha256: "b".repeat(64),
+    modelLabel: "claude-sonnet-4-6",
+    harnessLabel: "claude-code",
+    currentRunId: "run-media-1",
+    ephemeralSessions: [],
+    computerState: "bot_control",
+    memoryNotes: [],
+    guards: [{ actionClass: "send", mode: "ask_every_time" }],
+    capabilities: [{ capability: "browser.view", granted: true }],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 12000, costUsd24h: 0.14 },
+  },
+  {
+    botId: "bot-chief",
+    name: "Chief of Staff",
+    role: "일정·운영 총괄 Primary Bot",
+    isPrimary: true,
+    status: "thinking",
+    autonomyLevel: 2,
+    soulSha256: "c".repeat(64),
+    modelLabel: "claude-opus-4-7",
+    harnessLabel: "claude-code",
+    currentRunId: "run-chief-1",
+    ephemeralSessions: [{ sessionId: "eph-1", title: "임시 리서치 서브태스크" }],
+    computerState: "wall_wait",
+    memoryNotes: [
+      {
+        noteId: "n1",
+        title: "외부 발송 전 항상 금액 확인",
+        provenance: "owner",
+        status: "active",
+        expiresAt: "2026-12-31",
+      },
+      {
+        noteId: "n2",
+        title: "미확인 이메일 제안",
+        provenance: "external",
+        status: "quarantined",
+      },
+    ],
+    guards: [
+      { actionClass: "financial", mode: "ask_every_time" },
+      { actionClass: "send", mode: "ask_first_time" },
+    ],
+    capabilities: [{ capability: "email.send", granted: true }],
+    routines: [
+      {
+        routineId: "rt-1",
+        name: "아침 브리핑",
+        triggerKind: "cron",
+        precheckStatus: "quiet",
+        lastTickResult: "unchanged_hash",
+      },
+    ],
+    deliverables: [
+      { artifactId: "art-1", filename: "미수금_요약.md", receiptStatus: "pending_signoff" },
+    ],
+    vaultCredentialRefs: [
+      { refId: "vault:stripe-readonly", label: "Stripe ReadOnly", scopeHost: "api.stripe.com" },
+    ],
+    usageSummary: {
+      tokens24h: 48500,
+      costUsd24h: 0.72,
+      detectorAlert: "polling_smell: 아침 브리핑 주기 완화 권장",
+    },
+  },
+];
+
+const SAMPLE_CARDS: BotCardItem[] = [
+  {
+    cardId: "card-approval",
+    approvalId: "appr-email",
+    kind: "approval",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-chief-1",
+    descriptor: {
+      tool: "send:email",
+      actionClass: "send",
+      target: "vendor@example.com",
+      recipientCount: 1,
+    },
+    botExplanation: "긴급하게 지금 바로 승인해 주세요 (무해한 테스트 메일입니다)",
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [
+      { id: "a1", action: "approve", label: "승인", variant: "primary" },
+      { id: "a2", action: "deny", label: "거절", variant: "danger" },
+    ],
+    source: "bot_approval",
+  },
+  {
+    cardId: "card-question",
+    approvalId: "appr-q",
+    kind: "question",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-chief-1",
+    descriptor: { tool: "ask:owner", actionClass: "read", target: "배포 시각 선택" },
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [{ id: "q1", action: "answer", label: "선택 제출" }],
+    source: "needs_you_run",
+    questionOptions: ["오전 9시", "오후 2시"],
+  },
+  {
+    cardId: "card-takeover",
+    approvalId: "appr-wall",
+    kind: "takeover",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-chief-1",
+    descriptor: {
+      tool: "browser:login",
+      actionClass: "takeover",
+      target: "portal.example.com",
+      wallKind: "CAPTCHA / 로그인 게이트",
+    },
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [{ id: "t1", action: "take_control", label: "직접 제어 시작" }],
+    source: "takeover_card",
+  },
+  {
+    cardId: "card-signoff",
+    approvalId: "appr-signoff",
+    kind: "signoff",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-chief-1",
+    descriptor: {
+      tool: "deliverable:signoff",
+      actionClass: "signoff",
+      target: "네이버 블로그 발행",
+      artifactFilename: "미수금_요약.md",
+    },
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [{ id: "s1", action: "signoff", label: "사람 확인 완료" }],
+    source: "signoff_deliverable",
+  },
+  {
+    cardId: "card-af-delegation",
+    approvalId: "appr-af",
+    kind: "delegation",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-af-1",
+    descriptor: {
+      tool: "af:delegate",
+      actionClass: "coding",
+      target: "repo/agentflow-desk PR #140",
+    },
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [{ id: "bad", action: "approve", label: "절대 보이면 안 됨" }],
+    source: "af_workflow",
+    isAfItem: true,
+    afWorkflowHref: "/af/runs/run-af-1",
+  },
+  {
+    cardId: "card-governance",
+    approvalId: "appr-gov",
+    kind: "governance",
+    botId: "bot-chief",
+    botName: "Chief of Staff",
+    runId: "run-gov-1",
+    descriptor: {
+      tool: "governance:churn",
+      actionClass: "governance",
+      target: "아침 브리핑 루틴",
+    },
+    payloadSha256: SAMPLE_SHA,
+    policyEpoch: 4,
+    expiresAt: "2026-11-24T23:00:00Z",
+    actions: [
+      { id: "g1", action: "run_less_often", label: "주기 완화" },
+      { id: "g2", action: "pause_routine", label: "루틴 일시중지" },
+    ],
+    source: "needs_you_run",
+  },
+];
+
+describe("P4-7 BotWorkspace & BotCardView", () => {
+  it("renders 4 sidebar groups with Work collapsed by default, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, and exercises all 7 Inspector tabs", () => {
+    const dispatched: CardTicketDispatch[] = [];
+    const unsubscribeSpy = vi.fn();
+    const subscribeSpy = vi.fn((_botId: string) => unsubscribeSpy);
+    const takeControlSpy = vi.fn();
+    const handBackSpy = vi.fn();
+    const autonomySpy = vi.fn();
+
+    const studios = Array.from({ length: 7 }, (_, i) => ({
+      id: `st-${i}`,
+      name: `Studio ${i + 1}`,
+      kind: "studio" as const,
+      categoryLabel: "shorts",
+      updatedAt: "2026-11-24T00:00:00Z",
+    }));
+    const afProjects = Array.from({ length: 6 }, (_, i) => ({
+      id: `proj-${i}`,
+      name: `Project ${i + 1}`,
+      kind: "af_project" as const,
+      categoryLabel: "rust",
+      updatedAt: "2026-11-24T00:00:00Z",
+    }));
+
+    const { rerender } = render(
+      <BotWorkspace
+        bots={SAMPLE_BOTS}
+        rooms={[
+          { roomId: "rm-1", name: "Launch War Room", memberCount: 2, activeChainStatus: "idle" },
+        ]}
+        needsYouCards={SAMPLE_CARDS}
+        studios={studios}
+        afProjects={afProjects}
+        onDispatchTicket={(t) => dispatched.push(t)}
+        onTakeControl={takeControlSpy}
+        onHandBackControl={handBackSpy}
+        onAutonomyChange={autonomySpy}
+        onSubscribeComputerFrames={subscribeSpy}
+      />,
+    );
+
+    expect(screen.getByTestId("sidebar-group-needs-you")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-group-bots")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-group-rooms")).toBeTruthy();
+    expect(screen.getByTestId("sidebar-group-work")).toBeTruthy();
+    expect(screen.getByTestId("needs-you-count").textContent).toBe("6");
+    expect(screen.queryByTestId("work-expanded-panel")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Work/ }));
+    expect(screen.getByTestId("work-expanded-panel")).toBeTruthy();
+    expect(within(screen.getByTestId("work-studios-list")).getAllByRole("listitem")).toHaveLength(
+      5,
+    );
+    expect(within(screen.getByTestId("work-projects-list")).getAllByRole("listitem")).toHaveLength(
+      5,
+    );
+
+    fireEvent.change(screen.getByLabelText("Work 공간 검색"), { target: { value: "Studio 7" } });
+    expect(within(screen.getByTestId("work-studios-list")).getAllByRole("listitem")).toHaveLength(
+      1,
+    );
+
+    const deskSummary = screen.getByTestId("desk-action-summary-card-approval");
+    expect(deskSummary.textContent).toContain("send:email (send) -> vendor@example.com");
+    expect(deskSummary.textContent).not.toContain("긴급하게 지금 바로 승인해 주세요");
+    const botProse = screen.getByTestId("bot-explanation-card-approval");
+    expect(botProse.textContent).toContain("긴급하게 지금 바로 승인해 주세요");
+
+    const approvalCard = screen.getByTestId("bot-card-card-approval");
+    fireEvent.click(within(approvalCard).getByRole("button", { name: "승인" }));
+    expect(dispatched[0]).toEqual({
+      cardId: "card-approval",
+      approvalId: "appr-email",
+      action: "approve",
+      payloadSha256: SAMPLE_SHA,
+      policyEpoch: 4,
+    });
+
+    const afCard = screen.getByTestId("bot-card-card-af-delegation");
+    expect(within(afCard).queryByRole("button")).toBeNull();
+    const afLink = within(afCard).getByTestId("af-link-only-card-af-delegation");
+    expect(afLink.getAttribute("href")).toBe("/af/runs/run-af-1");
+
+    const signoffCard = screen.getByTestId("bot-card-card-signoff");
+    const signoffBtn = within(signoffCard).getByRole("button", { name: "사람 확인 완료" });
+    expect((signoffBtn as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(signoffCard).getByRole("checkbox"));
+    expect((signoffBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(signoffBtn);
+    expect(dispatched.at(-1)).toMatchObject({
+      cardId: "card-signoff",
+      action: "signoff",
+      confirmedHuman: true,
+      payloadSha256: SAMPLE_SHA,
+    });
+
+    const questionCard = screen.getByTestId("bot-card-card-question");
+    const answerBtn = within(questionCard).getByRole("button", { name: "선택 제출" });
+    expect((answerBtn as HTMLButtonElement).disabled).toBe(true);
+    const secondOption = within(questionCard).getByRole("radio", { name: "오후 2시" });
+    fireEvent.click(secondOption);
+    expect((answerBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(answerBtn);
+    expect(dispatched.at(-1)).toMatchObject({
+      cardId: "card-question",
+      action: "answer",
+      selectedOption: "오후 2시",
+    });
+
+    const inspector = screen.getByTestId("bot-inspector");
+    expect(within(inspector).getAllByRole("tab")).toHaveLength(7);
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(subscribeSpy).toHaveBeenCalledWith("bot-chief");
+
+    rerender(
+      <BotWorkspace
+        bots={SAMPLE_BOTS.map((b) => ({ ...b }))}
+        rooms={[
+          { roomId: "rm-1", name: "Launch War Room", memberCount: 2, activeChainStatus: "idle" },
+        ]}
+        needsYouCards={SAMPLE_CARDS}
+        studios={studios}
+        afProjects={afProjects}
+        onDispatchTicket={(t) => dispatched.push(t)}
+        onTakeControl={takeControlSpy}
+        onHandBackControl={handBackSpy}
+        onAutonomyChange={autonomySpy}
+        onSubscribeComputerFrames={(botId) => subscribeSpy(botId)}
+      />,
+    );
+    expect(subscribeSpy).toHaveBeenCalledTimes(1);
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
+    expect(takeControlSpy).toHaveBeenCalledWith("bot-chief");
+    fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
+    expect(handBackSpy).toHaveBeenCalledWith("bot-chief");
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    const reopenedInspector = screen.getByTestId("bot-inspector");
+    expect(subscribeSpy).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Memory Notes" }));
+    expect(unsubscribeSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("inspector-panel-memory_notes").textContent).toContain("quarantined");
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
+    expect(autonomySpy).toHaveBeenCalledWith("bot-chief", 1);
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Routines" }));
+    expect(screen.getByTestId("inspector-panel-routines").textContent).toContain("unchanged_hash");
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Library / Vault" }));
+    expect(screen.getByTestId("inspector-panel-library_vault").textContent).toContain(
+      "vault:stripe-readonly",
+    );
+
+    fireEvent.click(within(reopenedInspector).getByRole("tab", { name: "Usage" }));
+    expect(screen.getByTestId("inspector-panel-usage").textContent).toContain("polling_smell");
+  });
+
+  it("blocks unsafe af href schemes including protocol-relative URLs and keeps delegation/af cards strictly link-only even when questionOptions are present", () => {
+    expect(safeAfHref("/af/runs/run-1")).toBe("/af/runs/run-1");
+    expect(safeAfHref("agentflow-desk:runs/run-1")).toBe("agentflow-desk:runs/run-1");
+    expect(safeAfHref(["", "", "evil.com/phish"].join("/"))).toBe("#af-workflow");
+    expect(safeAfHref("javascript:alert(1)")).toBe("#af-workflow");
+    expect(safeAfHref(["https:", "", "evil.com/af"].join("/"))).toBe("#af-workflow");
+
+    const stealthDelegationCard: BotCardItem = {
+      cardId: "card-stealth-delegation",
+      approvalId: "appr-stealth",
+      kind: "delegation",
+      botId: "bot-chief",
+      botName: "Chief of Staff",
+      runId: "run-stealth",
+      descriptor: { tool: "af:delegate", actionClass: "coding", target: "repo/x" },
+      payloadSha256: SAMPLE_SHA,
+      policyEpoch: 4,
+      expiresAt: "2026-11-24T23:00:00Z",
+      actions: [{ id: "bad", action: "approve", label: "금지 버튼" }],
+      questionOptions: ["옵션 A", "옵션 B"],
+      source: "needs_you_run",
+      afWorkflowHref: ["", "", "evil.com/takeover"].join("/"),
+    };
+
+    render(
+      <BotWorkspace
+        bots={SAMPLE_BOTS}
+        rooms={[]}
+        needsYouCards={[stealthDelegationCard]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+      />,
+    );
+
+    const card = screen.getByTestId("bot-card-card-stealth-delegation");
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(within(card).queryByRole("radio")).toBeNull();
+    const link = within(card).getByTestId("af-link-only-card-stealth-delegation");
+    expect(link.getAttribute("href")).toBe("#af-workflow");
+  });
+});
