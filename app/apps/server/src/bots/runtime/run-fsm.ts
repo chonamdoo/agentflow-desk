@@ -9,6 +9,7 @@ import {
   type DeliverableType,
   DeliverableTypeSchema,
   type DeliverableValidatorRegistry,
+  EmailDraftPayloadSchema,
   ImageSetPayloadSchema,
   MediaProbePayloadSchema,
   type ReceiptState,
@@ -237,6 +238,7 @@ export interface BotDeliverableRecord {
   readonly signoffRequired: boolean;
   readonly signoffApprovalId: string | null;
   readonly externalEffectRef: string | null;
+  readonly supersededBy: string | null;
   readonly sealedSha256: string | null;
   readonly sealedAt: number | null;
 }
@@ -405,6 +407,21 @@ function verifyDeliverableVaultIntegrity(
       return `Deliverable '${d.deliverableId}' media probe invalid at DONE check`;
     }
   }
+  if (d.type === "email_draft") {
+    try {
+      const parsed = EmailDraftPayloadSchema.parse(JSON.parse(blob.bytes.toString("utf8")));
+      for (let i = 0; i < parsed.attachments.length; i += 1) {
+        const att = parsed.attachments[i];
+        if (!att) continue;
+        const attBlob = vault.get(att.vaultRef);
+        if (!attBlob || attBlob.sha256 !== att.sha256.toLowerCase()) {
+          return `Deliverable '${d.deliverableId}' email attachment[${i}] tampered or missing`;
+        }
+      }
+    } catch {
+      return `Deliverable '${d.deliverableId}' email_draft payload invalid at DONE check`;
+    }
+  }
   return null;
 }
 
@@ -447,7 +464,9 @@ export function evaluateDoneGuard(
     );
   }
 
-  const requiredDeliverables = deliverables.filter((d) => d.required);
+  const requiredDeliverables = deliverables.filter(
+    (d) => d.required && !(d.receiptState === "INVALID" && d.supersededBy !== null),
+  );
   if (requiredDeliverables.length === 0) {
     reasons.push("No required sealed deliverable exists; prose completion is forbidden");
   }
@@ -556,9 +575,18 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
       signoff_required INTEGER NOT NULL,
       signoff_approval_id TEXT,
       external_effect_ref TEXT,
+      superseded_by TEXT REFERENCES bot_deliverables(deliverable_id),
       sealed_sha256 TEXT,
       sealed_at INTEGER
     );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS bot_deliverables_unique_step_desk
+      ON bot_deliverables(run_id, step_id)
+      WHERE step_id IS NOT NULL AND issuer = 'desk' AND receipt_state != 'INVALID';
+
+    CREATE UNIQUE INDEX IF NOT EXISTS bot_deliverables_unique_effect_ref
+      ON bot_deliverables(external_effect_ref)
+      WHERE external_effect_ref IS NOT NULL;
   `);
 }
 
@@ -620,6 +648,7 @@ interface RawDeliverableRow {
   readonly signoff_required: number;
   readonly signoff_approval_id: string | null;
   readonly external_effect_ref: string | null;
+  readonly superseded_by: string | null;
   readonly sealed_sha256: string | null;
   readonly sealed_at: number | null;
 }
@@ -687,6 +716,7 @@ function mapDeliverableRow(row: RawDeliverableRow): BotDeliverableRecord {
     signoffRequired: row.signoff_required === 1,
     signoffApprovalId: row.signoff_approval_id,
     externalEffectRef: row.external_effect_ref,
+    supersededBy: row.superseded_by,
     sealedSha256: row.sealed_sha256,
     sealedAt: row.sealed_at,
   });
@@ -734,25 +764,27 @@ export class BotRunRuntime {
     this.inTransactionDepth += 1;
     const prevQueue = this.pendingEventQueue;
     this.pendingEventQueue = pendingEvents;
+    let result: T;
     try {
-      const result = fn();
+      result = fn();
       this.db.exec("COMMIT;");
-      this.inTransactionDepth -= 1;
-      this.pendingEventQueue = prevQueue;
-      if (this.onEvent) {
-        for (const item of pendingEvents) {
-          this.onEvent(item.topic, item.record);
-        }
-      }
-      return result;
     } catch (err) {
-      this.inTransactionDepth -= 1;
-      this.pendingEventQueue = prevQueue;
       try {
         this.db.exec("ROLLBACK;");
       } catch {}
       throw err;
+    } finally {
+      this.inTransactionDepth -= 1;
+      this.pendingEventQueue = prevQueue;
     }
+    if (this.onEvent) {
+      for (const item of pendingEvents) {
+        try {
+          this.onEvent(item.topic, item.record);
+        } catch {}
+      }
+    }
+    return result;
   }
 
   private pendingEventQueue: Array<{ topic: string; record: BotRunEventRecord }> | null = null;
@@ -1245,6 +1277,7 @@ export class BotRunRuntime {
     readonly signoffRequired?: boolean;
     readonly issuer?: DeliverableIssuer;
     readonly stepId?: string;
+    readonly supersedesDeliverableId?: string;
   }): BotDeliverableRecord {
     return this.runInTransaction(() => {
       const run = this.requireRun(input.runId);
@@ -1273,6 +1306,27 @@ export class BotRunRuntime {
         }
       }
 
+      const supersedesId = input.supersedesDeliverableId?.trim() || null;
+      if (supersedesId) {
+        const prior = this.getDeliverable(supersedesId);
+        if (!prior || prior.runId !== run.runId) {
+          throw new Error(
+            `Superseded deliverable '${supersedesId}' not found in run '${run.runId}'`,
+          );
+        }
+        if (prior.receiptState !== "INVALID") {
+          throw new Error(`Can only supersede INVALID deliverable (found '${prior.receiptState}')`);
+        }
+        if (prior.type !== validatedType) {
+          throw new Error(
+            `Superseded deliverable type '${prior.type}' does not match '${validatedType}'`,
+          );
+        }
+        if (prior.supersededBy !== null) {
+          throw new Error(`Deliverable '${supersedesId}' was already superseded`);
+        }
+      }
+
       const blob = this.vault.get(input.vaultRef);
       if (!blob) {
         throw new ReceiptTamperError(`Artifact vaultRef '${input.vaultRef}' not found`);
@@ -1282,7 +1336,8 @@ export class BotRunRuntime {
           `Artifact SHA-256 mismatch at draft registration for '${input.deliverableId}'`,
         );
       }
-      const signoffRequired = input.signoffRequired ?? DEFAULT_SIGNOFF_REQUIRED[validatedType];
+      const signoffRequired =
+        DEFAULT_SIGNOFF_REQUIRED[validatedType] || Boolean(input.signoffRequired);
       const required = input.required ?? true;
 
       this.db
@@ -1290,8 +1345,8 @@ export class BotRunRuntime {
           `INSERT INTO bot_deliverables (
             deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, vault_ref,
             receipt_state, required, validators_json, validators_sha256,
-            signoff_required, signoff_approval_id, external_effect_ref, sealed_sha256, sealed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, NULL, NULL, ?, NULL, NULL, NULL, NULL)`,
+            signoff_required, signoff_approval_id, external_effect_ref, superseded_by, sealed_sha256, sealed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL)`,
         )
         .run(
           input.deliverableId,
@@ -1307,11 +1362,18 @@ export class BotRunRuntime {
           signoffRequired ? 1 : 0,
         );
 
+      if (supersedesId) {
+        this.db
+          .prepare("UPDATE bot_deliverables SET superseded_by = ? WHERE deliverable_id = ?")
+          .run(input.deliverableId, supersedesId);
+      }
+
       this.emit(input.runId, "deliverable.draft_registered", {
         deliverableId: input.deliverableId,
         type: validatedType,
         issuer,
         ...(boundStepId ? { stepId: boundStepId } : {}),
+        ...(supersedesId ? { supersedesDeliverableId: supersedesId } : {}),
         artifactSha256: blob.sha256,
         required,
         signoffRequired,
@@ -1361,18 +1423,29 @@ export class BotRunRuntime {
         artifactSha256: deliverable.artifactSha256,
         vaultRef: deliverable.vaultRef,
         bytes: blob.bytes,
+        expectedStepId: deliverable.stepId,
         vault: this.vault,
         spec,
       });
       const validatorsJson = JSON.stringify(result);
       const validatorsSha256 = sha256Hex(validatorsJson);
       const nextState: ReceiptState = result.pass ? "VALIDATED" : "INVALID";
+      const validatedEffectRef =
+        result.pass && deliverable.type === "external_effect"
+          ? typeof result.metadata?.receiptId === "string"
+            ? result.metadata.receiptId
+            : null
+          : result.pass && deliverable.type === "af_run"
+            ? typeof result.metadata?.afRunId === "string"
+              ? result.metadata.afRunId
+              : null
+            : null;
 
       this.db
         .prepare(
-          "UPDATE bot_deliverables SET receipt_state = ?, validators_json = ?, validators_sha256 = ? WHERE deliverable_id = ?",
+          "UPDATE bot_deliverables SET receipt_state = ?, validators_json = ?, validators_sha256 = ?, external_effect_ref = COALESCE(?, external_effect_ref) WHERE deliverable_id = ?",
         )
-        .run(nextState, validatorsJson, validatorsSha256, deliverableId);
+        .run(nextState, validatorsJson, validatorsSha256, validatedEffectRef, deliverableId);
 
       this.emit(deliverable.runId, "deliverable.validated", {
         deliverableId,
@@ -1463,8 +1536,17 @@ export class BotRunRuntime {
         throw new ReceiptTamperError(integrityErr);
       }
 
-      const resolvedExternalRef =
-        externalEffectRef?.trim() || deliverable.externalEffectRef || null;
+      const requestedRef = externalEffectRef?.trim() || null;
+      if (
+        deliverable.externalEffectRef &&
+        requestedRef &&
+        requestedRef !== deliverable.externalEffectRef
+      ) {
+        throw new ReceiptTamperError(
+          `externalEffectRef '${requestedRef}' conflicts with validated ref '${deliverable.externalEffectRef}'`,
+        );
+      }
+      const resolvedExternalRef = deliverable.externalEffectRef || requestedRef || null;
       const sealedSha256 = computeSealedSha256({
         artifactSha256: deliverable.artifactSha256,
         validatorsSha256: deliverable.validatorsSha256,
@@ -1519,7 +1601,7 @@ export class BotRunRuntime {
       for (const rawStep of executingRows) {
         const step = mapStepRow(rawStep);
         const run = this.requireRun(step.runId);
-        if (TERMINAL_BOT_RUN_STATES.has(run.state)) continue;
+        const isTerminal = TERMINAL_BOT_RUN_STATES.has(run.state);
 
         if (step.sideEffect) {
           this.db
@@ -1529,10 +1611,14 @@ export class BotRunRuntime {
           this.emit(
             step.runId,
             "step.crash_uncertain",
-            { stepId: step.stepId, idempotencyKey: step.idempotencyKey },
+            {
+              stepId: step.stepId,
+              idempotencyKey: step.idempotencyKey,
+              runStateAtRecovery: run.state,
+            },
             ts,
           );
-        } else {
+        } else if (!isTerminal) {
           this.db
             .prepare(
               "UPDATE bot_run_steps SET state = 'planned', started_at = NULL WHERE step_id = ?",

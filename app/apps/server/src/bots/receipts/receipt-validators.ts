@@ -99,6 +99,7 @@ export interface ValidatableArtifact {
   readonly artifactSha256: string;
   readonly vaultRef: string;
   readonly bytes: Buffer;
+  readonly expectedStepId?: string | null;
   readonly vault?: ArtifactVault;
   readonly spec?: Readonly<Record<string, unknown>>;
 }
@@ -206,6 +207,8 @@ const STRICT_NUMBER_RE = /^-?\d+(?:\.\d+)?$/;
 const STRICT_INTEGER_RE = /^-?\d+$/;
 const FORMULA_PREFIX_CHARS = new Set(["=", "+", "-", "@", "\t", "\r"]);
 const MAX_PDF_INFLATE_BYTES = 2 * 1024 * 1024;
+const MAX_PDF_TOTAL_INFLATE_BYTES = 4 * 1024 * 1024;
+const PDF_HEADER_LOOKBACK_BYTES = 16 * 1024;
 
 function parseRfc4180Csv(input: string): {
   readonly rows: readonly (readonly string[])[];
@@ -556,12 +559,25 @@ function extractPdfLiteralStringsLinear(decoded: string): string {
   return chunks.join(" ");
 }
 
+function isPdfStreamPreBoundary(byteVal: number): boolean {
+  return (
+    byteVal === 0x00 ||
+    byteVal === 0x09 ||
+    byteVal === 0x0a ||
+    byteVal === 0x0c ||
+    byteVal === 0x0d ||
+    byteVal === 0x20 ||
+    byteVal === 0x3e
+  );
+}
+
 function decompressPdfStreams(rawBytes: Buffer): {
   readonly decompressedTexts: readonly string[];
   readonly unreadableCompressedStream: boolean;
 } {
   const decompressedTexts: string[] = [];
   let unreadableCompressedStream = false;
+  let totalInflatedBytes = 0;
   const streamToken = Buffer.from("stream", "ascii");
   const endStreamToken = Buffer.from("endstream", "ascii");
   let cursor = 0;
@@ -569,10 +585,8 @@ function decompressPdfStreams(rawBytes: Buffer): {
   while (cursor < rawBytes.length) {
     const startIdx = rawBytes.indexOf(streamToken, cursor);
     if (startIdx === -1) break;
-    const prevByte = startIdx > 0 ? rawBytes[startIdx - 1] : 0x20;
-    const isWordBoundary =
-      prevByte === 0x0a || prevByte === 0x0d || prevByte === 0x20 || prevByte === 0x3e;
-    if (!isWordBoundary) {
+    const prevByte = startIdx > 0 ? (rawBytes[startIdx - 1] ?? 0x20) : 0x20;
+    if (!isPdfStreamPreBoundary(prevByte)) {
       cursor = startIdx + streamToken.length;
       continue;
     }
@@ -594,24 +608,39 @@ function decompressPdfStreams(rawBytes: Buffer): {
     ) {
       bodyEnd -= 1;
     }
-    const headerSlice = rawBytes.subarray(Math.max(0, startIdx - 512), startIdx).toString("latin1");
-    const isFlateOrObjStm =
-      /\/FlateDecode(?![A-Za-z0-9])/i.test(headerSlice) ||
-      /\/ObjStm(?![A-Za-z0-9])/i.test(headerSlice);
+    const headerStart = Math.max(0, startIdx - PDF_HEADER_LOOKBACK_BYTES);
+    const headerSlice = decodePdfNameHexEscapes(
+      rawBytes.subarray(headerStart, startIdx).toString("latin1"),
+    );
+    const lastDictIdx = headerSlice.lastIndexOf("<<");
+    const relevantHeader = lastDictIdx !== -1 ? headerSlice.slice(lastDictIdx) : headerSlice;
+    const declaresCompressed =
+      /\/FlateDecode(?![A-Za-z0-9])/i.test(relevantHeader) ||
+      /\/ObjStm(?![A-Za-z0-9])/i.test(relevantHeader) ||
+      /\/Filter(?![A-Za-z0-9])/i.test(relevantHeader);
     const compressed = rawBytes.subarray(bodyStart, bodyEnd);
-    if (isFlateOrObjStm && compressed.length > 0) {
-      let inflated: Buffer | null = null;
-      try {
-        inflated = inflateSync(compressed, { maxOutputLength: MAX_PDF_INFLATE_BYTES });
-      } catch {
+    if (compressed.length > 0) {
+      const remainingBudget = MAX_PDF_TOTAL_INFLATE_BYTES - totalInflatedBytes;
+      if (declaresCompressed && remainingBudget <= 0) {
+        unreadableCompressedStream = true;
+      } else if (remainingBudget > 0) {
+        const cap = Math.min(MAX_PDF_INFLATE_BYTES, remainingBudget);
+        let inflated: Buffer | null = null;
         try {
-          inflated = inflateRawSync(compressed, { maxOutputLength: MAX_PDF_INFLATE_BYTES });
+          inflated = inflateSync(compressed, { maxOutputLength: cap });
         } catch {
-          unreadableCompressedStream = true;
+          try {
+            inflated = inflateRawSync(compressed, { maxOutputLength: cap });
+          } catch {
+            if (declaresCompressed) {
+              unreadableCompressedStream = true;
+            }
+          }
         }
-      }
-      if (inflated) {
-        decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
+        if (inflated) {
+          totalInflatedBytes += inflated.byteLength;
+          decompressedTexts.push(decodePdfNameHexEscapes(inflated.toString("latin1")));
+        }
       }
     }
     cursor = endIdx + endStreamToken.length;
@@ -898,6 +927,25 @@ const ImageSetSpecSchema = z
   })
   .strict();
 
+function readPngDimensions(
+  buf: Buffer,
+): { readonly width: number; readonly height: number } | null {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf.subarray(12, 16).toString("ascii") === "IHDR"
+  ) {
+    return {
+      width: buf.readUInt32BE(16),
+      height: buf.readUInt32BE(20),
+    };
+  }
+  return null;
+}
+
 function hasValidImageMagic(buf: Buffer): boolean {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     return true;
@@ -1022,6 +1070,15 @@ const imageSetValidator: DeliverableValidator = {
             message: `Image ${i} bytes lack valid PNG/JPEG/WebP header`,
             path: `images[${i}].vaultRef`,
           });
+        } else {
+          const pngDims = readPngDimensions(blob.bytes);
+          if (pngDims && (pngDims.width !== img.width || pngDims.height !== img.height)) {
+            findings.push({
+              code: "image_set_header_dimensions_mismatch",
+              message: `Image ${i} PNG header ${pngDims.width}x${pngDims.height} !== declared ${img.width}x${img.height}`,
+              path: `images[${i}].width`,
+            });
+          }
         }
       }
     }
@@ -1031,7 +1088,7 @@ const imageSetValidator: DeliverableValidator = {
 };
 
 const EMAIL_ADDR_RE = /^[^\s@<>(),;:"[\]\\]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$/;
-const URL_EXTRACT_RE = /\b((?:https?|javascript|data):[^\s<>"')]+)/gi;
+const URL_EXTRACT_RE = /\b([a-z][a-z0-9+.-]{1,15}:(?:\/\/)?[^\s<>"')]+)/gi;
 const PROTOCOL_RELATIVE_URL_RE =
   /(?:^|[\s(<"'])(\/\/[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?(?:\/[^\s<>"')]*)?)/g;
 const SCHEMELESS_WWW_RE =
@@ -1049,9 +1106,18 @@ function extractLinkDomains(text: string): {
   const forbiddenSchemes = new Set<string>();
   for (const match of text.matchAll(URL_EXTRACT_RE)) {
     const rawUrl = match[1] ?? "";
-    const lower = rawUrl.toLowerCase();
-    if (lower.startsWith("javascript:") || lower.startsWith("data:")) {
-      forbiddenSchemes.add(lower.split(":")[0] ?? "forbidden");
+    const colonIdx = rawUrl.indexOf(":");
+    const scheme = colonIdx !== -1 ? rawUrl.slice(0, colonIdx).toLowerCase() : "";
+    if (scheme === "mailto") continue;
+    if (scheme !== "http" && scheme !== "https") {
+      if (
+        rawUrl.includes("//") ||
+        scheme === "javascript" ||
+        scheme === "data" ||
+        scheme === "vbscript"
+      ) {
+        forbiddenSchemes.add(scheme || "forbidden");
+      }
       continue;
     }
     try {
@@ -1082,7 +1148,7 @@ function extractLinkDomains(text: string): {
   return { domains: [...domains], forbiddenSchemes: [...forbiddenSchemes] };
 }
 
-const EmailDraftPayloadSchema = z
+export const EmailDraftPayloadSchema = z
   .object({
     from: z.string().min(1),
     to: z.array(z.string().min(1)).min(1),
@@ -1730,6 +1796,15 @@ const externalEffectValidator: DeliverableValidator = {
       });
     }
     if (
+      artifact.expectedStepId &&
+      (payload.stepId !== artifact.expectedStepId || trusted.stepId !== artifact.expectedStepId)
+    ) {
+      findings.push({
+        code: "external_effect_step_id_mismatch",
+        message: "Receipt stepId does not match bound deliverable stepId",
+      });
+    }
+    if (
       payload.stepId !== trusted.stepId ||
       payload.receiptId !== trusted.receiptId ||
       payload.provider !== trusted.provider ||
@@ -1743,7 +1818,13 @@ const externalEffectValidator: DeliverableValidator = {
       });
     }
 
-    return { validatorId: this.id, version: this.version, pass: findings.length === 0, findings };
+    return {
+      validatorId: this.id,
+      version: this.version,
+      pass: findings.length === 0,
+      findings,
+      metadata: { receiptId: payload.receiptId, stepId: payload.stepId },
+    };
   },
 };
 
@@ -1823,6 +1904,15 @@ const afRunValidator: DeliverableValidator = {
       });
     }
     if (
+      artifact.expectedStepId &&
+      (ev.stepId !== artifact.expectedStepId || trusted.stepId !== artifact.expectedStepId)
+    ) {
+      findings.push({
+        code: "af_run_step_id_mismatch",
+        message: "af_run stepId does not match bound deliverable stepId",
+      });
+    }
+    if (
       ev.stepId !== trusted.stepId ||
       ev.afRunId !== trusted.afRunId ||
       ev.headCommit.toLowerCase() !== trusted.headCommit.toLowerCase() ||
@@ -1849,7 +1939,13 @@ const afRunValidator: DeliverableValidator = {
       });
     }
 
-    return { validatorId: this.id, version: this.version, pass: findings.length === 0, findings };
+    return {
+      validatorId: this.id,
+      version: this.version,
+      pass: findings.length === 0,
+      findings,
+      metadata: { afRunId: ev.afRunId, stepId: ev.stepId },
+    };
   },
 };
 

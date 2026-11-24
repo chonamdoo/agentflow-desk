@@ -1356,4 +1356,293 @@ describe("P4-2 Bot Runtime FSM, Typed Deliverable Receipts, FakeHarness & Single
 
     db.close();
   });
+
+  it("blocks receipt reuse across steps, hex/padded PDF bypasses, namespace destructuring lint evasions, throwing event listeners, INVALID superseding, mandatory signoff floor, email attachment tamper, and PNG dimension forgery", () => {
+    const db = new DatabaseSync(":memory:");
+    const vault = new MemoryArtifactVault();
+    let clock = 1_700_100_000_000;
+    const runtime = new BotRunRuntime(db, {
+      vault,
+      now: () => {
+        clock += 1000;
+        return clock;
+      },
+      onEvent: () => {
+        throw new Error("boom listener");
+      },
+    });
+
+    const created = runtime.createRun({
+      runId: "run-r2-all",
+      botId: "bot-r2",
+      domain: "finance",
+      chainId: "chain-r2",
+      rootPrincipal: "owner",
+    });
+    expect(created.state).toBe("QUEUED");
+    runtime.transitionRun("run-r2-all", "RUNNING");
+
+    const s1 = runtime.planStep({
+      stepId: "step-r2-1",
+      runId: "run-r2-all",
+      kind: "tool",
+      sideEffect: true,
+    });
+    const s2 = runtime.planStep({
+      stepId: "step-r2-2",
+      runId: "run-r2-all",
+      kind: "tool",
+      sideEffect: true,
+    });
+    const sFail = runtime.planStep({
+      stepId: "step-r2-fail",
+      runId: "run-r2-all",
+      kind: "tool",
+      sideEffect: false,
+    });
+    runtime.startStep(sFail.stepId);
+    const failedOutcome = runtime.failStep(sFail.stepId, "test-gate", "expected fail");
+    expect(failedOutcome.step.state).toBe("failed");
+
+    runtime.startStep(s1.stepId);
+    runtime.completeStep(s1.stepId);
+    runtime.startStep(s2.stepId);
+    runtime.completeStep(s2.stepId);
+
+    const payloadSha = sha256Hex("effect-r2");
+    const rcpt1 = {
+      stepId: "step-r2-1",
+      receiptId: "rcpt-unique-1",
+      provider: "smtp",
+      consumedPayloadSha256: payloadSha,
+      approvalId: "appr-1",
+    };
+    const rcpt1Blob = vault.put("v://r2/eff1.json", JSON.stringify(rcpt1));
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-r2-eff1",
+      runId: "run-r2-all",
+      type: "external_effect",
+      vaultRef: rcpt1Blob.vaultRef,
+      artifactSha256: rcpt1Blob.sha256,
+      issuer: "desk",
+      stepId: "step-r2-1",
+    });
+    expect(
+      runtime.validateDeliverable("deliv-r2-eff1", { trustedCommitReceipt: rcpt1 }).result.pass,
+    ).toBe(true);
+    expect(() => runtime.sealDeliverable("deliv-r2-eff1", "wrong-ref")).toThrow(ReceiptTamperError);
+    runtime.sealDeliverable("deliv-r2-eff1", "rcpt-unique-1");
+
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-r2-eff2-reuse",
+      runId: "run-r2-all",
+      type: "external_effect",
+      vaultRef: rcpt1Blob.vaultRef,
+      artifactSha256: rcpt1Blob.sha256,
+      issuer: "desk",
+      stepId: "step-r2-2",
+    });
+    const reuseVal = runtime.validateDeliverable("deliv-r2-eff2-reuse", {
+      trustedCommitReceipt: rcpt1,
+    });
+    expect(reuseVal.result.pass).toBe(false);
+    expect(
+      reuseVal.result.findings.some((f) => f.code === "external_effect_step_id_mismatch"),
+    ).toBe(true);
+
+    const rcpt2 = {
+      stepId: "step-r2-2",
+      receiptId: "rcpt-unique-2",
+      provider: "smtp",
+      consumedPayloadSha256: payloadSha,
+      approvalId: "appr-2",
+    };
+    const rcpt2Blob = vault.put("v://r2/eff2.json", JSON.stringify(rcpt2));
+    runtime.registerDeliverableDraft({
+      deliverableId: "deliv-r2-eff2-fixed",
+      runId: "run-r2-all",
+      type: "external_effect",
+      vaultRef: rcpt2Blob.vaultRef,
+      artifactSha256: rcpt2Blob.sha256,
+      issuer: "desk",
+      stepId: "step-r2-2",
+      supersedesDeliverableId: "deliv-r2-eff2-reuse",
+    });
+    expect(
+      runtime.validateDeliverable("deliv-r2-eff2-fixed", { trustedCommitReceipt: rcpt2 }).result
+        .pass,
+    ).toBe(true);
+    runtime.sealDeliverable("deliv-r2-eff2-fixed");
+
+    const attBlob = vault.put("v://r2/att.txt", "clean attachment");
+    const emailBlob = vault.put(
+      "v://r2/email.json",
+      JSON.stringify({
+        from: "ops@acme.test",
+        to: ["finance@acme.test"],
+        subject: "Final",
+        body: "All clear.",
+        attachments: [{ name: "att.txt", vaultRef: attBlob.vaultRef, sha256: attBlob.sha256 }],
+      }),
+    );
+    const emailDraft = runtime.registerDeliverableDraft({
+      deliverableId: "deliv-r2-email",
+      runId: "run-r2-all",
+      type: "email_draft",
+      vaultRef: emailBlob.vaultRef,
+      artifactSha256: emailBlob.sha256,
+      signoffRequired: false,
+    });
+    expect(emailDraft.signoffRequired).toBe(true);
+    expect(runtime.validateDeliverable("deliv-r2-email").result.pass).toBe(true);
+    expect(() => runtime.sealDeliverable("deliv-r2-email")).toThrow(/requires SIGNED_OFF/);
+    runtime.signOffDeliverable("deliv-r2-email", "appr-email-r2");
+    runtime.sealDeliverable("deliv-r2-email");
+
+    runtime.transitionRun("run-r2-all", "VERIFYING");
+    vault.overwriteForTest("v://r2/att.txt", "tampered attachment");
+    expect(() => runtime.transitionRun("run-r2-all", "DONE")).toThrow(/email attachment\[0\]/);
+
+    vault.overwriteForTest("v://r2/att.txt", "clean attachment");
+    expect(runtime.transitionRun("run-r2-all", "DONE").state).toBe("DONE");
+
+    const registry = createDefaultValidatorRegistry();
+    const compressedJs = deflateSync(
+      Buffer.from("10 0 obj << /OpenAction << /S /JavaScript /JS (1) >> >> endobj", "latin1"),
+    );
+    const hexEscapedPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.7\n1 0 obj << /Type /Page /Filter /Fl#61teDecode /Type /Obj#53tm /Length ${compressedJs.length} >>\nstream\n`,
+        "latin1",
+      ),
+      compressedJs,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    expect(
+      registry
+        .validate({
+          type: "pdf",
+          artifactSha256: sha256Hex(hexEscapedPdf),
+          vaultRef: "v://r2/pdf-hex",
+          bytes: hexEscapedPdf,
+        })
+        .findings.some((f) => f.code === "pdf_javascript_forbidden"),
+    ).toBe(true);
+
+    const paddedDictPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.7\n1 0 obj << /Type /Page /Filter /FlateDecode /Comment (${"P".repeat(700)}) /Length ${compressedJs.length} >>\nstream\n`,
+        "latin1",
+      ),
+      compressedJs,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    expect(
+      registry
+        .validate({
+          type: "pdf",
+          artifactSha256: sha256Hex(paddedDictPdf),
+          vaultRef: "v://r2/pdf-pad",
+          bytes: paddedDictPdf,
+        })
+        .findings.some((f) => f.code === "pdf_javascript_forbidden"),
+    ).toBe(true);
+
+    const pngIhdr = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngIhdr, 0);
+    pngIhdr.writeUInt32BE(13, 8);
+    Buffer.from("IHDR", "ascii").copy(pngIhdr, 12);
+    pngIhdr.writeUInt32BE(640, 16);
+    pngIhdr.writeUInt32BE(480, 20);
+    const pngBlob = vault.put("v://r2/real.png", pngIhdr);
+    const forgedDimsManifest = Buffer.from(
+      JSON.stringify({
+        images: [
+          {
+            width: 1080,
+            height: 1080,
+            colorSpace: "srgb",
+            bytes: pngIhdr.byteLength,
+            alt: "Forged dims",
+            vaultRef: pngBlob.vaultRef,
+            sha256: pngBlob.sha256,
+          },
+        ],
+      }),
+    );
+    expect(
+      registry
+        .validate({
+          type: "image_set",
+          artifactSha256: sha256Hex(forgedDimsManifest),
+          vaultRef: "v://r2/forged-png",
+          bytes: forgedDimsManifest,
+          vault,
+        })
+        .findings.some((f) => f.code === "image_set_header_dimensions_mismatch"),
+    ).toBe(true);
+
+    const ftpEmail = Buffer.from(
+      JSON.stringify({
+        from: "ops@acme.test",
+        to: ["finance@acme.test"],
+        subject: "Files",
+        body: "Grab ftp://evil.test/drop",
+      }),
+    );
+    expect(
+      registry
+        .validate({
+          type: "email_draft",
+          artifactSha256: sha256Hex(ftpEmail),
+          vaultRef: "v://r2/ftp-email",
+          bytes: ftpEmail,
+        })
+        .findings.some((f) => f.code === "email_forbidden_link_scheme"),
+    ).toBe(true);
+
+    for (const code of [
+      `import * as cp from "node:child_process"; const { execFileSync } = cp; execFileSync("af");`,
+      `import { spawn } from "node:child_process"; spawn(...["af", ["status"]]);`,
+      `process.mainModule.require("child_process").execFileSync("af");`,
+    ]) {
+      const hits = lintSingleCoreMod.scanSourceForSingleCore(
+        code,
+        "apps/server/src/bots/runtime/ns-evasion.ts",
+      );
+      expect(
+        hits.some((v) => v.rule === "no-af-spawn-outside-bridge"),
+        code,
+      ).toBe(true);
+    }
+
+    const nsFsHits = lintSingleCoreMod.scanSourceForSingleCore(
+      `import * as fs from "node:fs"; const { writeFileSync } = fs; writeFileSync(".agent-flow/ledger.jsonl", "x");`,
+      "apps/server/src/bots/runtime/ns-fs.ts",
+    );
+    expect(nsFsHits.some((v) => v.rule === "no-agent-flow-write")).toBe(true);
+
+    runtime.createRun({
+      runId: "run-term-crash",
+      botId: "bot-r2",
+      domain: "browser_ops",
+      chainId: "chain-term",
+      rootPrincipal: "owner",
+    });
+    runtime.transitionRun("run-term-crash", "RUNNING");
+    const strayStep = runtime.planStep({
+      stepId: "step-stray-se",
+      runId: "run-term-crash",
+      kind: "tool",
+      sideEffect: true,
+    });
+    runtime.startStep(strayStep.stepId);
+    runtime.transitionRun("run-term-crash", "CANCELLED");
+    const termRecovery = runtime.recoverAfterCrash("run-term-crash");
+    expect(termRecovery.markedUncertainStepIds).toEqual(["step-stray-se"]);
+    expect(runtime.getStep("step-stray-se")?.state).toBe("uncertain");
+    expect(runtime.requireRun("run-term-crash").state).toBe("CANCELLED");
+
+    db.close();
+  });
 });

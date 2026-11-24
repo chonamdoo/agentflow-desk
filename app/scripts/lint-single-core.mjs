@@ -321,6 +321,10 @@ function collectStringFragments(rawNode, constBindings, out, depth = 0) {
     collectStringFragments(node.right, constBindings, out, depth + 1);
     return;
   }
+  if (node.type === "SpreadElement") {
+    collectStringFragments(node.argument, constBindings, out, depth + 1);
+    return;
+  }
   if (node.type === "ArrayExpression") {
     for (const elem of node.elements ?? []) {
       collectStringFragments(elem, constBindings, out, depth + 1);
@@ -433,6 +437,9 @@ function extractModuleLoadSpecifier(rawNode, constBindings, requireNames) {
   if (node.type === "CallExpression") {
     const callee = unwrapExpr(node.callee);
     if (callee?.type === "Identifier" && requireNames.has(callee.name)) {
+      return evalStaticString(node.arguments?.[0], constBindings);
+    }
+    if (callee?.type === "MemberExpression" && memberPropertyName(callee) === "require") {
       return evalStaticString(node.arguments?.[0], constBindings);
     }
     if (
@@ -665,6 +672,42 @@ export function scanSourceForSingleCore(source, relPosix, opts = {}) {
           fsCallables,
           fsNamespaces,
         );
+      } else if (node.id?.type === "ObjectPattern") {
+        const init = unwrapExpr(node.init);
+        if (init?.type === "Identifier") {
+          if (cpNamespaces.has(init.name)) {
+            registerPatternBindings(
+              node.id,
+              "node:child_process",
+              cpCallables,
+              cpNamespaces,
+              fsCallables,
+              fsNamespaces,
+            );
+          }
+          if (fsNamespaces.has(init.name)) {
+            registerPatternBindings(
+              node.id,
+              "node:fs",
+              cpCallables,
+              cpNamespaces,
+              fsCallables,
+              fsNamespaces,
+            );
+          }
+        } else if (init?.type === "MemberExpression" && memberPropertyName(init) === "promises") {
+          const rootObj = unwrapExpr(init.object);
+          if (rootObj?.type === "Identifier" && fsNamespaces.has(rootObj.name)) {
+            registerPatternBindings(
+              node.id,
+              "node:fs/promises",
+              cpCallables,
+              cpNamespaces,
+              fsCallables,
+              fsNamespaces,
+            );
+          }
+        }
       } else if (node.id?.type === "Identifier") {
         const init = unwrapExpr(node.init);
         const cpAlias = resolveCpRef(init);
