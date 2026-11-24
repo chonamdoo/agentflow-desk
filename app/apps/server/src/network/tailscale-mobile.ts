@@ -20,7 +20,6 @@ import {
   formatTailscaleBaseUrl,
   formatTailscaleHost,
   TailscaleCliError,
-  TailscaleProbeMismatchError,
   TailscaleServeAdapter,
   type TailscaleServeAdapterOptions,
   TailscaleServeCollisionError,
@@ -280,11 +279,7 @@ export class TailscaleMobileManager {
       this.state = "disabled";
       this.magicDnsName = null;
       this.baseUrl = null;
-      if (
-        error instanceof TailscaleProbeMismatchError &&
-        error.cleanupIncomplete &&
-        probeTarget !== null
-      ) {
+      if (error instanceof TailscaleCliError && error.cleanupIncomplete && probeTarget !== null) {
         this.pendingServeCleanup = probeTarget;
       }
       const code = error instanceof TailscaleCliError ? error.code : "tailscale_enable_failed";

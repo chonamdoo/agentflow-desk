@@ -94,12 +94,19 @@ export function classifyTailscaleStderr(stderr: string): TailscaleStderrDiagnost
 export class TailscaleCliError extends Error {
   readonly code: string;
   readonly stderrDiagnostic: TailscaleStderrDiagnostic;
+  readonly cleanupIncomplete: boolean;
 
-  constructor(code: string, message: string, stderrDiagnostic: TailscaleStderrDiagnostic) {
+  constructor(
+    code: string,
+    message: string,
+    stderrDiagnostic: TailscaleStderrDiagnostic,
+    cleanupIncomplete = false,
+  ) {
     super(message);
     this.name = "TailscaleCliError";
     this.code = code;
     this.stderrDiagnostic = stderrDiagnostic;
+    this.cleanupIncomplete = cleanupIncomplete;
   }
 }
 
@@ -131,15 +138,12 @@ export class TailscaleServeCollisionError extends TailscaleCliError {
 }
 
 export class TailscaleProbeMismatchError extends TailscaleCliError {
-  readonly cleanupIncomplete: boolean;
-
   constructor(
     message = "Tailscale Serve self-probe did not reach this AgentFlow Desk instance.",
     cleanupIncomplete = false,
   ) {
-    super("tailscale_probe_mismatch", message, "unknown");
+    super("tailscale_probe_mismatch", message, "unknown", cleanupIncomplete);
     this.name = "TailscaleProbeMismatchError";
-    this.cleanupIncomplete = cleanupIncomplete;
   }
 }
 
@@ -444,10 +448,20 @@ export class TailscaleServeAdapter {
     );
     if (serveRes.timedOut || serveRes.code !== 0) {
       const diag = classifyTailscaleStderr(serveRes.stderr);
+      let cleanupIncomplete = false;
+      if (serveRes.timedOut) {
+        const cleaned = await this.disableServe({
+          magicDnsName: opts.magicDnsName,
+          servePort: opts.servePort,
+          targetPort: opts.targetPort,
+        }).catch(() => false);
+        cleanupIncomplete = !cleaned;
+      }
       throw new TailscaleCliError(
         "tailscale_serve_failed",
         `Tailscale serve configuration failed (${diag}).`,
         diag,
+        cleanupIncomplete,
       );
     }
 

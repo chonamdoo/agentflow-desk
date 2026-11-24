@@ -163,13 +163,21 @@ function openContainedDirectory(parent: PinnedDir, childName: string, code: stri
   const target = join(parent.path, childName);
   if (process.platform === "win32") {
     assertNotSymlink(target, code);
-    mkdirSync(target, { mode: 0o700, recursive: false });
+    try {
+      mkdirSync(target, { mode: 0o700, recursive: false });
+    } catch (mkdirErr) {
+      if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+    }
     assertNotSymlink(target, code);
     const resolved = realpathSync(target);
     if (resolved !== target) {
       throw badRequest("Invalid target directory", code);
     }
-    return { fd: null, path: resolved, stat: lstatSync(resolved) };
+    const stat = lstatSync(resolved);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw badRequest("Invalid target directory", code);
+    }
+    return { fd: null, path: resolved, stat };
   }
   let fd: number;
   try {

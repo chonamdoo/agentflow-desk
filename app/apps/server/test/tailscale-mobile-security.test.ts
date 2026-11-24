@@ -1280,5 +1280,49 @@ describe("AgentFlow Mobile over Tailscale — Security Negative-Test Matrix (T1-
     });
     expect(enableAfterQueue.status, enableAfterQueue.text).toBe(200);
     expect(queueServer.tailscale.enabled).toBe(true);
+
+    let timeoutOffFails = true;
+    const timeoutBase = createFakeTailscaleHarness();
+    const timeoutAdapter = {
+      ...timeoutBase.adapter,
+      runCommand: async (args: readonly string[], opts: { timeoutMs: number }) => {
+        if (args[0] === "serve" && args[1] === "--bg") {
+          await timeoutBase.adapter.runCommand(args, opts);
+          return { code: null, stdout: "", stderr: "", timedOut: true };
+        }
+        if (args[0] === "serve" && args.at(-1) === "off" && timeoutOffFails) {
+          return { code: 1, stdout: "", stderr: "tailscaled busy", timedOut: false };
+        }
+        return timeoutBase.adapter.runCommand(args, opts);
+      },
+    };
+    const { server: timeoutServer } = await startTailscaleServer({
+      harness: { ...timeoutBase, adapter: timeoutAdapter },
+    });
+    const tHeaders = {
+      host: `127.0.0.1:${timeoutServer.port}`,
+      authorization: `Bearer ${TOKEN}`,
+    };
+    const timedOutEnable = await rawHttpRequest({
+      port: timeoutServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/enable",
+      headers: tHeaders,
+      body: {},
+    });
+    expect(timedOutEnable.status).toBe(502);
+    expect(JSON.parse(timedOutEnable.text).error.code).toBe("tailscale_serve_failed");
+    expect(timeoutBase.getActiveServeTargetPort()).toBeGreaterThan(0);
+
+    timeoutOffFails = false;
+    const cleanedTimeout = await rawHttpRequest({
+      port: timeoutServer.port,
+      method: "POST",
+      path: "/api/network/tailscale/disable",
+      headers: tHeaders,
+      body: {},
+    });
+    expect(cleanedTimeout.status, cleanedTimeout.text).toBe(200);
+    expect(timeoutBase.getActiveServeTargetPort()).toBeNull();
   });
 });
