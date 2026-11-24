@@ -13,7 +13,15 @@ import {
 } from "./common";
 import { InboxItem, InboxItemKind, InboxItemStatus } from "./entities/inbox";
 import { GitHubRepo, Project } from "./entities/project";
-import { ItemRecord, Session, SessionStatus, Thread, Turn } from "./entities/session";
+import {
+  EverydayLens,
+  ItemRecord,
+  Session,
+  SessionMode,
+  SessionStatus,
+  Thread,
+  Turn,
+} from "./entities/session";
 import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
@@ -226,7 +234,7 @@ export type ReorderProjectsResponse = z.infer<typeof ReorderProjectsResponse>;
  * Where a session runs (§9): a fresh worktree, the repo root (the project folder, in place), or
  * an existing directory (`WorkspaceRequest.path`).
  */
-export const WorkspaceMode = z.enum(["worktree", "repo_root", "existing"]);
+export const WorkspaceMode = z.enum(["worktree", "repo_root", "existing", "none"]);
 export type WorkspaceMode = z.infer<typeof WorkspaceMode>;
 
 /**
@@ -261,6 +269,8 @@ export const StartSessionRequest = z.object({
   /** Null only for the orchestrator. */
   projectId: Id.nullable(),
   role: Role.default("agent"),
+  sessionMode: SessionMode.optional(),
+  lens: EverydayLens.optional(),
   /** Provider id; omitted or `auto` picks the role default / first ready provider. */
   provider: z.union([z.literal("auto"), ProviderId]).optional(),
   model: z.string().min(1).optional(),
@@ -418,6 +428,50 @@ export type ReviewSessionRequest = z.infer<typeof ReviewSessionRequest>;
 export const ReviewSessionResponse = z.object({ sessionId: Id });
 export type ReviewSessionResponse = z.infer<typeof ReviewSessionResponse>;
 
+export const PromoteTarget = z.enum(["note", "prd", "project"]);
+export type PromoteTarget = z.infer<typeof PromoteTarget>;
+
+export const PromoteSessionRequest = z.object({
+  target: PromoteTarget,
+  filename: z.string().trim().min(1).max(160).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  projectId: Id.optional(),
+  path: z.string().trim().min(1).max(500).optional(),
+  startCard: z.boolean().optional(),
+});
+export type PromoteSessionRequest = z.infer<typeof PromoteSessionRequest>;
+export type PromoteSessionRequestInit = z.input<typeof PromoteSessionRequest>;
+
+export const PromoteSessionResponse = z.discriminatedUnion("target", [
+  z.object({
+    target: z.literal("note"),
+    path: z.string().min(1),
+    fileName: z.string().min(1),
+    markdown: z.string(),
+  }),
+  z.object({
+    target: z.literal("prd"),
+    path: z.string().min(1),
+    fileName: z.string().min(1),
+    markdown: z.string(),
+  }),
+  z.object({
+    target: z.literal("project"),
+    action: z.enum(["draft_card", "registered_project"]),
+    projectId: Id.nullable(),
+    projectPath: z.string().nullable(),
+    title: z.string(),
+    prdMarkdown: z.string(),
+    prdPath: z.string().min(1),
+    afStartDraft: z.object({
+      projectId: Id.nullable(),
+      title: z.string(),
+      brief: z.string(),
+    }),
+  }),
+]);
+export type PromoteSessionResponse = z.infer<typeof PromoteSessionResponse>;
+
 /** Recorded with a session about how it was started (forced starts keep their reason). */
 export const SessionStartMeta = z.object({
   workspaceMode: WorkspaceMode.default("worktree"),
@@ -427,6 +481,8 @@ export const SessionStartMeta = z.object({
   queuedBehind: z.array(Id),
   /** Worktree setup commands (`.codeden/project.json`) and their output, in order. */
   setup: z.array(SetupStep).optional(),
+  sessionMode: SessionMode.optional(),
+  lens: EverydayLens.nullable().optional(),
 });
 export type SessionStartMeta = z.infer<typeof SessionStartMeta>;
 
@@ -443,6 +499,11 @@ export const ListSessionsQuery = z.object({
     .optional(),
   workKey: z.string().optional(),
   role: Role.optional(),
+  sessionMode: z
+    .string()
+    .transform((s) => s.split(","))
+    .pipe(z.array(SessionMode))
+    .optional(),
   /**
    * Only these sessions, comma-separated (at most `SESSION_LOOKUP_MAX`), archived or not: the
    * sessions a view needs that the snapshot no longer carries (§6), looked up in one request.

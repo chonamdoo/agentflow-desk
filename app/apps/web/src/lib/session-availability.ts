@@ -1,4 +1,9 @@
-import type { Project, ProviderInfo, Session } from "@codeden/contracts";
+import {
+  isEverydaySession,
+  type Project,
+  type ProviderInfo,
+  type Session,
+} from "@codeden/contracts";
 import { isReview } from "@/lib/fork-origin";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useProject } from "./queries";
@@ -37,7 +42,7 @@ export const notARepoReason = (project: ProjectFacts | undefined) =>
  * reports `capabilities.fork` (Principle 5: never the provider's name).
  */
 export const forkSupported = (session: Session, provider: ProviderInfo | undefined) =>
-  session.role === "agent" && provider?.capabilities.fork === true;
+  session.role === "agent" && !isEverydaySession(session) && provider?.capabilities.fork === true;
 
 /**
  * Why a session that supports forking can't be forked right now, or null when it can (the
@@ -96,8 +101,8 @@ export function useHandoffBlocked(session: Session): string | null {
  * Whether "Review with another agent" applies to a session at all (§9): agent sessions, except
  * reviews themselves (a read-only review has no changes of its own).
  */
-export const canReview = (session: Pick<Session, "role" | "forkedFrom">) =>
-  session.role === "agent" && !isReview(session.forkedFrom);
+export const canReview = (session: Pick<Session, "role" | "forkedFrom" | "sessionMode">) =>
+  session.role === "agent" && !isEverydaySession(session) && !isReview(session.forkedFrom);
 
 /**
  * Why a session's changes can't be reviewed right now, or null when they can (the server checks

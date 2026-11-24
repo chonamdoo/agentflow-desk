@@ -327,6 +327,7 @@ describe("M1 C7 legacy CodeDen route guards", () => {
       "POST /api/sessions/:id/fork",
       "POST /api/sessions/:id/handoff",
       "POST /api/sessions/:id/review",
+      "POST /api/sessions/:id/promote",
       "POST /api/sessions/:id/archive",
       "POST /api/sessions/:id/unarchive",
       "PATCH /api/sessions/:id/queue/:messageId",
@@ -440,6 +441,14 @@ describe("M1 C7 legacy CodeDen route guards", () => {
         body: { provider: "claude" },
         afExpectedStatus: 409,
         nonAfExpectedStatus: 200,
+      },
+      {
+        route: "POST /api/sessions/:id/promote",
+        method: "POST",
+        path: ({ afLive }) => `/sessions/${afLive}/promote`,
+        body: { target: "note" },
+        afExpectedStatus: 409,
+        nonAfExpectedStatus: 400,
       },
       {
         route: "POST /api/sessions/:id/archive",

@@ -108,12 +108,34 @@ export const ForkOrigin = z.object({
 });
 export type ForkOrigin = z.infer<typeof ForkOrigin>;
 
+export const SessionMode = z.enum(["code", "general", "ideation", "doc"]);
+export type SessionMode = z.infer<typeof SessionMode>;
+
+export const EVERYDAY_SESSION_MODES: readonly SessionMode[] = ["general", "ideation", "doc"];
+
+export const EverydayLens = z.enum([
+  "free_brainstorm",
+  "devils_advocate",
+  "decision_2x2",
+  "writing_planning",
+  "life_career_ops",
+]);
+export type EverydayLens = z.infer<typeof EverydayLens>;
+
+export const isEverydaySessionMode = (mode?: SessionMode | null): boolean =>
+  mode === "general" || mode === "ideation" || mode === "doc";
+
+export const isEverydaySession = (session: { sessionMode?: SessionMode | null }): boolean =>
+  isEverydaySessionMode(session.sessionMode);
+
 /** An agent session of any role (§8.1). */
 export const Session = z.object({
   id: Id,
   /** Null for the orchestrator. */
   projectId: Id.nullable(),
   role: Role,
+  sessionMode: SessionMode.optional(),
+  lens: EverydayLens.nullable().optional(),
   /** The session that started this one (PM for agents, orchestrator for PMs). */
   parentSessionId: Id.nullable(),
   /** Who/why/what (§8.4): startedBy, purpose, workKey, scope, progress. */

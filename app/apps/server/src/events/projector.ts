@@ -1,4 +1,4 @@
-import type { EventEnvelope, NewEvent } from "@codeden/contracts";
+import { type EventEnvelope, isEverydaySessionMode, type NewEvent } from "@codeden/contracts";
 import { eq } from "drizzle-orm";
 import { automationToRow, inboxToRow, projectToRow, runToRow, sessionToRow } from "../db/rows";
 import {
@@ -80,15 +80,19 @@ export function applyProjection(tx: Tx, e: EventEnvelope): NewEvent[] {
       const row = sessionToRow(e.payload.session);
       const af_run = e.payload.session.af_run;
       const afScope = e.payload.session.afScope;
+      const sessionMode = e.payload.session.sessionMode;
+      const lens = e.payload.session.lens;
       const startMeta =
-        af_run || afScope
+        af_run || afScope || sessionMode !== undefined || lens !== undefined
           ? ({
-              workspaceMode: "worktree",
+              workspaceMode: isEverydaySessionMode(sessionMode) ? "none" : "worktree",
               workspaceFallback: null,
               forced: null,
               queuedBehind: [],
               ...(af_run ? { af_run } : {}),
               ...(afScope ? { afScope } : {}),
+              ...(sessionMode !== undefined ? { sessionMode } : {}),
+              ...(lens !== undefined ? { lens } : {}),
             } as StoredStartMeta)
           : undefined;
       tx.insert(sessions)

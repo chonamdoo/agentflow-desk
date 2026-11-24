@@ -1,4 +1,9 @@
-import type { Session, Snapshot, UpdateSessionRequest } from "@codeden/contracts";
+import {
+  isEverydaySession,
+  type Session,
+  type Snapshot,
+  type UpdateSessionRequest,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useRef } from "react";
@@ -87,7 +92,7 @@ export function SessionOptions({ session, running }: { session: Session; running
         providers={providers}
         lockedProvider={session.provider}
         handoff={
-          session.role === "agent"
+          session.role === "agent" && !isEverydaySession(session)
             ? {
                 blocked: handoffBlocked,
                 // A folder that isn't a repository won't become one when a turn ends.

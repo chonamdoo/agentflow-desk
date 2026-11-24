@@ -76,7 +76,7 @@ export function rowToProject(r: ProjectRow): Project {
 
 /** Session columns only; `usage` and `startMeta` are written separately. */
 export function sessionToRow(s: Session): Omit<SessionRow, "usage" | "startMeta"> {
-  const { af_run, afScope, ...session } = s;
+  const { af_run, afScope, sessionMode: _sessionMode, lens: _lens, ...session } = s;
   return {
     ...session,
     afRun: af_run ?? afScope?.run ?? null,
@@ -99,7 +99,14 @@ export function rowToSession(r: SessionRow): Session {
     | {
         af_run?: string;
         afScope?: Session["afScope"];
-        meta?: { af_run?: string; afScope?: Session["afScope"] };
+        sessionMode?: Session["sessionMode"];
+        lens?: Session["lens"];
+        meta?: {
+          af_run?: string;
+          afScope?: Session["afScope"];
+          sessionMode?: Session["sessionMode"];
+          lens?: Session["lens"];
+        };
       }
     | null
     | undefined;
@@ -111,10 +118,14 @@ export function rowToSession(r: SessionRow): Session {
     ...(r.afTask != null ? { task: r.afTask } : {}),
     ...(attempt !== undefined ? { attempt } : {}),
   };
+  const sessionMode = meta?.sessionMode ?? meta?.meta?.sessionMode;
+  const lens = meta?.lens !== undefined ? meta.lens : meta?.meta?.lens;
   return {
     ...session,
     ...(af_run !== undefined ? { af_run } : {}),
     ...(afScope !== undefined ? { afScope } : {}),
+    ...(sessionMode !== undefined ? { sessionMode } : {}),
+    ...(lens !== undefined ? { lens } : {}),
   };
 }
 

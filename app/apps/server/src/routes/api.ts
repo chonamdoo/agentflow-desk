@@ -252,7 +252,10 @@ export function createApi(ctx: ApiContext) {
       .route("/prs", prRoutes(s))
       .route("/github", githubRoutes(s))
       .route("/sessions", sessionGithubRoutes(s))
-      .route("/sessions", sessionRoutes(s, ctx.network.token, afGuard, ctx.prepareProjectGit))
+      .route(
+        "/sessions",
+        sessionRoutes(s, ctx.network.token, afGuard, ctx.prepareProjectGit, afInvokeFn),
+      )
       .route("/sessions", workbenchRoutes(s, afGuard))
       .route("/sessions", sessionBrowserRoutes(s))
       .route("/browser", browserRoutes(s))

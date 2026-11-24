@@ -1,4 +1,4 @@
-import type { ForkOrigin } from "@codeden/contracts";
+import { type ForkOrigin, isEverydaySession } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ArrowRightLeft, GitFork, MessageSquareDashed, ScanSearch } from "lucide-react";
 import { useEffect } from "react";
@@ -81,7 +81,9 @@ export function SessionPage({
   focusItemId?: string;
   focusThread?: { threadId: string; itemId: string };
 }) {
-  const forkedFrom = useSession(sessionId)?.forkedFrom;
+  const session = useSession(sessionId);
+  const forkedFrom = session?.forkedFrom;
+  const everyday = session ? isEverydaySession(session) : false;
   const openChildThread = useLayoutStore((s) => s.openChildThread);
   const focused = useFocusedTranscript(sessionId, focusThread ? undefined : focusItemId);
   const liveChildThreadId = useTranscriptsStore((s) => {
@@ -107,6 +109,10 @@ export function SessionPage({
       empty={
         forkedFrom ? (
           <ForkedEmpty origin={forkedFrom} />
+        ) : everyday ? (
+          <EmptyState icon={<MessageSquareDashed />} title="No messages yet" className="flex-1">
+            Start thinking. No repository or git branch is attached.
+          </EmptyState>
         ) : (
           <EmptyState icon={<MessageSquareDashed />} title="No messages yet" className="flex-1">
             Describe the task. The agent works in its own worktree and branch.

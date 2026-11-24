@@ -1,4 +1,4 @@
-import type { Session } from "@codeden/contracts";
+import { isEverydaySession, type Session } from "@codeden/contracts";
 import { ApiRequestError } from "@/lib/api";
 
 /**
@@ -13,7 +13,7 @@ import { ApiRequestError } from "@/lib/api";
  * returns, and its panel must not show that checkout's branch, changes or Commit and Push.
  */
 export function hasRightPanel(session: Session | undefined): boolean {
-  if (session?.role !== "agent") return false;
+  if (session?.role !== "agent" || isEverydaySession(session)) return false;
   return session.worktreePath !== null || session.rootThreadId !== null;
 }
 

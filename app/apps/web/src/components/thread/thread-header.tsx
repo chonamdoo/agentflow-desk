@@ -1,4 +1,4 @@
-import type { ForkOrigin, Session } from "@codeden/contracts";
+import { type ForkOrigin, isEverydaySession, type Session } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
@@ -46,6 +46,7 @@ import { hasRightPanel } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
+import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
 
 function Chip({
@@ -116,6 +117,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
   // The orchestrator and the PMs start over instead of being archived (§8.1).
   const fresh = useStartFresh(session, running);
 
+  const everyday = isEverydaySession(session);
   const title =
     session.role === "orchestrator"
       ? "Orchestrator"
@@ -190,6 +192,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        {everyday && <EverydayPromoteMenu session={session} />}
         {running && (
           <Button
             size="xs"
@@ -201,25 +204,27 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
             <Square className="size-2.5 fill-current" /> Stop
           </Button>
         )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className={cn(
-                "text-muted-foreground",
-                layout.drawerOpen && "bg-accent text-foreground",
-                // Phones use the panel's Terminal tab instead of the bottom drawer.
-                phone && "hidden",
-              )}
-              onClick={() => layout.toggleDrawer()}
-              aria-label="Toggle terminal"
-            >
-              <SquareTerminal />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>Terminal · Ctrl J</TooltipContent>
-        </Tooltip>
+        {!everyday && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className={cn(
+                  "text-muted-foreground",
+                  layout.drawerOpen && "bg-accent text-foreground",
+                  // Phones use the panel's Terminal tab instead of the bottom drawer.
+                  phone && "hidden",
+                )}
+                onClick={() => layout.toggleDrawer()}
+                aria-label="Toggle terminal"
+              >
+                <SquareTerminal />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Terminal · Ctrl J</TooltipContent>
+          </Tooltip>
+        )}
         {hasRightPanel(session) && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -269,10 +274,12 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 <span className="text-2xs text-muted-foreground">{MARKDOWN_HINT}</span>
               </span>
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
-              <Bot /> Session details
-            </DropdownMenuItem>
-            {actions.canFork && (
+            {!everyday && (
+              <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
+                <Bot /> Session details
+              </DropdownMenuItem>
+            )}
+            {!everyday && actions.canFork && (
               <DropdownMenuItem
                 disabled={actions.forkBlocked !== null}
                 title={actions.forkBlocked ?? undefined}
@@ -287,7 +294,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 </span>
               </DropdownMenuItem>
             )}
-            {actions.canHandoff && (
+            {!everyday && actions.canHandoff && (
               <DropdownMenuItem
                 disabled={actions.handoffBlocked !== null}
                 title={actions.handoffBlocked ?? undefined}
@@ -302,7 +309,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
                 </span>
               </DropdownMenuItem>
             )}
-            {actions.canReview && (
+            {!everyday && actions.canReview && (
               <DropdownMenuItem
                 disabled={actions.reviewBlocked !== null}
                 title={actions.reviewBlocked ?? undefined}

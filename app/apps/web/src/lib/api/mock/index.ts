@@ -290,6 +290,54 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return delay({ sessionId: id }, 200);
     },
     exportSession: (sessionId) => delay(mockExportSession(world.sessionSnapshot(sessionId)), 150),
+    async promoteSession(sessionId, req) {
+      const source = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!source) throw new Error("Session not found");
+      const title = req.title ?? source.title ?? source.purpose;
+      const slug =
+        title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "note";
+      const markdown = `# ${title}\n\nMock promoted output for ${sessionId}.\n`;
+      if (req.target === "note") {
+        const fileName = req.filename ?? `${slug}.md`;
+        return delay(
+          {
+            target: "note",
+            path: `~/.codeden/everyday-workspace/notes/${fileName}`,
+            fileName,
+            markdown,
+          },
+          100,
+        );
+      }
+      if (req.target === "prd") {
+        const fileName = req.filename ?? `${slug}.md`;
+        return delay(
+          {
+            target: "prd",
+            path: `~/.codeden/everyday-workspace/prds/${fileName}`,
+            fileName,
+            markdown,
+          },
+          100,
+        );
+      }
+      return delay(
+        {
+          target: "project",
+          action: req.path ? "registered_project" : "draft_card",
+          projectId: req.projectId ?? null,
+          projectPath: req.path ?? null,
+          title,
+          prdMarkdown: markdown,
+          prdPath: `~/.codeden/everyday-workspace/prds/${slug}.md`,
+          afStartDraft: { projectId: req.projectId ?? null, title, brief: markdown },
+        },
+        100,
+      );
+    },
     async handoffSession(sessionId, req) {
       const source = world.snapshot.sessions.find((s) => s.id === sessionId);
       if (!source) throw new Error("Session not found");

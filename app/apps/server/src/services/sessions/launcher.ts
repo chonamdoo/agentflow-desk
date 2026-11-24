@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  isEverydaySession,
   type McpServerConfig,
   type Project,
   type Session,
@@ -16,6 +17,7 @@ import { codedenSystemPrompt, MCP_SERVER_NAME } from "../../mcp/prompt";
 import type { McpTokenStore } from "../../mcp/tokens";
 import type { ArtifactService } from "../artifacts";
 import { errorMessage, ServiceError } from "../errors";
+import { buildEverydaySystemPrompt, ensureEverydayWorkspace } from "../everyday/everyday-studio";
 import type { GitBroker } from "../git-broker";
 import type { InboxService } from "../inbox-service";
 import type { ProjectService } from "../projects/project-service";
@@ -376,6 +378,7 @@ export class SessionLauncher {
           providerId: session.provider,
           options: this.sessionOptions(session, token, afStateRoot, proxyUrl),
           input,
+          ...(isEverydaySession(session) ? { checkpoints: false } : {}),
         },
         START_TIMEOUT_MS,
       );
@@ -433,6 +436,13 @@ export class SessionLauncher {
         trusted: true,
       });
     }
+    const env: Record<string, string> = {};
+    if (session.afScope && afStateRoot && usesLockedAfProvider(session.provider)) {
+      env.AGENT_FLOW_STATE_ROOT = afStateRoot;
+    }
+    if (isEverydaySession(session)) {
+      env.GIT_CEILING_DIRECTORIES = this.deps.home;
+    }
     return SessionOptions.parse({
       sessionId: session.id,
       role: session.role,
@@ -452,9 +462,7 @@ export class SessionLauncher {
       ...(ownBranch(session) ? { ownBranch: ownBranch(session) } : {}),
       ...(project?.agentCiEnv === false ? { ciEnv: false } : {}),
       ...(session.afScope ? { afScope: session.afScope } : {}),
-      ...(session.afScope && afStateRoot && usesLockedAfProvider(session.provider)
-        ? { env: { AGENT_FLOW_STATE_ROOT: afStateRoot } }
-        : {}),
+      ...(Object.keys(env).length > 0 ? { env } : {}),
     });
   }
 
@@ -464,7 +472,9 @@ export class SessionLauncher {
    * compaction; the others get CodeDen's prompt unchanged.
    */
   private systemPrompt(session: Session, project: Project | null): string {
-    const base = codedenSystemPrompt(session, project);
+    const base = isEverydaySession(session)
+      ? buildEverydaySystemPrompt(session)
+      : codedenSystemPrompt(session, project);
     const settings = this.deps.tokenSaver?.();
     if (!settings) return base;
     const provider = runnerForSession(this.deps, session.id)
@@ -543,6 +553,16 @@ export class SessionLauncher {
     req: WorkspaceRequest,
     fork?: LaunchFork,
   ): Promise<PreparedWorkspace> {
+    if (isEverydaySession(session)) {
+      return plain(ensureEverydayWorkspace(this.deps.home));
+    }
+    if (req.mode === "none") {
+      throw new ServiceError(
+        400,
+        "invalid_session_mode",
+        "workspace mode none is only supported for everyday sessions",
+      );
+    }
     if (!project) {
       mkdirSync(this.deps.orchestratorDir, { recursive: true });
       return plain(this.deps.orchestratorDir);

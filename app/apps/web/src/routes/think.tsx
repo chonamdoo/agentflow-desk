@@ -1,0 +1,181 @@
+import { type EverydayLens, isEverydaySession, type SessionMode } from "@codeden/contracts";
+import { useMutation } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { ArrowUp, Lightbulb, Sparkles } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+import { StatusDot } from "@/components/common/status-dot";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { Button } from "@/components/ui/button";
+import { useClient } from "@/lib/api";
+import { EVERYDAY_LENS_OPTIONS, EVERYDAY_MODE_OPTIONS, everydayLensLabel } from "@/lib/everyday";
+import { useSnapshot } from "@/lib/queries";
+import { cn } from "@/lib/utils";
+
+export function ThinkPage() {
+  const client = useClient();
+  const navigate = useNavigate();
+  const { data } = useSnapshot();
+  const [sessionMode, setSessionMode] = useState<Exclude<SessionMode, "code">>("ideation");
+  const [lens, setLens] = useState<EverydayLens>("free_brainstorm");
+  const [prompt, setPrompt] = useState("");
+
+  const threads = (data?.sessions ?? [])
+    .filter((session) => isEverydaySession(session) && !session.archivedAt)
+    .toReversed();
+
+  const start = useMutation({
+    mutationFn: async (text: string) =>
+      client.startSession({
+        projectId: null,
+        role: "agent",
+        sessionMode,
+        lens,
+        input: { text },
+      }),
+    onSuccess: (result) => {
+      if (result.status === "started" || result.status === "queued" || result.status === "joined") {
+        setPrompt("");
+        void navigate({ to: "/sessions/$sessionId", params: { sessionId: result.sessionId } });
+      }
+    },
+    onError: (error) => {
+      toast.error("Couldn't start thinking session", {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+
+  const submit = () => {
+    const text = prompt.trim();
+    if (!text || start.isPending) return;
+    start.mutate(text);
+  };
+
+  const activeLens = EVERYDAY_LENS_OPTIONS.find((item) => item.id === lens);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="think-studio-page">
+      <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-border px-4">
+        <MobileNavButton />
+        <Lightbulb className="size-4 text-primary" />
+        <h1 className="text-[14px] font-medium">Think / Ideas</h1>
+        <span className="text-2xs text-muted-foreground">No repository required</span>
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6">
+        <div className="mx-auto flex w-full max-w-[46rem] flex-col gap-5">
+          <div
+            className="flex flex-wrap items-center gap-2"
+            role="tablist"
+            aria-label="Session mode"
+          >
+            {EVERYDAY_MODE_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                role="tab"
+                aria-selected={sessionMode === option.id}
+                data-testid={`everyday-mode-${option.id}`}
+                onClick={() => setSessionMode(option.id)}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                  sessionMode === option.id
+                    ? "border-primary bg-primary/10 text-foreground"
+                    : "border-border text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <fieldset className="flex flex-wrap gap-1.5 border-0 p-0" aria-label="Thinking lens">
+              {EVERYDAY_LENS_OPTIONS.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={lens === option.id}
+                  data-testid={`everyday-lens-${option.id}`}
+                  onClick={() => setLens(option.id)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors",
+                    lens === option.id
+                      ? "border-primary bg-primary/10 font-medium text-foreground"
+                      : "border-border bg-card/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                  )}
+                >
+                  <Sparkles className="size-3" />
+                  {option.label}
+                </button>
+              ))}
+            </fieldset>
+            {activeLens && (
+              <p className="text-xs text-muted-foreground" data-testid="everyday-lens-summary">
+                {activeLens.description}
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-border bg-card p-3 shadow-xs">
+            <textarea
+              value={prompt}
+              onChange={(event) => setPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                  event.preventDefault();
+                  submit();
+                }
+              }}
+              placeholder="What are you thinking through?"
+              rows={4}
+              data-testid="everyday-prompt-input"
+              className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            />
+            <div className="mt-2 flex items-center justify-between gap-2">
+              <span className="text-2xs text-muted-foreground">
+                Isolated scratch workspace · Read-only default
+              </span>
+              <Button
+                size="sm"
+                onClick={submit}
+                disabled={!prompt.trim() || start.isPending}
+                data-testid="everyday-start-button"
+                className="gap-1.5"
+              >
+                Start <ArrowUp className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          {threads.length > 0 && (
+            <section className="flex flex-col gap-2" aria-label="Recent thinking threads">
+              <h2 className="text-xs font-medium text-muted-foreground">Recent threads</h2>
+              <div className="flex flex-col gap-1">
+                {threads.slice(0, 12).map((session) => (
+                  <Link
+                    key={session.id}
+                    to="/sessions/$sessionId"
+                    params={{ sessionId: session.id }}
+                    className="flex items-center gap-2 rounded-lg border border-border/70 px-3 py-2 text-sm hover:border-primary/40 hover:bg-accent/40"
+                  >
+                    <StatusDot status={session.status} />
+                    <span className="min-w-0 flex-1 truncate">
+                      {session.title ?? session.purpose}
+                    </span>
+                    {session.lens && (
+                      <span className="shrink-0 text-2xs text-muted-foreground">
+                        {everydayLensLabel(session.lens)}
+                      </span>
+                    )}
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
