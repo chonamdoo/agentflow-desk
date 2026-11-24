@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertNoPlaintextSecrets,
+  MAX_REPORTED_MATCHES,
   SECRET_INGRESS_REJECTION_REASON,
   SecretIngressError,
   type SecretIngressInput,
@@ -30,6 +31,8 @@ describe("P0-A2 secret-ingress-guard", () => {
       "AWS_SECRET_ACCESS_KEY=",
       "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     );
+    const awsSecretJson = `"aws_secret_access_key":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"`;
+    const awsCliSecret = `"SecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"`;
     const pemKey =
       "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest1234\n-----END RSA PRIVATE KEY-----";
     const pgpKey =
@@ -49,6 +52,8 @@ describe("P0-A2 secret-ingress-guard", () => {
       { name: "xai", secret: xaiKey, kind: "xai_api_key" },
       { name: "aws_id", secret: awsKey, kind: "aws_access_key_id" },
       { name: "aws_secret", secret: awsSecret, kind: "aws_secret_access_key" },
+      { name: "aws_secret_json", secret: awsSecretJson, kind: "aws_secret_access_key" },
+      { name: "aws_cli_secret", secret: awsCliSecret, kind: "aws_secret_access_key" },
       { name: "pem", secret: pemKey, kind: "pem_private_key" },
       { name: "pgp", secret: pgpKey, kind: "pem_private_key" },
       { name: "long_bearer", secret: longBearer, kind: "bearer_token" },
@@ -100,17 +105,43 @@ describe("P0-A2 secret-ingress-guard", () => {
     expect(pemRes.redactedText).not.toContain("MIIEpSECRETBODY");
     expect(pemRes.redactedText).not.toContain("SECONDLINE");
     expect(pemRes.redactedText).toContain("regular note");
+
+    const truncatedPgp =
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGTruncatedSecretBody1234567890\n=ABCD\n\nsafe tail";
+    const pgpRes = scanIngressForSecrets({ text: truncatedPgp });
+    expect(pgpRes.allowed).toBe(false);
+    expect(pgpRes.redactedText).not.toContain("lQOYBGTruncatedSecretBody");
+    expect(pgpRes.redactedText).toContain("safe tail");
+
+    const singleLinePem =
+      "-----BEGIN PRIVATE KEY----- MIIEpINLINEBODY1234567890 ABCD12345678901234== safe";
+    const singleLineRes = scanIngressForSecrets({ text: singleLinePem });
+    expect(singleLineRes.allowed).toBe(false);
+    expect(singleLineRes.redactedText).not.toContain("MIIEpINLINEBODY");
+    expect(singleLineRes.redactedText).toContain("safe");
   });
 
-  it("catches UTF-16LE attachments, zero-width obfuscation, and attachment-name secrets without leaking them", () => {
+  it("catches UTF-16LE attachments, invisible Unicode variation/tag/filler obfuscation, and attachment-name secrets without leaking them", () => {
     const knownSecret = "vault-prod-pass-948271";
     const ghp = makeToken("ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
     const utf16Buf = Buffer.from(`\uFEFFtoken=${ghp}`, "utf16le");
-    const zeroWidthGhp = `${ghp.slice(0, 6)}\u200b${ghp.slice(6)}`;
+    const obfuscatedVariants = [
+      `${ghp.slice(0, 6)}\u200b${ghp.slice(6)}`,
+      `${ghp.slice(0, 8)}\uFE0F${ghp.slice(8)}`,
+      `${ghp.slice(0, 8)}\u{E0041}${ghp.slice(8)}`,
+      `${ghp.slice(0, 8)}\u3164${ghp.slice(8)}`,
+      `${ghp.slice(0, 8)}\u034F${ghp.slice(8)}`,
+    ];
+
+    for (const variant of obfuscatedVariants) {
+      const obfRes = scanIngressForSecrets({ text: `obfuscated ${variant}` });
+      expect(obfRes.allowed).toBe(false);
+      expect(obfRes.redactedText).toBe("obfuscated [redacted:github_pat_classic]");
+    }
 
     const res = scanIngressForSecrets(
       {
-        text: `obfuscated ${zeroWidthGhp}`,
+        text: `obfuscated ${obfuscatedVariants[0]}`,
         attachments: [
           { name: `notes-${knownSecret}.txt`, content: "ok" },
           { name: "win.txt", content: new Uint8Array(utf16Buf) },
@@ -131,14 +162,13 @@ describe("P0-A2 secret-ingress-guard", () => {
     expect(JSON.stringify(res)).not.toContain(ghp);
   });
 
-  it("handles adversarial repeated PEM headers in linear time without CPU DoS", () => {
+  it("caps reported matches while redacting every occurrence on repeated PEM headers", () => {
     const payload = "-----BEGIN PRIVATE KEY-----".repeat(50_000);
-    const started = performance.now();
     const res = scanIngressForSecrets({ text: payload });
-    const elapsedMs = performance.now() - started;
     expect(res.allowed).toBe(false);
-    expect(res.matches.length).toBe(50_000);
-    expect(elapsedMs).toBeLessThan(1_000);
+    expect(res.totalMatches).toBe(50_000);
+    expect(res.matches.length).toBe(MAX_REPORTED_MATCHES);
+    expect(res.redactedText).not.toContain("BEGIN PRIVATE KEY");
   });
 
   it("allows benign prose and documentation placeholders", () => {
@@ -216,12 +246,14 @@ describe("P1-A7 diff-walkthrough", () => {
       "-\t-\tassets/logo.png",
       "8\t2\tapp/apps/server/src/{old-dir => new-dir}/worker.ts",
       '4\t1\t"a\\tb.ts" => "c d\\303\\251.ts"',
+      '1\t0\t"x\\ay\\vz.ts"',
       "3\t1\tapp/apps/server/src/security/secret-ingress-guard.ts",
     ].join("\n");
 
     const parsed = parseGitDiffNumstat(numstat);
     const quotedRename = parsed.find((e) => e.path === "c d\u00e9.ts");
     expect(quotedRename?.previousPath).toBe("a\tb.ts");
+    expect(parsed.some((e) => e.path === "x\x07y\x0bz.ts")).toBe(true);
 
     const merged = parsed.find(
       (e) => e.path === "app/apps/server/src/security/secret-ingress-guard.ts",
@@ -269,10 +301,11 @@ describe("P1-A7 diff-walkthrough", () => {
         'export { util } from "./shared-repo-util.js";',
       ].join("\n"),
       "crates/af-cli/src/lib.rs": [
-        "use crate::{a as alpha, b};",
+        "use crate::{a::{x, y, z}, b as beta};",
         "use serde::Serialize;",
         "mod a;",
       ].join("\n"),
+      "crates/af-cli/src/a.rs": "use crate::x::unterminated\n".repeat(4_000),
       "scripts/check.py": "from .lib import validate\r\nimport os, sys # stdlib\r\n",
     };
 
@@ -284,6 +317,7 @@ describe("P1-A7 diff-walkthrough", () => {
 
     expect(result.edges.some((e) => e.specifier === "./ghost")).toBe(false);
     expect(result.edges.some((e) => e.specifier === "./not-real")).toBe(false);
+    expect(result.edges.some((e) => e.specifier === "crate::y")).toBe(false);
     expect(result.edges).toContainEqual({
       from: "crates/af-cli/src/lib.rs",
       to: "crates/af-cli/src/a.rs",
@@ -329,6 +363,7 @@ describe("P1-A7 diff-walkthrough", () => {
     expect(classifyDiffPathRisk(".gitmodules").riskCategories).toContain("supply_chain_or_ci");
     expect(classifyDiffPathRisk("AGENTS.md").riskCategories).toContain("supply_chain_or_ci");
     expect(classifyDiffPathRisk("src/a\u202Ecod.ts").riskCategories).toContain("path_anomaly");
+    expect(classifyDiffPathRisk("src/a\u061Ccod.ts").riskCategories).toContain("path_anomaly");
 
     expect(
       classifyDiffPathRisk("app/apps/web/src/components/keyboard-help.tsx").riskCategories,

@@ -137,6 +137,7 @@ function hasUnsafeControlOrBidi(value: string): boolean {
     if (
       c < 32 ||
       (c >= 127 && c <= 159) ||
+      c === 0x061c ||
       (c >= 0x202a && c <= 0x202e) ||
       (c >= 0x2066 && c <= 0x2069) ||
       c === 0x200e ||
@@ -169,7 +170,17 @@ function unquoteGitPath(raw: string): string {
       continue;
     }
     i += 1;
-    const esc: Record<string, number> = { n: 10, r: 13, t: 9, b: 8, f: 12, '"': 34, "\\": 92 };
+    const esc: Record<string, number> = {
+      a: 7,
+      b: 8,
+      t: 9,
+      n: 10,
+      v: 11,
+      f: 12,
+      r: 13,
+      '"': 34,
+      "\\": 92,
+    };
     if (esc[next] !== undefined) bytes.push(esc[next]);
     else bytes.push(...Buffer.from(next, "utf8"));
   }
@@ -574,13 +585,53 @@ function extractRustEdges(
       edges.push({ from: fromPath, to: r.to, specifier: `mod ${modName}`, kind: r.kind });
     }
   }
-  for (const m of clean.matchAll(/\buse\s+([A-Za-z_][A-Za-z0-9_]*)::([^;]+);/g)) {
-    const root = m[1] ?? "";
-    const tail = (m[2] ?? "").trim();
+  extractRustUseEdges(clean, fromPath, crateSrc, modChildDir, parentModDir, resolveMod, edges);
+  return edges;
+}
+
+function splitTopLevelCommas(group: string): readonly string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < group.length; i += 1) {
+    const ch = group[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(group.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(group.slice(start));
+  return parts;
+}
+
+function extractRustUseEdges(
+  clean: string,
+  fromPath: string,
+  crateSrc: string,
+  modChildDir: string,
+  parentModDir: string,
+  resolveMod: (
+    baseDir: string,
+    seg: string,
+  ) => { readonly to: string; readonly kind: DiffDependencyEdgeKind },
+  edges: DiffDependencyEdge[],
+): void {
+  const useStartRe = /\buse\s+([A-Za-z_][A-Za-z0-9_]*)::/g;
+  let match = useStartRe.exec(clean);
+  while (match !== null) {
+    const root = match[1] ?? "";
+    const tailStart = match.index + match[0].length;
+    const semiPos = clean.indexOf(";", tailStart);
+    if (semiPos === -1) break;
+    const tail = clean.slice(tailStart, semiPos).trim();
     if (root === "crate" || root === "self" || root === "super") {
       const targetDir = root === "crate" ? crateSrc : root === "self" ? modChildDir : parentModDir;
       const items =
-        tail.startsWith("{") && tail.endsWith("}") ? tail.slice(1, -1).split(",") : [tail];
+        tail.startsWith("{") && tail.endsWith("}")
+          ? splitTopLevelCommas(tail.slice(1, -1))
+          : [tail];
       for (const rawItem of items) {
         const cleaned =
           rawItem
@@ -595,8 +646,9 @@ function extractRustEdges(
     } else if (RUST_IDENT_RE.test(root) && !RUST_STD_CRATES.has(root)) {
       edges.push({ from: fromPath, to: root, specifier: root, kind: "external" });
     }
+    useStartRe.lastIndex = semiPos + 1;
+    match = useStartRe.exec(clean);
   }
-  return edges;
 }
 
 function stripPythonLineComment(line: string): string {

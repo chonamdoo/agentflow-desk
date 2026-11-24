@@ -9,6 +9,7 @@ export const DEFAULT_MAX_ATTACHMENTS = 64;
 export const MAX_ALLOWED_ATTACHMENTS = 256;
 export const MAX_KNOWN_SECRETS_COUNT = 128;
 export const MAX_KNOWN_SECRET_LENGTH = 4_096;
+export const MAX_REPORTED_MATCHES = 256;
 
 export type SecretPatternKind =
   | "github_pat_classic"
@@ -53,6 +54,7 @@ export interface RedactedSecretMatch {
 export interface SecretIngressScanResult {
   readonly allowed: boolean;
   readonly rejectionReason: string | null;
+  readonly totalMatches: number;
   readonly matches: readonly RedactedSecretMatch[];
   readonly redactedText?: string;
 }
@@ -61,11 +63,11 @@ export class SecretIngressError extends ServiceError {
   readonly matches: readonly RedactedSecretMatch[];
   readonly matchCount: number;
 
-  constructor(matches: readonly RedactedSecretMatch[]) {
+  constructor(matches: readonly RedactedSecretMatch[], totalMatches = matches.length) {
     super(400, "plaintext_secret_rejected", SECRET_INGRESS_REJECTION_REASON);
     this.name = "SecretIngressError";
-    this.matches = Object.freeze([...matches]);
-    this.matchCount = matches.length;
+    this.matches = Object.freeze(matches.slice(0, MAX_REPORTED_MATCHES));
+    this.matchCount = Math.max(totalMatches, this.matches.length);
   }
 
   toJSON(): {
@@ -121,9 +123,28 @@ const PATTERN_PRIORITY: Readonly<Record<SecretPatternKind, number>> = {
 
 const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
 const PEM_END_RE = /-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
-const PEM_BODY_LINE_RE =
-  /^[ \t]*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*)[ \t]*$/;
-const INVISIBLE_CHAR_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+const PEM_ARMOR_HEADER_RE =
+  /^[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*[ \t]*$/;
+const PEM_BASE64_LINE_RE = /^[ \t]*(?:[A-Za-z0-9+/=]{8,}|=[A-Za-z0-9+/]{4})[ \t]*$/;
+const PEM_INLINE_TOKEN_RE = /^[ \t]+([A-Za-z0-9+/=]{16,})/;
+const INVISIBLE_PROPERTY_RE = /^(?:\p{Cf}|\p{Mn})$/u;
+
+function isInvisibleCodePoint(cp: number, unit: string): boolean {
+  if (
+    cp === 0x034f ||
+    cp === 0x115f ||
+    cp === 0x1160 ||
+    cp === 0x17b4 ||
+    cp === 0x17b5 ||
+    cp === 0x180e ||
+    cp === 0x3164 ||
+    cp === 0xffa0 ||
+    (cp >= 0xe0000 && cp <= 0xe01ef)
+  ) {
+    return true;
+  }
+  return INVISIBLE_PROPERTY_RE.test(unit);
+}
 
 const CREDENTIAL_PATTERNS: readonly PatternSpec[] = [
   {
@@ -156,7 +177,7 @@ const CREDENTIAL_PATTERNS: readonly PatternSpec[] = [
     kind: "aws_secret_access_key",
     priority: PATTERN_PRIORITY.aws_secret_access_key,
     regex:
-      /(?<![A-Za-z0-9_])aws_secret_access_key[ \t]*[:=][ \t]*["']?[A-Za-z0-9/+=]{40}["']?(?![A-Za-z0-9/+=])/gi,
+      /(?<![A-Za-z0-9_])(?:aws_secret_access_key|SecretAccessKey)["']?[ \t]*[:=][ \t]*["']?[A-Za-z0-9/+=]{40}["']?(?![A-Za-z0-9/+=])/gi,
   },
   {
     kind: "bearer_token",
@@ -235,7 +256,7 @@ function buildNormalizedView(value: string): NormalizedView {
     if (cp === undefined) break;
     const rawLen = cp > 0xffff ? 2 : 1;
     const rawUnit = value.slice(i, i + rawLen);
-    if (!INVISIBLE_CHAR_RE.test(rawUnit)) {
+    if (!isInvisibleCodePoint(cp, rawUnit)) {
       const folded = rawUnit.normalize("NFKC");
       for (let j = 0; j < folded.length; j += 1) {
         chars.push(folded[j] ?? "");
@@ -254,6 +275,19 @@ function buildNormalizedView(value: string): NormalizedView {
 
 function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit: number): number {
   let cursor = startAfterHeader;
+  if (cursor < limit && value[cursor] !== "\r" && value[cursor] !== "\n") {
+    while (cursor < limit) {
+      const m = PEM_INLINE_TOKEN_RE.exec(value.slice(cursor, Math.min(limit, cursor + 4096)));
+      if (!m) break;
+      cursor += m[0].length;
+    }
+    return cursor;
+  }
+  if (cursor < limit && value[cursor] === "\r") cursor += 1;
+  if (cursor < limit && value[cursor] === "\n") cursor += 1;
+
+  let seenBody = false;
+  let usedArmorSeparator = false;
   while (cursor < limit) {
     let lineEnd = value.indexOf("\n", cursor);
     if (lineEnd === -1 || lineEnd >= limit) {
@@ -261,16 +295,23 @@ function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit:
     }
     const lineContent = value.slice(cursor, lineEnd).replace(/\r$/, "");
     if (lineContent.length === 0) {
-      if (cursor === startAfterHeader && lineEnd < limit) {
-        cursor = lineEnd + 1;
+      if (!seenBody && !usedArmorSeparator) {
+        usedArmorSeparator = true;
+        cursor = lineEnd < limit ? lineEnd + 1 : limit;
         continue;
       }
       break;
     }
-    if (!PEM_BODY_LINE_RE.test(lineContent)) {
-      break;
+    if (!seenBody && PEM_ARMOR_HEADER_RE.test(lineContent)) {
+      cursor = lineEnd < limit ? lineEnd + 1 : limit;
+      continue;
     }
-    cursor = lineEnd < limit ? lineEnd + 1 : limit;
+    if (PEM_BASE64_LINE_RE.test(lineContent)) {
+      seenBody = true;
+      cursor = lineEnd < limit ? lineEnd + 1 : limit;
+      continue;
+    }
+    break;
   }
   return cursor;
 }
@@ -564,12 +605,20 @@ export function scanIngressForSecrets(
 
   const knownSecrets = normalizeKnownSecrets(options.knownSecrets, minKnownSecretLength);
   const matches: RedactedSecretMatch[] = [];
+  let totalMatches = 0;
   let redactedText: string | undefined;
+
+  const recordMatch = (match: RedactedSecretMatch): void => {
+    totalMatches += 1;
+    if (matches.length < MAX_REPORTED_MATCHES) {
+      matches.push(match);
+    }
+  };
 
   if (input.text !== undefined) {
     const textSpans = scanStringValue(input.text, knownSecrets);
     for (const span of textSpans) {
-      matches.push(toRedactedMatch(span, "text"));
+      recordMatch(toRedactedMatch(span, "text"));
     }
     redactedText = applySinglePassRedaction(input.text, textSpans);
   }
@@ -580,7 +629,7 @@ export function scanIngressForSecrets(
     const safeName =
       nameSpans.length > 0 ? applySinglePassRedaction(attachment.name, nameSpans) : attachment.name;
     for (const span of nameSpans) {
-      matches.push(toRedactedMatch(span, "attachment_name", { index, safeName }));
+      recordMatch(toRedactedMatch(span, "attachment_name", { index, safeName }));
     }
     if (attachment.content === undefined) continue;
     const candidates =
@@ -590,15 +639,16 @@ export function scanIngressForSecrets(
     for (const decoded of candidates) {
       const contentSpans = scanStringValue(decoded, knownSecrets);
       for (const span of contentSpans) {
-        matches.push(toRedactedMatch(span, "attachment_content", { index, safeName }));
+        recordMatch(toRedactedMatch(span, "attachment_content", { index, safeName }));
       }
     }
   }
 
-  const allowed = matches.length === 0;
+  const allowed = totalMatches === 0;
   return Object.freeze({
     allowed,
     rejectionReason: allowed ? null : SECRET_INGRESS_REJECTION_REASON,
+    totalMatches,
     matches: Object.freeze(matches),
     ...(redactedText !== undefined ? { redactedText } : {}),
   });
@@ -610,7 +660,7 @@ export function assertNoPlaintextSecrets(
 ): SecretIngressScanResult {
   const result = scanIngressForSecrets(input, options);
   if (!result.allowed) {
-    throw new SecretIngressError(result.matches);
+    throw new SecretIngressError(result.matches, result.totalMatches);
   }
   return result;
 }
