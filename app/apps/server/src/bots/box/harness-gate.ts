@@ -16,6 +16,7 @@ const INTERNAL_DISABLE_ROUTE_FENCE = Symbol("harness_disable_route_fence");
 export interface PersistedEstopSnapshot {
   estopped: boolean;
   estopEpoch: number;
+  updatedAt?: number;
 }
 
 export interface PersistedEstopPort {
@@ -25,9 +26,14 @@ export interface PersistedEstopPort {
 
 export class MemoryEstopStore implements PersistedEstopPort {
   private state: PersistedEstopSnapshot;
+  private writeSeq = 0;
 
-  constructor(initial: PersistedEstopSnapshot = { estopped: false, estopEpoch: 0 }) {
-    this.state = { ...initial };
+  constructor(initial: PersistedEstopSnapshot = { estopped: false, estopEpoch: 0, updatedAt: 0 }) {
+    this.state = {
+      estopped: Boolean(initial.estopped),
+      estopEpoch: initial.estopEpoch,
+      updatedAt: initial.updatedAt ?? 0,
+    };
   }
 
   readEstopState(): PersistedEstopSnapshot {
@@ -35,7 +41,12 @@ export class MemoryEstopStore implements PersistedEstopPort {
   }
 
   writeEstopState(state: PersistedEstopSnapshot): void {
-    this.state = { estopped: Boolean(state.estopped), estopEpoch: state.estopEpoch };
+    this.writeSeq += 1;
+    this.state = {
+      estopped: Boolean(state.estopped),
+      estopEpoch: state.estopEpoch,
+      updatedAt: state.updatedAt ?? this.writeSeq,
+    };
   }
 }
 
@@ -60,27 +71,36 @@ export class SqliteEstopStore implements PersistedEstopPort {
   }
 
   readEstopState(): PersistedEstopSnapshot {
-    const estopRow = this.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-      | { value: string }
-      | undefined;
+    const estopRow = this.db
+      .prepare("SELECT value, updated_at FROM desk_flags WHERE key = 'estop'")
+      .get() as { value: string; updated_at: number } | undefined;
     const epochRow = this.db
       .prepare("SELECT value FROM desk_flags WHERE key = 'estop_epoch'")
       .get() as { value: string } | undefined;
     let estopped = false;
+    let updatedAt = 0;
     if (estopRow !== undefined) {
       if (estopRow.value === "1") estopped = true;
       else if (estopRow.value === "0") estopped = false;
       else throw new Error("Corrupt persisted estop flag");
+      if (!Number.isInteger(estopRow.updated_at) || estopRow.updated_at < 0) {
+        throw new Error("Corrupt persisted estop updated_at");
+      }
+      updatedAt = estopRow.updated_at;
     }
     const parsedEpoch = epochRow ? Number.parseInt(epochRow.value, 10) : 0;
     if (!Number.isInteger(parsedEpoch) || parsedEpoch < 0) {
       throw new Error("Corrupt persisted estop_epoch");
     }
-    return { estopped, estopEpoch: parsedEpoch };
+    return { estopped, estopEpoch: parsedEpoch, updatedAt };
   }
 
   writeEstopState(state: PersistedEstopSnapshot): void {
-    const updatedAt = this.now();
+    const prevRow = this.db
+      .prepare("SELECT updated_at FROM desk_flags WHERE key = 'estop'")
+      .get() as { updated_at: number } | undefined;
+    const prevUpdatedAt = prevRow && Number.isInteger(prevRow.updated_at) ? prevRow.updated_at : 0;
+    const updatedAt = Math.max(this.now(), prevUpdatedAt + 1);
     const upsert = this.db.prepare(
       "INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     );
@@ -114,7 +134,14 @@ export function readPersistedEstopFailClosed(port: PersistedEstopPort): Persiste
     ) {
       return { estopped: true, estopEpoch: 1 };
     }
-    return { estopped: snap.estopped, estopEpoch: snap.estopEpoch };
+    if (snap.updatedAt !== undefined && (!Number.isInteger(snap.updatedAt) || snap.updatedAt < 0)) {
+      return { estopped: true, estopEpoch: 1 };
+    }
+    return {
+      estopped: snap.estopped,
+      estopEpoch: snap.estopEpoch,
+      updatedAt: snap.updatedAt,
+    };
   } catch {
     return { estopped: true, estopEpoch: 1 };
   }
@@ -288,6 +315,7 @@ export class HarnessGate {
   private estopped: boolean;
   private estopEpoch: number;
   private localRevocationGeneration = 0;
+  private lastObservedUpdatedAt: number | undefined;
   private localEstopDirty = false;
   private minValidIssuedAt = 0;
 
@@ -303,6 +331,7 @@ export class HarnessGate {
     const boot = readPersistedEstopFailClosed(this.persistedEstop);
     this.estopped = boot.estopped;
     this.estopEpoch = boot.estopEpoch;
+    this.lastObservedUpdatedAt = boot.updatedAt;
   }
 
   private effectiveTokenEpoch(): number {
@@ -321,18 +350,33 @@ export class HarnessGate {
 
   private syncPersistedEstop(): void {
     const snap = readPersistedEstopFailClosed(this.persistedEstop);
+    let invalidated = false;
     if (snap.estopEpoch > this.estopEpoch) {
       this.estopEpoch = snap.estopEpoch;
-      for (const t of this.wsTickets.values()) t.consumed = true;
+      invalidated = true;
+    }
+    if (
+      snap.updatedAt !== undefined &&
+      this.lastObservedUpdatedAt !== undefined &&
+      snap.updatedAt !== this.lastObservedUpdatedAt
+    ) {
+      this.localRevocationGeneration += 1;
+      invalidated = true;
+    }
+    if (snap.updatedAt !== undefined) {
+      this.lastObservedUpdatedAt = snap.updatedAt;
     }
     if (snap.estopped) {
-      if (!this.estopped) {
+      if (!this.estopped && !invalidated) {
         this.localRevocationGeneration += 1;
       }
       this.estopped = true;
-      for (const t of this.wsTickets.values()) t.consumed = true;
+      invalidated = true;
     } else if (!this.localEstopDirty && snap.estopEpoch >= this.estopEpoch) {
       this.estopped = false;
+    }
+    if (invalidated) {
+      for (const t of this.wsTickets.values()) t.consumed = true;
     }
   }
 
@@ -589,6 +633,7 @@ export class HarnessGate {
   }
 
   estop(): void {
+    this.syncPersistedEstop();
     this.estopped = true;
     this.estopEpoch += 1;
     for (const t of this.wsTickets.values()) t.consumed = true;
@@ -602,18 +647,23 @@ export class HarnessGate {
         estopEpoch: this.estopEpoch,
       });
       this.localEstopDirty = false;
+      const after = readPersistedEstopFailClosed(this.persistedEstop);
+      if (after.updatedAt !== undefined) this.lastObservedUpdatedAt = after.updatedAt;
     } catch {
       this.localEstopDirty = true;
     }
   }
 
   clearEstop(): void {
+    this.syncPersistedEstop();
     this.persistedEstop.writeEstopState?.({
       estopped: false,
       estopEpoch: this.estopEpoch,
     });
     this.localEstopDirty = false;
     this.estopped = false;
+    const after = readPersistedEstopFailClosed(this.persistedEstop);
+    if (after.updatedAt !== undefined) this.lastObservedUpdatedAt = after.updatedAt;
   }
 
   private pruneWsTickets(): void {

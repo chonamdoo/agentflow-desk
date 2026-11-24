@@ -267,6 +267,8 @@ export class CredentialBroker {
   private readonly disableUpstreamPin: boolean;
   private estopped: boolean;
   private estopEpoch: number;
+  private localRevocationGeneration = 0;
+  private lastObservedUpdatedAt: number | undefined;
   private localEstopDirty = false;
 
   constructor(opts: CredentialBrokerOptions) {
@@ -281,6 +283,11 @@ export class CredentialBroker {
     const boot = readPersistedEstopFailClosed(this.persistedEstop);
     this.estopped = boot.estopped;
     this.estopEpoch = boot.estopEpoch;
+    this.lastObservedUpdatedAt = boot.updatedAt;
+  }
+
+  private effectiveTokenEpoch(): number {
+    return this.estopEpoch + this.localRevocationGeneration;
   }
 
   get isEstopped(): boolean {
@@ -308,15 +315,33 @@ export class CredentialBroker {
 
   private syncPersistedEstop(): void {
     const snap = readPersistedEstopFailClosed(this.persistedEstop);
+    let invalidated = false;
     if (snap.estopEpoch > this.estopEpoch) {
       this.estopEpoch = snap.estopEpoch;
-      this.revokeAllGrantsInMemory();
+      invalidated = true;
+    }
+    if (
+      snap.updatedAt !== undefined &&
+      this.lastObservedUpdatedAt !== undefined &&
+      snap.updatedAt !== this.lastObservedUpdatedAt
+    ) {
+      this.localRevocationGeneration += 1;
+      invalidated = true;
+    }
+    if (snap.updatedAt !== undefined) {
+      this.lastObservedUpdatedAt = snap.updatedAt;
     }
     if (snap.estopped) {
+      if (!this.estopped && !invalidated) {
+        this.localRevocationGeneration += 1;
+      }
       this.estopped = true;
-      this.revokeAllGrantsInMemory();
+      invalidated = true;
     } else if (!this.localEstopDirty && snap.estopEpoch >= this.estopEpoch) {
       this.estopped = false;
+    }
+    if (invalidated) {
+      this.revokeAllGrantsInMemory();
     }
   }
 
@@ -364,7 +389,7 @@ export class CredentialBroker {
       authScheme,
       secretBuf: Buffer.from(input.secretValue, "utf8"),
       peerSocketBuf: Buffer.from(input.peerSocketId, "utf8"),
-      epoch: this.estopEpoch,
+      epoch: this.effectiveTokenEpoch(),
       expiresAt,
       revokedAt: null,
     });
@@ -427,6 +452,7 @@ export class CredentialBroker {
   }
 
   estop(): number {
+    this.syncPersistedEstop();
     this.estopped = true;
     this.estopEpoch += 1;
     const revoked = this.revokeAllGrantsInMemory();
@@ -440,6 +466,8 @@ export class CredentialBroker {
         estopEpoch: this.estopEpoch,
       });
       this.localEstopDirty = false;
+      const after = readPersistedEstopFailClosed(this.persistedEstop);
+      if (after.updatedAt !== undefined) this.lastObservedUpdatedAt = after.updatedAt;
     } catch {
       this.localEstopDirty = true;
     }
@@ -447,21 +475,25 @@ export class CredentialBroker {
   }
 
   clearEstop(): void {
+    this.syncPersistedEstop();
     this.persistedEstop.writeEstopState?.({
       estopped: false,
       estopEpoch: this.estopEpoch,
     });
     this.localEstopDirty = false;
     this.estopped = false;
+    const after = readPersistedEstopFailClosed(this.persistedEstop);
+    if (after.updatedAt !== undefined) this.lastObservedUpdatedAt = after.updatedAt;
   }
 
   activeGrantCount(): number {
     this.syncPersistedEstop();
     this.pruneInactiveGrants();
     const now = this.now();
+    const epoch = this.effectiveTokenEpoch();
     let count = 0;
     for (const g of this.grants.values()) {
-      if (g.revokedAt === null && g.epoch === this.estopEpoch && now < g.expiresAt) count += 1;
+      if (g.revokedAt === null && g.epoch === epoch && now < g.expiresAt) count += 1;
     }
     return count;
   }
@@ -506,7 +538,7 @@ export class CredentialBroker {
         message: "Unknown broker token",
       };
     }
-    if (grant.revokedAt !== null || grant.epoch !== this.estopEpoch) {
+    if (grant.revokedAt !== null || grant.epoch !== this.effectiveTokenEpoch()) {
       return {
         ok: false,
         status: 401,
@@ -649,7 +681,7 @@ export class CredentialBroker {
           message: "Broker estopped during upstream request",
         };
       }
-      if (grant.revokedAt !== null || grant.epoch !== this.estopEpoch) {
+      if (grant.revokedAt !== null || grant.epoch !== this.effectiveTokenEpoch()) {
         return {
           ok: false,
           status: 401,
@@ -744,7 +776,11 @@ export class CredentialBroker {
       if (out.length >= MAX_SCOPED_SCRUB_SECRETS) break;
       if (grant === currentGrant) continue;
       if (grant.botId !== currentGrant.botId || grant.runId !== currentGrant.runId) continue;
-      if (grant.revokedAt === null && grant.epoch === this.estopEpoch && now < grant.expiresAt) {
+      if (
+        grant.revokedAt === null &&
+        grant.epoch === this.effectiveTokenEpoch() &&
+        now < grant.expiresAt
+      ) {
         if (grant.secretBuf.length >= 4 && !out.some((b) => safeEqualBuf(b, grant.secretBuf))) {
           out.push(grant.secretBuf);
         }

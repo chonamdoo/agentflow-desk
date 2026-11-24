@@ -1089,6 +1089,7 @@ export class AfDelegationManager {
   }
 
   estop(): number {
+    this.syncPersistedEstop();
     this.estopped = true;
     this.estopEpoch += 1;
     this.ownerApprovals.clear();
@@ -1120,6 +1121,7 @@ export class AfDelegationManager {
   }
 
   clearEstop(): void {
+    this.syncPersistedEstop();
     this.persistedEstop?.writeEstopState?.({
       estopped: false,
       estopEpoch: this.estopEpoch,

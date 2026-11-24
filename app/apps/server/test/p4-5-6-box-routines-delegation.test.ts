@@ -653,7 +653,7 @@ describe("P4-5 Tier-2 CredentialBroker, HarnessGate and EgressGate", () => {
       ttlMs: 120_000,
     });
     gate.estop();
-    expect(estopStore.readEstopState()).toEqual({ estopped: true, estopEpoch: 1 });
+    expect(estopStore.readEstopState()).toEqual({ estopped: true, estopEpoch: 1, updatedAt: 1 });
     const postRestartWhileEstopped = new HarnessGate({ persistedEstop: estopStore });
     expect(postRestartWhileEstopped.isEstopped).toBe(true);
 
@@ -2096,27 +2096,42 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
         turnId: "turn-ext",
         routes: ["/api/internal/bot/tools/*"],
       });
+      const preExternalBrokerTok = broker.issueToken({
+        botId: "bot-ext",
+        runId: "run-ext",
+        turnId: "turn_ext",
+        provider: "openai",
+        upstreamHost: "api.openai.com",
+        secretValue: "sk-ant-unobserved-estop-fixture",
+        peerSocketId: "peer-ext",
+      });
 
       rawDb
         .prepare(
           "INSERT INTO desk_flags(key, value, updated_at) VALUES ('estop', '1', 12345) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         )
         .run();
-      expect(
-        gate.authorizeRequest({
-          token: preExternalCap.token,
-          path: "/api/internal/bot/tools/read",
-        }),
-      ).toMatchObject({ ok: false, status: 401, code: "estop_active" });
-
       rawDb
         .prepare("UPDATE desk_flags SET value = '0', updated_at = 12346 WHERE key = 'estop'")
         .run();
+
       expect(
         gate.authorizeRequest({
           token: preExternalCap.token,
           path: "/api/internal/bot/tools/read",
         }),
+      ).toMatchObject({ ok: false, status: 401, code: "token_revoked" });
+
+      expect(
+        await broker.forward(
+          {
+            token: preExternalBrokerTok.token,
+            peerSocketId: "peer-ext",
+            method: "GET",
+            path: "/v1/models",
+          },
+          async () => ({ status: 200, body: "should-not-run" }),
+        ),
       ).toMatchObject({ ok: false, status: 401, code: "token_revoked" });
 
       const freshPostClearCap = gate.issueCapability({
@@ -2131,6 +2146,25 @@ describe("P4-6 AfDelegationManager single-core boundary", () => {
           path: "/api/internal/bot/tools/read",
         }),
       ).toMatchObject({ ok: true, status: 200 });
+
+      rawDb
+        .prepare("UPDATE desk_flags SET value = '1', updated_at = 12349 WHERE key = 'estop'")
+        .run();
+      expect(
+        gate.authorizeRequest({
+          token: freshPostClearCap.token,
+          path: "/api/internal/bot/tools/read",
+        }),
+      ).toMatchObject({ ok: false, status: 401, code: "estop_active" });
+      rawDb
+        .prepare("UPDATE desk_flags SET value = '0', updated_at = 12350 WHERE key = 'estop'")
+        .run();
+      expect(
+        gate.authorizeRequest({
+          token: freshPostClearCap.token,
+          path: "/api/internal/bot/tools/read",
+        }),
+      ).toMatchObject({ ok: false, status: 401, code: "token_revoked" });
 
       gate.estop();
       expect(estopStore.readEstopState().estopped).toBe(true);
