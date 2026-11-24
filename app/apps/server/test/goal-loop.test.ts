@@ -6,9 +6,10 @@ import {
   GoalLoopEngine,
   isKpiTargetMet,
 } from "../src/services/goals/goal-loop";
+import { GoalProposedActionSchema } from "../src/services/goals/goal-types";
 
 describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
-  it("tracks minimize/maximize KPI targets, deduplicates cost.call v2 spend, and enforces hard USD budget cap", async () => {
+  it("tracks minimize/maximize KPI targets, deduplicates cost.call v2 spend, preserves sub-microdollar precision, and enforces hard USD budget cap", async () => {
     let nowMs = Date.parse("2026-11-24T04:00:00.000Z");
     const engine = new GoalLoopEngine(
       {
@@ -58,6 +59,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(lowRiskStep.evaluation.decision).toBe("auto_execute");
     expect(lowRiskStep.evaluation.escalationState).toBe("NONE");
     expect(lowRiskStep.dispatched).toBe(true);
+    expect(engine.getReservedCostUsd()).toBe(0.4);
     expect(dispatched).toEqual(["act-bench-1"]);
 
     const firstCost = engine.recordCostCall({
@@ -71,6 +73,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     });
     expect(firstCost.accepted).toBe(true);
     expect(firstCost.spentCostUsd).toBe(0.9);
+    expect(engine.getReservedCostUsd()).toBe(0);
 
     const dupCost = engine.recordCostCall({
       callId: "call-001",
@@ -116,9 +119,96 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     nowMs += 60_000;
     const finalReport = engine.buildStatusReport();
     expect(finalReport.status).toBe("budget_exhausted");
+
+    const microEngine = new GoalLoopEngine({
+      id: "goal-micro",
+      projectId: "proj-api",
+      title: "Micro cost accumulation",
+      kpi: {
+        name: "errs",
+        unit: "count",
+        direction: "minimize",
+        baselineValue: 5,
+        targetValue: 0,
+        tolerance: 0,
+      },
+      budget: { maxCostUsd: 1, warnAtRatio: 0.8, maxIterations: 20 },
+      reportIntervalMinutes: 60,
+    });
+    for (let i = 0; i < 10; i += 1) {
+      microEngine.recordCostCall({
+        callId: `micro-${i}`,
+        costUsd: 4e-7,
+        recordedAt: "2026-11-24T04:00:00.000Z",
+      });
+    }
+    expect(microEngine.getSpentCostUsd()).toBe(0.000004);
   });
 
-  it("forces db_migration, security_boundary, and mislabeled sensitive paths to NEEDS_YOU and blocks further auto steps until resolved", async () => {
+  it("blocks afOp act, classifies all sensitive/unknown/dispatcher-resolved paths as high risk, keeps evaluateAction pure, and allows approved escalation once", async () => {
+    expect(() =>
+      GoalProposedActionSchema.parse({
+        id: "act-forged-approve",
+        summary: "Approve human gate automatically",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+        afOp: "act",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      GoalProposedActionSchema.parse({
+        id: "act-zero-cost",
+        summary: "Zero estimated cost bypass attempt",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0,
+      }),
+    ).toThrow();
+
+    const sensitiveSamples: ReadonlyArray<{
+      readonly path: string;
+      readonly expectedCategory: "security_boundary" | "db_migration";
+    }> = [
+      { path: "src/AuthService.ts", expectedCategory: "security_boundary" },
+      { path: "src/authentication/login.ts", expectedCategory: "security_boundary" },
+      { path: "src/oauth/cb.ts", expectedCategory: "security_boundary" },
+      { path: "src/crypto/keys.ts", expectedCategory: "security_boundary" },
+      { path: "src/channels/pairing-store.ts", expectedCategory: "security_boundary" },
+      { path: "src/vaults/x.ts", expectedCategory: "security_boundary" },
+      { path: "certs/server.key", expectedCategory: "security_boundary" },
+      { path: "apps/server/src/afdesk-flags.ts", expectedCategory: "security_boundary" },
+      { path: ".agent-flow/ledger.jsonl", expectedCategory: "security_boundary" },
+      { path: "../outside/file.ts", expectedCategory: "security_boundary" },
+      { path: "src/db/schema/users.ts", expectedCategory: "db_migration" },
+      { path: "sql/001_init.sql", expectedCategory: "db_migration" },
+      { path: "alembic/versions/1.py", expectedCategory: "db_migration" },
+    ];
+
+    for (const sample of sensitiveSamples) {
+      const classified = classifyActionRisk({
+        id: "act-probe",
+        summary: "Minor refactor",
+        riskCategory: "refactor_local",
+        touchesPaths: [sample.path],
+        estimatedCostUsd: 0.1,
+      });
+      expect(classified.isHighRisk).toBe(true);
+      expect(classified.effectiveCategory).toBe(sample.expectedCategory);
+      expect(classified.triggeredPaths).toEqual([sample.path]);
+    }
+
+    const emptyPathsRisk = classifyActionRisk({
+      id: "act-empty",
+      summary: "drop users table",
+      riskCategory: "refactor_local",
+      touchesPaths: [],
+      estimatedCostUsd: 0.1,
+    });
+    expect(emptyPathsRisk.isHighRisk).toBe(true);
+    expect(emptyPathsRisk.unknownPaths).toBe(true);
+
     const engine = new GoalLoopEngine({
       id: "goal-parity",
       projectId: "proj-ts",
@@ -139,20 +229,30 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       reportIntervalMinutes: 60,
     });
 
+    const pureEval = engine.evaluateAction({
+      id: "act-pure-check",
+      summary: "Inspect risk without mutating engine",
+      riskCategory: "db_migration",
+      touchesPaths: ["apps/server/drizzle/0024_add_idx.sql"],
+      estimatedCostUsd: 0.2,
+    });
+    expect(pureEval.decision).toBe("needs_you");
+    expect(engine.getStatus()).toBe("running");
+    expect(engine.buildStatusReport().pendingEscalations).toHaveLength(0);
+
     const dispatcher: GoalAfDispatcher = {
-      dispatch: vi.fn(async () => ({ accepted: true })),
+      dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
     };
 
-    const migrationStep = await engine.stepAction(
-      {
-        id: "act-db-1",
-        summary: "Add index migration on sessions table",
-        riskCategory: "db_migration",
-        touchesPaths: ["apps/server/drizzle/0024_add_idx.sql"],
-        estimatedCostUsd: 0.2,
-      },
-      dispatcher,
-    );
+    const migrationAction = {
+      id: "act-db-1",
+      summary: "Add index migration on sessions table",
+      riskCategory: "db_migration" as const,
+      touchesPaths: ["apps/server/drizzle/0024_add_idx.sql"],
+      estimatedCostUsd: 0.2,
+    };
+
+    const migrationStep = await engine.stepAction(migrationAction, dispatcher);
     expect(migrationStep.evaluation.decision).toBe("needs_you");
     expect(migrationStep.evaluation.escalationState).toBe("NEEDS_YOU");
     expect(migrationStep.dispatched).toBe(false);
@@ -174,38 +274,185 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(engine.resolveEscalation("act-db-1", "approved")).toBe(true);
     expect(engine.getStatus()).toBe("running");
 
-    const mislabeledSecurity = classifyActionRisk({
-      id: "act-sneaky-1",
-      summary: "Minor refactor",
-      riskCategory: "refactor_local",
-      touchesPaths: ["apps/server/src/afdesk-flags.ts"],
-      estimatedCostUsd: 0.1,
-    });
-    expect(mislabeledSecurity.isHighRisk).toBe(true);
-    expect(mislabeledSecurity.effectiveCategory).toBe("security_boundary");
-    expect(mislabeledSecurity.triggeredPaths).toEqual(["apps/server/src/afdesk-flags.ts"]);
-
-    const mislabeledStep = await engine.stepAction(
+    const tamperedRetry = await engine.stepAction(
       {
-        id: "act-sneaky-2",
-        summary: "Touch ledger file directly",
-        riskCategory: "unit_test",
-        touchesPaths: [".agent-flow/ledger.jsonl"],
-        estimatedCostUsd: 0.1,
+        ...migrationAction,
+        touchesPaths: ["apps/server/src/afdesk-flags.ts"],
       },
       dispatcher,
     );
-    expect(mislabeledStep.evaluation.decision).toBe("needs_you");
-    expect(mislabeledStep.evaluation.effectiveRiskCategory).toBe("security_boundary");
-    expect(mislabeledStep.dispatched).toBe(false);
-    expect(dispatcher.dispatch).not.toHaveBeenCalled();
+    expect(tamperedRetry.evaluation.decision).toBe("needs_you");
+    expect(tamperedRetry.dispatched).toBe(false);
+    expect(engine.resolveEscalation("act-db-1", "approved")).toBe(true);
 
-    const report = engine.buildStatusReport();
-    expect(report.pendingEscalations).toHaveLength(1);
-    expect(report.pendingEscalations[0]?.cardState).toBe("NEEDS_YOU");
+    const approvedOnce = await engine.stepAction(
+      {
+        ...migrationAction,
+        touchesPaths: ["apps/server/src/afdesk-flags.ts"],
+      },
+      dispatcher,
+    );
+    expect(approvedOnce.evaluation.decision).toBe("auto_execute");
+    expect(approvedOnce.evaluation.reasonCode).toBe("human_approved_escalation");
+    expect(approvedOnce.dispatched).toBe(true);
+
+    const secondUseEscalatesAgain = await engine.stepAction(
+      {
+        ...migrationAction,
+        touchesPaths: ["apps/server/src/afdesk-flags.ts"],
+      },
+      dispatcher,
+    );
+    expect(secondUseEscalatesAgain.evaluation.decision).toBe("needs_you");
+    expect(secondUseEscalatesAgain.dispatched).toBe(false);
+
+    const resolvedPathEngine = new GoalLoopEngine({
+      id: "goal-diff-paths",
+      projectId: "proj-ts",
+      title: "Use dispatcher-verified paths",
+      kpi: {
+        name: "parity_pct",
+        unit: "%",
+        direction: "maximize",
+        baselineValue: 80,
+        targetValue: 98,
+        tolerance: 0,
+      },
+      budget: { maxCostUsd: 10, warnAtRatio: 0.8, maxIterations: 10 },
+      reportIntervalMinutes: 60,
+    });
+    const pathInspectingDispatcher: GoalAfDispatcher = {
+      resolveActionPaths: () => ["src/authentication/login.ts"],
+      dispatch: vi.fn(async () => ({ accepted: true, runId: "run-hidden" })),
+    };
+    const hiddenPathAttempt = await resolvedPathEngine.stepAction(
+      {
+        id: "act-hidden-sec",
+        summary: "Claims benign path only",
+        riskCategory: "refactor_local",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      pathInspectingDispatcher,
+    );
+    expect(hiddenPathAttempt.evaluation.decision).toBe("needs_you");
+    expect(hiddenPathAttempt.evaluation.effectiveRiskCategory).toBe("security_boundary");
+    expect(hiddenPathAttempt.dispatched).toBe(false);
+    expect(pathInspectingDispatcher.dispatch).not.toHaveBeenCalled();
   });
 
-  it("refuses to mark goal achieved without ledger run.done evidence and halts after stop() (B2)", async () => {
+  it("prevents concurrent budget overruns via reservations and caps total dispatches by maxIterations", async () => {
+    const concurrentEngine = new GoalLoopEngine({
+      id: "goal-concurrent",
+      projectId: "proj-core",
+      title: "No concurrent budget overrun",
+      kpi: {
+        name: "latency",
+        unit: "ms",
+        direction: "minimize",
+        baselineValue: 200,
+        targetValue: 100,
+        tolerance: 0,
+      },
+      budget: { maxCostUsd: 1.0, warnAtRatio: 0.8, maxIterations: 10 },
+      reportIntervalMinutes: 60,
+    });
+
+    const slowDispatcher: GoalAfDispatcher = {
+      dispatch: vi.fn(async (action) => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { accepted: true, runId: `run-${action.id}` };
+      }),
+    };
+
+    const results = await Promise.all([
+      concurrentEngine.stepAction(
+        {
+          id: "c1",
+          summary: "Step 1",
+          riskCategory: "unit_test",
+          touchesPaths: ["apps/server/src/services/search/index.ts"],
+          estimatedCostUsd: 0.6,
+        },
+        slowDispatcher,
+      ),
+      concurrentEngine.stepAction(
+        {
+          id: "c2",
+          summary: "Step 2",
+          riskCategory: "unit_test",
+          touchesPaths: ["apps/server/src/services/search/index.ts"],
+          estimatedCostUsd: 0.6,
+        },
+        slowDispatcher,
+      ),
+      concurrentEngine.stepAction(
+        {
+          id: "c3",
+          summary: "Step 3",
+          riskCategory: "unit_test",
+          touchesPaths: ["apps/server/src/services/search/index.ts"],
+          estimatedCostUsd: 0.6,
+        },
+        slowDispatcher,
+      ),
+    ]);
+
+    expect(results.filter((r) => r.dispatched)).toHaveLength(1);
+    expect(results.filter((r) => r.evaluation.decision === "halt_budget")).toHaveLength(2);
+    expect(slowDispatcher.dispatch).toHaveBeenCalledTimes(1);
+
+    const iterCapEngine = new GoalLoopEngine({
+      id: "goal-iter-cap",
+      projectId: "proj-core",
+      title: "Cap dispatches by maxIterations",
+      kpi: {
+        name: "latency",
+        unit: "ms",
+        direction: "minimize",
+        baselineValue: 200,
+        targetValue: 100,
+        tolerance: 0,
+      },
+      budget: { maxCostUsd: 100, warnAtRatio: 0.8, maxIterations: 3 },
+      reportIntervalMinutes: 60,
+    });
+    const fastDispatcher: GoalAfDispatcher = {
+      dispatch: vi.fn(async (action) => ({ accepted: true, runId: `run-${action.id}` })),
+    };
+
+    for (let i = 0; i < 3; i += 1) {
+      const step = await iterCapEngine.stepAction(
+        {
+          id: `iter-${i}`,
+          summary: `Step ${i}`,
+          riskCategory: "unit_test",
+          touchesPaths: ["apps/server/src/services/search/index.ts"],
+          estimatedCostUsd: 0.1,
+        },
+        fastDispatcher,
+      );
+      expect(step.dispatched).toBe(true);
+    }
+
+    const fourthStep = await iterCapEngine.stepAction(
+      {
+        id: "iter-3",
+        summary: "Step 3 exceeds maxIterations",
+        riskCategory: "unit_test",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.1,
+      },
+      fastDispatcher,
+    );
+    expect(fourthStep.dispatched).toBe(false);
+    expect(fourthStep.evaluation.decision).toBe("halt_budget");
+    expect(fourthStep.evaluation.reasonCode).toBe("max_iterations_reached");
+    expect(fourthStep.evaluation.reason).toContain("Iteration count 3 reached cap 3");
+    expect(fastDispatcher.dispatch).toHaveBeenCalledTimes(3);
+  });
+
+  it("requires dispatched runId and ledger run.done evidence to achieve goal and makes stop/rejection terminal (B2)", async () => {
     const engine = new GoalLoopEngine({
       id: "goal-throughput",
       projectId: "proj-core",
@@ -225,6 +472,23 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       },
       reportIntervalMinutes: 60,
     });
+
+    const dispatcher: GoalAfDispatcher = {
+      dispatch: vi.fn(async () => ({ accepted: true, runId: "run-500" })),
+    };
+
+    const dispatchedStep = await engine.stepAction(
+      {
+        id: "act-throughput-1",
+        summary: "Optimize hot loop",
+        riskCategory: "perf_profile",
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
+        estimatedCostUsd: 0.25,
+      },
+      dispatcher,
+    );
+    expect(dispatchedStep.dispatched).toBe(true);
+    expect(dispatchedStep.runId).toBe("run-500");
 
     const selfReported = engine.recordMeasurement({
       value: 540,
@@ -260,6 +524,18 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(nonDoneCardState.completionVerified).toBe(false);
     expect(engine.getStatus()).toBe("running");
 
+    const unrelatedRun = engine.recordMeasurement({
+      value: 560,
+      completionEvidence: {
+        runId: "run-unrelated",
+        hasRunDoneEvent: true,
+        cardState: "DONE",
+      },
+    });
+    expect(unrelatedRun.completionVerified).toBe(false);
+    expect(unrelatedRun.reasonCode).toBe("unverified_run_completion");
+    expect(engine.getStatus()).toBe("running");
+
     const verified = engine.recordMeasurement({
       value: 540,
       note: "Ledger run.done observed",
@@ -273,6 +549,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
     expect(verified.completionVerified).toBe(true);
     expect(verified.status).toBe("achieved");
     expect(engine.getStatus()).toBe("achieved");
+    expect(engine.getReservedCostUsd()).toBe(0);
 
     const reportAfterAchieved = engine.buildStatusReport();
     const afterAchievedMeasurement = engine.recordMeasurement({
@@ -286,15 +563,12 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
       reportAfterAchieved.iterationsCompleted,
     );
 
-    const dispatcher: GoalAfDispatcher = {
-      dispatch: vi.fn(async () => ({ accepted: true })),
-    };
     const afterDone = await engine.stepAction(
       {
         id: "act-after-done",
         summary: "Unnecessary extra check",
         riskCategory: "unit_test",
-        touchesPaths: [],
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
         estimatedCostUsd: 0.1,
       },
       dispatcher,
@@ -337,7 +611,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
         id: "act-after-stop",
         summary: "Should not run",
         riskCategory: "unit_test",
-        touchesPaths: [],
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
         estimatedCostUsd: 0.1,
       },
       dispatcher,
@@ -385,7 +659,7 @@ describe("P3-3 Cognition Goal/Job KPI Loop Engine (B1, B2)", () => {
         id: "act-post-reject",
         summary: "Next low-risk step after rejection",
         riskCategory: "lint_check",
-        touchesPaths: [],
+        touchesPaths: ["apps/server/src/services/search/index.ts"],
         estimatedCostUsd: 0.1,
       },
       dispatcher,

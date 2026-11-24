@@ -12,15 +12,22 @@ import {
 import {
   ChannelGatewayError,
   type ChannelPairingStore,
+  type ChannelProvider,
+  ChannelProviderSchema,
   isExpiredTimestamp,
   type PairedChannelRecord,
+  type PublicPairedChannelRecord,
   resolveBoundedTtlMs,
+  toPublicPairedRecord,
 } from "./pairing-store";
 
 export type ChannelActionOp = "approve" | "decide";
 
 export interface ChannelActionTicket {
   readonly actionId: string;
+  readonly recordId: string;
+  readonly provider: ChannelProvider;
+  readonly channelId: string;
   readonly project: string;
   readonly run: string;
   readonly actionKey: string;
@@ -33,6 +40,9 @@ export interface ChannelActionTicket {
 }
 
 export interface IssueChannelActionTicketInput {
+  readonly recordId: string;
+  readonly provider: ChannelProvider;
+  readonly channelId: string;
   readonly project: string;
   readonly run: string;
   readonly actionKey: string;
@@ -40,6 +50,13 @@ export interface IssueChannelActionTicketInput {
   readonly choiceIndex?: number;
   readonly choiceKey?: string;
   readonly ttlMs?: number;
+}
+
+export interface ActionTicketConsumerIdentity {
+  readonly recordId: string;
+  readonly provider: ChannelProvider;
+  readonly channelId: string;
+  readonly allowedProjects?: readonly string[];
 }
 
 export interface ChannelBoardCardView {
@@ -81,6 +98,9 @@ export interface ChannelGatewayOptions {
   readonly pairingStore: ChannelPairingStore;
   readonly bridge: ChannelControlBridge;
   readonly flags?: AfdeskFlagOverrides;
+  readonly expectedPort?: number;
+  readonly allowedOrigins?: readonly string[];
+  readonly requireHttpHeaders?: boolean;
   readonly now?: () => number;
 }
 
@@ -88,6 +108,10 @@ export interface InboundGatewayRequest {
   readonly token: string | undefined;
   readonly payload: RawInboundChannelPayload;
   readonly headers?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface HttpInboundGatewayRequest extends InboundGatewayRequest {
+  readonly headers: Readonly<Record<string, string | undefined>>;
 }
 
 export type ChannelGatewayResponse =
@@ -100,14 +124,14 @@ export type ChannelGatewayResponse =
       readonly handled: true;
       readonly kind: "board_status";
       readonly taggedMessage: TaggedChannelMessage;
-      readonly record: PairedChannelRecord;
+      readonly record: PublicPairedChannelRecord;
       readonly status: ChannelBoardStatus;
     }
   | {
       readonly handled: true;
       readonly kind: "request_start";
       readonly taggedMessage: TaggedChannelMessage;
-      readonly record: PairedChannelRecord;
+      readonly record: PublicPairedChannelRecord;
       readonly result: {
         readonly requestId: string;
         readonly origin: string;
@@ -118,7 +142,7 @@ export type ChannelGatewayResponse =
       readonly handled: true;
       readonly kind: "action_approve";
       readonly taggedMessage: TaggedChannelMessage;
-      readonly record: PairedChannelRecord;
+      readonly record: PublicPairedChannelRecord;
       readonly ticket: ChannelActionTicket;
       readonly result: { readonly ok: boolean; readonly code: number };
     }
@@ -126,15 +150,18 @@ export type ChannelGatewayResponse =
       readonly handled: true;
       readonly kind: "run_abort";
       readonly taggedMessage: TaggedChannelMessage;
-      readonly record: PairedChannelRecord;
+      readonly record: PublicPairedChannelRecord;
       readonly result: { readonly ok: boolean; readonly code: number };
     };
 
 const LOOPBACK_BIND_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "::1", "localhost"]);
+const ALLOWED_FETCH_SITES: ReadonlySet<string> = new Set(["none", "same-origin"]);
 const ALLOWED_CHANNEL_ACTION_OPS: ReadonlySet<string> = new Set(["approve", "decide"]);
 const DEFAULT_TICKET_TTL_MS = 10 * 60_000;
 const MAX_TICKET_TTL_MS = 60 * 60_000;
 const MAX_ACTIVE_ACTION_TICKETS = 256;
+const MESSAGE_DEDUP_TTL_MS = 15 * 60_000;
+const MAX_SEEN_MESSAGE_IDS = 2_048;
 
 const COMPLETED_BOARD_CARD_STATES: ReadonlySet<string> = new Set([
   "DONE",
@@ -142,6 +169,71 @@ const COMPLETED_BOARD_CARD_STATES: ReadonlySet<string> = new Set([
   "PR_OPEN",
   "MERGED",
 ]);
+
+function normalizeOrigin(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.origin === "null") return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseHostHeader(
+  rawHost: string,
+): { readonly host: string; readonly port: number | null } | null {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (trimmed.length === 0 || /[\s/\\@]/.test(trimmed)) return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx === -1) return null;
+    const ipv6Host = trimmed.slice(1, closeIdx);
+    const tail = trimmed.slice(closeIdx + 1);
+    if (tail.length === 0) return { host: ipv6Host, port: null };
+    if (!tail.startsWith(":")) return null;
+    const portStr = tail.slice(1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+    return { host: ipv6Host, port };
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === -1) return { host: trimmed, port: null };
+  if (trimmed.indexOf(":", colonIdx + 1) !== -1) return null;
+  const host = trimmed.slice(0, colonIdx);
+  const portStr = trimmed.slice(colonIdx + 1);
+  if (!host || !/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  return { host, port };
+}
+
+function assertProjectAccess(
+  record: PairedChannelRecord,
+  projectId: string | undefined,
+  requireExplicitProject: boolean,
+): void {
+  if (!record.allowedProjects) return;
+  if (!projectId) {
+    if (requireExplicitProject) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_project_denied",
+        "Project-scoped channel token must specify an allowed projectId",
+      );
+    }
+    return;
+  }
+  if (!record.allowedProjects.includes(projectId)) {
+    throw new ChannelGatewayError(
+      403,
+      "channel_project_denied",
+      `Channel token is not permitted to access project ${projectId}`,
+    );
+  }
+}
 
 export function isRunCompletedFromBoard(card: ChannelBoardCardView): boolean {
   return card.runDone === true && COMPLETED_BOARD_CARD_STATES.has(card.cardState);
@@ -163,11 +255,18 @@ export class ChannelActionTicketStore {
         `Action op ${input.op} cannot be delegated to channel gateway`,
       );
     }
-    if (!input.project.trim() || !input.run.trim() || !input.actionKey.trim()) {
+    const provider = ChannelProviderSchema.parse(input.provider);
+    if (
+      !input.recordId.trim() ||
+      !input.channelId.trim() ||
+      !input.project.trim() ||
+      !input.run.trim() ||
+      !input.actionKey.trim()
+    ) {
       throw new ChannelGatewayError(
         400,
         "invalid_action_ticket",
-        "Action ticket requires project, run, and actionKey",
+        "Action ticket requires recordId, channelId, project, run, and actionKey",
       );
     }
     if (
@@ -193,9 +292,12 @@ export class ChannelActionTicketStore {
     }
     const ticket: ChannelActionTicket = Object.freeze({
       actionId: `act_${randomBytes(18).toString("base64url")}`,
-      project: input.project,
-      run: input.run,
-      actionKey: input.actionKey,
+      recordId: input.recordId.trim(),
+      provider,
+      channelId: input.channelId.trim(),
+      project: input.project.trim(),
+      run: input.run.trim(),
+      actionKey: input.actionKey.trim(),
       op: input.op as ChannelActionOp,
       ...(input.choiceIndex !== undefined ? { choiceIndex: input.choiceIndex } : {}),
       ...(input.choiceKey !== undefined ? { choiceKey: input.choiceKey } : {}),
@@ -207,7 +309,7 @@ export class ChannelActionTicketStore {
     return ticket;
   }
 
-  consume(actionId: string): ChannelActionTicket {
+  consume(actionId: string, consumer: ActionTicketConsumerIdentity): ChannelActionTicket {
     const nowMs = this.now();
     const existing = this.tickets.get(actionId);
     if (!existing) {
@@ -227,6 +329,24 @@ export class ChannelActionTicketStore {
     if (isExpiredTimestamp(existing.expiresAt, nowMs)) {
       this.tickets.delete(actionId);
       throw new ChannelGatewayError(409, "action_ticket_expired", "Opaque action_id has expired");
+    }
+    if (
+      existing.recordId !== consumer.recordId ||
+      existing.provider !== consumer.provider ||
+      existing.channelId !== consumer.channelId
+    ) {
+      throw new ChannelGatewayError(
+        403,
+        "action_ticket_sender_mismatch",
+        "Opaque action_id is bound to a different paired channel sender",
+      );
+    }
+    if (consumer.allowedProjects && !consumer.allowedProjects.includes(existing.project)) {
+      throw new ChannelGatewayError(
+        403,
+        "channel_project_denied",
+        `Channel token is not permitted to approve actions for project ${existing.project}`,
+      );
     }
     const consumed: ChannelActionTicket = Object.freeze({
       ...existing,
@@ -257,13 +377,25 @@ export class ChannelGateway {
   readonly actionTickets: ChannelActionTicketStore;
   private readonly pairingStore: ChannelPairingStore;
   private readonly bridge: ChannelControlBridge;
+  private readonly expectedPort: number | undefined;
+  private readonly allowedOrigins: ReadonlySet<string>;
+  private readonly requireHttpHeaders: boolean;
+  private readonly seenMessages = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(opts: ChannelGatewayOptions) {
     this.pairingStore = opts.pairingStore;
     this.bridge = opts.bridge;
     this.flags = resolveAfdeskFlags(opts.flags);
+    this.expectedPort = opts.expectedPort;
+    this.requireHttpHeaders = opts.requireHttpHeaders ?? false;
     this.now = opts.now ?? Date.now;
+    const normalizedOrigins = new Set<string>();
+    for (const rawOrigin of opts.allowedOrigins ?? []) {
+      const normalized = normalizeOrigin(rawOrigin);
+      if (normalized) normalizedOrigins.add(normalized);
+    }
+    this.allowedOrigins = normalizedOrigins;
     this.actionTickets = new ChannelActionTicketStore(this.now);
   }
 
@@ -282,16 +414,78 @@ export class ChannelGateway {
     }
   }
 
-  assertRequestHeadersAllowed(headers?: Readonly<Record<string, string | undefined>>): void {
-    if (!headers) return;
-    for (const [key, value] of Object.entries(headers)) {
-      if (key.toLowerCase() === "sec-fetch-site" && value?.trim().toLowerCase() === "cross-site") {
+  assertRequestHeadersAllowed(
+    headers?: Readonly<Record<string, string | undefined>>,
+    requirePresent = this.requireHttpHeaders,
+  ): void {
+    if (!headers) {
+      if (requirePresent) {
         throw new ChannelGatewayError(
           403,
-          "cross_site_forbidden",
-          "Cross-site browser requests are rejected by channel gateway",
+          "missing_http_headers",
+          "HTTP channel gateway requests must include validated Host and browser-origin headers",
         );
       }
+      return;
+    }
+
+    const lowered = new Map<string, string>();
+    for (const [key, value] of Object.entries(headers)) {
+      if (typeof value === "string") {
+        lowered.set(key.toLowerCase(), value.trim());
+      }
+    }
+
+    const secFetchSite = lowered.get("sec-fetch-site");
+    if (secFetchSite !== undefined && !ALLOWED_FETCH_SITES.has(secFetchSite.toLowerCase())) {
+      throw new ChannelGatewayError(
+        403,
+        "cross_site_forbidden",
+        `Browser Sec-Fetch-Site (${secFetchSite}) is rejected by channel gateway`,
+      );
+    }
+
+    const rawOrigin = lowered.get("origin");
+    if (rawOrigin !== undefined) {
+      const normalizedOrigin = normalizeOrigin(rawOrigin);
+      if (!normalizedOrigin || !this.allowedOrigins.has(normalizedOrigin)) {
+        throw new ChannelGatewayError(
+          403,
+          "origin_not_allowed",
+          `Origin header (${rawOrigin}) is not on the channel gateway allowlist`,
+        );
+      }
+    }
+
+    const rawHost = lowered.get("host");
+    if (!rawHost) {
+      throw new ChannelGatewayError(
+        403,
+        "invalid_host_header",
+        "Channel gateway HTTP requests require a valid Host header",
+      );
+    }
+    const parsedHost = parseHostHeader(rawHost);
+    if (!parsedHost) {
+      throw new ChannelGatewayError(
+        403,
+        "invalid_host_header",
+        `Malformed Host header: ${rawHost}`,
+      );
+    }
+    if (!this.flags.remoteAccess && !LOOPBACK_BIND_HOSTS.has(parsedHost.host)) {
+      throw new ChannelGatewayError(
+        403,
+        "invalid_host_header",
+        `Refusing non-loopback Host header (${rawHost}) while remoteAccess is false`,
+      );
+    }
+    if (this.expectedPort !== undefined && parsedHost.port !== this.expectedPort) {
+      throw new ChannelGatewayError(
+        403,
+        "invalid_host_header",
+        `Host header port (${parsedHost.port ?? "none"}) does not match expected port ${this.expectedPort}`,
+      );
     }
   }
 
@@ -302,8 +496,17 @@ export class ChannelGateway {
     return assertChannelProvenanceBoundary(message, capability);
   }
 
+  async handleHttpInbound(request: HttpInboundGatewayRequest): Promise<ChannelGatewayResponse> {
+    this.assertRequestHeadersAllowed(request.headers, true);
+    return this.processInbound(request);
+  }
+
   async handleInbound(request: InboundGatewayRequest): Promise<ChannelGatewayResponse> {
-    this.assertRequestHeadersAllowed(request.headers);
+    this.assertRequestHeadersAllowed(request.headers, this.requireHttpHeaders);
+    return this.processInbound(request);
+  }
+
+  private async processInbound(request: InboundGatewayRequest): Promise<ChannelGatewayResponse> {
     const nowMs = this.now();
     const taggedMessage = tagInboundChannelMessage(request.payload, new Date(nowMs).toISOString());
 
@@ -322,6 +525,8 @@ export class ChannelGateway {
         "Channel token does not match inbound sender identity",
       );
     }
+
+    this.recordAndAssertUniqueMessage(taggedMessage, nowMs);
 
     const parsed = parseChannelCommand(taggedMessage.rawText);
 
@@ -343,19 +548,28 @@ export class ChannelGateway {
       command: parsed,
       nowMs,
     });
+    const publicRecord = toPublicPairedRecord(decision.record);
 
     if (decision.command.kind === "board_status") {
-      const status = await this.bridge.readBoardStatus(decision.command.projectId);
+      assertProjectAccess(decision.record, decision.command.projectId, false);
+      const rawStatus = await this.bridge.readBoardStatus(decision.command.projectId);
+      const allowedProjects = decision.record.allowedProjects;
+      const status: ChannelBoardStatus = allowedProjects
+        ? {
+            cards: rawStatus.cards.filter((card) => allowedProjects.includes(card.projectId)),
+          }
+        : rawStatus;
       return {
         handled: true,
         kind: "board_status",
         taggedMessage,
-        record: decision.record,
+        record: publicRecord,
         status,
       };
     }
 
     if (decision.command.kind === "request_start") {
+      assertProjectAccess(decision.record, decision.command.projectId, true);
       const result = await this.bridge.startRequest({
         projectId: decision.command.projectId,
         task: decision.command.task,
@@ -365,13 +579,20 @@ export class ChannelGateway {
         handled: true,
         kind: "request_start",
         taggedMessage,
-        record: decision.record,
+        record: publicRecord,
         result,
       };
     }
 
     if (decision.command.kind === "action_approve") {
-      const ticket = this.actionTickets.consume(decision.command.actionId);
+      const ticket = this.actionTickets.consume(decision.command.actionId, {
+        recordId: decision.record.id,
+        provider: taggedMessage.provider,
+        channelId: taggedMessage.channelId,
+        ...(decision.record.allowedProjects
+          ? { allowedProjects: decision.record.allowedProjects }
+          : {}),
+      });
       const result = await this.bridge.approveAction({
         project: ticket.project,
         run: ticket.run,
@@ -385,12 +606,13 @@ export class ChannelGateway {
         handled: true,
         kind: "action_approve",
         taggedMessage,
-        record: decision.record,
+        record: publicRecord,
         ticket,
         result,
       };
     }
 
+    assertProjectAccess(decision.record, decision.command.projectId, true);
     const result = await this.bridge.abortRun({
       ...(decision.command.projectId ? { projectId: decision.command.projectId } : {}),
       runId: decision.command.runId,
@@ -400,8 +622,32 @@ export class ChannelGateway {
       handled: true,
       kind: "run_abort",
       taggedMessage,
-      record: decision.record,
+      record: publicRecord,
       result,
     };
+  }
+
+  private recordAndAssertUniqueMessage(message: TaggedChannelMessage, nowMs: number): void {
+    for (const [key, expiresAtMs] of this.seenMessages.entries()) {
+      if (nowMs >= expiresAtMs) {
+        this.seenMessages.delete(key);
+      }
+    }
+    const dedupKey = `${message.provider}:${message.channelId}:${message.messageId}`;
+    const existingExpiry = this.seenMessages.get(dedupKey);
+    if (existingExpiry !== undefined && nowMs < existingExpiry) {
+      throw new ChannelGatewayError(
+        409,
+        "duplicate_channel_message",
+        "Inbound channel message has already been processed",
+      );
+    }
+    if (this.seenMessages.size >= MAX_SEEN_MESSAGE_IDS) {
+      const oldestKey = this.seenMessages.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.seenMessages.delete(oldestKey);
+      }
+    }
+    this.seenMessages.set(dedupKey, nowMs + MESSAGE_DEDUP_TTL_MS);
   }
 }

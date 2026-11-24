@@ -22,7 +22,6 @@ export interface RawInboundChannelPayload {
   readonly channelId: string;
   readonly messageId: string;
   readonly text: string;
-  readonly receivedAt?: string;
 }
 
 export interface TaggedChannelMessage {
@@ -86,22 +85,37 @@ export interface CommandGateResult {
 
 const MAX_MESSAGE_BYTES = 4_096;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_ENVELOPE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
 const OPAQUE_ACTION_ID_RE = /^act_[A-Za-z0-9_-]{8,96}$/;
 const SHELL_META_RE = /[;&|`$<>]/;
+const COMMAND_FORBIDDEN_CHAR_RE = /[\r\n\u2028\u2029\p{Cc}\p{Cf}]/u;
+const LEADING_DASH_TOKEN_RE = /^[-\p{Pd}]/u;
+
+function validateEnvelopeId(value: string, fieldName: string): string {
+  const trimmed = value.trim();
+  if (!SAFE_ENVELOPE_ID_RE.test(trimmed)) {
+    throw new ChannelGatewayError(
+      400,
+      "invalid_channel_envelope",
+      `Channel envelope ${fieldName} must be 1-128 safe identifier characters`,
+    );
+  }
+  return trimmed;
+}
 
 export function tagInboundChannelMessage(
   input: RawInboundChannelPayload,
   nowIso = new Date().toISOString(),
 ): TaggedChannelMessage {
   const provider = ChannelProviderSchema.parse(input.provider);
-  const senderId = input.senderId.trim();
-  const channelId = input.channelId.trim();
-  const messageId = input.messageId.trim();
-  if (!senderId || !channelId || !messageId) {
+  const senderId = validateEnvelopeId(input.senderId, "senderId");
+  const channelId = validateEnvelopeId(input.channelId, "channelId");
+  const messageId = validateEnvelopeId(input.messageId, "messageId");
+  if (!Number.isFinite(Date.parse(nowIso))) {
     throw new ChannelGatewayError(
       400,
       "invalid_channel_envelope",
-      "Channel envelope requires non-empty senderId, channelId, and messageId",
+      "Gateway clock timestamp must be a valid ISO timestamp",
     );
   }
   if (typeof input.text !== "string" || Buffer.byteLength(input.text, "utf8") > MAX_MESSAGE_BYTES) {
@@ -129,7 +143,7 @@ export function tagInboundChannelMessage(
     canUnlockLocalFiles: false,
     canUnlockComputerUse: false,
     rawText: input.text,
-    receivedAt: input.receivedAt ?? nowIso,
+    receivedAt: nowIso,
   });
 }
 
@@ -158,20 +172,26 @@ export function parseChannelCommand(rawText: string): ParsedChannelCommand {
       reason: "Message contains invalid characters or exceeds size limit",
     };
   }
-  const trimmed = rawText.trim();
-  if (!trimmed.startsWith("/")) {
+  const trimmedRaw = rawText.trim();
+  const normalizedTrimmed = trimmedRaw.normalize("NFKC").trim();
+  if (!trimmedRaw.startsWith("/") && !normalizedTrimmed.startsWith("/")) {
     return { kind: "untrusted_text", text: rawText };
   }
-  if (/[\r\n]/.test(trimmed)) {
+  if (
+    COMMAND_FORBIDDEN_CHAR_RE.test(trimmedRaw) ||
+    COMMAND_FORBIDDEN_CHAR_RE.test(normalizedTrimmed)
+  ) {
     return {
       kind: "rejected",
       code: "invalid_command_arguments",
-      reason: "Channel commands must be a single line",
+      reason: "Channel commands must be a single line without control or format characters",
     };
   }
-  const firstSpace = trimmed.search(/\s/);
-  const verb = (firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace)).toLowerCase();
-  const rest = firstSpace === -1 ? "" : trimmed.slice(firstSpace).trim();
+  const firstSpace = normalizedTrimmed.search(/\s/);
+  const verb = (
+    firstSpace === -1 ? normalizedTrimmed : normalizedTrimmed.slice(0, firstSpace)
+  ).toLowerCase();
+  const rest = firstSpace === -1 ? "" : normalizedTrimmed.slice(firstSpace).trim();
 
   if (verb === "/board" || verb === "/status") {
     if (rest.length === 0) {
@@ -191,12 +211,7 @@ export function parseChannelCommand(rawText: string): ParsedChannelCommand {
   if (verb === "/approve") {
     const tokens = rest ? rest.split(/\s+/) : [];
     const actionId = tokens[0];
-    if (
-      tokens.length !== 1 ||
-      !actionId ||
-      !OPAQUE_ACTION_ID_RE.test(actionId) ||
-      SHELL_META_RE.test(actionId)
-    ) {
+    if (tokens.length !== 1 || !actionId || !OPAQUE_ACTION_ID_RE.test(actionId)) {
       return {
         kind: "rejected",
         code: "invalid_command_arguments",
@@ -210,7 +225,7 @@ export function parseChannelCommand(rawText: string): ParsedChannelCommand {
     const tokens = rest ? rest.split(/\s+/) : [];
     if (tokens.length === 1) {
       const runId = tokens[0];
-      if (!isSafeIdentifier(runId) || SHELL_META_RE.test(runId)) {
+      if (!isSafeIdentifier(runId)) {
         return {
           kind: "rejected",
           code: "invalid_command_arguments",
@@ -221,12 +236,7 @@ export function parseChannelCommand(rawText: string): ParsedChannelCommand {
     }
     if (tokens.length === 2) {
       const [projectId, runId] = tokens;
-      if (
-        !isSafeIdentifier(projectId) ||
-        !isSafeIdentifier(runId) ||
-        SHELL_META_RE.test(projectId) ||
-        SHELL_META_RE.test(runId)
-      ) {
+      if (!isSafeIdentifier(projectId) || !isSafeIdentifier(runId)) {
         return {
           kind: "rejected",
           code: "invalid_command_arguments",
@@ -260,7 +270,15 @@ export function parseChannelCommand(rawText: string): ParsedChannelCommand {
         reason: "Usage: /start <projectId> <task>",
       };
     }
-    if (/^\s*--/.test(task)) {
+    if (SHELL_META_RE.test(task)) {
+      return {
+        kind: "rejected",
+        code: "invalid_command_arguments",
+        reason: "Shell metacharacters are not permitted in /start tasks",
+      };
+    }
+    const taskTokens = task.split(/\s+/);
+    if (taskTokens.some((token) => LEADING_DASH_TOKEN_RE.test(token))) {
       return {
         kind: "rejected",
         code: "invalid_command_arguments",
@@ -284,7 +302,14 @@ export function evaluateCommandGate(opts: {
   readonly command: AllowedChannelCommand;
   readonly nowMs?: number;
 }): CommandGateResult {
-  if (opts.message.untrusted !== true || !opts.message.source.startsWith("channel:")) {
+  const expectedSource = `channel:${opts.message.provider}`;
+  if (
+    opts.message.untrusted !== true ||
+    opts.message.source !== expectedSource ||
+    opts.message.canAuthorizeOwnerTrustWords !== false ||
+    opts.message.canUnlockLocalFiles !== false ||
+    opts.message.canUnlockComputerUse !== false
+  ) {
     throw new ChannelGatewayError(
       403,
       "invalid_channel_provenance",

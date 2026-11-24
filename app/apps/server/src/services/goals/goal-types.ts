@@ -80,9 +80,9 @@ export const GoalProposedActionSchema = z.object({
   summary: z.string().trim().min(1).max(500),
   riskCategory: z.enum(GOAL_RISK_CATEGORIES),
   touchesPaths: z.array(z.string().trim().min(1)).default([]),
-  estimatedCostUsd: z.number().finite().min(0).default(0),
+  estimatedCostUsd: z.number().finite().positive(),
   runId: z.string().trim().min(1).max(128).optional(),
-  afOp: z.enum(["start", "act", "abort-run"]).optional(),
+  afOp: z.enum(["start", "abort-run"]).optional(),
 });
 
 export type GoalProposedAction = z.infer<typeof GoalProposedActionSchema>;
@@ -148,6 +148,7 @@ export interface GoalStatusReport {
   };
   readonly budget: {
     readonly spentCostUsd: number;
+    readonly reservedCostUsd: number;
     readonly maxCostUsd: number;
     readonly remainingCostUsd: number;
     readonly ratioUsed: number;
@@ -156,6 +157,7 @@ export interface GoalStatusReport {
     readonly costCallCount: number;
   };
   readonly iterationsCompleted: number;
+  readonly dispatchesCount: number;
   readonly maxIterations: number;
   readonly pendingEscalations: readonly GoalEscalationRecord[];
   readonly recentMeasurements: readonly GoalMeasurement[];
