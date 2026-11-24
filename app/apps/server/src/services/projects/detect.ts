@@ -211,14 +211,30 @@ async function inspectProject(
   const base = baseDetection(dir, root ?? null);
   if (!root) return { detected: base };
 
-  const [rawRemote, originHead, current] = await Promise.all([
+  const [resolvedRemote, current] = await Promise.all([
     git(exec, dir, ["remote", "get-url", "origin"], 2),
-    git(exec, dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 1),
     git(exec, dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], 1),
   ]);
+  const resolvedRedacted = resolvedRemote ? redactUrls(resolvedRemote) : null;
+  const resolvedGithub = resolvedRedacted ? parseGitHubRemote(resolvedRedacted) : null;
+  const probeOriginHead = resolvedRemote !== null;
+  const probeConfiguredRemote =
+    resolvedRemote !== null && resolvedRemote !== undefined && resolvedGithub === null;
+  const [configuredRemote, originHead] = await Promise.all([
+    probeConfiguredRemote
+      ? git(exec, dir, ["config", "--get", "remote.origin.url"], 1)
+      : Promise.resolve(null),
+    probeOriginHead
+      ? git(exec, dir, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 1)
+      : Promise.resolve(null),
+  ]);
+  const configuredRedacted = configuredRemote ? redactUrls(configuredRemote) : null;
+  const configuredGithub = configuredRedacted ? parseGitHubRemote(configuredRedacted) : null;
+  const rawRemote = configuredGithub !== null ? configuredRemote : resolvedRemote;
   const remoteUrl = rawRemote ? redactUrls(rawRemote) : null;
   const defaultBranch = originHead?.replace(/^origin\//, "") ?? current ?? null;
-  const gh = remoteUrl ? parseGitHubRemote(remoteUrl) : null;
+  const gh =
+    configuredGithub ?? resolvedGithub ?? (remoteUrl ? parseGitHubRemote(remoteUrl) : null);
   const github =
     gh && remoteUrl ? { ...gh, remoteUrl, defaultBranch: defaultBranch ?? "main" } : null;
   const registeredBranch =

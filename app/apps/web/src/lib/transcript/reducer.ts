@@ -213,8 +213,15 @@ export function applyAgentEvent(
 
   const upsertItem = (threadId: string, turnId: string, item: Item) => {
     const existing = state.items[item.id];
+    const nextItem =
+      existing?.item.kind === "assistant_message" &&
+      item.kind === "assistant_message" &&
+      item.text.trim().length === 0 &&
+      existing.item.text.trim().length > 0
+        ? { ...item, text: existing.item.text }
+        : item;
     state.items[item.id] = {
-      item,
+      item: nextItem,
       threadId,
       turnId,
       ...(existing?.position !== undefined ? { position: existing.position } : {}),

@@ -1,9 +1,14 @@
 import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
-import { Copy, FileText } from "lucide-react";
-import { useMemo } from "react";
+import { AlertTriangle, Copy, FileText } from "lucide-react";
+import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
-import { attachmentGallery } from "@/lib/attachments";
+import {
+  attachmentFallbackLabel,
+  attachmentGallery,
+  degradedAttachmentPlaceholder,
+  sanitizeAttachmentName,
+} from "@/lib/attachments";
 import { copyWithFeedback } from "@/lib/copy";
 import { messageTimestamp } from "@/lib/format";
 import { foldDigest } from "@/lib/orchestration";
@@ -12,13 +17,18 @@ import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
-function FileChip({ label }: { label: string }) {
+function FileChip({ label, unavailable = false }: { label: string; unavailable?: boolean }) {
   return (
     <span
       title={label}
+      data-attachment-fallback={unavailable ? "true" : undefined}
       className="inline-flex h-7 max-w-64 items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 font-mono text-2xs text-muted-foreground"
     >
-      <FileText className="size-3.5 shrink-0" />
+      {unavailable ? (
+        <AlertTriangle className="size-3.5 shrink-0 text-status-failed" />
+      ) : (
+        <FileText className="size-3.5 shrink-0" />
+      )}
       <span className="truncate">{label}</span>
     </span>
   );
@@ -37,19 +47,36 @@ function AttachmentView({
   image: number;
   src: string | undefined;
 }) {
-  if (attachment.type === "file") return <FileChip label={attachment.name ?? attachment.path} />;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  if (!attachment || (attachment.type !== "file" && attachment.type !== "image")) {
+    return <FileChip label={degradedAttachmentPlaceholder()} unavailable />;
+  }
+  if (attachment.type === "file") {
+    return <FileChip label={attachmentFallbackLabel(attachment)} />;
+  }
+  const fallbackLabel = attachmentFallbackLabel(attachment);
   // Images are served from artifacts; the browser never loads a filesystem path. A path the
   // server could not map to an artifact arrives as a bare file name.
   if (image < 0 || !src) {
-    const label = attachment.source.type === "path" ? attachment.source.path : "image";
-    return <FileChip label={attachment.name ?? label} />;
+    const corruptInline = attachment.source?.type !== "path";
+    return (
+      <FileChip
+        label={corruptInline ? degradedAttachmentPlaceholder(fallbackLabel) : fallbackLabel}
+        unavailable={corruptInline}
+      />
+    );
+  }
+  if (failedSrc === src) {
+    return <FileChip label={degradedAttachmentPlaceholder(fallbackLabel)} unavailable />;
   }
   return (
     <ImageThumbnail index={image} className="block overflow-hidden rounded-lg border border-border">
       <img
         src={src}
-        alt={attachment.name ?? "Attached image"}
+        alt={sanitizeAttachmentName(attachment.name, "Attached image")}
         className="h-28 w-auto max-w-64 object-cover"
+        onError={() => setFailedSrc(src)}
       />
     </ImageThumbnail>
   );

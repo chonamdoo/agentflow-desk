@@ -1,0 +1,197 @@
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { diffWorkingTree, mergeBase } from "../src/git/diff";
+import { diff as gitDiff } from "../src/git/ops";
+import { ProcessSupervisor } from "../src/process/supervisor";
+import {
+  pendingPrunesFile,
+  readPendingPrunes,
+  retryPendingPrunes,
+} from "../src/workspace/pending-prunes";
+import { pruneWorktrees, removeWorkspace } from "../src/workspace/removal";
+import { emptyTrash } from "../src/workspace/trash";
+import { prepareWorkspace } from "../src/workspace/worktree";
+import { makeRepo, removeDir, sh, tempDir, write } from "./helpers";
+
+const dirs: string[] = [];
+const homes: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(homes.splice(0).map((home) => emptyTrash(home)));
+  for (const dir of dirs.splice(0).reverse()) removeDir(dir);
+});
+
+function setupRepoAndHome(files?: Record<string, string>) {
+  const repo = makeRepo(files ?? { "README.md": "# demo\n", ".gitignore": "*.log\n" });
+  const home = tempDir("codeden-durability-home-");
+  dirs.push(repo, home);
+  homes.push(home);
+  const ctx = { home, supervisor: new ProcessSupervisor(), emit: () => undefined };
+  return { repo, home, ctx };
+}
+
+describe("worktree metadata prune durability (#41386)", () => {
+  it("persists failed worktree prunes and drains them cleanly once the transient error clears", async () => {
+    const { repo, home, ctx } = setupRepoAndHome();
+    const wt = await prepareWorkspace(
+      {
+        name: "workspace.prepare",
+        sessionId: "sess-prune-retry",
+        repoPath: repo,
+        strategy: "worktree",
+        projectSlug: "demo",
+        setupCommands: [],
+      },
+      ctx,
+    );
+    rmSync(wt.cwd, { recursive: true, force: true });
+
+    const firstOk = await pruneWorktrees(repo, {
+      home,
+      targetPath: wt.cwd,
+      runPrune: async () => {
+        throw new Error("EBUSY: .git/worktrees lock held");
+      },
+    });
+    expect(firstOk).toBe(false);
+    expect(await readPendingPrunes(home)).toEqual([resolve(repo)]);
+    if (process.platform !== "win32") {
+      expect(statSync(pendingPrunesFile(home)).mode & 0o777).toBe(0o600);
+    }
+
+    const stillLocked = await retryPendingPrunes(home, {
+      runPrune: async () => {
+        throw new Error("EBUSY: still locked");
+      },
+    });
+    expect(stillLocked).toEqual({ pruned: [], remaining: [resolve(repo)] });
+    expect(await readPendingPrunes(home)).toEqual([resolve(repo)]);
+
+    const retried = await retryPendingPrunes(home);
+    expect(retried).toEqual({ pruned: [resolve(repo)], remaining: [] });
+    expect(existsSync(pendingPrunesFile(home))).toBe(false);
+    expect(sh(repo, "worktree", "list", "--porcelain")).not.toContain("sess");
+  });
+
+  it("drains another repository's pending prune during subsequent removeWorkspace calls", async () => {
+    const first = setupRepoAndHome();
+    const second = setupRepoAndHome();
+    const wt1 = await prepareWorkspace(
+      {
+        name: "workspace.prepare",
+        sessionId: "sess-a",
+        repoPath: first.repo,
+        strategy: "worktree",
+        projectSlug: "demo-a",
+        setupCommands: [],
+      },
+      first.ctx,
+    );
+    const wt2 = await prepareWorkspace(
+      {
+        name: "workspace.prepare",
+        sessionId: "sess-b",
+        repoPath: second.repo,
+        strategy: "worktree",
+        projectSlug: "demo-b",
+        setupCommands: [],
+      },
+      { ...second.ctx, home: first.home },
+    );
+
+    rmSync(wt1.cwd, { recursive: true, force: true });
+    await pruneWorktrees(first.repo, {
+      home: first.home,
+      targetPath: wt1.cwd,
+      runPrune: async () => {
+        throw new Error("transient lock");
+      },
+    });
+    expect(await readPendingPrunes(first.home)).toEqual([resolve(first.repo)]);
+
+    await removeWorkspace(
+      { name: "workspace.remove", repoPath: second.repo, path: wt2.cwd },
+      first.home,
+    );
+    expect(await readPendingPrunes(first.home)).toEqual([]);
+    expect(sh(first.repo, "worktree", "list", "--porcelain")).not.toContain("sess");
+  });
+});
+
+describe("working-tree diff performance and mergeBase reuse (#40268, #40216)", () => {
+  it("diffs tracked and untracked files using an empty temp index without writing git objects or leaking temp dirs", async () => {
+    const { repo } = setupRepoAndHome({
+      "tracked.txt": "line1\n",
+      "staged-rm.txt": "keep on disk\n",
+      ".gitignore": "*.log\n",
+    });
+    const tmpBefore = new Set(
+      readdirSync(tmpdir()).filter((entry) => entry.startsWith("codeden-untracked-")),
+    );
+
+    write(repo, "tracked.txt", "line1\nline2\n");
+    write(repo, "brand-new.txt", "hello untracked\n");
+    write(repo, "empty-new.txt", "");
+    write(repo, "trailing space .txt", "with space\n");
+    write(repo, "ignored.log", "ignore me\n");
+
+    const result = await gitDiff({ name: "git.diff", cwd: repo, fromRef: "HEAD" });
+    expect(result.files?.map((file) => `${file.status}:${file.path}`).sort()).toEqual([
+      "added:brand-new.txt",
+      "added:empty-new.txt",
+      "added:trailing space .txt",
+      "modified:tracked.txt",
+    ]);
+    expect(result.diff).toContain("+hello untracked");
+    expect(result.diff).toContain("+line2");
+    expect(result.diff).not.toContain("ignored.log");
+
+    const objectsAfterFirst = sh(repo, "count-objects", "-v");
+    write(repo, "second-untracked.txt", "no blob or tree written\n");
+    const secondResult = await gitDiff({ name: "git.diff", cwd: repo, fromRef: "HEAD" });
+    expect(secondResult.files?.map((file) => file.path)).toContain("second-untracked.txt");
+    expect(sh(repo, "count-objects", "-v")).toBe(objectsAfterFirst);
+    const tmpAfter = readdirSync(tmpdir()).filter(
+      (entry) => entry.startsWith("codeden-untracked-") && !tmpBefore.has(entry),
+    );
+    expect(tmpAfter).toEqual([]);
+  });
+
+  it("falls back cleanly when a file is git rm --cached yet still present on disk", async () => {
+    const { repo } = setupRepoAndHome({
+      "keep.txt": "one\n",
+      "rm-cached.txt": "still here\n",
+    });
+    sh(repo, "rm", "-q", "--cached", "rm-cached.txt");
+    write(repo, "keep.txt", "two\n");
+
+    const result = await gitDiff({ name: "git.diff", cwd: repo, fromRef: "HEAD" });
+    expect(result.files).toEqual([
+      { path: "keep.txt", status: "modified", additions: 1, deletions: 1, binary: false },
+    ]);
+  });
+
+  it("reuses merge-base cleanly for triple-dot fromRef comparisons", async () => {
+    const { repo } = setupRepoAndHome({ "base.txt": "v1\n" });
+    const baseSha = sh(repo, "rev-parse", "HEAD");
+    sh(repo, "checkout", "-q", "-b", "feature");
+    write(repo, "feature.txt", "feat\n");
+    sh(repo, "add", "feature.txt");
+    sh(repo, "commit", "-q", "-m", "feat");
+    sh(repo, "checkout", "-q", "main");
+    write(repo, "main-only.txt", "main\n");
+    sh(repo, "add", "main-only.txt");
+    sh(repo, "commit", "-q", "-m", "main move");
+    sh(repo, "checkout", "-q", "feature");
+    write(repo, "untracked.txt", "draft\n");
+
+    expect(await mergeBase(repo, "main", "HEAD")).toBe(baseSha);
+    const result = await diffWorkingTree(repo, "main...HEAD");
+    expect(result.files.map((file) => `${file.status}:${file.path}`).sort()).toEqual([
+      "added:feature.txt",
+      "added:untracked.txt",
+    ]);
+  });
+});

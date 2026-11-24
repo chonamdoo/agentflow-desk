@@ -1,7 +1,7 @@
 import type { RunnerCommandOf, RunnerCommandResult } from "@codeden/contracts";
 import { CommandError } from "../errors";
 import { snapshotTree } from "./checkpoints";
-import { diffTrees } from "./diff";
+import { diffTrees, diffWorkingTree } from "./diff";
 import { git, gitOk, gitText, splitNul } from "./exec";
 
 /** Parse `git status --porcelain=v2 --branch -z`. */
@@ -135,6 +135,8 @@ export async function push(
 export async function diff(
   cmd: RunnerCommandOf<"git.diff">,
 ): Promise<RunnerCommandResult<"git.diff">> {
-  const to = cmd.toRef ?? (await snapshotTree(cmd.cwd));
-  return diffTrees(cmd.cwd, cmd.fromRef, to);
+  if (cmd.toRef) return diffTrees(cmd.cwd, cmd.fromRef, cmd.toRef);
+  return diffWorkingTree(cmd.cwd, cmd.fromRef, {
+    fallbackSnapshot: () => snapshotTree(cmd.cwd),
+  });
 }

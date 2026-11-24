@@ -70,7 +70,7 @@ async function resolveBase(
   cmd: RunnerCommandOf<"workspace.prepare">,
 ): Promise<string> {
   let fetched = false;
-  const hasOrigin = await gitOk(repo, ["remote", "get-url", "origin"]);
+  const hasOrigin = await gitOk(repo, ["config", "--get", "remote.origin.url"]);
   if (cmd.fetch && hasOrigin) {
     fetched = await git(repo, ["fetch", "--prune", "origin"], {
       timeoutMs: 120_000,
@@ -128,7 +128,7 @@ async function clearTarget(
   } else if (info.state !== "missing" && !isEmptyDir(path)) {
     throw new CommandError("path_exists", `${path} exists and is not a worktree`);
   }
-  if (info.registered) await pruneWorktrees(repo);
+  if (info.registered) await pruneWorktrees(repo, { home: ctx.home, targetPath: path });
   return null;
 }
 
