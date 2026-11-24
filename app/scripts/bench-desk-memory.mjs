@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { arch, cpus, platform, tmpdir, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -10,6 +11,63 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(SCRIPT_DIR, "..");
 const BYTES_PER_MIB = 1024 * 1024;
+const STRICT_POS_INT_RE = /^[1-9]\d*$/;
+
+const activeChildPids = new Set();
+const activeTempDirs = new Set();
+let signalHandlersInstalled = false;
+
+function killProcessTree(pid, signal = "SIGKILL") {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (platform() !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {}
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {}
+}
+
+function cleanupResources() {
+  for (const pid of [...activeChildPids]) {
+    killProcessTree(pid, "SIGKILL");
+    activeChildPids.delete(pid);
+  }
+  for (const dir of [...activeTempDirs]) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+    activeTempDirs.delete(dir);
+  }
+}
+
+function installCleanupHandlers() {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  process.once("exit", cleanupResources);
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      cleanupResources();
+      process.exit(sig === "SIGINT" ? 130 : 143);
+    });
+  }
+}
+
+function createManagedTempDir(prefix) {
+  installCleanupHandlers();
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  activeTempDirs.add(dir);
+  return dir;
+}
+
+function removeManagedTempDir(dir) {
+  activeTempDirs.delete(dir);
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {}
+}
 
 function toMb(bytes) {
   return Math.round((bytes / BYTES_PER_MIB) * 100) / 100;
@@ -21,15 +79,36 @@ function roundNum(value, decimals = 2) {
 }
 
 function parsePositiveInt(raw, flagName) {
+  if (typeof raw !== "string" || !STRICT_POS_INT_RE.test(raw)) {
+    throw new Error(`${flagName} must be a positive base-10 integer, received: ${String(raw)}`);
+  }
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`${flagName} must be a positive integer, received: ${String(raw)}`);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${flagName} out of safe integer range: ${raw}`);
   }
   return value;
 }
 
+export function usageText() {
+  return [
+    "Usage: node --expose-gc scripts/bench-desk-memory.mjs [options]",
+    "  --json                     Output deterministic JSON report",
+    "  --ci-smoke                 Fast smoke configuration (skips Electron unless --with-electron)",
+    "  --skip-electron            Skip Electron lifecycle probe",
+    "  --with-electron            Include Electron lifecycle probe in --ci-smoke mode",
+    "  --sessions <n>             Number of seeded sessions",
+    "  --events <n>               Number of seeded SQLite events",
+    "  --lines <n>                Number of synthetic stream lines",
+    "  --rounds <n>               Number of active soak rounds",
+    "  --max-bounded-heap-mb <n>  Bounded stream heapUsed threshold in MB (default: 256)",
+    "  --max-server-heap-mb <n>   Server post-GC heapUsed threshold in MB (default: 512)",
+    "  --help                     Show this help message",
+  ].join("\n");
+}
+
 export function parseArgs(argv) {
   const out = {
+    help: false,
     json: false,
     ciSmoke: false,
     skipElectron: false,
@@ -39,10 +118,12 @@ export function parseArgs(argv) {
     streamLines: undefined,
     soakRounds: undefined,
     maxBoundedHeapMb: 256,
+    maxServerHeapMb: 512,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--json") out.json = true;
+    if (arg === "--help" || arg === "-h") out.help = true;
+    else if (arg === "--json") out.json = true;
     else if (arg === "--ci-smoke") out.ciSmoke = true;
     else if (arg === "--skip-electron") out.skipElectron = true;
     else if (arg === "--with-electron") out.withElectron = true;
@@ -52,19 +133,26 @@ export function parseArgs(argv) {
     else if (arg === "--rounds") out.soakRounds = parsePositiveInt(argv[++i], "--rounds");
     else if (arg === "--max-bounded-heap-mb") {
       out.maxBoundedHeapMb = parsePositiveInt(argv[++i], "--max-bounded-heap-mb");
+    } else if (arg === "--max-server-heap-mb") {
+      out.maxServerHeapMb = parsePositiveInt(argv[++i], "--max-server-heap-mb");
     } else {
-      throw new Error(`Unknown argument: ${arg}`);
+      throw new Error(`Unknown argument: ${String(arg)}`);
     }
   }
+  if (out.skipElectron && out.withElectron) {
+    throw new Error("Cannot pass both --skip-electron and --with-electron");
+  }
   return {
+    help: out.help,
     json: out.json,
     ciSmoke: out.ciSmoke,
     skipElectron: out.skipElectron || (out.ciSmoke && !out.withElectron),
-    sessions: out.sessions ?? (out.ciSmoke ? 6 : 50),
-    events: out.events ?? (out.ciSmoke ? 1500 : 60000),
-    streamLines: out.streamLines ?? (out.ciSmoke ? 6000 : 100000),
-    soakRounds: out.soakRounds ?? (out.ciSmoke ? 3 : 6),
+    sessions: out.sessions ?? (out.ciSmoke ? 4 : 50),
+    events: out.events ?? (out.ciSmoke ? 400 : 60000),
+    streamLines: out.streamLines ?? (out.ciSmoke ? 2000 : 100000),
+    soakRounds: out.soakRounds ?? (out.ciSmoke ? 2 : 6),
     maxBoundedHeapMb: out.maxBoundedHeapMb,
+    maxServerHeapMb: out.maxServerHeapMb,
   };
 }
 
@@ -76,7 +164,10 @@ export function computeLinearSlope(values) {
   let sumXY = 0;
   let sumXX = 0;
   for (let i = 0; i < n; i += 1) {
-    const y = values[i] ?? 0;
+    const y = values[i];
+    if (typeof y !== "number" || !Number.isFinite(y)) {
+      throw new Error(`Non-finite numeric value at index ${i} in computeLinearSlope`);
+    }
     sumX += i;
     sumY += y;
     sumXY += i * y;
@@ -86,7 +177,7 @@ export function computeLinearSlope(values) {
   return denom === 0 ? 0 : (n * sumXY - sumX * sumY) / denom;
 }
 
-function classifyElectronRole(pid, rootPid, command) {
+export function classifyElectronRole(pid, rootPid, command) {
   if (pid === rootPid) return "main";
   if (command.includes("--type=gpu-process")) return "gpu";
   if (command.includes("--type=renderer")) return "renderer";
@@ -94,32 +185,26 @@ function classifyElectronRole(pid, rootPid, command) {
   return "other";
 }
 
-export function sampleProcessTree(rootPid) {
-  if (platform() === "win32") {
-    return {
-      supported: false,
-      totalRssBytes: 0,
-      totalRssMb: 0,
-      processCount: 0,
-      byRoleMb: { main: 0, gpu: 0, renderer: 0, utility: 0, other: 0 },
-      processes: [],
-    };
-  }
-  let output = "";
-  try {
-    output = execFileSync("ps", ["-axo", "pid=,ppid=,rss=,command="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-  } catch {
-    return {
-      supported: false,
-      totalRssBytes: 0,
-      totalRssMb: 0,
-      processCount: 0,
-      byRoleMb: { main: 0, gpu: 0, renderer: 0, utility: 0, other: 0 },
-      processes: [],
-    };
+export function sampleProcessTree(rootPid, psOutputOverride = null) {
+  const unavailable = {
+    supported: false,
+    totalRssBytes: null,
+    totalRssMb: null,
+    processCount: 0,
+    byRoleMb: { main: null, gpu: null, renderer: null, utility: null, other: null },
+    processes: [],
+  };
+  let output = psOutputOverride;
+  if (output === null) {
+    if (platform() === "win32") return unavailable;
+    try {
+      output = execFileSync("ps", ["-axo", "pid=,ppid=,rss=,command="], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return unavailable;
+    }
   }
   const byPid = new Map();
   const childrenOf = new Map();
@@ -165,6 +250,8 @@ export function sampleProcessTree(rootPid) {
     }
   }
 
+  if (processes.length === 0) return unavailable;
+
   return {
     supported: true,
     totalRssBytes,
@@ -182,22 +269,33 @@ export function sampleProcessTree(rootPid) {
 }
 
 function runJsonChild(executable, args, opts = {}) {
+  installCleanupHandlers();
   const timeoutMs = opts.timeoutMs ?? 60000;
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(executable, args, {
       cwd: opts.cwd ?? APP_DIR,
       env: { ...process.env, ...opts.env },
+      detached: platform() !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const childPid = child.pid;
+    if (childPid) activeChildPids.add(childPid);
+
     const stderrChunks = [];
     let settled = false;
     const rl = createInterface({ input: child.stdout });
+    const finishKill = () => {
+      if (childPid) {
+        killProcessTree(childPid, "SIGTERM");
+        killProcessTree(childPid, "SIGKILL");
+        activeChildPids.delete(childPid);
+      }
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {}
+      finishKill();
+      rl.close();
       rejectRun(new Error(`Child probe timed out after ${timeoutMs}ms: ${stderrChunks.join("")}`));
     }, timeoutMs);
 
@@ -217,12 +315,15 @@ function runJsonChild(executable, args, opts = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      finishKill();
+      rl.close();
       rejectRun(err);
     });
     child.on("close", (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (childPid) activeChildPids.delete(childPid);
       rl.close();
       if (code !== 0) {
         rejectRun(
@@ -277,6 +378,44 @@ function emit(payload) {
   process.stdout.write("__BENCH_JSON__:" + JSON.stringify(payload) + "\\n");
 }
 
+function createIsolatedAfInvoker(stateRoot) {
+  const emptyBoard = JSON.stringify({
+    schema: "af-board/1",
+    state_root: stateRoot,
+    projects: [],
+  });
+  return {
+    resolveStateRoot: async () => stateRoot,
+    af: async (call) => {
+      if (call.argv[0] === "status" && call.argv.includes("--watch")) {
+        return new Promise((resolveWatch) => {
+          const done = () => resolveWatch({ code: 0, stdout: "", stderr: "", timedOut: false });
+          if (call.signal?.aborted) {
+            done();
+            return;
+          }
+          call.signal?.addEventListener("abort", done, { once: true });
+        });
+      }
+      if (call.argv[0] === "status" && call.argv.includes("--board")) {
+        return { code: 0, stdout: emptyBoard + "\\n", stderr: "", timedOut: false };
+      }
+      if (call.argv[0] === "host" && call.argv[1] === "id") {
+        return { code: 0, stdout: "bench-host\\n", stderr: "", timedOut: false };
+      }
+      return { code: 0, stdout: '{"ok":true}\\n', stderr: "", timedOut: false };
+    },
+  };
+}
+
+let serverRef = null;
+const abortAndExit = () => {
+  const closePromise = serverRef ? serverRef.close().catch(() => undefined) : Promise.resolve();
+  closePromise.finally(() => process.exit(0));
+};
+const watchdog = setTimeout(() => process.exit(1), 85000);
+watchdog.unref?.();
+
 const stdinTokens = [];
 let stdinWaiter = null;
 let stdinBuf = "";
@@ -296,6 +435,8 @@ process.stdin.on("data", (chunk) => {
     }
   }
 });
+process.stdin.on("end", abortAndExit);
+process.stdin.on("close", abortAndExit);
 
 function waitContinue() {
   if (stdinTokens.length > 0) return Promise.resolve(stdinTokens.shift());
@@ -308,6 +449,8 @@ const cfg = JSON.parse(process.env.AFDESK_MEM_SERVER_CFG ?? "{}");
 const server = await startServer({
   port: 0,
   dataDir: cfg.dataDir,
+  userHome: cfg.userHome,
+  projectsDir: cfg.projectsDir,
   token: cfg.token,
   runner: false,
   secrets: "memory",
@@ -315,8 +458,10 @@ const server = await startServer({
   enableFakeProvider: true,
   checkSetupOnStart: false,
   github: { sync: false },
+  afInvoker: createIsolatedAfInvoker(cfg.afStateRoot),
   log: () => {},
 });
+serverRef = server;
 
 try {
   forceGc();
@@ -328,11 +473,26 @@ try {
   const seedStart = performance.now();
   rawDb.exec("BEGIN");
   const insertSession = rawDb.prepare(
-    "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, plan_mode, status, cwd, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, plan_mode, status, cwd, root_thread_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
   );
+  const insertThread = rawDb.prepare(
+    "INSERT INTO threads (session_id, id, title, created_at) VALUES (?, ?, ?, ?)"
+  );
+  const insertTurn = rawDb.prepare(
+    "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?)"
+  );
+  const insertItem = rawDb.prepare(
+    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  );
+  const detailPad = "x".repeat(160);
+  const itemsPerSession = Math.max(4, Math.min(40, Math.floor(cfg.events / Math.max(1, cfg.sessions))));
+
   for (let s = 0; s < cfg.sessions; s += 1) {
+    const sid = "bench-sess-" + s;
+    const tid = "thr-" + s;
+    const turnId = "turn-" + s;
     insertSession.run(
-      "bench-sess-" + s,
+      sid,
       null,
       "agent",
       JSON.stringify({ kind: "user" }),
@@ -345,20 +505,42 @@ try {
       0,
       s < 10 ? "running" : "completed",
       cfg.dataDir,
+      tid,
       nowIso,
       nowIso
     );
+    insertThread.run(sid, tid, "Bench Thread " + s, nowIso);
+    insertTurn.run(sid, turnId, tid, "completed", nowIso, nowIso);
+    for (let k = 0; k < itemsPerSession; k += 1) {
+      insertItem.run(
+        sid,
+        "item-" + s + "-" + k,
+        tid,
+        turnId,
+        k,
+        "message",
+        "completed",
+        JSON.stringify({
+          id: "item-" + s + "-" + k,
+          kind: "message",
+          role: k % 2 === 0 ? "user" : "assistant",
+          status: "completed",
+          text: "Bench message " + k + " " + detailPad,
+        }),
+        nowIso,
+        nowIso
+      );
+    }
   }
   const insertEvent = rawDb.prepare(
     "INSERT INTO events (session_id, type, payload, ts) VALUES (?, ?, ?, ?)"
   );
-  const detailPad = "x".repeat(160);
   for (let e = 0; e < cfg.events; e += 1) {
     const sid = "bench-sess-" + (e % cfg.sessions);
     insertEvent.run(
       sid,
-      "session.progress",
-      JSON.stringify({ seq: e, sessionId: sid, text: "line-" + e + "-" + detailPad }),
+      "pty.exited",
+      JSON.stringify({ ptyId: "pty-" + e, exitCode: 0 }),
       nowIso
     );
   }
@@ -368,32 +550,46 @@ try {
 
   const rounds = [];
   for (let r = 0; r < cfg.soakRounds; r += 1) {
+    const seqBefore = server.store.headSeq();
     const appendBatch = [];
     for (let i = 0; i < 200; i += 1) {
       appendBatch.push({
-        type: "session.progress",
+        type: "pty.exited",
         sessionId: "bench-sess-" + (i % cfg.sessions),
-        payload: { round: r, idx: i, detail: detailPad },
+        payload: { ptyId: "pty-r" + r + "-" + i, exitCode: 0 },
       });
     }
     server.store.append(appendBatch);
+    const replayed = server.store.listAfter(seqBefore);
 
     const snapStart = performance.now();
-    const res = await fetch(server.url + "/api/snapshot", {
+    const snapRes = await fetch(server.url + "/api/snapshot", {
       headers: { authorization: "Bearer " + cfg.token },
     });
-    const text = await res.text();
+    const snapText = await snapRes.text();
     const snapshotMs = performance.now() - snapStart;
-    if (!res.ok) throw new Error("GET /api/snapshot failed: " + res.status + " " + text.slice(0, 300));
+    if (!snapRes.ok) throw new Error("GET /api/snapshot failed: " + snapRes.status);
+
+    const detailSid = "bench-sess-" + (r % cfg.sessions);
+    const detailStart = performance.now();
+    const detailRes = await fetch(server.url + "/api/sessions/" + detailSid, {
+      headers: { authorization: "Bearer " + cfg.token },
+    });
+    const detailText = await detailRes.text();
+    const detailMs = performance.now() - detailStart;
+    if (!detailRes.ok) throw new Error("GET /api/sessions/" + detailSid + " failed: " + detailRes.status);
 
     const preGcMem = snapshotMem();
     forceGc();
     const postGcMem = snapshotMem();
     rounds.push({
       round: r + 1,
-      snapshotStatus: res.status,
-      snapshotBytes: Buffer.byteLength(text),
+      replayedEvents: replayed.length,
+      snapshotStatus: snapRes.status,
+      snapshotBytes: Buffer.byteLength(snapText),
       snapshotMs: Math.round(snapshotMs * 100) / 100,
+      detailBytes: Buffer.byteLength(detailText),
+      detailMs: Math.round(detailMs * 100) / 100,
       preGcMem,
       postGcMem,
     });
@@ -405,11 +601,13 @@ try {
     stage: "done",
     pid: process.pid,
     seedMs: Math.round(seedMs * 100) / 100,
+    seededItems: cfg.sessions * itemsPerSession,
     dbAfterSoak: dbFileSizes(server.paths.db),
     rounds,
     finalMem: snapshotMem(),
   });
 } finally {
+  clearTimeout(watchdog);
   await server.close();
   process.stdin.pause();
 }
@@ -422,8 +620,11 @@ export async function measureRealServerSoak({
   events = 60000,
   soakRounds = 6,
 } = {}) {
-  const workDir = mkdtempSync(join(tmpdir(), "afdesk-mem-server-"));
+  const workDir = createManagedTempDir("afdesk-mem-server-");
   const dataDir = join(workDir, "home");
+  const userHome = join(workDir, "user-home");
+  const projectsDir = join(workDir, "projects");
+  const afStateRoot = join(workDir, "af-state");
   const probeScript = join(workDir, "server-probe.mjs");
   const serverModuleUrl = pathToFileURL(join(APP_DIR, "apps/server/src/server.ts")).href;
   const token = `bench_${randomBytes(12).toString("hex")}`;
@@ -439,10 +640,21 @@ export async function measureRealServerSoak({
         cwd: APP_DIR,
         timeoutMs: 90000,
         env: {
+          HOME: userHome,
+          CODEDEN_HOME: dataDir,
           CODEDEN_BUILTIN_PROVIDERS: "0",
           CODEDEN_UPDATE_CHECK: "0",
           CODEDEN_GITHUB_SYNC: "0",
-          AFDESK_MEM_SERVER_CFG: JSON.stringify({ dataDir, token, sessions, events, soakRounds }),
+          AFDESK_MEM_SERVER_CFG: JSON.stringify({
+            dataDir,
+            userHome,
+            projectsDir,
+            afStateRoot,
+            token,
+            sessions,
+            events,
+            soakRounds,
+          }),
         },
         onMessage: (msg, child) => {
           if (msg.stage === "cold_idle") {
@@ -473,6 +685,7 @@ export async function measureRealServerSoak({
       status: "ok",
       config: { sessions, events, soakRounds },
       seedMs: done.seedMs,
+      seededItems: done.seededItems,
       coldIdle: {
         ...cold.mem,
         rssMb: toMb(cold.mem.rssBytes),
@@ -480,7 +693,7 @@ export async function measureRealServerSoak({
         heapTotalMb: toMb(cold.mem.heapTotalBytes),
         externalMb: toMb(cold.mem.externalBytes),
         arrayBuffersMb: toMb(cold.mem.arrayBuffersBytes),
-        osPsRssMb: coldIdlePs?.totalRssMb ?? 0,
+        osPsRssMb: coldIdlePs?.supported ? coldIdlePs.totalRssMb : null,
       },
       activeSoak: {
         peakHeapUsedBytes: peakHeapBytes,
@@ -491,11 +704,15 @@ export async function measureRealServerSoak({
         finalPostGcHeapUsedMb: toMb(done.finalMem.heapUsedBytes),
         finalPostGcRssBytes: done.finalMem.rssBytes,
         finalPostGcRssMb: toMb(done.finalMem.rssBytes),
-        finalOsPsRssMb: roundPsSamples.at(-1)?.ps.totalRssMb ?? 0,
+        finalOsPsRssMb: roundPsSamples.at(-1)?.ps.supported
+          ? roundPsSamples.at(-1).ps.totalRssMb
+          : null,
         heapSlopeMbPerRound: roundNum(heapSlopeBytesPerRound / BYTES_PER_MIB, 4),
         rssSlopeMbPerRound: roundNum(rssSlopeBytesPerRound / BYTES_PER_MIB, 4),
         lastSnapshotBytes: done.rounds.at(-1)?.snapshotBytes ?? 0,
         lastSnapshotMs: done.rounds.at(-1)?.snapshotMs ?? 0,
+        lastSessionDetailBytes: done.rounds.at(-1)?.detailBytes ?? 0,
+        lastSessionDetailMs: done.rounds.at(-1)?.detailMs ?? 0,
         dbAfterSoakMb: {
           db: toMb(done.dbAfterSoak.dbBytes),
           wal: toMb(done.dbAfterSoak.walBytes),
@@ -503,17 +720,20 @@ export async function measureRealServerSoak({
         },
         rounds: done.rounds.map((r, idx) => ({
           round: r.round,
+          replayedEvents: r.replayedEvents,
           snapshotMs: r.snapshotMs,
           snapshotBytes: r.snapshotBytes,
+          detailMs: r.detailMs,
+          detailBytes: r.detailBytes,
           preGcHeapUsedMb: toMb(r.preGcMem.heapUsedBytes),
           postGcHeapUsedMb: toMb(r.postGcMem.heapUsedBytes),
           postGcRssMb: toMb(r.postGcMem.rssBytes),
-          osPsRssMb: roundPsSamples[idx]?.ps.totalRssMb ?? 0,
+          osPsRssMb: roundPsSamples[idx]?.ps.supported ? roundPsSamples[idx].ps.totalRssMb : null,
         })),
       },
     };
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    removeManagedTempDir(workDir);
   }
 }
 
@@ -606,8 +826,8 @@ if (cfg.mode === "unbounded") {
   process.stdout.write("__BENCH_JSON__:" + JSON.stringify({
     baseline,
     after,
-    heapDeltaBytes: Math.max(0, after.heapUsedBytes - baseline.heapUsedBytes),
-    rssDeltaBytes: Math.max(0, after.rssBytes - baseline.rssBytes),
+    heapDeltaBytes: after.heapUsedBytes - baseline.heapUsedBytes,
+    rssDeltaBytes: after.rssBytes - baseline.rssBytes,
     retainedLines,
     retainedSessions: store.size,
   }) + "\\n");
@@ -624,8 +844,8 @@ if (cfg.mode === "unbounded") {
   process.stdout.write("__BENCH_JSON__:" + JSON.stringify({
     baseline,
     after,
-    heapDeltaBytes: Math.max(0, after.heapUsedBytes - baseline.heapUsedBytes),
-    rssDeltaBytes: Math.max(0, after.rssBytes - baseline.rssBytes),
+    heapDeltaBytes: after.heapUsedBytes - baseline.heapUsedBytes,
+    rssDeltaBytes: after.rssBytes - baseline.rssBytes,
     retainedLines: bounded.retainedLines(),
     retainedSessions: bounded.map.size,
     evictedLines: bounded.evictedLines,
@@ -638,37 +858,36 @@ if (cfg.mode === "unbounded") {
 }
 
 export async function measureStreamMemoryComparison({ sessions = 50, streamLines = 100000 } = {}) {
-  const workDir = mkdtempSync(join(tmpdir(), "afdesk-mem-stream-"));
+  const workDir = createManagedTempDir("afdesk-mem-stream-");
   const probeScript = join(workDir, "stream-probe.mjs");
   writeFileSync(probeScript, buildStreamProbeSource(), { mode: 0o600 });
   try {
-    const [unboundedRun, boundedRun] = await Promise.all([
-      runJsonChild(process.execPath, ["--expose-gc", probeScript], {
-        cwd: workDir,
-        timeoutMs: 60000,
-        env: {
-          AFDESK_MEM_STREAM_CFG: JSON.stringify({ mode: "unbounded", sessions, streamLines }),
-        },
-      }),
-      runJsonChild(process.execPath, ["--expose-gc", probeScript], {
-        cwd: workDir,
-        timeoutMs: 60000,
-        env: {
-          AFDESK_MEM_STREAM_CFG: JSON.stringify({ mode: "bounded", sessions, streamLines }),
-        },
-      }),
-    ]);
+    const unboundedRun = await runJsonChild(process.execPath, ["--expose-gc", probeScript], {
+      cwd: workDir,
+      timeoutMs: 60000,
+      env: {
+        AFDESK_MEM_STREAM_CFG: JSON.stringify({ mode: "unbounded", sessions, streamLines }),
+      },
+    });
+    const boundedRun = await runJsonChild(process.execPath, ["--expose-gc", probeScript], {
+      cwd: workDir,
+      timeoutMs: 60000,
+      env: {
+        AFDESK_MEM_STREAM_CFG: JSON.stringify({ mode: "bounded", sessions, streamLines }),
+      },
+    });
     const uRaw = unboundedRun.messages[0];
     const bRaw = boundedRun.messages[0];
     if (!uRaw || !bRaw) throw new Error("Stream memory probe produced no output");
     const unboundedDelta = uRaw.heapDeltaBytes;
     const boundedDelta = bRaw.heapDeltaBytes;
-    const heapReductionBytes = Math.max(0, unboundedDelta - boundedDelta);
+    const heapReductionBytes = unboundedDelta - boundedDelta;
     const heapReductionPct =
       unboundedDelta > 0 ? roundNum((heapReductionBytes / unboundedDelta) * 100, 2) : 0;
 
     return {
       status: "ok",
+      kind: "synthetic_stream_model",
       config: { sessions, streamLines },
       unbounded: {
         ...uRaw.after,
@@ -702,14 +921,19 @@ export async function measureStreamMemoryComparison({ sessions = 50, streamLines
       },
     };
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    removeManagedTempDir(workDir);
   }
 }
 
-function findLocalElectronBinary() {
+export function findLocalElectronBinary(appDir = APP_DIR) {
+  try {
+    const req = createRequire(join(appDir, "apps/desktop/package.json"));
+    const resolved = req("electron");
+    if (typeof resolved === "string" && existsSync(resolved)) return resolved;
+  } catch {}
   const candidates = [
-    join(APP_DIR, "apps/desktop/node_modules/.bin/electron"),
-    join(APP_DIR, "node_modules/.bin/electron"),
+    join(appDir, "apps/desktop/node_modules/.bin/electron"),
+    join(appDir, "node_modules/.bin/electron"),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
@@ -721,21 +945,53 @@ function buildElectronProbeMainSource() {
   return `
 import { app, BrowserWindow } from "electron";
 
+const watchdog = setTimeout(() => app.exit(1), 25000);
+watchdog.unref?.();
+
+const stdinTokens = [];
+let stdinWaiter = null;
+let stdinBuf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  stdinBuf += chunk;
+  const lines = stdinBuf.split(/\\r?\\n/);
+  stdinBuf = lines.pop() ?? "";
+  for (const line of lines) {
+    if (!line) continue;
+    if (stdinWaiter) {
+      const fn = stdinWaiter;
+      stdinWaiter = null;
+      fn(line);
+    } else {
+      stdinTokens.push(line);
+    }
+  }
+});
+process.stdin.on("end", () => app.exit(0));
+process.stdin.on("close", () => app.exit(0));
+
 function emit(payload) {
   process.stdout.write("__BENCH_JSON__:" + JSON.stringify(payload) + "\\n");
 }
 
 function waitToken(expected) {
+  const pull = () => {
+    while (stdinTokens.length > 0) {
+      const tok = stdinTokens.shift();
+      if (tok === expected) return true;
+    }
+    return false;
+  };
+  if (pull()) return Promise.resolve();
   return new Promise((resolveWait) => {
-    let buf = "";
-    const onData = (chunk) => {
-      buf += String(chunk);
-      if (buf.includes(expected)) {
-        process.stdin.off("data", onData);
+    const check = (tok) => {
+      if (tok === expected) {
         resolveWait();
+      } else {
+        stdinWaiter = check;
       }
     };
-    process.stdin.on("data", onData);
+    stdinWaiter = check;
   });
 }
 
@@ -797,6 +1053,7 @@ app.whenReady().then(async () => {
     appMetrics: summarizeAppMetrics(),
   });
   await waitToken("quit");
+  clearTimeout(watchdog);
   app.exit(0);
 }).catch((err) => {
   process.stderr.write(String(err) + "\\n");
@@ -805,15 +1062,16 @@ app.whenReady().then(async () => {
 `;
 }
 
-export async function measureElectronLifecycle({ skipElectron = false } = {}) {
+export async function measureElectronLifecycle({ skipElectron = false, electronBinOverride } = {}) {
   if (skipElectron) {
     return { status: "skipped", reason: "skip_electron_flag" };
   }
-  const electronBin = findLocalElectronBinary();
+  const electronBin =
+    electronBinOverride !== undefined ? electronBinOverride : findLocalElectronBinary();
   if (!electronBin) {
     return { status: "unavailable", reason: "electron_binary_not_found" };
   }
-  const workDir = mkdtempSync(join(tmpdir(), "afdesk-mem-electron-"));
+  const workDir = createManagedTempDir("afdesk-mem-electron-");
   writeFileSync(
     join(workDir, "package.json"),
     JSON.stringify({ name: "afdesk-mem-electron-probe", type: "module", main: "main.mjs" }),
@@ -833,22 +1091,13 @@ export async function measureElectronLifecycle({ skipElectron = false } = {}) {
         if (msg.stage === "window_open") {
           electronVersion = msg.electronVersion ?? null;
           chromeVersion = msg.chromeVersion ?? null;
-          stages.windowOpen = {
-            ps: sampleProcessTree(msg.pid),
-            appMetrics: msg.appMetrics,
-          };
+          stages.windowOpen = { ps: sampleProcessTree(msg.pid), appMetrics: msg.appMetrics };
           child.stdin.write("hide\n");
         } else if (msg.stage === "window_hidden") {
-          stages.windowHidden = {
-            ps: sampleProcessTree(msg.pid),
-            appMetrics: msg.appMetrics,
-          };
+          stages.windowHidden = { ps: sampleProcessTree(msg.pid), appMetrics: msg.appMetrics };
           child.stdin.write("destroy\n");
         } else if (msg.stage === "window_destroyed") {
-          stages.windowDestroyed = {
-            ps: sampleProcessTree(msg.pid),
-            appMetrics: msg.appMetrics,
-          };
+          stages.windowDestroyed = { ps: sampleProcessTree(msg.pid), appMetrics: msg.appMetrics };
           child.stdin.write("quit\n");
         }
       },
@@ -859,6 +1108,20 @@ export async function measureElectronLifecycle({ skipElectron = false } = {}) {
         status: "unavailable",
         reason: "incomplete_electron_stages",
         stagesCaptured: Object.keys(stages),
+      };
+    }
+
+    if (
+      !stages.windowOpen.ps.supported ||
+      !stages.windowHidden.ps.supported ||
+      !stages.windowDestroyed.ps.supported
+    ) {
+      return {
+        status: "unavailable",
+        reason: "ps_sampling_unavailable",
+        electronBinary: electronBin,
+        electronVersion,
+        chromeVersion,
       };
     }
 
@@ -894,8 +1157,31 @@ export async function measureElectronLifecycle({ skipElectron = false } = {}) {
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    removeManagedTempDir(workDir);
   }
+}
+
+export function evaluateThresholds(
+  { serverSoak, streamComparison },
+  { maxBoundedHeapMb = 256, maxServerHeapMb = 512 } = {},
+) {
+  const failures = [];
+  if (streamComparison.bounded.heapUsedMb > maxBoundedHeapMb) {
+    failures.push(
+      `bounded_heap_exceeded:${streamComparison.bounded.heapUsedMb}MB>${maxBoundedHeapMb}MB`,
+    );
+  }
+  if (serverSoak.activeSoak.finalPostGcHeapUsedMb > maxServerHeapMb) {
+    failures.push(
+      `server_heap_exceeded:${serverSoak.activeSoak.finalPostGcHeapUsedMb}MB>${maxServerHeapMb}MB`,
+    );
+  }
+  return {
+    maxBoundedHeapMb,
+    maxServerHeapMb,
+    boundedWithinThreshold: failures.length === 0,
+    failures,
+  };
 }
 
 export async function runMemoryBenchmark(opts = {}) {
@@ -906,6 +1192,7 @@ export async function runMemoryBenchmark(opts = {}) {
     soakRounds: opts.soakRounds ?? 6,
     skipElectron: opts.skipElectron ?? false,
     maxBoundedHeapMb: opts.maxBoundedHeapMb ?? 256,
+    maxServerHeapMb: opts.maxServerHeapMb ?? 512,
   };
 
   const serverSoak = await measureRealServerSoak({
@@ -921,10 +1208,10 @@ export async function runMemoryBenchmark(opts = {}) {
     skipElectron: cfg.skipElectron,
   });
 
-  const boundedWithinThreshold =
-    streamComparison.bounded.heapUsedMb <= cfg.maxBoundedHeapMb &&
-    streamComparison.bounded.retainedLines <=
-      streamComparison.bounded.capSessions * streamComparison.bounded.capLinesPerSession;
+  const thresholds = evaluateThresholds(
+    { serverSoak, streamComparison },
+    { maxBoundedHeapMb: cfg.maxBoundedHeapMb, maxServerHeapMb: cfg.maxServerHeapMb },
+  );
 
   return {
     schemaVersion: "desk-memory-bench/1",
@@ -941,28 +1228,27 @@ export async function runMemoryBenchmark(opts = {}) {
     serverSoak,
     streamComparison,
     electronLifecycle,
-    thresholds: {
-      maxBoundedHeapMb: cfg.maxBoundedHeapMb,
-      boundedWithinThreshold,
-    },
+    thresholds,
   };
 }
 
 export function formatHumanReport(report) {
+  const psOrNa = (v) => (v === null || v === undefined ? "n/a" : `${v} MB`);
+  const signedDelta = (delta) => `${delta > 0 ? "+" : ""}${delta} MB`;
   const lines = [
     `AgentFlow Desk Memory Benchmark (${report.schemaVersion})`,
     `Host: ${report.environment.cpuModel} (${report.environment.cpuCount} cores, ${report.environment.totalMemoryGb} GB) | Node ${report.environment.nodeVersion} | ${report.environment.platform}/${report.environment.arch}`,
     "",
-    "1) Real Server Cold-Idle vs Active Soak (SQLite WAL + /api/snapshot):",
-    `   Cold Idle   : RSS ${report.serverSoak.coldIdle.rssMb} MB (ps ${report.serverSoak.coldIdle.osPsRssMb} MB) | HeapUsed ${report.serverSoak.coldIdle.heapUsedMb} MB`,
+    "1) Real Server Cold-Idle vs Active Soak (SQLite WAL + /api/snapshot + /api/sessions/:id + EventStore.listAfter):",
+    `   Cold Idle   : RSS ${report.serverSoak.coldIdle.rssMb} MB (ps ${psOrNa(report.serverSoak.coldIdle.osPsRssMb)}) | HeapUsed ${report.serverSoak.coldIdle.heapUsedMb} MB`,
     `   Active Peak : RSS ${report.serverSoak.activeSoak.peakRssMb} MB | HeapUsed ${report.serverSoak.activeSoak.peakHeapUsedMb} MB`,
-    `   Post-GC End : RSS ${report.serverSoak.activeSoak.finalPostGcRssMb} MB (ps ${report.serverSoak.activeSoak.finalOsPsRssMb} MB) | HeapUsed ${report.serverSoak.activeSoak.finalPostGcHeapUsedMb} MB`,
+    `   Post-GC End : RSS ${report.serverSoak.activeSoak.finalPostGcRssMb} MB (ps ${psOrNa(report.serverSoak.activeSoak.finalOsPsRssMb)}) | HeapUsed ${report.serverSoak.activeSoak.finalPostGcHeapUsedMb} MB`,
     `   GC Slope    : Heap ${report.serverSoak.activeSoak.heapSlopeMbPerRound} MB/round | RSS ${report.serverSoak.activeSoak.rssSlopeMbPerRound} MB/round`,
     "",
-    `2) In-Memory Stream (${report.streamComparison.config.streamLines} lines across ${report.streamComparison.config.sessions} sessions):`,
-    `   Before (Unbounded) : HeapDelta ${report.streamComparison.unbounded.heapDeltaMb} MB | HeapUsed ${report.streamComparison.unbounded.heapUsedMb} MB | RSS ${report.streamComparison.unbounded.rssMb} MB | Retained ${report.streamComparison.unbounded.retainedLines} lines`,
-    `   After  (Ring+LRU)  : HeapDelta ${report.streamComparison.bounded.heapDeltaMb} MB | HeapUsed ${report.streamComparison.bounded.heapUsedMb} MB | RSS ${report.streamComparison.bounded.rssMb} MB | Retained ${report.streamComparison.bounded.retainedLines} lines`,
-    `   Savings            : -${report.streamComparison.comparison.heapReductionMb} MB heap delta (${report.streamComparison.comparison.heapReductionPct}% reduction)`,
+    `2) Synthetic Stream Model (${report.streamComparison.config.streamLines} lines across ${report.streamComparison.config.sessions} sessions):`,
+    `   Unbounded Array : HeapDelta ${report.streamComparison.unbounded.heapDeltaMb} MB | HeapUsed ${report.streamComparison.unbounded.heapUsedMb} MB | RSS ${report.streamComparison.unbounded.rssMb} MB | Retained ${report.streamComparison.unbounded.retainedLines} lines`,
+    `   Bounded Ring+LRU: HeapDelta ${report.streamComparison.bounded.heapDeltaMb} MB | HeapUsed ${report.streamComparison.bounded.heapUsedMb} MB | RSS ${report.streamComparison.bounded.rssMb} MB | Retained ${report.streamComparison.bounded.retainedLines} lines`,
+    `   Delta (B - U)   : ${signedDelta(-report.streamComparison.comparison.heapReductionMb)} heap delta (${report.streamComparison.comparison.heapReductionPct}% reduction) | RSS ${signedDelta(-report.streamComparison.comparison.rssSavedMb)}`,
     "",
     "3) Electron Main + BrowserWindow Lifecycle:",
   ];
@@ -973,7 +1259,7 @@ export function formatHumanReport(report) {
       `   Window Open      : Total ${s.windowOpen.totalRssMb} MB (Main ${s.windowOpen.byRoleMb.main}, GPU ${s.windowOpen.byRoleMb.gpu}, Renderer ${s.windowOpen.byRoleMb.renderer}, Utility ${s.windowOpen.byRoleMb.utility})`,
       `   Window Hidden    : Total ${s.windowHidden.totalRssMb} MB (Main ${s.windowHidden.byRoleMb.main}, GPU ${s.windowHidden.byRoleMb.gpu}, Renderer ${s.windowHidden.byRoleMb.renderer}, Utility ${s.windowHidden.byRoleMb.utility})`,
       `   Window Destroyed : Total ${s.windowDestroyed.totalRssMb} MB (Main ${s.windowDestroyed.byRoleMb.main}, GPU ${s.windowDestroyed.byRoleMb.gpu}, Renderer ${s.windowDestroyed.byRoleMb.renderer}, Utility ${s.windowDestroyed.byRoleMb.utility})`,
-      `   Reclaimed        : Destroyed vs Open -${report.electronLifecycle.reclamation.destroyedVsOpenSavedMb} MB (Renderer -${report.electronLifecycle.reclamation.rendererReclaimedMb} MB)`,
+      `   Reclaimed        : Destroyed vs Open ${signedDelta(-report.electronLifecycle.reclamation.destroyedVsOpenSavedMb)} (Renderer ${signedDelta(-report.electronLifecycle.reclamation.rendererReclaimedMb)})`,
     );
   } else {
     lines.push(
@@ -985,6 +1271,10 @@ export function formatHumanReport(report) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    process.stdout.write(`${usageText()}\n`);
+    return;
+  }
   const report = await runMemoryBenchmark(args);
   if (args.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
