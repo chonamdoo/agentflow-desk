@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { badRequest } from "../errors";
+import { badRequest, ServiceError } from "../errors";
 
 export const DEFAULT_SPLIT_MAX_LOC = 1_500;
 export const DEFAULT_SPLIT_MAX_FILES = 25;
+export const MAX_NUMSTAT_BYTES = 4 * 1024 * 1024;
+export const MAX_FILE_CONTENTS_TOTAL_BYTES = 16 * 1024 * 1024;
 
 export type DiffRiskCategory =
   | "af_ledger_or_control"
@@ -91,36 +93,23 @@ export interface BuildDiffWalkthroughInput {
   readonly maxFilesThreshold?: number;
 }
 
-const ALL_RISK_CATEGORIES: readonly DiffRiskCategory[] = [
-  "af_ledger_or_control",
-  "db_migration",
-  "path_anomaly",
-  "security_boundary",
-  "supply_chain_or_ci",
-  "test_or_gate_surface",
-];
-
 const AF_LEDGER_PATH_RE =
   /(?:^|\/)\.?agent-flow(?:\/|$)|(?:^|\/)(?:ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|tools\.lock\.json|run\.lock)$/i;
-
 const SECURITY_BOUNDARY_PATH_RE =
-  /(?:auth|secret|vault|crypt|key|token|session|permission|channel|security|cert|ssrf)|(?:^|\/)afdesk-flags\.ts$|(?:^|\/)\.env(?:\.|$)/i;
-
+  /(?:^|[/_.-])(?:auth|authn|authz|oauth|secret|secrets|vault|crypto|crypt|cipher|apikey|api-key|private-key|token|tokens|permission|permissions|security|cert|certs|ssrf|credentials?)(?:$|[/_.-])|(?:^|\/)afdesk-flags\.ts$|(?:^|\/)\.env(?:\.|$)/i;
 const SUPPLY_CHAIN_PATH_RE =
-  /(?:^|\/)(?:\.git|\.github|\.husky)(?:\/|$)|(?:^|\/)(?:package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb|cargo\.toml|cargo\.lock|pyproject\.toml|uv\.lock|\.npmrc|\.yarnrc|dockerfile|makefile)$/i;
-
+  /(?:^|\/)(?:\.git|\.github|\.husky|\.claude)(?:\/|$)|(?:^|\/)(?:\.gitmodules|build\.rs|pnpm-workspace\.yaml|package\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb|cargo\.toml|cargo\.lock|pyproject\.toml|uv\.lock|\.npmrc|\.yarnrc(?:\.ya?ml)?|dockerfile|makefile|agents\.md|claude\.md)$/i;
 const DB_MIGRATION_PATH_RE =
-  /(?:^|\/)(?:migrations?|drizzle|prisma\/migrations|alembic|schema)(?:\/|$)|(?:^|\/)schema\.(?:ts|sql)$|\.sql$/i;
-
+  /(?:^|\/)(?:migrations?|drizzle|prisma\/migrations|alembic)(?:\/|$)|(?:^|\/)schema(?:[-_.][^/]*)?\.(?:ts|sql)$|\.sql$/i;
 const TEST_OR_GATE_PATH_RE =
   /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|(?:\.test|\.spec|_test)\.[A-Za-z0-9]+$|(?:^|\/)test_[^/]+\.py$|(?:^|\/)(?:biome\.json|tsconfig[^/]*\.json|vitest\.config\.[^/]+|lint-af-boundaries\.mjs|lint-diff\.sh)$/i;
-
 const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
 const ABSOLUTE_OR_HOME_PATH_RE = /^(?:\/|~|[A-Za-z]:\/)/;
 const NON_NEGATIVE_INT_RE = /^\d+$/;
-
+const RUST_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const RUST_STD_CRATES = new Set(["std", "core", "alloc", "proc_macro"]);
 const JS_TS_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
-const JS_TS_RESOLVE_CANDIDATES = [
+const JS_TS_SUFFIXES = [
   ".ts",
   ".tsx",
   ".mts",
@@ -136,44 +125,37 @@ const JS_TS_RESOLVE_CANDIDATES = [
   "/index.jsx",
   "/index.mjs",
 ];
+const JS_REGEX_PRECEDERS = new Set(["=", "(", "[", ",", ":", ";", "!", "&", "|", "?", "{", "}"]);
 
-const JS_FROM_IMPORT_RE =
-  /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]{0,2048}?)\bfrom\s*["']([^"'\r\n]+)["']/g;
-const JS_SIDE_EFFECT_IMPORT_RE = /\bimport\s*["']([^"'\r\n]+)["']/g;
-const JS_REQUIRE_RE = /\brequire\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g;
-const JS_DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g;
-
-const RUST_USE_RE = /\buse\s+(crate|super|self)::([A-Za-z0-9_:{}*,\s]+)/g;
-const RUST_MOD_RE = /\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
-
-const PY_FROM_IMPORT_RE =
-  /^[ \t]*from[ \t]+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import\b/gm;
-const PY_IMPORT_RE = /^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)$/gm;
-
-function compareCodeUnits(a: string, b: string): number {
+function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function hasControlChars(value: string): boolean {
+function hasUnsafeControlOrBidi(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 32 || code === 127) return true;
+    const c = value.charCodeAt(i);
+    if (
+      c < 32 ||
+      (c >= 127 && c <= 159) ||
+      (c >= 0x202a && c <= 0x202e) ||
+      (c >= 0x2066 && c <= 0x2069) ||
+      c === 0x200e ||
+      c === 0x200f
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
 function unquoteGitPath(raw: string): string {
-  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
-    return raw;
-  }
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) return raw;
   const inner = raw.slice(1, -1);
   const bytes: number[] = [];
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (ch !== "\\") {
-      for (const b of Buffer.from(ch ?? "", "utf8")) {
-        bytes.push(b);
-      }
+      bytes.push(...Buffer.from(ch ?? "", "utf8"));
       continue;
     }
     const next = inner[i + 1];
@@ -181,61 +163,55 @@ function unquoteGitPath(raw: string): string {
       bytes.push(92);
       break;
     }
-    if (next >= "0" && next <= "7") {
-      const oct = inner.slice(i + 1, i + 4);
-      if (/^[0-7]{3}$/.test(oct)) {
-        bytes.push(Number.parseInt(oct, 8));
-        i += 3;
-        continue;
-      }
+    if (next >= "0" && next <= "7" && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+      bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
+      i += 3;
+      continue;
     }
     i += 1;
-    switch (next) {
-      case "n":
-        bytes.push(10);
-        break;
-      case "r":
-        bytes.push(13);
-        break;
-      case "t":
-        bytes.push(9);
-        break;
-      case "b":
-        bytes.push(8);
-        break;
-      case "f":
-        bytes.push(12);
-        break;
-      case '"':
-        bytes.push(34);
-        break;
-      case "\\":
-        bytes.push(92);
-        break;
-      default:
-        for (const b of Buffer.from(next, "utf8")) {
-          bytes.push(b);
-        }
-        break;
-    }
+    const esc: Record<string, number> = { n: 10, r: 13, t: 9, b: 8, f: 12, '"': 34, "\\": 92 };
+    if (esc[next] !== undefined) bytes.push(esc[next]);
+    else bytes.push(...Buffer.from(next, "utf8"));
   }
   return Buffer.from(bytes).toString("utf8");
 }
 
-function normalizePosixPath(raw: string): string {
-  let normalized = raw.replace(/\\/g, "/");
-  while (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
+function normalizePosix(raw: string): string {
+  let out = raw.replace(/\\/g, "/");
+  while (out.startsWith("./")) out = out.slice(2);
+  return out.replace(/\/{2,}/g, "/");
+}
+
+function findUnquoted(text: string, needle: string): number {
+  let inQuotes = false;
+  for (let i = 0; i <= text.length - needle.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\\" && inQuotes) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && text.startsWith(needle, i)) return i;
   }
-  normalized = normalized.replace(/\/{2,}/g, "/");
-  return normalized;
+  return -1;
 }
 
 function parseRenamePath(rawSegment: string): {
   readonly path: string;
   readonly previousPath?: string;
 } {
-  const unquoted = unquoteGitPath(rawSegment.trim());
+  const trimmed = rawSegment.trim();
+  const topArrow = findUnquoted(trimmed, " => ");
+  if (topArrow >= 0 && findUnquoted(trimmed, "{") < 0) {
+    return {
+      previousPath: normalizePosix(unquoteGitPath(trimmed.slice(0, topArrow).trim())),
+      path: normalizePosix(unquoteGitPath(trimmed.slice(topArrow + 4).trim())),
+    };
+  }
+  const unquoted = unquoteGitPath(trimmed);
   const braceStart = unquoted.indexOf("{");
   const braceEnd = braceStart >= 0 ? unquoted.indexOf("}", braceStart + 1) : -1;
   if (braceStart >= 0 && braceEnd > braceStart) {
@@ -244,25 +220,20 @@ function parseRenamePath(rawSegment: string): {
     if (arrow >= 0) {
       const prefix = unquoted.slice(0, braceStart);
       const suffix = unquoted.slice(braceEnd + 1);
-      const oldPart = inside.slice(0, arrow);
-      const newPart = inside.slice(arrow + 4);
-      const prev = normalizePosixPath(`${prefix}${oldPart}${suffix}`);
-      const next = normalizePosixPath(`${prefix}${newPart}${suffix}`);
-      return { path: next, previousPath: prev };
+      return {
+        previousPath: normalizePosix(`${prefix}${inside.slice(0, arrow)}${suffix}`),
+        path: normalizePosix(`${prefix}${inside.slice(arrow + 4)}${suffix}`),
+      };
     }
   }
-  const plainArrow = unquoted.indexOf(" => ");
-  if (plainArrow >= 0) {
-    const prev = normalizePosixPath(unquoteGitPath(unquoted.slice(0, plainArrow).trim()));
-    const next = normalizePosixPath(unquoteGitPath(unquoted.slice(plainArrow + 4).trim()));
-    return { path: next, previousPath: prev };
-  }
-  return { path: normalizePosixPath(unquoted) };
+  return { path: normalizePosix(unquoted) };
 }
 
 export function parseGitDiffNumstat(numstat: string): readonly NumstatFileEntry[] {
-  if (typeof numstat !== "string") {
+  if (typeof numstat !== "string")
     throw badRequest("numstat must be a string", "invalid_numstat_input");
+  if (Buffer.byteLength(numstat, "utf8") > MAX_NUMSTAT_BYTES) {
+    throw new ServiceError(413, "walkthrough_payload_too_large", "numstat exceeds maximum size");
   }
   const byPath = new Map<
     string,
@@ -271,110 +242,63 @@ export function parseGitDiffNumstat(numstat: string): readonly NumstatFileEntry[
   const lines = numstat.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line === undefined || line.trim().length === 0) continue;
-    const firstTab = line.indexOf("\t");
-    const secondTab = firstTab >= 0 ? line.indexOf("\t", firstTab + 1) : -1;
-    if (firstTab < 0 || secondTab < 0) {
-      throw badRequest(
-        `Malformed git diff --numstat line at index ${i + 1}`,
-        "invalid_numstat_line",
-      );
-    }
-    const addedRaw = line.slice(0, firstTab).trim();
-    const deletedRaw = line.slice(firstTab + 1, secondTab).trim();
-    const pathRaw = line.slice(secondTab + 1);
-    if (pathRaw.trim().length === 0) {
-      throw badRequest(
-        `Missing file path in git diff --numstat line ${i + 1}`,
-        "invalid_numstat_line",
-      );
-    }
+    if (!line || line.trim().length === 0) continue;
+    const t1 = line.indexOf("\t");
+    const t2 = t1 >= 0 ? line.indexOf("\t", t1 + 1) : -1;
+    if (t1 < 0 || t2 < 0)
+      throw badRequest(`Malformed git diff --numstat line ${i + 1}`, "invalid_numstat_line");
+    const aRaw = line.slice(0, t1).trim();
+    const dRaw = line.slice(t1 + 1, t2).trim();
+    const pRaw = line.slice(t2 + 1);
+    if (pRaw.trim().length === 0)
+      throw badRequest(`Missing path at line ${i + 1}`, "invalid_numstat_line");
     let added = 0;
     let deleted = 0;
     let isBinary = false;
-    if (addedRaw === "-" && deletedRaw === "-") {
+    if (aRaw === "-" && dRaw === "-") {
       isBinary = true;
-    } else if (NON_NEGATIVE_INT_RE.test(addedRaw) && NON_NEGATIVE_INT_RE.test(deletedRaw)) {
-      added = Number(addedRaw);
-      deleted = Number(deletedRaw);
+    } else if (NON_NEGATIVE_INT_RE.test(aRaw) && NON_NEGATIVE_INT_RE.test(dRaw)) {
+      added = Number(aRaw);
+      deleted = Number(dRaw);
       if (!Number.isSafeInteger(added) || !Number.isSafeInteger(deleted)) {
-        throw badRequest(
-          `Numeric overflow in git diff --numstat line ${i + 1}`,
-          "invalid_numstat_line",
-        );
+        throw badRequest(`Numeric overflow at line ${i + 1}`, "invalid_numstat_line");
       }
     } else {
-      throw badRequest(
-        `Invalid line counts in git diff --numstat line ${i + 1}`,
-        "invalid_numstat_line",
-      );
+      throw badRequest(`Invalid counts at line ${i + 1}`, "invalid_numstat_line");
     }
-    const parsedPath = parseRenamePath(pathRaw);
-    if (parsedPath.path.length === 0) {
-      throw badRequest(
-        `Empty normalized path in git diff --numstat line ${i + 1}`,
-        "invalid_numstat_line",
-      );
-    }
-    const existing = byPath.get(parsedPath.path);
+    const parsed = parseRenamePath(pRaw);
+    if (parsed.path.length === 0)
+      throw badRequest(`Empty path at line ${i + 1}`, "invalid_numstat_line");
+    const existing = byPath.get(parsed.path);
     if (existing) {
       existing.added += added;
       existing.deleted += deleted;
       existing.isBinary = existing.isBinary || isBinary;
-      if (!existing.previousPath && parsedPath.previousPath) {
-        existing.previousPath = parsedPath.previousPath;
-      }
+      if (!existing.previousPath && parsed.previousPath)
+        existing.previousPath = parsed.previousPath;
     } else {
-      byPath.set(parsedPath.path, {
+      byPath.set(parsed.path, {
         added,
         deleted,
         isBinary,
-        ...(parsedPath.previousPath ? { previousPath: parsedPath.previousPath } : {}),
+        ...(parsed.previousPath ? { previousPath: parsed.previousPath } : {}),
       });
     }
   }
-
-  const entries: NumstatFileEntry[] = [];
-  for (const [path, info] of byPath.entries()) {
-    entries.push(
-      Object.freeze({
-        path,
-        ...(info.previousPath ? { previousPath: info.previousPath } : {}),
-        added: info.added,
-        deleted: info.deleted,
-        totalLoc: info.added + info.deleted,
-        isBinary: info.isBinary,
-      }),
-    );
-  }
-  entries.sort((a, b) => compareCodeUnits(a.path, b.path));
-  return Object.freeze(entries);
-}
-
-function classifySinglePath(rawPath: string, out: Set<DiffRiskCategory>): void {
-  const normalized = rawPath.replace(/\\/g, "/");
-  if (
-    hasControlChars(normalized) ||
-    ABSOLUTE_OR_HOME_PATH_RE.test(normalized) ||
-    PATH_TRAVERSAL_RE.test(normalized)
-  ) {
-    out.add("path_anomaly");
-  }
-  if (AF_LEDGER_PATH_RE.test(normalized)) {
-    out.add("af_ledger_or_control");
-  }
-  if (SECURITY_BOUNDARY_PATH_RE.test(normalized)) {
-    out.add("security_boundary");
-  }
-  if (SUPPLY_CHAIN_PATH_RE.test(normalized)) {
-    out.add("supply_chain_or_ci");
-  }
-  if (DB_MIGRATION_PATH_RE.test(normalized)) {
-    out.add("db_migration");
-  }
-  if (TEST_OR_GATE_PATH_RE.test(normalized)) {
-    out.add("test_or_gate_surface");
-  }
+  return Object.freeze(
+    [...byPath.entries()]
+      .map(([path, info]) =>
+        Object.freeze({
+          path,
+          ...(info.previousPath ? { previousPath: info.previousPath } : {}),
+          added: info.added,
+          deleted: info.deleted,
+          totalLoc: info.added + info.deleted,
+          isBinary: info.isBinary,
+        }),
+      )
+      .sort((a, b) => cmp(a.path, b.path)),
+  );
 }
 
 export function classifyDiffPathRisk(
@@ -382,124 +306,376 @@ export function classifyDiffPathRisk(
   previousPath?: string,
 ): { readonly riskCategories: readonly DiffRiskCategory[]; readonly isHighRisk: boolean } {
   const categories = new Set<DiffRiskCategory>();
-  classifySinglePath(path, categories);
-  if (previousPath) {
-    classifySinglePath(previousPath, categories);
+  for (const raw of previousPath ? [path, previousPath] : [path]) {
+    const norm = raw.replace(/\\/g, "/");
+    if (
+      hasUnsafeControlOrBidi(norm) ||
+      ABSOLUTE_OR_HOME_PATH_RE.test(norm) ||
+      PATH_TRAVERSAL_RE.test(norm)
+    ) {
+      categories.add("path_anomaly");
+    }
+    if (AF_LEDGER_PATH_RE.test(norm)) categories.add("af_ledger_or_control");
+    if (SECURITY_BOUNDARY_PATH_RE.test(norm)) categories.add("security_boundary");
+    if (SUPPLY_CHAIN_PATH_RE.test(norm)) categories.add("supply_chain_or_ci");
+    if (DB_MIGRATION_PATH_RE.test(norm)) categories.add("db_migration");
+    if (TEST_OR_GATE_PATH_RE.test(norm)) categories.add("test_or_gate_surface");
   }
-  const sorted = [...categories].sort(compareCodeUnits);
-  return {
-    riskCategories: Object.freeze(sorted),
-    isHighRisk: sorted.length > 0,
-  };
+  const sorted = [...categories].sort(cmp);
+  return { riskCategories: Object.freeze(sorted), isHighRisk: sorted.length > 0 };
 }
 
-function stripCStyleComments(source: string): string {
+type JsToken = { readonly kind: "id" | "str" | "punct"; readonly value: string };
+
+function tokenizeJsTs(source: string): readonly JsToken[] {
+  const tokens: JsToken[] = [];
   const slash = "/";
   const star = "*";
-  const out: string[] = [];
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-  for (let i = 0; i < source.length; i += 1) {
+  let i = 0;
+  while (i < source.length) {
     const ch = source[i] ?? "";
     const next = source[i + 1] ?? "";
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out.push("\n");
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === star && next === slash) {
-        inBlockComment = false;
-        i += 1;
-        out.push(" ");
-      } else if (ch === "\n") {
-        out.push("\n");
-      }
-      continue;
-    }
-    if (inSingle) {
-      out.push(ch);
-      if (ch === "\\" && next.length > 0) {
-        out.push(next);
-        i += 1;
-      } else if (ch === "'") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      out.push(ch);
-      if (ch === "\\" && next.length > 0) {
-        out.push(next);
-        i += 1;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (inTemplate) {
-      out.push(ch);
-      if (ch === "\\" && next.length > 0) {
-        out.push(next);
-        i += 1;
-      } else if (ch === "`") {
-        inTemplate = false;
-      }
+    if (ch <= " ") {
+      i += 1;
       continue;
     }
     if (ch === slash && next === slash) {
-      inLineComment = true;
-      i += 1;
+      const nl = source.indexOf("\n", i + 2);
+      i = nl < 0 ? source.length : nl + 1;
       continue;
     }
     if (ch === slash && next === star) {
-      inBlockComment = true;
-      i += 1;
+      const end = source.indexOf(`${star}${slash}`, i + 2);
+      i = end < 0 ? source.length : end + 2;
       continue;
     }
-    if (ch === "'") {
-      inSingle = true;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "`") {
-      inTemplate = true;
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < source.length && source[j] !== quote) {
+        if (source[j] === "\\") j += 2;
+        else j += 1;
+      }
+      tokens.push({ kind: "str", value: source.slice(i + 1, j) });
+      i = j + 1;
+      continue;
     }
-    out.push(ch);
+    if (ch === "`") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== "`") {
+        if (source[j] === "\\") j += 2;
+        else j += 1;
+      }
+      tokens.push({ kind: "punct", value: "`" });
+      i = j + 1;
+      continue;
+    }
+    const prev = tokens[tokens.length - 1];
+    if (
+      ch === slash &&
+      (!prev ||
+        (prev.kind === "punct" && JS_REGEX_PRECEDERS.has(prev.value)) ||
+        (prev.kind === "id" && prev.value === "return"))
+    ) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < source.length) {
+        const c = source[j];
+        if (c === "\\") {
+          j += 2;
+          continue;
+        }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === slash && !inClass) break;
+        else if (c === "\n") break;
+        j += 1;
+      }
+      i = j + 1;
+      while (i < source.length && /[a-z]/i.test(source[i] ?? "")) i += 1;
+      tokens.push({ kind: "punct", value: "re" });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < source.length && /[A-Za-z0-9_$]/.test(source[j] ?? "")) j += 1;
+      tokens.push({ kind: "id", value: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ kind: "punct", value: ch });
+    i += 1;
   }
-  return out.join("");
+  return tokens;
 }
 
-function fileExtensionOf(filePath: string): string {
-  const slash = filePath.lastIndexOf("/");
-  const base = slash >= 0 ? filePath.slice(slash + 1) : filePath;
+function extractJsTsSpecifiers(source: string): readonly string[] {
+  const tokens = tokenizeJsTs(source);
+  const specs = new Set<string>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t?.kind !== "id") continue;
+    if ((t.value === "require" || t.value === "import") && tokens[i + 1]?.value === "(") {
+      const arg = tokens[i + 2];
+      if (arg?.kind === "str" && tokens[i + 3]?.value === ")") specs.add(arg.value.trim());
+      continue;
+    }
+    if (t.value === "import" && tokens[i + 1]?.kind === "str") {
+      specs.add(tokens[i + 1]?.value.trim() ?? "");
+      continue;
+    }
+    if (t.value === "import" || t.value === "export") {
+      let depth = 0;
+      for (let j = i + 1; j < Math.min(tokens.length, i + 128); j += 1) {
+        const cur = tokens[j];
+        if (!cur) break;
+        if (cur.kind === "punct") {
+          if (cur.value === "{" || cur.value === "(") depth += 1;
+          else if (cur.value === "}" || cur.value === ")") depth = Math.max(0, depth - 1);
+          else if (cur.value === ";" && depth === 0) break;
+        }
+        if (
+          depth === 0 &&
+          cur.kind === "id" &&
+          cur.value === "from" &&
+          tokens[j + 1]?.kind === "str"
+        ) {
+          specs.add(tokens[j + 1]?.value.trim() ?? "");
+          break;
+        }
+      }
+    }
+  }
+  specs.delete("");
+  return [...specs].sort(cmp);
+}
+
+function extOf(path: string): string {
+  const base = path.slice(path.lastIndexOf("/") + 1);
   const dot = base.lastIndexOf(".");
   return dot > 0 ? base.slice(dot).toLowerCase() : "";
 }
 
-function dirnamePosix(filePath: string): string {
-  const slash = filePath.lastIndexOf("/");
-  return slash >= 0 ? filePath.slice(0, slash) : "";
+function dirnamePosix(path: string): string {
+  const s = path.lastIndexOf("/");
+  return s >= 0 ? path.slice(0, s) : "";
 }
 
-function joinNormalizedRelative(fromDir: string, relSpec: string): string | null {
-  const baseParts = fromDir.length > 0 ? fromDir.split("/").filter(Boolean) : [];
-  const relParts = relSpec.replace(/\\/g, "/").split("/");
-  const stack = [...baseParts];
-  for (const part of relParts) {
-    if (part.length === 0 || part === ".") continue;
+function joinRel(fromDir: string, rel: string): string | null {
+  const stack = fromDir.length > 0 ? fromDir.split("/").filter(Boolean) : [];
+  for (const part of rel.replace(/\\/g, "/").split("/")) {
+    if (!part || part === ".") continue;
     if (part === "..") {
       if (stack.length === 0) return null;
       stack.pop();
-    } else {
-      stack.push(part);
-    }
+    } else stack.push(part);
   }
   return stack.join("/");
+}
+
+function resolveCandidateList(
+  candidates: readonly string[],
+  fallbackTo: string,
+  fallbackKind: DiffDependencyEdgeKind,
+  changedSet: ReadonlySet<string>,
+  knownSet: ReadonlySet<string>,
+): { readonly to: string; readonly kind: DiffDependencyEdgeKind } {
+  for (const c of candidates) if (changedSet.has(c)) return { to: c, kind: "changed_internal" };
+  for (const c of candidates) if (knownSet.has(c)) return { to: c, kind: "repo_internal" };
+  return { to: fallbackTo, kind: fallbackKind };
+}
+
+function resolveJsTsEdge(
+  fromPath: string,
+  spec: string,
+  changedSet: ReadonlySet<string>,
+  knownSet: ReadonlySet<string>,
+): { readonly to: string; readonly kind: DiffDependencyEdgeKind } {
+  if (!spec.startsWith("./") && !spec.startsWith("../") && spec !== "." && spec !== "..") {
+    return { to: spec, kind: "external" };
+  }
+  const base = joinRel(dirnamePosix(fromPath), spec);
+  if (!base) return { to: spec, kind: "repo_internal" };
+  const candidates = [base];
+  const ext = extOf(base);
+  if (ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs") {
+    const stem = base.slice(0, base.length - ext.length);
+    candidates.push(`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.cts`);
+  } else if (ext.length === 0) {
+    for (const s of JS_TS_SUFFIXES) candidates.push(`${base}${s}`);
+  }
+  return resolveCandidateList(candidates, base, "repo_internal", changedSet, knownSet);
+}
+
+function stripRustCommentsAndStrings(source: string): string {
+  const slash = "/";
+  const star = "*";
+  const out: string[] = [];
+  for (let i = 0; i < source.length; ) {
+    const ch = source[i] ?? "";
+    const next = source[i + 1] ?? "";
+    if (ch === slash && next === slash) {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl < 0 ? source.length : nl;
+      continue;
+    }
+    if (ch === slash && next === star) {
+      const end = source.indexOf(`${star}${slash}`, i + 2);
+      i = end < 0 ? source.length : end + 2;
+      out.push(" ");
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < source.length && source[j] !== '"') j += source[j] === "\\" ? 2 : 1;
+      i = j + 1;
+      out.push('""');
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join("");
+}
+
+function extractRustEdges(
+  fromPath: string,
+  content: string,
+  changedSet: ReadonlySet<string>,
+  knownSet: ReadonlySet<string>,
+): readonly DiffDependencyEdge[] {
+  const clean = stripRustCommentsAndStrings(content);
+  const edges: DiffDependencyEdge[] = [];
+  const dir = dirnamePosix(fromPath);
+  const baseName = fromPath.slice(fromPath.lastIndexOf("/") + 1);
+  const isModRoot = baseName === "lib.rs" || baseName === "main.rs" || baseName === "mod.rs";
+  const modChildDir = isModRoot
+    ? dir
+    : `${dir.length > 0 ? `${dir}/` : ""}${baseName.replace(/\.rs$/, "")}`;
+  const parentModDir = isModRoot ? dirnamePosix(dir) : dir;
+  const srcIdx = fromPath.indexOf("/src/");
+  const crateSrc = srcIdx >= 0 ? fromPath.slice(0, srcIdx + 4) : dir;
+
+  const resolveMod = (baseDir: string, seg: string) => {
+    const target = baseDir.length > 0 ? `${baseDir}/${seg}` : seg;
+    return resolveCandidateList(
+      [`${target}.rs`, `${target}/mod.rs`],
+      `${target}.rs`,
+      "repo_internal",
+      changedSet,
+      knownSet,
+    );
+  };
+
+  for (const m of clean.matchAll(/\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+    const modName = m[1];
+    if (modName) {
+      const r = resolveMod(modChildDir, modName);
+      edges.push({ from: fromPath, to: r.to, specifier: `mod ${modName}`, kind: r.kind });
+    }
+  }
+  for (const m of clean.matchAll(/\buse\s+([A-Za-z_][A-Za-z0-9_]*)::([^;]+);/g)) {
+    const root = m[1] ?? "";
+    const tail = (m[2] ?? "").trim();
+    if (root === "crate" || root === "self" || root === "super") {
+      const targetDir = root === "crate" ? crateSrc : root === "self" ? modChildDir : parentModDir;
+      const items =
+        tail.startsWith("{") && tail.endsWith("}") ? tail.slice(1, -1).split(",") : [tail];
+      for (const rawItem of items) {
+        const cleaned =
+          rawItem
+            .trim()
+            .split(/\s+as\s+/)[0]
+            ?.trim() ?? "";
+        const seg = cleaned.split("::")[0]?.trim() ?? "";
+        if (!RUST_IDENT_RE.test(seg) || seg === "self" || seg === "super") continue;
+        const r = resolveMod(targetDir, seg);
+        edges.push({ from: fromPath, to: r.to, specifier: `${root}::${seg}`, kind: r.kind });
+      }
+    } else if (RUST_IDENT_RE.test(root) && !RUST_STD_CRATES.has(root)) {
+      edges.push({ from: fromPath, to: root, specifier: root, kind: "external" });
+    }
+  }
+  return edges;
+}
+
+function stripPythonLineComment(line: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i] ?? "";
+    if (quote) {
+      if (ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function extractPythonEdges(
+  fromPath: string,
+  content: string,
+  changedSet: ReadonlySet<string>,
+  knownSet: ReadonlySet<string>,
+): readonly DiffDependencyEdge[] {
+  const edges: DiffDependencyEdge[] = [];
+  const fromDir = dirnamePosix(fromPath);
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = stripPythonLineComment(rawLine).trim();
+    if (line.length === 0) continue;
+    const fromMatch = /^from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import\b/.exec(line);
+    if (fromMatch?.[1]) {
+      const spec = fromMatch[1];
+      if (spec.startsWith(".")) {
+        let dots = 0;
+        while (dots < spec.length && spec[dots] === ".") dots += 1;
+        const tail = spec.slice(dots).replace(/\./g, "/");
+        const rel = `${"../".repeat(Math.max(0, dots - 1))}${tail}` || ".";
+        const base = joinRel(fromDir, rel);
+        if (base) {
+          const r = resolveCandidateList(
+            [`${base}.py`, `${base}/__init__.py`],
+            `${base}.py`,
+            "repo_internal",
+            changedSet,
+            knownSet,
+          );
+          edges.push({ from: fromPath, to: r.to, specifier: spec, kind: r.kind });
+        }
+      } else {
+        const p = spec.replace(/\./g, "/");
+        const r = resolveCandidateList(
+          [`${p}.py`, `${p}/__init__.py`],
+          spec,
+          "external",
+          changedSet,
+          knownSet,
+        );
+        edges.push({ from: fromPath, to: r.to, specifier: spec, kind: r.kind });
+      }
+      continue;
+    }
+    const impMatch = /^import\s+(.+)$/.exec(line);
+    if (impMatch?.[1]) {
+      for (const part of impMatch[1].split(",")) {
+        const mod = part.trim().split(/\s+/)[0]?.trim() ?? "";
+        if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(mod)) continue;
+        const p = mod.replace(/\./g, "/");
+        const r = resolveCandidateList(
+          [`${p}.py`, `${p}/__init__.py`],
+          mod,
+          "external",
+          changedSet,
+          knownSet,
+        );
+        edges.push({ from: fromPath, to: r.to, specifier: mod, kind: r.kind });
+      }
+    }
+  }
+  return edges;
 }
 
 function scopeOfPath(filePath: string): string {
@@ -517,356 +693,72 @@ function scopeOfPath(filePath: string): string {
   return parts[0] ?? ".";
 }
 
-function extractJsTsSpecifiers(content: string): readonly string[] {
-  const stripped = stripCStyleComments(content);
-  const found = new Set<string>();
-  for (const re of [
-    JS_FROM_IMPORT_RE,
-    JS_SIDE_EFFECT_IMPORT_RE,
-    JS_REQUIRE_RE,
-    JS_DYNAMIC_IMPORT_RE,
-  ]) {
-    re.lastIndex = 0;
-    let match = re.exec(stripped);
-    while (match !== null) {
-      const spec = match[1]?.trim();
-      if (spec && spec.length > 0) {
-        found.add(spec);
-      }
-      match = re.exec(stripped);
-    }
-  }
-  return [...found].sort(compareCodeUnits);
-}
-
-function resolveJsTsEdge(
-  fromPath: string,
-  specifier: string,
-  changedSet: ReadonlySet<string>,
-  knownSet: ReadonlySet<string>,
-): { readonly to: string; readonly kind: DiffDependencyEdgeKind } {
-  if (
-    !specifier.startsWith("./") &&
-    !specifier.startsWith("../") &&
-    specifier !== "." &&
-    specifier !== ".."
-  ) {
-    return { to: specifier, kind: "external" };
-  }
-  const fromDir = dirnamePosix(fromPath);
-  const baseTarget = joinNormalizedRelative(fromDir, specifier);
-  if (!baseTarget) {
-    return { to: specifier, kind: "external" };
-  }
-  const candidates: string[] = [baseTarget];
-  const ext = fileExtensionOf(baseTarget);
-  if (ext === ".js" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs") {
-    const stem = baseTarget.slice(0, baseTarget.length - ext.length);
-    for (const alt of [".ts", ".tsx", ".mts", ".cts"]) {
-      candidates.push(`${stem}${alt}`);
-    }
-  } else if (ext.length === 0) {
-    for (const suffix of JS_TS_RESOLVE_CANDIDATES) {
-      candidates.push(`${baseTarget}${suffix}`);
-    }
-  }
-  for (const candidate of candidates) {
-    if (changedSet.has(candidate)) {
-      return { to: candidate, kind: "changed_internal" };
-    }
-  }
-  for (const candidate of candidates) {
-    if (knownSet.has(candidate)) {
-      return { to: candidate, kind: "repo_internal" };
-    }
-  }
-  return { to: baseTarget, kind: "repo_internal" };
-}
-
-function rustCrateSrcDir(fromPath: string): string {
-  const marker = "/src/";
-  const idx = fromPath.indexOf(marker);
-  if (idx >= 0) {
-    return fromPath.slice(0, idx + marker.length - 1);
-  }
-  return dirnamePosix(fromPath);
-}
-
-function resolveRustModulePath(
-  baseDir: string,
-  segments: readonly string[],
-  changedSet: ReadonlySet<string>,
-  knownSet: ReadonlySet<string>,
-): { readonly to: string; readonly kind: DiffDependencyEdgeKind } {
-  const joined = segments.join("/");
-  const base = baseDir.length > 0 ? `${baseDir}/${joined}` : joined;
-  const candidates = [`${base}.rs`, `${base}/mod.rs`];
-  for (const candidate of candidates) {
-    if (changedSet.has(candidate)) return { to: candidate, kind: "changed_internal" };
-  }
-  for (const candidate of candidates) {
-    if (knownSet.has(candidate)) return { to: candidate, kind: "repo_internal" };
-  }
-  return { to: `${base}.rs`, kind: "repo_internal" };
-}
-
-function extractRustEdges(
-  fromPath: string,
-  content: string,
-  changedSet: ReadonlySet<string>,
-  knownSet: ReadonlySet<string>,
-): readonly DiffDependencyEdge[] {
-  const stripped = stripCStyleComments(content);
-  const edges: DiffDependencyEdge[] = [];
-  const fromDir = dirnamePosix(fromPath);
-  const crateSrc = rustCrateSrcDir(fromPath);
-
-  RUST_MOD_RE.lastIndex = 0;
-  let modMatch = RUST_MOD_RE.exec(stripped);
-  while (modMatch !== null) {
-    const modName = modMatch[1];
-    if (modName) {
-      const resolved = resolveRustModulePath(fromDir, [modName], changedSet, knownSet);
-      edges.push({
-        from: fromPath,
-        to: resolved.to,
-        specifier: `mod ${modName}`,
-        kind: resolved.kind,
-      });
-    }
-    modMatch = RUST_MOD_RE.exec(stripped);
-  }
-
-  RUST_USE_RE.lastIndex = 0;
-  let useMatch = RUST_USE_RE.exec(stripped);
-  while (useMatch !== null) {
-    const anchor = useMatch[1];
-    const rest = useMatch[2]?.split(";")[0]?.trim() ?? "";
-    const firstSeg = rest.split("::")[0]?.replace(/[^A-Za-z0-9_]/g, "") ?? "";
-    if (anchor && firstSeg.length > 0) {
-      let targetDir = crateSrc;
-      if (anchor === "self") {
-        targetDir = fromDir;
-      } else if (anchor === "super") {
-        targetDir = dirnamePosix(fromDir);
-      }
-      const resolved = resolveRustModulePath(targetDir, [firstSeg], changedSet, knownSet);
-      edges.push({
-        from: fromPath,
-        to: resolved.to,
-        specifier: `${anchor}::${firstSeg}`,
-        kind: resolved.kind,
-      });
-    }
-    useMatch = RUST_USE_RE.exec(stripped);
-  }
-  return edges;
-}
-
-function extractPythonEdges(
-  fromPath: string,
-  content: string,
-  changedSet: ReadonlySet<string>,
-  knownSet: ReadonlySet<string>,
-): readonly DiffDependencyEdge[] {
-  const edges: DiffDependencyEdge[] = [];
-  const fromDir = dirnamePosix(fromPath);
-
-  PY_FROM_IMPORT_RE.lastIndex = 0;
-  let fromMatch = PY_FROM_IMPORT_RE.exec(content);
-  while (fromMatch !== null) {
-    const spec = fromMatch[1]?.trim() ?? "";
-    if (spec.startsWith(".")) {
-      let dots = 0;
-      while (dots < spec.length && spec[dots] === ".") dots += 1;
-      const tail = spec.slice(dots).replace(/\./g, "/");
-      const ups = "../".repeat(Math.max(0, dots - 1));
-      const rel = tail.length > 0 ? `${ups}${tail}` : ups || ".";
-      const base = joinNormalizedRelative(fromDir, rel);
-      if (base) {
-        const candidates = [`${base}.py`, `${base}/__init__.py`];
-        let matched: { to: string; kind: DiffDependencyEdgeKind } = {
-          to: `${base}.py`,
-          kind: "repo_internal",
-        };
-        for (const c of candidates) {
-          if (changedSet.has(c)) {
-            matched = { to: c, kind: "changed_internal" };
-            break;
-          }
-          if (knownSet.has(c)) {
-            matched = { to: c, kind: "repo_internal" };
-            break;
-          }
-        }
-        edges.push({ from: fromPath, to: matched.to, specifier: spec, kind: matched.kind });
-      }
-    } else if (spec.length > 0) {
-      const asPath = spec.replace(/\./g, "/");
-      const candidates = [`${asPath}.py`, `${asPath}/__init__.py`];
-      let matched: { to: string; kind: DiffDependencyEdgeKind } = { to: spec, kind: "external" };
-      for (const c of candidates) {
-        if (changedSet.has(c)) {
-          matched = { to: c, kind: "changed_internal" };
-          break;
-        }
-        if (knownSet.has(c)) {
-          matched = { to: c, kind: "repo_internal" };
-          break;
-        }
-      }
-      edges.push({ from: fromPath, to: matched.to, specifier: spec, kind: matched.kind });
-    }
-    fromMatch = PY_FROM_IMPORT_RE.exec(content);
-  }
-
-  PY_IMPORT_RE.lastIndex = 0;
-  let impMatch = PY_IMPORT_RE.exec(content);
-  while (impMatch !== null) {
-    const rawList = impMatch[1]?.split("#")[0] ?? "";
-    for (const part of rawList.split(",")) {
-      const token = part.trim().split(/\s+/)[0]?.trim() ?? "";
-      if (token.length === 0) continue;
-      const asPath = token.replace(/\./g, "/");
-      const candidates = [`${asPath}.py`, `${asPath}/__init__.py`];
-      let matched: { to: string; kind: DiffDependencyEdgeKind } = { to: token, kind: "external" };
-      for (const c of candidates) {
-        if (changedSet.has(c)) {
-          matched = { to: c, kind: "changed_internal" };
-          break;
-        }
-        if (knownSet.has(c)) {
-          matched = { to: c, kind: "repo_internal" };
-          break;
-        }
-      }
-      edges.push({ from: fromPath, to: matched.to, specifier: token, kind: matched.kind });
-    }
-    impMatch = PY_IMPORT_RE.exec(content);
-  }
-  return edges;
-}
-
-function getFileContent(
-  fileContents: ReadonlyMap<string, string> | Readonly<Record<string, string>> | undefined,
-  path: string,
-): string | undefined {
-  if (!fileContents) return undefined;
-  if (fileContents instanceof Map) {
-    return fileContents.get(path);
-  }
-  const record = fileContents as Readonly<Record<string, string>>;
-  return Object.hasOwn(record, path) ? record[path] : undefined;
-}
-
-function validateThreshold(value: number | undefined, fallback: number, name: string): number {
-  if (value === undefined) return fallback;
-  if (!Number.isInteger(value) || value < 1) {
-    throw badRequest(`${name} must be a positive integer`, "invalid_walkthrough_option");
-  }
-  return value;
-}
-
 function buildSuggestedClusters(
   nodes: readonly DiffWalkthroughNode[],
   edges: readonly DiffDependencyEdge[],
 ): readonly DiffWalkthroughCluster[] {
-  const adjacency = new Map<string, Set<string>>();
-  for (const node of nodes) {
-    adjacency.set(node.path, new Set<string>());
+  const adj = new Map<string, Set<string>>(nodes.map((n) => [n.path, new Set<string>()]));
+  for (const e of edges) {
+    if (e.kind !== "changed_internal") continue;
+    adj.get(e.from)?.add(e.to);
+    adj.get(e.to)?.add(e.from);
   }
-  for (const edge of edges) {
-    if (edge.kind !== "changed_internal") continue;
-    adjacency.get(edge.from)?.add(edge.to);
-    adjacency.get(edge.to)?.add(edge.from);
-  }
-
+  const byPath = new Map(nodes.map((n) => [n.path, n]));
   const visited = new Set<string>();
-  const rawClusters: {
-    readonly scope: string;
-    readonly files: readonly string[];
-    readonly totalLoc: number;
-    readonly isHighRisk: boolean;
-  }[] = [];
-  const nodeByPath = new Map(nodes.map((n) => [n.path, n]));
+  const isolated = new Map<string, DiffWalkthroughNode[]>();
+  const raw: { scope: string; files: readonly string[]; totalLoc: number; isHighRisk: boolean }[] =
+    [];
 
-  const isolatedByScope = new Map<string, DiffWalkthroughNode[]>();
   for (const node of nodes) {
     if (visited.has(node.path)) continue;
-    const neighbors = adjacency.get(node.path);
-    if (!neighbors || neighbors.size === 0) {
+    if ((adj.get(node.path)?.size ?? 0) === 0) {
       visited.add(node.path);
-      const bucket = isolatedByScope.get(node.scope) ?? [];
-      bucket.push(node);
-      isolatedByScope.set(node.scope, bucket);
+      const list = isolated.get(node.scope) ?? [];
+      list.push(node);
+      isolated.set(node.scope, list);
       continue;
     }
-    const component: string[] = [];
-    const queue: string[] = [node.path];
+    const comp: string[] = [];
+    const queue = [node.path];
     visited.add(node.path);
     while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) continue;
-      component.push(current);
-      const nextNeighbors = [...(adjacency.get(current) ?? [])].sort(compareCodeUnits);
-      for (const neighbor of nextNeighbors) {
-        if (!visited.has(neighbor)) {
-          visited.add(neighbor);
-          queue.push(neighbor);
+      const cur = queue.shift() as string;
+      comp.push(cur);
+      for (const nxt of [...(adj.get(cur) ?? [])].sort(cmp)) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
         }
       }
     }
-    component.sort(compareCodeUnits);
+    comp.sort(cmp);
+    const scopeCounts = new Map<string, number>();
     let totalLoc = 0;
     let isHighRisk = false;
-    const scopeCounts = new Map<string, number>();
-    for (const filePath of component) {
-      const item = nodeByPath.get(filePath);
+    for (const f of comp) {
+      const item = byPath.get(f);
       if (!item) continue;
       totalLoc += item.totalLoc;
       if (item.isHighRisk) isHighRisk = true;
       scopeCounts.set(item.scope, (scopeCounts.get(item.scope) ?? 0) + 1);
     }
-    const dominantScope =
+    const scope =
       [...scopeCounts.entries()].sort((a, b) =>
-        b[1] !== a[1] ? b[1] - a[1] : compareCodeUnits(a[0], b[0]),
+        b[1] !== a[1] ? b[1] - a[1] : cmp(a[0], b[0]),
       )[0]?.[0] ?? ".";
-    rawClusters.push({
-      scope: dominantScope,
-      files: Object.freeze(component),
-      totalLoc,
-      isHighRisk,
-    });
+    raw.push({ scope, files: Object.freeze(comp), totalLoc, isHighRisk });
   }
-
-  for (const [scope, bucket] of isolatedByScope.entries()) {
-    const files = bucket.map((n) => n.path).sort(compareCodeUnits);
-    const totalLoc = bucket.reduce((sum, n) => sum + n.totalLoc, 0);
-    const isHighRisk = bucket.some((n) => n.isHighRisk);
-    rawClusters.push({
+  for (const [scope, list] of isolated.entries()) {
+    raw.push({
       scope,
-      files: Object.freeze(files),
-      totalLoc,
-      isHighRisk,
+      files: Object.freeze(list.map((n) => n.path).sort(cmp)),
+      totalLoc: list.reduce((s, n) => s + n.totalLoc, 0),
+      isHighRisk: list.some((n) => n.isHighRisk),
     });
   }
-
-  rawClusters.sort((a, b) => {
-    const scopeCmp = compareCodeUnits(a.scope, b.scope);
-    if (scopeCmp !== 0) return scopeCmp;
-    return compareCodeUnits(a.files[0] ?? "", b.files[0] ?? "");
-  });
-
+  raw.sort((a, b) => cmp(a.scope, b.scope) || cmp(a.files[0] ?? "", b.files[0] ?? ""));
   return Object.freeze(
-    rawClusters.map((cluster, idx) =>
-      Object.freeze({
-        id: `cluster-${String(idx + 1).padStart(2, "0")}`,
-        scope: cluster.scope,
-        files: cluster.files,
-        totalLoc: cluster.totalLoc,
-        isHighRisk: cluster.isHighRisk,
-      }),
-    ),
+    raw.map((c, idx) => Object.freeze({ id: `cluster-${String(idx + 1).padStart(2, "0")}`, ...c })),
   );
 }
 
@@ -874,12 +766,18 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
   if (!input || typeof input !== "object") {
     throw badRequest("Diff walkthrough input must be an object", "invalid_walkthrough_input");
   }
-  const maxLocThreshold = validateThreshold(
+  const validateInt = (val: number | undefined, fallback: number, name: string) => {
+    if (val === undefined) return fallback;
+    if (!Number.isInteger(val) || val < 1)
+      throw badRequest(`${name} must be a positive integer`, "invalid_walkthrough_option");
+    return val;
+  };
+  const maxLocThreshold = validateInt(
     input.maxLocThreshold,
     DEFAULT_SPLIT_MAX_LOC,
     "maxLocThreshold",
   );
-  const maxFilesThreshold = validateThreshold(
+  const maxFilesThreshold = validateInt(
     input.maxFilesThreshold,
     DEFAULT_SPLIT_MAX_FILES,
     "maxFilesThreshold",
@@ -888,28 +786,37 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
   const entries = parseGitDiffNumstat(input.numstat);
   const changedSet = new Set(entries.map((e) => e.path));
   const knownSet = new Set<string>(changedSet);
-  if (input.knownRepoFiles) {
-    for (const knownPath of input.knownRepoFiles) {
-      if (typeof knownPath === "string" && knownPath.trim().length > 0) {
-        knownSet.add(normalizePosixPath(knownPath));
-      }
-    }
+  for (const p of input.knownRepoFiles ?? []) {
+    if (typeof p === "string" && p.trim().length > 0) knownSet.add(normalizePosix(p));
   }
 
+  let totalContentBytes = 0;
   const rawEdges: DiffDependencyEdge[] = [];
+  const fileContentsMap = input.fileContents instanceof Map ? input.fileContents : null;
+  const fileContentsObj =
+    input.fileContents && !(input.fileContents instanceof Map)
+      ? (input.fileContents as Readonly<Record<string, string>>)
+      : null;
   for (const entry of entries) {
-    const content = getFileContent(input.fileContents, entry.path);
+    const content = fileContentsMap
+      ? fileContentsMap.get(entry.path)
+      : fileContentsObj && Object.hasOwn(fileContentsObj, entry.path)
+        ? fileContentsObj[entry.path]
+        : undefined;
     if (typeof content !== "string" || content.length === 0) continue;
-    const ext = fileExtensionOf(entry.path);
+    totalContentBytes += Buffer.byteLength(content, "utf8");
+    if (totalContentBytes > MAX_FILE_CONTENTS_TOTAL_BYTES) {
+      throw new ServiceError(
+        413,
+        "walkthrough_payload_too_large",
+        "fileContents exceeds maximum total size",
+      );
+    }
+    const ext = extOf(entry.path);
     if (JS_TS_EXTENSIONS.has(ext)) {
-      for (const specifier of extractJsTsSpecifiers(content)) {
-        const resolved = resolveJsTsEdge(entry.path, specifier, changedSet, knownSet);
-        rawEdges.push({
-          from: entry.path,
-          to: resolved.to,
-          specifier,
-          kind: resolved.kind,
-        });
+      for (const spec of extractJsTsSpecifiers(content)) {
+        const r = resolveJsTsEdge(entry.path, spec, changedSet, knownSet);
+        rawEdges.push({ from: entry.path, to: r.to, specifier: spec, kind: r.kind });
       }
     } else if (ext === ".rs") {
       rawEdges.push(...extractRustEdges(entry.path, content, changedSet, knownSet));
@@ -922,29 +829,31 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
   for (const edge of rawEdges) {
     if (edge.from === edge.to && edge.kind === "changed_internal") continue;
     const key = `${edge.from}\0${edge.to}\0${edge.specifier}\0${edge.kind}`;
-    if (!edgeDedup.has(key)) {
-      edgeDedup.set(key, Object.freeze(edge));
-    }
+    if (!edgeDedup.has(key)) edgeDedup.set(key, Object.freeze(edge));
   }
-  const edges = [...edgeDedup.values()].sort((a, b) => {
-    const c1 = compareCodeUnits(a.from, b.from);
-    if (c1 !== 0) return c1;
-    const c2 = compareCodeUnits(a.to, b.to);
-    if (c2 !== 0) return c2;
-    const c3 = compareCodeUnits(a.specifier, b.specifier);
-    if (c3 !== 0) return c3;
-    return compareCodeUnits(a.kind, b.kind);
-  });
+  const edges = Object.freeze(
+    [...edgeDedup.values()].sort(
+      (a, b) =>
+        cmp(a.from, b.from) ||
+        cmp(a.to, b.to) ||
+        cmp(a.specifier, b.specifier) ||
+        cmp(a.kind, b.kind),
+    ),
+  );
 
+  const distinctPairs = new Set<string>();
   const inDegree = new Map<string, number>();
   const outDegree = new Map<string, number>();
-  for (const edge of edges) {
-    if (edge.kind !== "changed_internal") continue;
-    outDegree.set(edge.from, (outDegree.get(edge.from) ?? 0) + 1);
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  for (const e of edges) {
+    if (e.kind !== "changed_internal") continue;
+    const pairKey = `${e.from}\0${e.to}`;
+    if (distinctPairs.has(pairKey)) continue;
+    distinctPairs.add(pairKey);
+    outDegree.set(e.from, (outDegree.get(e.from) ?? 0) + 1);
+    inDegree.set(e.to, (inDegree.get(e.to) ?? 0) + 1);
   }
 
-  const riskCounts: Record<DiffRiskCategory, number> = {
+  const riskSummary: Record<DiffRiskCategory, number> = {
     af_ledger_or_control: 0,
     db_migration: 0,
     path_anomaly: 0,
@@ -952,72 +861,48 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
     supply_chain_or_ci: 0,
     test_or_gate_surface: 0,
   };
-
   let totalAdded = 0;
   let totalDeleted = 0;
   let binaryFileCount = 0;
   const highRiskFiles: string[] = [];
 
-  const nodes: DiffWalkthroughNode[] = entries.map((entry) => {
-    totalAdded += entry.added;
-    totalDeleted += entry.deleted;
-    if (entry.isBinary) binaryFileCount += 1;
-    const risk = classifyDiffPathRisk(entry.path, entry.previousPath);
-    for (const category of risk.riskCategories) {
-      riskCounts[category] += 1;
-    }
-    if (risk.isHighRisk) {
-      highRiskFiles.push(entry.path);
-    }
-    return Object.freeze({
-      path: entry.path,
-      ...(entry.previousPath ? { previousPath: entry.previousPath } : {}),
-      scope: scopeOfPath(entry.path),
-      added: entry.added,
-      deleted: entry.deleted,
-      totalLoc: entry.totalLoc,
-      isBinary: entry.isBinary,
-      riskCategories: risk.riskCategories,
-      isHighRisk: risk.isHighRisk,
-      inDegree: inDegree.get(entry.path) ?? 0,
-      outDegree: outDegree.get(entry.path) ?? 0,
-    });
-  });
+  const nodes = Object.freeze(
+    entries.map((entry) => {
+      totalAdded += entry.added;
+      totalDeleted += entry.deleted;
+      if (entry.isBinary) binaryFileCount += 1;
+      const risk = classifyDiffPathRisk(entry.path, entry.previousPath);
+      for (const cat of risk.riskCategories) riskSummary[cat] += 1;
+      if (risk.isHighRisk) highRiskFiles.push(entry.path);
+      return Object.freeze({
+        path: entry.path,
+        ...(entry.previousPath ? { previousPath: entry.previousPath } : {}),
+        scope: scopeOfPath(entry.path),
+        added: entry.added,
+        deleted: entry.deleted,
+        totalLoc: entry.totalLoc,
+        isBinary: entry.isBinary,
+        riskCategories: risk.riskCategories,
+        isHighRisk: risk.isHighRisk,
+        inDegree: inDegree.get(entry.path) ?? 0,
+        outDegree: outDegree.get(entry.path) ?? 0,
+      });
+    }),
+  );
 
   const totalLoc = totalAdded + totalDeleted;
-  const splitReasons: DiffSplitReason[] = [];
-  if (totalLoc > maxLocThreshold) {
-    splitReasons.push("loc_exceeded");
-  }
-  if (nodes.length > maxFilesThreshold) {
-    splitReasons.push("files_exceeded");
-  }
-
-  const suggestedClusters = buildSuggestedClusters(nodes, edges);
-  const splitAdvisory: DiffSplitAdvisory = Object.freeze({
-    recommended: splitReasons.length > 0,
-    reasons: Object.freeze(splitReasons),
+  const reasons: DiffSplitReason[] = [];
+  if (totalLoc > maxLocThreshold) reasons.push("loc_exceeded");
+  if (nodes.length > maxFilesThreshold) reasons.push("files_exceeded");
+  const splitAdvisory = Object.freeze({
+    recommended: reasons.length > 0,
+    reasons: Object.freeze(reasons),
     totalLoc,
     fileCount: nodes.length,
     maxLocThreshold,
     maxFilesThreshold,
-    suggestedClusters,
+    suggestedClusters: buildSuggestedClusters(nodes, edges),
   });
-
-  const internalEdgeCount = edges.filter((e) => e.kind === "changed_internal").length;
-  const externalEdgeCount = edges.filter((e) => e.kind === "external").length;
-
-  const riskSummary: Record<DiffRiskCategory, number> = {
-    af_ledger_or_control: riskCounts.af_ledger_or_control,
-    db_migration: riskCounts.db_migration,
-    path_anomaly: riskCounts.path_anomaly,
-    security_boundary: riskCounts.security_boundary,
-    supply_chain_or_ci: riskCounts.supply_chain_or_ci,
-    test_or_gate_surface: riskCounts.test_or_gate_surface,
-  };
-  for (const key of ALL_RISK_CATEGORIES) {
-    riskSummary[key] = riskCounts[key];
-  }
 
   const summary = Object.freeze({
     fileCount: nodes.length,
@@ -1026,34 +911,34 @@ export function buildDiffWalkthrough(input: BuildDiffWalkthroughInput): DiffWalk
     totalLoc,
     binaryFileCount,
     highRiskFileCount: highRiskFiles.length,
-    internalEdgeCount,
-    externalEdgeCount,
+    internalEdgeCount: edges.filter((e) => e.kind === "changed_internal").length,
+    externalEdgeCount: edges.filter((e) => e.kind === "external").length,
   });
-
-  const frozenNodes = Object.freeze(nodes);
-  const frozenEdges = Object.freeze(edges);
-  const frozenHighRiskFiles = Object.freeze(highRiskFiles);
-  const frozenRiskSummary = Object.freeze(riskSummary);
-
-  const canonicalPayload = JSON.stringify({
-    schema: "afdesk-diff-walkthrough/1",
-    summary,
-    splitAdvisory,
-    riskSummary: frozenRiskSummary,
-    highRiskFiles: frozenHighRiskFiles,
-    nodes: frozenNodes,
-    edges: frozenEdges,
-  });
-  const graphDigest = createHash("sha256").update(canonicalPayload, "utf8").digest("hex");
+  const frozenRisk = Object.freeze(riskSummary);
+  const frozenHighRisk = Object.freeze(highRiskFiles);
+  const graphDigest = createHash("sha256")
+    .update(
+      JSON.stringify({
+        schema: "afdesk-diff-walkthrough/1",
+        summary,
+        splitAdvisory,
+        riskSummary: frozenRisk,
+        highRiskFiles: frozenHighRisk,
+        nodes,
+        edges,
+      }),
+      "utf8",
+    )
+    .digest("hex");
 
   return Object.freeze({
     schema: "afdesk-diff-walkthrough/1",
     summary,
     splitAdvisory,
-    riskSummary: frozenRiskSummary,
-    highRiskFiles: frozenHighRiskFiles,
-    nodes: frozenNodes,
-    edges: frozenEdges,
+    riskSummary: frozenRisk,
+    highRiskFiles: frozenHighRisk,
+    nodes,
+    edges,
     graphDigest,
   });
 }

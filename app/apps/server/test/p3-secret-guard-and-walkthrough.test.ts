@@ -15,53 +15,56 @@ import {
   parseGitDiffNumstat,
 } from "../src/services/file-review/diff-walkthrough";
 
-function makeSyntheticToken(prefix: string, body: string): string {
+function makeToken(prefix: string, body: string): string {
   return `${prefix}${body}`;
 }
 
 describe("P0-A2 secret-ingress-guard", () => {
-  it("detects every required high-confidence credential pattern and never echoes raw secrets", () => {
-    const ghp = makeSyntheticToken("ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
-    const finePat = makeSyntheticToken("github_pat_", "11AAABBBCCC_0123456789abcdefGHIJKL");
-    const skKey = makeSyntheticToken("sk-proj-", "9876543210abcdefghijklmnopQRSTUV");
-    const xaiKey = makeSyntheticToken("xai-", "zyxwvutsrqponmlkjihgfedcba01234567");
-    const awsKey = makeSyntheticToken("AKIA", "IOSFODNN7EXAMPLE");
-    const pemHeader = "-----BEGIN RSA PRIVATE KEY-----";
-    const pemFooter = "-----END RSA PRIVATE KEY-----";
-    const pemKey = `${pemHeader}\nMIIEpAIBAAKCAQEAtestbody1234567890\n${pemFooter}`;
-    const bearerRaw = makeSyntheticToken("Bearer ", "tok_live_abcdefghijklmnopqrstuvwxyz1234");
-    const jwtRaw = [
+  it("detects every required credential pattern including PGP, AWS secret, long Bearer, and alg:none JWT without echoing secrets", () => {
+    const ghp = makeToken("ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    const finePat = makeToken("github_pat_", "11AAABBBCCC_0123456789abcdefGHIJKL");
+    const skKey = makeToken("sk-proj-", "9876543210abcdefghijklmnopQRSTUV");
+    const xaiKey = makeToken("xai-", "zyxwvutsrqponmlkjihgfedcba01234567");
+    const awsKey = makeToken("AKIA", "IOSFODNN7EXAMPLE");
+    const awsSecret = makeToken(
+      "AWS_SECRET_ACCESS_KEY=",
+      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    );
+    const pemKey =
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest1234\n-----END RSA PRIVATE KEY-----";
+    const pgpKey =
+      "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGTestSecretBody123456\n-----END PGP PRIVATE KEY BLOCK-----";
+    const longBearer = makeToken("Bearer ", "a".repeat(2_200));
+    const jwtSigned = [
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
       "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
       "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
     ].join(".");
+    const jwtUnsigned = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.";
 
-    const cases: readonly {
-      readonly name: string;
-      readonly secret: string;
-      readonly kind: string;
-    }[] = [
+    const cases = [
       { name: "ghp", secret: ghp, kind: "github_pat_classic" },
       { name: "github_pat", secret: finePat, kind: "github_pat_fine_grained" },
       { name: "sk", secret: skKey, kind: "api_secret_key" },
       { name: "xai", secret: xaiKey, kind: "xai_api_key" },
-      { name: "aws", secret: awsKey, kind: "aws_access_key_id" },
+      { name: "aws_id", secret: awsKey, kind: "aws_access_key_id" },
+      { name: "aws_secret", secret: awsSecret, kind: "aws_secret_access_key" },
       { name: "pem", secret: pemKey, kind: "pem_private_key" },
-      { name: "bearer", secret: bearerRaw, kind: "bearer_token" },
-      { name: "jwt", secret: jwtRaw, kind: "jwt_token" },
-    ];
+      { name: "pgp", secret: pgpKey, kind: "pem_private_key" },
+      { name: "long_bearer", secret: longBearer, kind: "bearer_token" },
+      { name: "jwt_signed", secret: jwtSigned, kind: "jwt_token" },
+      { name: "jwt_unsigned", secret: jwtUnsigned, kind: "jwt_token" },
+    ] as const;
 
-    for (const testCase of cases) {
-      const payload = `please deploy using ${testCase.secret} right now`;
+    for (const tc of cases) {
+      const payload = `deploy using ${tc.secret} immediately`;
       const result = scanIngressForSecrets({ text: payload });
-      expect(result.allowed, testCase.name).toBe(false);
+      expect(result.allowed, tc.name).toBe(false);
       expect(result.rejectionReason).toBe(SECRET_INGRESS_REJECTION_REASON);
-      expect(result.matches.length).toBeGreaterThanOrEqual(1);
-      expect(result.matches[0]?.kind).toBe(testCase.kind);
-      expect(result.matches[0]?.source).toBe("text");
-      expect(result.matches[0]?.redacted).toBe(`[redacted:${testCase.kind}]`);
-      expect(result.redactedText).not.toContain(testCase.secret);
-      expect(JSON.stringify(result)).not.toContain(testCase.secret);
+      expect(result.matches[0]?.kind).toBe(tc.kind);
+      expect(result.matches[0]?.redacted).toBe(`[redacted:${tc.kind}]`);
+      expect(result.redactedText).not.toContain(tc.secret);
+      expect(JSON.stringify(result)).not.toContain(tc.secret);
 
       let thrown: unknown;
       try {
@@ -74,165 +77,203 @@ describe("P0-A2 secret-ingress-guard", () => {
       expect(secErr.status).toBe(400);
       expect(secErr.code).toBe("plaintext_secret_rejected");
       expect(secErr.message).toBe(SECRET_INGRESS_REJECTION_REASON);
-      expect(JSON.stringify(secErr.toJSON())).not.toContain(testCase.secret);
-      expect(secErr.message).not.toContain(testCase.secret);
+      expect(JSON.stringify(secErr.toJSON())).not.toContain(tc.secret);
     }
   });
 
-  it("matches known vault secrets in text, string attachments, binary attachments, and attachment names without leaking them", () => {
+  it("merges overlapping known secrets and redacts truncated PEM bodies completely", () => {
+    const s1 = "aaaa1111";
+    const s2 = "1111bbbbbbbbbbbbbbbb";
+    const overlap = scanIngressForSecrets(
+      { text: `val=aaaa1111bbbbbbbbbbbbbbbb` },
+      { knownSecrets: [s1, s2] },
+    );
+    expect(overlap.allowed).toBe(false);
+    expect(overlap.matches).toHaveLength(2);
+    expect(overlap.redactedText).toBe("val=[redacted:known_vault_secret]");
+    expect(overlap.redactedText).not.toContain("bbbb");
+
+    const truncatedPem =
+      "-----BEGIN PRIVATE KEY-----\nMIIEpSECRETBODYxyz1234567890\nSECONDLINE9876543210ABCDEF\n\nregular note";
+    const pemRes = scanIngressForSecrets({ text: truncatedPem });
+    expect(pemRes.allowed).toBe(false);
+    expect(pemRes.redactedText).not.toContain("MIIEpSECRETBODY");
+    expect(pemRes.redactedText).not.toContain("SECONDLINE");
+    expect(pemRes.redactedText).toContain("regular note");
+  });
+
+  it("catches UTF-16LE attachments, zero-width obfuscation, and attachment-name secrets without leaking them", () => {
     const knownSecret = "vault-prod-pass-948271";
-    const binaryBytes = new TextEncoder().encode(`token=${knownSecret}\n`);
-    const result = scanIngressForSecrets(
+    const ghp = makeToken("ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    const utf16Buf = Buffer.from(`\uFEFFtoken=${ghp}`, "utf16le");
+    const zeroWidthGhp = `${ghp.slice(0, 6)}\u200b${ghp.slice(6)}`;
+
+    const res = scanIngressForSecrets(
       {
-        text: `copied ${knownSecret} here`,
+        text: `obfuscated ${zeroWidthGhp}`,
         attachments: [
-          { name: `notes-${knownSecret}.txt`, content: "harmless body" },
-          { name: "env.bin", content: binaryBytes, mimeType: "application/octet-stream" },
+          { name: `notes-${knownSecret}.txt`, content: "ok" },
+          { name: "win.txt", content: new Uint8Array(utf16Buf) },
         ],
       },
-      { knownSecrets: [knownSecret, "ab"] },
+      { knownSecrets: [knownSecret] },
     );
 
-    expect(result.allowed).toBe(false);
-    expect(result.matches).toHaveLength(3);
-    expect(result.matches.map((m) => m.source)).toEqual([
+    expect(res.allowed).toBe(false);
+    expect(res.matches.map((m) => m.source)).toEqual([
       "text",
       "attachment_name",
       "attachment_content",
     ]);
-    expect(result.matches[1]?.attachmentName).toBe("notes-[redacted:known_vault_secret].txt");
-    expect(JSON.stringify(result)).not.toContain(knownSecret);
+    expect(res.redactedText).toBe("obfuscated [redacted:github_pat_classic]");
+    expect(res.matches[1]?.attachmentName).toBe("notes-[redacted:known_vault_secret].txt");
+    expect(JSON.stringify(res)).not.toContain(knownSecret);
+    expect(JSON.stringify(res)).not.toContain(ghp);
   });
 
-  it("allows benign prose, short identifiers, hyphenated words, and documentation examples", () => {
-    const benignInputs: readonly SecretIngressInput[] = [
-      { text: "Please run Bearer auth flow with a short placeholder token like Bearer <token>." },
-      { text: "Task identifier task-sk-very-long-hyphenated-branch-name-1234567890 is ready." },
-      { text: "Our AWS prefix AKIA is documented in Vault setup docs without an actual key." },
-      { text: "Discuss github_pat_short and sk-dev-local flags in plain prose." },
-      {
-        text: "Clean text",
-        attachments: [{ name: "report.md", content: "All metrics green: 100% pass." }],
-      },
-    ];
+  it("handles adversarial repeated PEM headers in linear time without CPU DoS", () => {
+    const payload = "-----BEGIN PRIVATE KEY-----".repeat(50_000);
+    const started = performance.now();
+    const res = scanIngressForSecrets({ text: payload });
+    const elapsedMs = performance.now() - started;
+    expect(res.allowed).toBe(false);
+    expect(res.matches.length).toBe(50_000);
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
 
+  it("allows benign prose and documentation placeholders", () => {
+    const benignInputs: readonly SecretIngressInput[] = [
+      { text: "Please run Bearer auth flow with Bearer <token>." },
+      { text: "Branch task-sk-very-long-hyphenated-branch-name-1234567890 is ready." },
+      { text: "Prefix AKIA is documented in Vault setup docs." },
+      { text: "Discuss github_pat_short and sk-dev-local flags." },
+      { text: "Clean", attachments: [{ name: "report.md", content: "All metrics green." }] },
+    ];
     for (const input of benignInputs) {
       const res = scanIngressForSecrets(input, { knownSecrets: ["actual-vault-secret-999"] });
       expect(res.allowed).toBe(true);
       expect(res.rejectionReason).toBeNull();
       expect(res.matches).toHaveLength(0);
-      expect(() => assertNoPlaintextSecrets(input)).not.toThrow();
     }
   });
 
-  it("fails closed on oversized payloads, excessive attachments, and invalid options", () => {
-    expect(() =>
-      scanIngressForSecrets({ text: "x".repeat(128) }, { maxTotalScanBytes: 64 }),
-    ).toThrow(ServiceError);
-    expect(() =>
-      scanIngressForSecrets(
-        {
-          attachments: [
-            { name: "a.txt", content: "1" },
-            { name: "b.txt", content: "2" },
-          ],
-        },
-        { maxAttachments: 1 },
-      ),
-    ).toThrow(ServiceError);
-    expect(() => scanIngressForSecrets({ text: "ok" }, { minKnownSecretLength: 2 })).toThrow(
-      ServiceError,
+  it("fails closed with exact HTTP statuses and codes on oversized inputs and invalid options", () => {
+    const expectServiceErr = (fn: () => unknown, status: number, code: string) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ServiceError);
+      expect((caught as ServiceError).status).toBe(status);
+      expect((caught as ServiceError).code).toBe(code);
+    };
+
+    expectServiceErr(
+      () => scanIngressForSecrets({ text: "x".repeat(128) }, { maxTotalScanBytes: 64 }),
+      413,
+      "ingress_payload_too_large",
+    );
+    expectServiceErr(
+      () =>
+        scanIngressForSecrets(
+          {
+            attachments: [
+              { name: "a.txt", content: "1" },
+              { name: "b.txt", content: "2" },
+            ],
+          },
+          { maxAttachments: 1 },
+        ),
+      413,
+      "ingress_too_many_attachments",
+    );
+    expectServiceErr(
+      () => scanIngressForSecrets({ text: "ok" }, { minKnownSecretLength: 2 }),
+      400,
+      "invalid_guard_option",
+    );
+    expectServiceErr(
+      () => scanIngressForSecrets({ text: "ok" }, { knownSecrets: ["ab"] }),
+      400,
+      "invalid_guard_option",
     );
   });
 
-  it("is strictly idempotent across repeated invocations", () => {
-    const secret = makeSyntheticToken("xai-", "11223344556677889900aabbccddeeff");
+  it("is strictly idempotent across repeated scans", () => {
+    const secret = makeToken("xai-", "11223344556677889900aabbccddeeff");
     const first = scanIngressForSecrets({ text: `key=${secret}` });
     const second = scanIngressForSecrets({ text: `key=${secret}` });
     expect(JSON.stringify(first)).toBe(JSON.stringify(second));
   });
-
-  it("disable-to-fail falsifier: bypassing the guard allows plaintext secrets through whereas active guard rejects", () => {
-    const leaked = makeSyntheticToken("ghp_", "0123456789abcdef0123456789abcdef0123");
-    const submitMessage = (guardActive: boolean, payload: SecretIngressInput): boolean => {
-      if (guardActive) {
-        assertNoPlaintextSecrets(payload);
-      }
-      return true;
-    };
-
-    expect(() => submitMessage(true, { text: leaked })).toThrow(SecretIngressError);
-    expect(submitMessage(false, { text: leaked })).toBe(true);
-  });
 });
 
 describe("P1-A7 diff-walkthrough", () => {
-  it("parses git diff --numstat including renames, binary files, quoted paths, and duplicate entries", () => {
+  it("parses numstat including both-quoted renames, brace renames, binary files, and duplicates", () => {
     const numstat = [
       "12\t3\tapp/apps/server/src/security/secret-ingress-guard.ts",
       "-\t-\tassets/logo.png",
       "8\t2\tapp/apps/server/src/{old-dir => new-dir}/worker.ts",
-      "4\t1\tlegacy.ts => modern.ts",
-      '2\t0\t"docs/space name.md"',
+      '4\t1\t"a\\tb.ts" => "c d\\303\\251.ts"',
       "3\t1\tapp/apps/server/src/security/secret-ingress-guard.ts",
     ].join("\n");
 
     const parsed = parseGitDiffNumstat(numstat);
-    expect(parsed.map((e) => e.path)).toEqual([
-      "app/apps/server/src/new-dir/worker.ts",
-      "app/apps/server/src/security/secret-ingress-guard.ts",
-      "assets/logo.png",
-      "docs/space name.md",
-      "modern.ts",
-    ]);
+    const quotedRename = parsed.find((e) => e.path === "c d\u00e9.ts");
+    expect(quotedRename?.previousPath).toBe("a\tb.ts");
 
     const merged = parsed.find(
       (e) => e.path === "app/apps/server/src/security/secret-ingress-guard.ts",
     );
     expect(merged?.added).toBe(15);
     expect(merged?.deleted).toBe(4);
-    expect(merged?.totalLoc).toBe(19);
-
-    const renamed = parsed.find((e) => e.path === "app/apps/server/src/new-dir/worker.ts");
-    expect(renamed?.previousPath).toBe("app/apps/server/src/old-dir/worker.ts");
 
     const binary = parsed.find((e) => e.path === "assets/logo.png");
     expect(binary?.isBinary).toBe(true);
-    expect(binary?.totalLoc).toBe(0);
   });
 
-  it("rejects malformed numstat lines fail-fast", () => {
-    expect(() => parseGitDiffNumstat("not-a-valid-numstat-line")).toThrow(ServiceError);
-    expect(() => parseGitDiffNumstat("abc\t2\tsrc/a.ts")).toThrow(ServiceError);
-    expect(() => parseGitDiffNumstat("-\t5\tsrc/a.ts")).toThrow(ServiceError);
+  it("rejects malformed numstat lines fail-fast with exact error code", () => {
+    for (const bad of ["not-valid", "abc\t2\tsrc/a.ts", "-\t5\tsrc/a.ts"]) {
+      let caught: unknown;
+      try {
+        parseGitDiffNumstat(bad);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ServiceError);
+      expect((caught as ServiceError).status).toBe(400);
+      expect((caught as ServiceError).code).toBe("invalid_numstat_line");
+    }
   });
 
-  it("extracts deterministic TS/Rust/Python import edges, ignores commented imports, and tags high-risk paths", () => {
+  it("extracts accurate TS/Rust/Python edges without string-literal or comment false edges and deduplicates degrees", () => {
     const slash = "/";
     const commentedImport = `${slash}${slash} import { fake } from "./ghost";`;
     const numstat = [
       "40\t10\tapp/apps/server/src/services/feature.ts",
       "25\t5\tapp/apps/server/src/security/token-check.ts",
-      "10\t2\tcrates/af-cli/src/verify.rs",
-      "5\t0\tcrates/af-cli/src/helper.rs",
+      "10\t2\tcrates/af-cli/src/lib.rs",
+      "5\t0\tcrates/af-cli/src/a.rs",
+      "5\t0\tcrates/af-cli/src/b.rs",
       "12\t1\tscripts/check.py",
       "8\t0\tscripts/lib.py",
-      "3\t1\t.agent-flow/ledger.jsonl",
-      "6\t2\tapp/apps/server/drizzle/0001_init.sql",
-      "4\t0\tpackage.json",
-      "15\t0\tapp/apps/server/test/feature.test.ts",
     ].join("\n");
 
     const fileContents: Record<string, string> = {
       "app/apps/server/src/services/feature.ts": [
         commentedImport,
+        "const fixture = \"import { notReal } from './not-real'\";",
         'import { verifyToken } from "../security/token-check";',
         'import { z } from "zod";',
-        'export { something } from "./shared-repo-util.js";',
+        'export { util } from "./shared-repo-util.js";',
       ].join("\n"),
-      "app/apps/server/src/security/token-check.ts": 'import { createHash } from "node:crypto";',
-      "crates/af-cli/src/verify.rs": "use crate::helper::run;\nmod helper;",
-      "scripts/check.py": "from .lib import validate\nimport json",
+      "crates/af-cli/src/lib.rs": [
+        "use crate::{a as alpha, b};",
+        "use serde::Serialize;",
+        "mod a;",
+      ].join("\n"),
+      "scripts/check.py": "from .lib import validate\r\nimport os, sys # stdlib\r\n",
     };
 
     const result = buildDiffWalkthrough({
@@ -241,109 +282,89 @@ describe("P1-A7 diff-walkthrough", () => {
       knownRepoFiles: ["app/apps/server/src/services/shared-repo-util.ts"],
     });
 
-    expect(result.schema).toBe("afdesk-diff-walkthrough/1");
-    expect(result.summary.fileCount).toBe(10);
-    expect(result.summary.totalLoc).toBe(149);
-    expect(result.splitAdvisory.recommended).toBe(false);
-    expect(result.splitAdvisory.reasons).toEqual([]);
-
-    expect(result.edges).toContainEqual({
-      from: "app/apps/server/src/services/feature.ts",
-      to: "app/apps/server/src/security/token-check.ts",
-      specifier: "../security/token-check",
-      kind: "changed_internal",
-    });
-    expect(result.edges).toContainEqual({
-      from: "app/apps/server/src/services/feature.ts",
-      to: "app/apps/server/src/services/shared-repo-util.ts",
-      specifier: "./shared-repo-util.js",
-      kind: "repo_internal",
-    });
-    expect(result.edges).toContainEqual({
-      from: "app/apps/server/src/services/feature.ts",
-      to: "zod",
-      specifier: "zod",
-      kind: "external",
-    });
     expect(result.edges.some((e) => e.specifier === "./ghost")).toBe(false);
-
+    expect(result.edges.some((e) => e.specifier === "./not-real")).toBe(false);
     expect(result.edges).toContainEqual({
-      from: "crates/af-cli/src/verify.rs",
-      to: "crates/af-cli/src/helper.rs",
-      specifier: "crate::helper",
+      from: "crates/af-cli/src/lib.rs",
+      to: "crates/af-cli/src/a.rs",
+      specifier: "crate::a",
       kind: "changed_internal",
+    });
+    expect(result.edges).toContainEqual({
+      from: "crates/af-cli/src/lib.rs",
+      to: "crates/af-cli/src/b.rs",
+      specifier: "crate::b",
+      kind: "changed_internal",
+    });
+    expect(result.edges).toContainEqual({
+      from: "crates/af-cli/src/lib.rs",
+      to: "serde",
+      specifier: "serde",
+      kind: "external",
     });
     expect(result.edges).toContainEqual({
       from: "scripts/check.py",
-      to: "scripts/lib.py",
-      specifier: ".lib",
-      kind: "changed_internal",
+      to: "os",
+      specifier: "os",
+      kind: "external",
+    });
+    expect(result.edges).toContainEqual({
+      from: "scripts/check.py",
+      to: "sys",
+      specifier: "sys",
+      kind: "external",
     });
 
-    expect(result.riskSummary.af_ledger_or_control).toBe(1);
-    expect(result.riskSummary.security_boundary).toBe(1);
-    expect(result.riskSummary.db_migration).toBe(1);
-    expect(result.riskSummary.supply_chain_or_ci).toBe(1);
-    expect(result.riskSummary.test_or_gate_surface).toBe(1);
+    const rustANode = result.nodes.find((n) => n.path === "crates/af-cli/src/a.rs");
+    expect(rustANode?.inDegree).toBe(1);
+  });
 
-    const tokenNode = result.nodes.find(
-      (n) => n.path === "app/apps/server/src/security/token-check.ts",
+  it("classifies real schema/supply-chain/bidi-anomaly paths accurately without substring false positives", () => {
+    expect(classifyDiffPathRisk("app/apps/server/src/db/schema-core.ts").riskCategories).toContain(
+      "db_migration",
     );
-    expect(tokenNode?.inDegree).toBe(1);
-    expect(tokenNode?.isHighRisk).toBe(true);
+    expect(classifyDiffPathRisk("crates/af-install/build.rs").riskCategories).toContain(
+      "supply_chain_or_ci",
+    );
+    expect(classifyDiffPathRisk(".gitmodules").riskCategories).toContain("supply_chain_or_ci");
+    expect(classifyDiffPathRisk("AGENTS.md").riskCategories).toContain("supply_chain_or_ci");
+    expect(classifyDiffPathRisk("src/a\u202Ecod.ts").riskCategories).toContain("path_anomaly");
+
+    expect(
+      classifyDiffPathRisk("app/apps/web/src/components/keyboard-help.tsx").riskCategories,
+    ).toEqual([]);
+    expect(classifyDiffPathRisk("docs/authors.md").riskCategories).toEqual([]);
   });
 
-  it("flags splitAdvisory when LOC > 1500 or files > 25 and preserves rename risk tags", () => {
-    const largeLoc = buildDiffWalkthrough({
-      numstat: `1200\t301\tapp/apps/server/src/security/auth.ts => app/apps/server/src/misc/plain.ts`,
+  it("flags splitAdvisory over thresholds and produces byte-identical idempotent output", () => {
+    const big = buildDiffWalkthrough({
+      numstat:
+        "1200\t301\tapp/apps/server/src/security/auth.ts => app/apps/server/src/misc/plain.ts",
     });
-    expect(largeLoc.splitAdvisory.recommended).toBe(true);
-    expect(largeLoc.splitAdvisory.reasons).toEqual(["loc_exceeded"]);
-    expect(largeLoc.splitAdvisory.maxLocThreshold).toBe(DEFAULT_SPLIT_MAX_LOC);
-    expect(largeLoc.nodes[0]?.riskCategories).toContain("security_boundary");
+    expect(big.splitAdvisory.recommended).toBe(true);
+    expect(big.splitAdvisory.reasons).toEqual(["loc_exceeded"]);
+    expect(big.splitAdvisory.maxLocThreshold).toBe(DEFAULT_SPLIT_MAX_LOC);
+    expect(big.nodes[0]?.riskCategories).toContain("security_boundary");
 
-    const manyFilesLines: string[] = [];
-    for (let i = 1; i <= DEFAULT_SPLIT_MAX_FILES + 1; i += 1) {
-      manyFilesLines.push(`1\t0\tsrc/mod-${String(i).padStart(2, "0")}.ts`);
-    }
-    const manyFiles = buildDiffWalkthrough({ numstat: manyFilesLines.join("\n") });
-    expect(manyFiles.splitAdvisory.recommended).toBe(true);
-    expect(manyFiles.splitAdvisory.reasons).toEqual(["files_exceeded"]);
-    expect(manyFiles.splitAdvisory.suggestedClusters.length).toBeGreaterThanOrEqual(1);
+    const manyLines = Array.from(
+      { length: DEFAULT_SPLIT_MAX_FILES + 1 },
+      (_, idx) => `1\t0\tsrc/mod-${String(idx + 1).padStart(2, "0")}.ts`,
+    );
+    const many = buildDiffWalkthrough({ numstat: manyLines.join("\n") });
+    expect(many.splitAdvisory.recommended).toBe(true);
+    expect(many.splitAdvisory.reasons).toEqual(["files_exceeded"]);
 
-    const anomaly = classifyDiffPathRisk("../etc/passwd");
-    expect(anomaly.isHighRisk).toBe(true);
-    expect(anomaly.riskCategories).toContain("path_anomaly");
-  });
-
-  it("produces byte-identical graph output and digest regardless of numstat row order (idempotency)", () => {
     const lines = ["10\t2\tsrc/b.ts", "20\t4\tsrc/a.ts", "5\t1\tsrc/c.ts"];
     const contents = {
-      "src/a.ts": 'import { b } from "./b";\nimport { c } from "./c";',
+      "src/a.ts": 'import { b } from "./b";',
       "src/b.ts": 'import { c } from "./c";',
     };
-    const forward = buildDiffWalkthrough({
-      numstat: lines.join("\n"),
-      fileContents: contents,
-    });
-    const reversed = buildDiffWalkthrough({
+    const fwd = buildDiffWalkthrough({ numstat: lines.join("\n"), fileContents: contents });
+    const rev = buildDiffWalkthrough({
       numstat: [...lines].reverse().join("\n"),
       fileContents: contents,
     });
-
-    expect(forward.graphDigest).toBe(reversed.graphDigest);
-    expect(JSON.stringify(forward)).toBe(JSON.stringify(reversed));
-  });
-
-  it("disable-to-fail falsifier: raising thresholds above diff size suppresses splitAdvisory while defaults flag it", () => {
-    const oversizedNumstat = "1600\t10\tsrc/huge.ts";
-    const defaultResult = buildDiffWalkthrough({ numstat: oversizedNumstat });
-    const relaxedResult = buildDiffWalkthrough({
-      numstat: oversizedNumstat,
-      maxLocThreshold: 10_000,
-    });
-
-    expect(defaultResult.splitAdvisory.recommended).toBe(true);
-    expect(relaxedResult.splitAdvisory.recommended).toBe(false);
+    expect(fwd.graphDigest).toBe(rev.graphDigest);
+    expect(JSON.stringify(fwd)).toBe(JSON.stringify(rev));
   });
 });

@@ -7,7 +7,8 @@ export const DEFAULT_MAX_TOTAL_SCAN_BYTES = 4 * 1024 * 1024;
 export const MAX_ALLOWED_SCAN_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_ATTACHMENTS = 64;
 export const MAX_ALLOWED_ATTACHMENTS = 256;
-const MAX_PEM_BLOCK_SPAN_CHARS = 65_536;
+export const MAX_KNOWN_SECRETS_COUNT = 128;
+export const MAX_KNOWN_SECRET_LENGTH = 4_096;
 
 export type SecretPatternKind =
   | "github_pat_classic"
@@ -15,6 +16,7 @@ export type SecretPatternKind =
   | "api_secret_key"
   | "xai_api_key"
   | "aws_access_key_id"
+  | "aws_secret_access_key"
   | "pem_private_key"
   | "bearer_token"
   | "jwt_token"
@@ -45,9 +47,6 @@ export interface RedactedSecretMatch {
   readonly source: SecretIngressSource;
   readonly attachmentIndex?: number;
   readonly attachmentName?: string;
-  readonly start: number;
-  readonly end: number;
-  readonly length: number;
   readonly redacted: string;
 }
 
@@ -101,6 +100,12 @@ interface RawSpanMatch {
   readonly end: number;
 }
 
+interface NormalizedView {
+  readonly normalized: string;
+  readonly rawStartByNormIdx: readonly number[];
+  readonly rawEndByNormIdx: readonly number[];
+}
+
 const PATTERN_PRIORITY: Readonly<Record<SecretPatternKind, number>> = {
   pem_private_key: 1,
   github_pat_fine_grained: 2,
@@ -108,36 +113,39 @@ const PATTERN_PRIORITY: Readonly<Record<SecretPatternKind, number>> = {
   xai_api_key: 4,
   api_secret_key: 5,
   aws_access_key_id: 6,
-  bearer_token: 7,
-  jwt_token: 8,
-  known_vault_secret: 9,
+  aws_secret_access_key: 7,
+  bearer_token: 8,
+  jwt_token: 9,
+  known_vault_secret: 10,
 };
 
-const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY-----/g;
-const PEM_END_PREFIX = "-----END ";
-const PEM_END_SUFFIX = "PRIVATE KEY-----";
+const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
+const PEM_END_RE = /-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
+const PEM_BODY_LINE_RE =
+  /^[ \t]*(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*)[ \t]*$/;
+const INVISIBLE_CHAR_RE = /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
 
 const CREDENTIAL_PATTERNS: readonly PatternSpec[] = [
   {
     kind: "github_pat_fine_grained",
     priority: PATTERN_PRIORITY.github_pat_fine_grained,
-    regex: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,255}(?![A-Za-z0-9_])/g,
+    regex: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])/g,
   },
   {
     kind: "github_pat_classic",
     priority: PATTERN_PRIORITY.github_pat_classic,
-    regex: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,255}(?![A-Za-z0-9_])/g,
+    regex: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/g,
   },
   {
     kind: "xai_api_key",
     priority: PATTERN_PRIORITY.xai_api_key,
-    regex: /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{20,255}(?![A-Za-z0-9_-])/g,
+    regex: /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
   },
   {
     kind: "api_secret_key",
     priority: PATTERN_PRIORITY.api_secret_key,
     regex:
-      /(?<![A-Za-z0-9_-])sk-(?:ant-|proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,255}(?![A-Za-z0-9_-])/g,
+      /(?<![A-Za-z0-9_-])sk-(?:ant-|proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
   },
   {
     kind: "aws_access_key_id",
@@ -145,20 +153,27 @@ const CREDENTIAL_PATTERNS: readonly PatternSpec[] = [
     regex: /(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])/g,
   },
   {
+    kind: "aws_secret_access_key",
+    priority: PATTERN_PRIORITY.aws_secret_access_key,
+    regex:
+      /(?<![A-Za-z0-9_])aws_secret_access_key[ \t]*[:=][ \t]*["']?[A-Za-z0-9/+=]{40}["']?(?![A-Za-z0-9/+=])/gi,
+  },
+  {
     kind: "bearer_token",
     priority: PATTERN_PRIORITY.bearer_token,
-    regex:
-      /(?<![A-Za-z0-9_-])Bearer[ \t]+[A-Za-z0-9._~+\-/]{20,2048}={0,2}(?![A-Za-z0-9._~+\-/=])/gi,
+    regex: /(?<![A-Za-z0-9_-])Bearer[ \t]+[A-Za-z0-9._~+\-/]{20,}={0,2}(?![A-Za-z0-9._~+\-/=])/gi,
   },
   {
     kind: "jwt_token",
     priority: PATTERN_PRIORITY.jwt_token,
     regex:
-      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
+      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])/g,
   },
 ];
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+const utf16LeDecoder = new TextDecoder("utf-16le", { fatal: false });
+const utf16BeDecoder = new TextDecoder("utf-16be", { fatal: false });
 
 function redactTagFor(kind: SecretPatternKind): string {
   return `[redacted:${kind}]`;
@@ -186,10 +201,23 @@ function normalizeKnownSecrets(
   minLength: number,
 ): readonly string[] {
   if (!knownSecrets || knownSecrets.length === 0) return [];
+  if (knownSecrets.length > MAX_KNOWN_SECRETS_COUNT) {
+    throw badRequest(
+      `knownSecrets exceeds maximum count (${MAX_KNOWN_SECRETS_COUNT})`,
+      "invalid_guard_option",
+    );
+  }
   const unique = new Set<string>();
   for (const secret of knownSecrets) {
-    if (typeof secret !== "string") continue;
-    if (secret.length < minLength) continue;
+    if (typeof secret !== "string") {
+      throw badRequest("Each known secret must be a string", "invalid_guard_option");
+    }
+    if (secret.length < minLength || secret.length > MAX_KNOWN_SECRET_LENGTH) {
+      throw badRequest(
+        `Each known secret length must be between ${minLength} and ${MAX_KNOWN_SECRET_LENGTH}`,
+        "invalid_guard_option",
+      );
+    }
     unique.add(secret);
   }
   return [...unique].sort((a, b) => {
@@ -198,32 +226,97 @@ function normalizeKnownSecrets(
   });
 }
 
+function buildNormalizedView(value: string): NormalizedView {
+  const chars: string[] = [];
+  const rawStartByNormIdx: number[] = [];
+  const rawEndByNormIdx: number[] = [];
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i);
+    if (cp === undefined) break;
+    const rawLen = cp > 0xffff ? 2 : 1;
+    const rawUnit = value.slice(i, i + rawLen);
+    if (!INVISIBLE_CHAR_RE.test(rawUnit)) {
+      const folded = rawUnit.normalize("NFKC");
+      for (let j = 0; j < folded.length; j += 1) {
+        chars.push(folded[j] ?? "");
+        rawStartByNormIdx.push(i);
+        rawEndByNormIdx.push(i + rawLen);
+      }
+    }
+    i += rawLen;
+  }
+  return {
+    normalized: chars.join(""),
+    rawStartByNormIdx,
+    rawEndByNormIdx,
+  };
+}
+
+function consumeTruncatedPemBody(value: string, startAfterHeader: number, limit: number): number {
+  let cursor = startAfterHeader;
+  while (cursor < limit) {
+    let lineEnd = value.indexOf("\n", cursor);
+    if (lineEnd === -1 || lineEnd >= limit) {
+      lineEnd = limit;
+    }
+    const lineContent = value.slice(cursor, lineEnd).replace(/\r$/, "");
+    if (lineContent.length === 0) {
+      if (cursor === startAfterHeader && lineEnd < limit) {
+        cursor = lineEnd + 1;
+        continue;
+      }
+      break;
+    }
+    if (!PEM_BODY_LINE_RE.test(lineContent)) {
+      break;
+    }
+    cursor = lineEnd < limit ? lineEnd + 1 : limit;
+  }
+  return cursor;
+}
+
 function collectPemMatches(value: string, out: RawSpanMatch[]): void {
+  const begins: { readonly start: number; readonly end: number }[] = [];
   PEM_BEGIN_RE.lastIndex = 0;
   let match = PEM_BEGIN_RE.exec(value);
   while (match !== null) {
-    const start = match.index;
-    let end = start + match[0].length;
-    const windowEnd = Math.min(value.length, end + MAX_PEM_BLOCK_SPAN_CHARS);
-    const searchSlice = value.slice(end, windowEnd);
-    const endPrefixPos = searchSlice.indexOf(PEM_END_PREFIX);
-    if (endPrefixPos >= 0) {
-      const endSuffixPos = searchSlice.indexOf(
-        PEM_END_SUFFIX,
-        endPrefixPos + PEM_END_PREFIX.length,
-      );
-      if (endSuffixPos >= 0 && endSuffixPos - endPrefixPos <= 64) {
-        end = end + endSuffixPos + PEM_END_SUFFIX.length;
-      }
+    begins.push({ start: match.index, end: match.index + match[0].length });
+    match = PEM_BEGIN_RE.exec(value);
+  }
+  if (begins.length === 0) return;
+
+  const ends: { readonly start: number; readonly end: number }[] = [];
+  PEM_END_RE.lastIndex = 0;
+  match = PEM_END_RE.exec(value);
+  while (match !== null) {
+    ends.push({ start: match.index, end: match.index + match[0].length });
+    match = PEM_END_RE.exec(value);
+  }
+
+  let endCursor = 0;
+  let consumedUntil = -1;
+  for (let i = 0; i < begins.length; i += 1) {
+    const begin = begins[i];
+    if (!begin || begin.start < consumedUntil) continue;
+    const nextBeginStart = begins[i + 1]?.start ?? value.length;
+    while (endCursor < ends.length && (ends[endCursor]?.start ?? 0) < begin.end) {
+      endCursor += 1;
+    }
+    const candidateEnd = ends[endCursor];
+    let spanEnd: number;
+    if (candidateEnd && candidateEnd.start < nextBeginStart) {
+      spanEnd = candidateEnd.end;
+      endCursor += 1;
+    } else {
+      spanEnd = consumeTruncatedPemBody(value, begin.end, nextBeginStart);
     }
     out.push({
       kind: "pem_private_key",
       priority: PATTERN_PRIORITY.pem_private_key,
-      start,
-      end,
+      start: begin.start,
+      end: spanEnd,
     });
-    PEM_BEGIN_RE.lastIndex = end;
-    match = PEM_BEGIN_RE.exec(value);
+    consumedUntil = spanEnd;
   }
 }
 
@@ -261,35 +354,55 @@ function collectKnownSecretMatches(
         start: cursor,
         end: cursor + secret.length,
       });
-      cursor = value.indexOf(secret, cursor + secret.length);
+      cursor = value.indexOf(secret, cursor + 1);
     }
   }
 }
 
-function resolveNonOverlappingSpans(raw: readonly RawSpanMatch[]): readonly RawSpanMatch[] {
+function deduplicateAndSortSpans(raw: readonly RawSpanMatch[]): readonly RawSpanMatch[] {
   if (raw.length === 0) return [];
-  const sorted = [...raw].sort((a, b) => {
+  const unique = new Map<string, RawSpanMatch>();
+  for (const span of raw) {
+    const key = `${span.start}:${span.end}:${span.kind}`;
+    if (!unique.has(key)) {
+      unique.set(key, span);
+    }
+  }
+  return [...unique.values()].sort((a, b) => {
     if (a.start !== b.start) return a.start - b.start;
-    const lenA = a.end - a.start;
-    const lenB = b.end - b.start;
-    if (lenA !== lenB) return lenB - lenA;
+    const lenDiff = b.end - b.start - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
     return a.priority - b.priority;
   });
-  const kept: RawSpanMatch[] = [];
-  let lastEnd = -1;
+}
+
+function mergeOverlappingSpans(sorted: readonly RawSpanMatch[]): readonly RawSpanMatch[] {
+  if (sorted.length === 0) return [];
+  const merged: RawSpanMatch[] = [];
   for (const span of sorted) {
-    if (span.start < lastEnd) continue;
-    kept.push(span);
-    lastEnd = span.end;
+    const prev = merged[merged.length - 1];
+    if (!prev || span.start > prev.end) {
+      merged.push({ ...span });
+      continue;
+    }
+    const kind = span.priority < prev.priority ? span.kind : prev.kind;
+    const priority = Math.min(prev.priority, span.priority);
+    merged[merged.length - 1] = {
+      kind,
+      priority,
+      start: prev.start,
+      end: Math.max(prev.end, span.end),
+    };
   }
-  return kept;
+  return merged;
 }
 
 function applySinglePassRedaction(value: string, spans: readonly RawSpanMatch[]): string {
-  if (spans.length === 0) return value;
+  const merged = mergeOverlappingSpans(spans);
+  if (merged.length === 0) return value;
   const parts: string[] = [];
   let cursor = 0;
-  for (const span of spans) {
+  for (const span of merged) {
     if (span.start > cursor) {
       parts.push(value.slice(cursor, span.start));
     }
@@ -307,11 +420,57 @@ function scanStringValue(value: string, knownSecrets: readonly string[]): readon
   const raw: RawSpanMatch[] = [];
   collectPatternMatches(value, raw);
   collectKnownSecretMatches(value, knownSecrets, raw);
-  return resolveNonOverlappingSpans(raw);
+
+  const view = buildNormalizedView(value);
+  if (view.normalized !== value && view.normalized.length > 0) {
+    const normMatches: RawSpanMatch[] = [];
+    collectPatternMatches(view.normalized, normMatches);
+    collectKnownSecretMatches(view.normalized, knownSecrets, normMatches);
+    for (const nm of normMatches) {
+      const mappedStart = view.rawStartByNormIdx[nm.start];
+      const mappedEnd = view.rawEndByNormIdx[nm.end - 1];
+      if (mappedStart !== undefined && mappedEnd !== undefined && mappedEnd > mappedStart) {
+        raw.push({
+          kind: nm.kind,
+          priority: nm.priority,
+          start: mappedStart,
+          end: mappedEnd,
+        });
+      }
+    }
+  }
+  return deduplicateAndSortSpans(raw);
 }
 
-function byteLengthOfText(value: string): number {
-  return Buffer.byteLength(value, "utf8");
+function decodeAttachmentBytes(bytes: Uint8Array): readonly string[] {
+  const decoded: string[] = [];
+  if (bytes.byteLength >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+      decoded.push(utf16LeDecoder.decode(bytes.subarray(2)));
+      return decoded;
+    }
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+      decoded.push(utf16BeDecoder.decode(bytes.subarray(2)));
+      return decoded;
+    }
+  }
+  decoded.push(utf8Decoder.decode(bytes));
+  const sampleLen = Math.min(bytes.byteLength, 512);
+  if (sampleLen >= 8 && bytes.byteLength % 2 === 0) {
+    let evenZeros = 0;
+    let oddZeros = 0;
+    for (let i = 0; i < sampleLen; i += 2) {
+      if (bytes[i] === 0) evenZeros += 1;
+      if (bytes[i + 1] === 0) oddZeros += 1;
+    }
+    const pairs = sampleLen / 2;
+    if (oddZeros >= pairs * 0.4) {
+      decoded.push(utf16LeDecoder.decode(bytes));
+    } else if (evenZeros >= pairs * 0.4) {
+      decoded.push(utf16BeDecoder.decode(bytes));
+    }
+  }
+  return decoded;
 }
 
 function toRedactedMatch(
@@ -328,9 +487,6 @@ function toRedactedMatch(
           attachmentName: attachmentMeta.safeName,
         }
       : {}),
-    start: span.start,
-    end: span.end,
-    length: span.end - span.start,
     redacted: redactTagFor(span.kind),
   });
 }
@@ -380,18 +536,15 @@ export function scanIngressForSecrets(
     );
   }
 
-  let totalBytes = 0;
-  if (input.text !== undefined) {
-    totalBytes += byteLengthOfText(input.text);
-  }
+  let totalBytes = input.text !== undefined ? Buffer.byteLength(input.text, "utf8") : 0;
   for (const attachment of attachments) {
     if (!attachment || typeof attachment !== "object" || typeof attachment.name !== "string") {
       throw badRequest("Each attachment must include a string name", "invalid_ingress_input");
     }
-    totalBytes += byteLengthOfText(attachment.name);
+    totalBytes += Buffer.byteLength(attachment.name, "utf8");
     if (attachment.content === undefined) continue;
     if (typeof attachment.content === "string") {
-      totalBytes += byteLengthOfText(attachment.content);
+      totalBytes += Buffer.byteLength(attachment.content, "utf8");
     } else if (attachment.content instanceof Uint8Array) {
       totalBytes += attachment.content.byteLength;
     } else {
@@ -401,7 +554,6 @@ export function scanIngressForSecrets(
       );
     }
   }
-
   if (totalBytes > maxTotalScanBytes) {
     throw new ServiceError(
       413,
@@ -423,8 +575,7 @@ export function scanIngressForSecrets(
   }
 
   for (let index = 0; index < attachments.length; index += 1) {
-    const attachment = attachments[index];
-    if (!attachment) continue;
+    const attachment = attachments[index] as SecretIngressAttachment;
     const nameSpans = scanStringValue(attachment.name, knownSecrets);
     const safeName =
       nameSpans.length > 0 ? applySinglePassRedaction(attachment.name, nameSpans) : attachment.name;
@@ -432,13 +583,15 @@ export function scanIngressForSecrets(
       matches.push(toRedactedMatch(span, "attachment_name", { index, safeName }));
     }
     if (attachment.content === undefined) continue;
-    const decoded =
+    const candidates =
       typeof attachment.content === "string"
-        ? attachment.content
-        : utf8Decoder.decode(attachment.content);
-    const contentSpans = scanStringValue(decoded, knownSecrets);
-    for (const span of contentSpans) {
-      matches.push(toRedactedMatch(span, "attachment_content", { index, safeName }));
+        ? [attachment.content]
+        : decodeAttachmentBytes(attachment.content);
+    for (const decoded of candidates) {
+      const contentSpans = scanStringValue(decoded, knownSecrets);
+      for (const span of contentSpans) {
+        matches.push(toRedactedMatch(span, "attachment_content", { index, safeName }));
+      }
     }
   }
 
