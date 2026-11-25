@@ -92,7 +92,7 @@ export function BotTemplatesModal({
         aria-modal="true"
         aria-label="Bot templates gallery"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-5xl flex-col gap-3 overflow-hidden rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_24px_60px_-16px_oklch(0_0_0/72%)]"
+        className="flex max-h-[88vh] w-full max-w-[960px] flex-col gap-3 overflow-hidden rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_24px_60px_-16px_oklch(0_0_0/72%)]"
       >
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
           <div>
@@ -235,11 +235,19 @@ export function BotTemplatesModal({
                     ) : null}
                   </div>
 
-                  <div className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      대화 미리보기
+                  <div
+                    data-testid="template-first-message-preview"
+                    className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                        대화 미리보기 · 첫 메시지는 이렇게 옵니다
+                      </span>
+                      <ToneBadge tone="idle" glyph="idle">
+                        설치 전 미리보기
+                      </ToneBadge>
                     </div>
-                    <pre className="mt-1.5 whitespace-pre-wrap font-sans text-[11.5px] leading-[1.5] text-foreground">
+                    <pre className="mt-1.5 whitespace-pre-wrap font-sans text-[11.5px] leading-[1.55] text-foreground">
                       {activeTemplate.sampleChatMd}
                     </pre>
                   </div>
@@ -257,11 +265,19 @@ export function BotTemplatesModal({
                     </ol>
                   </div>
 
-                  <div>
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-                      Comes with
+                  <div
+                    data-testid="template-bundle-disclosure"
+                    className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                        함께 설치됩니다 · Comes with
+                      </span>
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        예약 작업은 일시정지 상태로 추가
+                      </span>
                     </div>
-                    <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px]">
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
                       {activeTemplate.integrations.map((conn) => {
                         const connected = conn.state === "connected";
                         return (
@@ -281,8 +297,8 @@ export function BotTemplatesModal({
                         </ToneBadge>
                       ))}
                       {activeTemplate.defaultTriggers.map((tr) => (
-                        <ToneBadge key={`${tr.label}:${tr.whenKo}`} tone="idle" glyph="queued">
-                          {tr.whenKo}
+                        <ToneBadge key={`${tr.label}:${tr.whenKo}`} tone="idle" glyph="paused">
+                          {tr.whenKo} (일시정지)
                         </ToneBadge>
                       ))}
                     </div>

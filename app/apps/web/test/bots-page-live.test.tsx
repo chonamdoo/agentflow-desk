@@ -635,8 +635,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       });
     });
 
-    const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
+    fireEvent.click(screen.getByRole("button", { name: /Chief of Staff/ }));
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     await waitFor(() => {
       expect(FakeEventSource.instances).toHaveLength(1);
     });
@@ -660,8 +660,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(screen.getByTestId("live-computer-frame-panel")).toBeTruthy();
     });
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "Take control" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "Hand back" }));
+    const livePanel = screen.getByTestId("live-computer-panel");
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Take control" }));
+    fireEvent.click(within(livePanel).getByRole("button", { name: "Hand back" }));
     await waitFor(() => {
       const controlActions = calls
         .filter(
@@ -674,8 +675,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(controlActions).toEqual(expect.arrayContaining(["take_control", "hand_back"]));
     });
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
+    fireEvent.click(screen.getByTestId("live-computer-toggle-btn"));
     expect(stream.closed).toBe(true);
+
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Permissions" }));
     fireEvent.change(screen.getByLabelText("Autonomy level"), { target: { value: "1" } });
     await waitFor(() => {
       expect(

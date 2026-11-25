@@ -180,7 +180,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     });
 
     const inspector = screen.getByTestId("bot-inspector");
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
+    const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
+    fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
 
     const toggleBtn = await screen.findByTestId("routine-toggle-rt-watch");
     expect(toggleBtn.textContent).toBe("활성화");

@@ -863,11 +863,13 @@ export function BotsPage({
   return (
     <div ref={pageScrollRef} className="h-full overflow-y-auto" data-testid="bots-page">
       <div className="flex flex-col gap-4 p-4">
-        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-xl border border-border bg-card/90 px-4 py-2.5 backdrop-blur">
+        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-[14px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-4 py-2.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] backdrop-blur">
           <MobileNavButton />
           <div className="mr-auto flex items-center gap-2">
-            <h1 className="text-sm font-semibold text-foreground">Bot Workspace</h1>
-            <span className="rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+            <h1 className="break-keep text-[15px] font-semibold tracking-tight text-foreground">
+              Bot Workspace
+            </h1>
+            <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
               {bots.length} bots
             </span>
           </div>
@@ -880,7 +882,7 @@ export function BotsPage({
               setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
-            className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+            className="inline-flex items-center justify-center rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1 text-xs font-semibold text-[var(--action-ink,var(--background))] transition-opacity hover:opacity-90 disabled:opacity-45"
           >
             + New Bot
           </button>
@@ -889,10 +891,10 @@ export function BotsPage({
             data-testid="estop-toggle-btn"
             disabled={estopBusy}
             onClick={handleToggleEstop}
-            className={`rounded-md border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
+            className={`rounded-[9px] border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
               status?.estop
-                ? "border-status-done/40 bg-status-done/15 text-status-done hover:bg-status-done/25"
-                : "border-destructive/50 bg-destructive/15 text-destructive hover:bg-destructive hover:text-white"
+                ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_45%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_16%,transparent)] text-[var(--done,var(--status-done))] hover:opacity-90"
+                : "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_45%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] text-[var(--failed,var(--status-failed))] hover:bg-[var(--failed,var(--status-failed))] hover:text-white"
             }`}
           >
             {status?.estop ? "Release E-STOP" : "Engage E-STOP"}

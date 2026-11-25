@@ -313,7 +313,9 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       "팀 위임 실행",
     );
 
-    fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    const routinesDisclosure = within(inspector).getByTestId("inspector-disclosure-routines");
+    fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
     expect(
       within(inspector).getByTestId("routine-test-run-bot-ui-1:daily-pr-check").textContent,
     ).toBe("안전 테스트 실행");

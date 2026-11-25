@@ -14,6 +14,13 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  ANTI_LOOP_CONDITIONS,
+  BOT_COMPUTER_STATES,
+  type BotComputerState,
+  ROOM_STATES,
+  type RoomState,
+} from "@/components/ui/fsm";
 import { type CodeDenClient, serverOrigin, useClient } from "@/lib/api";
 import {
   orderSuggestions,
@@ -53,14 +60,7 @@ import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { WorkBoardPanel } from "./work-board-panel";
 
-export type BotInspectorTab =
-  | "overview"
-  | "live_computer"
-  | "memory_notes"
-  | "permissions"
-  | "routines"
-  | "library_vault"
-  | "usage";
+export type BotInspectorTab = "overview" | "permissions" | "history";
 
 export interface LiveComputerFrame {
   readonly seq?: number;
@@ -206,18 +206,43 @@ export interface BotWorkspaceProps {
   readonly listProjectSlashCommands?: CodeDenClient["listProjectSlashCommands"];
 }
 
-const CORE_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
+const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
   { id: "overview", label: "Overview" },
-  { id: "routines", label: "Routines" },
   { id: "permissions", label: "Permissions" },
+  { id: "history", label: "History" },
 ];
 
-const SECONDARY_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
-  { id: "live_computer", label: "Live Computer" },
-  { id: "memory_notes", label: "Memory Notes" },
-  { id: "library_vault", label: "Library / Vault" },
-  { id: "usage", label: "Usage" },
+const BOT_COMPUTER_STATE_ORDER: readonly BotComputerState[] = [
+  "BLOCKED_RECOVERY",
+  "AUTONOMOUS",
+  "WAITING_HUMAN_WALL",
+  "WAITING_APPROVAL",
+  "HUMAN_CONTROL",
+  "HANDBACK_VERIFIED",
 ];
+
+const ROOM_STATE_ORDER: readonly RoomState[] = [
+  "IDLE",
+  "ROUTING",
+  "TURN_ACTIVE",
+  "AWAITING_OWNER",
+  "HALTED_LOOP",
+  "HALTED_BUDGET",
+  "ESTOPPED",
+];
+
+function mapComputerStateToFsm(state: BotRosterItem["computerState"]): BotComputerState {
+  if (state === "bot_control") return "AUTONOMOUS";
+  if (state === "wall_wait") return "WAITING_HUMAN_WALL";
+  if (state === "human_control") return "HUMAN_CONTROL";
+  return "HANDBACK_VERIFIED";
+}
+
+function mapRoomStatusToFsm(status: BotRoomSummary["activeChainStatus"]): RoomState {
+  if (status === "running") return "TURN_ACTIVE";
+  if (status === "halted_loop") return "HALTED_LOOP";
+  return "IDLE";
+}
 
 const WORK_RECENT_CAP = 5;
 
@@ -469,6 +494,8 @@ export function BotWorkspace({
   const [expandedEphemeralBotId, setExpandedEphemeralBotId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
+  const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
+  const [liveComputerOpen, setLiveComputerOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
   const [runPrompt, setRunPrompt] = useState("");
   const [runPromptCaret, setRunPromptCaret] = useState(0);
@@ -569,11 +596,17 @@ export function BotWorkspace({
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
   const hasFrameSubscriber = Boolean(onSubscribeComputerFrames);
+  const botHoldsScreen = Boolean(
+    activeBot &&
+      (activeBot.computerState !== "idle" ||
+        (liveComputerFrame && liveComputerFrame.botId === activeBot.botId)),
+  );
+  const showLiveComputerPanel =
+    selectedView === "bot" && Boolean(activeBotId) && botHoldsScreen && liveComputerOpen;
 
   useEffect(() => {
     if (
-      !inspectorOpen ||
-      inspectorTab !== "live_computer" ||
+      !showLiveComputerPanel ||
       !activeBotId ||
       !hasFrameSubscriber ||
       !subscribeFramesRef.current
@@ -584,7 +617,7 @@ export function BotWorkspace({
     return () => {
       unsubscribe();
     };
-  }, [inspectorOpen, inspectorTab, activeBotId, hasFrameSubscriber]);
+  }, [showLiveComputerPanel, activeBotId, hasFrameSubscriber]);
 
   const visibleStudios = useMemo(() => {
     const q = workSearch.trim().toLowerCase();
@@ -615,6 +648,8 @@ export function BotWorkspace({
     setInternalSelectedBotId(botId);
     onSelectBot?.(botId);
     setSelectedView("bot");
+    setLiveComputerOpen(false);
+    setRoutinesDisclosureOpen(false);
   };
 
   const activeComputerMeta = activeBot ? COMPUTER_STATE_META[activeBot.computerState] : null;
@@ -1359,7 +1394,8 @@ export function BotWorkspace({
                       data-testid="bot-guidance-routines-btn"
                       onClick={() => {
                         setInspectorOpen(true);
-                        setInspectorTab("routines");
+                        setInspectorTab("overview");
+                        setRoutinesDisclosureOpen(true);
                       }}
                       className={AF_BTN_SECONDARY}
                     >
@@ -1382,6 +1418,240 @@ export function BotWorkspace({
                     </button>
                   ) : null}
                 </div>
+              </div>
+            ) : null}
+
+            {botHoldsScreen ? (
+              <div
+                data-testid="live-computer-banner"
+                style={toneSurfaceStyle(activeComputerMeta?.tone ?? "running")}
+                className="flex flex-col gap-3 rounded-[12px] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BotCharacter
+                      seed={`${activeBot.botId}:${activeBot.name}`}
+                      state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                      size={32}
+                      ground="var(--s1, var(--card))"
+                      testId="live-computer-banner-avatar"
+                    />
+                    <div className="min-w-0">
+                      <div
+                        className="font-semibold"
+                        style={{ color: TONE_VARS[activeComputerMeta?.tone ?? "running"] }}
+                      >
+                        {activeBot.computerState === "human_control"
+                          ? "입력 소유자: 사람 — 봇 관측 완전 차단"
+                          : `Live Computer · ${BOT_COMPUTER_STATES[mapComputerStateToFsm(activeBot.computerState)].labelKo}`}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        {activeBot.computerState === "human_control"
+                          ? "프레임·DOM·키 입력·네트워크 본문 전송이 전면 차단됩니다."
+                          : "봇이 화면을 점유하고 있을 때만 실시간 화면과 제어권 인계를 표시합니다."}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ToneBadge
+                      tone={activeComputerMeta?.tone ?? "idle"}
+                      glyph={activeBot.computerState === "human_control" ? "lock" : "working"}
+                    >
+                      {liveComputerConnected && showLiveComputerPanel
+                        ? "STREAM LIVE"
+                        : mapComputerStateToFsm(activeBot.computerState)}
+                    </ToneBadge>
+                    <button
+                      type="button"
+                      data-testid="live-computer-toggle-btn"
+                      aria-expanded={showLiveComputerPanel}
+                      onClick={() => setLiveComputerOpen((prev) => !prev)}
+                      className={AF_BTN_SECONDARY}
+                    >
+                      {showLiveComputerPanel ? "Live Computer 닫기" : "Live Computer"}
+                    </button>
+                  </div>
+                </div>
+
+                {showLiveComputerPanel ? (
+                  <div
+                    data-testid="live-computer-panel"
+                    className="flex flex-col gap-3 border-t border-[var(--line,var(--border))] pt-3"
+                  >
+                    <div
+                      style={toneSurfaceStyle(activeComputerMeta?.tone ?? "idle")}
+                      className="flex flex-wrap items-center gap-3 rounded-[12px] p-3"
+                    >
+                      <BotCharacter
+                        seed={`${activeBot.botId}:${activeBot.name}`}
+                        state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                        size={38}
+                        ground="var(--s1, var(--card))"
+                        testId="live-computer-bot-avatar"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="text-[12.5px] font-semibold"
+                          style={{ color: TONE_VARS[activeComputerMeta?.tone ?? "idle"] }}
+                        >
+                          {activeBot.computerState === "human_control"
+                            ? "입력 소유자: 사람 — 봇 관측 완전 차단"
+                            : `제어 상태: ${activeBot.computerState}`}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          {activeBot.computerState === "human_control"
+                            ? "프레임·DOM·키 입력·네트워크 본문 전송이 모두 차단됩니다. 캐릭터 눈가림으로 차단 상태를 표시합니다."
+                            : "인계는 데스크톱 로컬 전용 · SafeEgressGuard 프록시 작동"}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onTakeControl?.(activeBot.botId)}
+                          className={AF_BTN_ACTION}
+                        >
+                          Take control
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onHandBackControl?.(activeBot.botId)}
+                          className={AF_BTN_SECONDARY}
+                        >
+                          Hand back
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      data-testid="live-computer-fsm-states"
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {BOT_COMPUTER_STATE_ORDER.map((fsmState) => {
+                        const meta = BOT_COMPUTER_STATES[fsmState];
+                        const isCurrent =
+                          mapComputerStateToFsm(activeBot.computerState) === fsmState;
+                        return (
+                          <span
+                            key={fsmState}
+                            data-active={isCurrent ? "true" : "false"}
+                            style={isCurrent ? tonePillStyle(meta.tone) : undefined}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                              isCurrent
+                                ? "border-transparent font-bold"
+                                : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground"
+                            }`}
+                            title={meta.labelKo}
+                          >
+                            <span
+                              className="size-1.5 rounded-full"
+                              style={{ background: TONE_VARS[meta.tone] }}
+                            />
+                            <span>{fsmState}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+
+                    {liveComputerFrame && liveComputerFrame.botId === activeBot.botId ? (
+                      <div
+                        data-testid="live-computer-frame-panel"
+                        className="overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]"
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
+                            <span className="truncate text-foreground">
+                              {liveComputerFrame.url ?? "about:blank"}
+                            </span>
+                          </span>
+                          <span className="shrink-0 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-0.5 text-[10px]">
+                            {liveComputerFrame.arbiterOwner
+                              ? `owner:${liveComputerFrame.arbiterOwner}`
+                              : "frame"}
+                          </span>
+                        </div>
+                        <div className="p-2.5">
+                          {liveComputerFrame.previewUrl ? (
+                            <img
+                              src={liveComputerFrame.previewUrl}
+                              alt={`Live computer frame for ${activeBot.name}`}
+                              className="max-h-48 w-full rounded-[8px] border border-[var(--line,var(--border))] object-contain"
+                            />
+                          ) : (
+                            <div className="rounded-[8px] border border-dashed border-[var(--line-2,var(--border))] px-3 py-5 text-center font-mono text-[11px] text-muted-foreground">
+                              {liveComputerFrame.redacted
+                                ? "HUMAN CONTROL / REDACTED FRAME"
+                                : `Frame #${liveComputerFrame.seq ?? 0}`}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                        <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
+                          제어권 상태
+                        </p>
+                        <div className="flex flex-col gap-1">
+                          {ARBITER_OWNERS.map((item) => {
+                            const isCurrent = activeArbiterOwner === item.id;
+                            return (
+                              <div key={item.id} className="flex items-center gap-2 text-[11px]">
+                                <span
+                                  className="size-2 shrink-0 rounded-full"
+                                  style={{
+                                    background: TONE_VARS[item.tone],
+                                    opacity: isCurrent ? 1 : 0.3,
+                                  }}
+                                />
+                                <span
+                                  className={`font-mono ${isCurrent ? "font-bold text-foreground" : "text-muted-foreground"}`}
+                                >
+                                  {item.id}
+                                </span>
+                                <span className="truncate text-[10px] text-muted-foreground">
+                                  {item.note}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                        <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
+                          차단 대응 단계 (W0–W5)
+                        </p>
+                        <div className="flex flex-col gap-1">
+                          {WALL_STAGES.map((stage) => {
+                            const highlight =
+                              activeBot.computerState === "wall_wait" && stage.code === "W4";
+                            return (
+                              <div
+                                key={stage.code}
+                                className="flex items-center gap-1.5 text-[11px]"
+                              >
+                                <span className="rounded-[5px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-1 py-px font-mono text-[9.5px] text-muted-foreground">
+                                  {stage.code}
+                                </span>
+                                <span
+                                  className={
+                                    highlight
+                                      ? "font-semibold text-foreground"
+                                      : "text-muted-foreground"
+                                  }
+                                >
+                                  {stage.label}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -1688,13 +1958,42 @@ export function BotWorkspace({
                 >
                   {ROOM_CHAIN_META[activeRoom.activeChainStatus].label}
                 </ToneBadge>
-                <ToneBadge tone="taint" glyph="alert">
+                <ToneBadge tone="taint" glyph="alert" testId="room-taint-indicator">
                   {activeRoom.activeChainStatus === "halted_loop"
                     ? "외부 입력 감지 · 확인 필수"
-                    : "직접 실행 가능"}
+                    : "단조 오염 추적 · 직접 실행 가능"}
                 </ToneBadge>
               </div>
             </header>
+
+            <div
+              data-testid="room-fsm-states"
+              className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+            >
+              {ROOM_STATE_ORDER.map((roomState) => {
+                const meta = ROOM_STATES[roomState];
+                const isCurrent = mapRoomStatusToFsm(activeRoom.activeChainStatus) === roomState;
+                return (
+                  <span
+                    key={roomState}
+                    data-active={isCurrent ? "true" : "false"}
+                    style={isCurrent ? tonePillStyle(meta.tone) : undefined}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                      isCurrent
+                        ? "border-transparent font-bold"
+                        : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground"
+                    }`}
+                    title={meta.labelKo}
+                  >
+                    <span
+                      className="size-1.5 rounded-full"
+                      style={{ background: TONE_VARS[meta.tone] }}
+                    />
+                    <span>{roomState}</span>
+                  </span>
+                );
+              })}
+            </div>
 
             {activeRoom.activeChainStatus === "halted_loop" ? (
               <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">
@@ -1713,23 +2012,27 @@ export function BotWorkspace({
             ) : null}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3">
+              <div
+                data-testid="room-anti-loop-banner"
+                className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+              >
                 <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                  무한 반복 방지
+                  무한 반복 방지 ({ANTI_LOOP_CONDITIONS.length}대 조건)
                 </p>
-                <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-y-1 text-[11px]">
-                  <dt className="text-muted-foreground">최대 전달 횟수</dt>
-                  <dd className="font-mono text-foreground">≤ 6</dd>
-                  <dt className="text-muted-foreground">같은 경로 중복 차단</dt>
-                  <dd className="font-mono text-foreground">
-                    {activeRoom.activeChainStatus === "halted_loop" ? "HALTED" : "OK"}
-                  </dd>
-                  <dt className="text-muted-foreground">봇 방문</dt>
-                  <dd className="font-mono text-foreground">≤ 2</dd>
-                  <dt className="text-muted-foreground">중복 요청 확인</dt>
-                  <dd className="font-mono text-foreground">unique</dd>
-                  <dt className="text-muted-foreground">최대 실행 시간</dt>
-                  <dd className="font-mono text-foreground">30분 상한</dd>
+                <dl className="kv text-[11px]">
+                  {ANTI_LOOP_CONDITIONS.map((cond) => (
+                    <div key={cond.id} className="contents">
+                      <dt className="text-muted-foreground" title={cond.descriptionKo}>
+                        {cond.label}
+                      </dt>
+                      <dd className="font-mono text-foreground">
+                        {cond.id === "duplicate_edge" &&
+                        activeRoom.activeChainStatus === "halted_loop"
+                          ? "HALTED"
+                          : cond.limit}
+                      </dd>
+                    </div>
+                  ))}
                 </dl>
               </div>
 
@@ -1737,7 +2040,7 @@ export function BotWorkspace({
                 <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
                   보안 실행 기록
                 </p>
-                <dl className="grid grid-cols-[minmax(0,112px)_minmax(0,1fr)] gap-y-1 text-[11px]">
+                <dl className="kv text-[11px]">
                   <dt className="text-muted-foreground">room_id</dt>
                   <dd className="truncate font-mono text-foreground">{activeRoom.roomId}</dd>
                   <dt className="text-muted-foreground">root_principal</dt>
@@ -1751,6 +2054,29 @@ export function BotWorkspace({
                 </dl>
               </div>
             </div>
+
+            {afProjects.length > 0 ? (
+              <div
+                data-testid="room-af-delegation-link"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-foreground">
+                    연결된 af 코딩 위임 · {afProjects[0]?.name}
+                  </div>
+                  <p className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
+                    여기에는 승인·머지 실행 버튼이 없습니다.
+                  </p>
+                </div>
+                <a
+                  href={`/projects/${encodeURIComponent(afProjects[0]?.id ?? "")}`}
+                  className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold underline underline-offset-2"
+                  style={{ color: TONE_VARS.human }}
+                >
+                  af 워크플로에서 열기
+                </a>
+              </div>
+            ) : null}
 
             <div
               className={`${AF_SURFACE_WELL} px-3 py-2 font-mono text-[10.5px] text-muted-foreground`}
@@ -1771,9 +2097,9 @@ export function BotWorkspace({
           <div
             role="tablist"
             aria-label="Inspector tabs"
-            className="flex flex-nowrap items-center gap-1 overflow-x-auto whitespace-nowrap rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-1"
+            className="grid grid-cols-3 items-center gap-1 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-1"
           >
-            {CORE_INSPECTOR_TABS.map((tab) => {
+            {INSPECTOR_TABS.map((tab) => {
               const active = inspectorTab === tab.id;
               return (
                 <button
@@ -1782,30 +2108,7 @@ export function BotWorkspace({
                   role="tab"
                   aria-selected={active}
                   onClick={() => setInspectorTab(tab.id)}
-                  className={`shrink-0 rounded-[8px] px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                    active
-                      ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-            <span
-              aria-hidden="true"
-              className="mx-0.5 h-4 w-px shrink-0 bg-[var(--line,var(--border))]"
-            />
-            {SECONDARY_INSPECTOR_TABS.map((tab) => {
-              const active = inspectorTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setInspectorTab(tab.id)}
-                  className={`shrink-0 rounded-[8px] px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                  className={`rounded-[8px] px-2.5 py-1.5 text-[11.5px] font-semibold transition-colors ${
                     active
                       ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
                       : "text-muted-foreground hover:text-foreground"
@@ -1822,7 +2125,7 @@ export function BotWorkspace({
             className="flex flex-col gap-3 text-xs text-foreground"
           >
             {inspectorTab === "overview" ? (
-              <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-2.5">
                 <div className="flex items-center gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
                   <BotCharacter
                     seed={`${activeBot.botId}:${activeBot.name}`}
@@ -1846,7 +2149,7 @@ export function BotWorkspace({
                     <StatusGlyph kind="shield" className="size-3.5" />
                     <span>요약</span>
                   </p>
-                  <dl className="grid grid-cols-[minmax(0,104px)_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-[11px]">
+                  <dl className="kv text-[11px]">
                     <dt className="font-semibold text-muted-foreground">상태</dt>
                     <dd className="font-mono text-foreground">{activeBot.status}</dd>
                     <dt className="font-semibold text-muted-foreground">실행 권한</dt>
@@ -1859,6 +2162,185 @@ export function BotWorkspace({
                     </dd>
                   </dl>
                 </div>
+
+                <details
+                  open={routinesDisclosureOpen}
+                  onToggle={(event) => setRoutinesDisclosureOpen(event.currentTarget.open)}
+                  data-testid="inspector-disclosure-routines"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                    <span>Routines</span>
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      {activeBot.routines.length}
+                    </span>
+                  </summary>
+                  <div data-testid="inspector-panel-routines" className="mt-2.5">
+                    <RoutineEditor
+                      botId={activeBot.botId}
+                      routines={activeBot.routines}
+                      estopActive={estopActive}
+                      onToggleRoutine={(routineId, paused) =>
+                        onToggleRoutine?.(activeBot.botId, routineId, paused)
+                      }
+                      onRoutineSaved={onRefreshWorkspace}
+                    />
+                  </div>
+                </details>
+
+                <details
+                  data-testid="inspector-disclosure-memory"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                    <span>Memory Notes</span>
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      {activeBot.memoryNotes.length}
+                    </span>
+                  </summary>
+                  <ul
+                    className={`${AF_SURFACE_LIST} mt-2.5 divide-y divide-[var(--line,var(--border))]`}
+                  >
+                    {activeBot.memoryNotes.length === 0 ? (
+                      <li className="p-3 text-center text-muted-foreground">
+                        저장된 메모리 노트가 없습니다.
+                      </li>
+                    ) : (
+                      activeBot.memoryNotes.map((note) => {
+                        const statusTone: ToneKey =
+                          note.status === "quarantined"
+                            ? "taint"
+                            : note.status === "pending"
+                              ? "needs"
+                              : "done";
+                        return (
+                          <li key={note.noteId} className="flex flex-col gap-1 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-foreground">{note.title}</span>
+                              <ToneBadge tone={statusTone}>{note.status}</ToneBadge>
+                            </div>
+                            <div className="font-mono text-[10.5px] text-muted-foreground">
+                              출처: {note.provenance} · 상태: {note.status}
+                              {note.expiresAt ? ` · 만료: ${note.expiresAt}` : ""}
+                            </div>
+                          </li>
+                        );
+                      })
+                    )}
+                  </ul>
+                </details>
+
+                <details
+                  data-testid="inspector-disclosure-library"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                    <span>Library / Vault</span>
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      {activeBot.deliverables.length + activeBot.vaultCredentialRefs.length}
+                    </span>
+                  </summary>
+                  <div className="mt-2.5 flex flex-col gap-2.5">
+                    <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                      <p className="mb-1.5 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                        Deliverables
+                      </p>
+                      {activeBot.deliverables.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          생성된 산출물이 없습니다.
+                        </p>
+                      ) : (
+                        <ul className="flex flex-col gap-1.5">
+                          {activeBot.deliverables.map((del) => {
+                            const tone: ToneKey =
+                              del.receiptStatus === "sealed"
+                                ? "sealed"
+                                : del.receiptStatus === "failed"
+                                  ? "failed"
+                                  : "needs";
+                            return (
+                              <li
+                                key={del.artifactId}
+                                className="flex items-center justify-between gap-2"
+                              >
+                                <span className="truncate font-mono text-[11px] text-foreground">
+                                  {del.filename}
+                                </span>
+                                <ToneBadge tone={tone}>{del.receiptStatus}</ToneBadge>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                          Vault 자격 증명 참조 (평문 비노출)
+                        </span>
+                        <ToneBadge tone="refusal" glyph="lock">
+                          참조 전용
+                        </ToneBadge>
+                      </div>
+                      {activeBot.vaultCredentialRefs.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          연결된 자격 증명 참조가 없습니다.
+                        </p>
+                      ) : (
+                        <ul className="flex flex-col gap-1 font-mono text-[11px]">
+                          {activeBot.vaultCredentialRefs.map((ref) => (
+                            <li key={ref.refId} className="truncate text-foreground/90">
+                              {ref.label} · {ref.scopeHost} ({ref.refId})
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                </details>
+
+                <details
+                  data-testid="inspector-disclosure-usage"
+                  className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                >
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+                    <span>Usage</span>
+                    <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                      ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                    </span>
+                  </summary>
+                  <div className="mt-2.5 flex flex-col gap-2.5">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                        <div className="text-[10px] font-semibold tracking-[0.07em] text-muted-foreground uppercase">
+                          24시간 토큰
+                        </div>
+                        <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
+                          {activeBot.usageSummary.tokens24h}
+                        </div>
+                      </div>
+                      <div className={`${AF_SURFACE_WELL} p-2.5`}>
+                        <div className="text-[10px] font-semibold tracking-[0.07em] text-muted-foreground uppercase">
+                          24시간 추정 비용
+                        </div>
+                        <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
+                          ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+                    {activeBot.usageSummary.detectorAlert ? (
+                      <div
+                        style={toneSurfaceStyle("needs")}
+                        className="rounded-[10px] p-2.5 text-xs font-medium"
+                      >
+                        <span style={{ color: TONE_VARS.needs }}>
+                          {activeBot.usageSummary.detectorAlert}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
 
                 <DiagnosticsDrawer bot={activeBot} />
 
@@ -1894,188 +2376,6 @@ export function BotWorkspace({
               </div>
             ) : null}
 
-            {inspectorTab === "live_computer" ? (
-              <div className="flex flex-col gap-3">
-                <div
-                  style={toneSurfaceStyle(activeComputerMeta?.tone ?? "idle")}
-                  className="flex items-center gap-3 rounded-[12px] p-3"
-                >
-                  <BotCharacter
-                    seed={`${activeBot.botId}:${activeBot.name}`}
-                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
-                    size={38}
-                    ground="var(--s1, var(--card))"
-                    testId="live-computer-bot-avatar"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div
-                      className="text-[12.5px] font-semibold"
-                      style={{ color: TONE_VARS[activeComputerMeta?.tone ?? "idle"] }}
-                    >
-                      {activeBot.computerState === "human_control"
-                        ? "입력 소유자: 사람 — 봇 관측 완전 차단"
-                        : `제어 상태: ${activeBot.computerState}`}
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      {activeBot.computerState === "human_control"
-                        ? "프레임·DOM·키 입력·네트워크 본문 전송이 모두 차단됩니다. 캐릭터 눈가림으로 차단 상태를 표시합니다."
-                        : "인계는 데스크톱 로컬 전용 · SafeEgressGuard 프록시 작동"}
-                    </p>
-                  </div>
-                  <ToneBadge
-                    tone={activeComputerMeta?.tone ?? "idle"}
-                    glyph={activeBot.computerState === "human_control" ? "lock" : "working"}
-                  >
-                    {liveComputerConnected ? "STREAM LIVE" : activeBot.computerState}
-                  </ToneBadge>
-                </div>
-
-                {liveComputerFrame && liveComputerFrame.botId === activeBot.botId ? (
-                  <div
-                    data-testid="live-computer-frame-panel"
-                    className="overflow-hidden rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]"
-                  >
-                    <div className="flex items-center justify-between gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
-                        <span className="truncate text-foreground">
-                          {liveComputerFrame.url ?? "about:blank"}
-                        </span>
-                      </span>
-                      <span className="shrink-0 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-0.5 text-[10px]">
-                        {liveComputerFrame.arbiterOwner
-                          ? `owner:${liveComputerFrame.arbiterOwner}`
-                          : "frame"}
-                      </span>
-                    </div>
-                    <div className="p-2.5">
-                      {liveComputerFrame.previewUrl ? (
-                        <img
-                          src={liveComputerFrame.previewUrl}
-                          alt={`Live computer frame for ${activeBot.name}`}
-                          className="max-h-48 w-full rounded-[8px] border border-[var(--line,var(--border))] object-contain"
-                        />
-                      ) : (
-                        <div className="rounded-[8px] border border-dashed border-[var(--line-2,var(--border))] px-3 py-5 text-center font-mono text-[11px] text-muted-foreground">
-                          {liveComputerFrame.redacted
-                            ? "HUMAN CONTROL / REDACTED FRAME"
-                            : `Frame #${liveComputerFrame.seq ?? 0}`}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : null}
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onTakeControl?.(activeBot.botId)}
-                    className={AF_BTN_ACTION}
-                  >
-                    Take control
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onHandBackControl?.(activeBot.botId)}
-                    className={AF_BTN_SECONDARY}
-                  >
-                    Hand back
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <div className={`${AF_SURFACE_WELL} p-2.5`}>
-                    <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
-                      제어권 상태
-                    </p>
-                    <div className="flex flex-col gap-1">
-                      {ARBITER_OWNERS.map((item) => {
-                        const isCurrent = activeArbiterOwner === item.id;
-                        return (
-                          <div key={item.id} className="flex items-center gap-2 text-[11px]">
-                            <span
-                              className="size-2 shrink-0 rounded-full"
-                              style={{
-                                background: TONE_VARS[item.tone],
-                                opacity: isCurrent ? 1 : 0.3,
-                              }}
-                            />
-                            <span
-                              className={`font-mono ${isCurrent ? "font-bold text-foreground" : "text-muted-foreground"}`}
-                            >
-                              {item.id}
-                            </span>
-                            <span className="truncate text-[10px] text-muted-foreground">
-                              {item.note}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className={`${AF_SURFACE_WELL} p-2.5`}>
-                    <p className="mb-1.5 text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
-                      차단 대응 단계 (W0–W5)
-                    </p>
-                    <div className="flex flex-col gap-1">
-                      {WALL_STAGES.map((stage) => {
-                        const highlight =
-                          activeBot.computerState === "wall_wait" && stage.code === "W4";
-                        return (
-                          <div key={stage.code} className="flex items-center gap-1.5 text-[11px]">
-                            <span className="rounded-[5px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-1 py-px font-mono text-[9.5px] text-muted-foreground">
-                              {stage.code}
-                            </span>
-                            <span
-                              className={
-                                highlight
-                                  ? "font-semibold text-foreground"
-                                  : "text-muted-foreground"
-                              }
-                            >
-                              {stage.label}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {inspectorTab === "memory_notes" ? (
-              <ul className={`${AF_SURFACE_LIST} divide-y divide-[var(--line,var(--border))]`}>
-                {activeBot.memoryNotes.length === 0 ? (
-                  <li className="p-3 text-center text-muted-foreground">
-                    저장된 메모리 노트가 없습니다.
-                  </li>
-                ) : (
-                  activeBot.memoryNotes.map((note) => {
-                    const statusTone: ToneKey =
-                      note.status === "quarantined"
-                        ? "taint"
-                        : note.status === "pending"
-                          ? "needs"
-                          : "done";
-                    return (
-                      <li key={note.noteId} className="flex flex-col gap-1 p-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-foreground">{note.title}</span>
-                          <ToneBadge tone={statusTone}>{note.status}</ToneBadge>
-                        </div>
-                        <div className="font-mono text-[10.5px] text-muted-foreground">
-                          출처: {note.provenance} · 상태: {note.status}
-                          {note.expiresAt ? ` · 만료: ${note.expiresAt}` : ""}
-                        </div>
-                      </li>
-                    );
-                  })
-                )}
-              </ul>
-            ) : null}
-
             {inspectorTab === "permissions" ? (
               <div className="flex flex-col gap-3">
                 <div className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3`}>
@@ -2086,6 +2386,30 @@ export function BotWorkspace({
                     <p className="mt-0.5 text-[11px] text-muted-foreground">
                       {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].description}
                     </p>
+                  </div>
+                  <div
+                    data-testid="autonomy-level-bar"
+                    className="grid grid-cols-4 gap-1 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-1"
+                  >
+                    {AUTONOMY_MODES.map((mode) => {
+                      const active = activeBot.autonomyLevel === mode.level;
+                      return (
+                        <button
+                          key={mode.level}
+                          type="button"
+                          disabled={estopActive}
+                          aria-pressed={active}
+                          onClick={() => onAutonomyChange?.(activeBot.botId, mode.level)}
+                          className={`rounded-[7px] px-1.5 py-1 text-center text-[10.5px] font-semibold transition-colors ${
+                            active
+                              ? "bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {mode.short}
+                        </button>
+                      );
+                    })}
                   </div>
                   <label className="flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-2">
@@ -2191,95 +2515,95 @@ export function BotWorkspace({
               </div>
             ) : null}
 
-            {inspectorTab === "routines" ? (
-              <RoutineEditor
-                botId={activeBot.botId}
-                routines={activeBot.routines}
-                estopActive={estopActive}
-                onToggleRoutine={(routineId, paused) =>
-                  onToggleRoutine?.(activeBot.botId, routineId, paused)
-                }
-                onRoutineSaved={onRefreshWorkspace}
-              />
-            ) : null}
-
-            {inspectorTab === "library_vault" ? (
+            {inspectorTab === "history" ? (
               <div className="flex flex-col gap-3">
-                <div className={`${AF_SURFACE_WELL} p-3`}>
-                  <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                    Deliverables
-                  </p>
-                  <ul className="flex flex-col gap-1.5">
-                    {activeBot.deliverables.map((del) => {
-                      const tone: ToneKey =
-                        del.receiptStatus === "sealed"
-                          ? "sealed"
-                          : del.receiptStatus === "failed"
-                            ? "failed"
-                            : "needs";
-                      return (
-                        <li
-                          key={del.artifactId}
-                          className="flex items-center justify-between gap-2"
-                        >
-                          <span className="truncate font-mono text-[11px] text-foreground">
-                            {del.filename}
-                          </span>
-                          <ToneBadge tone={tone}>{del.receiptStatus}</ToneBadge>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-
                 <div className={`${AF_SURFACE_WELL} p-3`}>
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                      Vault 자격 증명 참조 (평문 비노출)
+                      최근 실행 ({botRuns.length})
                     </span>
-                    <ToneBadge tone="refusal" glyph="lock">
-                      참조 전용
-                    </ToneBadge>
                   </div>
-                  <ul className="flex flex-col gap-1 font-mono text-[11px]">
-                    {activeBot.vaultCredentialRefs.map((ref) => (
-                      <li key={ref.refId} className="truncate text-foreground/90">
-                        {ref.label} · {ref.scopeHost} ({ref.refId})
-                      </li>
-                    ))}
-                  </ul>
+                  {botRuns.length === 0 ? (
+                    <p className="py-2 text-center text-[11px] text-muted-foreground">
+                      아직 실행 기록이 없습니다.
+                    </p>
+                  ) : (
+                    <ul className="flex flex-col gap-2">
+                      {botRuns.map((run) => {
+                        const meta = mapRunStateTone(run.state);
+                        return (
+                          <li
+                            key={run.runId}
+                            className="flex flex-col gap-1 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-medium text-foreground">
+                                {run.prompt}
+                              </span>
+                              <ToneBadge tone={meta.tone} glyph={meta.glyph}>
+                                {run.state}
+                              </ToneBadge>
+                            </div>
+                            {run.summary ? (
+                              <p className="text-[11px] text-muted-foreground">{run.summary}</p>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
                 </div>
-              </div>
-            ) : null}
 
-            {inspectorTab === "usage" ? (
-              <div className="flex flex-col gap-3">
-                <div className="grid grid-cols-2 gap-2.5">
+                {activeBot.routines.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
-                    <div className="text-[10px] font-semibold tracking-[0.07em] text-muted-foreground uppercase">
-                      24시간 토큰
-                    </div>
-                    <div className="mt-1.5 font-mono text-[20px] font-bold tracking-tight text-foreground tabular-nums">
-                      {activeBot.usageSummary.tokens24h}
-                    </div>
+                    <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                      루틴 틱 기록 ({activeBot.routines.length})
+                    </p>
+                    <ul className="flex flex-col gap-1.5">
+                      {activeBot.routines.map((rt) => {
+                        const skipTone: ToneKey =
+                          rt.precheckStatus === "quiet" || rt.precheckStatus === "paused"
+                            ? "refusal"
+                            : rt.precheckStatus === "failed"
+                              ? "failed"
+                              : "done";
+                        return (
+                          <li
+                            key={rt.routineId}
+                            className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-2"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-foreground">{rt.name}</div>
+                              <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                {rt.triggerKind} · {rt.lastTickResult}
+                              </div>
+                            </div>
+                            <ToneBadge tone={skipTone}>{rt.precheckStatus}</ToneBadge>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </div>
+                ) : null}
+
+                {activeBotCards.length > 0 ? (
                   <div className={`${AF_SURFACE_WELL} p-3`}>
-                    <div className="text-[10px] font-semibold tracking-[0.07em] text-muted-foreground uppercase">
-                      24시간 추정 비용
-                    </div>
-                    <div className="mt-1.5 font-mono text-[20px] font-bold tracking-tight text-foreground tabular-nums">
-                      ${activeBot.usageSummary.costUsd24h.toFixed(2)}
-                    </div>
-                  </div>
-                </div>
-                {activeBot.usageSummary.detectorAlert ? (
-                  <div
-                    style={toneSurfaceStyle("needs")}
-                    className="rounded-[12px] p-3 text-xs font-medium"
-                  >
-                    <span style={{ color: TONE_VARS.needs }}>
-                      {activeBot.usageSummary.detectorAlert}
-                    </span>
+                    <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                      대기 중인 확인 카드 ({activeBotCards.length})
+                    </p>
+                    <ul className="flex flex-col gap-1.5 text-[11px]">
+                      {activeBotCards.map((card) => (
+                        <li
+                          key={card.cardId}
+                          className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 py-1.5"
+                        >
+                          <span className="truncate font-mono text-foreground">
+                            {card.descriptor.tool} → {card.descriptor.target}
+                          </span>
+                          <ToneBadge tone="needs">{card.kind}</ToneBadge>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 ) : null}
               </div>
