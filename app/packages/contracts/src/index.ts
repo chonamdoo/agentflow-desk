@@ -4,6 +4,7 @@
  */
 export * from "./af-diagnostics";
 export * from "./af-incidents";
+export * from "./ag-ui";
 export * from "./agent-config";
 export * from "./agent-config-hooks";
 export * from "./agent-config-loaded";
