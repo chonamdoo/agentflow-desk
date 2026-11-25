@@ -135,8 +135,19 @@ function ContextWindow({ session }: { session: Session }) {
         <CompactNow session={session} />
       </div>
       {pct !== null && (
-        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-          <div className="h-full rounded-full bg-primary" style={{ width: `${pct}%` }} />
+        <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
+          <div
+            className="h-full rounded-full bg-primary transition-all"
+            style={{
+              width: `${pct}%`,
+              background:
+                pct >= 85
+                  ? "var(--failed, var(--status-failed))"
+                  : pct >= 65
+                    ? "var(--needs, var(--status-waiting))"
+                    : "var(--done, var(--status-done))",
+            }}
+          />
         </div>
       )}
       <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
@@ -154,7 +165,7 @@ export function DetailsPanel({ session }: { session: Session }) {
 
   return (
     <div className="h-full space-y-5 overflow-y-auto p-4 scroll-thin">
-      <section className="divide-y divide-border/60">
+      <section className="divide-y divide-[var(--line,var(--border))] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))]/50 px-3.5 py-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
         <Row label="Status">
           {statusLabel[session.status]}
           {session.progress && (

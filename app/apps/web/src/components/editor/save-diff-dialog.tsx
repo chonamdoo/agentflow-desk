@@ -60,7 +60,11 @@ export function SaveDiffDialog({
             <Button variant="ghost" onClick={() => onOpenChange(false)}>
               Keep editing
             </Button>
-            <Button onClick={onConfirm} disabled={saving}>
+            <Button
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              onClick={onConfirm}
+              disabled={saving}
+            >
               {saving ? "Saving…" : "Save to file"}
             </Button>
           </div>

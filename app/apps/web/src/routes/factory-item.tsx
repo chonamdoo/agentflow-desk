@@ -63,7 +63,10 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
       <X className="size-3.5 text-status-failed" />
     );
   return (
-    <div className="rounded-xl border border-border bg-card p-4" data-testid="review-verdict">
+    <div
+      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      data-testid="review-verdict"
+    >
       <div className="flex items-center gap-2 text-[13px]">
         <span className={cn("font-medium capitalize", tone)}>
           {review.verdict.replace("_", " ")}
@@ -232,7 +235,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                   </p>
                 ) : (
                   <div
-                    className="overflow-hidden rounded-xl border border-border bg-card"
+                    className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
                     data-testid="item-checks"
                   >
                     {item.checks.map((c) => (
@@ -251,7 +254,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             <SpotCheckSection item={item} projectId={projectId} />
             <FollowUps item={item} projectId={projectId} mode={project.autonomyMode} />
           </div>
-          <aside className="space-y-3 rounded-xl border border-border bg-card p-4 self-start">
+          <aside className="space-y-3 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] self-start">
             <ItemActions item={item} projectId={projectId} />
             <Fact label="Source">
               {SOURCE_LABEL[item.source]}

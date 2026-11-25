@@ -55,7 +55,7 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
     </>
   );
   const cls =
-    "group flex w-64 shrink-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 transition-colors hover:border-primary/30";
+    "group flex w-64 shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]";
   if (!work.sessionId)
     return (
       <div className={cls} data-testid="now-card">
@@ -132,7 +132,10 @@ export function NextRuns({ projectId, limit = 6 }: { projectId: string; limit?: 
   const { data, isLoading } = useUpcomingRuns(projectId);
   const runs = data ?? [];
   return (
-    <div className="rounded-xl border border-border bg-card p-1" data-testid="next-runs">
+    <div
+      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      data-testid="next-runs"
+    >
       {runs.length === 0 ? (
         <p className="px-3 py-5 text-center text-xs text-muted-foreground">
           {isLoading
@@ -169,7 +172,7 @@ export function NowNext({
       <div className="min-w-0">
         <SectionLabel className="mb-2 flex items-center gap-2">
           Now{" "}
-          <span className="rounded-full bg-status-running/15 px-1.5 text-status-running tabular-nums">
+          <span className="rounded-full bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] px-1.5 text-[var(--running,var(--status-running))] tabular-nums">
             {running}
           </span>
           {work.length > running && (
@@ -179,7 +182,7 @@ export function NowNext({
           )}
         </SectionLabel>
         {work.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+          <div className="rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-6 text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
             Nothing running right now.
           </div>
         ) : (

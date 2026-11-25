@@ -64,7 +64,7 @@ function Chip({
     <span
       title={title}
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs text-muted-foreground [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] [&_svg]:size-3",
         className,
       )}
     >
@@ -74,7 +74,6 @@ function Chip({
   );
 }
 
-/** Where a forked, handed-off or reviewing session came from, linking to the source session. */
 function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?: string }) {
   const source = useSession(origin.sessionId);
   const title = source ? (source.title ?? source.purpose) : "another session";
@@ -85,7 +84,7 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
       params={{ sessionId: origin.sessionId }}
       title={`${label.from} ${title}`}
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-md border border-border/80 px-2 text-2xs text-muted-foreground hover:border-primary/40 hover:text-foreground [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:border-[var(--line-2,var(--border))] hover:text-[var(--fg,var(--foreground))] [&_svg]:size-3",
         className,
       )}
     >
@@ -126,7 +125,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         : (session.title ?? session.purpose);
 
   return (
-    <header className="@container flex h-12 shrink-0 items-center gap-2.5 border-b border-border px-4">
+    <header className="@container flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4">
       <MobileNavButton />
       {session.role === "agent" ? (
         <StatusDot status={session.status} />

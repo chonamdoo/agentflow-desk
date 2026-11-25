@@ -192,7 +192,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   return (
     <div className="flex h-full flex-col" data-testid="diff-panel">
       <GitBar sessionId={sessionId} title={session?.title ?? session?.purpose ?? "Update"} />
-      <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2 whitespace-nowrap scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-12">
+      <div className="flex h-10 shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-2 whitespace-nowrap scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-12">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className="max-w-64 gap-1 text-xs">
@@ -227,9 +227,14 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           </DropdownMenuContent>
         </DropdownMenu>
         {files.length > 0 && (
-          <span className="text-2xs text-muted-foreground tabular-nums">
-            {files.length} files · <span className="text-diff-add">+{add}</span>{" "}
-            <span className="text-diff-del">−{del}</span>
+          <span className="inline-flex items-center gap-1.5 text-2xs text-[var(--fg3,var(--muted-foreground))] tabular-nums">
+            <span>{files.length} files</span>
+            <span className="rounded-full bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] px-1.5 py-px font-mono text-diff-add">
+              +{add}
+            </span>
+            <span className="rounded-full bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] px-1.5 py-px font-mono text-diff-del">
+              −{del}
+            </span>
           </span>
         )}
         <div className="ml-auto flex items-center">
@@ -418,9 +423,7 @@ function FilePatch({
     ) : null;
   return (
     <div
-      // The diff view puts the header's own metadata slot after the counts; the buttons go
-      // before them, so the counts keep their place at the end whether the buttons show or not.
-      className="group @container/file overflow-hidden rounded-lg border border-border [&_[slot=header-metadata]]:order-first"
+      className="group @container/file overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] [&_[slot=header-metadata]]:order-first"
       data-file={file.path}
       ref={card}
     >

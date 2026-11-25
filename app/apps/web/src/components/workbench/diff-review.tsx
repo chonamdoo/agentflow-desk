@@ -161,7 +161,7 @@ function CommentCard({
   const editing = comment.draft !== undefined && !locked;
   return (
     <div
-      className="max-w-[46rem] rounded-lg border border-border bg-card text-xs text-foreground shadow-xs"
+      className="max-w-[46rem] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--card))] text-xs text-[var(--fg,var(--foreground))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
       data-testid="diff-comment"
       data-comment-id={comment.id}
     >
@@ -290,12 +290,12 @@ export function ReviewBar({
   if (saved.length === 0 && hidden.length === 0) return null;
   return (
     <div
-      className="shrink-0 border-b border-border bg-primary/[0.06]"
+      className="shrink-0 border-b border-[var(--line,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))]"
       data-testid="diff-review-bar"
     >
       {saved.length > 0 && (
         <div className="flex h-9 items-center gap-1.5 px-3 text-xs pointer-coarse:h-auto pointer-coarse:min-h-11">
-          <MessageSquare className="size-3.5 text-primary" />
+          <MessageSquare className="size-3.5 text-[var(--ember,var(--primary))]" />
           <span className="font-medium tabular-nums" aria-live="polite">
             {plural(saved.length, "comment")}
           </span>
@@ -319,7 +319,7 @@ export function ReviewBar({
             </Button>
             <Button
               size="sm"
-              className="text-xs"
+              className="bg-[var(--action,var(--foreground))] text-xs text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               disabled={sending || unsaved}
               title={
                 unsaved

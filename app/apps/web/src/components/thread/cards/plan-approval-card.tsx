@@ -62,25 +62,27 @@ export function PlanApprovalCard({
   const keepPlanning = () => decide.mutate({ decision: "deny", message: feedback?.trim() });
   return (
     <div
-      className="overflow-hidden rounded-xl border border-primary/30 bg-card shadow-[0_0_0_4px] shadow-primary/[0.06] animate-rise"
+      className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise"
       data-testid="plan-approval"
     >
-      <div className="flex items-center gap-2 border-b border-primary/15 bg-primary/[0.07] px-3.5 py-2">
-        <ClipboardCheck className="size-4 text-primary" />
-        <span className="text-2xs font-semibold tracking-wider text-primary uppercase">
+      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
+        <ClipboardCheck className="size-4 text-[var(--needs,var(--status-waiting))]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
           Plan ready
         </span>
       </div>
       <div className="space-y-2.5 px-3.5 py-3 wrap-break-word">
-        <p className="text-[14px] font-medium">Start implementing this plan?</p>
+        <p className="text-[14px] font-medium text-[var(--fg,var(--foreground))]">
+          Start implementing this plan?
+        </p>
         {!compact && (
-          <p className="text-[13px] leading-relaxed text-muted-foreground">
+          <p className="text-[13px] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
             Approve to let the agent make the changes with this session's permissions, or keep it
             planning and say what to change.
           </p>
         )}
         {compact && plan && (
-          <div className="max-h-48 overflow-y-auto rounded-lg border border-border bg-surface px-3 py-2 scroll-thin">
+          <div className="max-h-48 overflow-y-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
             <Markdown>{plan}</Markdown>
           </div>
         )}
@@ -106,6 +108,7 @@ export function PlanApprovalCard({
               <Button
                 size="sm"
                 disabled={busy}
+                className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
                 onClick={() => decide.mutate({ decision: "allow_once" })}
               >
                 <Check /> Approve plan
@@ -116,7 +119,12 @@ export function PlanApprovalCard({
             </>
           ) : (
             <>
-              <Button size="sm" disabled={busy} onClick={keepPlanning}>
+              <Button
+                size="sm"
+                disabled={busy}
+                className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+                onClick={keepPlanning}
+              >
                 <PencilLine /> Keep planning
               </Button>
               <Button

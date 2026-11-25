@@ -17,7 +17,7 @@ import { afPendingMessage } from "./af-feedback";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfStartDialog } from "./af-start-dialog";
 
-export { cardStateBadgeClass } from "./af-card-row";
+export { CardStateGlyph, cardStateBadgeClass } from "./af-card-row";
 
 export function AfCardList({
   projectId,
@@ -120,6 +120,7 @@ export function AfCardList({
       size="sm"
       variant="outline"
       data-testid="af-action-new-task"
+      className="border-[var(--line-2,var(--border))] bg-[var(--s2,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] hover:bg-[var(--s3,var(--accent))]"
       onClick={() => setStartCard(null)}
     >
       <Plus className="mr-1 size-3" />새 작업 시작
@@ -129,7 +130,7 @@ export function AfCardList({
   const capacityBadge = capacity ? (
     <span
       data-testid="af-capacity-badge"
-      className="inline-flex items-center rounded border border-border bg-secondary/50 px-2 py-0.5 font-mono text-2xs text-muted-foreground"
+      className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-2xs tabular-nums text-[var(--fg3,var(--muted-foreground))]"
     >
       동시 실행: {capacity.counted} /{" "}
       {capacity.max_live_runs === 0 ? "무제한" : capacity.max_live_runs}
@@ -144,7 +145,7 @@ export function AfCardList({
           key={bestEffortNotice.seq}
           role="alert"
           data-testid="af-best-effort-notice"
-          className="mb-3 flex items-start justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-500"
+          className="mb-3 flex items-start justify-between gap-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-3 text-xs text-[var(--needs,var(--status-waiting))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
         >
           <div className="flex items-start gap-2">
             <ShieldAlert className="mt-0.5 size-4 shrink-0" />
@@ -164,7 +165,7 @@ export function AfCardList({
       {empty ? (
         <div
           data-testid="af-cards-empty"
-          className="rounded-xl border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground space-y-3"
+          className="rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-8 text-center text-xs text-[var(--fg3,var(--muted-foreground))] space-y-3"
         >
           <p>등록된 AgentFlow 작업(카드)이 없습니다.</p>
           {capacityBadge && <div className="flex justify-center">{capacityBadge}</div>}
@@ -172,9 +173,11 @@ export function AfCardList({
         </div>
       ) : (
         <div className="space-y-3" data-testid="af-card-list">
-          <div className="flex items-center justify-between pb-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-muted-foreground">작업 카드 목록</span>
+              <span className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+                작업 카드 목록
+              </span>
               {capacityBadge}
             </div>
             {startButton}

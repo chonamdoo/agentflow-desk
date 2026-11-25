@@ -36,6 +36,7 @@ export function AfCardActions({
           variant="default"
           disabled={busy}
           data-testid={`af-action-approve-${index}`}
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => void executeAf("act", body, "승인되었습니다.")}
         >
           <Check className="mr-1 size-3" />
@@ -51,6 +52,7 @@ export function AfCardActions({
           variant="default"
           disabled={busy}
           data-testid={`af-action-spec-${index}`}
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => void executeAf("act", body, "규격이 승인되었습니다.")}
         >
           <CheckCircle2 className="mr-1 size-3" />

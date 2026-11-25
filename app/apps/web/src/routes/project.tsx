@@ -135,7 +135,7 @@ export function ProjectPage({
                 {kit.differs_from_machine && (
                   <span
                     data-testid="af-kit-differs"
-                    className="rounded bg-amber-500/15 px-1.5 py-0.5 text-3xs font-medium text-amber-500"
+                    className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--needs,var(--status-waiting))]"
                   >
                     기계와 다름
                   </span>
@@ -159,7 +159,11 @@ export function ProjectPage({
                 <Bot /> Talk to the PM
               </Link>
             </Button>
-            <Button size="sm" asChild>
+            <Button
+              size="sm"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              asChild
+            >
               <Link to="/projects/$projectId/new" params={{ projectId }}>
                 <MessageSquarePlus /> New session
               </Link>
@@ -168,7 +172,7 @@ export function ProjectPage({
         }
       />
       <div
-        className="flex h-10 shrink-0 items-end gap-4 border-b border-border px-6"
+        className="flex h-10 shrink-0 items-end gap-5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/50 px-6"
         role="tablist"
       >
         {(["overview", "github", "settings"] as const).map((t) => (
@@ -179,8 +183,9 @@ export function ProjectPage({
             aria-selected={tab === t}
             onClick={() => go(t === "overview" ? {} : { tab: t })}
             className={cn(
-              "-mb-px border-b-2 border-transparent pb-2 text-[13px] text-muted-foreground hover:text-foreground",
-              tab === t && "border-primary text-foreground",
+              "-mb-px border-b-2 border-transparent pb-2 text-[13px] font-medium text-[var(--fg3,var(--muted-foreground))] transition-colors hover:text-[var(--fg,var(--foreground))]",
+              tab === t &&
+                "border-[var(--ember,var(--primary))] text-[var(--fg,var(--foreground))]",
             )}
           >
             {TAB_LABELS[t]}
@@ -219,7 +224,11 @@ export function ProjectPage({
               <section ref={sessionsRef} className="scroll-mt-6" aria-label="Sessions">
                 <div className="mb-2 flex items-center gap-3">
                   <SectionLabel>Sessions</SectionLabel>
-                  <div className="flex items-center gap-1" role="tablist" aria-label="Show">
+                  <div
+                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))] p-[3px]"
+                    role="tablist"
+                    aria-label="Show"
+                  >
                     {(["active", "archived"] as const).map((view) => (
                       <button
                         key={view}
@@ -231,8 +240,9 @@ export function ProjectPage({
                           go(view === "archived" ? { ...rest, archived: true } : rest);
                         }}
                         className={cn(
-                          "rounded-md px-2 py-0.5 text-2xs text-muted-foreground transition-colors hover:text-foreground",
-                          sessionView === view && "bg-accent text-foreground",
+                          "rounded-full px-2.5 py-0.5 text-2xs font-medium text-[var(--fg3,var(--muted-foreground))] transition-all hover:text-[var(--fg,var(--foreground))]",
+                          sessionView === view &&
+                            "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]",
                         )}
                       >
                         {view === "active" ? "Active" : "Archived"} · {counts[view]}
@@ -246,14 +256,18 @@ export function ProjectPage({
                   <SessionsList sessions={active} />
                 ) : (
                   <div
-                    className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground"
+                    className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-6 text-center text-xs text-[var(--fg3,var(--muted-foreground))]"
                     data-testid="sessions-empty"
                   >
                     <p>
                       No active sessions. A session is one agent working on one task, in its own
                       worktree and branch.
                     </p>
-                    <Button size="sm" asChild>
+                    <Button
+                      size="sm"
+                      className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+                      asChild
+                    >
                       <Link to="/projects/$projectId/new" params={{ projectId }}>
                         <MessageSquarePlus /> Start a session
                       </Link>

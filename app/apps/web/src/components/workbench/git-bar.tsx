@@ -76,7 +76,7 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
   if (!data) return null;
   const changed = data.files.length;
   return (
-    <div className="flex h-9 shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-3 text-2xs whitespace-nowrap text-muted-foreground scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-10">
+    <div className="flex h-9 shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/70 px-3 text-2xs whitespace-nowrap text-[var(--fg3,var(--muted-foreground))] scroll-thin pointer-coarse:h-auto pointer-coarse:min-h-10">
       <GitBranch className="size-3.5 shrink-0" />
       <span className="min-w-0 truncate font-mono" title={data.branch ?? undefined}>
         {data.branch ?? "detached"}
@@ -149,7 +149,11 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
             <Button variant="ghost" onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            <Button disabled={!message.trim() || commit.isPending} onClick={() => commit.mutate()}>
+            <Button
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              disabled={!message.trim() || commit.isPending}
+              onClick={() => commit.mutate()}
+            >
               {commit.isPending ? "Committing…" : "Commit"}
             </Button>
           </div>

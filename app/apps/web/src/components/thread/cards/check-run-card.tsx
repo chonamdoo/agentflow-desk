@@ -100,8 +100,10 @@ export function CheckRunCard({
   return (
     <div
       className={cn(
-        "rounded-lg border px-2 py-1.5",
-        failed ? "border-status-failed/25 bg-status-failed/[0.04]" : "border-border/70 bg-muted/20",
+        "rounded-xl border px-2.5 py-2 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]",
+        failed
+          ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_32%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_6%,var(--s1,var(--card)))]"
+          : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]",
       )}
       data-testid="check-run-card"
     >

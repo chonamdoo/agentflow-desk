@@ -19,13 +19,15 @@ import { RetryButton } from "./retry-button";
 
 function Column({ title, count, children }: { title: string; count: number; children: ReactNode }) {
   return (
-    <div className="min-w-0 rounded-lg border border-border bg-surface">
-      <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-2xs font-medium text-muted-foreground">
-        {title} <span className="ml-auto tabular-nums">{count}</span>
+    <div className="min-w-0 rounded-xl border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+      <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] px-3 py-2 text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+        {title} <span className="ml-auto font-mono tabular-nums">{count}</span>
       </div>
       <div className="space-y-0.5 p-1.5">
         {count === 0 ? (
-          <p className="px-2 py-3 text-center text-3xs text-muted-foreground/70">Nothing yet</p>
+          <p className="px-2 py-3 text-center text-3xs text-[var(--fg4,var(--muted-foreground))]">
+            Nothing yet
+          </p>
         ) : (
           children
         )}
@@ -119,22 +121,34 @@ export function IgnoredColumn({
 }
 
 const checkStyle = {
-  pass: { icon: Check, cls: "border-status-done/30 bg-status-done/10 text-status-done" },
-  fail: { icon: X, cls: "border-status-failed/30 bg-status-failed/10 text-status-failed" },
-  pending: { icon: Clock, cls: "border-border text-muted-foreground" },
-  skipped: { icon: Minus, cls: "border-border text-muted-foreground/60" },
+  pass: {
+    icon: Check,
+    cls: "border-[color-mix(in_oklch,var(--done,var(--status-done))_34%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]",
+  },
+  fail: {
+    icon: X,
+    cls: "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_34%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] text-[var(--failed,var(--status-failed))]",
+  },
+  pending: {
+    icon: Clock,
+    cls: "border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))]",
+  },
+  skipped: {
+    icon: Minus,
+    cls: "border-[var(--line,var(--border))] text-[var(--fg4,var(--muted-foreground))]",
+  },
 };
 
-/** One merge-check result as a small pill (detail in the tooltip). */
 export function CheckPill({ check }: { check: MergeCheck }) {
   const s = checkStyle[check.state];
   return (
     <span
       title={check.detail ?? CHECK_HELP[check.name]}
       className={cn(
-        "inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-3xs",
+        "inline-flex h-5 items-center gap-1 rounded-full border px-2 text-3xs font-medium",
         s.cls,
-        check.escalate && "border-status-waiting/40 bg-status-waiting/10 text-status-waiting",
+        check.escalate &&
+          "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] text-[var(--needs,var(--status-waiting))]",
       )}
       data-check={check.name}
       data-state={check.state}
