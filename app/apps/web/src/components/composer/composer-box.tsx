@@ -59,33 +59,25 @@ export function ComposerBox({
   textareaRef,
   combobox,
   menu,
+  pinnedBanner,
   options,
   actions,
+  footer,
   children,
   dictationEngine,
 }: {
   draftKey: string;
   placeholder: string;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
-  /** Gets the caret position whenever the text or selection changes. */
   onCaret?: (caret: number) => void;
-  /** The textarea, for callers that move the caret. */
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
-  /**
-   * Makes the box a combobox for a suggestion list in `menu`, so screen readers hear the list
-   * open and close and the highlighted option: the listbox's id, whether it is open, and the
-   * highlighted option's id (none when the list is empty).
-   */
   combobox?: { listId: string; open: boolean; activeId?: string };
-  /** Floating content above the box, such as the suggestion menu. */
   menu?: ReactNode;
-  /** Controls after the attach button. */
+  pinnedBanner?: ReactNode;
   options?: ReactNode;
-  /** Controls before the dictation button. */
   actions?: ReactNode;
-  /** The send control, after the dictation button. */
+  footer?: ReactNode;
   children: ReactNode;
-  /** Overrides the dictation engine from Settings (tests). */
   dictationEngine?: SpeechToText;
 }) {
   const draft = useComposerStore((s) => getDraft(s, draftKey));
@@ -101,7 +93,7 @@ export function ComposerBox({
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
   const fileInput = useRef<HTMLInputElement>(null);
-  const box = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLFieldSetElement>(null);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
   useComposerBounds(box);
@@ -141,9 +133,10 @@ export function ComposerBox({
     <div className="mx-auto w-full max-w-[46rem] px-3 pb-3 sm:px-6 sm:pb-5">
       <div className="relative">
         {menu}
-        {/* biome-ignore lint/a11y/noStaticElementInteractions: drop zone for files; the textarea and attach button stay keyboard accessible. */}
-        <div
+        {pinnedBanner}
+        <fieldset
           ref={box}
+          aria-label="Message composer"
           onDragOver={(e) => {
             e.preventDefault();
             setDragging(true);
@@ -151,7 +144,8 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
+            "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
+            pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
@@ -160,7 +154,6 @@ export function ComposerBox({
             items={draft.attachments}
             onRemove={(id) => removeAttachment(draftKey, id)}
           />
-          {/* biome-ignore lint/a11y/useAriaPropsSupportedByRole: aria-expanded is only set with role="combobox", which supports it; the rule reads the textarea's implicit textbox role. */}
           <textarea
             ref={ref}
             value={draft.text}
@@ -174,11 +167,15 @@ export function ComposerBox({
             onPaste={onPaste}
             placeholder={placeholder}
             aria-label="Message"
-            role={combobox ? "combobox" : undefined}
-            aria-autocomplete={combobox ? "list" : undefined}
-            aria-expanded={combobox ? combobox.open : undefined}
-            aria-controls={combobox?.open ? combobox.listId : undefined}
-            aria-activedescendant={combobox?.open ? combobox.activeId : undefined}
+            {...(combobox
+              ? {
+                  role: "combobox" as const,
+                  "aria-autocomplete": "list" as const,
+                  "aria-expanded": combobox.open,
+                  "aria-controls": combobox.open ? combobox.listId : undefined,
+                  "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
+                }
+              : {})}
             className="block max-h-64 min-h-[56px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed outline-none [field-sizing:content] placeholder:text-muted-foreground/70"
           />
           <DictationStrip dictation={dictation} />
@@ -211,7 +208,12 @@ export function ComposerBox({
               {children}
             </div>
           </div>
-        </div>
+          {footer && (
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))] rounded-b-[15px]">
+              {footer}
+            </div>
+          )}
+        </fieldset>
       </div>
     </div>
   );

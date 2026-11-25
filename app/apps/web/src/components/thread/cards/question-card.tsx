@@ -42,7 +42,10 @@ export function QuestionCard({
 
   if (!pending) {
     return (
-      <div className="space-y-2 rounded-lg border border-border bg-card/50 px-3 py-2.5 text-[13px]">
+      <div
+        className="space-y-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-[13px] shadow-[var(--lift-1)]"
+        data-testid="answered-question-card"
+      >
         {item.questions.map((q) => (
           <AnsweredQuestion
             key={q.id}
@@ -96,10 +99,10 @@ export function QuestionCard({
   const invalid = item.questions.some((q) => problem(q) !== undefined);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_38%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_22%,transparent)] bg-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_10%,var(--s1,var(--card)))] px-3.5 py-2">
-        <MessageCircleQuestion className="size-4 text-[var(--human,oklch(0.735_0.145_212))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--human,oklch(0.735_0.145_212))] uppercase">
+    <div className="overflow-hidden rounded-[var(--r-xl,14px)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_42%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
+      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
+        <MessageCircleQuestion className="size-4 text-[var(--needs,var(--status-waiting))]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
           {item.questions.length > 1 ? `${item.questions.length} questions` : "Question"}
         </span>
       </div>
@@ -251,25 +254,25 @@ function AnsweredQuestion({
           Mark === Check ? "text-status-done" : "text-muted-foreground",
         )}
       />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <p
             ref={questionRef}
             className={cn(
-              "min-w-0 wrap-break-word text-muted-foreground",
+              "min-w-0 rounded-md border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))]/65 px-2 py-0.5 text-2xs wrap-break-word text-[var(--fg3,var(--muted-foreground))]",
               !expanded && "line-clamp-3",
             )}
           >
             {question.question}
           </p>
           <div className="flex min-w-0 items-baseline gap-1.5">
-            <span aria-hidden className="text-muted-foreground">
+            <span aria-hidden className="text-[var(--fg4,var(--muted-foreground))]">
               →
             </span>
             <p
               ref={answerRef}
               className={cn(
-                "min-w-0 font-medium whitespace-pre-wrap wrap-break-word",
+                "min-w-0 font-semibold whitespace-pre-wrap wrap-break-word text-[var(--fg,var(--foreground))]",
                 !expanded && "line-clamp-4",
               )}
             >
@@ -280,13 +283,12 @@ function AnsweredQuestion({
                   {answer}
                 </span>
               ))}
-              {typed.map((answer, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: answers are fixed once given.
-                <span key={i}>
-                  {(picked.length > 0 || i > 0) && "\n"}
-                  {answer}
+              {typed.length > 0 && (
+                <span>
+                  {picked.length > 0 && "\n"}
+                  {typed.join("\n")}
                 </span>
-              ))}
+              )}
             </p>
           </div>
         </div>

@@ -1,6 +1,16 @@
-import type { Session, UserInputInit } from "@codeden/contracts";
+import { isEverydaySession, type Session, type UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { Archive, ArrowUp, ListPlus, Square, Zap } from "lucide-react";
+import {
+  Archive,
+  ArrowUp,
+  FolderTree,
+  GitBranch,
+  ListPlus,
+  Lock,
+  Shield,
+  Square,
+  Zap,
+} from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -33,6 +43,8 @@ export function Composer({
   source,
   placeholder,
   options,
+  pinnedBanner,
+  footer,
   running = false,
   stoppable = false,
   canSteer = false,
@@ -41,21 +53,14 @@ export function Composer({
   onStop,
 }: {
   draftKey: string;
-  /** Where `@` and `/` suggestions come from. */
   source: SuggestionSource;
   placeholder: string;
-  /** Pickers after the attach button. */
   options: ReactNode;
-  /** A turn is running: sending queues or steers, and an empty composer offers Stop. */
+  pinnedBanner?: ReactNode;
+  footer?: ReactNode;
   running?: boolean;
-  /**
-   * Something Stop ends runs between turns (the session's checks): an empty composer offers
-   * Stop, and sending still starts a turn.
-   */
   stoppable?: boolean;
-  /** The provider can steer a running turn. */
   canSteer?: boolean;
-  /** A send is in flight: the send button waits (Enter still calls `onSend`). */
   sending: boolean;
   onSend: (input: UserInputInit, mode: SendMode) => void;
   onStop?: () => void;
@@ -103,7 +108,7 @@ export function Composer({
       if ((e.key === "Enter" || e.key === "Tab") && unmodified) {
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
-        if (s) pick(s.insert);
+        if (s && !s.disabledReason) pick(s.insert);
         return;
       }
       if (e.key === "Escape") {
@@ -135,6 +140,8 @@ export function Composer({
         open: suggestions.open,
         activeId: activeItem && suggestionOptionId(listId, activeItem),
       }}
+      pinnedBanner={pinnedBanner}
+      footer={footer}
       menu={
         <>
           {suggestions.open && (
@@ -143,11 +150,13 @@ export function Composer({
               title={suggestions.title}
               items={suggestions.items}
               active={suggestions.active}
+              isSlash={suggestions.trigger?.kind === "command"}
               onHover={suggestions.setActive}
-              onPick={(s) => pick(s.insert)}
+              onPick={(s) => {
+                if (!s.disabledReason) pick(s.insert);
+              }}
             />
           )}
-          {/* Always mounted, so screen readers pick up the count the moment the menu opens. */}
           <span role="status" className="sr-only">
             {suggestionStatus(
               suggestions.open,
@@ -198,7 +207,7 @@ export function Composer({
       ) : (
         <Button
           size="icon-sm"
-          className="rounded-full transition-transform hover:scale-105"
+          className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => submit()}
           disabled={!canSend || sending}
           aria-label={running ? (canSteer ? `${mode} message` : "Queue message") : "Send"}
@@ -210,16 +219,65 @@ export function Composer({
   );
 }
 
-/** The composer of a session: sends, queues or steers, stops a turn, and edits its options. */
+function ExecutionLocationBar({ session }: { session: Session }) {
+  const everyday = isEverydaySession(session);
+  const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
+  const folderName = session.cwd?.split(/[\\/]/).at(-1);
+  const readOnly = session.role !== "agent" || everyday || session.autonomy === "read_only";
+  return (
+    <div
+      className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+      data-testid="execution-location-bar"
+    >
+      {readOnly ? (
+        <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
+          <Lock className="size-2.5" />
+          {session.role === "orchestrator"
+            ? "Read-only · No worktree"
+            : session.role === "pm"
+              ? "Read-only · Project scope"
+              : everyday
+                ? "Scratch workspace · Read-only"
+                : "Read-only"}
+        </span>
+      ) : (
+        <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
+          <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
+          <span className="truncate">{worktreeName ?? folderName ?? "Workspace"}</span>
+        </span>
+      )}
+      {session.branch && (
+        <span
+          className="inline-flex max-w-56 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]"
+          title={
+            session.baseBranch ? `${session.branch} from ${session.baseBranch}` : session.branch
+          }
+        >
+          <GitBranch className="size-2.5 shrink-0" />
+          <span className="truncate">{session.branch}</span>
+          {session.baseBranch && <span className="opacity-65">→ {session.baseBranch}</span>}
+        </span>
+      )}
+      {session.scope.paths && session.scope.paths.length > 0 && (
+        <span className="inline-flex max-w-44 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg3,var(--muted-foreground))]">
+          <Shield className="size-2.5 shrink-0" />
+          <span className="truncate">{session.scope.paths.join(", ")}</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function SessionComposer({
   session,
   running,
   checking = false,
+  pinnedBanner,
 }: {
   session: Session;
   running: boolean;
-  /** The session's checks are running after its turn (§9 Project checks): Stop ends them. */
   checking?: boolean;
+  pinnedBanner?: ReactNode;
 }) {
   const client = useClient();
   const providers = useSnapshotData((s) => s.runner.providers, []);
@@ -271,6 +329,8 @@ export function SessionComposer({
           : composerPlaceholders[session.role]
       }
       options={<SessionOptions session={session} running={running} />}
+      pinnedBanner={pinnedBanner}
+      footer={<ExecutionLocationBar session={session} />}
       running={running}
       stoppable={checking}
       canSteer={provider?.capabilities.steer ?? false}

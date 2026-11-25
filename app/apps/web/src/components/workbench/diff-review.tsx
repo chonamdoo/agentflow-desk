@@ -223,6 +223,7 @@ function CommentCard({
           <div className="flex gap-1.5">
             <Button
               size="xs"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               disabled={!comment.draft?.trim()}
               onClick={() => save(sessionId, comment.id)}
               title="Save the comment (Ctrl/Cmd+Enter)"
@@ -290,12 +291,12 @@ export function ReviewBar({
   if (saved.length === 0 && hidden.length === 0) return null;
   return (
     <div
-      className="shrink-0 border-b border-[var(--line,var(--border))] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))]"
+      className="shrink-0 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--card))]"
       data-testid="diff-review-bar"
     >
       {saved.length > 0 && (
         <div className="flex h-9 items-center gap-1.5 px-3 text-xs pointer-coarse:h-auto pointer-coarse:min-h-11">
-          <MessageSquare className="size-3.5 text-[var(--ember,var(--primary))]" />
+          <MessageSquare className="size-3.5 text-[var(--fg2,var(--foreground))]" />
           <span className="font-medium tabular-nums" aria-live="polite">
             {plural(saved.length, "comment")}
           </span>

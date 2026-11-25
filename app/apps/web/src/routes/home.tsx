@@ -9,8 +9,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { RoleChat } from "@/components/orchestration/role-chat";
-import { BotGlyph } from "@/components/shell/bot-glyph";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { BotCharacter, Kbd } from "@/components/ui/design-system";
 import { useSnapshotData } from "@/lib/queries";
 import { useComposerStore } from "@/stores/composer";
 import { useUiStore } from "@/stores/ui";
@@ -44,7 +44,7 @@ export function SuggestionGrid({
           }}
           className="flex items-center gap-3 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-3.5 text-left text-[12.5px] font-medium text-foreground/90 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1,0_1px_2px_oklch(0_0_0/22%))] transition-[background-color,transform,box-shadow] hover:-translate-y-px hover:bg-[var(--s2,var(--accent))] hover:text-foreground"
         >
-          <s.icon className="size-4 shrink-0 text-[var(--ember,var(--primary))]" />
+          <s.icon className="size-4 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
           <span>{s.text}</span>
         </button>
       ))}
@@ -90,12 +90,13 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
         }}
       />
       <div className="relative mb-5 flex size-[72px] items-center justify-center rounded-[var(--r-xl,16px)] bg-[var(--s2,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-2,0_6px_18px_-6px_oklch(0_0_0/42%))]">
-        <BotGlyph
+        <BotCharacter
           silhouette="hex"
-          eyeState="idle"
-          hue="var(--agent-7, oklch(0.78 0.095 85))"
-          ground="var(--s2, var(--card))"
+          state="IDLE"
+          hueIndex={7}
+          ground="s2"
           size={40}
+          showPip={false}
         />
       </div>
       <span
@@ -120,6 +121,20 @@ function OrchestratorEmpty({ draftKey }: { draftKey: string }) {
       </p>
       <SuggestionGrid draftKey={draftKey} items={suggestions} />
       <ProjectsStrip />
+      <div className="relative mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-3xs text-[var(--fg4,var(--muted-foreground))]">
+        <span className="inline-flex items-center gap-1.5">
+          <Kbd>⌘K</Kbd>
+          <span>Command palette</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Kbd>/</Kbd>
+          <span>Commands & skills</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Kbd>Ctrl J</Kbd>
+          <span>Terminal</span>
+        </span>
+      </div>
     </div>
   );
 }

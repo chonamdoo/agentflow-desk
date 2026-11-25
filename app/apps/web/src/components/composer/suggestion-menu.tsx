@@ -1,4 +1,4 @@
-import { Box, File, Folder, SquareSlash } from "lucide-react";
+import { Box, File, Folder, Lock, SquareSlash } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
@@ -10,8 +10,8 @@ export interface Suggestion {
   argumentHint?: string;
   group?: "command" | "skill";
   icon: "file" | "dir" | "command" | "skill";
-  /** Text inserted in place of the trigger. */
   insert: string;
+  disabledReason?: string;
 }
 
 const isSlashSuggestion = (item: Suggestion): boolean =>
@@ -80,14 +80,15 @@ export function SuggestionMenu({
   title,
   items,
   active,
+  isSlash = false,
   onHover,
   onPick,
 }: {
-  /** The listbox's DOM id, which the composer box controls. */
   id: string;
   title: string;
   items: Suggestion[];
   active: number;
+  isSlash?: boolean;
   onHover: (i: number) => void;
   onPick: (s: Suggestion) => void;
 }) {
@@ -100,10 +101,10 @@ export function SuggestionMenu({
   }, [active]);
 
   return (
-    <div className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover shadow-xl animate-rise">
+    <div className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-[var(--r-xl,14px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--popover))] shadow-[var(--lift-3,0_12px_36px_-8px_oklch(0_0_0/58%))] animate-rise">
       <div
         id={`${id}-title`}
-        className="border-b border-border px-3 py-1.5 text-3xs font-medium tracking-wider text-muted-foreground uppercase"
+        className="border-b border-[var(--line,var(--border))] px-3 py-1.5 text-3xs font-medium tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase"
       >
         {title}
       </div>
@@ -115,7 +116,14 @@ export function SuggestionMenu({
         className="max-h-72 overflow-y-auto p-1.5 scroll-thin"
       >
         {orderedItems.length === 0 && (
-          <div className="px-2.5 py-2 text-xs text-muted-foreground">No matches</div>
+          <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
+            <p>No matches</p>
+            {isSlash && (
+              <p className="text-3xs text-[var(--fg4,var(--muted-foreground))]">
+                Manage commands and skills in Settings › Agents.
+              </p>
+            )}
+          </div>
         )}
         {(() => {
           const indexed = orderedItems.map((item, index) => ({ item, index }));
@@ -130,8 +138,10 @@ export function SuggestionMenu({
               s.icon === "command" ||
               s.icon === "skill";
             const accessibleLabel = `${isSlashEntry ? s.insert : s.label}, ${kinds[s.icon]}`;
+            const detailText = s.disabledReason ?? s.description;
 
             if (isSlashEntry) {
+              const disabled = Boolean(s.disabledReason);
               return (
                 <div
                   key={`${s.icon}:${s.id}`}
@@ -139,40 +149,50 @@ export function SuggestionMenu({
                   role="option"
                   tabIndex={-1}
                   aria-selected={i === active}
+                  aria-disabled={disabled || undefined}
                   aria-label={accessibleLabel}
-                  aria-describedby={s.description ? `${optionId}-description` : undefined}
+                  aria-describedby={detailText ? `${optionId}-description` : undefined}
                   data-index={i}
                   onMouseEnter={() => onHover(i)}
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    onPick(s);
+                    if (!disabled) onPick(s);
                   }}
                   className={cn(
-                    "flex cursor-pointer flex-col gap-0.5 rounded-md px-2.5 py-2 text-[13px] transition-colors",
-                    i === active && "bg-accent",
+                    "flex flex-col gap-0.5 rounded-[var(--r-md,8px)] px-2.5 py-2 text-[13px] transition-colors",
+                    disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                    i === active && "bg-[var(--s3,var(--accent))]",
                   )}
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
-                    <Icon
-                      className={cn(
-                        "size-3.5 shrink-0",
-                        s.icon === "skill" ? "text-primary" : "text-muted-foreground",
-                      )}
-                    />
-                    <span className="truncate font-medium text-foreground">{s.label}</span>
+                    {disabled ? (
+                      <Lock className="size-3.5 shrink-0 text-[var(--fg4,var(--muted-foreground))]" />
+                    ) : (
+                      <Icon
+                        className={cn(
+                          "size-3.5 shrink-0",
+                          s.icon === "skill"
+                            ? "text-[var(--fg2,var(--foreground))]"
+                            : "text-[var(--fg3,var(--muted-foreground))]",
+                        )}
+                      />
+                    )}
+                    <span className="truncate font-mono text-[12.5px] font-medium text-[var(--fg,var(--foreground))]">
+                      {s.label}
+                    </span>
                     {s.argumentHint && (
-                      <span className="shrink-0 truncate font-mono text-2xs text-muted-foreground">
+                      <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
                         {s.argumentHint}
                       </span>
                     )}
                   </div>
-                  {s.description && (
+                  {detailText && (
                     <span
                       id={`${optionId}-description`}
-                      title={s.description}
-                      className="truncate pl-5 text-xs text-muted-foreground"
+                      title={detailText}
+                      className="line-clamp-2 pl-5 text-xs leading-[1.45] text-[var(--fg3,var(--muted-foreground))]"
                     >
-                      {s.description}
+                      {detailText}
                     </span>
                   )}
                 </div>
