@@ -37,14 +37,22 @@ export type LaunchDecision =
   | { kind: "self"; warning: string | null }
   | { kind: "switch"; version: string; entry: string };
 
-/** The data directory, resolved like `resolveHome` in the server (`--home`, CODEDEN_HOME, ~). */
-export function homeFromArgs(args: string[], env: NodeJS.ProcessEnv = process.env): string {
+export function homeFromArgs(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir(),
+  exists: (path: string) => boolean = existsSync,
+): string {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] as string;
     if (arg === "--home" && args[i + 1]) return resolve(args[i + 1] as string);
     if (arg.startsWith("--home=")) return resolve(arg.slice("--home=".length));
   }
-  return env.CODEDEN_HOME ? resolve(env.CODEDEN_HOME) : join(homedir(), ".codeden");
+  const chosen = env.AFDESK_HOME || env.CODEDEN_HOME;
+  if (chosen) return resolve(chosen);
+  const preferred = join(home, ".agentflow-desk");
+  const legacy = join(home, ".codeden");
+  return !exists(preferred) && exists(legacy) ? legacy : preferred;
 }
 
 /** A repository or workspace build: the package root next to `dist/` still has `src/`. */

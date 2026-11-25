@@ -189,20 +189,18 @@ pub fn frame_stream<R: BufRead, W: Write>(
         if buffer.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let line = std::str::from_utf8(&buffer).map_err(|err| {
-            ExecError::new(
-                "invalid_utf8",
-                format!("rpc frame is not valid utf-8: {err}"),
-                2,
-            )
-        })?;
+        let Ok(line) = std::str::from_utf8(&buffer) else {
+            continue;
+        };
         let Ok(value) = json::parse(line) else {
             continue;
         };
         if !value.is_object() {
             continue;
         }
-        let validated = validate_jsonrpc_value(value)?;
+        let Ok(validated) = validate_jsonrpc_value(value) else {
+            continue;
+        };
         let encoded = validated.to_json_string();
         writer
             .write_all(encoded.as_bytes())
@@ -245,19 +243,23 @@ mod tests {
 
     #[test]
     fn skips_non_json_and_non_object_stdout_noise_lines() {
-        let input = concat!(
-            "[debug] booting acp server\n",
-            "   \n",
-            "12345\n",
-            r#""banner""#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
-            "\n",
-            "warning: trailing noise\n",
-            r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
-            "\n"
-        );
-        let mut reader = Cursor::new(input.as_bytes());
+        let mut input = Vec::new();
+        input.extend_from_slice(b"[debug] booting acp server\n");
+        input.extend_from_slice(b"   \n");
+        input.extend_from_slice(b"12345\n");
+        input.extend_from_slice(br#""banner""#);
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(br#"{"level":"info"}"#);
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(br#"{"id":1,"result":{}}"#);
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(b"\xff\xfe\n");
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        input.extend_from_slice(b"\n");
+        input.extend_from_slice(b"warning: trailing noise\n");
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#);
+        input.extend_from_slice(b"\n");
+        let mut reader = Cursor::new(input);
         let mut output = Vec::new();
         let count = frame_stream(&mut reader, &mut output, DEFAULT_MAX_LINE_BYTES)
             .expect("noise lines should be skipped cleanly");

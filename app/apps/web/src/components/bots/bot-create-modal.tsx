@@ -26,13 +26,8 @@ export interface BotCreateModalProps {
   readonly onCancel: () => void;
 }
 
-function fnv1aHex6(raw: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < raw.length; i += 1) {
-    hash ^= raw.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0").slice(0, 6);
+function generateSlugSalt(): string {
+  return globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 6);
 }
 
 function toSlug(raw: string): string {
@@ -44,18 +39,23 @@ function toSlug(raw: string): string {
     .slice(0, 30);
 }
 
-function resolveAutoSlug(displayName: string): string {
+function resolveAutoSlug(displayName: string, slugSalt: string): string {
   const trimmed = displayName.trim();
   if (trimmed.length === 0) return "";
   const ascii = toSlug(trimmed);
-  return ascii.length >= 2 ? ascii : `bot-${fnv1aHex6(trimmed)}`;
+  const strippedNonAscii = /[^\x20-\x7e]/.test(trimmed);
+  if (strippedNonAscii || ascii.length < 2) {
+    const prefix = ascii.length > 0 ? ascii.slice(0, 23).replace(/-+$/, "") : "bot";
+    return `${prefix || "bot"}-${slugSalt}`;
+  }
+  return ascii;
 }
 
 const CREATE_AUTONOMY_BADGES: Record<0 | 1 | 2 | 3, string> = {
   0: "항상 물어보기",
   1: "초안만 작성",
   2: "허용 범위 자동",
-  3: "팀 위임 실행",
+  3: "전부 자동 실행",
 };
 
 export function BotCreateModal({
@@ -65,9 +65,11 @@ export function BotCreateModal({
   onSubmit,
   onCancel,
 }: BotCreateModalProps) {
+  const [slugSalt] = useState(generateSlugSalt);
   const [displayName, setDisplayName] = useState("");
   const [slugTouched, setSlugTouched] = useState(false);
   const [slug, setSlug] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [role, setRole] = useState("");
   const [kind, setKind] = useState<"primary" | "specialist">("specialist");
   const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3>(1);
@@ -76,7 +78,8 @@ export function BotCreateModal({
 
   if (!open) return null;
 
-  const effectiveSlug = slugTouched ? slug : resolveAutoSlug(displayName);
+  const effectiveSlug = slugTouched ? slug : resolveAutoSlug(displayName, slugSalt);
+  const duplicateSlugError = Boolean(error && /already exists|bot_already_exists|409/i.test(error));
   const canSubmit =
     !busy &&
     displayName.trim().length > 0 &&
@@ -157,7 +160,11 @@ export function BotCreateModal({
             />
           </label>
 
-          <details className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+          <details
+            open={advancedOpen || duplicateSlugError}
+            onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+            className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+          >
             <summary className="cursor-pointer text-[11px] font-semibold text-muted-foreground">
               고급 설정
             </summary>
@@ -202,7 +209,7 @@ export function BotCreateModal({
                     <option value={0}>항상 물어보기</option>
                     <option value={1}>초안만 작성 (추천)</option>
                     <option value={2}>허용 범위 자동</option>
-                    <option value={3}>팀 위임 실행</option>
+                    <option value={3}>전부 자동 실행</option>
                   </select>
                 </label>
 

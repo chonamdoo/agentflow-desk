@@ -13,18 +13,19 @@ import { app } from "electron";
 import { DESKTOP_APP_ID, DESKTOP_PRODUCT_NAME } from "../shared/app-identity.mjs";
 import { parseLaunchArgs } from "./args";
 import { DesktopApp } from "./desktop-app";
-import { redactToken } from "./security";
+import { redactToken, shouldUseMockKeychain } from "./security";
 import { homeFiles } from "./server-plan";
 
 declare const __AFDESK_TEST_BUILD__: boolean | undefined;
 
 const args = parseLaunchArgs(process.argv.slice(1));
 if (
-  process.platform === "darwin" &&
-  (!app.isPackaged ||
-    process.env.AFDESK_BUILD_VARIANT === "test" ||
-    process.env.AFDESK_USE_MOCK_KEYCHAIN === "1" ||
-    (typeof __AFDESK_TEST_BUILD__ !== "undefined" && __AFDESK_TEST_BUILD__))
+  shouldUseMockKeychain({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    env: process.env,
+    testBuild: typeof __AFDESK_TEST_BUILD__ !== "undefined" && __AFDESK_TEST_BUILD__,
+  })
 ) {
   app.commandLine.appendSwitch("use-mock-keychain");
 }

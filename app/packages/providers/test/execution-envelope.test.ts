@@ -527,6 +527,40 @@ describe("owned process-group kill safety and timer cleanup", () => {
     expect(await signalPromise).toBe("SIGKILL");
   });
 
+  it("kills surviving owned process-group grandchildren after the leader has already exited", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTempDir("af-pgroup-orphan-");
+    const grandchildPidFile = join(dir, "orphan.pid");
+
+    const leader = spawnResolved(
+      { kind: "native", path: process.execPath },
+      [
+        "-e",
+        `const { spawn } = require("node:child_process");
+         const { writeFileSync } = require("node:fs");
+         const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", 1, "ignore"] });
+         writeFileSync(${JSON.stringify(grandchildPidFile)}, String(gc.pid));
+         process.exit(0);`,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+      { ownedProcessGroup: true },
+    );
+    children.push(leader);
+
+    const leaderClosed = new Promise<void>((resolve) => leader.once("close", () => resolve()));
+    await new Promise<void>((resolve) => leader.once("exit", () => resolve()));
+    expect(leader.exitCode).toBe(0);
+
+    await vi.waitFor(() => expect(existsSync(grandchildPidFile)).toBe(true), { timeout: 3_000 });
+    const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+    expect(grandchildPid).toBeGreaterThan(1);
+    expect(isPidAlive(grandchildPid)).toBe(true);
+
+    killTree(leader, { graceMs: 120 });
+    await vi.waitFor(() => expect(isPidAlive(grandchildPid)).toBe(false), { timeout: 3_000 });
+    await leaderClosed;
+  });
+
   it("clears runCommand timeout timer on completion", async () => {
     const clearSpy = vi.spyOn(globalThis, "clearTimeout");
     const result = await runCommand({ kind: "native", path: process.execPath }, [

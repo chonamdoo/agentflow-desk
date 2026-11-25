@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DEEP_LINK_SCHEME } from "@codeden/contracts";
@@ -26,6 +27,7 @@ export function parseLaunchArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
   home = homedir(),
+  exists: (path: string) => boolean = existsSync,
 ): LaunchArgs {
   let explicitHome: string | null = null;
   let port: number | null = null;
@@ -45,8 +47,11 @@ export function parseLaunchArgs(
     else if (arg.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) deepLink = arg;
   }
   const chosen = explicitHome || env.AFDESK_HOME || env.CODEDEN_HOME;
+  const preferred = join(home, ".agentflow-desk");
+  const legacy = join(home, ".codeden");
+  const defaultHome = !exists(preferred) && exists(legacy) ? legacy : preferred;
   return {
-    home: chosen ? resolve(chosen) : join(home, ".agentflow-desk"),
+    home: chosen ? resolve(chosen) : defaultHome,
     port,
     hidden,
     fake: fake || env.CODEDEN_FAKE_PROVIDER === "1",

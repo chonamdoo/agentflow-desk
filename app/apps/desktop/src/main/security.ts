@@ -52,3 +52,22 @@ export function allowPermission(
 export function redactToken(text: string): string {
   return text.replace(/([?&]token=)[^&\s'"]+/gi, "$1[redacted]");
 }
+
+export interface MockKeychainPolicyInput {
+  readonly platform: NodeJS.Platform;
+  readonly isPackaged: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly testBuild?: boolean;
+}
+
+export function shouldUseMockKeychain({
+  platform,
+  isPackaged,
+  env = {},
+  testBuild = false,
+}: MockKeychainPolicyInput): boolean {
+  if (platform !== "darwin") return false;
+  if (isPackaged) return testBuild === true;
+  if (env.AFDESK_USE_MOCK_KEYCHAIN === "0") return false;
+  return true;
+}

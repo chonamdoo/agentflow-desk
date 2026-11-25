@@ -59,6 +59,7 @@ async function run(
   timeoutMs: number,
   opts: OpenCodeProbeOptions,
 ): Promise<OpenCodeProbe> {
+  const startedAt = Date.now();
   const server = await OpenCodeServer.start(exe, {
     cwd: tmpdir(),
     signal,
@@ -67,10 +68,11 @@ async function run(
   });
   try {
     const c = server.client;
+    const remainingMs = Math.max(0, startedAt + timeoutMs - 1_500 - Date.now());
     const deadlineMs =
       opts.modelWaitMs !== undefined
-        ? Math.max(0, opts.modelWaitMs)
-        : Math.min(CATALOG_DEADLINE_MS, Math.max(1_000, timeoutMs - 1_500));
+        ? Math.min(Math.max(0, opts.modelWaitMs), remainingMs)
+        : Math.min(CATALOG_DEADLINE_MS, remainingMs);
     const pollMs =
       opts.modelPollIntervalMs !== undefined
         ? Math.max(1, opts.modelPollIntervalMs)

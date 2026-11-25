@@ -145,6 +145,7 @@ export function BotsPage({
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createNonce, setCreateNonce] = useState(0);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [estopBusy, setEstopBusy] = useState(false);
@@ -813,6 +814,7 @@ export function BotsPage({
             disabled={status?.estop === true}
             onClick={() => {
               setCreateError(null);
+              setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
             className="rounded-md border border-border bg-surface px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
@@ -877,6 +879,7 @@ export function BotsPage({
           onSelectBot={setSelectedBotId}
           onOpenCreateBot={() => {
             setCreateError(null);
+            setCreateNonce((n) => n + 1);
             setCreateModalOpen(true);
           }}
           onDispatchTicket={handleDispatchTicket}
@@ -948,6 +951,7 @@ export function BotsPage({
         ) : null}
 
         <BotCreateModal
+          key={createNonce}
           open={createModalOpen}
           busy={createBusy}
           error={createError}

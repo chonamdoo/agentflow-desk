@@ -179,10 +179,10 @@ const AUTONOMY_MODE_MAP: Record<0 | 1 | 2 | 3, AutonomyModeMeta> = {
   },
   3: {
     level: 3,
-    title: "팀 위임 실행",
-    short: "위임",
+    title: "전부 자동 실행",
+    short: "전부 자동",
     badge: "L3 Delegated",
-    description: "다른 봇이나 코딩 작업까지 위임해 끝까지 처리합니다.",
+    description: "외부 발송·게시와 코딩 위임까지 묻지 않고 실행합니다. 결제·삭제만 확인합니다.",
   },
 };
 
@@ -1504,15 +1504,6 @@ export function BotWorkspace({
                           <ToneBadge tone={tone}>{rt.precheckStatus}</ToneBadge>
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`routine-test-run-${rt.routineId}`}
-                            disabled={estopActive || activeBot.status === "paused" || runBusy}
-                            onClick={() => onRunBot?.(activeBot.botId, rt.name)}
-                            className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
-                          >
-                            테스트 실행
-                          </button>
                           <button
                             type="button"
                             data-testid={`routine-toggle-${rt.routineId}`}

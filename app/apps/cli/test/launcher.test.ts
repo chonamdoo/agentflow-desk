@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compareVersions } from "@codeden/contracts";
 import { writePointer } from "@codeden/server";
@@ -126,8 +126,17 @@ describe("launcher (§16)", () => {
   it("resolves the home like the server", () => {
     expect(homeFromArgs(["--home", "x"], {})).toBe(resolve("x"));
     expect(homeFromArgs(["--port", "1", "--home=y"], {})).toBe(resolve("y"));
+    expect(homeFromArgs([], { AFDESK_HOME: "a", CODEDEN_HOME: "z" })).toBe(resolve("a"));
     expect(homeFromArgs([], { CODEDEN_HOME: "z" })).toBe(resolve("z"));
-    expect(homeFromArgs([], {})).toBe(join(homedir(), ".codeden"));
+    expect(homeFromArgs([], {}, "/Users/me", () => false)).toBe(
+      join("/Users/me", ".agentflow-desk"),
+    );
+    expect(homeFromArgs([], {}, "/Users/me", (p) => p === join("/Users/me", ".codeden"))).toBe(
+      join("/Users/me", ".codeden"),
+    );
+    expect(homeFromArgs([], {}, "/Users/me", () => true)).toBe(
+      join("/Users/me", ".agentflow-desk"),
+    );
   });
 
   it("compares versions like the contracts", () => {

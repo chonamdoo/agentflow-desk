@@ -372,9 +372,11 @@ function isProcessGroupAlive(pid: number): boolean {
 }
 
 export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   const pid = child.pid;
-  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return;
+  const owned = opts.ownedProcessGroup ?? ownedProcessGroups.has(child);
+  const leaderGone = child.exitCode !== null || child.signalCode !== null;
+  if (leaderGone && !(process.platform !== "win32" && owned && isProcessGroupAlive(pid))) return;
   if (process.platform === "win32") {
     try {
       spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
@@ -387,7 +389,6 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
       return;
     }
   }
-  const owned = opts.ownedProcessGroup ?? ownedProcessGroups.has(child);
   if (!owned) {
     try {
       child.kill("SIGTERM");

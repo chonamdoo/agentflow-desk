@@ -332,6 +332,9 @@
     { "path": "/home/user/.claude/.credentials.json", "forbidden": true },
     { "path": "/home/user/.codex/auth.json", "forbidden": true },
     { "path": "/home/user/.gemini/oauth_creds.json", "forbidden": true },
+    { "path": "/home/user/.grok/session.json", "forbidden": true },
+    { "path": "/home/user/.config/gh/hosts.yml", "forbidden": true },
+    { "path": "/home/user/.cursor/cli-token", "forbidden": true },
     { "path": "/usr/local/bin/claude", "forbidden": false }
   ],
   "scopeCases": [

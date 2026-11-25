@@ -4,7 +4,13 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_PORT, parseLaunchArgs } from "../src/main/args";
 import { launchUrl } from "../src/main/connection";
 import { appMenuTemplate } from "../src/main/menu";
-import { allowPermission, externalUrl, isServerUrl, redactToken } from "../src/main/security";
+import {
+  allowPermission,
+  externalUrl,
+  isServerUrl,
+  redactToken,
+  shouldUseMockKeychain,
+} from "../src/main/security";
 import { homeFiles, planServer } from "../src/main/server-plan";
 import { trayView } from "../src/main/tray-view";
 import { DEFAULT_SIZE, restoreBounds } from "../src/main/window-state";
@@ -20,15 +26,61 @@ const idle: DesktopUpdateState = {
 };
 
 describe("launch arguments", () => {
-  it("defaults to the shared ~/.agentflow-desk home and no deep link", () => {
-    const args = parseLaunchArgs(["."], {}, "/Users/me");
-    expect(args).toEqual({
+  it("defaults to ~/.agentflow-desk, falls back to existing ~/.codeden, and prefers ~/.agentflow-desk when both exist", () => {
+    const fresh = parseLaunchArgs(["."], {}, "/Users/me", () => false);
+    expect(fresh).toEqual({
       home: join("/Users/me", ".agentflow-desk"),
       port: null,
       hidden: false,
       fake: false,
       deepLink: null,
     });
+
+    const legacy = parseLaunchArgs(
+      ["."],
+      {},
+      "/Users/me",
+      (p) => p === join("/Users/me", ".codeden"),
+    );
+    expect(legacy.home).toBe(join("/Users/me", ".codeden"));
+
+    const migrated = parseLaunchArgs(["."], {}, "/Users/me", () => true);
+    expect(migrated.home).toBe(join("/Users/me", ".agentflow-desk"));
+  });
+
+  it("allows mock keychain in packaged builds only for compile-time test builds on macOS", () => {
+    expect(
+      shouldUseMockKeychain({
+        platform: "darwin",
+        isPackaged: true,
+        env: { AFDESK_USE_MOCK_KEYCHAIN: "1", AFDESK_BUILD_VARIANT: "test" },
+        testBuild: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseMockKeychain({
+        platform: "darwin",
+        isPackaged: true,
+        env: {},
+        testBuild: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseMockKeychain({
+        platform: "darwin",
+        isPackaged: false,
+        env: {},
+        testBuild: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseMockKeychain({
+        platform: "linux",
+        isPackaged: false,
+        env: { AFDESK_USE_MOCK_KEYCHAIN: "1" },
+        testBuild: true,
+      }),
+    ).toBe(false);
   });
 
   it("reads --home, --port, --hidden, --fake and an agentflow-desk:// link among Chromium switches", () => {

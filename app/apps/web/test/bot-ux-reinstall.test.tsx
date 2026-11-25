@@ -54,9 +54,11 @@ afterEach(() => {
 });
 
 describe("Bot UX simplification & Korean slug / plain-Korean permissions", () => {
-  it("generates a deterministic ASCII slug for Korean bot names so Create Bot is enabled immediately with default L1", () => {
+  it("generates a collision-resistant ASCII slug for Korean and mixed bot names and auto-opens advanced settings on duplicate slug errors", () => {
     const onSubmit = vi.fn();
-    render(<BotCreateModal open={true} onSubmit={onSubmit} onCancel={() => {}} />);
+    const { rerender } = render(
+      <BotCreateModal open={true} onSubmit={onSubmit} onCancel={() => {}} />,
+    );
 
     const dialog = screen.getByTestId("bot-create-modal");
     const submitBtn = within(dialog).getByRole("button", {
@@ -83,6 +85,26 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(submitted.displayName).toBe("코딩 봇");
     expect(submitted.slug).toMatch(/^bot-[0-9a-f]{6}$/);
     expect(submitted.autonomyLevel).toBe(1);
+
+    fireEvent.change(within(dialog).getByLabelText("Bot display name"), {
+      target: { value: "AI 코딩 봇" },
+    });
+    fireEvent.click(submitBtn);
+    const mixedSubmitted = onSubmit.mock.calls[1]?.[0] as { slug: string };
+    expect(mixedSubmitted.slug).toMatch(/^ai-[0-9a-f]{6}$/);
+
+    const detailsBefore = dialog.querySelector("details");
+    expect(detailsBefore?.open).toBe(false);
+
+    rerender(
+      <BotCreateModal
+        open={true}
+        error="bot_already_exists: slug already exists"
+        onSubmit={onSubmit}
+        onCancel={() => {}}
+      />,
+    );
+    expect(dialog.querySelector("details")?.open).toBe(true);
   });
 
   it("derives project display name from path basename when p.name is omitted instead of showing hash id", async () => {
@@ -105,9 +127,9 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     });
   });
 
-  it("renders plain-Korean permission labels, 1-click L1 enable button, collapsed overview diagnostics, and routine test-run button", () => {
+  it("renders plain-Korean permission labels, 1-click L1 enable button, collapsed overview diagnostics, and routine toggle without a synthetic test-run trigger", () => {
     const onAutonomyChange = vi.fn();
-    const onRunBot = vi.fn();
+    const onToggleRoutine = vi.fn();
     const onOpenCreateBot = vi.fn();
 
     render(
@@ -120,7 +142,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
         focusBotTrigger={1}
         onDispatchTicket={() => {}}
         onAutonomyChange={onAutonomyChange}
-        onRunBot={onRunBot}
+        onToggleRoutine={onToggleRoutine}
         onOpenCreateBot={onOpenCreateBot}
       />,
     );
@@ -147,15 +169,15 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(permissionsPanel.textContent).toContain("항상 물어보기");
     expect(permissionsPanel.textContent).toContain("초안만 작성 (추천)");
     expect(permissionsPanel.textContent).toContain("허용 범위 자동");
-    expect(permissionsPanel.textContent).toContain("팀 위임 실행");
+    expect(permissionsPanel.textContent).toContain("전부 자동 실행");
     expect(permissionsPanel.textContent).not.toContain("Action Guards");
     expect(permissionsPanel.textContent).not.toContain("Capabilities");
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
-    const testRunBtn = within(inspector).getByTestId("routine-test-run-daily-triage");
-    expect(testRunBtn.textContent).toBe("테스트 실행");
-    fireEvent.click(testRunBtn);
-    expect(onRunBot).toHaveBeenCalledWith("bot-ux-1", "아침 점검");
+    expect(within(inspector).queryByTestId("routine-test-run-daily-triage")).toBeNull();
+    const toggleBtn = within(inspector).getByTestId("routine-toggle-daily-triage");
+    fireEvent.click(toggleBtn);
+    expect(onToggleRoutine).toHaveBeenCalledWith("bot-ux-1", "daily-triage", false);
   });
 
   it("collapses verification manifest details by default in BotPackInstallerModal", () => {

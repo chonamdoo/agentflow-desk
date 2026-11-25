@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { homePaths, resolveHome } from "../src/paths";
@@ -21,10 +21,18 @@ afterEach(() => {
 });
 
 describe("resolveHome", () => {
-  it("defaults to ~/.agentflow-desk when no explicit value or env vars are set", () => {
+  it("defaults to ~/.agentflow-desk on a fresh machine, falls back to existing ~/.codeden, and prefers ~/.agentflow-desk when both exist", () => {
     vi.stubEnv("AFDESK_HOME", "");
     vi.stubEnv("CODEDEN_HOME", "");
-    expect(resolveHome()).toBe(join(homedir(), ".agentflow-desk"));
+    expect(resolveHome(undefined, {}, "/Users/me", () => false)).toBe(
+      join("/Users/me", ".agentflow-desk"),
+    );
+    expect(
+      resolveHome(undefined, {}, "/Users/me", (p) => p === join("/Users/me", ".codeden")),
+    ).toBe(join("/Users/me", ".codeden"));
+    expect(resolveHome(undefined, {}, "/Users/me", () => true)).toBe(
+      join("/Users/me", ".agentflow-desk"),
+    );
   });
 
   it("prioritizes explicit > AFDESK_HOME > CODEDEN_HOME", () => {

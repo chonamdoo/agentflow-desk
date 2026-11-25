@@ -17,6 +17,8 @@ const FORBIDDEN_EXACT_SEGMENTS: &[&str] = &[
     ".claude",
     ".codex",
     ".gemini",
+    ".cursor",
+    ".grok",
     ".aws",
     ".ssh",
     ".gnupg",
@@ -156,12 +158,28 @@ fn is_forbidden_env_segment(lower: &str) -> bool {
     false
 }
 
+fn push_login_dir(dirs: &mut Vec<PathBuf>, target: PathBuf) {
+    if let Ok(canonical) = fs::canonicalize(&target)
+        && canonical != target
+    {
+        dirs.push(canonical);
+    }
+    dirs.push(target);
+}
+
 fn collect_env_login_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for (var, sub) in [
         ("CLAUDE_CONFIG_DIR", None),
         ("CODEX_HOME", None),
         ("GEMINI_CLI_HOME", Some(".gemini")),
+        ("GROK_HOME", None),
+        ("XAI_HOME", None),
+        ("GH_CONFIG_DIR", None),
+        ("CURSOR_CONFIG_DIR", None),
+        ("XDG_CONFIG_HOME", Some("gh")),
+        ("XDG_CONFIG_HOME", Some("cursor")),
+        ("XDG_DATA_HOME", Some("opencode")),
     ] {
         let Some(raw) = std::env::var_os(var) else {
             continue;
@@ -179,14 +197,38 @@ fn collect_env_login_dirs() -> Vec<PathBuf> {
             Some(child) => base.join(child),
             None => base,
         };
-        if let Ok(canonical) = fs::canonicalize(&target)
-            && canonical != target
-        {
-            dirs.push(canonical);
+        push_login_dir(&mut dirs, target);
+    }
+    if let Some(home_raw) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_str = home_raw.to_string_lossy();
+        let home_trimmed = home_str.trim();
+        if !home_trimmed.is_empty() {
+            let home = PathBuf::from(home_trimmed);
+            if home.is_absolute() {
+                for rel in [
+                    ".config/gh",
+                    ".config/cursor",
+                    ".local/share/opencode",
+                    ".grok",
+                    ".cursor",
+                ] {
+                    push_login_dir(&mut dirs, home.join(rel));
+                }
+            }
         }
-        dirs.push(target);
     }
     dirs
+}
+
+fn is_forbidden_folder_file(folder: &str, file: &str) -> bool {
+    match folder {
+        "gh" | "github cli" => matches!(file, "hosts.yml" | "hosts.yaml"),
+        "opencode" => {
+            matches!(file, "auth.json" | "mcp-auth.json") || file.starts_with("opencode.db")
+        }
+        "cursor" => file == "auth.json",
+        _ => false,
+    }
 }
 
 pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathBuf]) -> bool {
@@ -204,12 +246,19 @@ pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathB
         }
     }
 
+    let mut prev_lower: Option<String> = None;
     for component in path.components() {
         let Component::Normal(segment) = component else {
+            prev_lower = None;
             continue;
         };
         let lower = segment.to_string_lossy().to_ascii_lowercase();
         if FORBIDDEN_EXACT_SEGMENTS.contains(&lower.as_str()) {
+            return true;
+        }
+        if let Some(prev) = prev_lower.as_deref()
+            && is_forbidden_folder_file(prev, &lower)
+        {
             return true;
         }
         if is_forbidden_env_segment(&lower) {
@@ -227,6 +276,7 @@ pub fn is_forbidden_secret_path_with_login_dirs(path: &Path, login_dirs: &[PathB
         {
             return true;
         }
+        prev_lower = Some(lower);
     }
     false
 }
@@ -873,6 +923,11 @@ mod tests {
             "/home/user/.claude/bin",
             "/home/user/.codex/tool",
             "/home/user/.gemini/cli",
+            "/home/user/.grok/session.json",
+            "/home/user/.cursor/cli-token",
+            "/home/user/.config/gh/hosts.yml",
+            "/home/user/GitHub CLI/hosts.yaml",
+            "/home/user/.local/share/opencode/opencode.db-wal",
             "/home/user/.git-credentials",
             "/proc/self/environ",
             "/proc/42/environ",
