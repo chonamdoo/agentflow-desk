@@ -240,7 +240,6 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
         decision: ApprovalResolution,
         biometricAttested: Bool
     ) async throws -> ApprovalOutcome {
-        _ = biometricAttested
         let (profile, token) = try await activeContext()
         switch approval.source {
         case .decisionInbox:
@@ -296,7 +295,8 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                         cardId: approval.cardId,
                         action: ticketAction,
                         payloadSha256: approval.payloadSha256,
-                        policyEpoch: approval.policyEpoch
+                        policyEpoch: approval.policyEpoch,
+                        biometricVerified: biometricAttested
                     ),
                     bearerToken: token
                 )
@@ -314,15 +314,48 @@ public final class LiveAgentFlowRepository: BotRepository, InboxRepository, Proj
                     message: dispatched.domainEffect ?? "Dispatched signed approval ticket to Desk."
                 )
             } catch DomainError.serverRefused(let code, let message) {
-                return ApprovalOutcome(
+                return mapTicketRefusalOutcome(
                     approvalId: approval.id,
                     decision: decision,
-                    acceptedByServer: false,
-                    refusalCode: code,
+                    code: code,
                     message: message
                 )
             }
         }
+    }
+
+    private func mapTicketRefusalOutcome(
+        approvalId: String,
+        decision: ApprovalResolution,
+        code: String,
+        message: String
+    ) -> ApprovalOutcome {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isGenericStatus = trimmed.isEmpty || trimmed.hasPrefix("Server returned status ")
+        let detail: String
+        switch code {
+        case "biometric_verification_required":
+            detail = isGenericStatus
+                ? "Biometric verification is required for remote mobile approval."
+                : trimmed
+        case "mobile_readonly", "mobile_scope_denied":
+            detail = isGenericStatus
+                ? "Read-only mobile session cannot approve or deny bot actions."
+                : trimmed
+        case "desktop_owner_required":
+            detail = isGenericStatus
+                ? "This bot approval requires the desktop owner session."
+                : trimmed
+        default:
+            detail = trimmed.isEmpty ? "Server refused approval (\(code))." : trimmed
+        }
+        return ApprovalOutcome(
+            approvalId: approvalId,
+            decision: decision,
+            acceptedByServer: false,
+            refusalCode: code,
+            message: detail
+        )
     }
 
     public func fetchProjects() async throws -> [ProjectSummary] {

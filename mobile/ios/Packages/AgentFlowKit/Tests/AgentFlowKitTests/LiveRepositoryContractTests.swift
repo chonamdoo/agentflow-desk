@@ -147,6 +147,11 @@ final class LiveRepositoryContractTests: XCTestCase {
             let json: String
             let status: Int
             if path == "/api/bots/tickets/issue" {
+                let bodyData = self.readBody(request)
+                let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+                XCTAssertEqual(decoded["approvalId"] as? String, "apr-1")
+                XCTAssertEqual(decoded["action"] as? String, "approve")
+                XCTAssertEqual(decoded["biometricVerified"] as? Bool, true)
                 status = 201
                 json = #"{"ticket":{"ticketId":"tkt-1","approvalId":"apr-1","cardId":"card-1","botId":"bot-1","action":"approve","policyEpoch":2,"payloadSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mac":"signed-mac"}}"#
             } else if path == "/api/bots/tickets/dispatch" {
@@ -186,13 +191,84 @@ final class LiveRepositoryContractTests: XCTestCase {
         let outcome = try await repo.submitApprovalDecision(
             approval: approval,
             decision: .approve,
-            biometricAttested: false
+            biometricAttested: true
         )
         XCTAssertTrue(outcome.acceptedByServer)
         XCTAssertNil(outcome.refusalCode)
 
         let paths = MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }
         XCTAssertEqual(paths, ["/api/bots/tickets/issue", "/api/bots/tickets/dispatch"])
+    }
+
+    func testBotApprovalPropagates403BiometricAndReadonlyRefusalsCleanly() async throws {
+        let (repo, _) = try await makeRepository()
+
+        let approval = ApprovalRequest(
+            id: "apr-403",
+            cardId: "card-403",
+            source: .botApproval,
+            botId: "bot-1",
+            botName: "Scout",
+            runId: "run-1",
+            actionId: "act-403",
+            actionClass: .send,
+            title: "Send report",
+            authorityTool: "mail.send",
+            authorityTarget: "ops@example.com",
+            payloadSha256: String(repeating: "b", count: 64),
+            botExplanation: "Weekly digest",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 2,
+            createdAt: Date(),
+            expiresAt: Date().addingTimeInterval(300)
+        )
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots/tickets/issue")
+            let bodyData = self.readBody(request)
+            let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            XCTAssertEqual(decoded["biometricVerified"] as? Bool, false)
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            let json = #"{"error":{"code":"biometric_verification_required","message":"Biometric verification is required for remote mobile approval"}}"#
+            return (response, Data(json.utf8))
+        }
+
+        let missingBioOutcome = try await repo.submitApprovalDecision(
+            approval: approval,
+            decision: .approve,
+            biometricAttested: false
+        )
+        XCTAssertFalse(missingBioOutcome.acceptedByServer)
+        XCTAssertEqual(missingBioOutcome.refusalCode, "biometric_verification_required")
+        XCTAssertEqual(missingBioOutcome.message, "Biometric verification is required for remote mobile approval")
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, ["/api/bots/tickets/issue"])
+
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots/tickets/issue")
+            let bodyData = self.readBody(request)
+            let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            XCTAssertEqual(decoded["biometricVerified"] as? Bool, true)
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])
+            )
+            let json = #"{"error":{"code":"mobile_readonly"}}"#
+            return (response, Data(json.utf8))
+        }
+
+        let readonlyOutcome = try await repo.submitApprovalDecision(
+            approval: approval,
+            decision: .approve,
+            biometricAttested: true
+        )
+        XCTAssertFalse(readonlyOutcome.acceptedByServer)
+        XCTAssertEqual(readonlyOutcome.refusalCode, "mobile_readonly")
+        XCTAssertEqual(readonlyOutcome.message, "Read-only mobile session cannot approve or deny bot actions.")
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, ["/api/bots/tickets/issue"])
     }
 
     func testDecisionInboxApprovalPostsValidResolveInboxRequestSchema() async throws {

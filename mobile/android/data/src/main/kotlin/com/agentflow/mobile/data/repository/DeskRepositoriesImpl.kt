@@ -9,6 +9,8 @@ import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
+import com.agentflow.mobile.core.network.dto.ApiErrorEnvelopeDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
@@ -23,6 +25,7 @@ import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.json.Json
 
 @Singleton
 class DeskSnapshotRepositoryImpl @Inject constructor(
@@ -108,14 +111,17 @@ class ApprovalRepositoryImpl @Inject constructor(
                     action = action,
                     payloadSha256 = normalizedDigest,
                     policyEpoch = decision.policyEpoch,
+                    biometricVerified = decision.biometricVerified,
                 ),
             )
             val signedTicket = issueResponse.body()?.ticket
             if (!issueResponse.isSuccessful || signedTicket == null) {
+                val errorDetail = parseErrorDetail(issueResponse.errorBody()?.string())
                 return@runCatching mapFailureOutcome(
                     approvalId = decision.approvalId,
                     httpCode = issueResponse.code(),
                     stageLabel = "서명 티켓 발급",
+                    errorDetail = errorDetail,
                 )
             }
 
@@ -134,27 +140,53 @@ class ApprovalRepositoryImpl @Inject constructor(
                     detail = "접수됨 · 다음 스냅숏 대기",
                 )
             } else {
+                val errorDetail = parseErrorDetail(dispatchResponse.errorBody()?.string())
                 mapFailureOutcome(
                     approvalId = decision.approvalId,
                     httpCode = dispatchResponse.code(),
                     stageLabel = "승인 티켓 전달",
+                    errorDetail = errorDetail,
                 )
             }
         }
+    }
+
+    private fun parseErrorDetail(rawBody: String?): ApiErrorDetailDto? {
+        if (rawBody.isNullOrBlank()) return null
+        return runCatching { errorJson.decodeFromString<ApiErrorEnvelopeDto>(rawBody).error }.getOrNull()
     }
 
     private fun mapFailureOutcome(
         approvalId: String,
         httpCode: Int,
         stageLabel: String,
+        errorDetail: ApiErrorDetailDto? = null,
     ): ApprovalOutcome = when (httpCode) {
-        403, 409 -> ApprovalOutcome(
-            approvalId = approvalId,
-            accepted = false,
-            exitCode = AfExitCode.REFUSED,
-            awaitingSnapshot = false,
-            detail = "거부 ($stageLabel HTTP $httpCode) — 요청한 일은 실행되지 않았습니다",
-        )
+        403, 409 -> {
+            val code = errorDetail?.code?.trim()?.takeIf { it.isNotEmpty() }
+            val serverMessage = errorDetail?.message?.trim()?.takeIf { it.isNotEmpty() }
+            val detail = when (code) {
+                "biometric_verification_required" ->
+                    "거부 (생체 인증 필요 · biometric_verification_required) — 생체 인증 완료 후 다시 시도하세요"
+                "mobile_readonly", "mobile_scope_denied" ->
+                    "거부 (읽기 전용 모바일 세션 · $code) — 승인 권한이 있는 모바일 세션이 필요합니다"
+                "desktop_owner_required" ->
+                    "거부 (데스크톱 소유자 권한 필요 · desktop_owner_required) — 데스크톱에서 실행해야 합니다"
+                else -> if (code != null) {
+                    val suffix = serverMessage ?: "요청한 일은 실행되지 않았습니다"
+                    "거부 ($stageLabel HTTP $httpCode · $code) — $suffix"
+                } else {
+                    "거부 ($stageLabel HTTP $httpCode) — 요청한 일은 실행되지 않았습니다"
+                }
+            }
+            ApprovalOutcome(
+                approvalId = approvalId,
+                accepted = false,
+                exitCode = AfExitCode.REFUSED,
+                awaitingSnapshot = false,
+                detail = detail,
+            )
+        }
         423, 429 -> ApprovalOutcome(
             approvalId = approvalId,
             accepted = false,
@@ -173,6 +205,7 @@ class ApprovalRepositoryImpl @Inject constructor(
 
     companion object {
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+        private val errorJson = Json { ignoreUnknownKeys = true }
     }
 }
 

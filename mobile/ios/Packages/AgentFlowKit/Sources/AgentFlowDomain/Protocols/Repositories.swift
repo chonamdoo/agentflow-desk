@@ -1,6 +1,6 @@
 import Foundation
 
-public enum DomainError: Error, Sendable, Equatable {
+public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case noActiveProfile
     case biometricRequired
     case biometricFailed(String)
@@ -10,6 +10,29 @@ public enum DomainError: Error, Sendable, Equatable {
     case networkFailure(String)
     case unauthorized
     case invalidInput(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noActiveProfile:
+            return "No active Desk host profile is selected."
+        case .biometricRequired:
+            return "Biometric verification is required for this action."
+        case .biometricFailed(let reason):
+            return reason
+        case .actionForbiddenOnMobile(let action):
+            return "Action \(action.rawValue) is not permitted on mobile."
+        case .approvalExpired(let id):
+            return "Approval \(id) has expired."
+        case .serverRefused(let code, let message):
+            return "[\(code)] \(message)"
+        case .networkFailure(let message):
+            return message
+        case .unauthorized:
+            return "Authentication required."
+        case .invalidInput(let message):
+            return message
+        }
+    }
 }
 
 public protocol BotRepository: Sendable {

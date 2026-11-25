@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui
 
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -19,22 +20,26 @@ object BiometricAuthGate {
             onResult(false)
             return
         }
+        val settled = AtomicBoolean(false)
+        val deliver: (Boolean) -> Unit = { verified ->
+            if (settled.compareAndSet(false, true)) {
+                onResult(verified)
+            }
+        }
         val executor = ContextCompat.getMainExecutor(activity)
         val prompt = BiometricPrompt(
             activity,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onResult(true)
+                    deliver(true)
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    onResult(false)
+                    deliver(false)
                 }
 
-                override fun onAuthenticationFailed() {
-                    onResult(false)
-                }
+                override fun onAuthenticationFailed() = Unit
             },
         )
         val info = BiometricPrompt.PromptInfo.Builder()

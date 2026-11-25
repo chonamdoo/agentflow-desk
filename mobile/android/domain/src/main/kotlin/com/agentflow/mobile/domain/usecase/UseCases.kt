@@ -66,14 +66,19 @@ class ResolveApprovalUseCase @Inject constructor(
                 ),
             )
         }
-        if (decision.scope != ApprovalScopeChoice.REJECT && actionClass.requiresBiometric && !decision.biometricVerified) {
+        if (!decision.biometricVerified) {
+            val detail = if (decision.scope != ApprovalScopeChoice.REJECT && actionClass.requiresBiometric) {
+                "${actionClass.wireName} 승인은 생체 인증이 필요합니다"
+            } else {
+                "원격 모바일 봇 승인 티켓 발급에는 생체 인증이 필요합니다"
+            }
             return Result.success(
                 ApprovalOutcome(
                     approvalId = item.approvalId,
                     accepted = false,
                     exitCode = AfExitCode.REFUSED,
                     awaitingSnapshot = false,
-                    detail = "${actionClass.wireName} 승인은 생체 인증이 필요합니다",
+                    detail = detail,
                 ),
             )
         }

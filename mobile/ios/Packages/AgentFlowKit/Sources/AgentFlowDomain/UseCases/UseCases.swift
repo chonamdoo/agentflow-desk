@@ -37,7 +37,9 @@ public struct ResolveApprovalUseCase: Sendable {
         }
 
         var biometricAttested = false
-        if decision != .deny && approval.requiresBiometric {
+        let requiresBiometricVerification = approval.source == .botApproval
+            || (decision != .deny && approval.requiresBiometric)
+        if requiresBiometricVerification {
             let authResult = await biometrics.authenticate(
                 reason: "Confirm \(approval.actionClass.rawValue) action on \(approval.authorityTarget)"
             )

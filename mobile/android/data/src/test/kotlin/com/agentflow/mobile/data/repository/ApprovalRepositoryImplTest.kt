@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.network.dto.BotsListResponseDto
 import com.agentflow.mobile.core.network.dto.BotsStatusDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
@@ -28,6 +29,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,6 +98,7 @@ class ApprovalRepositoryImplTest {
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
+                biometricVerified = true,
                 cardId = "apr:appr-1",
                 payloadSha256 = validSha,
                 policyEpoch = 3,
@@ -108,6 +111,9 @@ class ApprovalRepositoryImplTest {
         assertEquals("appr-1", issuedRequest?.approvalId)
         assertEquals(validSha, issuedRequest?.payloadSha256)
         assertEquals(3, issuedRequest?.policyEpoch)
+        assertEquals(true, issuedRequest?.biometricVerified)
+        val wireJson = NetworkModule.provideJson().encodeToString(requireNotNull(issuedRequest))
+        assertTrue(wireJson.contains("\"biometricVerified\":true"))
         assertEquals("ticket", dispatchedRequest?.kind)
         assertEquals(signedTicket, dispatchedRequest?.ticket)
     }
@@ -115,9 +121,13 @@ class ApprovalRepositoryImplTest {
     @Test
     fun refusesAndSkipsDispatchWhenTicketIssuanceReturns403OrDigestInvalid() = runTest {
         var dispatchCalled = false
+        var lastRequest: IssueBotTicketRequestDto? = null
+        var nextErrorJson = """{"error":{"code":"desktop_owner_required","message":"Desktop owner required"}}"""
         val fakeApi = object : StubApiService() {
-            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
-                Response.error(403, """{"error":{"code":"desktop_owner_required"}}""".toResponseBody())
+            override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> {
+                lastRequest = request
+                return Response.error(403, nextErrorJson.toResponseBody())
+            }
 
             override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> {
                 dispatchCalled = true
@@ -131,6 +141,7 @@ class ApprovalRepositoryImplTest {
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.ONCE,
+                biometricVerified = true,
                 payloadSha256 = "not-a-sha",
                 policyEpoch = 1,
             ),
@@ -139,16 +150,50 @@ class ApprovalRepositoryImplTest {
         assertEquals(AfExitCode.REFUSED, invalidDigestOutcome.exitCode)
         assertFalse(dispatchCalled)
 
+        nextErrorJson = """{"error":{"code":"biometric_verification_required","message":"Biometric verification is required"}}"""
+        val missingBioOutcome = repo.resolveApproval(
+            ApprovalDecision(
+                approvalId = "appr-1",
+                scope = ApprovalScopeChoice.ONCE,
+                biometricVerified = false,
+                payloadSha256 = validSha,
+                policyEpoch = 2,
+            ),
+        ).getOrThrow()
+        assertFalse(missingBioOutcome.accepted)
+        assertEquals(AfExitCode.REFUSED, missingBioOutcome.exitCode)
+        assertEquals(false, lastRequest?.biometricVerified)
+        assertTrue(missingBioOutcome.detail.contains("biometric_verification_required"))
+        assertFalse(dispatchCalled)
+
+        nextErrorJson = """{"error":{"code":"mobile_readonly","message":"Read-only mobile session"}}"""
+        val readonlyOutcome = repo.resolveApproval(
+            ApprovalDecision(
+                approvalId = "appr-1",
+                scope = ApprovalScopeChoice.ONCE,
+                biometricVerified = true,
+                payloadSha256 = validSha,
+                policyEpoch = 2,
+            ),
+        ).getOrThrow()
+        assertFalse(readonlyOutcome.accepted)
+        assertEquals(AfExitCode.REFUSED, readonlyOutcome.exitCode)
+        assertTrue(readonlyOutcome.detail.contains("mobile_readonly"))
+        assertFalse(dispatchCalled)
+
+        nextErrorJson = """{"error":{"code":"desktop_owner_required"}}"""
         val forbiddenOutcome = repo.resolveApproval(
             ApprovalDecision(
                 approvalId = "appr-1",
                 scope = ApprovalScopeChoice.REJECT,
+                biometricVerified = true,
                 payloadSha256 = validSha,
                 policyEpoch = 2,
             ),
         ).getOrThrow()
         assertFalse(forbiddenOutcome.accepted)
         assertEquals(AfExitCode.REFUSED, forbiddenOutcome.exitCode)
+        assertTrue(forbiddenOutcome.detail.contains("desktop_owner_required"))
         assertFalse(dispatchCalled)
     }
 

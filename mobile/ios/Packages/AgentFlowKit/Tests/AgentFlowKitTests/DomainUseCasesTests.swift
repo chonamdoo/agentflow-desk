@@ -127,10 +127,11 @@ final class DomainUseCasesTests: XCTestCase {
         XCTAssertFalse(MobileCapabilityAction.voiceApproval.isAllowed(biometricVerified: true))
     }
 
-    func testResolveApprovalEnforcesBiometricForFinancialAndSkipsForDeny() async throws {
+    func testResolveApprovalEnforcesBiometricForBotTicketsAndSkipsForInboxDeny() async throws {
         let now = Date(timeIntervalSince1970: 1_764_115_200)
         let financial = ApprovalRequest(
             id: "fin-1",
+            source: .botApproval,
             botId: "b1",
             botName: "Finance",
             runId: "r1",
@@ -142,6 +143,44 @@ final class DomainUseCasesTests: XCTestCase {
             payloadSha256: "sha1",
             botExplanation: "Vendor payout",
             reversible: false,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(300)
+        )
+        let standardSendBot = ApprovalRequest(
+            id: "send-1",
+            source: .botApproval,
+            botId: "b2",
+            botName: "Scout",
+            runId: "r2",
+            actionId: "a2",
+            actionClass: .send,
+            title: "Send digest",
+            authorityTool: "mail.send",
+            authorityTarget: "team@example.com",
+            payloadSha256: "sha2",
+            botExplanation: "Weekly update",
+            reversible: true,
+            tainted: false,
+            policyEpoch: 1,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(300)
+        )
+        let inboxItem = ApprovalRequest(
+            id: "inb-1",
+            source: .decisionInbox,
+            botId: "proj-1",
+            botName: "Desk Inbox",
+            runId: "sess-1",
+            actionId: "req-1",
+            actionClass: .writeLocal,
+            title: "Allow tool call",
+            authorityTool: "inbox.approval",
+            authorityTarget: "sess-1",
+            payloadSha256: "req-1",
+            botExplanation: "Run command",
+            reversible: true,
             tainted: false,
             policyEpoch: 1,
             createdAt: now,
@@ -159,10 +198,20 @@ final class DomainUseCasesTests: XCTestCase {
             XCTAssertEqual(error, .biometricFailed("Cancelled"))
         }
         XCTAssertEqual(failingBio.callCount, 1)
+        XCTAssertNil(repo.lastSubmittedBiometric)
 
-        let denyOutcome = try await failingUseCase.execute(approval: financial, decision: .deny)
-        XCTAssertTrue(denyOutcome.acceptedByServer)
-        XCTAssertEqual(failingBio.callCount, 1)
+        do {
+            _ = try await failingUseCase.execute(approval: standardSendBot, decision: .approve)
+            XCTFail("Expected biometric failure to block remote mobile bot ticket approval")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .biometricFailed("Cancelled"))
+        }
+        XCTAssertEqual(failingBio.callCount, 2)
+        XCTAssertNil(repo.lastSubmittedBiometric)
+
+        let inboxDenyOutcome = try await failingUseCase.execute(approval: inboxItem, decision: .deny)
+        XCTAssertTrue(inboxDenyOutcome.acceptedByServer)
+        XCTAssertEqual(failingBio.callCount, 2)
         XCTAssertEqual(repo.lastSubmittedBiometric, false)
 
         let passingBio = StubBiometrics(result: .success(()))
@@ -170,6 +219,11 @@ final class DomainUseCasesTests: XCTestCase {
         let approveOutcome = try await passingUseCase.execute(approval: financial, decision: .approve)
         XCTAssertTrue(approveOutcome.acceptedByServer)
         XCTAssertEqual(passingBio.callCount, 1)
+        XCTAssertEqual(repo.lastSubmittedBiometric, true)
+
+        let sendOutcome = try await passingUseCase.execute(approval: standardSendBot, decision: .approve)
+        XCTAssertTrue(sendOutcome.acceptedByServer)
+        XCTAssertEqual(passingBio.callCount, 2)
         XCTAssertEqual(repo.lastSubmittedBiometric, true)
 
         let expiredUseCase = ResolveApprovalUseCase(

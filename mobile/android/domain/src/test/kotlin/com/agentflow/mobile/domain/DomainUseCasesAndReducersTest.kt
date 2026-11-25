@@ -109,21 +109,40 @@ class DomainUseCasesAndReducersTest {
         assertEquals(AfExitCode.REFUSED, noBio.exitCode)
         assertNull(capturedDecision)
 
+        val sendItem = sampleApproval("a-send", ActionClass.SEND, reversible = true)
+        val noBioSend = useCase(
+            sendItem,
+            ApprovalDecision("a-send", ApprovalScopeChoice.ONCE, biometricVerified = false),
+        ).getOrThrow()
+        assertFalse(noBioSend.accepted)
+        assertEquals(AfExitCode.REFUSED, noBioSend.exitCode)
+        assertNull(capturedDecision)
+
+        val noBioReject = useCase(
+            sendItem,
+            ApprovalDecision("a-send", ApprovalScopeChoice.REJECT, biometricVerified = false),
+        ).getOrThrow()
+        assertFalse(noBioReject.accepted)
+        assertEquals(AfExitCode.REFUSED, noBioReject.exitCode)
+        assertNull(capturedDecision)
+
         val ok = useCase(
             financialItem,
             ApprovalDecision("a-1", ApprovalScopeChoice.ONCE, biometricVerified = true),
         ).getOrThrow()
         assertTrue(ok.accepted)
         assertTrue(ok.awaitingSnapshot)
+        assertEquals(true, capturedDecision?.biometricVerified)
         assertEquals("card-a-1", capturedDecision?.cardId)
         assertEquals(financialItem.descriptor.payloadSha256, capturedDecision?.payloadSha256)
         assertEquals(7, capturedDecision?.policyEpoch)
     }
 
     @Test
-    fun inboxReducerRequiresBiometricEffectForDestructiveAndNeverOptimisticallyDeletes() {
+    fun inboxReducerRequiresBiometricEffectForBotApprovalsAndNeverOptimisticallyDeletes() {
         val destructive = sampleApproval("a-del", ActionClass.DESTRUCTIVE, reversible = false)
-        val initial = InboxUiState(approvals = listOf(destructive))
+        val standardSend = sampleApproval("a-send", ActionClass.SEND, reversible = true)
+        val initial = InboxUiState(approvals = listOf(destructive, standardSend))
 
         val step1 = InboxReducer.reduce(
             initial,
@@ -131,6 +150,20 @@ class DomainUseCasesAndReducersTest {
         )
         assertEquals(1, step1.effects.size)
         assertTrue(step1.effects[0] is InboxUiEffect.RequireBiometric)
+
+        val sendStep = InboxReducer.reduce(
+            initial,
+            InboxUiIntent.RequestDecision(standardSend, ApprovalScopeChoice.ONCE),
+        )
+        assertEquals(1, sendStep.effects.size)
+        assertTrue(sendStep.effects[0] is InboxUiEffect.RequireBiometric)
+
+        val rejectStep = InboxReducer.reduce(
+            initial,
+            InboxUiIntent.RequestDecision(standardSend, ApprovalScopeChoice.REJECT),
+        )
+        assertEquals(1, rejectStep.effects.size)
+        assertTrue(rejectStep.effects[0] is InboxUiEffect.RequireBiometric)
 
         val completed = InboxReducer.reduce(
             step1.state,
@@ -144,7 +177,7 @@ class DomainUseCasesAndReducersTest {
                 ),
             ),
         )
-        assertEquals(1, completed.state.approvals.size)
+        assertEquals(2, completed.state.approvals.size)
         assertTrue("a-del" in completed.state.awaitingSnapshotIds)
     }
 

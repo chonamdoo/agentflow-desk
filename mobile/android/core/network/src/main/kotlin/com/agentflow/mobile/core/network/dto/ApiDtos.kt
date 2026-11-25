@@ -118,6 +118,18 @@ data class IssueBotTicketRequestDto(
     val action: String,
     val payloadSha256: String,
     val policyEpoch: Int,
+    val biometricVerified: Boolean = false,
+)
+
+@Serializable
+data class ApiErrorDetailDto(
+    val code: String? = null,
+    val message: String? = null,
+)
+
+@Serializable
+data class ApiErrorEnvelopeDto(
+    val error: ApiErrorDetailDto? = null,
 )
 
 @Serializable

@@ -42,6 +42,7 @@ import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.GlobalHaltSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
@@ -103,8 +104,9 @@ fun AgentFlowAppShell(
         inboxViewModel.effects.collect { effect ->
             when (effect) {
                 is InboxUiEffect.RequireBiometric -> {
+                    val actionLabel = if (effect.scope == ApprovalScopeChoice.REJECT) "거절" else "승인"
                     onRequestBiometric(
-                        "고위험 작업 승인 (${effect.item.descriptor.actionClass.wireName})",
+                        "원격 봇 작업 $actionLabel (${effect.item.descriptor.actionClass.wireName})",
                         "${effect.item.descriptor.toolName} · ${effect.item.descriptor.target}",
                     ) { verified ->
                         inboxViewModel.onBiometricCompleted(effect.item, effect.scope, verified)

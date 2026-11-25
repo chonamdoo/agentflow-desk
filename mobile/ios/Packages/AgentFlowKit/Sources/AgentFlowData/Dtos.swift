@@ -130,6 +130,23 @@ public struct IssueTicketRequestDTO: Encodable, Sendable {
     public let action: String
     public let payloadSha256: String
     public let policyEpoch: Int
+    public let biometricVerified: Bool
+
+    public init(
+        approvalId: String,
+        cardId: String?,
+        action: String,
+        payloadSha256: String,
+        policyEpoch: Int,
+        biometricVerified: Bool
+    ) {
+        self.approvalId = approvalId
+        self.cardId = cardId
+        self.action = action
+        self.payloadSha256 = payloadSha256
+        self.policyEpoch = policyEpoch
+        self.biometricVerified = biometricVerified
+    }
 }
 
 public struct IssueTicketResponseDTO: Decodable, Sendable {

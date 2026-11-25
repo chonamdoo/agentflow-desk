@@ -121,20 +121,8 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                         state,
                         listOf(InboxUiEffect.ShowMessage("이 작업 종류는 항상 허용 승격이 금지되어 있습니다", isRefusal = true)),
                     )
-                } else if (intent.scope != ApprovalScopeChoice.REJECT && actionClass.requiresBiometric) {
-                    Reduction(state, listOf(InboxUiEffect.RequireBiometric(intent.item, intent.scope)))
                 } else {
-                    Reduction(
-                        state.copy(pendingApprovalIds = state.pendingApprovalIds + intent.item.approvalId),
-                        listOf(
-                            InboxUiEffect.ExecuteDecision(
-                                item = intent.item,
-                                scope = intent.scope,
-                                rejectionReason = state.rejectDraftById[intent.item.approvalId],
-                                biometricVerified = false,
-                            ),
-                        ),
-                    )
+                    Reduction(state, listOf(InboxUiEffect.RequireBiometric(intent.item, intent.scope)))
                 }
             }
             is InboxUiIntent.DecisionSubmitted -> Reduction(
