@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { join, resolve, sep } from "node:path";
 import {
   type DesktopFirstRunAfNotice,
   type DesktopInfo,
@@ -7,7 +8,18 @@ import {
   parseDeepLink,
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "@codeden/server/afdesk-flags";
-import { app, dialog, globalShortcut, Menu, Notification, shell } from "electron";
+import {
+  app,
+  dialog,
+  globalShortcut,
+  Menu,
+  Notification,
+  safeStorage,
+  shell,
+  type WebContents,
+  webContents,
+} from "electron";
+import { z } from "zod";
 import { DESKTOP_HOMEPAGE } from "../shared/app-identity.mjs";
 import { CHANNELS } from "../shared/channels";
 import { ActivityMonitor, type ServerStatus } from "./activity";
@@ -22,19 +34,30 @@ import {
 } from "./ambient/ambient-controller";
 import type { LaunchArgs } from "./args";
 import { AppBadge } from "./badge";
+import {
+  buildStaticVaultAad,
+  createElectronMainOpaqueFillExecutor,
+  createSafeStorageVaultKeyUnwrapper,
+  createViewTargetCdpSender,
+  ElectronCdpOpaqueFillError,
+  type MainSealedVaultEnvelope,
+} from "./bot-computer/cdp-opaque-fill";
+import { BOT_PARTITION_PREFIX } from "./bot-computer/jail-profile";
 import { NativeBrowserFeature } from "./browser/feature";
 import {
   type BotSessionPartitionResult,
   type BotWebContentsLike,
   botSessionPartition,
   enforceBotWebContentsJail,
+  getBotPartitionConfigForSession,
 } from "./browser/partition";
+import { ViewTarget } from "./browser/view-target";
 import { type Connection, connect, launchUrl } from "./connection";
 import { Diagnostics } from "./diagnostics";
 import { exportDiagnostics } from "./diagnostics-menu";
 import { armQuitWatchdog, forceExit } from "./exit";
 import { ensureBundledAfInstalled } from "./first-run";
-import { registerBridge } from "./ipc";
+import { type OpaqueFillIpcRequest, type OpaqueFillIpcResponse, registerBridge } from "./ipc";
 import { appMenuTemplate } from "./menu";
 import { QUIT_SERVER_WAIT_MS, runningWorkersQuitNotice, stopServersWithLimit } from "./quit-policy";
 import { loadAfterReady, waitForServer } from "./recovery";
@@ -58,6 +81,18 @@ import { MainWindow } from "./window";
 import { windowShot } from "./window-shot";
 
 const DOCS_URL = `${DESKTOP_HOMEPAGE}/blob/main/docs/desktop.md`;
+const SAFE_VAULT_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const SealedVaultEnvelopeSchema = z
+  .object({
+    v: z.literal(1),
+    alg: z.literal("aes-256-gcm"),
+    kdf: z.literal("hkdf-sha256"),
+    salt: z.string().min(1),
+    iv: z.string().min(1),
+    tag: z.string().min(1),
+    ciphertext: z.string(),
+  })
+  .strict();
 /** Longest a quit may take (browser hand-off 15 s + server stop up to 30 s) before it's forced. */
 const QUIT_LIMIT_MS = 45_000;
 
@@ -84,6 +119,8 @@ export class DesktopApp {
   private ambientController: AmbientStatusController | undefined;
   private lastAmbientPayload: string | null = null;
   private webContentsCreatedBound = false;
+  private readonly botWebContents = new Map<string, Set<WebContents>>();
+  private readonly botViewTargets = new WeakMap<WebContents, ViewTarget>();
   private readonly dispatchAmbientEstop: (event: EstopTriggerEvent) => Promise<boolean>;
   private readonly recycledWindows = new WeakSet<MainWindow>();
   private tray!: AppTray;
@@ -200,6 +237,9 @@ export class DesktopApp {
         getStats: () => this.ambientStats(),
         triggerEstop: (source = "api") => this.ambientController?.triggerEstop(source),
         jumpToCard: (cardId) => this.ambientController?.jumpToCard(cardId),
+      },
+      opaqueFill: {
+        execute: (request) => this.executeBotOpaqueFill(request),
       },
     });
     this.exposeForTests();
@@ -516,11 +556,304 @@ export class DesktopApp {
     if (this.webContentsCreatedBound || !app || typeof app.on !== "function") return;
     this.webContentsCreatedBound = true;
     app.on("web-contents-created", (_event, contents) => {
-      enforceBotWebContentsJail(contents as unknown as BotWebContentsLike, {
+      const botContents = contents as unknown as BotWebContentsLike;
+      const enforced = enforceBotWebContentsJail(botContents, {
         reservedPorts: () => this.currentServerReservedPorts(),
         log: this.log,
       });
+      if (!enforced) return;
+      const config = getBotPartitionConfigForSession(botContents.session);
+      if (!config) return;
+      let bucket = this.botWebContents.get(config.partition);
+      if (!bucket) {
+        bucket = new Set<WebContents>();
+        this.botWebContents.set(config.partition, bucket);
+      }
+      bucket.add(contents);
+      if (typeof contents.once === "function") {
+        contents.once("destroyed", () => {
+          bucket?.delete(contents);
+          if (bucket && bucket.size === 0) {
+            this.botWebContents.delete(config.partition);
+          }
+          this.botViewTargets.delete(contents);
+        });
+      }
     });
+  }
+
+  private resolveBotWebContents(botId: string): WebContents | null {
+    const expectedPartition = `${BOT_PARTITION_PREFIX}${botId}`;
+    const tracked = this.botWebContents.get(expectedPartition);
+    if (tracked) {
+      let latest: WebContents | null = null;
+      for (const candidate of [...tracked]) {
+        const destroyed =
+          typeof candidate.isDestroyed === "function" ? candidate.isDestroyed() : false;
+        const cfg = getBotPartitionConfigForSession(
+          (candidate as unknown as { session?: object }).session,
+        );
+        if (destroyed || cfg?.partition !== expectedPartition) {
+          tracked.delete(candidate);
+          continue;
+        }
+        latest = candidate;
+      }
+      if (tracked.size === 0) {
+        this.botWebContents.delete(expectedPartition);
+      }
+      if (latest) return latest;
+    }
+    if (webContents && typeof webContents.getAllWebContents === "function") {
+      for (const candidate of webContents.getAllWebContents()) {
+        if (candidate.isDestroyed()) continue;
+        const cfg = getBotPartitionConfigForSession(
+          (candidate as unknown as { session?: object }).session,
+        );
+        if (cfg?.partition === expectedPartition) {
+          return candidate;
+        }
+      }
+    }
+    return null;
+  }
+
+  private async getOrAttachBotViewTarget(contents: WebContents): Promise<ViewTarget> {
+    const existing = this.botViewTargets.get(contents);
+    if (existing && !existing.gone) {
+      return existing;
+    }
+    const target = new ViewTarget(contents, undefined, this.log);
+    try {
+      const alreadyAttached =
+        typeof contents.debugger?.isAttached === "function" && contents.debugger.isAttached();
+      if (!alreadyAttached) {
+        await target.attach();
+      }
+    } catch {
+      target.markGone();
+      throw new ElectronCdpOpaqueFillError(
+        "E_CDP_TARGET_UNAVAILABLE",
+        "Failed to attach CDP debugger to bot browser target",
+      );
+    }
+    this.botViewTargets.set(contents, target);
+    return target;
+  }
+
+  private async readWrappedVaultMasterKey(): Promise<Buffer | null> {
+    const vaultDir = resolve(this.args.home, "vault");
+    const keyPath = resolve(vaultDir, "master.key.enc");
+    if (!keyPath.startsWith(`${vaultDir}${sep}`)) {
+      return null;
+    }
+    try {
+      const st = await lstat(keyPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      const realVaultDir = await realpath(vaultDir);
+      const realKeyPath = await realpath(keyPath);
+      if (!realKeyPath.startsWith(`${realVaultDir}${sep}`)) {
+        return null;
+      }
+      return await readFile(realKeyPath);
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadSealedVaultEnvelope(vaultId: string): Promise<MainSealedVaultEnvelope | null> {
+    if (!SAFE_VAULT_ID_RE.test(vaultId) || vaultId.includes("..")) {
+      return null;
+    }
+    const envelopesDir = resolve(this.args.home, "vault", "envelopes");
+    const targetPath = resolve(envelopesDir, `${vaultId}.json`);
+    if (!targetPath.startsWith(`${envelopesDir}${sep}`)) {
+      return null;
+    }
+    try {
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      const realEnvelopesDir = await realpath(envelopesDir);
+      const realTargetPath = await realpath(targetPath);
+      if (!realTargetPath.startsWith(`${realEnvelopesDir}${sep}`)) {
+        return null;
+      }
+      const raw = await readFile(realTargetPath, "utf8");
+      const parsed = SealedVaultEnvelopeSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private assertBotTargetOriginMatches(contents: WebContents, expectedOrigin: string): void {
+    if (typeof contents.isDestroyed === "function" && contents.isDestroyed()) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_CDP_TARGET_UNAVAILABLE",
+        "Bot browser target is destroyed",
+      );
+    }
+    const loadingMainFrame =
+      typeof (contents as unknown as { isLoadingMainFrame?: () => boolean }).isLoadingMainFrame ===
+      "function"
+        ? (contents as unknown as { isLoadingMainFrame: () => boolean }).isLoadingMainFrame()
+        : false;
+    if (loadingMainFrame) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Bot browser main frame navigation is in progress",
+      );
+    }
+    const committedUrl = typeof contents.getURL === "function" ? contents.getURL() : "";
+    let parsedCommitted: URL;
+    let parsedExpected: URL;
+    try {
+      parsedCommitted = new URL(committedUrl.trim());
+      parsedExpected = new URL(expectedOrigin.trim());
+    } catch {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Committed target URL or binding origin is invalid",
+      );
+    }
+    if (
+      (parsedCommitted.protocol !== "http:" && parsedCommitted.protocol !== "https:") ||
+      (parsedExpected.protocol !== "http:" && parsedExpected.protocol !== "https:") ||
+      parsedCommitted.origin.toLowerCase() !== parsedExpected.origin.toLowerCase()
+    ) {
+      throw new ElectronCdpOpaqueFillError(
+        "E_VAULT_BINDING_INVALID",
+        "Committed target origin does not match vault binding origin",
+      );
+    }
+  }
+
+  private async verifyServerEstopConfirmedOff(): Promise<boolean> {
+    if (!this.conn) return false;
+    try {
+      const response = await fetch(`${this.conn.url}/api/bots/status`, {
+        headers: { authorization: `Bearer ${this.conn.token}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!response.ok) return false;
+      const body = (await response.json()) as { estop?: unknown };
+      return body?.estop === false;
+    } catch {
+      return false;
+    }
+  }
+
+  async executeBotOpaqueFill(request: OpaqueFillIpcRequest): Promise<OpaqueFillIpcResponse> {
+    try {
+      if (this.quitting) {
+        throw new ElectronCdpOpaqueFillError("E_ESTOPPED", "Opaque fill blocked while quitting");
+      }
+      const initialAmbient = this.ambientController?.getLatestStatus() ?? null;
+      let confirmedEstopOff = initialAmbient !== null && initialAmbient.estop === false;
+      if (!confirmedEstopOff && initialAmbient === null) {
+        confirmedEstopOff = await this.verifyServerEstopConfirmedOff();
+      }
+      if (!confirmedEstopOff) {
+        throw new ElectronCdpOpaqueFillError(
+          "E_ESTOPPED",
+          "Opaque fill blocked until E-Stop is explicitly confirmed off",
+        );
+      }
+
+      const contents = this.resolveBotWebContents(request.botId);
+      if (!contents) {
+        throw new ElectronCdpOpaqueFillError(
+          "E_CDP_TARGET_UNAVAILABLE",
+          "No active bot browser target for partition",
+        );
+      }
+      const assertNotEstoppedAndOriginPinned = (): void => {
+        if (this.quitting) {
+          throw new ElectronCdpOpaqueFillError("E_ESTOPPED", "Opaque fill blocked while quitting");
+        }
+        const currentAmbient = this.ambientController?.getLatestStatus() ?? null;
+        if (currentAmbient !== null) {
+          if (currentAmbient.estop !== false) {
+            throw new ElectronCdpOpaqueFillError(
+              "E_ESTOPPED",
+              "Opaque fill blocked while E-Stop active",
+            );
+          }
+        } else if (!confirmedEstopOff) {
+          throw new ElectronCdpOpaqueFillError(
+            "E_ESTOPPED",
+            "Opaque fill blocked while E-Stop state is unknown",
+          );
+        }
+        this.assertBotTargetOriginMatches(contents, request.aadBinding.origin);
+      };
+
+      assertNotEstoppedAndOriginPinned();
+      if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== "function") {
+        throw new ElectronCdpOpaqueFillError(
+          "E_VAULT_KEY_UNAVAILABLE",
+          "Electron safeStorage is unavailable",
+        );
+      }
+      const target = await this.getOrAttachBotViewTarget(contents);
+      const cdp = createViewTargetCdpSender(target);
+      const keyUnwrapper = createSafeStorageVaultKeyUnwrapper({
+        safeStorage,
+        readWrappedKey: () => this.readWrappedVaultMasterKey(),
+      });
+      const executor = createElectronMainOpaqueFillExecutor({
+        keyUnwrapper,
+        loadEnvelope: (vaultId) => this.loadSealedVaultEnvelope(vaultId),
+        cdp,
+        log: this.log,
+      });
+      const aad = buildStaticVaultAad(request.aadBinding);
+      const nodeIds = Array.from(
+        new Set<number>([request.backendNodeId, ...(request.sensitiveNodeIds ?? [])]),
+      );
+
+      await executor.setScriptExecutionDisabled(true, request.childSessionId);
+      try {
+        await executor.executeFill({
+          credentialId: request.credentialId,
+          aadBinding: request.aadBinding,
+          aad,
+          backendNodeId: request.backendNodeId,
+          childSessionId: request.childSessionId,
+          assertNotEstopped: assertNotEstoppedAndOriginPinned,
+        });
+        const boxes = await executor.resolveLiveNodeBoundingBoxes(nodeIds, request.childSessionId);
+        return {
+          ok: true,
+          fieldId: request.fieldId,
+          redactedBoxes: boxes.map((box) => ({
+            backendNodeId: box.backendNodeId,
+            x: box.x,
+            y: box.y,
+            width: box.width,
+            height: box.height,
+          })),
+        };
+      } finally {
+        await executor.setScriptExecutionDisabled(false, request.childSessionId).catch(() => {});
+      }
+    } catch (error) {
+      const errorCode =
+        error instanceof ElectronCdpOpaqueFillError ? error.code : "E_OPAQUE_FILL_FAILED";
+      this.log(
+        `opaque-fill: rejected (${errorCode}) for bot ${request.botId} field ${request.fieldId}`,
+      );
+      return {
+        ok: false,
+        fieldId: request.fieldId,
+        redactedBoxes: [],
+        errorCode,
+      };
+    }
   }
 
   async ensureBotPartition(opts: {
@@ -673,6 +1006,7 @@ export class DesktopApp {
         hardStop.cancel();
         this.log(`app: while quitting: ${String(error)}`);
       } finally {
+        this.botWebContents.clear();
         this.ambientController?.dispose();
         this.rendererLifecycle?.dispose();
       }

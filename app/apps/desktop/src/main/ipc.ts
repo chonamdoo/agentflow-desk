@@ -23,8 +23,159 @@ import {
   AmbientStatusSchema,
   type EstopTriggerEvent,
 } from "./ambient/ambient-controller";
+import type {
+  ElectronOpaqueFillErrorCode,
+  LiveNodeBoundingBox,
+} from "./bot-computer/cdp-opaque-fill";
 import { createNotifier } from "./notifications";
 import { externalUrl, isServerUrl } from "./security";
+
+export const OPAQUE_FILL_IPC_CHANNELS = {
+  execute: "codeden:bot-opaque-fill-execute",
+} as const;
+
+const NonEmptyTrimmedStringSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine((value) => value === value.trim() && !value.includes("\0"), {
+    message: "Value must be trimmed and contain no null bytes",
+  });
+
+const SafeHttpOriginSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value.trim());
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "Origin must be a valid http or https URL" },
+  );
+
+export const OpaqueFillAadBindingSchema = z
+  .object({
+    hostId: NonEmptyTrimmedStringSchema,
+    ownerId: NonEmptyTrimmedStringSchema,
+    vaultId: NonEmptyTrimmedStringSchema,
+    origin: SafeHttpOriginSchema,
+    purpose: NonEmptyTrimmedStringSchema.optional(),
+  })
+  .strict();
+
+export const OpaqueFillIpcRequestSchema = z
+  .object({
+    botId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    fieldId: NonEmptyTrimmedStringSchema,
+    credentialId: NonEmptyTrimmedStringSchema,
+    backendNodeId: z.number().int().positive(),
+    aadBinding: OpaqueFillAadBindingSchema,
+    childSessionId: NonEmptyTrimmedStringSchema.optional(),
+    sensitiveNodeIds: z.array(z.number().int().positive()).max(64).optional(),
+  })
+  .strict()
+  .refine((req) => req.aadBinding.vaultId === req.credentialId, {
+    message: "aadBinding.vaultId must match credentialId",
+    path: ["aadBinding", "vaultId"],
+  });
+
+export type OpaqueFillIpcRequest = z.infer<typeof OpaqueFillIpcRequestSchema>;
+export type OpaqueFillRedactedBox = LiveNodeBoundingBox;
+export type OpaqueFillIpcErrorCode =
+  | ElectronOpaqueFillErrorCode
+  | "E_INVALID_REQUEST"
+  | "E_OPAQUE_FILL_FAILED";
+
+export type OpaqueFillIpcResponse =
+  | {
+      readonly ok: true;
+      readonly fieldId: string;
+      readonly redactedBoxes: readonly OpaqueFillRedactedBox[];
+    }
+  | {
+      readonly ok: false;
+      readonly fieldId: string;
+      readonly redactedBoxes: readonly OpaqueFillRedactedBox[];
+      readonly errorCode: OpaqueFillIpcErrorCode;
+    };
+
+export interface OpaqueFillBridgeHost {
+  execute(request: OpaqueFillIpcRequest): Promise<OpaqueFillIpcResponse>;
+}
+
+const ALLOWED_OPAQUE_FILL_ERROR_CODES = new Set<OpaqueFillIpcErrorCode>([
+  "E_VAULT_BINDING_INVALID",
+  "E_VAULT_KEY_UNAVAILABLE",
+  "E_VAULT_ENVELOPE_MISSING",
+  "E_VAULT_DECRYPT_FAILED",
+  "E_CDP_TARGET_UNAVAILABLE",
+  "E_CDP_FOCUS_FAILED",
+  "E_CDP_INSERT_FAILED",
+  "E_ESTOPPED",
+  "E_STALE_REDACTION_COORDS",
+  "E_INVALID_REQUEST",
+  "E_OPAQUE_FILL_FAILED",
+]);
+
+function sanitizeOpaqueFillBoxes(
+  rawBoxes: readonly OpaqueFillRedactedBox[] | undefined,
+): OpaqueFillRedactedBox[] {
+  if (!Array.isArray(rawBoxes)) return [];
+  const clean: OpaqueFillRedactedBox[] = [];
+  for (const box of rawBoxes) {
+    if (
+      typeof box?.backendNodeId === "number" &&
+      Number.isInteger(box.backendNodeId) &&
+      box.backendNodeId > 0 &&
+      typeof box.x === "number" &&
+      Number.isFinite(box.x) &&
+      typeof box.y === "number" &&
+      Number.isFinite(box.y) &&
+      typeof box.width === "number" &&
+      Number.isFinite(box.width) &&
+      box.width > 0 &&
+      typeof box.height === "number" &&
+      Number.isFinite(box.height) &&
+      box.height > 0
+    ) {
+      clean.push({
+        backendNodeId: box.backendNodeId,
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+      });
+    }
+  }
+  return clean;
+}
+
+function sanitizeOpaqueFillResponse(
+  expectedFieldId: string,
+  response: OpaqueFillIpcResponse,
+): OpaqueFillIpcResponse {
+  if (response.ok) {
+    return {
+      ok: true,
+      fieldId: expectedFieldId,
+      redactedBoxes: sanitizeOpaqueFillBoxes(response.redactedBoxes),
+    };
+  }
+  const errorCode = ALLOWED_OPAQUE_FILL_ERROR_CODES.has(response.errorCode)
+    ? response.errorCode
+    : "E_OPAQUE_FILL_FAILED";
+  return {
+    ok: false,
+    fieldId: expectedFieldId,
+    redactedBoxes: [],
+    errorCode,
+  };
+}
 
 export interface AmbientBridgeHost {
   pushStatus(status: AmbientStatus): void;
@@ -52,6 +203,7 @@ export interface BridgeHost {
     inspect(sessionId: string): void;
   };
   ambient?: AmbientBridgeHost;
+  opaqueFill?: OpaqueFillBridgeHost;
 }
 
 const AmbientCardIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,96}$/);
@@ -175,5 +327,29 @@ export function registerBridge(host: BridgeHost): void {
     if (!trusted(event) || !host.ambient) return;
     const parsed = AmbientCardIdSchema.safeParse(rawCardId);
     if (parsed.success) host.ambient.jumpToCard(parsed.data);
+  });
+
+  ipcMain.handle(OPAQUE_FILL_IPC_CHANNELS.execute, async (event, raw) => {
+    if (!trusted(event) || !host.opaqueFill) return null;
+    const parsed = OpaqueFillIpcRequestSchema.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        fieldId: "",
+        redactedBoxes: [],
+        errorCode: "E_INVALID_REQUEST",
+      } satisfies OpaqueFillIpcResponse;
+    }
+    try {
+      const response = await host.opaqueFill.execute(parsed.data);
+      return sanitizeOpaqueFillResponse(parsed.data.fieldId, response);
+    } catch {
+      return {
+        ok: false,
+        fieldId: parsed.data.fieldId,
+        redactedBoxes: [],
+        errorCode: "E_OPAQUE_FILL_FAILED",
+      } satisfies OpaqueFillIpcResponse;
+    }
   });
 }
