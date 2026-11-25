@@ -218,7 +218,19 @@ const ROLE_KEYWORD_GROUPS: ReadonlyArray<{
   },
   {
     roles: ["tool_builder", "tinkerbot"],
-    keywords: ["tool", "http", "api", "spec", "plugin", "skill", "patch", "도구", "스킬", "패치"],
+    keywords: [
+      "tool",
+      "http",
+      "api",
+      "openapi",
+      "schema",
+      "plugin",
+      "skill",
+      "patch",
+      "도구",
+      "스킬",
+      "패치",
+    ],
   },
   {
     roles: ["ops_doctor", "eggbot"],
