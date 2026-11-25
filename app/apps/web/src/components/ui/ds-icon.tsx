@@ -47,7 +47,8 @@ export type DsIconName =
   | "keyboard"
   | "warn"
   | "info"
-  | "branch";
+  | "branch"
+  | "layers";
 
 type StrokeProps = {
   fill: "none";
@@ -437,6 +438,14 @@ function iconBody(name: DsIconName): React.ReactNode {
             fill="currentColor"
             fillRule="evenodd"
           />
+        </>
+      );
+    case "layers":
+      return (
+        <>
+          <path d="M12 3.2 21 8l-9 4.8L3 8z" {...STROKE} />
+          <path d="M3 12.8 12 17.6l9-4.8" {...STROKE} />
+          <path d="M3 17.2 12 22l9-4.8" {...STROKE} />
         </>
       );
   }

@@ -18,6 +18,8 @@ export type AgentHueIndex = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export type BotGroundToken = "bg" | "s1" | "s2" | "s3" | "sunk" | "ember" | "fg";
 
+const SMALL_MASTER_HEAD_PATH = "M50 5a43 43 0 1 1 0 86 43 43 0 0 1 0-86z";
+
 export const BOT_SILHOUETTES: readonly BotSilhouette[] = [
   "circle",
   "hex",
@@ -76,7 +78,7 @@ export function botIdentity(seed: string): {
   };
 }
 
-function renderEyes(state: BotCharacterState) {
+function renderStandardEyes(state: BotCharacterState) {
   switch (state) {
     case "WORKING":
       return (
@@ -154,6 +156,84 @@ function renderEyes(state: BotCharacterState) {
   }
 }
 
+function renderSmallEyes(state: BotCharacterState) {
+  switch (state) {
+    case "WORKING":
+      return (
+        <g className="af-bot-eye">
+          <rect x="21" y="31" width="22" height="28" rx="11" />
+          <rect x="55" y="25" width="20" height="26" rx="10" />
+        </g>
+      );
+    case "NEEDS_YOU":
+      return (
+        <g className="af-bot-eye">
+          <rect x="23" y="24" width="18" height="31" rx="9" />
+          <rect x="57" y="18" width="17" height="29" rx="8.5" />
+        </g>
+      );
+    case "BLOCKED":
+      return (
+        <g className="af-bot-eye">
+          <rect x="18" y="41" width="27" height="9" rx="4.5" />
+          <rect x="53" y="37" width="25" height="9" rx="4.5" />
+        </g>
+      );
+    case "HUMAN_CONTROL":
+      return (
+        <g className="af-bot-eye">
+          <rect x="14" y="35" width="64" height="19" rx="9.5" />
+        </g>
+      );
+    case "PAUSED":
+      return (
+        <g className="af-bot-eye">
+          <rect x="26" y="29" width="10" height="32" rx="5" />
+          <rect x="58" y="29" width="10" height="32" rx="5" />
+        </g>
+      );
+    case "READY_TO_MERGE":
+      return (
+        <g
+          className="af-bot-eye"
+          style={{ fill: "none", stroke: "var(--af-bot-ground, var(--s1))" }}
+        >
+          <path d="M20 48c4-10 18-10 22 0" fill="none" strokeWidth="9" strokeLinecap="round" />
+          <path
+            d="M54 43c3.6-9.5 16.4-9.5 20 0"
+            fill="none"
+            strokeWidth="9"
+            strokeLinecap="round"
+          />
+        </g>
+      );
+    case "CANCELLED":
+      return (
+        <g className="af-bot-eye">
+          <circle cx="32" cy="46" r="7.5" />
+          <circle cx="64" cy="41" r="7" />
+        </g>
+      );
+    case "ESTOPPED":
+      return (
+        <g
+          className="af-bot-eye"
+          style={{ fill: "none", stroke: "var(--af-bot-ground, var(--s1))" }}
+        >
+          <circle cx="32" cy="46" r="12.5" fill="none" strokeWidth="8" />
+          <circle cx="64" cy="41" r="11.5" fill="none" strokeWidth="8" />
+        </g>
+      );
+    case "IDLE":
+      return (
+        <g className="af-bot-eye">
+          <rect x="21" y="39" width="22" height="14" rx="7" />
+          <rect x="55" y="34" width="20" height="13" rx="6.5" />
+        </g>
+      );
+  }
+}
+
 export interface BotCharacterProps extends Omit<React.ComponentProps<"span">, "children"> {
   seed?: string;
   silhouette?: BotSilhouette;
@@ -195,29 +275,42 @@ export function BotCharacter({
       ? `var(--${ground})`
       : ground;
   const meta = BOT_STATE_META[state];
+  const compact = size <= 20;
   const decorative = label === undefined;
+  const headPath = compact ? SMALL_MASTER_HEAD_PATH : BOT_SILHOUETTE_PATHS[resolvedSilhouette];
+  const notchRadius = compact ? 23 : 20;
+  const pipRadius = compact ? 16 : 13;
 
   const inner = (
-    <>
-      <svg viewBox="0 0 100 100" aria-hidden="true" overflow="visible" focusable="false">
-        <path className="af-bot-head" d={BOT_SILHOUETTE_PATHS[resolvedSilhouette]} />
-        {renderEyes(state)}
-      </svg>
+    <svg
+      viewBox="0 0 100 100"
+      aria-hidden="true"
+      overflow="visible"
+      focusable="false"
+      data-master={compact ? "small" : "standard"}
+    >
+      <path className="af-bot-head" d={headPath} />
+      {compact ? renderSmallEyes(state) : renderStandardEyes(state)}
       {showPip && (
-        <i
-          data-slot="bot-character-pip"
-          className="af-bot-pip"
-          style={{ "--pip": meta.pip } as React.CSSProperties}
-          aria-hidden="true"
-        />
+        <>
+          <circle className="af-bot-notch" cx="78" cy="78" r={notchRadius} />
+          <circle
+            data-slot="bot-character-pip"
+            className="af-bot-pip"
+            cx="78"
+            cy="78"
+            r={pipRadius}
+          />
+        </>
       )}
-    </>
+    </svg>
   );
 
   const sharedStyle = {
     "--af-bot-size": `${size}px`,
     "--af-bot-hue": resolvedHue,
     "--af-bot-ground": resolvedGround,
+    "--pip": meta.pip,
     ...style,
   } as React.CSSProperties;
 
@@ -227,7 +320,7 @@ export function BotCharacter({
         data-slot="bot-character"
         data-state={state}
         data-silhouette={resolvedSilhouette}
-        data-compact={size <= 20 ? "true" : undefined}
+        data-compact={compact ? "true" : undefined}
         role="img"
         aria-label={label}
         className={cn("af-bot", className)}
@@ -244,7 +337,7 @@ export function BotCharacter({
       data-slot="bot-character"
       data-state={state}
       data-silhouette={resolvedSilhouette}
-      data-compact={size <= 20 ? "true" : undefined}
+      data-compact={compact ? "true" : undefined}
       aria-hidden="true"
       className={cn("af-bot", className)}
       style={sharedStyle}
