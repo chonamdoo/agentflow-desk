@@ -1,7 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
-import { assertLexicalDestinationAllowed } from "../security/ssrf-policy";
+import {
+  assertDestinationAllowed,
+  assertLexicalDestinationAllowed,
+  type DnsResolveAll,
+} from "../security/ssrf-policy";
 import type { ChannelActionTicket } from "./action-tickets";
 import type { RawInboundChannelPayload } from "./command-gate";
 import { decodeStrictUtf8, parseJsonObjectSafe } from "./webhook-crypto";
@@ -255,12 +259,37 @@ export function assertHttpsApiBaseUrl(rawUrl: string, label: string): string {
   return trimmed;
 }
 
-export function createDefaultMessengerTransport(): MessengerHttpTransport {
+export interface DefaultMessengerTransportOptions {
+  readonly resolveAll?: DnsResolveAll;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_MESSENGER_TIMEOUT_MS = 15_000;
+
+export function createDefaultMessengerTransport(
+  opts: DefaultMessengerTransportOptions = {},
+): MessengerHttpTransport {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_MESSENGER_TIMEOUT_MS;
+  const fetchImpl = opts.fetchImpl ?? fetch;
   return async (request: MessengerHttpRequest): Promise<MessengerHttpResponse> => {
     assertHttpsApiBaseUrl(request.url, "Messenger API URL");
-    const response = await fetch(request.url, {
+    const validated = await assertDestinationAllowed(
+      request.url,
+      opts.resolveAll ? { resolveAll: opts.resolveAll } : {},
+    );
+    if (validated.url.protocol !== "https:") {
+      throw new MessengerAdapterError(
+        400,
+        "invalid_connector_endpoint",
+        "Messenger API URL must use https:",
+      );
+    }
+    const response = await fetchImpl(request.url, {
       method: request.method,
       headers: request.headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
       ...(request.body !== undefined ? { body: request.body } : {}),
     });
     const bodyText = await response.text();

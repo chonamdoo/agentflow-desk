@@ -2,7 +2,11 @@ import { sign as cryptoSign, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { resolveAfdeskFlags } from "../src/afdesk-flags";
 import { MessengerConnectorRegistry } from "../src/channels/connector-registry";
-import type { MessengerHttpRequest, MessengerHttpTransport } from "../src/channels/connector-types";
+import {
+  createDefaultMessengerTransport,
+  type MessengerHttpRequest,
+  type MessengerHttpTransport,
+} from "../src/channels/connector-types";
 import { DiscordChannelAdapter } from "../src/channels/discord-adapter";
 import { ChannelGateway } from "../src/channels/gateway";
 import { ChannelPairingStore, type PairingCodeDelivery } from "../src/channels/pairing-store";
@@ -694,6 +698,31 @@ describe("Messenger Connectors (Telegram, Slack, Discord, WhatsApp)", () => {
     expect(configText).not.toContain(TG_BOT_TOKEN);
     expect(configText).not.toContain(TG_WEBHOOK_SECRET);
 
+    const listRemoteReject = await app.request("/connectors", undefined, remoteEnv);
+    expect(listRemoteReject.status).toBe(403);
+    const listBotReject = await app.request(
+      "/connectors",
+      { headers: { "x-studio-actor-kind": "bot" } },
+      localEnv,
+    );
+    expect(listBotReject.status).toBe(403);
+
+    const ticketsRemoteReject = await app.request("/tickets", undefined, remoteEnv);
+    expect(ticketsRemoteReject.status).toBe(403);
+    const ticketsBotReject = await app.request(
+      "/tickets",
+      { headers: { "x-studio-actor-kind": "bot" } },
+      localEnv,
+    );
+    expect(ticketsBotReject.status).toBe(403);
+
+    const nonWhatsAppGetWebhook = await app.request(
+      "/connectors/telegram/webhook",
+      undefined,
+      remoteEnv,
+    );
+    expect(nonWhatsAppGetWebhook.status).toBe(405);
+
     const listRes = await app.request("/connectors", undefined, localEnv);
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as {
@@ -892,5 +921,56 @@ describe("Messenger Connectors (Telegram, Slack, Discord, WhatsApp)", () => {
     const dryRunJson = (await dryRunRes.json()) as { ok: boolean; dryRun: boolean };
     expect(dryRunJson.ok).toBe(true);
     expect(dryRunJson.dryRun).toBe(true);
+  });
+
+  it("enforces DNS-resolved SSRF checks, redirect: error, and bounded timeout in createDefaultMessengerTransport", async () => {
+    const fetchSpy = vi.fn(async () => new Response('{"ok":true}', { status: 200 }));
+    const blockedTransport = createDefaultMessengerTransport({
+      resolveAll: async () => [{ address: "169.254.169.254", family: 4 }],
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      timeoutMs: 5_000,
+    });
+
+    await expect(
+      blockedTransport({
+        url: "https://rebind.example.com/sendMessage",
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "destination_blocked" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const loopbackTransport = createDefaultMessengerTransport({
+      resolveAll: async () => [{ address: "127.0.0.1", family: 4 }],
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+    await expect(
+      loopbackTransport({
+        url: "https://loopback.example.com/sendMessage",
+        method: "POST",
+        headers: {},
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "destination_blocked" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const allowedTransport = createDefaultMessengerTransport({
+      resolveAll: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      timeoutMs: 5_000,
+    });
+    const res = await allowedTransport({
+      url: "https://api.telegram.org/bot12345/sendMessage",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(res.ok).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const callInit = (fetchSpy.mock.calls[0] as unknown[] | undefined)?.[1] as
+      | RequestInit
+      | undefined;
+    expect(callInit?.redirect).toBe("error");
+    expect(callInit?.signal).toBeInstanceOf(AbortSignal);
   });
 });

@@ -356,12 +356,13 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       }
       throw error;
     })
-    .get("/connectors", (c) =>
-      c.json({
+    .get("/connectors", (c) => {
+      assertLocalHumanSession(c, "Listing messenger connectors requires a local human session");
+      return c.json({
         connectors: registry.listStatuses(),
         recentEvents: registry.listRecentEvents(),
-      }),
-    )
+      });
+    })
     .put("/connectors/:provider", async (c) => {
       assertLocalHumanSession(
         c,
@@ -472,20 +473,31 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
     })
     .get("/connectors/:provider/webhook", (c) => {
       const provider = parseConnectorProviderParam(c.req.param("provider"));
-      const connector = registry.require(provider);
-      if (provider === "whatsapp" && connector instanceof WhatsAppChannelAdapter) {
-        const challenge = connector.verifySubscriptionChallenge({
-          mode: c.req.query("hub.mode"),
-          token: c.req.query("hub.verify_token"),
-          challenge: c.req.query("hub.challenge"),
-        });
-        return c.text(challenge, 200);
+      if (provider !== "whatsapp") {
+        return c.json(
+          {
+            error: {
+              code: "method_not_allowed",
+              message: `GET webhook verification is not supported for ${provider}`,
+            },
+          },
+          405,
+        );
       }
-      return c.json({
-        ok: true as const,
-        provider,
-        status: connector.getPublicStatus(),
+      const connector = registry.require(provider);
+      if (!(connector instanceof WhatsAppChannelAdapter)) {
+        throw new MessengerAdapterError(
+          403,
+          "connector_not_configured",
+          "WhatsApp connector is not configured",
+        );
+      }
+      const challenge = connector.verifySubscriptionChallenge({
+        mode: c.req.query("hub.mode"),
+        token: c.req.query("hub.verify_token"),
+        challenge: c.req.query("hub.challenge"),
       });
+      return c.text(challenge, 200);
     })
     .post("/connectors/:provider/webhook", async (c) => {
       const provider = parseConnectorProviderParam(c.req.param("provider"));
@@ -566,11 +578,12 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       }
       return c.json({ ok: true as const });
     })
-    .get("/tickets", (c) =>
-      c.json({
+    .get("/tickets", (c) => {
+      assertLocalHumanSession(c, "Listing channel action tickets requires a local human session");
+      return c.json({
         tickets: gateway.actionTickets.list(),
-      }),
-    )
+      });
+    })
     .post("/tickets", jsonBody(IssueTicketBody), (c) => {
       assertLocalHumanSession(c, "Channel action tickets can only be issued locally by a human");
       const body = c.req.valid("json");
