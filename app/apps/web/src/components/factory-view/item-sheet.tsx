@@ -63,10 +63,10 @@ function Trail({ item, card }: { item: FactoryItem; card: ViewCard }) {
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-3 text-xs">
-      <span className="shrink-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0 truncate text-right">{children}</span>
-    </div>
+    <>
+      <dt>{label}</dt>
+      <dd className="text-right">{children}</dd>
+    </>
   );
 }
 
@@ -74,7 +74,7 @@ function ExternalButton({ url, children }: { url: string; children: ReactNode })
   return (
     <button
       type="button"
-      className="inline-flex items-center gap-1 text-primary hover:underline"
+      className="inline-flex items-center gap-1 text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
       onClick={() => platform.openExternal(url)}
     >
       {children}
@@ -84,26 +84,24 @@ function ExternalButton({ url, children }: { url: string; children: ReactNode })
 
 function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
   const { data, error } = useFactoryItem(projectId, card.item.id);
-  if (error) return <p className="px-4 text-2xs text-muted-foreground">{error.message}</p>;
+  if (error) return <p className="px-4 text-2xs text-fg3">{error.message}</p>;
   if (!data) return <Skeleton className="mx-4 h-48 rounded-xl" />;
   const { item } = data;
-  // The item's own figure; the card's (from the status) if the item came without one.
   const cost = data.cost ?? card.item.cost;
   const cap = capText(cost);
   const passed = item.checks.filter((c) => c.state === "pass").length;
-  // A rebuild has no PR of its own until it opens one: the factory still owns the original.
   const pr = item.pr ?? card.pr?.pr ?? card.item.ownedPr;
   return (
     <div className="flex flex-col gap-5 px-4 pb-6">
       {(item.reason || card.activity) && (
         <p
           className={cn(
-            "rounded-lg border px-3 py-2 text-2xs",
+            "rounded-[var(--r-lg)] border px-3 py-2 text-2xs text-fg2",
             card.state === "failed"
-              ? "border-status-failed/30 bg-status-failed/[0.06]"
+              ? "border-[color-mix(in_oklch,var(--failed)_34%,transparent)] bg-[color-mix(in_oklch,var(--failed)_8%,var(--s1))]"
               : card.state === "person"
-                ? "border-status-waiting/30 bg-status-waiting/[0.06]"
-                : "border-border bg-surface",
+                ? "border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))]"
+                : "border-[var(--line)] bg-[var(--s1)]",
           )}
         >
           {card.activity}
@@ -113,48 +111,50 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
         <NeedActions
           card={card}
           projectId={projectId}
-          className="rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2"
+          className="rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))] px-3 py-2"
         />
       )}
       <section>
         <SectionLabel className="mb-1.5">Steps</SectionLabel>
         <Trail item={item} card={card} />
       </section>
-      <section className="space-y-2 rounded-xl border border-border bg-card p-3">
-        <Fact label="Issue">
-          {item.issue ? (
-            <ExternalButton url={item.issue.url}>
-              <CircleDot className="size-3" />#{item.issue.number}
-            </ExternalButton>
-          ) : (
-            "—"
-          )}
-        </Fact>
-        <Fact label={!item.pr && pr ? "Pull request (rebuilt)" : "Pull request"}>
-          {pr ? (
-            <ExternalButton url={pr.url}>
-              <GitPullRequest className="size-3" />#{pr.number}
-              {card.pr?.pr.number === pr.number
-                ? ` · ${PR_STATE_LABEL[card.pr.state].label}`
-                : ` · ${pr.state}`}
-            </ExternalButton>
-          ) : (
-            "—"
-          )}
-        </Fact>
-        <Fact label="Builder">
-          <SessionLink id={item.builderSessionId} label={item.builderProvider ?? "session"} />
-        </Fact>
-        <Fact label="Reviewer">
-          <SessionLink id={item.reviewerSessionId} label={item.reviewerProvider ?? "session"} />
-        </Fact>
-        <Fact label="Stage">{STAGE_LABEL[item.stage].label}</Fact>
-        {item.attempts > 0 && <Fact label="Revise rounds">{item.attempts}</Fact>}
-        <Fact label="Cost">
-          <CostValue cost={cost} />
-        </Fact>
-        {cap && <Fact label="Spend cap">{cap}</Fact>}
-        <Fact label="In this step">{ago(card.since)}</Fact>
+      <section className="card p-3.5">
+        <dl className="kv gap-y-2">
+          <Fact label="Issue">
+            {item.issue ? (
+              <ExternalButton url={item.issue.url}>
+                <CircleDot className="size-3" />#{item.issue.number}
+              </ExternalButton>
+            ) : (
+              "—"
+            )}
+          </Fact>
+          <Fact label={!item.pr && pr ? "Pull request (rebuilt)" : "Pull request"}>
+            {pr ? (
+              <ExternalButton url={pr.url}>
+                <GitPullRequest className="size-3" />#{pr.number}
+                {card.pr?.pr.number === pr.number
+                  ? ` · ${PR_STATE_LABEL[card.pr.state].label}`
+                  : ` · ${pr.state}`}
+              </ExternalButton>
+            ) : (
+              "—"
+            )}
+          </Fact>
+          <Fact label="Builder">
+            <SessionLink id={item.builderSessionId} label={item.builderProvider ?? "session"} />
+          </Fact>
+          <Fact label="Reviewer">
+            <SessionLink id={item.reviewerSessionId} label={item.reviewerProvider ?? "session"} />
+          </Fact>
+          <Fact label="Stage">{STAGE_LABEL[item.stage].label}</Fact>
+          {item.attempts > 0 && <Fact label="Revise rounds">{item.attempts}</Fact>}
+          <Fact label="Cost">
+            <CostValue cost={cost} />
+          </Fact>
+          {cap && <Fact label="Spend cap">{cap}</Fact>}
+          <Fact label="In this step">{ago(card.since)}</Fact>
+        </dl>
       </section>
       <section>
         <SectionLabel className="mb-1.5">
@@ -162,13 +162,13 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
           {item.checks.length > 0 && ` · ${passed} of ${item.checks.length} passed`}
         </SectionLabel>
         {item.checks.length === 0 ? (
-          <p className="text-2xs text-muted-foreground">
+          <p className="text-2xs text-fg3">
             {item.pr
               ? "No merge checks recorded yet."
               : "Checks run once the builder opens a pull request."}
           </p>
         ) : (
-          <div className="overflow-hidden rounded-xl border border-border bg-card">
+          <div className="lst">
             {item.checks.map((c) => (
               <CheckRow key={c.name} check={c} />
             ))}
@@ -178,8 +178,10 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
       {item.review && (
         <section>
           <SectionLabel className="mb-1.5">Review</SectionLabel>
-          <p className="text-2xs leading-relaxed">
-            <span className="font-medium capitalize">{item.review.verdict.replace("_", " ")}</span>
+          <p className="text-2xs leading-relaxed text-fg2">
+            <span className="font-medium capitalize text-fg">
+              {item.review.verdict.replace("_", " ")}
+            </span>
             {" · "}
             {item.review.summary.length > 400
               ? `${item.review.summary.slice(0, 400)}…`
@@ -190,7 +192,7 @@ function Body({ projectId, card }: { projectId: string; card: ViewCard }) {
       <Link
         to="/projects/$projectId/factory/$itemId"
         params={{ projectId, itemId: item.id }}
-        className="inline-flex items-center gap-1 text-2xs text-primary hover:underline"
+        className="inline-flex items-center gap-1 text-2xs text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
       >
         <ExternalLink className="size-3" /> Open the full item page
       </Link>

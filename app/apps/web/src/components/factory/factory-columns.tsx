@@ -6,7 +6,17 @@ import {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { AlertTriangle, Check, Clock, GitMerge, Minus, Undo2, UserCheck, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Clock,
+  GitMerge,
+  Minus,
+  ShieldAlert,
+  Undo2,
+  UserCheck,
+  X,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -19,15 +29,13 @@ import { RetryButton } from "./retry-button";
 
 function Column({ title, count, children }: { title: string; count: number; children: ReactNode }) {
   return (
-    <div className="min-w-0 rounded-xl border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
-      <div className="flex items-center gap-2 border-b border-[var(--line,var(--border))] px-3 py-2 text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+    <div className="lane min-w-0 p-0">
+      <div className="flex items-center gap-2 border-b border-[var(--line)] px-3 py-2 text-3xs font-semibold uppercase tracking-[0.06em] text-fg4">
         {title} <span className="ml-auto font-mono tabular-nums">{count}</span>
       </div>
       <div className="space-y-0.5 p-1.5">
         {count === 0 ? (
-          <p className="px-2 py-3 text-center text-3xs text-[var(--fg4,var(--muted-foreground))]">
-            Nothing yet
-          </p>
+          <p className="px-2 py-3 text-center text-3xs text-fg4">Nothing yet</p>
         ) : (
           children
         )}
@@ -37,7 +45,7 @@ function Column({ title, count, children }: { title: string; count: number; chil
 }
 
 const rowCls =
-  "flex items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] transition-colors hover:bg-accent/60";
+  "flex items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px] transition-colors hover:bg-[var(--s2)]";
 
 function ItemLink({
   projectId,
@@ -60,10 +68,6 @@ function ItemLink({
   );
 }
 
-/**
- * Issues the factory ignored because their author isn't trusted (§10.1). Nothing runs on them
- * until you let one in; what you let in is never merged automatically.
- */
 export function IgnoredColumn({
   projectId,
   ignored,
@@ -93,16 +97,12 @@ export function IgnoredColumn({
             className="flex min-w-0 flex-1 items-center gap-2"
           >
             {w.issue && (
-              <span className="shrink-0 font-mono text-3xs text-muted-foreground">
-                #{w.issue.number}
-              </span>
+              <span className="shrink-0 font-mono text-3xs text-fg3">#{w.issue.number}</span>
             )}
-            <span className="truncate text-muted-foreground" title={w.title}>
+            <span className="truncate text-fg3" title={w.title}>
               {w.title}
             </span>
-            <span className="ml-auto shrink-0 text-3xs text-muted-foreground/80">
-              @{w.author ?? "unknown"}
-            </span>
+            <span className="ml-auto shrink-0 text-3xs text-fg4">@{w.author ?? "unknown"}</span>
           </Link>
           <Button
             size="xs"
@@ -123,37 +123,51 @@ export function IgnoredColumn({
 const checkStyle = {
   pass: {
     icon: Check,
-    cls: "border-[color-mix(in_oklch,var(--done,var(--status-done))_34%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_12%,transparent)] text-[var(--done,var(--status-done))]",
+    cls: "border-[color-mix(in_oklch,var(--done)_34%,transparent)] bg-[color-mix(in_oklch,var(--done)_12%,transparent)] text-[var(--done)]",
   },
   fail: {
     icon: X,
-    cls: "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_34%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_12%,transparent)] text-[var(--failed,var(--status-failed))]",
+    cls: "border-[color-mix(in_oklch,var(--failed)_34%,transparent)] bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] text-[var(--failed)]",
   },
   pending: {
     icon: Clock,
-    cls: "border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg3,var(--muted-foreground))]",
+    cls: "border-[var(--line)] bg-[var(--s2)] text-fg3",
   },
   skipped: {
     icon: Minus,
-    cls: "border-[var(--line,var(--border))] text-[var(--fg4,var(--muted-foreground))]",
+    cls: "border-[var(--line)] text-fg4",
   },
 };
 
+function isProtectedPathBoundary(check: MergeCheck): boolean {
+  return check.name === "protected_paths" && (check.state === "fail" || check.escalate === true);
+}
+
 export function CheckPill({ check }: { check: MergeCheck }) {
   const s = checkStyle[check.state];
+  const boundary = isProtectedPathBoundary(check);
   return (
     <span
       title={check.detail ?? CHECK_HELP[check.name]}
       className={cn(
         "inline-flex h-5 items-center gap-1 rounded-full border px-2 text-3xs font-medium",
-        s.cls,
-        check.escalate &&
-          "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] text-[var(--needs,var(--status-waiting))]",
+        boundary
+          ? "border-[color-mix(in_oklch,var(--refusal)_42%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_14%,transparent)] text-[var(--refusal)]"
+          : check.escalate
+            ? "border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_12%,transparent)] text-[var(--needs)]"
+            : s.cls,
       )}
       data-check={check.name}
       data-state={check.state}
+      data-boundary={boundary ? "refusal" : undefined}
     >
-      {check.escalate ? <AlertTriangle className="size-2.5" /> : <s.icon className="size-2.5" />}
+      {boundary ? (
+        <ShieldAlert className="size-2.5" aria-hidden />
+      ) : check.escalate ? (
+        <AlertTriangle className="size-2.5" aria-hidden />
+      ) : (
+        <s.icon className="size-2.5" aria-hidden />
+      )}
       {CHECK_LABEL[check.name]}
     </span>
   );
@@ -173,10 +187,10 @@ export function ChecksColumn({
           key={pr.itemId}
           to="/projects/$projectId/factory/$itemId"
           params={{ projectId, itemId: pr.itemId }}
-          className="block rounded-md px-2 py-1.5 hover:bg-accent/60"
+          className="block rounded-md px-2 py-1.5 transition-colors hover:bg-[var(--s2)]"
         >
           <div className="mb-1.5 flex items-center gap-1.5 text-[12.5px]">
-            <span className="font-mono text-3xs text-muted-foreground">#{pr.prNumber}</span>
+            <span className="font-mono text-3xs text-fg3">#{pr.prNumber}</span>
             <span className="truncate">{pr.title}</span>
           </div>
           <div className="flex flex-wrap gap-1">
@@ -185,7 +199,7 @@ export function ChecksColumn({
             ))}
           </div>
           {pr.reviewerProvider && (
-            <p className="mt-1 text-3xs text-muted-foreground/80">
+            <p className="mt-1 text-3xs text-fg4">
               Reviewer: {pr.reviewerProvider}
               {pr.verdict && ` · ${pr.verdict.replace("_", " ")}`}
               {pr.reviewerNote && ` · ${pr.reviewerNote}`}
@@ -198,11 +212,11 @@ export function ChecksColumn({
 }
 
 const recentIcon = {
-  merged: { icon: GitMerge, cls: "text-chart-4" },
-  reverted: { icon: Undo2, cls: "text-status-failed" },
-  failed: { icon: X, cls: "text-status-failed" },
-  rejected: { icon: X, cls: "text-muted-foreground" },
-  escalated: { icon: AlertTriangle, cls: "text-status-waiting" },
+  merged: { icon: GitMerge, cls: "text-[var(--merged)]" },
+  reverted: { icon: Undo2, cls: "text-[var(--failed)]" },
+  failed: { icon: X, cls: "text-[var(--failed)]" },
+  rejected: { icon: X, cls: "text-[var(--refusal)]" },
+  escalated: { icon: AlertTriangle, cls: "text-[var(--needs)]" },
 };
 
 export function RecentColumn({
@@ -218,9 +232,9 @@ export function RecentColumn({
         const s = recentIcon[w.stage as keyof typeof recentIcon] ?? recentIcon.merged;
         const row = (
           <>
-            <s.icon className={cn("size-3.5 shrink-0", s.cls)} />
+            <s.icon className={cn("size-3.5 shrink-0", s.cls)} aria-hidden />
             <span
-              className={cn("truncate", w.stage === "rejected" && "text-muted-foreground")}
+              className={cn("truncate", w.stage === "rejected" && "text-fg3")}
               title={[w.reason, w.note].filter(Boolean).join(" · ") || undefined}
             >
               {w.title}
@@ -237,7 +251,6 @@ export function RecentColumn({
             </ItemLink>
           );
         }
-        // Stopped work: Retry right here (its open PR back to review, or a fresh attempt).
         return (
           <div key={w.id} className={cn(rowCls, "pr-1")} data-testid="factory-stopped-item">
             <Link

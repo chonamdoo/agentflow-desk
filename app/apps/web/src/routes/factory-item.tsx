@@ -1,6 +1,7 @@
 import { type FactoryItem, pipelineStep, type ReviewVerdict } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import {
+  AlertTriangle,
   Check,
   ChevronLeft,
   CircleDot,
@@ -10,7 +11,7 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { SectionLabel } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { FollowUps } from "@/components/factory/follow-ups";
@@ -37,46 +38,45 @@ import { useFactoryItem } from "@/lib/factory";
 import { ago } from "@/lib/format";
 import { platform } from "@/lib/platform";
 import { useProject } from "@/lib/queries";
-import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
 
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-3 text-xs">
-      <span className="shrink-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0 truncate text-right">{children}</span>
-    </div>
+    <>
+      <dt>{label}</dt>
+      <dd className="text-right">{children}</dd>
+    </>
   );
 }
 
 function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem }) {
-  const tone =
+  const toneVar =
     review.verdict === "approve"
-      ? "text-status-done"
+      ? "var(--done)"
       : review.verdict === "reject"
-        ? "text-status-failed"
-        : "text-status-waiting";
+        ? "var(--failed)"
+        : "var(--needs)";
+  const VerdictIcon =
+    review.verdict === "approve" ? Check : review.verdict === "reject" ? X : AlertTriangle;
   const yes = (ok: boolean) =>
     ok ? (
-      <Check className="size-3.5 text-status-done" />
+      <Check className="size-3.5 text-[var(--done)]" aria-hidden />
     ) : (
-      <X className="size-3.5 text-status-failed" />
+      <X className="size-3.5 text-[var(--failed)]" aria-hidden />
     );
   return (
-    <div
-      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
-      data-testid="review-verdict"
-    >
-      <div className="flex items-center gap-2 text-[13px]">
-        <span className={cn("font-medium capitalize", tone)}>
+    <div className="card p-4" data-testid="review-verdict">
+      <div className="flex flex-wrap items-center gap-2 text-[13px]">
+        <span className="badge capitalize" style={{ "--tone": toneVar } as CSSProperties}>
+          <VerdictIcon className="size-3" aria-hidden />
           {review.verdict.replace("_", " ")}
         </span>
-        <span className="text-2xs text-muted-foreground">
+        <span className="text-2xs text-fg3">
           by the reviewer on {item.reviewerProvider ?? "another provider"}
           {item.reviewerNote && ` · ${item.reviewerNote}`}
         </span>
       </div>
-      <p className="mt-2 text-[13px] leading-relaxed">{review.summary}</p>
+      <p className="mt-2.5 text-[13px] leading-relaxed text-fg2">{review.summary}</p>
       <div className="mt-3 grid gap-1.5 text-2xs sm:grid-cols-3">
         <span className="flex items-center gap-1.5">
           {yes(review.vision.aligned)} Fits the vision
@@ -93,7 +93,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
         </span>
       </div>
       {review.security.concerns.length > 0 && (
-        <ul className="mt-2 list-disc pl-5 text-2xs text-status-failed">
+        <ul className="mt-2 list-disc pl-5 text-2xs text-[var(--failed)]">
           {review.security.concerns.map((c) => (
             <li key={c}>{c}</li>
           ))}
@@ -101,16 +101,16 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
       )}
       {review.lessons.length > 0 && (
         <div className="mt-3 text-2xs" data-testid="review-lessons">
-          <p className="flex items-center gap-1.5 font-medium text-muted-foreground">
+          <p className="flex items-center gap-1.5 font-medium text-fg3">
             <Lightbulb className="size-3.5" aria-hidden />{" "}
             {item.lessonsNote ? "Lessons not kept" : "Lessons recorded"}
           </p>
           {item.lessonsNote && (
-            <p className="mt-0.5 text-status-waiting" data-testid="review-lessons-note">
+            <p className="mt-0.5 text-[var(--needs)]" data-testid="review-lessons-note">
               {item.lessonsNote}
             </p>
           )}
-          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-foreground/85">
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-fg2">
             {review.lessons.map((l) => (
               <li key={l}>{l}</li>
             ))}
@@ -121,20 +121,25 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
   );
 }
 
-/**
- * One factory work item (§10.1): its pipeline, merge checks, the review, its sessions and what
- * it cost.
- */
 export function FactoryItemPage({ projectId, itemId }: { projectId: string; itemId: string }) {
   const project = useProject(projectId);
   const { data, error } = useFactoryItem(projectId, itemId);
-  if (error) return <div className="p-8 text-sm text-muted-foreground">{error.message}</div>;
+  if (error) return <div className="p-8 text-sm text-fg3">{error.message}</div>;
   if (!data || !project) return <Skeleton className="m-6 h-64 rounded-xl" />;
   const { item, cost } = data;
   const cap = capText(cost);
   const stage = STAGE_LABEL[item.stage];
   const step = pipelineStep(item);
   const met = new Map(item.review?.criteria.map((c) => [c.criterion, c]) ?? []);
+  const passedCount = item.checks.filter((c) => c.state === "pass").length;
+  const skippedCount = item.checks.filter((c) => c.state === "skipped").length;
+  const boundaryCount = item.checks.filter(
+    (c) => c.name === "protected_paths" && (c.state === "fail" || c.escalate === true),
+  ).length;
+  const failedCount = item.checks.filter(
+    (c) =>
+      c.state === "fail" && !(c.name === "protected_paths" && (c.state === "fail" || c.escalate)),
+  ).length;
 
   return (
     <>
@@ -145,18 +150,18 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             <Link
               to="/projects/$projectId"
               params={{ projectId }}
-              className="flex items-center text-muted-foreground hover:text-foreground"
+              className="flex items-center text-fg3 hover:text-fg"
             >
               <ChevronLeft className="size-4" /> {project.name}
             </Link>
-            <span className="text-muted-foreground">/</span> {item.title}
+            <span className="text-fg4">/</span> {item.title}
           </span>
         }
         meta={
           <span className="flex items-center gap-1.5" data-testid="factory-item-stage">
             <StatusDot tone={stage.tone} /> {stage.label}
             {item.type && (
-              <span className="text-muted-foreground">
+              <span className="text-fg3">
                 · {TYPE_LABEL[item.type]} pipeline · {stepLabel(step, item.type)}
               </span>
             )}
@@ -167,13 +172,16 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
         <div className="mx-auto grid w-full max-w-6xl gap-6 px-6 py-6 lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="min-w-0 space-y-5">
             {(item.reason || item.note) && item.trust !== "untrusted" && (
-              <div className="rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs">
+              <div className="rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))] px-3.5 py-2.5 text-2xs text-fg2">
                 {item.reason ?? item.note}
               </div>
             )}
             {item.trust !== "trusted" && (
-              <div className="flex items-start gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/[0.06] px-3 py-2 text-2xs">
-                <ShieldAlert className="mt-px size-3.5 shrink-0 text-status-waiting" />
+              <div className="flex items-start gap-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--refusal)_40%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_10%,var(--s1))] px-3.5 py-2.5 text-2xs text-fg2">
+                <ShieldAlert
+                  className="mt-px size-3.5 shrink-0 text-[var(--refusal)]"
+                  aria-hidden
+                />
                 <span>
                   {item.trust === "untrusted"
                     ? `@${item.author ?? "unknown"} is not a trusted author, so the factory ignores this issue. Let it in only if you want it done; a person then merges the result.`
@@ -183,7 +191,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             )}
             <section>
               <SectionLabel className="mb-2">The issue</SectionLabel>
-              <p className="text-[13px] leading-relaxed whitespace-pre-wrap">
+              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-fg2">
                 {item.summary || item.title}
               </p>
             </section>
@@ -198,18 +206,22 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                       <li key={c} className="flex items-start gap-2 text-[13px]">
                         {r ? (
                           r.met ? (
-                            <Check className="mt-0.5 size-3.5 shrink-0 text-status-done" />
+                            <Check
+                              className="mt-0.5 size-3.5 shrink-0 text-[var(--done)]"
+                              aria-hidden
+                            />
                           ) : (
-                            <X className="mt-0.5 size-3.5 shrink-0 text-status-failed" />
+                            <X
+                              className="mt-0.5 size-3.5 shrink-0 text-[var(--failed)]"
+                              aria-hidden
+                            />
                           )
                         ) : (
-                          <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-muted-foreground/50" />
+                          <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-fg4" />
                         )}
                         <span>
                           {c}
-                          {r?.note && (
-                            <span className="block text-2xs text-muted-foreground">{r.note}</span>
-                          )}
+                          {r?.note && <span className="block text-2xs text-fg3">{r.note}</span>}
                         </span>
                       </li>
                     );
@@ -217,27 +229,22 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                 </ul>
               </section>
             )}
-            {/* After the spec and its criteria, so you read what you approve before deciding. */}
             <SpecApprovalCard item={item} projectId={projectId} />
             {item.stage !== "ignored" && (
               <section>
                 <SectionLabel className="mb-2">
-                  Merge checks · {item.checks.filter((c) => c.state === "pass").length} passed
-                  {item.checks.some((c) => c.state === "skipped") &&
-                    `, ${item.checks.filter((c) => c.state === "skipped").length} skipped`}
-                  {item.checks.some((c) => c.state === "fail") &&
-                    `, ${item.checks.filter((c) => c.state === "fail").length} failed`}
+                  Merge checks · {passedCount} passed
+                  {skippedCount > 0 && `, ${skippedCount} skipped`}
+                  {boundaryCount > 0 && `, ${boundaryCount} authority boundary`}
+                  {failedCount > 0 && `, ${failedCount} failed`}
                 </SectionLabel>
                 {item.checks.length === 0 ? (
-                  <p className="text-2xs text-muted-foreground">
+                  <p className="text-2xs text-fg3">
                     Checks run once the builder opens a pull request:{" "}
                     {Object.values(CHECK_LABEL).join(", ")}.
                   </p>
                 ) : (
-                  <div
-                    className="overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
-                    data-testid="item-checks"
-                  >
+                  <div className="lst" data-testid="item-checks">
                     {item.checks.map((c) => (
                       <CheckRow key={c.name} check={c} />
                     ))}
@@ -254,81 +261,86 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             <SpotCheckSection item={item} projectId={projectId} />
             <FollowUps item={item} projectId={projectId} mode={project.autonomyMode} />
           </div>
-          <aside className="space-y-3 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] self-start">
+          <aside className="card space-y-3.5 self-start p-4">
             <ItemActions item={item} projectId={projectId} />
-            <Fact label="Source">
-              {SOURCE_LABEL[item.source]}
-              {item.area && ` · ${item.area.replace("_", " ")}`}
-            </Fact>
-            <Fact label="Pipeline">
-              {item.type ? TYPE_LABEL[item.type] : "Not classified yet"}
-              {item.classification && (
-                <span className="text-muted-foreground"> · by {item.classification.by}</span>
+            <dl className="kv gap-y-2">
+              <Fact label="Source">
+                {SOURCE_LABEL[item.source]}
+                {item.area && ` · ${item.area.replace("_", " ")}`}
+              </Fact>
+              <Fact label="Pipeline">
+                {item.type ? TYPE_LABEL[item.type] : "Not classified yet"}
+                {item.classification && (
+                  <span className="text-fg3"> · by {item.classification.by}</span>
+                )}
+              </Fact>
+              <Fact label="Author">
+                {item.author ? `@${item.author}` : "—"}
+                <span className="text-fg3"> · {item.trust}</span>
+              </Fact>
+              {item.score !== null && <Fact label="Priority">{item.score.toFixed(2)}</Fact>}
+              <Fact label="Work key">
+                <code className="font-mono text-2xs">{item.workKey}</code>
+              </Fact>
+              <Fact label="Issue">
+                {item.issue ? (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
+                    onClick={() => item.issue && platform.openExternal(item.issue.url)}
+                  >
+                    <CircleDot className="size-3" />#{item.issue.number}
+                  </button>
+                ) : (
+                  "—"
+                )}
+              </Fact>
+              <Fact label="Pull request">
+                {item.pr ? (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
+                    onClick={() => item.pr && platform.openExternal(item.pr.url)}
+                  >
+                    <GitPullRequest className="size-3" />#{item.pr.number} · {item.pr.state}
+                  </button>
+                ) : (
+                  "—"
+                )}
+              </Fact>
+              <Fact label="Builder">
+                <SessionLink id={item.builderSessionId} label={item.builderProvider ?? "session"} />
+              </Fact>
+              <Fact label="Reviewer">
+                <SessionLink
+                  id={item.reviewerSessionId}
+                  label={item.reviewerProvider ?? "session"}
+                />
+              </Fact>
+              <Fact label="Revise rounds">{item.attempts}</Fact>
+              <Fact label="Cost">
+                <CostValue cost={cost} />
+              </Fact>
+              {cap && <Fact label="Spend cap">{cap}</Fact>}
+              {item.mergeSha && (
+                <Fact label="Merge commit">
+                  <code className="font-mono text-2xs">{item.mergeSha.slice(0, 10)}</code>
+                </Fact>
               )}
-            </Fact>
-            <Fact label="Author">
-              {item.author ? `@${item.author}` : "—"}
-              <span className="text-muted-foreground"> · {item.trust}</span>
-            </Fact>
-            {item.score !== null && <Fact label="Priority">{item.score.toFixed(2)}</Fact>}
-            <Fact label="Work key">
-              <code className="font-mono text-2xs">{item.workKey}</code>
-            </Fact>
-            <Fact label="Issue">
-              {item.issue ? (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 text-primary hover:underline"
-                  onClick={() => item.issue && platform.openExternal(item.issue.url)}
-                >
-                  <CircleDot className="size-3" />#{item.issue.number}
-                </button>
-              ) : (
-                "—"
+              {item.revertOf && (
+                <Fact label="Reverts">
+                  <Link
+                    to="/projects/$projectId/factory/$itemId"
+                    params={{ projectId, itemId: item.revertOf }}
+                    className="text-fg underline decoration-[var(--line-2)] underline-offset-2 hover:decoration-current"
+                  >
+                    the original item
+                  </Link>
+                </Fact>
               )}
-            </Fact>
-            <Fact label="Pull request">
-              {item.pr ? (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 text-primary hover:underline"
-                  onClick={() => item.pr && platform.openExternal(item.pr.url)}
-                >
-                  <GitPullRequest className="size-3" />#{item.pr.number} · {item.pr.state}
-                </button>
-              ) : (
-                "—"
-              )}
-            </Fact>
-            <Fact label="Builder">
-              <SessionLink id={item.builderSessionId} label={item.builderProvider ?? "session"} />
-            </Fact>
-            <Fact label="Reviewer">
-              <SessionLink id={item.reviewerSessionId} label={item.reviewerProvider ?? "session"} />
-            </Fact>
+            </dl>
             <EarlierSessions item={item} />
-            <Fact label="Revise rounds">{item.attempts}</Fact>
-            <Fact label="Cost">
-              <CostValue cost={cost} />
-            </Fact>
-            {cap && <Fact label="Spend cap">{cap}</Fact>}
-            {item.mergeSha && (
-              <Fact label="Merge commit">
-                <code className="font-mono text-2xs">{item.mergeSha.slice(0, 10)}</code>
-              </Fact>
-            )}
-            {item.revertOf && (
-              <Fact label="Reverts">
-                <Link
-                  to="/projects/$projectId/factory/$itemId"
-                  params={{ projectId, itemId: item.revertOf }}
-                  className="text-primary hover:underline"
-                >
-                  the original item
-                </Link>
-              </Fact>
-            )}
-            <div className="space-y-1 border-t border-border pt-3 text-3xs text-muted-foreground">
+            <div className="space-y-1 border-t border-[var(--line)] pt-3 text-3xs text-fg4">
               <p>Found {ago(item.createdAt)}</p>
               {item.mergedAt && <p>Merged {ago(item.mergedAt)}</p>}
               {item.finishedAt && <p>Finished {ago(item.finishedAt)}</p>}

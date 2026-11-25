@@ -68,7 +68,7 @@ export function SpecDecision({
       <div className="flex flex-wrap gap-1.5">
         <Button
           size={size}
-          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+          variant="action"
           onClick={() => decide.mutate({ decision: "approve" })}
           disabled={decide.isPending}
         >

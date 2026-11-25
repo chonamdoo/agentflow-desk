@@ -2,7 +2,7 @@ import type { FactoryStatus, Project } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Factory, Maximize, Minimize, Play, UserRound, X } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { ExperimentalBadge } from "@/components/factory/autonomy-dialog";
 import { DrainChip } from "@/components/factory/drain-chip";
@@ -18,7 +18,14 @@ import { cn } from "@/lib/utils";
 import type { ViewMode } from "./view-mode";
 import { ViewModeToggle } from "./view-mode-toggle";
 
-/** Browser full screen for the view (in the desktop app too; F11 there does the same). */
+const LOOP_TONE_VAR = {
+  failed: "var(--failed)",
+  waiting: "var(--needs)",
+  running: "var(--running)",
+  done: "var(--done)",
+  idle: "var(--idle)",
+} as const;
+
 function useFullscreen() {
   const supported = typeof document !== "undefined" && document.fullscreenEnabled === true;
   const [on, setOn] = useState(() => Boolean(document.fullscreenElement));
@@ -49,13 +56,11 @@ function LoopChip({ f }: { f: FactoryStatus }) {
   if (f.drain && !stopped) return <DrainChip f={f} />;
   return (
     <span
-      className={cn(
-        "inline-flex max-w-full min-w-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium",
-        loop.tone === "failed" && "bg-status-failed/12 text-status-failed",
-        loop.tone === "waiting" && "bg-status-waiting/12 text-status-waiting",
-        loop.tone === "running" && "bg-status-running/12 text-status-running",
-        loop.tone === "idle" && "bg-muted text-muted-foreground",
-      )}
+      className="chip max-w-full min-w-0 py-0.5"
+      data-tone={loop.tone === "idle" ? undefined : ""}
+      style={
+        loop.tone === "idle" ? undefined : ({ "--tone": LOOP_TONE_VAR[loop.tone] } as CSSProperties)
+      }
       data-testid="factory-view-loop"
       title={why ?? undefined}
     >
@@ -76,18 +81,12 @@ function Count({
   tone: "waiting" | "failed";
   icon: ReactNode;
 }) {
+  const toneVar = tone === "waiting" ? "var(--needs)" : "var(--failed)";
   return (
     <span
-      className={cn(
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs tabular-nums",
-        n === 0 && "border-border text-muted-foreground",
-        n > 0 &&
-          tone === "waiting" &&
-          "border-status-waiting/40 bg-status-waiting/10 text-status-waiting",
-        n > 0 &&
-          tone === "failed" &&
-          "border-status-failed/40 bg-status-failed/10 text-status-failed",
-      )}
+      className={cn("chip py-0.5 tabular-nums", n === 0 && "text-fg4")}
+      data-tone={n > 0 ? "" : undefined}
+      style={n > 0 ? ({ "--tone": toneVar } as CSSProperties) : undefined}
       data-testid={`factory-view-count-${tone}`}
     >
       {icon}
@@ -96,7 +95,6 @@ function Count({
   );
 }
 
-/** The Factory view's header: the project, mode and loop, what waits on you, and the controls. */
 export function ViewHeader({
   project,
   f,
@@ -110,7 +108,6 @@ export function ViewHeader({
   needsPerson: number;
   failed: number;
   view: ViewMode;
-  /** Floor mode's storey tabs, beside the mode toggle (a dark factory only). */
   storeys?: ReactNode;
 }) {
   const client = useClient();
@@ -127,16 +124,16 @@ export function ViewHeader({
   });
   return (
     <header
-      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4 py-2.5"
+      className="ph flex-wrap gap-x-3 gap-y-2 bg-[var(--s1)] px-4 py-2.5"
       data-testid="factory-view-header"
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--s2)] text-[var(--ember)] shadow-[inset_0_1px_0_var(--hl)]">
           <Factory className="size-4" aria-hidden />
         </span>
         <div className="min-w-0">
-          <h1 className="truncate text-[15px] leading-tight font-semibold">{project.name}</h1>
-          <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
+          <h1 className="t truncate leading-tight">{project.name}</h1>
+          <div className="m flex min-w-0 items-center gap-1.5">
             <span className="shrink-0">{MODE_LABEL[f.mode]}</span>
             {f.experimental && <ExperimentalBadge />}
           </div>
@@ -160,7 +157,12 @@ export function ViewHeader({
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-1">
         {f.loopState === "paused" && !stopped && !f.drain && (
-          <Button size="sm" onClick={() => resume.mutate()} disabled={resume.isPending}>
+          <Button
+            size="sm"
+            variant="action"
+            onClick={() => resume.mutate()}
+            disabled={resume.isPending}
+          >
             <Play /> Resume
           </Button>
         )}
@@ -179,7 +181,6 @@ export function ViewHeader({
             size="sm"
             variant="ghost"
             onClick={full.toggle}
-            // The text hides on phones; the name stays.
             aria-label={full.on ? "Exit full screen" : "Full screen"}
             data-testid="factory-view-fullscreen"
           >
@@ -191,7 +192,6 @@ export function ViewHeader({
           <Link
             to="/projects/$projectId"
             params={{ projectId: f.projectId }}
-            // Leaving the view leaves full screen too.
             onClick={() => full.on && void document.exitFullscreen().catch(() => {})}
             data-testid="factory-view-exit"
           >

@@ -2,14 +2,13 @@ import type { Project } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@tanstack/react-router";
 import { AlertTriangle, Factory, FileText, Newspaper, Play, SlidersHorizontal } from "lucide-react";
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { factoryKeys, useFactoryStatus } from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
-import { cn } from "@/lib/utils";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
 import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
@@ -34,25 +33,23 @@ function Meter(props: {
 }) {
   const { label, value, max, display, warn = true } = props;
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
-  const bar = !warn
-    ? "bg-[var(--running,var(--status-running))]"
+  const tone = !warn
+    ? "var(--running)"
     : pct > 85
-      ? "bg-[var(--failed,var(--status-failed))]"
+      ? "var(--failed)"
       : pct > 60
-        ? "bg-[var(--needs,var(--status-waiting))]"
-        : "bg-[var(--done,var(--status-done))]";
+        ? "var(--needs)"
+        : "var(--done)";
   return (
-    <div className="min-w-[9rem] flex-1 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s2,var(--surface))] px-3 py-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+    <div className="stat min-w-[9rem] flex-1 px-3 py-2.5">
       <div className="flex items-baseline justify-between gap-2">
-        <span className="text-3xs font-semibold tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))] uppercase">
-          {label}
-        </span>
-        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-[var(--fg,var(--foreground))]">
+        <span className="l">{label}</span>
+        <span className="text-[13px] font-semibold whitespace-nowrap tabular-nums text-fg">
           {display}
         </span>
       </div>
-      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
-        <div className={cn("h-full rounded-full", bar)} style={{ width: `${pct}%` }} />
+      <div className="meter mt-2">
+        <i style={{ width: `${pct}%`, background: tone }} />
       </div>
     </div>
   );
@@ -60,15 +57,19 @@ function Meter(props: {
 
 function LoopState({ state, stopped }: { state: keyof typeof LOOP_LABEL; stopped: boolean }) {
   const loop = LOOP_LABEL[stopped ? "stopped" : state];
+  const tone =
+    loop.tone === "failed"
+      ? "var(--failed)"
+      : loop.tone === "waiting"
+        ? "var(--needs)"
+        : loop.tone === "running"
+          ? "var(--running)"
+          : undefined;
   return (
     <span
-      className={cn(
-        "shrink-0 rounded-full px-2 py-0.5 text-3xs font-medium",
-        loop.tone === "failed" && "bg-status-failed/12 text-status-failed",
-        loop.tone === "waiting" && "bg-status-waiting/12 text-status-waiting",
-        loop.tone === "running" && "bg-status-running/12 text-status-running",
-        loop.tone === "idle" && "bg-muted text-muted-foreground",
-      )}
+      className="chip shrink-0 py-0.5 text-3xs"
+      data-tone={tone ? "" : undefined}
+      style={tone ? ({ "--tone": tone } as CSSProperties) : undefined}
       data-testid="factory-loop-state"
     >
       Loop {loop.label.toLowerCase()}

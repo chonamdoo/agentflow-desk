@@ -12,9 +12,9 @@ const PR_LABELS = Object.fromEntries(
 );
 
 const TYPE_CLASS: Record<WorkType, string> = {
-  bug: "bg-status-failed/10 text-status-failed",
-  feature: "bg-primary/10 text-primary",
-  docs: "bg-muted text-muted-foreground",
+  bug: "bg-[color-mix(in_oklch,var(--failed)_13%,transparent)] text-[var(--failed)]",
+  feature: "bg-[color-mix(in_oklch,var(--running)_13%,transparent)] text-[var(--running)]",
+  docs: "bg-[var(--s2)] text-fg3",
 };
 
 /**
