@@ -1,5 +1,6 @@
 import type { Role } from "@codeden/contracts";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
+import type { CSSProperties } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -161,7 +162,7 @@ export function GeneralSettings() {
             readOnly
             data-testid="af-state-root"
             value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
-            className="w-full rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-3 py-1.5 font-mono text-xs text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] outline-none"
+            className="in mono min-h-[30px] w-full text-muted-foreground outline-none sm:w-80"
           />
         </SettingRow>
       </SettingsSection>
@@ -213,18 +214,22 @@ export function ProviderSettings() {
             >
               <div className="flex items-center gap-2.5">
                 <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
-                <span
-                  className={cn(
-                    "inline-flex items-center rounded-full px-2.5 py-0.5 text-2xs font-medium",
-                    disabled
-                      ? "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
-                      : availability.ready
-                        ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
-                        : "bg-status-waiting/12 text-status-waiting shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-waiting)_28%,transparent)]",
-                  )}
-                >
-                  {disabled ? "Disabled" : availability.ready ? "Ready" : availability.reason}
-                </span>
+                {disabled ? (
+                  <span className="chip t-2xs">
+                    <CircleMinus className="size-3.5" aria-hidden="true" />
+                    Disabled
+                  </span>
+                ) : availability.ready ? (
+                  <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
+                    <CheckCircle2 className="size-3.5" aria-hidden="true" />
+                    Ready
+                  </span>
+                ) : (
+                  <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
+                    <AlertTriangle className="size-3.5" aria-hidden="true" />
+                    {availability.reason}
+                  </span>
+                )}
                 <Switch
                   checked={!disabled}
                   onCheckedChange={(checked) => toggleProvider(p.id, checked)}
@@ -298,7 +303,7 @@ export function AutonomySettings() {
       title="Default permissions"
       description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
     >
-      <div className="grid gap-2.5 p-4 sm:grid-cols-2">
+      <div className="grid gap-3 p-[17px] sm:grid-cols-2" data-testid="autonomy-cards">
         {(Object.keys(AUTONOMY) as (keyof typeof AUTONOMY)[]).map((level) => {
           const a = AUTONOMY[level];
           const active = settings.autonomy.default === level;
@@ -307,27 +312,20 @@ export function AutonomySettings() {
               key={level}
               type="button"
               aria-pressed={active}
+              data-autonomy-level={level}
               onClick={() => update({ autonomy: { default: level } })}
-              className={cn(
-                "flex flex-col items-start gap-1.5 rounded-[var(--r-lg,12px)] border p-3.5 text-left transition-colors",
-                active
-                  ? "border-[color-mix(in_oklch,var(--ember,var(--primary))_52%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_7%,var(--s1,var(--card)))] shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%))]"
-                  : "border-border bg-[var(--s1,var(--card))] hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--accent))]",
-              )}
+              className="pick transition-colors hover:bg-[var(--s2)]"
             >
-              <span className="flex w-full items-center gap-2 text-[13.5px] font-semibold">
-                <a.icon className={cn("size-4 shrink-0", a.tone)} />
-                <span>{a.label}</span>
-                {level === "auto" && (
-                  <span className="ml-auto rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]">
-                    recommended
-                  </span>
-                )}
+              <span className="flex w-full items-center gap-2.5">
+                <a.icon
+                  className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : a.tone)}
+                  aria-hidden="true"
+                />
+                <span className="t-ui flex-1 font-semibold text-foreground">{a.label}</span>
+                {level === "auto" && <span className="chip t-3xs py-px px-2">recommended</span>}
               </span>
-              <span className="text-2xs leading-relaxed text-muted-foreground">
-                {a.description}
-              </span>
-              <code className="mt-1 font-mono text-3xs text-muted-foreground/75">{level}</code>
+              <span className="t-2xs ink3 mt-2 block leading-relaxed">{a.description}</span>
+              <code className="t-3xs ink4 mono mt-2 block">{level}</code>
             </button>
           );
         })}
@@ -336,7 +334,7 @@ export function AutonomySettings() {
         label="Risky actions"
         help="Writes outside the worktree, force pushes, deleting branches, global installs, unlisted network hosts and secrets access always go to your inbox in Auto."
       >
-        <span className="text-2xs text-muted-foreground">Always ask</span>
+        <span className="t-ui text-foreground">Always ask</span>
       </SettingRow>
     </SettingsSection>
   );

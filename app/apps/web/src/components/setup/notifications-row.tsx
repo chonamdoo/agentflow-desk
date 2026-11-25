@@ -1,28 +1,20 @@
-import { BellRing, Check, RotateCw } from "lucide-react";
+import { BellRing, Check, Info, RotateCw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { platform } from "@/lib/platform";
 
-/**
- * How to get notifications back once they are blocked, by what this platform can do: the
- * desktop app's come from the operating system, and a browser's are a per-site permission.
- */
 function blockedHelp(osIntegration: boolean): string {
   return osIntegration
     ? "Turned off for AgentFlow in your system's notification settings. Turn them on there, then check again."
     : "Blocked for this site. To allow them, open the site settings (the icon left of the address bar), allow notifications, then check again.";
 }
 
-/**
- * First-run setup (§14): the notifications row. Browsers only show notifications on secure
- * pages, so a phone reaching CodeDen over plain http on the network (§13) can't get them at
- * all; the row says so instead of pointing at a permission the browser won't grant there.
- */
 export function NotificationsRow() {
   const [permission, setPermission] = useState(platform.notificationPermission());
   const insecure = typeof window !== "undefined" && window.isSecureContext === false;
   const unavailable = permission !== "granted" && insecure && !platform.capabilities.osIntegration;
+  const blocked = !unavailable && permission === "denied";
   const checkAgain = () => {
     const next = platform.notificationPermission();
     setPermission(next);
@@ -33,39 +25,57 @@ export function NotificationsRow() {
     }
   };
   return (
-    <div className="flex items-center gap-3.5 px-5 py-3.5" data-testid="setup-notifications">
-      <BellRing className="size-4 shrink-0 text-muted-foreground" />
-      <div className="min-w-0 flex-1">
-        <div className="text-[13.5px] font-medium">Browser notifications</div>
-        <div className="text-2xs text-muted-foreground">
-          {unavailable
-            ? "Browsers only allow notifications on secure pages, and this one is plain http. Open AgentFlow on the computer that runs it to get them."
-            : permission === "denied"
-              ? blockedHelp(platform.capabilities.osIntegration)
-              : "Know when an agent needs you, even in another tab."}
+    <div data-testid="setup-notifications">
+      <div className="wrow !shadow-none">
+        <BellRing className="ic size-5 shrink-0" aria-hidden="true" />
+        <div className="min-w-0">
+          <div className="t-ui font-medium text-foreground">Browser notifications</div>
+          <div className="t-2xs ink3 mt-0.5">
+            {unavailable
+              ? "Browsers only allow notifications on secure pages, and this one is plain http. Open AgentFlow on the computer that runs it to get them."
+              : blocked
+                ? blockedHelp(platform.capabilities.osIntegration)
+                : "Know when an agent needs you, even in another tab."}
+          </div>
         </div>
+        {permission === "granted" ? (
+          <span className="t-2xs inline-flex items-center gap-1.5 font-medium text-[var(--done)]">
+            <Check className="size-3.5" aria-hidden="true" /> Allowed
+          </span>
+        ) : unavailable ? (
+          <span className="t-2xs ink4 font-medium">Unavailable</span>
+        ) : blocked ? (
+          <div className="flex items-center gap-2.5">
+            <span className="t-2xs font-medium text-[var(--failed)]">Blocked</span>
+            <Button size="sm" variant="outline" onClick={checkAgain}>
+              <RotateCw /> Check again
+            </Button>
+          </div>
+        ) : (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={permission === "unsupported"}
+            onClick={async () => setPermission(await platform.requestNotificationPermission())}
+          >
+            Allow
+          </Button>
+        )}
       </div>
-      {permission === "granted" ? (
-        <span className="inline-flex items-center gap-1 rounded-full bg-status-done/12 px-2.5 py-0.5 text-2xs font-medium text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]">
-          <Check className="size-3" /> Allowed
-        </span>
-      ) : unavailable ? (
-        <span className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 text-2xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-          Unavailable
-        </span>
-      ) : permission === "denied" ? (
-        <Button size="sm" variant="outline" onClick={checkAgain}>
-          <RotateCw /> Check again
-        </Button>
-      ) : (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={permission === "unsupported"}
-          onClick={async () => setPermission(await platform.requestNotificationPermission())}
+      {blocked && (
+        <div
+          className="mx-4 mb-4 flex items-start gap-2.5 rounded-[var(--r-md)] bg-[var(--sunk)] px-3.5 py-2.5"
+          style={{
+            boxShadow: "inset 0 0 0 1px color-mix(in oklch, var(--needs) 32%, transparent)",
+          }}
+          data-testid="setup-notifications-blocked-note"
         >
-          Allow
-        </Button>
+          <Info className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" aria-hidden="true" />
+          <p className="t-2xs ink2 leading-relaxed">
+            AgentFlow cannot lift a browser or OS block automatically. While notifications stay off,
+            the inbox counter and tray indicator still alert you.
+          </p>
+        </div>
       )}
     </div>
   );

@@ -1,15 +1,29 @@
-import type {
-  MobileScope,
-  NetworkAddress,
-  NetworkStatus,
-  RemoteDevice,
-  TailscalePairResponse,
-  TailscaleServeState,
-  TailscaleStatus,
+import {
+  CODEDEN_VERSION,
+  type MobileScope,
+  type NetworkAddress,
+  type NetworkStatus,
+  type RemoteDevice,
+  type TailscalePairResponse,
+  type TailscaleServeState,
+  type TailscaleStatus,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, LogOut, Monitor, QrCode as QrCodeIcon, Smartphone, Wifi, X } from "lucide-react";
-import { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CircleMinus,
+  Copy,
+  Loader2,
+  LogOut,
+  Monitor,
+  QrCode as QrCodeIcon,
+  Radio,
+  Smartphone,
+  Wifi,
+  X,
+} from "lucide-react";
+import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { QrCode } from "@/components/common/qr-code";
 import { Button } from "@/components/ui/button";
@@ -18,11 +32,84 @@ import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { ago } from "@/lib/format";
+import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export const TAILSCALE_KEY = ["network", "tailscale"] as const;
+const TAILSCALE_PROBE_KEY = ["network", "tailscale", "probe"] as const;
+
+interface TailscaleVpnProbe {
+  installed: boolean;
+  connected: boolean;
+  backendState: string;
+  magicDnsName: string | null;
+  tailscaleIpv4: string | null;
+  tailnetName: string | null;
+  httpsServeEnabled: boolean;
+  peerCount: number;
+  onlinePeerCount: number;
+  error: string | null;
+}
+
+async function fetchTailscaleProbe(signal?: AbortSignal): Promise<TailscaleVpnProbe | null> {
+  try {
+    const res = await fetch("/api/network/tailscale/probe", {
+      credentials: "include",
+      headers: { accept: "application/json" },
+      signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as TailscaleVpnProbe;
+  } catch {
+    return null;
+  }
+}
+
+function buildAgentFlowPairUri(
+  pairing: TailscalePairResponse,
+  baseUrl: string | null,
+  version: string,
+): string {
+  const host = baseUrl ?? `https://${pairing.host}`;
+  let env: string | null = null;
+  try {
+    env = new URL(pairing.qrUri).searchParams.get("env");
+  } catch {
+    env = null;
+  }
+  const params = new URLSearchParams({
+    host,
+    tailscaleHost: host,
+    code: pairing.code,
+    scope: pairing.scope,
+    version,
+    agUiTemplate: "/api/ag-ui/bots/{botId}/stream",
+  });
+  if (env) params.set("env", env);
+  return `agentflow://pair?${params.toString()}`;
+}
+
+function tailscaleStateStyle(state: TailscaleServeState): {
+  tone: string;
+  icon: typeof CheckCircle2;
+  spin?: boolean;
+} {
+  switch (state) {
+    case "serve_ready":
+    case "paired_active":
+      return { tone: "var(--done)", icon: CheckCircle2 };
+    case "pairing_open":
+      return { tone: "var(--running)", icon: Radio };
+    case "degraded":
+      return { tone: "var(--failed)", icon: AlertTriangle };
+    case "checking":
+      return { tone: "var(--idle)", icon: Loader2, spin: true };
+    default:
+      return { tone: "var(--idle)", icon: CircleMinus };
+  }
+}
 
 const TAILSCALE_STATE_LABEL: Record<TailscaleServeState, string> = {
   disabled: "Off",
@@ -78,24 +165,19 @@ function AddressCard({ address, live }: { address: NetworkAddress; live: boolean
   const scannable = address.kind !== "local";
   return (
     <div
-      className={cn(
-        "flex flex-col gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]",
-        !live && "opacity-60",
-      )}
+      className={cn("card flex flex-col gap-2.5 p-3.5", !live && "opacity-60")}
       data-testid="network-address"
     >
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[13.5px] font-semibold">{address.label}</span>
-          {address.kind !== "local" && (
-            <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-              {KIND_LABEL[address.kind]}
-            </span>
+          <span className="chip t-3xs py-px px-2">{KIND_LABEL[address.kind]}</span>
+          {address.label !== KIND_LABEL[address.kind] && (
+            <span className="t-2xs ink3">{address.label}</span>
           )}
         </div>
         <button
           type="button"
-          className="mt-1.5 flex max-w-full items-center gap-1.5 font-mono text-[12px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
+          className="mono mt-2 flex max-w-full items-center gap-1.5 text-[12px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
           onClick={() => void copyWithFeedback(address.url, "Address copied")}
           title="Copy address"
         >
@@ -103,11 +185,11 @@ function AddressCard({ address, live }: { address: NetworkAddress; live: boolean
           <Copy className="size-3 shrink-0" />
         </button>
         {address.kind === "local" && (
-          <p className="mt-1.5 text-2xs text-muted-foreground">Only works on this computer.</p>
+          <p className="t-3xs ink4 mt-1.5">Only works on this computer.</p>
         )}
       </div>
       {scannable && (
-        <div className="mt-auto flex justify-center rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] p-2 shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+        <div className="well mt-auto flex justify-center p-2">
           <QrCode
             value={address.url}
             label={`QR code for ${address.url}`}
@@ -170,6 +252,7 @@ function TailscaleMobileSection({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const serverVersion = useSnapshotData((s) => s.serverVersion, CODEDEN_VERSION);
   const [scope, setScope] = useState<MobileScope>("mobile:standard");
   const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
 
@@ -178,6 +261,13 @@ function TailscaleMobileSection({
     queryFn: () => client.network.tailscale.status(),
     enabled: !remote,
     refetchInterval: 15_000,
+    retry: false,
+  });
+
+  const { data: vpnProbe } = useQuery({
+    queryKey: TAILSCALE_PROBE_KEY,
+    queryFn: ({ signal }) => fetchTailscaleProbe(signal),
+    enabled: !remote && client.kind === "http",
     retry: false,
   });
 
@@ -244,6 +334,12 @@ function TailscaleMobileSection({
 
   if (!tsStatus) return null;
 
+  const badgeMeta = tailscaleStateStyle(tsStatus.state);
+  const BadgeIcon = badgeMeta.icon;
+  const mobilePairUri = pairing
+    ? buildAgentFlowPairUri(pairing, tsStatus.baseUrl, serverVersion)
+    : null;
+
   return (
     <div data-testid="tailscale-mobile-section">
       <SettingsSection
@@ -260,18 +356,14 @@ function TailscaleMobileSection({
         >
           <div className="flex items-center gap-2.5">
             <span
-              className={cn(
-                "inline-flex items-center rounded-full px-2.5 py-0.5 text-2xs font-medium",
-                tsStatus.state === "serve_ready" || tsStatus.state === "paired_active"
-                  ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
-                  : tsStatus.state === "pairing_open"
-                    ? "bg-status-running/12 text-status-running shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-running)_28%,transparent)]"
-                    : tsStatus.state === "degraded"
-                      ? "bg-status-failed/12 text-status-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-failed)_28%,transparent)]"
-                      : "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
-              )}
+              className="badge"
+              style={{ "--tone": badgeMeta.tone } as CSSProperties}
               data-testid="tailscale-state"
             >
+              <BadgeIcon
+                className={cn("size-3.5", badgeMeta.spin && "animate-spin")}
+                aria-hidden="true"
+              />
               {TAILSCALE_STATE_LABEL[tsStatus.state]}
             </span>
             <Switch
@@ -283,6 +375,47 @@ function TailscaleMobileSection({
             />
           </div>
         </SettingRow>
+
+        {vpnProbe && (
+          <SettingRow
+            label="Tailscale VPN status"
+            help={
+              vpnProbe.connected
+                ? `Connected${vpnProbe.tailnetName ? ` to ${vpnProbe.tailnetName}` : ""} · ${vpnProbe.onlinePeerCount}/${vpnProbe.peerCount} peers online`
+                : vpnProbe.installed
+                  ? `Tailscale is ${vpnProbe.backendState || "disconnected"}.`
+                  : "Tailscale CLI not detected on this host."
+            }
+          >
+            <div
+              className="flex flex-wrap items-center justify-end gap-2"
+              data-testid="tailscale-vpn-probe"
+            >
+              {vpnProbe.tailscaleIpv4 && (
+                <code className="chip t-3xs mono">{vpnProbe.tailscaleIpv4}</code>
+              )}
+              <span
+                className="badge"
+                style={
+                  {
+                    "--tone": vpnProbe.connected ? "var(--done)" : "var(--idle)",
+                  } as CSSProperties
+                }
+              >
+                {vpnProbe.connected ? (
+                  <CheckCircle2 className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <CircleMinus className="size-3.5" aria-hidden="true" />
+                )}
+                {vpnProbe.connected
+                  ? vpnProbe.httpsServeEnabled
+                    ? "Serve HTTPS"
+                    : "VPN connected"
+                  : "Not connected"}
+              </span>
+            </div>
+          </SettingRow>
+        )}
 
         {tsStatus.lastError && (
           <div
@@ -307,7 +440,7 @@ function TailscaleMobileSection({
                   data-testid="tailscale-pair-scope"
                   value={scope}
                   onChange={(e) => setScope(e.target.value as MobileScope)}
-                  className="h-9 rounded-md border border-border bg-background px-2.5 text-[13px]"
+                  className="in h-9 w-auto px-2.5 text-[13px]"
                 >
                   <option value="mobile:standard">
                     {TAILSCALE_SCOPE_LABEL["mobile:standard"]}
@@ -338,20 +471,26 @@ function TailscaleMobileSection({
                   />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[13px] font-semibold">Scan with AgentFlow Mobile</span>
-                      <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+                      <span className="t-ui font-semibold">Scan with AgentFlow Mobile</span>
+                      <span className="chip t-3xs py-px px-2">
                         {TAILSCALE_SCOPE_LABEL[pairing.scope]}
                       </span>
                     </div>
-                    <p className="text-2xs text-muted-foreground">
-                      Host: <span className="font-mono">{pairing.host}</span>
-                    </p>
-                    <code
-                      className="block truncate rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] px-2.5 py-1.5 font-mono text-2xs shadow-[inset_0_0_0_1px_var(--line,var(--border))] select-all"
-                      data-testid="tailscale-pair-uri"
-                    >
+                    <dl className="kv">
+                      <dt>Host</dt>
+                      <dd>{pairing.host}</dd>
+                    </dl>
+                    <code className="cmd block select-all" data-testid="tailscale-pair-uri">
                       {pairing.qrUri}
                     </code>
+                    {mobilePairUri && (
+                      <code
+                        className="cmd block select-all text-muted-foreground"
+                        data-testid="tailscale-mobile-deeplink"
+                      >
+                        {mobilePairUri}
+                      </code>
+                    )}
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         size="sm"
@@ -361,6 +500,18 @@ function TailscaleMobileSection({
                       >
                         <Copy /> Copy URI
                       </Button>
+                      {mobilePairUri && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          data-testid="tailscale-copy-deeplink"
+                          onClick={() =>
+                            void copyWithFeedback(mobilePairUri, "Mobile deep link copied")
+                          }
+                        >
+                          <Copy /> Copy mobile link
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="ghost"

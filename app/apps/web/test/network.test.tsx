@@ -121,6 +121,9 @@ describe("Settings › Network access", () => {
     const uri = within(card).getByTestId("tailscale-pair-uri").textContent ?? "";
     expect(uri).toMatch(/^afdesk-pair:\/\/v1\?/);
     expect(uri).toContain("scope=mobile%3Areadonly");
+    const deepLink = within(card).getByTestId("tailscale-mobile-deeplink").textContent ?? "";
+    expect(deepLink).toMatch(/^agentflow:\/\/pair\?/);
+    expect(deepLink).toContain("scope=mobile%3Areadonly");
     const qr = within(card).getByTestId("qr-code");
     expect(qr.getAttribute("data-value")).toBe(uri);
 

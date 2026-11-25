@@ -93,3 +93,25 @@ describe("Settings > About on a phone (#296)", () => {
     expect(update.parentElement?.textContent).not.toContain("Version 0.7.2 is available.");
   });
 });
+
+describe("Settings layout, autonomy pick cards, and 21-shortcut table", () => {
+  it("renders the 212px settings rail, 4-level autonomy pick cards, and 21-shortcut dt tables", async () => {
+    const client = createMockClient();
+    const { unmount } = renderWithClient(<SettingsPage section="autonomy" />, client, {
+      withRouter: true,
+    });
+    const rail = await screen.findByTestId("settings-rail");
+    expect(rail.classList.contains("set-rail")).toBe(true);
+    const cards = await screen.findByTestId("autonomy-cards");
+    const buttons = Array.from(cards.querySelectorAll("button.pick"));
+    expect(buttons).toHaveLength(4);
+    expect(buttons.filter((b) => b.getAttribute("aria-pressed") === "true")).toHaveLength(1);
+    unmount();
+
+    renderWithClient(<SettingsPage section="shortcuts" />, client, { withRouter: true });
+    const shortcuts = await screen.findByTestId("settings-shortcuts");
+    const tables = shortcuts.querySelectorAll("table.dt");
+    expect(tables).toHaveLength(4);
+    expect(shortcuts.querySelectorAll("table.dt tbody tr")).toHaveLength(21);
+  });
+});

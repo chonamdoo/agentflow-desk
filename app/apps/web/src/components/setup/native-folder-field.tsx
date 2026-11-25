@@ -45,22 +45,28 @@ export function NativeFolderField({
       </div>
     );
   }
+  const folderName = value ? (value.split(/[/\\]/).filter(Boolean).at(-1) ?? value) : null;
   return (
-    <div className="space-y-2" data-testid="native-folder-field">
-      <div className="flex items-center gap-3 rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-        <FolderGit2 className="size-5 shrink-0 text-muted-foreground" />
-        <div className="min-w-0 flex-1">
-          {value ? (
-            <div className="truncate font-mono text-[13px]" title={value}>
-              {value}
-            </div>
-          ) : (
-            <div className="text-[13px] text-muted-foreground">No folder chosen yet</div>
-          )}
+    <div className="space-y-2.5" data-testid="native-folder-field">
+      <div className="wlist">
+        <div className="wrow">
+          <FolderGit2 className="ic size-5 shrink-0" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            {value ? (
+              <>
+                <div className="t-ui truncate font-medium text-foreground">{folderName}</div>
+                <div className="t-2xs ink3 mono mt-0.5 truncate" title={value}>
+                  {value}
+                </div>
+              </>
+            ) : (
+              <div className="t-ui text-muted-foreground">No folder chosen yet</div>
+            )}
+          </div>
+          <Button size="sm" variant="outline" onClick={() => void choose()} disabled={picking}>
+            <FolderOpen /> {value ? "Change..." : "Choose folder..."}
+          </Button>
         </div>
-        <Button size="sm" variant="outline" onClick={() => void choose()} disabled={picking}>
-          <FolderOpen /> {value ? "Change..." : "Choose folder..."}
-        </Button>
       </div>
       <Button
         variant="link"

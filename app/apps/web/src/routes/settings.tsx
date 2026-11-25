@@ -31,9 +31,9 @@ import { NotificationSettings } from "@/components/settings/sections-media";
 import { NetworkSettings } from "@/components/settings/sections-network";
 import { VoiceSettings } from "@/components/settings/sections-voice";
 import { SettingsSection } from "@/components/settings/settings-ui";
+import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
 import { Logo } from "@/components/shell/logo";
-import { ShortcutList } from "@/components/shell/shortcuts";
 import { isMockMode } from "@/lib/api";
 import { platform } from "@/lib/platform";
 import { useSnapshot } from "@/lib/queries";
@@ -95,22 +95,25 @@ const SECTIONS: { id: string; label: string; icon: LucideIcon; render: () => Rea
   ...(platform.capabilities.osIntegration
     ? [{ id: "desktop", label: "App", icon: AppWindow, render: () => <DesktopSettings /> }]
     : []),
-  { id: "shortcuts", label: "Keyboard shortcuts", icon: Keyboard, render: () => <ShortcutList /> },
+  {
+    id: "shortcuts",
+    label: "Keyboard shortcuts",
+    icon: Keyboard,
+    render: () => <SettingsShortcuts />,
+  },
   { id: "about", label: "About", icon: Info, render: () => <About /> },
 ];
 
-/** Settings with a left section nav. */
 export function SettingsPage({ section }: { section: string }) {
   const active = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
   const navigate = useNavigate();
   return (
     <>
       <PageHeader icon={<Settings2 />} title="Settings" meta={active?.label} />
-      {/* Phones: a section picker instead of the side nav. */}
       <div className="shrink-0 border-b border-border px-4 py-2 md:hidden">
         <select
           aria-label="Settings section"
-          className="h-10 w-full rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,var(--background))] px-3 text-[13px]"
+          className="in h-10 px-3 text-[13px]"
           value={active?.id}
           onChange={(e) =>
             void navigate({ to: "/settings/$section", params: { section: e.target.value } })
@@ -124,47 +127,50 @@ export function SettingsPage({ section }: { section: string }) {
           ))}
         </select>
       </div>
-      <div className="flex min-h-0 flex-1">
-        <nav className="hidden w-[212px] shrink-0 space-y-0.5 border-r border-border p-4 md:block">
-          {SECTIONS.map((s) => (
-            <Link
-              key={s.id}
-              to="/settings/$section"
-              params={{ section: s.id }}
-              aria-current={s.id === active?.id ? "page" : undefined}
-              className={cn(
-                "flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground pointer-coarse:h-10",
-                s.id === active?.id &&
-                  "bg-[var(--s2,var(--accent))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/18%)]",
-              )}
-            >
-              <s.icon
+      <div className="set min-h-0 flex-1 max-md:flex max-md:flex-col">
+        <nav
+          aria-label="Settings sections"
+          className="set-rail hidden space-y-0.5 md:block"
+          data-testid="settings-rail"
+        >
+          {SECTIONS.map((s) => {
+            const current = s.id === active?.id;
+            return (
+              <Link
+                key={s.id}
+                to="/settings/$section"
+                params={{ section: s.id }}
+                aria-current={current ? "page" : undefined}
+                data-section={s.id}
                 className={cn(
-                  "size-4",
-                  s.id === active?.id && "text-[var(--ember,var(--primary))]",
+                  "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
+                  current &&
+                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
                 )}
-              />
-              {s.label}
-            </Link>
-          ))}
-          <div className="my-2.5 h-px bg-border" />
+              >
+                <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
+                <span>{s.label}</span>
+              </Link>
+            );
+          })}
+          <hr className="hr my-2.5 mx-2" />
           <Link
             to="/agents"
-            className="flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
           >
-            <SlidersHorizontal className="size-4" /> Agent configuration
+            <SlidersHorizontal className="size-4 shrink-0" />
+            <span>Agent configuration</span>
           </Link>
           <Link
             to="/setup"
-            className="flex h-8 items-center gap-2.5 rounded-[var(--r-md,9px)] px-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-[var(--s1,var(--accent))] hover:text-foreground"
+            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
           >
-            <Sparkles className="size-4" /> First-run setup
+            <Sparkles className="size-4 shrink-0" />
+            <span>First-run setup</span>
           </Link>
         </nav>
-        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-          <div className="mx-auto w-full max-w-3xl px-4 py-6 sm:px-8 sm:py-8">
-            {active?.render()}
-          </div>
+        <div className="set-body min-h-0 flex-1 scroll-thin">
+          <div className="mx-auto w-full max-w-3xl">{active?.render()}</div>
         </div>
       </div>
     </>

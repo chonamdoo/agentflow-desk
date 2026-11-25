@@ -24,58 +24,60 @@ const STEPS = ["Check your tools", "Voice & notifications", "First project"];
 function Extras() {
   const { settings, update } = useSettings();
   const readAloudId = useId();
-  const row = "flex items-center gap-3.5 px-5 py-3.5";
   const browserStt = stt.supported;
   return (
-    <div className="divide-y divide-border rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-      <div className={row}>
-        <Mic className="size-4 text-muted-foreground" />
-        <div className="flex-1">
-          <div className="text-[13.5px] font-medium">Dictation</div>
-          <div className="text-2xs text-muted-foreground">
-            {browserStt
-              ? "Your browser supports speech to text. Press Ctrl Shift M in the composer."
-              : "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings."}
+    <div className="space-y-4">
+      <div className="wlist" data-testid="setup-voice-list">
+        <div className="wrow">
+          <Mic className="ic size-5" aria-hidden="true" />
+          <div className="min-w-0">
+            <div className="t-ui font-medium text-foreground">Dictation</div>
+            <div className="t-2xs ink3 mt-0.5">
+              {browserStt
+                ? "Your browser supports speech to text. Press Ctrl Shift M in the composer."
+                : "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings."}
+            </div>
+          </div>
+          <span
+            className={cn("t-2xs shrink-0 font-medium", browserStt ? "text-[var(--done)]" : "ink4")}
+          >
+            {browserStt ? "Available" : "Unavailable"}
+          </span>
+        </div>
+        <LocalWhisperCard recommended={!browserStt} />
+        <div className="wrow">
+          <Volume2 className="ic size-5" aria-hidden="true" />
+          <div className="min-w-0">
+            <div id={`${readAloudId}-label`} className="t-ui font-medium text-foreground">
+              Read final messages aloud
+            </div>
+            <div id={`${readAloudId}-hint`} className="t-2xs ink3 mt-0.5">
+              When a turn completes and you're in another tab.
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-3">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!tts.supported}
+              onClick={() => tts.speak("Hi! I'll read agent summaries like this.")}
+            >
+              Test
+            </Button>
+            <Switch
+              aria-labelledby={`${readAloudId}-label`}
+              aria-describedby={`${readAloudId}-hint`}
+              checked={settings.voice.readAloud.enabled}
+              onCheckedChange={(enabled) => update({ voice: { readAloud: { enabled } } })}
+            />
           </div>
         </div>
-        <span
-          className={cn(
-            "rounded-full px-2.5 py-0.5 text-2xs font-medium",
-            browserStt
-              ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
-              : "bg-[var(--s2,var(--muted))] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]",
-          )}
-        >
-          {browserStt ? "Available" : "Unavailable"}
-        </span>
+        <NotificationsRow />
       </div>
-      <LocalWhisperCard recommended={!browserStt} />
-      <div className={row}>
-        <Volume2 className="size-4 text-muted-foreground" />
-        <div className="flex-1">
-          <div id={`${readAloudId}-label`} className="text-[13.5px] font-medium">
-            Read final messages aloud
-          </div>
-          <div id={`${readAloudId}-hint`} className="text-2xs text-muted-foreground">
-            When a turn completes and you're in another tab.
-          </div>
-        </div>
-        <Button
-          size="xs"
-          variant="ghost"
-          disabled={!tts.supported}
-          onClick={() => tts.speak("Hi! I'll read agent summaries like this.")}
-        >
-          Test
-        </Button>
-        <Switch
-          aria-labelledby={`${readAloudId}-label`}
-          aria-describedby={`${readAloudId}-hint`}
-          checked={settings.voice.readAloud.enabled}
-          onCheckedChange={(enabled) => update({ voice: { readAloud: { enabled } } })}
-        />
-      </div>
-      <NotificationsRow />
+      <p className="t-2xs ink3 max-w-[62ch]">
+        All four can be changed later in Settings. Turning them on here keeps you notified the
+        moment an agent needs you.
+      </p>
     </div>
   );
 }
@@ -135,87 +137,87 @@ export function SetupPage() {
   };
 
   return (
-    <div className="relative flex min-h-dvh flex-col items-center overflow-y-auto bg-background px-6 py-12">
+    <div
+      className="wiz relative min-h-dvh overflow-y-auto bg-background"
+      data-testid="setup-wizard"
+    >
       <div
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-96 bg-[radial-gradient(50%_100%_at_50%_0%,var(--glow),transparent)]"
       />
-      <div className="relative w-full max-w-[740px]">
-        <div className="mb-8 flex flex-col items-center text-center">
-          <div className="mb-4 flex size-16 items-center justify-center rounded-[16px] border border-border bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]">
-            <Logo className="size-10" />
+      <div className="wiz-body relative flex-1">
+        <div className="wiz-col">
+          <div className="mb-8 flex flex-col items-center text-center">
+            <div className="wiz-mark">
+              <Logo className="size-10" />
+            </div>
+            <h1 className="t-display mt-6">Welcome to AgentFlow</h1>
+            <p className="t-body ink3 mx-auto mt-3 max-w-[44ch]">
+              We'll reuse what's already set up on this machine. Nothing to type if you're already
+              signed in.
+            </p>
           </div>
-          <h1 className="text-[28px] leading-[1.15] font-[680] tracking-[-0.024em]">
-            Welcome to AgentFlow
-          </h1>
-          <p className="mt-2 max-w-md text-sm text-muted-foreground">
-            We'll reuse what's already set up on this machine. Nothing to type if you're already
-            signed in.
-          </p>
-        </div>
 
-        <ol className="mb-7 flex items-center justify-center gap-2">
-          {STEPS.map((label, i) => (
-            <li key={label} className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => i <= step && setStep(i)}
-                className={cn(
-                  "flex items-center gap-2 rounded-full py-1 pr-3 pl-1 text-xs transition-colors",
-                  i === step
-                    ? "bg-[var(--s2,var(--accent))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/18%)]"
-                    : "text-muted-foreground",
-                )}
-              >
-                <span
-                  className={cn(
-                    "flex size-5 items-center justify-center rounded-full text-3xs font-semibold",
-                    i < step
-                      ? "bg-status-done/15 text-status-done"
-                      : i === step
-                        ? "bg-[var(--ember,var(--primary))] text-[var(--ember-ink,var(--primary-foreground))]"
-                        : "border border-border",
-                  )}
-                >
-                  {i < step ? <Check className="size-3" strokeWidth={3} /> : i + 1}
-                </span>
-                {label}
-              </button>
-              {i < STEPS.length - 1 && <span className="h-px w-6 bg-border" />}
-            </li>
-          ))}
-        </ol>
+          <ol className="step mb-7 flex-wrap gap-y-2" data-testid="setup-stepper">
+            {STEPS.map((label, i) => {
+              const stepState = i < step ? "done" : i === step ? "now" : "next";
+              return (
+                <li key={label} className="flex items-center">
+                  <button
+                    type="button"
+                    data-s={stepState}
+                    aria-current={i === step ? "step" : undefined}
+                    onClick={() => i <= step && setStep(i)}
+                    className={cn(
+                      "step-i border-0 bg-transparent transition-colors",
+                      i <= step ? "cursor-pointer" : "cursor-default",
+                    )}
+                  >
+                    <span className="step-n">
+                      {i < step ? <Check className="size-3.5" strokeWidth={2.5} /> : i + 1}
+                    </span>
+                    <span>{label}</span>
+                  </button>
+                  {i < STEPS.length - 1 && <span className="step-l" aria-hidden="true" />}
+                </li>
+              );
+            })}
+          </ol>
 
-        {step === 0 && <FirstRunAfBanner className="mb-4 px-0 pt-0" />}
-        {step === 0 && <SetupChecklist />}
-        {step === 1 && <Extras />}
-        {step === 2 && (
-          <ProjectSourcePicker
-            submitLabel="Add project & finish"
-            onCreated={(id) => void finish(id)}
-          />
-        )}
-
-        <div className="mt-6 flex items-center justify-between">
-          <Button variant="ghost" className="text-muted-foreground" onClick={() => void finish()}>
-            Skip setup
-          </Button>
-          {step < 2 ? (
-            <Button disabled={(step === 0 && !ready) || waitingForSdk} onClick={() => void next()}>
-              {waitingForSdk
-                ? "Installing Claude Code support…"
-                : step === 0 && claudeInstalled && sdk?.state === "failed"
-                  ? "Continue anyway"
-                  : step === 1 || ready
-                    ? "Continue"
-                    : "Waiting for a provider…"}{" "}
-              {waitingForSdk ? <Loader2 className="animate-spin" /> : <ArrowRight />}
-            </Button>
-          ) : (
-            <Button variant="outline" onClick={() => void finish()}>
-              I'll add a project later
-            </Button>
+          {step === 0 && <FirstRunAfBanner className="mb-4 px-0 pt-0" />}
+          {step === 0 && <SetupChecklist />}
+          {step === 1 && <Extras />}
+          {step === 2 && (
+            <ProjectSourcePicker
+              submitLabel="Add project & finish"
+              onCreated={(id) => void finish(id)}
+            />
           )}
+
+          <div className="mt-6 flex items-center justify-between gap-3.5">
+            <Button variant="ghost" className="text-muted-foreground" onClick={() => void finish()}>
+              Skip setup
+            </Button>
+            {step < 2 ? (
+              <Button
+                disabled={(step === 0 && !ready) || waitingForSdk}
+                onClick={() => void next()}
+              >
+                {waitingForSdk
+                  ? "Installing Claude Code support…"
+                  : step === 0 && claudeInstalled && sdk?.state === "failed"
+                    ? "Continue anyway"
+                    : step === 1 || ready
+                      ? "Continue"
+                      : "Waiting for a provider…"}{" "}
+                {waitingForSdk ? <Loader2 className="animate-spin" /> : <ArrowRight />}
+              </Button>
+            ) : (
+              <Button variant="outline" onClick={() => void finish()}>
+                I'll add a project later
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>
