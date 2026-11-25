@@ -21,6 +21,7 @@ import {
   type ScenarioRoutineSpec,
   type ScenarioSkillPin,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import {
   type ApprovalsPort,
   type BotProvisionPort,
@@ -377,25 +378,27 @@ export interface OwnerInstallApprovalRecord {
 }
 
 export function ensureOwnerInstallApprovalsSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS owner_install_approvals (
-      approval_id TEXT PRIMARY KEY CHECK (length(trim(approval_id)) > 0),
-      owner_id TEXT NOT NULL CHECK (length(trim(owner_id)) > 0),
-      intent_id TEXT NOT NULL REFERENCES p45_install_intents(intent_id),
-      payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
-      policy_epoch INTEGER NOT NULL DEFAULT 1 CHECK (policy_epoch >= 1),
-      status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
-      approved_at INTEGER,
-      consumed_at INTEGER,
-      approved_by TEXT,
-      channel TEXT,
-      CHECK ((status = 'consumed') = (consumed_at IS NOT NULL))
-    );
-    CREATE INDEX IF NOT EXISTS owner_install_approvals_owner_status_idx
-      ON owner_install_approvals (owner_id, status);
-  `);
+  bootstrapBotSchemaIfMissing(db, ["owner_install_approvals"], (database) => {
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS owner_install_approvals (
+        approval_id TEXT PRIMARY KEY CHECK (length(trim(approval_id)) > 0),
+        owner_id TEXT NOT NULL CHECK (length(trim(owner_id)) > 0),
+        intent_id TEXT NOT NULL REFERENCES p45_install_intents(intent_id),
+        payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+        policy_epoch INTEGER NOT NULL DEFAULT 1 CHECK (policy_epoch >= 1),
+        status TEXT NOT NULL CHECK (status IN ('pending','approved','denied','consumed','expired','void')),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
+        approved_at INTEGER,
+        consumed_at INTEGER,
+        approved_by TEXT,
+        channel TEXT,
+        CHECK ((status = 'consumed') = (consumed_at IS NOT NULL))
+      );
+      CREATE INDEX IF NOT EXISTS owner_install_approvals_owner_status_idx
+        ON owner_install_approvals (owner_id, status);
+    `);
+  });
 }
 
 function hasOwnerInstallApprovalsTable(db: DatabaseSync): boolean {

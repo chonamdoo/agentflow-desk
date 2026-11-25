@@ -171,17 +171,7 @@ export class BotStore {
     this.allowedEndpointHosts = options.allowedEndpointHosts ?? [];
     this.now = options.now ?? (() => Date.now());
     if (!options.skipSchemaInit) {
-      const hasBotsTable = Boolean(
-        this.db
-          .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'bots'")
-          .get(),
-      );
-      if (!hasBotsTable) {
-        initBotCoreSchema(this.db, this.now());
-      } else {
-        this.db.exec("PRAGMA foreign_keys = ON;");
-        this.db.exec("PRAGMA busy_timeout = 5000;");
-      }
+      initBotCoreSchema(this.db, this.now());
     } else {
       this.db.exec("PRAGMA foreign_keys = ON;");
       this.db.exec("PRAGMA busy_timeout = 5000;");

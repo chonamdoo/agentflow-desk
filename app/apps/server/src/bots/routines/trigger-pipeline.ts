@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export const MAX_TRIGGER_PAYLOAD_BYTES = 262_144;
 export const DEDUP_WINDOW_MS = 24 * 60 * 60_000;
@@ -176,7 +177,7 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
   private readonly ownsDb: boolean;
   private closed = false;
 
-  constructor(dbOrPath: DatabaseSync | string) {
+  constructor(dbOrPath: DatabaseSync | string, opts: { readonly skipSchemaInit?: boolean } = {}) {
     if (typeof dbOrPath === "string") {
       this.db = new DatabaseSync(dbOrPath);
       this.ownsDb = true;
@@ -184,26 +185,33 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
       this.db = dbOrPath;
       this.ownsDb = false;
     }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS trigger_dedup_keys (
-        dedup_key TEXT PRIMARY KEY,
-        expires_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS trigger_routine_state (
-        routine_id TEXT PRIMARY KEY,
-        last_precheck_sha256 TEXT,
-        consecutive_precheck_failures INTEGER NOT NULL DEFAULT 0,
-        state TEXT NOT NULL CHECK (state IN ('enabled', 'paused', 'needs_you'))
-      );
-      CREATE TABLE IF NOT EXISTS trigger_ticks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        routine_id TEXT NOT NULL,
-        tick_id TEXT NOT NULL,
-        at INTEGER NOT NULL,
-        result TEXT NOT NULL,
-        run_id TEXT
-      );
-    `);
+    bootstrapBotSchemaIfMissing(
+      this.db,
+      ["trigger_dedup_keys", "trigger_routine_state", "trigger_ticks"],
+      (database) => {
+        database.exec(`
+          CREATE TABLE IF NOT EXISTS trigger_dedup_keys (
+            dedup_key TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS trigger_routine_state (
+            routine_id TEXT PRIMARY KEY,
+            last_precheck_sha256 TEXT,
+            consecutive_precheck_failures INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL CHECK (state IN ('enabled', 'paused', 'needs_you'))
+          );
+          CREATE TABLE IF NOT EXISTS trigger_ticks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            routine_id TEXT NOT NULL,
+            tick_id TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            result TEXT NOT NULL,
+            run_id TEXT
+          );
+        `);
+      },
+      { skipSchemaInit: opts.skipSchemaInit },
+    );
   }
 
   hasActiveDedupKey(key: string, now: number): boolean {

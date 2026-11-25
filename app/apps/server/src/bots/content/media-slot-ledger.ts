@@ -9,6 +9,7 @@ import {
   P45ExternalEffectKindSchema,
   type P45ExternalEffectState,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInSavepointTx } from "../runtime/run-fsm";
 
 export const DEFAULT_MEDIA_SLOTS_PER_RUN = 4;
@@ -49,9 +50,11 @@ export function runInP45Savepoint<T>(db: DatabaseSync, fn: () => T): T {
 export const runInMediaSavepoint = runInP45Savepoint;
 
 export function initBotExternalEffectsSchema(db: DatabaseSync): void {
-  for (const stmt of BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS) {
-    db.exec(stmt);
-  }
+  bootstrapBotSchemaIfMissing(db, ["bot_external_effects"], (database) => {
+    for (const stmt of BOT_EXTERNAL_EFFECTS_SCHEMA_STATEMENTS) {
+      database.exec(stmt);
+    }
+  });
 }
 
 export function computeExternalEffectId(rawInput: ExternalEffectKeyInput): string {

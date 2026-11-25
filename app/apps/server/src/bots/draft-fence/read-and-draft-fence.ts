@@ -15,6 +15,7 @@ import {
 } from "@codeden/contracts/bots";
 import { buildLocalIcsCalendarDraft, IcsCalendarValidator } from "../content/artifact-export";
 import { runInP45Savepoint } from "../content/media-slot-ledger";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export const MAX_EMAIL_DRAFT_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_DRAFTS_PER_RUN = 10;
@@ -59,10 +60,18 @@ export const DRAFT_FENCE_SCHEMA_STATEMENTS: readonly string[] = [
     ON draft_fence_drafts(run_id);`,
 ];
 
+const DRAFT_FENCE_TABLES = [
+  "draft_fence_grants",
+  "draft_fence_seen_threads",
+  "draft_fence_drafts",
+] as const;
+
 export function initDraftFenceSchema(db: DatabaseSync): void {
-  for (const stmt of DRAFT_FENCE_SCHEMA_STATEMENTS) {
-    db.exec(stmt);
-  }
+  bootstrapBotSchemaIfMissing(db, DRAFT_FENCE_TABLES, (database) => {
+    for (const stmt of DRAFT_FENCE_SCHEMA_STATEMENTS) {
+      database.exec(stmt);
+    }
+  });
 }
 
 function sha256Hex(value: string | Buffer): string {
