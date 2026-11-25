@@ -469,16 +469,21 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
     const stream = new ReadableStream<Uint8Array>(
       {
         start(controller) {
-          const enqueueRaw = (payload: string): boolean => {
+          const enqueueRaw = (payload: string, kind: "event" | "heartbeat"): boolean => {
             if (closed) return false;
             if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-              backpressureDrops += 1;
-              if (backpressureDrops >= maxBackpressureDrops) {
-                cleanup();
-                safeCloseController(controller);
-                return false;
+              if (kind === "heartbeat") {
+                backpressureDrops += 1;
+                if (backpressureDrops >= maxBackpressureDrops) {
+                  cleanup();
+                  safeCloseController(controller);
+                  return false;
+                }
+                return true;
               }
-              return true;
+              cleanup();
+              safeCloseController(controller);
+              return false;
             }
             backpressureDrops = 0;
             try {
@@ -494,7 +499,8 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
             }
           };
 
-          const enqueueEvent = (event: AgUiEvent): boolean => enqueueRaw(encodeAgUiSseEvent(event));
+          const enqueueEvent = (event: AgUiEvent): boolean =>
+            enqueueRaw(encodeAgUiSseEvent(event), "event");
 
           for (const event of initialEvents) {
             if (!enqueueEvent(event)) return;
@@ -515,7 +521,7 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
           if (heartbeatIntervalMs > 0) {
             heartbeatTimer = setInterval(() => {
               if (closed) return;
-              enqueueRaw(encodeAgUiComment("keepalive"));
+              enqueueRaw(encodeAgUiComment("keepalive"), "heartbeat");
             }, heartbeatIntervalMs);
             heartbeatTimer.unref?.();
           }
@@ -539,9 +545,15 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
               prevState: currentState,
               reviewAlpha,
             });
-            currentState = applyBotEventToAgUiState(currentState, botEvent);
+            let deliveredAll = true;
             for (const agUiEvent of agUiEvents) {
-              if (!enqueueEvent(agUiEvent)) break;
+              if (!enqueueEvent(agUiEvent)) {
+                deliveredAll = false;
+                break;
+              }
+            }
+            if (deliveredAll) {
+              currentState = applyBotEventToAgUiState(currentState, botEvent);
             }
           });
 

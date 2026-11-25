@@ -2902,6 +2902,7 @@ export function createBotPlatformWiring(opts: {
   const discoverBotConnectionMcpEndpoints = async (discoverOpts?: {
     readonly botId?: string;
     readonly log?: (message: string) => void;
+    readonly timeoutMs?: number;
   }): Promise<
     ReadonlyArray<{
       readonly serverId: string;
@@ -2925,33 +2926,49 @@ export function createBotPlatformWiring(opts: {
           readonly vault_ref: string | null;
         }>);
     const seen = new Set<string>();
-    const results: Array<{
-      readonly serverId: string;
-      readonly url: string;
-      readonly ok: boolean;
-      readonly error?: string;
-    }> = [];
+    const endpoints: BotPlatformMcpEndpointInput[] = [];
     for (const row of rows) {
       const endpoint = extractMcpConnectorEndpoint(row);
       if (!endpoint || seen.has(endpoint.serverId)) continue;
       seen.add(endpoint.serverId);
-      try {
-        await discoverAndRegisterMcpEndpoint(endpoint.serverId, endpoint);
-        results.push({ serverId: endpoint.serverId, url: endpoint.url, ok: true });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        discoverOpts?.log?.(
-          `mcp connector discovery failed for '${endpoint.serverId}': ${message}`,
-        );
-        results.push({
-          serverId: endpoint.serverId,
-          url: endpoint.url,
-          ok: false,
-          error: message,
-        });
-      }
+      endpoints.push(endpoint);
     }
-    return results;
+    const timeoutMs = Math.max(100, discoverOpts?.timeoutMs ?? 5_000);
+    const settled = await Promise.allSettled(
+      endpoints.map(async (endpoint) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            discoverAndRegisterMcpEndpoint(endpoint.serverId, endpoint),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`MCP discovery timed out after ${timeoutMs}ms`)),
+                timeoutMs,
+              );
+              timer.unref?.();
+            }),
+          ]);
+          return { serverId: endpoint.serverId, url: endpoint.url, ok: true as const };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }),
+    );
+    return settled.map((outcome, index) => {
+      const endpoint = endpoints[index] as BotPlatformMcpEndpointInput;
+      if (outcome.status === "fulfilled") {
+        return outcome.value;
+      }
+      const message =
+        outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+      discoverOpts?.log?.(`mcp connector discovery failed for '${endpoint.serverId}': ${message}`);
+      return {
+        serverId: endpoint.serverId,
+        url: endpoint.url,
+        ok: false,
+        error: message,
+      };
+    });
   };
   for (const srv of opts.mcpServers ?? []) {
     registerMcpEndpoint(srv.serverId, srv);

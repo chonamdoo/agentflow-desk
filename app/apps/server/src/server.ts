@@ -532,7 +532,6 @@ async function startServerWithLock(
       tasks: { list: {}, cancel: {} },
     },
   });
-  await botPlatform.discoverBotConnectionMcpEndpoints({ log });
   const lock: ServerLock = {
     pid: process.pid,
     port,
@@ -540,6 +539,9 @@ async function startServerWithLock(
     startedAt: new Date(startedAt).toISOString(),
   };
   writeJsonFile(paths.serverLock, lock);
+  void botPlatform
+    .discoverBotConnectionMcpEndpoints({ log })
+    .catch((error: unknown) => log(`mcp connector discovery failed: ${String(error)}`));
   log(`server listening on ${url}`);
   // Index transcript items the search index hasn't seen yet, a batch at a time (§6).
   searchBackfill = new SearchBackfill(database.db, { log });

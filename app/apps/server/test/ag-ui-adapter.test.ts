@@ -722,7 +722,7 @@ describe("Hono SSE /api/ag-ui/bots/:botId/stream", () => {
     expect(broadcaster.getListenerCount()).toBe(0);
   });
 
-  it("enforces bounded backpressure and disconnects stalled clients cleanly without leaking listeners", async () => {
+  it("disconnects stalled clients immediately on real event backpressure without diverging deltas", async () => {
     const opened = openDatabase(":memory:");
     cleanups.push(() => opened.close());
     const broadcaster = createBotRealtimeBroadcaster({
@@ -736,7 +736,7 @@ describe("Hono SSE /api/ag-ui/bots/:botId/stream", () => {
         broadcaster,
         heartbeatIntervalMs: 0,
         highWaterMark: 2,
-        maxBackpressureDrops: 3,
+        maxBackpressureDrops: 5,
       }),
     );
     seedBotAndRun(opened.client, { botId: "bot_bp", runId: "run_bp" });
@@ -745,17 +745,22 @@ describe("Hono SSE /api/ag-ui/bots/:botId/stream", () => {
     expect(res.status).toBe(200);
     expect(broadcaster.getListenerCount()).toBe(1);
 
-    for (let i = 0; i < 12; i += 1) {
-      broadcaster.emitBotUpdated({
-        botId: "bot_bp",
-        action: "updated",
-        state: i % 2 === 0 ? "active" : "paused",
-      });
-    }
+    broadcaster.emitBotUpdated({
+      botId: "bot_bp",
+      action: "updated",
+      state: "paused",
+    });
+    expect(broadcaster.getListenerCount()).toBe(1);
+
+    broadcaster.emitBotUpdated({
+      botId: "bot_bp",
+      action: "updated",
+      state: "active",
+    });
 
     expect(broadcaster.getListenerCount()).toBe(0);
     const bodyText = await res.text();
     const parsed = parseSsePayloads(bodyText);
-    expect(parsed.length).toBeLessThanOrEqual(4);
+    expect(parsed.map((event) => event.type)).toEqual(["STATE_SNAPSHOT", "STATE_DELTA"]);
   });
 });

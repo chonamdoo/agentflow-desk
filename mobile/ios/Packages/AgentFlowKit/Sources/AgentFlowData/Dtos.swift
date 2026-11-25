@@ -331,23 +331,28 @@ enum DtoMapper {
     static func mapDeliverables(_ dto: BotDetailResponseDTO) -> [DeliverableReceipt] {
         let verifiedEntries = dto.reviewReceipt?.verifiedScope ?? []
         let unverifiedEntries = dto.reviewReceipt?.unverifiedScope ?? []
-        let verifiedChecks = verifiedEntries.map { entry in
-            if let result = entry.result {
-                return "\(entry.check): \(result)"
-            }
-            return entry.check
-        }
-        let unverifiedChecks = unverifiedEntries.map { entry in
-            if let reason = entry.reason {
-                return "\(entry.check): \(reason)"
-            }
-            return entry.check
-        }
 
         return (dto.deliverables ?? []).map { item in
+            let deliverableCheck = "deliverable:\(item.deliverableId)"
             let matchingGitSha = verifiedEntries.first {
-                $0.check == "deliverable:\(item.deliverableId)"
-            }?.gitSha ?? verifiedEntries.first?.gitSha
+                $0.check == deliverableCheck
+            }?.gitSha
+            let verifiedChecks = verifiedEntries
+                .filter { !$0.check.hasPrefix("deliverable:") || $0.check == deliverableCheck }
+                .map { entry in
+                    if let result = entry.result {
+                        return "\(entry.check): \(result)"
+                    }
+                    return entry.check
+                }
+            let unverifiedChecks = unverifiedEntries
+                .filter { !$0.check.hasPrefix("deliverable:") || $0.check == deliverableCheck }
+                .map { entry in
+                    if let reason = entry.reason {
+                        return "\(entry.check): \(reason)"
+                    }
+                    return entry.check
+                }
 
             return DeliverableReceipt(
                 id: item.deliverableId,

@@ -100,7 +100,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             let path = url.path
             let json: String
             if path == "/api/bots/bot-1" {
-                json = #"{"deliverables":[{"deliverableId":"del-1","runId":"run-9","type":"pr_patch","artifactSha256":"aaaa1111","sealedSha256":"bbbb2222","sealedAt":1764115200000}],"reviewReceipt":{"verifiedScope":[{"check":"deliverable:del-1","gitSha":"abcdef123456","environment":"pr_patch","result":"sealed"}],"unverifiedScope":[{"check":"e2e","reason":"offline"}]}}"#
+                json = #"{"deliverables":[{"deliverableId":"del-1","runId":"run-9","type":"pr_patch","artifactSha256":"aaaa1111","sealedSha256":"bbbb2222","sealedAt":1764115200000},{"deliverableId":"del-2","runId":"run-10","type":"report","artifactSha256":"cccc3333","sealedSha256":"dddd4444","sealedAt":1764115260000}],"reviewReceipt":{"verifiedScope":[{"check":"deliverable:del-1","gitSha":"abcdef123456","environment":"pr_patch","result":"sealed"}],"unverifiedScope":[{"check":"deliverable:del-2","reason":"no_git_sha"},{"check":"e2e","reason":"offline"}]}}"#
             } else if path == "/api/sessions/run-9/diff" {
                 json = #"{"scope":{"kind":"session"},"files":[{"path":"Sources/App.swift","change":"modify","additions":1,"deletions":1,"patch":"@@ -10,2 +10,2 @@\n let x = 1\n-let y = 2\n+let y = 3"}],"turns":[]}"#
             } else if path == "/api/projects/proj-1/github/issues" {
@@ -115,11 +115,15 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
 
         let deliverables = try await repo.fetchDeliverables(botId: "bot-1")
-        XCTAssertEqual(deliverables.count, 1)
+        XCTAssertEqual(deliverables.count, 2)
         XCTAssertEqual(deliverables[0].id, "del-1")
         XCTAssertEqual(deliverables[0].gitSha, "abcdef123456")
         XCTAssertEqual(deliverables[0].verifiedChecks, ["deliverable:del-1: sealed"])
         XCTAssertEqual(deliverables[0].unverifiedChecks, ["e2e: offline"])
+        XCTAssertEqual(deliverables[1].id, "del-2")
+        XCTAssertNil(deliverables[1].gitSha)
+        XCTAssertEqual(deliverables[1].verifiedChecks, [])
+        XCTAssertEqual(deliverables[1].unverifiedChecks, ["deliverable:del-2: no_git_sha", "e2e: offline"])
 
         let diffFiles = try await repo.fetchRunDiff(runId: "run-9")
         XCTAssertEqual(diffFiles.count, 1)
