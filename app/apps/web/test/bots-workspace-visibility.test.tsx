@@ -156,7 +156,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
 
     const threadView = await screen.findByTestId("bot-thread-view");
     expect(threadView.textContent).toContain("Coding Helper");
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("L0 안전 설치");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
 
     fireEvent.click(screen.getByTestId("bot-guidance-permissions-btn"));
     expect(screen.getByTestId("inspector-panel-permissions")).toBeTruthy();
@@ -287,7 +287,7 @@ describe("BotsPage workspace visibility & launch UX", () => {
       expect(threadView.textContent).toContain("Coding Coordinator Bot");
     });
 
-    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("L0 안전 설치");
+    expect(screen.getByTestId("bot-setup-guidance").textContent).toContain("안전 모드 추가");
     fireEvent.click(screen.getByTestId("bot-guidance-routines-btn"));
     expect(screen.getByTestId("inspector-panel-routines")).toBeTruthy();
 

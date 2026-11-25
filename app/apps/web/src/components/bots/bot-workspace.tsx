@@ -1,4 +1,6 @@
+import type { StopReason, VerifiedScopeReceipt, WorkBoardSnapshot } from "@codeden/contracts";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { applyWorkBoardSnapshot, createEmptyWorkBoardProjection } from "./bot-board-projection.hot";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
@@ -16,7 +18,13 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import type { BotRunSummaryRow } from "./bots-api";
+import { DiagnosticsDrawer } from "./diagnostics-drawer";
+import { ReviewAlphaCard } from "./review-alpha-card";
+import { RoutineEditor } from "./routine-editor";
+import { StopReasonBanner } from "./stop-reason-banner";
+import { WorkBoardPanel } from "./work-board-panel";
 
 export type BotInspectorTab =
   | "overview"
@@ -68,6 +76,10 @@ export interface BotRosterItem {
     triggerKind: string;
     precheckStatus: "ok" | "quiet" | "failed" | "paused";
     lastTickResult: string;
+    promptMd?: string;
+    scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
+    timeOfDay?: string;
+    cron?: string | null;
   }>;
   deliverables: Array<{
     artifactId: string;
@@ -122,6 +134,9 @@ export interface BotWorkspaceProps {
   readonly onRunBot?: (botId: string, prompt: string, projectId?: string) => unknown;
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
+  readonly boardSnapshot?: WorkBoardSnapshot | null;
+  readonly activeStopReason?: StopReason | null;
+  readonly reviewReceipt?: VerifiedScopeReceipt | null;
 }
 
 const CORE_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -159,14 +174,14 @@ const AUTONOMY_MODE_MAP: Record<0 | 1 | 2 | 3, AutonomyModeMeta> = {
     level: 0,
     title: "항상 물어보기",
     short: "확인 필요",
-    badge: "L0 Ask",
+    badge: "항상 확인",
     description: "실행하기 전에 매번 승인을 요청합니다.",
   },
   1: {
     level: 1,
     title: "초안만 작성 (추천)",
     short: "초안",
-    badge: "L1 Draft",
+    badge: "초안만 작성",
     description:
       "질문 답변·조사·초안 작성은 바로 실행하고, 외부 발송·코드 수정은 승인 후 진행합니다.",
   },
@@ -174,14 +189,14 @@ const AUTONOMY_MODE_MAP: Record<0 | 1 | 2 | 3, AutonomyModeMeta> = {
     level: 2,
     title: "허용 범위 자동",
     short: "자동",
-    badge: "L2 Bounded",
+    badge: "범위 자동",
     description: "미리 허용한 작업은 자동으로 실행하고, 위험한 작업만 물어봅니다.",
   },
   3: {
     level: 3,
-    title: "전부 자동 실행",
-    short: "전부 자동",
-    badge: "L3 Delegated",
+    title: "팀 위임 실행",
+    short: "팀 위임",
+    badge: "팀 위임",
     description: "외부 발송·게시와 코딩 위임까지 묻지 않고 실행합니다. 결제·삭제만 확인합니다.",
   },
 };
@@ -192,13 +207,6 @@ const AUTONOMY_MODES: ReadonlyArray<AutonomyModeMeta> = [
   AUTONOMY_MODE_MAP[2],
   AUTONOMY_MODE_MAP[3],
 ];
-
-function formatRoutineTriggerLabel(triggerKind: string): string {
-  if (triggerKind === "cron") return "정기 실행";
-  if (triggerKind === "watch") return "변화 감지";
-  if (triggerKind === "webhook") return "웹훅";
-  return triggerKind;
-}
 
 const COMPUTER_STATE_META: Record<
   BotRosterItem["computerState"],
@@ -290,6 +298,9 @@ export function BotWorkspace({
   onRunBot,
   onToggleRoutine,
   onOpenCreateBot,
+  boardSnapshot,
+  activeStopReason = null,
+  reviewReceipt = null,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
@@ -308,6 +319,47 @@ export function BotWorkspace({
   const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
   const [runPrompt, setRunPrompt] = useState("");
   const [runProjectId, setRunProjectId] = useState("");
+  const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
+
+  useEffect(() => {
+    if (boardSnapshot !== undefined) return;
+    let active = true;
+    fetchWorkBoardSnapshot()
+      .then((snap) => {
+        if (active && snap && typeof snap.epoch === "number") {
+          setLoadedBoardSnapshot(snap);
+        }
+      })
+      .catch(() => {
+        if (active) return;
+      });
+    return () => {
+      active = false;
+    };
+  }, [boardSnapshot]);
+
+  const effectiveBoardSnapshot = boardSnapshot ?? loadedBoardSnapshot;
+  const boardProjection = useMemo(() => {
+    const empty = createEmptyWorkBoardProjection();
+    return effectiveBoardSnapshot ? applyWorkBoardSnapshot(empty, effectiveBoardSnapshot) : empty;
+  }, [effectiveBoardSnapshot]);
+
+  const handleBoardLoadMore = (cursor: string) => {
+    fetchWorkBoardSnapshot({ cursor })
+      .then((nextSnap) => {
+        setLoadedBoardSnapshot((prev) => {
+          const base = prev ?? effectiveBoardSnapshot;
+          if (!base) return nextSnap;
+          return {
+            ...nextSnap,
+            rows: [...base.rows, ...nextSnap.rows],
+          };
+        });
+      })
+      .catch((err) => {
+        void err;
+      });
+  };
 
   useEffect(() => {
     if (focusBotTrigger && focusBotTrigger > 0) {
@@ -481,6 +533,12 @@ export function BotWorkspace({
             const isSelected = selectedView === "bot" && activeBot?.botId === bot.botId;
             const botCharState = deriveBotCharacterState(bot.status, bot.computerState);
             const autonomyMeta = AUTONOMY_MODE_MAP[bot.autonomyLevel];
+            const boardBot = boardProjection.bots.find((b) => b.botId === bot.botId);
+            const isWorkingRing =
+              Boolean(boardBot?.activeRing) ||
+              bot.status === "thinking" ||
+              bot.status === "browsing" ||
+              bot.status === "delegating";
             return (
               <div key={bot.botId} className="flex flex-col">
                 <div
@@ -488,7 +546,7 @@ export function BotWorkspace({
                     isSelected
                       ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
                       : "text-muted-foreground hover:bg-[var(--s2,var(--secondary))]/60 hover:text-foreground"
-                  }`}
+                  } ${isWorkingRing ? "ring-1 ring-[var(--accent)]/60" : ""}`}
                 >
                   <button
                     type="button"
@@ -507,6 +565,15 @@ export function BotWorkspace({
                       {bot.isPrimary ? "★ " : ""}
                       {bot.name}
                     </span>
+                    {boardBot && boardBot.workingCount > 0 ? (
+                      <span
+                        data-testid={`sidebar-bot-working-${bot.botId}`}
+                        style={tonePillStyle("running")}
+                        className="shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                      >
+                        {boardBot.workingCount}
+                      </span>
+                    ) : null}
                     <span
                       style={tonePillStyle(AUTONOMY_TONES[bot.autonomyLevel])}
                       className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
@@ -677,12 +744,17 @@ export function BotWorkspace({
                 <BotCardView key={card.cardId} card={card} onDispatchTicket={onDispatchTicket} />
               ))
             )}
+            <WorkBoardPanel
+              projection={boardProjection}
+              onLoadMore={handleBoardLoadMore}
+              onSelectBot={selectBot}
+            />
           </section>
         ) : null}
 
         {selectedView === "bot" && activeBot ? (
           <section data-testid="bot-thread-view" className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
               <div className="flex min-w-0 items-center gap-3">
                 <BotCharacter
                   seed={`${activeBot.botId}:${activeBot.name}`}
@@ -697,14 +769,43 @@ export function BotWorkspace({
                   <p className="truncate text-xs text-muted-foreground">{activeBot.role}</p>
                 </div>
               </div>
-              <ToneBadge
-                tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
-                glyph={activeBot.status === "paused" ? "paused" : "working"}
-              >
-                {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} · L{activeBot.autonomyLevel} ·{" "}
-                {activeBot.status}
-              </ToneBadge>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span data-testid="m4-guarantee-grade">
+                  <ToneBadge tone="idle" glyph="shield">
+                    M4 · Grade D · macOS 격리 없음
+                  </ToneBadge>
+                </span>
+                <ToneBadge
+                  tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
+                  glyph={activeBot.status === "paused" ? "paused" : "working"}
+                >
+                  {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} · {activeBot.status}
+                </ToneBadge>
+              </div>
             </div>
+
+            {(activeStopReason ??
+            (estopActive
+              ? { kind: "estop", estopEpoch: 1 }
+              : activeBot.status === "paused"
+                ? { kind: "human_hold", mode: "paused" }
+                : activeBot.computerState === "human_control"
+                  ? { kind: "human_hold", mode: "held" }
+                  : null)) ? (
+              <StopReasonBanner
+                reason={
+                  activeStopReason ??
+                  (estopActive
+                    ? { kind: "estop", estopEpoch: 1 }
+                    : activeBot.status === "paused"
+                      ? { kind: "human_hold", mode: "paused" }
+                      : { kind: "human_hold", mode: "held" })
+                }
+                asOf={boardProjection.asOf || undefined}
+              />
+            ) : null}
+
+            {reviewReceipt ? <ReviewAlphaCard receipt={reviewReceipt} /> : null}
 
             {activeBot.autonomyLevel === 0 ||
             activeBot.status === "paused" ||
@@ -727,7 +828,7 @@ export function BotWorkspace({
                   </span>
                   {activeBot.autonomyLevel === 0 ? (
                     <span className="font-mono text-[10.5px] text-muted-foreground">
-                      (L0 안전 설치)
+                      (안전 모드 추가)
                     </span>
                   ) : null}
                 </div>
@@ -950,8 +1051,8 @@ export function BotWorkspace({
                 </ToneBadge>
                 <ToneBadge tone="taint" glyph="alert">
                   {activeRoom.activeChainStatus === "halted_loop"
-                    ? "taint 1 · ceiling ≤ L1"
-                    : "taint 0 · ceiling L3"}
+                    ? "외부 입력 감지 · 확인 필수"
+                    : "직접 실행 가능"}
                 </ToneBadge>
               </div>
             </header>
@@ -963,11 +1064,11 @@ export function BotWorkspace({
                   style={{ color: TONE_VARS.taint }}
                 >
                   <StatusGlyph kind="alert" className="size-4" />
-                  <span>taint=1 전파 · authority_ceiling ≤ L1</span>
+                  <span>taint=1 전파 · 승인 상한 제한됨</span>
                 </p>
                 <p className="mt-1 text-foreground/80">
                   외부 입력 또는 루프 한계 감지로 체인이 중단되었습니다. 모든 외부 발송과 코딩
-                  위임은 L3 봇이라도 강제로 묻습니다.
+                  위임은 실행 전 반드시 사람에게 묻습니다.
                 </p>
               </div>
             ) : null}
@@ -1120,31 +1221,7 @@ export function BotWorkspace({
                   </dl>
                 </div>
 
-                <details className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
-                  <summary className="cursor-pointer text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                    상세 진단 정보
-                  </summary>
-                  <dl className="mt-2.5 grid grid-cols-[minmax(0,112px)_minmax(0,1fr)] gap-y-1 text-[11px]">
-                    <dt className="text-muted-foreground">SOUL SHA-256</dt>
-                    <dd className="font-mono text-foreground">
-                      {activeBot.soulSha256.slice(0, 12)}
-                    </dd>
-                    <dt className="text-muted-foreground">현재 Run</dt>
-                    <dd className="font-mono text-foreground">
-                      {activeBot.currentRunId ?? "없음"}
-                    </dd>
-                    <dt className="text-muted-foreground">computer</dt>
-                    <dd className="font-mono text-foreground">{activeBot.computerState}</dd>
-                    <dt className="text-muted-foreground">bot_id</dt>
-                    <dd className="font-mono break-all text-foreground">{activeBot.botId}</dd>
-                    <dt className="text-muted-foreground">ephemeral</dt>
-                    <dd className="font-mono text-foreground">
-                      {activeBot.ephemeralSessions.length}
-                    </dd>
-                    <dt className="text-muted-foreground">guards</dt>
-                    <dd className="font-mono text-foreground">{activeBot.guards.length}</dd>
-                  </dl>
-                </details>
+                <DiagnosticsDrawer bot={activeBot} />
 
                 {onToggleBotState || onDeleteBot ? (
                   <div className="flex flex-wrap gap-2 pt-0.5">
@@ -1476,51 +1553,14 @@ export function BotWorkspace({
             ) : null}
 
             {inspectorTab === "routines" ? (
-              <ul className={`${AF_SURFACE_LIST} divide-y divide-[var(--line,var(--border))]`}>
-                {activeBot.routines.length === 0 ? (
-                  <li className="p-3 text-center text-muted-foreground">등록된 루틴이 없습니다.</li>
-                ) : (
-                  activeBot.routines.map((rt) => {
-                    const isPaused = rt.precheckStatus === "paused";
-                    const tone: ToneKey =
-                      rt.precheckStatus === "ok"
-                        ? "done"
-                        : rt.precheckStatus === "failed"
-                          ? "failed"
-                          : isPaused
-                            ? "refusal"
-                            : "idle";
-                    return (
-                      <li key={rt.routineId} className="flex flex-col gap-2 p-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <span className="block truncate font-semibold text-foreground">
-                              {rt.name}
-                            </span>
-                            <span className="text-[10.5px] text-muted-foreground">
-                              {formatRoutineTriggerLabel(rt.triggerKind)} · {rt.lastTickResult}
-                            </span>
-                          </div>
-                          <ToneBadge tone={tone}>{rt.precheckStatus}</ToneBadge>
-                        </div>
-                        <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            data-testid={`routine-toggle-${rt.routineId}`}
-                            disabled={estopActive && isPaused}
-                            onClick={() =>
-                              onToggleRoutine?.(activeBot.botId, rt.routineId, !isPaused)
-                            }
-                            className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[11px]`}
-                          >
-                            {isPaused ? "활성화" : "일시정지"}
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })
-                )}
-              </ul>
+              <RoutineEditor
+                botId={activeBot.botId}
+                routines={activeBot.routines}
+                estopActive={estopActive}
+                onToggleRoutine={(routineId, paused) =>
+                  onToggleRoutine?.(activeBot.botId, routineId, paused)
+                }
+              />
             ) : null}
 
             {inspectorTab === "library_vault" ? (

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { RoutineSafeDryRunResultSchema } from "@codeden/contracts";
 import {
   ActionTicketSchema,
   AutonomyLevelSchema,
@@ -17,6 +18,7 @@ import {
   Sha256HexSchema,
   VaultRefSchema,
 } from "@codeden/contracts/bots";
+import { scopeTierForProvider } from "@codeden/providers";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { SqliteEstopStore } from "../bots/box/harness-gate";
@@ -28,13 +30,18 @@ import {
 } from "../bots/core/bot-approvals-store";
 import { loadBotCapabilities, loadBotConnections, loadBotGuards } from "../bots/core/bot-snapshot";
 import { BotStore } from "../bots/core/bot-store";
-import { BotStoreError } from "../bots/core/bot-validation";
+import {
+  BotStoreError,
+  isEstopFlagActive as isBotEstopFlagActive,
+} from "../bots/core/bot-validation";
+import { validateSelectableExecHost } from "../bots/hosts/exec-hosts";
 import {
   type ActionRiskClass,
   ActionTicketActionSchema,
 } from "../bots/omnichannel/omnichannel-tickets";
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
 import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
   createRunnerBotModelExecutor,
   executeBotRunLive,
@@ -42,6 +49,12 @@ import {
   loadBotRoutinesSummary,
   toggleBotRoutine,
 } from "../bots/runtime/bot-dispatch";
+import {
+  appendPromptChunks,
+  buildPromptPreview,
+  createBotRunRuntime,
+  mapRoleToRunDomain,
+} from "../bots/runtime/bot-run-shared";
 import {
   BotRunRuntime,
   computeNeedsYouResumePayloadSha256,
@@ -66,6 +79,7 @@ import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-st
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { RunnerPort } from "../services/runner-port";
 import type { SettingsStore } from "../settings-store";
+import { createBotsTemplatesRoutes } from "./bots-templates";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -86,6 +100,13 @@ export interface BotsRoutesDeps {
 const RESERVED_BOT_SUBPATHS = new Set<string>([
   "status",
   "packs",
+  "templates",
+  "role-packs",
+  "create-options",
+  "draft",
+  "import",
+  "hosts",
+  "board",
   "approvals",
   "estop",
   "tickets",
@@ -141,6 +162,10 @@ const CreateBotBodySchema = z
     bindingId: z.string().trim().min(1).max(128).nullable().optional(),
     parentBotId: z.string().trim().min(1).max(128).nullable().optional(),
     expiresAt: z.number().int().positive().nullable().optional(),
+    avatarSeed: z.string().trim().min(1).max(64).optional(),
+    execHostId: z.string().trim().min(1).max(128).default("local"),
+    agentHarness: z.string().trim().min(1).max(128).optional(),
+    originTemplateId: z.string().trim().min(1).max(128).nullable().optional(),
     capabilities: z.array(CapabilityInputSchema).optional(),
     guards: z.array(GuardInputSchema).optional(),
   })
@@ -209,6 +234,52 @@ function hasTable(db: DatabaseSync, tableName: string): boolean {
       .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(tableName),
   );
+}
+
+function hasTableColumn(db: DatabaseSync, tableName: string, columnName: string): boolean {
+  if (!hasTable(db, tableName)) return false;
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    readonly name: string;
+  }>;
+  return cols.some((c) => c.name === columnName);
+}
+
+function resolveBotRoutineId(db: DatabaseSync, botId: string, routineId: string): string | null {
+  const candidates = routineId.startsWith(`${botId}:`)
+    ? [routineId, routineId.slice(botId.length + 1)]
+    : [routineId, `${botId}:${routineId}`];
+  if (hasTable(db, "bot_watch_cursors")) {
+    for (const candidate of candidates) {
+      const hit = db
+        .prepare(
+          "SELECT routine_id FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ? LIMIT 1",
+        )
+        .get(botId, candidate) as { readonly routine_id: string } | undefined;
+      if (hit) return hit.routine_id;
+    }
+  }
+  if (hasTable(db, "trigger_routine_state")) {
+    for (const candidate of candidates) {
+      const hit = db
+        .prepare("SELECT routine_id FROM trigger_routine_state WHERE routine_id = ? LIMIT 1")
+        .get(candidate) as { readonly routine_id: string } | undefined;
+      if (hit) return hit.routine_id;
+    }
+  }
+  return null;
+}
+
+function parseWatermarkRoutineMeta(rawJson: string | null | undefined): Record<string, unknown> {
+  if (!rawJson) return {};
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    const meta = parsed.routineMeta;
+    return typeof meta === "object" && meta !== null && !Array.isArray(meta)
+      ? (meta as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function mapActionClassToRiskClass(
@@ -352,9 +423,27 @@ const RunBotBodySchema = z.object({
   projectId: z.string().trim().min(1).max(128).optional(),
 });
 
-const PatchRoutineBodySchema = z.object({
-  paused: z.boolean(),
-});
+const PatchRoutineBodySchema = z
+  .object({
+    paused: z.boolean().optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    promptMd: z.string().trim().min(1).max(16384).optional(),
+    cron: z.string().trim().min(1).max(120).optional(),
+    scheduleMode: z.enum(["daily", "weekly", "interval", "off", "first_chat"]).optional(),
+    timeOfDay: z.string().trim().max(16).optional(),
+    daysOfWeek: z.array(z.string().trim().min(1).max(16)).max(7).optional(),
+  })
+  .refine(
+    (data) =>
+      data.paused !== undefined ||
+      data.title !== undefined ||
+      data.promptMd !== undefined ||
+      data.cron !== undefined ||
+      data.scheduleMode !== undefined ||
+      data.timeOfDay !== undefined ||
+      data.daysOfWeek !== undefined,
+    { message: "At least one routine field is required" },
+  );
 
 export function createBotsRoutes(deps: BotsRoutesDeps) {
   const requireReadActor = (c: Context): BotRouteActor | Response => {
@@ -472,28 +561,49 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             bindingId: explicitBindingId,
           });
           const nowMs = Date.now();
+          const routineStateHasBotId = hasTableColumn(db, "trigger_routine_state", "bot_id");
           for (const routine of packRec.pack.routines) {
+            const scopedRoutineId = `${created.bot.botId}:${routine.routineId}`;
+            const routineMetaJson = JSON.stringify({
+              routineMeta: {
+                catalogRoutineId: routine.routineId,
+                title: routine.title,
+                promptMd: routine.promptMd,
+                triggerKind: routine.triggerKind,
+                cron: routine.cron ?? null,
+                timezone: routine.timezone ?? null,
+              },
+            });
             if (hasTable(db, "bot_watch_cursors")) {
               db.prepare(
                 `INSERT OR IGNORE INTO bot_watch_cursors (
                    watch_id, bot_id, routine_id, baseline_recorded, change_seq,
                    last_digest_sha256, watermark_json, consecutive_errors,
                    needs_you_card_id, watch_disabled, updated_at
-                 ) VALUES (?, ?, ?, 0, 0, NULL, '{}', 0, NULL, ?, ?)`,
+                 ) VALUES (?, ?, ?, 0, 0, NULL, ?, 0, NULL, ?, ?)`,
               ).run(
                 `rt_${created.bot.botId}_${routine.routineId}`,
                 created.bot.botId,
-                routine.routineId,
+                scopedRoutineId,
+                routineMetaJson,
                 routine.paused ? 1 : 0,
                 nowMs,
               );
             }
             if (hasTable(db, "trigger_routine_state")) {
-              db.prepare(
-                `INSERT OR IGNORE INTO trigger_routine_state (
-                   routine_id, last_precheck_sha256, consecutive_precheck_failures, state
-                 ) VALUES (?, NULL, 0, ?)`,
-              ).run(routine.routineId, routine.paused ? "paused" : "enabled");
+              if (routineStateHasBotId) {
+                db.prepare(
+                  `INSERT OR IGNORE INTO trigger_routine_state (
+                     routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state
+                   ) VALUES (?, ?, NULL, 0, ?)`,
+                ).run(scopedRoutineId, created.bot.botId, routine.paused ? "paused" : "enabled");
+              } else {
+                db.prepare(
+                  `INSERT OR IGNORE INTO trigger_routine_state (
+                     routine_id, last_precheck_sha256, consecutive_precheck_failures, state
+                   ) VALUES (?, NULL, 0, ?)`,
+                ).run(scopedRoutineId, routine.paused ? "paused" : "enabled");
+              }
             }
           }
           return { botId: created.bot.botId, replayed: false };
@@ -552,14 +662,27 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         afBridgeReady: Boolean(deps.botPlatform?.afBridge),
       });
     })
+    .route(
+      "/",
+      createBotsTemplatesRoutes({
+        db: deps.db,
+        runner: deps.runner,
+        resolveActor: deps.resolveActor,
+        buildImporter,
+      }),
+    )
     .get("/", (c) => {
       const actor = requireReadActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.db) return c.json({ bots: [] });
       const includeArchived = c.req.query("includeArchived") === "true";
+      const hasExecHost = hasTableColumn(deps.db, "bots", "exec_host_id");
+      const extraCols = hasExecHost
+        ? ", exec_host_id AS execHostId, origin_template_id AS originTemplateId, avatar_seed AS avatarSeed"
+        : "";
       const sql = includeArchived
-        ? "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots ORDER BY created_at ASC LIMIT 200"
-        : "SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt FROM bots WHERE state != 'archived' ORDER BY created_at ASC LIMIT 200";
+        ? `SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt${extraCols} FROM bots ORDER BY created_at ASC LIMIT 200`
+        : `SELECT bot_id AS botId, slug, display_name AS displayName, kind, role, soul_sha256 AS soulSha256, autonomy_level AS autonomyLevel, exec_tier AS execTier, binding_id AS bindingId, policy_epoch AS policyEpoch, state, parent_bot_id AS parentBotId, expires_at AS expiresAt, created_at AS createdAt, updated_at AS updatedAt${extraCols} FROM bots WHERE state != 'archived' ORDER BY created_at ASC LIMIT 200`;
       const bots = deps.db.prepare(sql).all();
       return c.json({ bots });
     })
@@ -599,6 +722,32 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
+      if (
+        parsed.data.agentHarness &&
+        scopeTierForProvider(parsed.data.agentHarness) === "external"
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "external_only_policy",
+              message: "외부 에이전트는 봇 실행기로 선택할 수 없습니다",
+            },
+          },
+          403,
+        );
+      }
+      const hostCheck = validateSelectableExecHost(deps.db, parsed.data.execHostId);
+      if (!hostCheck.ok) {
+        return c.json(
+          {
+            error: {
+              code: hostCheck.code,
+              message: "선택한 실행 컴퓨터를 사용할 수 없습니다.",
+            },
+          },
+          400,
+        );
+      }
       const soulSha256 =
         parsed.data.soulSha256 ??
         createHash("sha256")
@@ -624,6 +773,19 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           capabilities: parsed.data.capabilities,
           guards: parsed.data.guards,
         });
+        const avatarSeed = parsed.data.avatarSeed ?? result.bot.slug;
+        if (hasTableColumn(deps.db, "bots", "exec_host_id")) {
+          deps.db
+            .prepare(
+              "UPDATE bots SET exec_host_id = ?, origin_template_id = ?, avatar_seed = ? WHERE bot_id = ?",
+            )
+            .run(
+              parsed.data.execHostId,
+              parsed.data.originTemplateId ?? null,
+              avatarSeed,
+              result.bot.botId,
+            );
+        }
         deps.broadcaster?.emitBotUpdated({
           botId: result.bot.botId,
           slug: result.bot.slug,
@@ -632,7 +794,18 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           policyEpoch: result.bot.policyEpoch,
           action: "created",
         });
-        return c.json({ bot: result.bot, warnings: result.warnings }, 201);
+        return c.json(
+          {
+            bot: {
+              ...result.bot,
+              execHostId: parsed.data.execHostId,
+              originTemplateId: parsed.data.originTemplateId ?? null,
+              avatarSeed,
+            },
+            warnings: result.warnings,
+          },
+          201,
+        );
       } catch (err) {
         if (err instanceof BotStoreError) {
           return c.json(
@@ -1406,21 +1579,241 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const result = toggleBotRoutine({
-        db: deps.db,
-        botId: c.req.param("botId"),
-        routineId: c.req.param("routineId"),
-        paused: parsed.data.paused,
-        broadcaster: deps.broadcaster,
-      });
-      if (!result.ok) {
-        return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      const db = deps.db;
+      const botId = c.req.param("botId");
+      const rawRoutineId = c.req.param("routineId");
+      const resolvedRoutineId = resolveBotRoutineId(db, botId, rawRoutineId) ?? rawRoutineId;
+
+      const hasMetaUpdate =
+        parsed.data.title !== undefined ||
+        parsed.data.promptMd !== undefined ||
+        parsed.data.cron !== undefined ||
+        parsed.data.scheduleMode !== undefined ||
+        parsed.data.timeOfDay !== undefined ||
+        parsed.data.daysOfWeek !== undefined;
+
+      if (hasMetaUpdate && hasTable(db, "bot_watch_cursors")) {
+        const cursorRow = db
+          .prepare(
+            "SELECT watermark_json, watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+          )
+          .get(botId, resolvedRoutineId) as
+          | { readonly watermark_json?: string; readonly watch_disabled?: number }
+          | undefined;
+        if (!cursorRow) {
+          return c.json(
+            {
+              error: {
+                code: "routine_not_found",
+                message: `Routine '${rawRoutineId}' not found for bot '${botId}'`,
+              },
+            },
+            404,
+          );
+        }
+        let existingWatermark: Record<string, unknown> = {};
+        try {
+          existingWatermark = JSON.parse(cursorRow.watermark_json || "{}") as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          existingWatermark = {};
+        }
+        const prevMeta = parseWatermarkRoutineMeta(cursorRow.watermark_json);
+        const nextMeta: Record<string, unknown> = {
+          ...prevMeta,
+          ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
+          ...(parsed.data.promptMd !== undefined ? { promptMd: parsed.data.promptMd } : {}),
+          ...(parsed.data.cron !== undefined ? { cron: parsed.data.cron } : {}),
+          ...(parsed.data.scheduleMode !== undefined
+            ? { scheduleMode: parsed.data.scheduleMode }
+            : {}),
+          ...(parsed.data.timeOfDay !== undefined ? { timeOfDay: parsed.data.timeOfDay } : {}),
+          ...(parsed.data.daysOfWeek !== undefined ? { daysOfWeek: parsed.data.daysOfWeek } : {}),
+        };
+        const nextWatermarkJson = JSON.stringify({
+          ...existingWatermark,
+          routineMeta: nextMeta,
+        });
+        db.prepare(
+          "UPDATE bot_watch_cursors SET watermark_json = ?, updated_at = ? WHERE bot_id = ? AND routine_id = ?",
+        ).run(nextWatermarkJson, Date.now(), botId, resolvedRoutineId);
       }
+
+      if (parsed.data.paused !== undefined) {
+        const result = toggleBotRoutine({
+          db,
+          botId,
+          routineId: resolvedRoutineId,
+          paused: parsed.data.paused,
+          broadcaster: deps.broadcaster,
+        });
+        if (!result.ok) {
+          return c.json({ error: { code: result.code, message: result.message } }, result.status);
+        }
+        return c.json({
+          routineId: result.routineId,
+          state: result.state,
+          paused: result.paused,
+        });
+      }
+
+      const row = hasTable(db, "bot_watch_cursors")
+        ? (db
+            .prepare(
+              "SELECT watch_disabled FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as { readonly watch_disabled: number } | undefined)
+        : undefined;
+      const paused = row ? Number(row.watch_disabled) === 1 : true;
       return c.json({
-        routineId: result.routineId,
-        state: result.state,
-        paused: result.paused,
+        routineId: resolvedRoutineId,
+        state: paused ? "paused" : "active",
+        paused,
       });
+    })
+    .post("/:botId/routines/:routineId/run", async (c) => {
+      const actor = requireDesktopOwner(c);
+      if (actor instanceof Response) return actor;
+      if (!deps.db) {
+        return c.json({ error: { code: "db_unavailable", message: "Bot DB unavailable" } }, 503);
+      }
+      const db = deps.db;
+      const nowMs = Date.now();
+      if (isBotEstopFlagActive(db) || isEstopActive(db)) {
+        return c.json(
+          { error: { code: "E_ESTOP", message: "Safe dry-run blocked while E-Stop is active" } },
+          409,
+        );
+      }
+      const botId = c.req.param("botId");
+      const rawRoutineId = c.req.param("routineId");
+      const botStore = new BotStore(db, { skipSchemaInit: true, now: () => nowMs });
+      const bot = botStore.getBot(botId);
+      if (!bot) {
+        return c.json({ error: { code: "bot_not_found", message: "Bot not found" } }, 404);
+      }
+      if (bot.state === "archived") {
+        return c.json(
+          { error: { code: "bot_archived", message: "Archived bot routines cannot run" } },
+          409,
+        );
+      }
+      if (bot.state === "estopped") {
+        return c.json({ error: { code: "E_ESTOP", message: "Bot is estopped" } }, 409);
+      }
+      const resolvedRoutineId = resolveBotRoutineId(db, botId, rawRoutineId);
+      if (!resolvedRoutineId) {
+        return c.json(
+          {
+            error: {
+              code: "routine_not_found",
+              message: `Routine '${rawRoutineId}' not found for bot '${botId}'`,
+            },
+          },
+          404,
+        );
+      }
+
+      const cursorRow = hasTable(db, "bot_watch_cursors")
+        ? (db
+            .prepare(
+              "SELECT watch_disabled, watermark_json FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as
+            | { readonly watch_disabled: number; readonly watermark_json: string }
+            | undefined)
+        : undefined;
+      const triggerRow = hasTable(db, "trigger_routine_state")
+        ? (db
+            .prepare("SELECT state FROM trigger_routine_state WHERE routine_id = ?")
+            .get(resolvedRoutineId) as { readonly state: string } | undefined)
+        : undefined;
+      const wasPaused = cursorRow
+        ? Number(cursorRow.watch_disabled) === 1
+        : triggerRow?.state === "paused";
+      const meta = parseWatermarkRoutineMeta(cursorRow?.watermark_json);
+      const routineTitle =
+        typeof meta.title === "string" && meta.title.trim() ? meta.title.trim() : resolvedRoutineId;
+      const promptText =
+        typeof meta.promptMd === "string" && meta.promptMd.trim()
+          ? meta.promptMd.trim()
+          : `[안전 테스트 실행] ${routineTitle}`;
+
+      const runId = `run_dry_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const chainId = `dry:${resolvedRoutineId}:${nowMs}`;
+      const preview = buildPromptPreview(promptText, 120);
+      const summary = `안전 테스트 실행 완료 (${routineTitle}): "${preview}". 외부 쓰기·발송 0건 — 실행 전 확인 필요 항목이 대기함에 추가되었습니다.`;
+
+      if (hasTable(db, "bot_runs")) {
+        const runtime = createBotRunRuntime(db, new MemoryArtifactVault(), () => nowMs);
+        runInSavepointTx(db, () => {
+          runtime.createRun({
+            runId,
+            botId: bot.botId,
+            domain: mapRoleToRunDomain(bot.role),
+            chainId,
+            rootPrincipal: actor.id,
+            taint: false,
+            authorityCeiling: bot.autonomyLevel,
+            policyEpoch: bot.policyEpoch,
+          });
+          appendPromptChunks(runtime, runId, promptText);
+          runtime.transitionRun(runId, "NEEDS_YOU", {
+            reasonCode: "routine_safe_dry_run_review",
+            metadata: {
+              routineId: resolvedRoutineId,
+              dryRun: true,
+              externalWritesAttempted: 0,
+              summary,
+            },
+          });
+          runtime.appendEvent(runId, "run.outcome", {
+            state: "NEEDS_YOU",
+            summary,
+            dryRun: true,
+            externalWritesAttempted: 0,
+            routineId: resolvedRoutineId,
+          });
+          if (bot.state === "active" && hasTable(db, "bot_approvals")) {
+            createApprovalRequestRecord(
+              db,
+              {
+                botId: bot.botId,
+                runId,
+                actionId: `dry_run:${resolvedRoutineId}`,
+                actionClass: "write_external",
+                reversible: true,
+                tainted: false,
+                payloadSha256: createHash("sha256").update(summary, "utf8").digest("hex"),
+                ttlSec: 600,
+              },
+              nowMs,
+            );
+          }
+        });
+      }
+
+      deps.broadcaster?.emitBotStatusChanged({
+        botId: bot.botId,
+        runId,
+        previousState: bot.state,
+        state: "NEEDS_YOU",
+        reason: "routine_safe_dry_run_review",
+      });
+
+      const payload = RoutineSafeDryRunResultSchema.parse({
+        ok: true,
+        botId: bot.botId,
+        routineId: resolvedRoutineId,
+        runId,
+        routineRemainedPaused: wasPaused,
+        externalWritesAttempted: 0,
+        state: "NEEDS_YOU",
+        summary,
+      });
+      return c.json(payload, 201);
     })
     .get("/:botId", async (c, next) => {
       const botId = c.req.param("botId");
@@ -1499,7 +1892,27 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }))
         : [];
 
-      const routines = loadBotRoutinesSummary(db, botId);
+      const baseRoutines = loadBotRoutinesSummary(db, botId);
+      const watermarkMetaByRoutine = new Map<string, Record<string, unknown>>();
+      if (hasTable(db, "bot_watch_cursors")) {
+        const cursorRows = db
+          .prepare("SELECT routine_id, watermark_json FROM bot_watch_cursors WHERE bot_id = ?")
+          .all(botId) as Array<{ readonly routine_id: string; readonly watermark_json?: string }>;
+        for (const row of cursorRows) {
+          watermarkMetaByRoutine.set(row.routine_id, parseWatermarkRoutineMeta(row.watermark_json));
+        }
+      }
+      const routines = baseRoutines.map((r) => {
+        const meta = watermarkMetaByRoutine.get(r.routineId);
+        return {
+          ...r,
+          ...(typeof meta?.title === "string" ? { title: meta.title } : {}),
+          ...(typeof meta?.promptMd === "string" ? { promptMd: meta.promptMd } : {}),
+          ...(typeof meta?.cron === "string" || meta?.cron === null ? { cron: meta.cron } : {}),
+          ...(typeof meta?.scheduleMode === "string" ? { scheduleMode: meta.scheduleMode } : {}),
+          ...(typeof meta?.timeOfDay === "string" ? { timeOfDay: meta.timeOfDay } : {}),
+        };
+      });
 
       const deliverables = hasTable(db, "bot_deliverables")
         ? (
@@ -1612,8 +2025,31 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         activeRunCount = Number(activeCountRow?.cnt ?? 0);
       }
 
+      let enrichedBot: Record<string, unknown> = { ...bot };
+      if (hasTableColumn(db, "bots", "exec_host_id")) {
+        const extraRow = db
+          .prepare(
+            "SELECT exec_host_id AS execHostId, origin_template_id AS originTemplateId, avatar_seed AS avatarSeed FROM bots WHERE bot_id = ?",
+          )
+          .get(botId) as
+          | {
+              readonly execHostId?: string;
+              readonly originTemplateId?: string | null;
+              readonly avatarSeed?: string | null;
+            }
+          | undefined;
+        if (extraRow) {
+          enrichedBot = {
+            ...bot,
+            execHostId: extraRow.execHostId ?? "local",
+            originTemplateId: extraRow.originTemplateId ?? null,
+            avatarSeed: extraRow.avatarSeed ?? bot.slug,
+          };
+        }
+      }
+
       return c.json({
-        bot,
+        bot: enrichedBot,
         providerBinding,
         currentRunId,
         computerState: deriveComputerState(deps.botPlatform?.takeover.getState() ?? null),

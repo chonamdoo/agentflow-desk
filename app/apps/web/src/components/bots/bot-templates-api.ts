@@ -1,0 +1,314 @@
+import type {
+  BOT_TEMPLATE_CATEGORIES,
+  BotCreateOptions,
+  BotExecHost,
+  BotTemplateListingV1,
+  BringItOverSource,
+  FromALinkPreviewResult,
+  RoutineSafeDryRunResult,
+  WorkBoardBucket,
+  WorkBoardSnapshot,
+} from "@codeden/contracts";
+
+export type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
+
+import type {
+  ImportBundleFile,
+  InstallIntentPreview,
+  PackInstallPreview,
+} from "@codeden/contracts/bots";
+import { serverOrigin } from "@/lib/api";
+import { toPackInstallPreview } from "./bots-api";
+
+export interface BotTemplateCategoryCount {
+  readonly id: BotTemplateCategory;
+  readonly labelKo: string;
+  readonly count: number;
+}
+
+export interface BotTemplatesResponse {
+  readonly categories: readonly BotTemplateCategoryCount[];
+  readonly templates: readonly BotTemplateListingV1[];
+}
+
+export interface BotTemplateInstallSelection {
+  readonly preview: PackInstallPreview;
+  readonly files: ImportBundleFile[];
+  readonly fallbackName: string;
+}
+
+export interface BringItOverPreviewResponse {
+  readonly ok: boolean;
+  readonly sourceId?: string;
+  readonly intentId?: string;
+  readonly bundleSha256?: string;
+  readonly previewSha256?: string;
+  readonly importedFiles?: readonly string[];
+  readonly skippedPaths?: readonly string[];
+  readonly suggestedName?: string;
+  readonly suggestedSummary?: string;
+  readonly suggestedInstructionsMd?: string;
+  readonly code?: string;
+  readonly messageKo?: string;
+}
+
+export interface DraftBotSuggestionResponse {
+  readonly draft: {
+    readonly displayName: string;
+    readonly role: string;
+    readonly suggestedTrigger: string;
+    readonly suggestedCapabilities: readonly string[];
+    readonly instructionsMd: string;
+    readonly autonomyLevel: 0;
+  };
+}
+
+async function readJsonPayload<T>(res: Response): Promise<T> {
+  const payload = (await res.json().catch(() => null)) as
+    | (T & { readonly error?: { readonly code?: string; readonly message?: string } })
+    | null;
+  if (!res.ok) {
+    const code = payload?.error?.code;
+    const message = payload?.error?.message ?? `HTTP ${res.status}`;
+    throw new Error(code ? `${code}: ${message}` : message);
+  }
+  return payload as T;
+}
+
+export async function fetchBotTemplates(botId?: string): Promise<BotTemplatesResponse> {
+  const params = new URLSearchParams();
+  if (botId) {
+    params.set("botId", botId);
+  }
+  const qs = params.toString();
+  const res = await fetch(`${serverOrigin}/api/bots/templates${qs ? `?${qs}` : ""}`, {
+    credentials: "include",
+  });
+  const payload = await readJsonPayload<{
+    readonly categories: ReadonlyArray<{
+      readonly id: BotTemplateCategory;
+      readonly labelKo: string;
+    }>;
+    readonly templates: readonly BotTemplateListingV1[];
+  }>(res);
+  const categories: BotTemplateCategoryCount[] = payload.categories.map((cat) => ({
+    id: cat.id,
+    labelKo: cat.labelKo,
+    count:
+      cat.id === "all"
+        ? payload.templates.length
+        : payload.templates.filter((t) => t.galleryCategory === cat.id).length,
+  }));
+  return {
+    categories,
+    templates: payload.templates,
+  };
+}
+
+export async function fetchBotTemplatePreview(
+  templateId: string,
+  packVersion: number,
+  botId?: string,
+): Promise<BotTemplateInstallSelection> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/templates/${encodeURIComponent(templateId)}/preview`,
+    {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ packVersion, ...(botId ? { botId } : {}) }),
+    },
+  );
+  const raw = await readJsonPayload<{
+    readonly templateId: string;
+    readonly listing: BotTemplateListingV1;
+    readonly preview: InstallIntentPreview;
+    readonly files: ImportBundleFile[];
+  }>(res);
+  return {
+    preview: toPackInstallPreview(raw.preview, raw.listing.titleKo),
+    files: raw.files,
+    fallbackName: raw.listing.titleKo,
+  };
+}
+
+export type LinkTemplatePreviewOutcome =
+  | {
+      readonly ok: true;
+      readonly selection: BotTemplateInstallSelection;
+      readonly result: Extract<FromALinkPreviewResult, { ok: true }>;
+    }
+  | {
+      readonly ok: false;
+      readonly result: Extract<FromALinkPreviewResult, { ok: false }>;
+    };
+
+export async function fetchLinkTemplatePreview(input: {
+  readonly url: string;
+  readonly expectedSha256?: string;
+}): Promise<LinkTemplatePreviewOutcome> {
+  const res = await fetch(`${serverOrigin}/api/bots/templates/link/preview`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = (await res.json().catch(() => null)) as
+    | (FromALinkPreviewResult & {
+        readonly installPreview?: InstallIntentPreview;
+        readonly files?: ImportBundleFile[];
+      })
+    | null;
+  if (!payload) {
+    throw new Error("링크 미리보기 응답을 읽을 수 없습니다.");
+  }
+  if (!payload.ok) {
+    return { ok: false, result: payload };
+  }
+  const fallbackName = payload.titleKo;
+  const preview: PackInstallPreview = payload.installPreview
+    ? toPackInstallPreview(payload.installPreview, fallbackName)
+    : {
+        intentId: payload.intentId,
+        packName: fallbackName,
+        sourceFormat: "native_recipe_v2",
+        bundleSha256: payload.bundleSha256,
+        previewSha256: payload.previewSha256,
+        targetAutonomyLevel: 0,
+        routinesPaused: true,
+        scriptsInert: true,
+        enabledCapabilities: [],
+        skillsCount: 0,
+        blockers: [],
+        lossReport: {
+          droppedFields: [],
+          droppedMultiAgentTopology: false,
+          warnings: payload.warnings,
+        },
+      };
+  return {
+    ok: true,
+    result: payload,
+    selection: {
+      preview,
+      files: payload.files ?? [],
+      fallbackName,
+    },
+  };
+}
+
+export async function fetchBotCreateOptions(): Promise<BotCreateOptions> {
+  const res = await fetch(`${serverOrigin}/api/bots/create-options`, {
+    credentials: "include",
+  });
+  return readJsonPayload<BotCreateOptions>(res);
+}
+
+export async function draftBotFromSentence(text: string): Promise<DraftBotSuggestionResponse> {
+  const res = await fetch(`${serverOrigin}/api/bots/draft`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text }),
+  });
+  return readJsonPayload<DraftBotSuggestionResponse>(res);
+}
+
+export async function previewLocalImport(
+  sourceId: BringItOverSource["sourceId"],
+): Promise<BringItOverPreviewResponse> {
+  const res = await fetch(`${serverOrigin}/api/bots/import/local/preview`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sourceId }),
+  });
+  const payload = (await res.json().catch(() => null)) as BringItOverPreviewResponse | null;
+  if (!payload) {
+    throw new Error("로컬 가져오기 미리보기 응답을 읽을 수 없습니다.");
+  }
+  return payload;
+}
+
+export async function fetchBotExecHosts(): Promise<readonly BotExecHost[]> {
+  const res = await fetch(`${serverOrigin}/api/bots/hosts`, {
+    credentials: "include",
+  });
+  const payload = await readJsonPayload<{ readonly hosts: readonly BotExecHost[] }>(res);
+  return payload.hosts;
+}
+
+export async function registerBotExecHost(input: {
+  readonly kind: "ssh" | "remote_agentflow";
+  readonly label: string;
+  readonly address?: string;
+}): Promise<BotExecHost> {
+  const res = await fetch(`${serverOrigin}/api/bots/hosts`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const payload = await readJsonPayload<{ readonly host: BotExecHost }>(res);
+  return payload.host;
+}
+
+export async function fetchWorkBoardSnapshot(params?: {
+  readonly botId?: string;
+  readonly bucket?: WorkBoardBucket;
+  readonly search?: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+}): Promise<WorkBoardSnapshot> {
+  const qs = new URLSearchParams();
+  if (params?.botId) qs.set("botId", params.botId);
+  if (params?.bucket) qs.set("bucket", params.bucket);
+  if (params?.search) qs.set("search", params.search);
+  if (params?.cursor) qs.set("cursor", params.cursor);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  const suffix = qs.toString();
+  const res = await fetch(`${serverOrigin}/api/bots/board${suffix ? `?${suffix}` : ""}`, {
+    credentials: "include",
+  });
+  return readJsonPayload<WorkBoardSnapshot>(res);
+}
+
+export async function runBotRoutineSafeDryRun(
+  botId: string,
+  routineId: string,
+): Promise<RoutineSafeDryRunResult> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}/run`,
+    { method: "POST", credentials: "include" },
+  );
+  return readJsonPayload<RoutineSafeDryRunResult>(res);
+}
+
+export async function patchBotRoutineMetadata(
+  botId: string,
+  routineId: string,
+  patch: {
+    readonly paused?: boolean;
+    readonly title?: string;
+    readonly promptMd?: string;
+    readonly cron?: string;
+    readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat";
+    readonly timeOfDay?: string;
+    readonly daysOfWeek?: readonly string[];
+  },
+): Promise<{
+  readonly routineId: string;
+  readonly state: string;
+  readonly paused: boolean;
+}> {
+  const res = await fetch(
+    `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`,
+    {
+      method: "PATCH",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch),
+    },
+  );
+  return readJsonPayload(res);
+}

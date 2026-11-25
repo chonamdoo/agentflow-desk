@@ -169,12 +169,12 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(permissionsPanel.textContent).toContain("항상 물어보기");
     expect(permissionsPanel.textContent).toContain("초안만 작성 (추천)");
     expect(permissionsPanel.textContent).toContain("허용 범위 자동");
-    expect(permissionsPanel.textContent).toContain("전부 자동 실행");
+    expect(permissionsPanel.textContent).toContain("팀 위임 실행");
     expect(permissionsPanel.textContent).not.toContain("Action Guards");
     expect(permissionsPanel.textContent).not.toContain("Capabilities");
 
     fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
-    expect(within(inspector).queryByTestId("routine-test-run-daily-triage")).toBeNull();
+    expect(within(inspector).getByTestId("routine-test-run-daily-triage")).toBeTruthy();
     const toggleBtn = within(inspector).getByTestId("routine-toggle-daily-triage");
     fireEvent.click(toggleBtn);
     expect(onToggleRoutine).toHaveBeenCalledWith("bot-ux-1", "daily-triage", false);

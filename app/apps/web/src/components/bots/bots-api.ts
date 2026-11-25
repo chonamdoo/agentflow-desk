@@ -42,6 +42,9 @@ export interface BotApiSummaryRow {
   readonly bindingId?: string | null;
   readonly policyEpoch: number;
   readonly state: string;
+  readonly execHostId?: string;
+  readonly originTemplateId?: string | null;
+  readonly avatarSeed?: string;
 }
 
 export interface BotDetailPayload {
@@ -76,6 +79,11 @@ export interface BotDetailPayload {
     readonly state: string;
     readonly watchDisabled?: boolean;
     readonly lastTickResult?: string | null;
+    readonly title?: string | null;
+    readonly promptMd?: string | null;
+    readonly cron?: string | null;
+    readonly scheduleMode?: "daily" | "weekly" | "interval" | "off" | "first_chat" | null;
+    readonly timeOfDay?: string | null;
   }>;
   readonly deliverables?: ReadonlyArray<{
     readonly deliverableId: string;
@@ -242,10 +250,14 @@ export function mergeBotDetailIntoRosterItem(
     })),
     routines: (detail.routines ?? []).map((r) => ({
       routineId: r.routineId,
-      name: r.routineId,
+      name: r.title?.trim() || r.routineId,
       triggerKind: r.triggerKind,
       precheckStatus: mapPrecheckStatus(r.state, r.watchDisabled),
       lastTickResult: r.lastTickResult ?? r.state,
+      ...(r.promptMd ? { promptMd: r.promptMd } : {}),
+      ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
+      ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
+      ...(r.cron !== undefined ? { cron: r.cron } : {}),
     })),
     deliverables: (detail.deliverables ?? []).map((d) => ({
       artifactId: d.deliverableId,
@@ -903,7 +915,9 @@ export function subscribeBotComputerStream(params: {
       if (parsed && parsed.type === "status") {
         params.onStatus(parsed);
       }
-    } catch {}
+    } catch (err) {
+      void err;
+    }
   };
 
   const handleFrame = (evt: Event) => {
@@ -929,7 +943,9 @@ export function subscribeBotComputerStream(params: {
           blob,
         );
       }
-    } catch {}
+    } catch (err) {
+      void err;
+    }
   };
 
   source.addEventListener("open", handleOpen);

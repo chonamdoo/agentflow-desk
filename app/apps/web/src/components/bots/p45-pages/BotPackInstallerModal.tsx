@@ -60,7 +60,10 @@ export function BotPackInstallerModal({
           안전 모드로 추가됩니다. 실행 전 항상 확인하며 예약 작업은 일시정지 상태로 시작합니다.
         </p>
 
-        <details className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3">
+        <details
+          data-diagnostics-drawer="true"
+          className="rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+        >
           <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-foreground/85">
             <StatusGlyph kind="shield" className="size-3.5" />
             <span>상세 검증 정보 보기</span>
