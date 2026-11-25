@@ -69,21 +69,43 @@ function isToolPermitted(
   );
 }
 
+export type OneShotCommandWithMcpToken = RunnerCommandOf<"provider.oneShot"> & {
+  readonly mcpToken?: string;
+};
+
 function resolveScopedDeskMcpServers(
   core: RunnerCore,
-  command: RunnerCommandOf<"provider.oneShot">,
+  command: OneShotCommandWithMcpToken,
 ): McpServerConfig[] {
   if (!command.allowedMcpTools || command.allowedMcpTools.length === 0) {
     return [];
   }
+  const mcpToken =
+    typeof command.mcpToken === "string" &&
+    command.mcpToken.trim().length > 0 &&
+    !/[\r\n]/.test(command.mcpToken)
+      ? command.mcpToken.trim()
+      : undefined;
+  const authHeaders = mcpToken ? { Authorization: `Bearer ${mcpToken}` } : undefined;
   const coreWithMcp = core as RunnerCore & {
     readonly mcpProxyUrl?: () => string | null;
     readonly deskMcpServer?: McpServerConfig;
   };
   if (coreWithMcp.deskMcpServer) {
-    return coreWithMcp.deskMcpServer.transport === "http"
-      ? [{ ...coreWithMcp.deskMcpServer, trusted: false }]
-      : [coreWithMcp.deskMcpServer];
+    if (coreWithMcp.deskMcpServer.transport === "http") {
+      const mergedHeaders = {
+        ...(coreWithMcp.deskMcpServer.headers ?? {}),
+        ...(authHeaders ?? {}),
+      };
+      return [
+        {
+          ...coreWithMcp.deskMcpServer,
+          ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
+          trusted: false,
+        },
+      ];
+    }
+    return [coreWithMcp.deskMcpServer];
   }
   let url = coreWithMcp.mcpProxyUrl?.() ?? null;
   if (!url && typeof core.home === "string" && core.home.length > 0) {
@@ -100,6 +122,7 @@ function resolveScopedDeskMcpServers(
       transport: "http",
       name: "codeden",
       url,
+      ...(authHeaders ? { headers: authHeaders } : {}),
       trusted: false,
     },
   ];

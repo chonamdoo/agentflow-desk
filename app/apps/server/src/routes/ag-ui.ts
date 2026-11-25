@@ -3,6 +3,7 @@ import { type AgUiEvent, AgUiEventSchema, AgUiStreamQuerySchema } from "@codeden
 import { Hono } from "hono";
 import {
   applyBotEventToAgUiState,
+  encodeAgUiComment,
   encodeAgUiSseEvent,
   mapBotEventToAgUiEvents,
   type ReviewAlphaReceiptMetadata,
@@ -11,9 +12,16 @@ import {
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import { queryOf } from "./validate";
 
+const DEFAULT_AG_UI_HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_AG_UI_HIGH_WATER_MARK = 16;
+const DEFAULT_AG_UI_MAX_BACKPRESSURE_DROPS = 16;
+
 export interface AgUiRoutesDeps {
   readonly db: DatabaseSync | null;
   readonly broadcaster: BotRealtimeBroadcaster;
+  readonly heartbeatIntervalMs?: number;
+  readonly highWaterMark?: number;
+  readonly maxBackpressureDrops?: number;
 }
 
 interface BotRow {
@@ -428,14 +436,26 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
 
     const encoder = new TextEncoder();
     const signal = c.req.raw.signal;
+    const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_AG_UI_HEARTBEAT_INTERVAL_MS;
+    const highWaterMark = Math.max(1, deps.highWaterMark ?? DEFAULT_AG_UI_HIGH_WATER_MARK);
+    const maxBackpressureDrops = Math.max(
+      1,
+      deps.maxBackpressureDrops ?? DEFAULT_AG_UI_MAX_BACKPRESSURE_DROPS,
+    );
     let currentState = initialState;
     let closed = false;
+    let backpressureDrops = 0;
     let unsubscribe: (() => void) | null = null;
     let abortListener: (() => void) | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       if (abortListener && signal) {
         signal.removeEventListener("abort", abortListener);
         abortListener = null;
@@ -446,75 +466,99 @@ export function agUiRoutes(deps: AgUiRoutesDeps) {
       }
     };
 
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const enqueueEvent = (event: AgUiEvent): boolean => {
-          if (closed) return false;
-          try {
-            controller.enqueue(encoder.encode(encodeAgUiSseEvent(event)));
-            return true;
-          } catch (err) {
-            cleanup();
-            if (!(err instanceof TypeError)) {
-              console.error("Failed to enqueue AG-UI SSE event", err);
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          const enqueueRaw = (payload: string): boolean => {
+            if (closed) return false;
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              backpressureDrops += 1;
+              if (backpressureDrops >= maxBackpressureDrops) {
+                cleanup();
+                safeCloseController(controller);
+                return false;
+              }
+              return true;
             }
-            return false;
+            backpressureDrops = 0;
+            try {
+              controller.enqueue(encoder.encode(payload));
+              return true;
+            } catch (err) {
+              cleanup();
+              safeCloseController(controller);
+              if (!(err instanceof TypeError)) {
+                console.error("Failed to enqueue AG-UI SSE event", err);
+              }
+              return false;
+            }
+          };
+
+          const enqueueEvent = (event: AgUiEvent): boolean => enqueueRaw(encodeAgUiSseEvent(event));
+
+          for (const event of initialEvents) {
+            if (!enqueueEvent(event)) return;
           }
-        };
 
-        for (const event of initialEvents) {
-          if (!enqueueEvent(event)) return;
-        }
-
-        if (once) {
-          cleanup();
-          safeCloseController(controller);
-          return;
-        }
-
-        if (signal?.aborted) {
-          cleanup();
-          safeCloseController(controller);
-          return;
-        }
-
-        unsubscribe = deps.broadcaster.subscribe((botEvent) => {
-          if (closed || !eventMatchesStream(botEvent, botId, runIdFilter)) {
-            return;
-          }
-          const reviewAlpha =
-            botEvent.type === "bot.deliverable_sealed"
-              ? loadVerificationReceipt(
-                  db,
-                  botEvent.payload.botId,
-                  botEvent.payload.runId,
-                  botEvent.payload.deliverableId,
-                )
-              : undefined;
-          const agUiEvents = mapBotEventToAgUiEvents(botEvent, {
-            botId,
-            runId: runIdFilter,
-            prevState: currentState,
-            reviewAlpha,
-          });
-          currentState = applyBotEventToAgUiState(currentState, botEvent);
-          for (const agUiEvent of agUiEvents) {
-            if (!enqueueEvent(agUiEvent)) break;
-          }
-        });
-
-        if (signal) {
-          abortListener = () => {
+          if (once) {
             cleanup();
             safeCloseController(controller);
-          };
-          signal.addEventListener("abort", abortListener, { once: true });
-        }
+            return;
+          }
+
+          if (signal?.aborted) {
+            cleanup();
+            safeCloseController(controller);
+            return;
+          }
+
+          if (heartbeatIntervalMs > 0) {
+            heartbeatTimer = setInterval(() => {
+              if (closed) return;
+              enqueueRaw(encodeAgUiComment("keepalive"));
+            }, heartbeatIntervalMs);
+            heartbeatTimer.unref?.();
+          }
+
+          unsubscribe = deps.broadcaster.subscribe((botEvent) => {
+            if (closed || !eventMatchesStream(botEvent, botId, runIdFilter)) {
+              return;
+            }
+            const reviewAlpha =
+              botEvent.type === "bot.deliverable_sealed"
+                ? loadVerificationReceipt(
+                    db,
+                    botEvent.payload.botId,
+                    botEvent.payload.runId,
+                    botEvent.payload.deliverableId,
+                  )
+                : undefined;
+            const agUiEvents = mapBotEventToAgUiEvents(botEvent, {
+              botId,
+              runId: runIdFilter,
+              prevState: currentState,
+              reviewAlpha,
+            });
+            currentState = applyBotEventToAgUiState(currentState, botEvent);
+            for (const agUiEvent of agUiEvents) {
+              if (!enqueueEvent(agUiEvent)) break;
+            }
+          });
+
+          if (signal) {
+            abortListener = () => {
+              cleanup();
+              safeCloseController(controller);
+            };
+            signal.addEventListener("abort", abortListener, { once: true });
+          }
+        },
+        cancel() {
+          cleanup();
+        },
       },
-      cancel() {
-        cleanup();
-      },
-    });
+      { highWaterMark },
+    );
 
     return new Response(stream, {
       status: 200,

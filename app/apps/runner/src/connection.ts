@@ -125,7 +125,23 @@ export class ServerConnection implements McpLinkChannel {
         return;
       case "command":
         try {
-          const result = await executeCommand(this.core, msg.command);
+          let command = msg.command;
+          if (command.name === "provider.oneShot" && raw && typeof raw === "object") {
+            const rawCmd = (raw as { readonly command?: unknown }).command;
+            const rawToken =
+              rawCmd && typeof rawCmd === "object"
+                ? (rawCmd as { readonly mcpToken?: unknown }).mcpToken
+                : undefined;
+            if (
+              typeof rawToken === "string" &&
+              rawToken.trim().length > 0 &&
+              rawToken.length <= 512 &&
+              !/[\r\n]/.test(rawToken)
+            ) {
+              command = { ...command, mcpToken: rawToken.trim() } as typeof command;
+            }
+          }
+          const result = await executeCommand(this.core, command);
           this.send({ type: "result", id: msg.id, ok: true, result });
         } catch (error) {
           const code = error instanceof CommandError ? error.code : "command_failed";

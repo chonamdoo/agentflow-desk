@@ -14,6 +14,7 @@ import {
   MemoryIncidentTrackingStore,
 } from "../../src/af/incident-tracking-store";
 import type { AfCall, AfResult } from "../../src/af/routes-table";
+import { AfToolsError } from "../../src/af/tools";
 import { afIncidentsRoutes } from "../../src/routes/af-incidents";
 import { MemoryDiagnosticDraftStore } from "../../src/services/diagnostics/draft-store";
 
@@ -776,5 +777,63 @@ describe("Desk #78 incidents server routes & Core #179/#180 contract integration
     const loaded = store2.getTracking(draft.draft_id);
     expect(loaded?.assigned).toBe(true);
     expect(loaded?.lateOldKitReports).toBe(1);
+  });
+
+  it("returns HTTP 200 empty overview on a fresh uninitialized temp home when af is unavailable", async () => {
+    const freshHome = mkdtempSync(join(tmpdir(), "af-inc-fresh-"));
+    tempDirs.push(freshHome);
+
+    const unavailableApp = new Hono().route(
+      "/api/af/incidents",
+      afIncidentsRoutes({
+        af: async () => {
+          throw new AfToolsError(
+            "state_root_resolution_failed",
+            "Could not resolve AGENT_FLOW_STATE_ROOT via af state-root",
+            "Initialize AgentFlow first.",
+          );
+        },
+        homeDir: freshHome,
+        trackingStore: new FileIncidentTrackingStore(freshHome),
+      }),
+    );
+
+    const res = await unavailableApp.request("/api/af/incidents");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      drafts: unknown[];
+      privateDrafts: unknown[];
+      unobserved: unknown[];
+      envOnly: unknown[];
+      publishSupported: boolean;
+      publishConfig: { enabled: boolean };
+      diagnosticDrafts: unknown[];
+    };
+    expect(body.drafts).toEqual([]);
+    expect(body.privateDrafts).toEqual([]);
+    expect(body.unobserved).toEqual([]);
+    expect(body.envOnly).toEqual([]);
+    expect(body.publishSupported).toBe(false);
+    expect(body.publishConfig.enabled).toBe(false);
+    expect(body.diagnosticDrafts).toEqual([]);
+
+    const uninitCliApp = new Hono().route(
+      "/api/af/incidents",
+      afIncidentsRoutes({
+        af: async () => ({
+          code: 1,
+          stdout: "",
+          stderr: "incident store not initialized",
+          timedOut: false,
+        }),
+        homeDir: freshHome,
+        trackingStore: new FileIncidentTrackingStore(freshHome),
+      }),
+    );
+    const uninitRes = await uninitCliApp.request("/api/af/incidents");
+    expect(uninitRes.status).toBe(200);
+    const uninitBody = (await uninitRes.json()) as { drafts: unknown[]; publishSupported: boolean };
+    expect(uninitBody.drafts).toEqual([]);
+    expect(uninitBody.publishSupported).toBe(false);
   });
 });

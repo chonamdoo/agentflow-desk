@@ -683,4 +683,79 @@ describe("Hono SSE /api/ag-ui/bots/:botId/stream", () => {
     await res.body?.cancel();
     expect(ctx.broadcaster.getListenerCount()).toBe(0);
   });
+
+  it("emits periodic keepalive comments and cleans up heartbeat timer on abort", async () => {
+    const opened = openDatabase(":memory:");
+    cleanups.push(() => opened.close());
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: { broadcastBotEvent: () => {} },
+      now: () => "2026-11-25T16:00:00.000Z",
+    });
+    const app = new Hono().route(
+      "/api/ag-ui",
+      agUiRoutes({ db: opened.client, broadcaster, heartbeatIntervalMs: 25 }),
+    );
+    seedBotAndRun(opened.client, { botId: "bot_hb", runId: "run_hb" });
+
+    const abortController = new AbortController();
+    const res = await app.request("/api/ag-ui/bots/bot_hb/stream", {
+      signal: abortController.signal,
+    });
+    expect(res.status).toBe(200);
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    if (!reader) return;
+
+    const decoder = new TextDecoder();
+    let raw = "";
+    const deadline = Date.now() + 2_000;
+    while (!raw.includes(": keepalive\n\n") && Date.now() < deadline) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      raw += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(raw).toContain(": keepalive\n\n");
+
+    abortController.abort();
+    const end = await reader.read();
+    expect(end.done).toBe(true);
+    expect(broadcaster.getListenerCount()).toBe(0);
+  });
+
+  it("enforces bounded backpressure and disconnects stalled clients cleanly without leaking listeners", async () => {
+    const opened = openDatabase(":memory:");
+    cleanups.push(() => opened.close());
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: { broadcastBotEvent: () => {} },
+      now: () => "2026-11-25T16:00:00.000Z",
+    });
+    const app = new Hono().route(
+      "/api/ag-ui",
+      agUiRoutes({
+        db: opened.client,
+        broadcaster,
+        heartbeatIntervalMs: 0,
+        highWaterMark: 2,
+        maxBackpressureDrops: 3,
+      }),
+    );
+    seedBotAndRun(opened.client, { botId: "bot_bp", runId: "run_bp" });
+
+    const res = await app.request("/api/ag-ui/bots/bot_bp/stream");
+    expect(res.status).toBe(200);
+    expect(broadcaster.getListenerCount()).toBe(1);
+
+    for (let i = 0; i < 12; i += 1) {
+      broadcaster.emitBotUpdated({
+        botId: "bot_bp",
+        action: "updated",
+        state: i % 2 === 0 ? "active" : "paused",
+      });
+    }
+
+    expect(broadcaster.getListenerCount()).toBe(0);
+    const bodyText = await res.text();
+    const parsed = parseSsePayloads(bodyText);
+    expect(parsed.length).toBeLessThanOrEqual(4);
+  });
 });

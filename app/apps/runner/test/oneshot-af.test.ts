@@ -9,6 +9,8 @@ import {
 } from "@codeden/providers";
 import { describe, expect, it, vi } from "vitest";
 import { executeCommand, type RunnerCore } from "../src/commands";
+import { ServerConnection } from "../src/connection";
+import { handleMcpRequest } from "../src/mcp/proxy";
 import { SessionHost } from "../src/session-host";
 
 describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abort propagation", () => {
@@ -522,5 +524,129 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
       decision: "deny",
       decidedBy: "policy",
     });
+  });
+
+  it("forwards scoped mcpToken as Authorization Bearer through ServerConnection so handleMcpRequest succeeds", async () => {
+    let capturedOpts: SessionOptions | undefined;
+    const mcpAdapter: ProviderAdapter = {
+      id: "grok",
+      displayName: "Grok",
+      detect: async () => {
+        throw new Error("unused");
+      },
+      capabilities: (): ProviderCapabilities => ({
+        resume: true,
+        steer: false,
+        interrupt: true,
+        approvals: true,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: false,
+        mcp: true,
+        skills: false,
+        oneShot: true,
+      }),
+      models: () => [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
+      openSession: async (sessionOpts): Promise<ProviderSession> => {
+        capturedOpts = sessionOpts;
+        return {
+          resumeToken: () => undefined,
+          events: (async function* () {
+            yield { type: "turn.started", threadId: "t-mcp", turnId: "turn-mcp" };
+            yield {
+              type: "item.completed",
+              threadId: "t-mcp",
+              turnId: "turn-mcp",
+              item: {
+                id: "m-mcp",
+                kind: "assistant_message",
+                status: "completed",
+                text: "mcp-auth-ok",
+              },
+            };
+            yield { type: "turn.completed", threadId: "t-mcp", turnId: "turn-mcp" };
+          })(),
+          send: async () => {},
+          interrupt: async () => {},
+          respond: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const registry = new ProviderRegistry([mcpAdapter]);
+    const host = new SessionHost(registry, () => {});
+    const core = {
+      host,
+      registry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
+
+    const sent: unknown[] = [];
+    const conn = new ServerConnection(
+      {
+        readyState: 1,
+        send: (data: string) => {
+          sent.push(JSON.parse(data));
+        },
+        close: () => {},
+      } as never,
+      core,
+      () => {},
+    );
+
+    await conn.handle({
+      type: "command",
+      id: "req-mcp-tok-1",
+      command: {
+        name: "provider.oneShot",
+        providerId: "grok",
+        prompt: "call desk mcp",
+        allowedMcpTools: ["docs.read"],
+        mcpToken: "cdm_scoped_bot_token_1234567890",
+      },
+    });
+
+    expect(sent).toEqual([
+      {
+        type: "result",
+        id: "req-mcp-tok-1",
+        ok: true,
+        result: { text: "mcp-auth-ok", model: "grok-3" },
+      },
+    ]);
+
+    const serverEntry = capturedOpts?.mcpServers?.[0];
+    expect(serverEntry).toEqual({
+      transport: "http",
+      name: "codeden",
+      url: "http://127.0.0.1:4555/mcp",
+      headers: { Authorization: "Bearer cdm_scoped_bot_token_1234567890" },
+      trusted: false,
+    });
+
+    let forwardedAuth: string | null = null;
+    const proxyRes = await handleMcpRequest(
+      new Request("http://127.0.0.1:4555/mcp", {
+        method: "POST",
+        headers: serverEntry?.transport === "http" ? serverEntry.headers : undefined,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+      {
+        forward: async (req) => {
+          forwardedAuth = req.headers.get("authorization");
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(forwardedAuth).toBe("Bearer cdm_scoped_bot_token_1234567890");
   });
 });

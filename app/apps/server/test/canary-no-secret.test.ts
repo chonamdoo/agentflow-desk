@@ -748,4 +748,48 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
     expect(strOutRes.text).not.toContain("sig_abc_998877");
     expect(strOutRes.text).not.toContain(nonCanarySecrets.dotEnvVal);
   });
+
+  it("preserves safe descriptive ToolError and 4xx ServiceError messages while redacting L9 files/extension paths to structured codes", async () => {
+    const registry = new ToolRegistry(
+      [
+        defineTool({
+          name: "list_projects_helper",
+          description: "Throws descriptive ToolError without secrets",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ToolError("No project proj-x. Call list_projects for the ids.");
+          },
+        }),
+        defineTool({
+          name: "files_upload_l9",
+          description: "L9 files tool throwing descriptive text",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ToolError("private file path details");
+          },
+        }),
+      ],
+      {} as AppServices,
+    );
+
+    const caller = {
+      caller: "mcp" as const,
+      role: "agent" as const,
+      sessionId: "s-desc",
+      projectId: "p-desc",
+      signal: new AbortController().signal,
+    };
+
+    const descRes = await registry.call("list_projects_helper", {}, caller);
+    expect(descRes.isError).toBe(true);
+    expect(descRes.text).toBe("No project proj-x. Call list_projects for the ids.");
+
+    const l9Res = await registry.call("files_upload_l9", {}, caller);
+    expect(l9Res.isError).toBe(true);
+    expect(l9Res.text).toBe("tool_error");
+  });
 });

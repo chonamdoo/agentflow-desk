@@ -143,6 +143,7 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
   const parseExpectedSha = (vaultRef: string): string | null => {
     const clean = vaultRef
       .trim()
+      .replace(/^vault:/, "")
       .replace(/^sha256:/, "")
       .toLowerCase();
     return SHA256_RE.test(clean) ? clean : null;
@@ -2530,6 +2531,17 @@ export interface BotPlatformWiring {
     serverId: string,
     endpoint: Omit<BotPlatformMcpEndpointInput, "serverId">,
   ) => Promise<McpServerDiscoverCapabilities>;
+  readonly discoverBotConnectionMcpEndpoints: (opts?: {
+    readonly botId?: string;
+    readonly log?: (message: string) => void;
+  }) => Promise<
+    ReadonlyArray<{
+      readonly serverId: string;
+      readonly url: string;
+      readonly ok: boolean;
+      readonly error?: string;
+    }>
+  >;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
   readonly scanWorkspaceNestedRepos: (params: {
     readonly workspaceRoot: string;
@@ -2835,6 +2847,111 @@ export function createBotPlatformWiring(opts: {
       capabilities: discovered,
     });
     return discovered;
+  };
+  const extractMcpConnectorEndpoint = (row: {
+    readonly connector_id: string;
+    readonly vault_ref: string | null;
+  }): BotPlatformMcpEndpointInput | null => {
+    const connectorId = row.connector_id.trim();
+    if (!connectorId || connectorId === "desk") return null;
+    if (row.vault_ref) {
+      const blob = ports.vault.get(row.vault_ref);
+      if (blob) {
+        try {
+          const parsed = JSON.parse(blob.bytes.toString("utf8")) as Record<string, unknown>;
+          const rawUrl = typeof parsed.url === "string" ? parsed.url.trim() : "";
+          if (/^https?:\/\//i.test(rawUrl)) {
+            const rawHeaders = parsed.headers;
+            const headers: Record<string, string> = {};
+            if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
+              for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+                if (typeof v === "string") headers[k] = v;
+              }
+            }
+            const serverId =
+              typeof parsed.serverId === "string" && parsed.serverId.trim().length > 0
+                ? parsed.serverId.trim()
+                : connectorId;
+            return {
+              serverId,
+              url: rawUrl,
+              ...(Object.keys(headers).length > 0 ? { headers } : {}),
+              ...(typeof parsed.protocolVersion === "string"
+                ? { protocolVersion: parsed.protocolVersion as McpProtocolVersion }
+                : {}),
+            };
+          }
+        } catch (err) {
+          console.warn(
+            `Invalid MCP connector vault payload for '${connectorId}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+    const stripped = connectorId.startsWith("mcp:")
+      ? connectorId.slice("mcp:".length).trim()
+      : connectorId;
+    if (/^https?:\/\//i.test(stripped)) {
+      return {
+        serverId: connectorId,
+        url: stripped,
+      };
+    }
+    return null;
+  };
+  const discoverBotConnectionMcpEndpoints = async (discoverOpts?: {
+    readonly botId?: string;
+    readonly log?: (message: string) => void;
+  }): Promise<
+    ReadonlyArray<{
+      readonly serverId: string;
+      readonly url: string;
+      readonly ok: boolean;
+      readonly error?: string;
+    }>
+  > => {
+    if (!hasSqliteTable(opts.db, "bot_connections")) {
+      return [];
+    }
+    const rows = discoverOpts?.botId
+      ? (opts.db
+          .prepare("SELECT connector_id, vault_ref FROM bot_connections WHERE bot_id = ?")
+          .all(discoverOpts.botId) as Array<{
+          readonly connector_id: string;
+          readonly vault_ref: string | null;
+        }>)
+      : (opts.db.prepare("SELECT connector_id, vault_ref FROM bot_connections").all() as Array<{
+          readonly connector_id: string;
+          readonly vault_ref: string | null;
+        }>);
+    const seen = new Set<string>();
+    const results: Array<{
+      readonly serverId: string;
+      readonly url: string;
+      readonly ok: boolean;
+      readonly error?: string;
+    }> = [];
+    for (const row of rows) {
+      const endpoint = extractMcpConnectorEndpoint(row);
+      if (!endpoint || seen.has(endpoint.serverId)) continue;
+      seen.add(endpoint.serverId);
+      try {
+        await discoverAndRegisterMcpEndpoint(endpoint.serverId, endpoint);
+        results.push({ serverId: endpoint.serverId, url: endpoint.url, ok: true });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        discoverOpts?.log?.(
+          `mcp connector discovery failed for '${endpoint.serverId}': ${message}`,
+        );
+        results.push({
+          serverId: endpoint.serverId,
+          url: endpoint.url,
+          ok: false,
+          error: message,
+        });
+      }
+    }
+    return results;
   };
   for (const srv of opts.mcpServers ?? []) {
     registerMcpEndpoint(srv.serverId, srv);
@@ -3677,6 +3794,7 @@ export function createBotPlatformWiring(opts: {
     },
     registerMcpEndpoint,
     discoverAndRegisterMcpEndpoint,
+    discoverBotConnectionMcpEndpoints,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
   };

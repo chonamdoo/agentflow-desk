@@ -20,6 +20,7 @@ import { BotStore } from "../bots/core/bot-store";
 import { ensureMemorySqliteSchema } from "../bots/memory/memory-sqlite-store";
 import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
 import { pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
+import { createRunnerBotModelExecutor } from "../bots/runtime/bot-live-run";
 import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../bots/runtime/run-fsm";
 import { BUILTIN_SCENARIO_PACK_IDS, getBuiltinScenarioPack } from "../bots/scenarios/builtin-packs";
 import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
@@ -2488,6 +2489,145 @@ describe("bots HTTP routes & actor boundaries", () => {
       expect(secondBootReconcile.rejectedStagingIds).toEqual([]);
       expect(secondBootReconcile.transitionedRunIds).toEqual([]);
       expect(runRuntime.getRun("run-resumed-after-unship")?.state).toBe("RUNNING");
+    } finally {
+      h.close();
+    }
+  });
+
+  it("routes sealed deliverables without a git SHA to unverifiedScope (no_git_sha) and mints/revokes scoped MCP tokens for oneShot", async () => {
+    const h = createHarness();
+    try {
+      const store = new BotStore(h.db);
+      const created = store.createBot({
+        botId: "bot-no-git-sha",
+        slug: "no-git-sha-bot",
+        displayName: "No Git SHA Bot",
+        kind: "specialist",
+        role: "research",
+        soulSha256: "b".repeat(64),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      const nowMs = Date.now();
+      const artifactSha256 = "c".repeat(64);
+      const sealedSha256 = "d".repeat(64);
+      h.db
+        .prepare(
+          `INSERT INTO bot_runs (
+             run_id, bot_id, domain, chain_id, root_principal, taint,
+             authority_ceiling, policy_epoch, state, token_budget, tokens_used,
+             created_at, updated_at
+           ) VALUES (?, ?, 'research', 'chain-nogit', 'owner', 0, 1, 1, 'RUNNING', 1000, 10, ?, ?)`,
+        )
+        .run("run-nogit-1", created.bot.botId, nowMs, nowMs);
+      h.db
+        .prepare(
+          `INSERT INTO bot_deliverables (
+             deliverable_id, run_id, bot_id, step_id, issuer, type,
+             artifact_sha256, bytes, vault_ref, receipt_state, required,
+             signoff_required, sealed_sha256, sealed_at
+           ) VALUES (?, ?, ?, NULL, 'desk', 'research_report', ?, 64, ?, 'SEALED', 1, 0, ?, ?)`,
+        )
+        .run(
+          "deliv-nogit-1",
+          "run-nogit-1",
+          created.bot.botId,
+          artifactSha256,
+          `vault:${artifactSha256}`,
+          sealedSha256,
+          nowMs,
+        );
+
+      const detailRes = await h.routes.request(`/${created.bot.botId}`, undefined, LOOPBACK_ENV);
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        reviewReceipt: {
+          verifiedScope: Array<{ check: string; gitSha: string; artifactSha256?: string }>;
+          unverifiedScope: Array<{ check: string; reason: string; artifactSha256?: string }>;
+        } | null;
+      };
+      expect(detailJson.reviewReceipt).not.toBeNull();
+      expect(
+        detailJson.reviewReceipt?.verifiedScope.some(
+          (entry) =>
+            entry.check === "deliverable:deliv-nogit-1" ||
+            entry.gitSha === artifactSha256.slice(0, 12),
+        ),
+      ).toBe(false);
+      expect(detailJson.reviewReceipt?.unverifiedScope).toContainEqual({
+        check: "deliverable:deliv-nogit-1",
+        reason: "no_git_sha",
+        artifactSha256,
+      });
+
+      const mintedClaims: Array<{ role: string; sessionId: string; projectId: string | null }> = [];
+      const revokedTokens: string[] = [];
+      const capturedCommands: Array<Record<string, unknown>> = [];
+      const fakeRunner = {
+        providers: () => [
+          {
+            id: "claude",
+            displayName: "Claude",
+            capabilities: {
+              resume: true,
+              steer: false,
+              interrupt: true,
+              approvals: true,
+              userQuestions: false,
+              subagents: false,
+              rollback: false,
+              fork: false,
+              images: false,
+              planMode: false,
+              reasoningEffort: false,
+              mcp: true,
+              skills: false,
+              oneShot: true,
+            },
+            models: [{ id: "claude-sonnet", label: "Sonnet", efforts: [], isDefault: true }],
+          },
+        ],
+        request: async (command: Record<string, unknown>) => {
+          capturedCommands.push(command);
+          return { text: "ok-with-mcp", model: "claude-sonnet" };
+        },
+        isConnected: () => true,
+        runnerId: () => "home",
+        mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+      };
+      const executor = createRunnerBotModelExecutor(fakeRunner as never, {
+        mcpTokens: {
+          mint: (claims) => {
+            mintedClaims.push(claims);
+            return "cdm_minted_bot_oneshot_token_1234";
+          },
+          revoke: (token) => {
+            revokedTokens.push(token);
+          },
+        },
+      });
+      expect(executor).toBeDefined();
+      const out = await executor?.execute({
+        bot: created.bot,
+        binding: null,
+        prompt: "Read docs",
+        allowedMcpTools: ["docs.read"],
+      });
+      expect(out).toBe("ok-with-mcp");
+      expect(mintedClaims).toHaveLength(1);
+      expect(mintedClaims[0]?.role).toBe("agent");
+      expect(mintedClaims[0]?.sessionId).toMatch(/^bot:bot-no-git-sha:/);
+      expect(capturedCommands[0]?.mcpToken).toBe("cdm_minted_bot_oneshot_token_1234");
+      expect(revokedTokens).toEqual(["cdm_minted_bot_oneshot_token_1234"]);
+
+      await executor?.execute({
+        bot: created.bot,
+        binding: null,
+        prompt: "Dry run no tools",
+        allowedMcpTools: [],
+      });
+      expect(mintedClaims).toHaveLength(1);
+      expect(capturedCommands[1]?.mcpToken).toBeUndefined();
     } finally {
       h.close();
     }

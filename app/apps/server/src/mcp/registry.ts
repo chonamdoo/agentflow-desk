@@ -64,6 +64,18 @@ const SAFE_TOOL_ERROR_MESSAGES = new Set<string>([
   "upstream failed with [vault-redacted]",
 ]);
 
+const L9_STRICT_ERROR_TOOL_RE = /^(?:files|mcp_files|ext_|extension_|from_a_link)/i;
+const L9_STRICT_METHOD_RE = /^(?:files\/|io\.modelcontextprotocol\/|skills\/|tasks\/)/i;
+
+function isL9RedactedErrorPath(name: string, caller: ToolCaller): boolean {
+  return (
+    caller.requestState !== undefined ||
+    (caller.mcpMethod !== undefined && L9_STRICT_METHOD_RE.test(caller.mcpMethod)) ||
+    name.includes("/") ||
+    L9_STRICT_ERROR_TOOL_RE.test(name)
+  );
+}
+
 function scrubSecretPatterns(text: string, includeOpaque: boolean): string {
   if (isMcpRedactionDisabledForTest()) {
     return text;
@@ -260,6 +272,7 @@ export class ToolRegistry {
         );
         return { text: `${name} failed: ${errorMessage(error)}`, isError: true };
       }
+      const l9StrictPath = isL9RedactedErrorPath(name, caller);
       if (error instanceof ServiceError) {
         const redacted = redactMcpError(error, {
           event: "mcp_tool_call_error",
@@ -277,7 +290,17 @@ export class ToolRegistry {
         const safeReason = Object.hasOwn(SAFE_SERVICE_ERROR_REASONS, error.code)
           ? SAFE_SERVICE_ERROR_REASONS[error.code]
           : undefined;
-        return { text: safeReason ?? redacted.code ?? "internal_error", isError: true };
+        if (safeReason) {
+          return { text: safeReason, isError: true };
+        }
+        if (l9StrictPath || error.status >= 500 || error.code === "upstream_error") {
+          return { text: redacted.code ?? "internal_error", isError: true };
+        }
+        const scrubbed = scrubSecretPatterns(error.message, false);
+        if (scrubbed !== error.message) {
+          return { text: redacted.code ?? "internal_error", isError: true };
+        }
+        return { text: scrubbed, isError: true };
       }
       if (error instanceof ToolError) {
         const redacted = redactMcpError(error, {
@@ -289,7 +312,14 @@ export class ToolRegistry {
         if (SAFE_TOOL_ERROR_MESSAGES.has(error.message)) {
           return { text: error.message, isError: true };
         }
-        return { text: redacted.code ?? "tool_error", isError: true };
+        if (l9StrictPath) {
+          return { text: redacted.code ?? "tool_error", isError: true };
+        }
+        const scrubbed = scrubSecretPatterns(error.message, false);
+        if (scrubbed !== error.message) {
+          return { text: redacted.code ?? "tool_error", isError: true };
+        }
+        return { text: scrubbed, isError: true };
       }
       const redacted = redactMcpError(error, {
         event: "mcp_tool_call_error",

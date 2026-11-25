@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ProviderCapabilities, RunnerRecord } from "@codeden/contracts";
 import type { BotRecord } from "@codeden/contracts/bots";
 import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
+import type { McpTokenStore } from "../../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import { type RunnerPort, type RunnerRouter, runnerErrorCode } from "../../services/runner-port";
 import { runnerOneShot } from "../../services/utility";
@@ -83,6 +84,7 @@ export interface BotModelUtilityConfig {
 export interface CreateRunnerBotModelExecutorOptions {
   readonly disabledProviders?: readonly string[] | (() => readonly string[]);
   readonly utilityModel?: BotModelUtilityConfig | (() => BotModelUtilityConfig | undefined);
+  readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
   readonly settings?: () => {
     readonly providers?: { readonly disabled?: readonly string[] };
     readonly utilityModel?: BotModelUtilityConfig;
@@ -450,6 +452,14 @@ export function createRunnerBotModelExecutor(
       }
       let response: string;
       const allowedMcpTools = req.allowedMcpTools !== undefined ? [...req.allowedMcpTools] : [];
+      const mintedMcpToken =
+        allowedMcpTools.length > 0 && options?.mcpTokens
+          ? options.mcpTokens.mint({
+              role: "agent",
+              sessionId: `bot:${req.bot.botId}:${oneShotRequestId}`,
+              projectId: req.projectId ?? null,
+            })
+          : undefined;
       try {
         response = await awaitWithAbort(
           oneShot.oneShot(target.providerId, {
@@ -457,12 +467,16 @@ export function createRunnerBotModelExecutor(
             system: req.instructionsMd ?? req.bot.role,
             ...(model ? { model } : {}),
             allowedMcpTools,
+            ...(mintedMcpToken ? { mcpToken: mintedMcpToken } : {}),
             timeoutMs: LIVE_BOT_ONESHOT_TIMEOUT_MS,
             oneShotRequestId,
           }),
           req.signal,
         );
       } finally {
+        if (mintedMcpToken) {
+          options?.mcpTokens?.revoke(mintedMcpToken);
+        }
         req.signal?.removeEventListener("abort", onAbort);
       }
       const trimmed = response.trim();

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1173,6 +1174,137 @@ describe("routes/bots-p45", () => {
       expect(activations[0]?.skillId).toBe(skillId);
     } finally {
       opened.close();
+    }
+  });
+
+  it("discovers and registers remote MCP connectors via HTTP route and on startup with graceful fallback when unreachable", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "bots-p45-mcp-"));
+    const opened = openDatabase(":memory:");
+    let discoverHits = 0;
+    const mockMcpServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          id?: unknown;
+          method?: string;
+        };
+        if (body.method === "initialize" || body.method === "server/discover") {
+          discoverHits += 1;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                protocolVersion: "2026-07-28",
+                resources: {},
+                tools: { listChanged: false },
+                tasks: { list: {}, cancel: {} },
+                skills: {},
+                files: {},
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { ok: true } }));
+      });
+    });
+
+    await new Promise<void>((resolveListen) => {
+      mockMcpServer.listen(0, "127.0.0.1", () => resolveListen());
+    });
+    const addr = mockMcpServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const remoteMcpUrl = `http://127.0.0.1:${port}/mcp`;
+
+    try {
+      const botStore = new BotStore(opened.client);
+      botStore.createBot({
+        botId: "bot_mcp_remote",
+        slug: "mcp-remote-bot",
+        displayName: "MCP Remote Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256("soul-mcp-remote"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+
+      const botPlatform = createBotPlatformWiring({
+        db: opened.client,
+        homeDir,
+        runners: { home: () => ({}) as never } as never,
+      });
+      await botPlatform.extensionHost.init();
+
+      const app = new Hono();
+      const api = new Hono();
+      registerBotsP45Routes(api, {
+        db: opened.client,
+        homeDir,
+        botPlatform,
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+        heartbeatIntervalMs: 0,
+      });
+      app.route("/api", api);
+
+      const res = await app.request("/api/bots/bot_mcp_remote/mcp-connectors", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          connectorId: "remote_docs_mcp",
+          url: remoteMcpUrl,
+          verifiedReadOnly: true,
+        }),
+      });
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        ok: boolean;
+        connectorId: string;
+        discovered: boolean;
+        capabilities?: { skills?: unknown; tasks?: unknown };
+      };
+      expect(body.ok).toBe(true);
+      expect(body.connectorId).toBe("remote_docs_mcp");
+      expect(body.discovered).toBe(true);
+      expect(body.capabilities?.skills).toBeDefined();
+      expect(discoverHits).toBeGreaterThanOrEqual(1);
+      expect(botPlatform.nativeSkillServerIds.has("remote_docs_mcp")).toBe(true);
+
+      const restartedPlatform = createBotPlatformWiring({
+        db: opened.client,
+        homeDir,
+        runners: { home: () => ({}) as never } as never,
+      });
+      await restartedPlatform.extensionHost.init();
+      const bootDiscovery = await restartedPlatform.discoverBotConnectionMcpEndpoints();
+      expect(bootDiscovery).toEqual([{ serverId: "remote_docs_mcp", url: remoteMcpUrl, ok: true }]);
+      expect(restartedPlatform.nativeSkillServerIds.has("remote_docs_mcp")).toBe(true);
+
+      const unreachableRes = await app.request("/api/bots/bot_mcp_remote/mcp-connectors", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          connectorId: "offline_mcp",
+          url: "http://127.0.0.1:1/mcp",
+        }),
+      });
+      expect(unreachableRes.status).toBe(201);
+      const unreachableBody = (await unreachableRes.json()) as {
+        ok: boolean;
+        discovered: boolean;
+        discoveryError?: string;
+      };
+      expect(unreachableBody.ok).toBe(true);
+      expect(unreachableBody.discovered).toBe(false);
+      expect(unreachableBody.discoveryError).toBeTruthy();
+    } finally {
+      await new Promise<void>((resolveClose) => mockMcpServer.close(() => resolveClose()));
+      opened.close();
+      rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

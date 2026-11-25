@@ -6,11 +6,14 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveAfdeskFlags } from "../src/afdesk-flags";
+import { openDatabase } from "../src/db/client";
 import { NetworkAccess } from "../src/network/access";
 import { setSocketIngress } from "../src/network/ingress";
 import type { BindHost, HttpListener } from "../src/network/listener";
 import { RemoteAccessStore } from "../src/network/store";
 import { TailscaleMobileManager } from "../src/network/tailscale-mobile";
+import { createBotRealtimeBroadcaster } from "../src/realtime/bot-events";
+import { agUiRoutes } from "../src/routes/ag-ui";
 import { authRoutes, networkRoutes } from "../src/routes/network";
 import { errorResponse } from "../src/routes/validate";
 import { loopbackOrigins, securityMiddleware } from "../src/security";
@@ -252,7 +255,23 @@ function createRouteTestHarness(opts: {
           ownHosts: () => network.ownHosts(),
           port: () => PORT,
           sessionCookieName: routeCtx.sessionCookie,
-          verifySession: (t) => network.store.verifySession(t),
+          verifySession: (t) => {
+            const session = network.store.verifySession(t);
+            return session && session.scope === undefined ? session : undefined;
+          },
+          verifyBearerSession: (t, host) => {
+            if (!t) return undefined;
+            const session = network.store.verifySession(t);
+            if (!session?.scope || !session.boundHost) return undefined;
+            if (session.boundHost.trim().toLowerCase() !== host.trim().toLowerCase()) {
+              return undefined;
+            }
+            return {
+              id: session.id,
+              scope: session.scope,
+              boundHost: session.boundHost,
+            };
+          },
         },
         tailscale: tailscale
           ? {
@@ -702,5 +721,253 @@ describe("Network mobile pairing & Tailscale probe routes (integration)", () => 
     expect(exchanged.sessionToken).toMatch(/^cds_/);
     expect(exchanged.boundHost).toBe(MAGIC_DNS);
     expect(exchanged.scope).toBe("mobile:standard");
+  });
+
+  it("authenticates minted mobile Bearer sessions through remoteGate on allowed routes + AG-UI SSE and fails closed on wrong host, denied paths, or readonly mutations", async () => {
+    const dir = createTempDir();
+    const store = new RemoteAccessStore(join(dir, "remote-access.json"));
+    const listener = new FakeListener();
+    const network = new NetworkAccess({
+      store,
+      listener: listener as unknown as HttpListener,
+      interfaces: () => ({
+        en0: [
+          {
+            address: LAN_IP,
+            family: "IPv4",
+            internal: false,
+            netmask: "255.255.255.0",
+            mac: "00:00:00:00:00:00",
+            cidr: `${LAN_IP}/24`,
+          },
+        ],
+        utun3: [
+          {
+            address: TS_IP,
+            family: "IPv4",
+            internal: false,
+            netmask: "255.192.0.0",
+            mac: "00:00:00:00:00:00",
+            cidr: `${TS_IP}/10`,
+          },
+        ],
+      }),
+      enabled: true,
+    });
+    await network.setPassword({ password: "maple-river-quiet-orbit-candle" });
+    await network.setEnabled(true);
+
+    const opened = openDatabase(":memory:");
+    const now = Date.now();
+    opened.client
+      .prepare(
+        `INSERT INTO bots (
+           bot_id, slug, display_name, kind, role, soul_sha256,
+           autonomy_level, exec_tier, policy_epoch, state, created_at, updated_at
+         ) VALUES ('bot_mobile_1', 'mobile-bot', 'Mobile Bot', 'primary', 'ops', ?, 1, 1, 1, 'active', ?, ?)`,
+      )
+      .run("a".repeat(64), now, now);
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: { broadcastBotEvent: () => {} },
+    });
+
+    const routeCtx = {
+      network,
+      probeTailscale: async () =>
+        makeConnectedProbe({
+          magicDnsName: null,
+          httpsServeEnabled: false,
+          tailscaleIpv4: TS_IP,
+          tailscaleIps: [TS_IP],
+        }),
+      sessionCookie: () => `codeden_session_${PORT}`,
+      tokenCookie: () => `codeden_token_${PORT}`,
+      token: INSTALL_TOKEN,
+      flags: resolveAfdeskFlags({ remoteAccess: true }),
+    };
+
+    const app = new Hono();
+    const base = new Set(loopbackOrigins(PORT));
+    app.use(
+      "*",
+      securityMiddleware({
+        token: INSTALL_TOKEN,
+        cookieName: routeCtx.tokenCookie,
+        allowedOrigins: () =>
+          new Set([...base, ...[...network.ownHosts()].map((h) => `http://${h}:${PORT}`)]),
+        publicPaths: new Set(["/api/health"]),
+        loopbackOnlyPaths: new Set(["/mcp"]),
+        remote: {
+          enabled: () => network.enabled,
+          ownHosts: () => network.ownHosts(),
+          port: () => PORT,
+          sessionCookieName: routeCtx.sessionCookie,
+          verifySession: (t) => {
+            const session = network.store.verifySession(t);
+            return session && session.scope === undefined ? session : undefined;
+          },
+          verifyBearerSession: (t, host) => {
+            if (!t) return undefined;
+            const session = network.store.verifySession(t);
+            if (!session?.scope || !session.boundHost) return undefined;
+            if (session.boundHost.trim().toLowerCase() !== host.trim().toLowerCase()) {
+              return undefined;
+            }
+            return {
+              id: session.id,
+              scope: session.scope,
+              boundHost: session.boundHost,
+            };
+          },
+        },
+      }),
+    );
+
+    const api = new Hono()
+      .onError((err, c) => errorResponse(err, c))
+      .route("/network", networkRoutes(routeCtx))
+      .route("/auth", authRoutes(routeCtx))
+      .route("/ag-ui", agUiRoutes({ db: opened.client, broadcaster }))
+      .get("/bots", (c) => c.json({ bots: ["bot_mobile_1"] }))
+      .post("/bots/bot_mobile_1/runs", (c) => c.json({ started: true }))
+      .get("/secrets", (c) => c.json({ secret: "should-not-reach" }));
+    app.route("/api", api);
+
+    const sendReq = (
+      path: string,
+      reqOpts: {
+        method?: string;
+        peer?: string;
+        host?: string;
+        headers?: Record<string, string>;
+        body?: unknown;
+      } = {},
+    ) => {
+      const headers = new Headers(reqOpts.headers);
+      const host = reqOpts.host ?? `127.0.0.1:${PORT}`;
+      if (!headers.has("host")) headers.set("host", host);
+      let body: string | undefined;
+      if (reqOpts.body !== undefined) {
+        body = JSON.stringify(reqOpts.body);
+        if (!headers.has("content-type")) headers.set("content-type", "application/json");
+      }
+      return Promise.resolve(
+        app.request(
+          `http://${host}${path}`,
+          { method: reqOpts.method ?? "GET", headers, body },
+          { incoming: { socket: { remoteAddress: reqOpts.peer ?? "127.0.0.1" } } },
+        ),
+      );
+    };
+
+    try {
+      const readonlyPairRes = await sendReq("/api/network/mobile-pair", {
+        method: "POST",
+        headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+        body: { scope: "mobile:readonly", deviceLabel: "Pixel Readonly" },
+      });
+      expect(readonlyPairRes.status).toBe(200);
+      const readonlyPair = (await readonlyPairRes.json()) as MobilePairResponse;
+      const readonlyToken = new URL(readonlyPair.pairUri).searchParams.get("token");
+      expect(readonlyToken).toMatch(/^cds_/);
+      expect(readonlyPair.pairing?.host).toBe(`${TS_IP}:${PORT}`);
+
+      const standardPairRes = await sendReq("/api/network/mobile-pair", {
+        method: "POST",
+        headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+        body: { scope: "mobile:standard", deviceLabel: "Pixel Standard" },
+      });
+      expect(standardPairRes.status).toBe(200);
+      const standardPair = (await standardPairRes.json()) as MobilePairResponse;
+      const standardToken = new URL(standardPair.pairUri).searchParams.get("token");
+      expect(standardToken).toMatch(/^cds_/);
+
+      const allowedBots = await sendReq("/api/bots", {
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${readonlyToken}` },
+      });
+      expect(allowedBots.status).toBe(200);
+
+      const agUiRes = await sendReq("/api/ag-ui/bots/bot_mobile_1/stream?once=1", {
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${readonlyToken}` },
+      });
+      expect(agUiRes.status).toBe(200);
+      expect(agUiRes.headers.get("content-type")).toContain("text/event-stream");
+      const sseBody = await agUiRes.text();
+      expect(sseBody).toContain("STATE_SNAPSHOT");
+
+      const wrongOwnHost = await sendReq("/api/bots", {
+        peer: REMOTE_PEER,
+        host: `${LAN_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${readonlyToken}` },
+      });
+      expect(wrongOwnHost.status).toBe(401);
+
+      const foreignHost = await sendReq("/api/bots", {
+        peer: REMOTE_PEER,
+        host: `evil.example:${PORT}`,
+        headers: { authorization: `Bearer ${readonlyToken}` },
+      });
+      expect(foreignHost.status).toBe(403);
+
+      const deniedSecrets = await sendReq("/api/secrets", {
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${standardToken}` },
+      });
+      expect(deniedSecrets.status).toBe(403);
+
+      const deniedNetwork = await sendReq("/api/network/mobile-pair", {
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${standardToken}` },
+      });
+      expect(deniedNetwork.status).toBe(403);
+
+      const readonlyMutation = await sendReq("/api/bots/bot_mobile_1/runs", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${readonlyToken}` },
+        body: {},
+      });
+      expect(readonlyMutation.status).toBe(403);
+
+      const standardMutation = await sendReq("/api/bots/bot_mobile_1/runs", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${standardToken}` },
+        body: {},
+      });
+      expect(standardMutation.status).toBe(200);
+
+      const mobileAsCookie = await sendReq("/api/bots", {
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { cookie: `codeden_session_${PORT}=${readonlyToken}` },
+      });
+      expect(mobileAsCookie.status).toBe(401);
+
+      const signInRes = await sendReq("/api/auth/sign-in", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${LAN_IP}:${PORT}`,
+        body: { password: "maple-river-quiet-orbit-candle" },
+      });
+      expect(signInRes.status).toBe(200);
+      const cookieHeader = (signInRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const cookieBots = await sendReq("/api/bots", {
+        peer: REMOTE_PEER,
+        host: `${LAN_IP}:${PORT}`,
+        headers: { cookie: cookieHeader },
+      });
+      expect(cookieBots.status).toBe(200);
+    } finally {
+      opened.close();
+    }
   });
 });

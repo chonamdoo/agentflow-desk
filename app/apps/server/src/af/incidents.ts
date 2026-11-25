@@ -26,9 +26,24 @@ import { badRequest, conflict, notFound, ServiceError } from "../services/errors
 import type { AfDiagnosticsTracker } from "./diagnostics";
 import { type IncidentTrackingStore, MemoryIncidentTrackingStore } from "./incident-tracking-store";
 import type { AfInvokeFn, AfResult } from "./routes-table";
+import { AfToolsError } from "./tools";
 
 const AF_INCIDENT_READ_TIMEOUT_MS = 30_000;
 const AF_INCIDENT_WRITE_TIMEOUT_MS = 60_000;
+
+const EMPTY_INCIDENT_LIST: AfIncidentListResponse = AfIncidentListResponse.parse({});
+
+const UNINITIALIZED_INCIDENT_DETAIL_RE =
+  /not initialized|does not exist|no such file|enoent|not found|state.?root|unrecognized subcommand|unknown subcommand/i;
+
+function isUnavailableAfError(error: unknown): boolean {
+  if (error instanceof AfToolsError) return true;
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+  }
+  return false;
+}
 
 const DEFAULT_PUBLISH_CONFIG = AfIncidentPublishConfig.parse({
   schema: 1,
@@ -100,7 +115,21 @@ export class AfIncidentService {
   }
 
   async listIncidents(): Promise<AfIncidentListResponse> {
-    const res = await this.runRead(["incident", "list", "--include-private", "--json"]);
+    let res: AfResult;
+    try {
+      res = await this.runRead(["incident", "list", "--include-private", "--json"]);
+    } catch (error) {
+      if (isUnavailableAfError(error)) {
+        return structuredClone(EMPTY_INCIDENT_LIST);
+      }
+      throw error;
+    }
+    if (res.code !== 0 && !res.timedOut) {
+      const detail = (res.stderr || res.stdout).trim();
+      if (detail.length === 0 || UNINITIALIZED_INCIDENT_DETAIL_RE.test(detail)) {
+        return structuredClone(EMPTY_INCIDENT_LIST);
+      }
+    }
     return parseAfJson(res, "incident list", AfIncidentListResponse.parse);
   }
 
@@ -114,7 +143,16 @@ export class AfIncidentService {
     config: AfIncidentPublishConfig;
     ledger: AfIncidentDispatchLedger;
   }> {
-    const res = await this.runRead(["incident", "publish-status", "--json"]);
+    let res: AfResult;
+    try {
+      res = await this.runRead(["incident", "publish-status", "--json"]);
+    } catch {
+      return {
+        publishSupported: false,
+        config: structuredClone(DEFAULT_PUBLISH_CONFIG),
+        ledger: structuredClone(DEFAULT_DISPATCH_LEDGER),
+      };
+    }
     if (res.timedOut || res.code !== 0) {
       return {
         publishSupported: false,

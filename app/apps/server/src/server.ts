@@ -346,6 +346,7 @@ async function startServerWithLock(
         db: database.client,
         runners,
         botId,
+        options: { mcpTokens: services.mcpTokens },
       }),
     broadcaster: botBroadcaster,
     delegationManager: botPlatform.delegationManager ?? undefined,
@@ -531,6 +532,7 @@ async function startServerWithLock(
       tasks: { list: {}, cancel: {} },
     },
   });
+  await botPlatform.discoverBotConnectionMcpEndpoints({ log });
   const lock: ServerLock = {
     pid: process.pid,
     port,

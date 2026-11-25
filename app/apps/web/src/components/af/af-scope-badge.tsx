@@ -18,12 +18,13 @@ export function isBestEffortStdout(stdout: string | null | undefined): boolean {
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
+    let parsed: { guarantee?: unknown } | null = null;
     try {
-      const parsed = JSON.parse(trimmed) as { guarantee?: unknown };
-      if (parsed.guarantee === "best_effort") return true;
+      parsed = JSON.parse(trimmed) as { guarantee?: unknown };
     } catch {
-      continue;
+      parsed = null;
     }
+    if (parsed?.guarantee === "best_effort") return true;
   }
   return false;
 }

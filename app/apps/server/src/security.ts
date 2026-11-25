@@ -51,6 +51,10 @@ export interface RemoteAuth {
   sessionCookieName(): string;
   /** The live session for a token, if any. */
   verifySession(token: string | undefined): { id: string } | undefined;
+  verifyBearerSession?(
+    token: string | undefined,
+    host: string,
+  ): AuthenticatedMobileSession | undefined;
 }
 
 export interface TailscaleIngressAuth {
@@ -392,6 +396,7 @@ async function remoteGate(
   opts: SecurityOptions,
 ): Promise<Response | undefined> {
   const path = c.req.path;
+  const method = c.req.method.toUpperCase();
   if (opts.loopbackOnlyPaths?.has(path)) return c.text("Not found", 404);
   if (path === "/api/health" || AUTH_PATHS.has(path) || PWA_FILES.has(path)) {
     await next();
@@ -401,6 +406,57 @@ async function remoteGate(
   if (session) {
     await next();
     return;
+  }
+  const bearer = extractBearerToken(c);
+  if (bearer && opts.remote?.verifyBearerSession) {
+    const host = c.req.header("host")?.trim().toLowerCase() ?? "";
+    const mobileSession = opts.remote.verifyBearerSession(bearer, host);
+    if (mobileSession) {
+      if (isLoopbackOnlyPath(path, opts.loopbackOnlyPaths)) {
+        return c.text("Not found", 404);
+      }
+      if (isTailscaleDeniedPath(method, path)) {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "This endpoint is restricted to the local machine.",
+            },
+          },
+          403,
+        );
+      }
+      if (path !== "/ws" && c.req.header("upgrade")?.trim()) {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "Only the primary event WebSocket is reachable for mobile sessions.",
+            },
+          },
+          403,
+        );
+      }
+      if (
+        mobileSession.scope === "mobile:readonly" &&
+        method !== "GET" &&
+        method !== "HEAD" &&
+        !(method === "POST" && isReadOnlyAllowedPostPath(path))
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "mobile_scope_denied",
+              message: "Read-only mobile session cannot perform mutations.",
+            },
+          },
+          403,
+        );
+      }
+      setRequestMobileSession(c.req.raw, mobileSession);
+      await next();
+      return;
+    }
   }
   // The UI itself is public (it is the open-source bundle): it shows the sign-in page.
   if (isShellRequest(c)) {

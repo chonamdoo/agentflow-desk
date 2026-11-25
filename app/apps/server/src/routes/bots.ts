@@ -95,6 +95,7 @@ import {
   BotWorktreeManagerError,
 } from "../bots/worktrees/bot-worktree-manager";
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
+import type { McpTokenStore } from "../mcp/tokens";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import { cronError, nextOccurrence } from "../services/automations/cron";
 import type { RunnerPort, RunnerRouter } from "../services/runner-port";
@@ -123,6 +124,7 @@ export interface BotsRoutesDeps {
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly runner?: RunnerPort;
   readonly runners?: RunnerRouter;
+  readonly mcpTokens?: Pick<McpTokenStore, "mint" | "revoke">;
   readonly resolveHostRunner?: (hostId: string) => RunnerPort | null | undefined;
   readonly onRoutineScheduleUpdated?: (entry: RoutineScheduleEntry) => void;
   readonly settings?: Pick<SettingsStore, "get">;
@@ -201,6 +203,8 @@ const ConnectionInputSchema = z
     toolManifestSha256: Sha256HexSchema,
     verifiedReadOnly: z.boolean().default(false),
     vaultRef: VaultRefSchema.nullable().default(null),
+    endpointUrl: z.string().trim().url().max(2048).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 
@@ -963,10 +967,15 @@ function resolveBotReviewReceipt(
   const verifiedScope: Array<{
     readonly check: string;
     readonly gitSha: string;
+    readonly artifactSha256?: string;
     readonly environment: string;
     readonly result: string;
   }> = [];
-  const unverifiedScope: Array<{ readonly check: string; readonly reason: string }> = [];
+  const unverifiedScope: Array<{
+    readonly check: string;
+    readonly reason: string;
+    readonly artifactSha256?: string;
+  }> = [];
 
   const receiptGitShaByDeliverableId = new Map<string, string>();
   const receiptGitShaByRunId = new Map<string, string>();
@@ -1059,16 +1068,16 @@ function resolveBotReviewReceipt(
         receiptGitShaByRunId.get(d.runId) ??
         worktreeShaByRunId.get(d.runId) ??
         null;
-      const ownArtifactHash = /^[0-9a-f]{64}$/i.test(d.artifactSha256)
-        ? d.artifactSha256.slice(0, 12)
-        : null;
-      const resolvedSha = ownGitSha ? ownGitSha.slice(0, 12) : ownArtifactHash;
-      if (resolvedSha) {
+      const validArtifactSha256 = /^[0-9a-f]{64}$/i.test(d.artifactSha256)
+        ? d.artifactSha256
+        : undefined;
+      if (ownGitSha) {
         const deliverableCheck = `deliverable:${d.deliverableId}`;
         if (!verifiedScope.some((entry) => entry.check === deliverableCheck)) {
           verifiedScope.push({
             check: deliverableCheck,
-            gitSha: resolvedSha,
+            gitSha: ownGitSha.slice(0, 12),
+            ...(validArtifactSha256 ? { artifactSha256: validArtifactSha256 } : {}),
             environment: d.type,
             result: d.signoffRequired && !d.signoffApprovalId ? "sealed_pending_signoff" : "sealed",
           });
@@ -1076,7 +1085,8 @@ function resolveBotReviewReceipt(
       } else {
         unverifiedScope.push({
           check: `deliverable:${d.deliverableId}`,
-          reason: "검증 가능한 커밋 또는 아티팩트 해시가 없습니다.",
+          reason: "no_git_sha",
+          ...(validArtifactSha256 ? { artifactSha256: validArtifactSha256 } : {}),
         });
       }
       if (d.signoffRequired && !d.signoffApprovalId) {
@@ -2680,6 +2690,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           : (skillInstructionsBlock ?? baseInstructionsMd);
       const modelExecutor = createRunnerBotModelExecutor(hostResolution.runner, {
         ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+        ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
       });
       const effectivePrompt = isDryRun
         ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
@@ -3213,6 +3224,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         }
         const executor = createRunnerBotModelExecutor(hostResolution.runner, {
           ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+          ...(deps.mcpTokens ? { mcpTokens: deps.mcpTokens } : {}),
         });
         if (!executor) {
           return c.json(
@@ -3773,11 +3785,31 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             patch.connections !== undefined;
           let epochBumped = false;
           if (hasPermissionChange) {
+            const normalizedConnections = patch.connections?.map((conn) => {
+              let vaultRef = conn.vaultRef;
+              if (!vaultRef && conn.endpointUrl && deps.botPlatform) {
+                const payload = JSON.stringify({
+                  serverId: conn.connectorId,
+                  url: conn.endpointUrl,
+                  ...(conn.headers ? { headers: conn.headers } : {}),
+                });
+                const rawRef = deps.botPlatform.ports.vault.put(
+                  Buffer.from(payload, "utf8"),
+                ).vaultRef;
+                vaultRef = rawRef.startsWith("vault:") ? rawRef : `vault:${rawRef}`;
+              }
+              return {
+                connectorId: conn.connectorId,
+                toolManifestSha256: conn.toolManifestSha256,
+                verifiedReadOnly: conn.verifiedReadOnly,
+                vaultRef,
+              };
+            });
             botStore.updatePermissions(botId, {
               autonomyLevel: patch.autonomyLevel,
               capabilities: patch.capabilities,
               guards: patch.guards,
-              connections: patch.connections,
+              connections: normalizedConnections,
             });
             epochBumped = true;
           }
@@ -3854,6 +3886,27 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             botId: updated.botId,
             previousState: existing.state,
             state: updated.state,
+          });
+        }
+
+        if (patch.connections && patch.connections.length > 0 && deps.botPlatform) {
+          for (const conn of patch.connections) {
+            if (conn.endpointUrl) {
+              try {
+                await deps.botPlatform.discoverAndRegisterMcpEndpoint(conn.connectorId, {
+                  url: conn.endpointUrl,
+                  ...(conn.headers ? { headers: conn.headers } : {}),
+                });
+              } catch (err) {
+                console.warn(
+                  `MCP connector discovery failed for '${conn.connectorId}': ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
+          }
+          await deps.botPlatform.discoverBotConnectionMcpEndpoints({
+            botId,
+            log: (msg) => console.warn(msg),
           });
         }
 
