@@ -102,7 +102,7 @@ export function validateExtensionEnvelope(input: unknown): NormalizedExtensionEn
     }
   }
 
-  if (typeof root.schema !== "number" || !Number.isInteger(root.schema) || root.schema < 0) {
+  if (typeof root.schema !== "number" || !Number.isSafeInteger(root.schema) || root.schema < 0) {
     throw new EnvelopeValidateError("invalid_envelope", "extension 'schema' must be an integer");
   }
   if (root.schema !== 1) {
@@ -222,24 +222,35 @@ export function validateSubscriptionEnvelope(input: unknown): NormalizedSubscrip
 
   let inputTaint: 0 | 1 = 0;
   if (root.taint !== undefined) {
-    if (root.taint !== 0 && root.taint !== 1) {
+    if (typeof root.taint !== "number" || (root.taint !== 0 && root.taint !== 1)) {
       throw new EnvelopeValidateError("invalid_envelope", "subscription 'taint' must be 0 or 1");
     }
-    inputTaint = root.taint;
+    inputTaint = root.taint === 1 ? 1 : 0;
   }
 
-  const rawCeiling = root.authorityCeiling ?? root.authority_ceiling;
+  const hasCamelCeiling =
+    Object.hasOwn(root, "authorityCeiling") && root.authorityCeiling !== undefined;
+  const hasSnakeCeiling =
+    Object.hasOwn(root, "authority_ceiling") && root.authority_ceiling !== undefined;
+  if (hasCamelCeiling && hasSnakeCeiling) {
+    throw new EnvelopeValidateError(
+      "invalid_envelope",
+      "conflicting duplicate keys 'authorityCeiling' and 'authority_ceiling'",
+    );
+  }
+  const hasCeiling = hasCamelCeiling || hasSnakeCeiling;
+  const rawCeiling = hasCamelCeiling ? root.authorityCeiling : root.authority_ceiling;
   let inputCeiling = 1;
-  if (rawCeiling !== undefined) {
+  if (hasCeiling) {
     if (
       typeof rawCeiling !== "number" ||
-      !Number.isInteger(rawCeiling) ||
+      !Number.isSafeInteger(rawCeiling) ||
       rawCeiling < 0 ||
       rawCeiling > 3
     ) {
       throw new EnvelopeValidateError("invalid_envelope", "authorityCeiling must be integer 0..=3");
     }
-    inputCeiling = rawCeiling;
+    inputCeiling = rawCeiling === 0 ? 0 : rawCeiling;
   }
 
   const taint: 0 | 1 = inputTaint === 1 || trust === "untrusted" || source === "watch" ? 1 : 0;

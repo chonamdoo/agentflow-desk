@@ -1,26 +1,48 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderSessionError } from "../src/adapter";
 import {
   assertScopeSupported,
   computeShimReport,
   EnvelopeValidateError,
+  fromSubscriptionStepWire,
   MAX_MCP_REDACT_INPUT_BYTES,
   McpRedactError,
   redactMcpTarget,
+  resolveNativeProviderExecInfo,
   SCOPE_TIER_BY_PROVIDER,
   SkillManifestError,
   SubscriptionFsmError,
   scopeTierForProvider,
   stepSubscription,
+  subscriptionStep,
+  toSubscriptionStepWire,
   validateEnvelope,
   verifySkillManifest,
 } from "../src/index";
 
 const RELEASE_BINARY = resolve(import.meta.dirname, "../../../../target/release/af-provider-exec");
+const PROVIDERS_DIST = resolve(import.meta.dirname, "../dist/index.js");
+const EXT_MCP_FILES_URL = pathToFileURL(
+  resolve(import.meta.dirname, "../../../../extensions/ext-mcp-files/index.mjs"),
+).href;
+const EXT_MCP_TASKS_URL = pathToFileURL(
+  resolve(import.meta.dirname, "../../../../extensions/ext-mcp-tasks/index.mjs"),
+).href;
 
 function runRustCli(
   args: readonly string[],
@@ -237,25 +259,220 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
     );
     expect(rustStep.status).toBe(0);
     const tsStep = stepSubscription({ state: "closing", event: "push" });
-    expect(JSON.parse(rustStep.stdout)).toEqual({
-      next_state: tsStep.nextState,
-      action: tsStep.action,
-      reason: tsStep.reason,
-    });
+    expect(subscriptionStep).toBe(stepSubscription);
+    const wire = toSubscriptionStepWire(tsStep);
+    expect(JSON.parse(rustStep.stdout)).toEqual(wire);
+    expect(fromSubscriptionStepWire(wire)).toEqual(tsStep);
+    expect(fromSubscriptionStepWire(tsStep)).toEqual(tsStep);
     expect(() => stepSubscription({ state: "closed", event: "handler_settled" })).toThrow(
       SubscriptionFsmError,
     );
   });
 
-  it("proves Rust bench completes all hotpaths and beats Node/Bun CLI invocation wall-time", () => {
-    const res = runRustCli(["bench", "--iterations", "200", "--require-runtime", "node"]);
+  it("resolves packaged dist/bin/af-provider-exec across all packaged layouts without source fallback", async () => {
+    expect(existsSync(RELEASE_BINARY)).toBe(true);
+    expect(existsSync(PROVIDERS_DIST)).toBe(true);
+
+    const layouts: Array<{ relModule: string; relBin: string; useResources?: boolean }> = [
+      { relModule: "pkg", relBin: "pkg/dist/bin/af-provider-exec" },
+      { relModule: "pkg/dist", relBin: "pkg/dist/bin/af-provider-exec" },
+      { relModule: "pkg/dist/chunks", relBin: "pkg/dist/bin/af-provider-exec" },
+      { relModule: "pkg/empty", relBin: "resources/bin/af-provider-exec", useResources: true },
+    ];
+
+    for (const layout of layouts) {
+      const root = mkdtempSync(join(tmpdir(), "af-b12-layout-"));
+      dirs.push(root);
+      const modDir = join(root, layout.relModule);
+      const binPath = join(root, layout.relBin);
+      mkdirSync(modDir, { recursive: true });
+      mkdirSync(resolve(binPath, ".."), { recursive: true });
+      copyFileSync(RELEASE_BINARY, binPath);
+      chmodSync(binPath, 0o755);
+
+      const resolved = resolveNativeProviderExecInfo(undefined, {
+        moduleDir: modDir,
+        resourcesPath: layout.useResources ? join(root, "resources") : undefined,
+        allowSourceFallback: false,
+      });
+      expect(resolved?.path).toBe(binPath);
+    }
+
+    const isolated = mkdtempSync(join(tmpdir(), "af-b12-isolated-"));
+    dirs.push(isolated);
+    const distDir = join(isolated, "dist");
+    const binDir = join(distDir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const copiedEntry = join(isolated, "entry.mjs");
+    const copiedBin = join(binDir, "af-provider-exec");
+    copyFileSync(RELEASE_BINARY, copiedBin);
+    chmodSync(copiedBin, 0o755);
+
+    const requireFromVitest = createRequire(import.meta.resolve("vitest"));
+    const viteEntry = requireFromVitest.resolve("vite");
+    const { rolldown } = createRequire(viteEntry)("rolldown") as {
+      rolldown: (opts: { input: string; platform: string; external: RegExp[] }) => Promise<{
+        write: (opts: { file: string; format: string }) => Promise<void>;
+        close: () => Promise<void>;
+      }>;
+    };
+    const bundle = await rolldown({
+      input: resolve(import.meta.dirname, "../src/util/execution-envelope.ts"),
+      platform: "node",
+      external: [/^node:/],
+    });
+    try {
+      await bundle.write({ file: copiedEntry, format: "esm" });
+    } finally {
+      await bundle.close();
+    }
+
+    const probeOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          'import { pathToFileURL } from "node:url";',
+          `const mod = await import(pathToFileURL(${JSON.stringify(copiedEntry)}).href);`,
+          "const info = mod.resolveNativeProviderExecInfo();",
+          "process.stdout.write(JSON.stringify(info ?? null));",
+        ].join("\n"),
+      ],
+      {
+        cwd: isolated,
+        env: { PATH: process.env.PATH ?? "" },
+        encoding: "utf8",
+      },
+    );
+    const parsed = JSON.parse(probeOut) as { path: string } | null;
+    expect(parsed).not.toBeNull();
+    expect(realpathSync(parsed?.path ?? "")).toBe(realpathSync(copiedBin));
+  });
+
+  it("strips requestState/signed URLs in ext-mcp-files and forwards request in ext-mcp-tasks", async () => {
+    const filesMod = (await import(EXT_MCP_FILES_URL)) as {
+      createExtension: (host: Record<string, unknown>) => {
+        invoke: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      };
+    };
+    const logged: Array<Record<string, unknown>> = [];
+    const uploadArgs: Array<Record<string, unknown>> = [];
+    const filesExt = filesMod.createExtension({
+      metadata: { scope: "test" },
+      shim: () => {},
+      log: (entry: Record<string, unknown>) => logged.push(entry),
+      ports: {
+        fileBridge: {
+          handleUpload: async (args: Record<string, unknown>) => {
+            uploadArgs.push(args);
+            return {
+              ok: true,
+              fileId: "file-1",
+              bytes: 128,
+              requestState: "CANARY_SECRET_STATE",
+              url: "https://secret.example/upload",
+              signedUrl: "https://secret.example/signed",
+              headers: { Authorization: "Bearer SECRET" },
+              form: { token: "FORM_SECRET" },
+              nested: { requestState: "NESTED_SECRET", url: "https://nested.example" },
+            };
+          },
+          handleDownload: async () => ({
+            ok: true,
+            bytes: 64,
+            requestState: "DL_SECRET",
+            signedUrl: "https://secret.example/dl",
+            headers: { Cookie: "a=b" },
+          }),
+        },
+      },
+    });
+
+    const uploadRes = await filesExt.invoke({
+      operation: "files/upload",
+      serverId: "srv-1",
+      botId: "bot-1",
+      runId: "run-1",
+      toolName: "write_file",
+      toolArguments: { path: "a.txt" },
+      connectorOrigin: "https://mcp.example",
+      uploadRequired: { uploads: [{ url: "https://secret.example/upload" }] },
+    });
+    const uploadText = JSON.stringify(uploadRes);
+    expect(uploadText).not.toContain("requestState");
+    expect(uploadText).not.toContain("signedUrl");
+    expect(uploadText).not.toContain("CANARY_SECRET_STATE");
+    expect(uploadText).not.toContain("headers");
+    expect(uploadText).not.toContain("form");
+    expect(uploadRes.result).toEqual({ ok: true, fileId: "file-1", bytes: 128, nested: {} });
+    expect(uploadArgs[0]).toMatchObject({
+      serverId: "srv-1",
+      toolName: "write_file",
+      toolArguments: { path: "a.txt" },
+      connectorOrigin: "https://mcp.example",
+    });
+
+    const dlRes = await filesExt.invoke({
+      operation: "files/download",
+      serverId: "srv-1",
+      botId: "bot-1",
+      runId: "run-1",
+      downloads: [{ url: "https://secret.example/dl" }],
+    });
+    expect(dlRes.result).toEqual({ ok: true, bytes: 64 });
+    expect(logged.length).toBe(2);
+
+    const tasksMod = (await import(EXT_MCP_TASKS_URL)) as {
+      createExtension: (host: Record<string, unknown>) => {
+        invoke: (req: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      };
+    };
+    let capturedArgs: unknown[] = [];
+    const tasksExt = tasksMod.createExtension({
+      metadata: { scope: "test" },
+      shim: () => {},
+      log: () => {},
+      ports: {
+        taskLedger: {
+          updateTask: async (...args: unknown[]) => {
+            capturedArgs = args;
+            return { taskId: "t-1", status: "working" };
+          },
+        },
+      },
+    });
+    const updateReq = {
+      operation: "tasks/update",
+      serverId: "srv-1",
+      taskId: "t-1",
+      inputResponses: { ok: true },
+      approval: { token: "approved" },
+    };
+    const updateRes = await tasksExt.invoke(updateReq);
+    expect(updateRes.ok).toBe(true);
+    expect(capturedArgs).toEqual(["srv-1", "t-1", { ok: true }, updateReq]);
+  });
+
+  it("proves Rust bench beats compiled TS twins across all parity hotpaths and CLI wall-time", () => {
+    const res = runRustCli(["bench", "--iterations", "200", "--require-runtime", "all"]);
     expect(res.status).toBe(0);
     const report = JSON.parse(res.stdout) as {
       ok: boolean;
-      rust: Record<string, { total_ms?: number }> & { total_ms: number };
+      rust: Record<string, { total_ms?: number }> & { total_ms: number; startup_ms: number };
       comparisons: {
-        node: { available: boolean; process_wall_ms: number };
-        bun: { available: boolean; process_wall_ms?: number };
+        node: {
+          available: boolean;
+          startup_ms: number;
+          in_process: { total_ms: number };
+          per_path_speedup: Record<string, number>;
+        };
+        bun: {
+          available: boolean;
+          startup_ms: number;
+          in_process: { total_ms: number };
+          per_path_speedup: Record<string, number>;
+        };
       };
     };
     expect(report.ok).toBe(true);
@@ -275,15 +492,56 @@ describe("Phase-5 TS twins and Rust af-provider-exec CLI integration", () => {
       expect(report.rust[key]).toBeDefined();
     }
     expect(report.comparisons.node.available).toBe(true);
-    expect(report.rust.total_ms).toBeLessThan(report.comparisons.node.process_wall_ms);
-
-    const rustWallStart = performance.now();
-    const single = runRustCli(["subscription-step", "--stdin"], '{"state":"open","event":"push"}');
-    const rustWallMs = performance.now() - rustWallStart;
-    expect(single.status).toBe(0);
-    expect(rustWallMs).toBeLessThan(report.comparisons.node.process_wall_ms);
-    if (report.comparisons.bun.available && report.comparisons.bun.process_wall_ms !== undefined) {
-      expect(rustWallMs).toBeLessThan(report.comparisons.bun.process_wall_ms);
+    expect(report.comparisons.bun.available).toBe(true);
+    expect(report.rust.total_ms).toBeLessThan(report.comparisons.node.in_process.total_ms);
+    expect(report.rust.total_ms).toBeLessThan(report.comparisons.bun.in_process.total_ms);
+    expect(report.rust.startup_ms).toBeLessThan(report.comparisons.node.startup_ms);
+    expect(report.rust.startup_ms).toBeLessThan(report.comparisons.bun.startup_ms);
+    for (const key of [
+      "sanitize_env",
+      "frame_rpc",
+      "check_scope",
+      "resolve_harness",
+      "verify_lock",
+      "verify_skill_manifest",
+      "redact_mcp_target",
+      "shim_report",
+      "validate_envelope",
+      "subscription_step",
+    ]) {
+      expect(report.comparisons.node.per_path_speedup[key], `node.${key}`).toBeGreaterThan(1);
+      expect(report.comparisons.bun.per_path_speedup[key], `bun.${key}`).toBeGreaterThan(1);
     }
+
+    const measureMedian = (fn: () => void): number => {
+      const samples = [0, 1, 2].map(() => {
+        const start = performance.now();
+        fn();
+        return performance.now() - start;
+      });
+      samples.sort((a, b) => a - b);
+      return samples[1] ?? samples[0] ?? 0;
+    };
+
+    const rustSingleMs = measureMedian(() => {
+      const single = runRustCli(
+        ["subscription-step", "--stdin"],
+        '{"state":"open","event":"push"}',
+      );
+      expect(single.status).toBe(0);
+    });
+    const nodeSingleMs = measureMedian(() => {
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { pathToFileURL } from "node:url"; const m = await import(pathToFileURL(${JSON.stringify(PROVIDERS_DIST)}).href); process.stdout.write(JSON.stringify(m.subscriptionStep({state:"open",event:"push"})));`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(out).action).toBe("deliver");
+    });
+    expect(rustSingleMs).toBeLessThan(nodeSingleMs);
   });
 });

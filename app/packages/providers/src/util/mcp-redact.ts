@@ -84,8 +84,8 @@ export function redactMcpTarget(
 
   if (typeof obj.capability === "string") out.capability = obj.capability;
   if (typeof obj.event === "string") out.event = obj.event;
-  if (typeof obj.bytes === "number" && Number.isInteger(obj.bytes) && obj.bytes >= 0) {
-    out.bytes = obj.bytes;
+  if (typeof obj.bytes === "number" && Number.isSafeInteger(obj.bytes) && obj.bytes >= 0) {
+    out.bytes = obj.bytes === 0 ? 0 : obj.bytes;
   }
   if (typeof obj.status_class === "string") out.status_class = obj.status_class;
   if (typeof obj.code === "string") out.code = obj.code;

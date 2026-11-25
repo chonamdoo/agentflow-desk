@@ -39,6 +39,7 @@ import {
   buildProviderEnv,
   scopeTierForProvider,
 } from "../src/util/execution-envelope";
+import { FrameRpcError, frameRpcLines } from "../src/util/frame-rpc";
 import { redactMcpTarget } from "../src/util/mcp-redact";
 import { computeShimReport, ShimReportError } from "../src/util/shim-report";
 import { SkillManifestError, verifySkillManifest } from "../src/util/skill-manifest";
@@ -120,6 +121,23 @@ interface ParityFixture {
     rustErrorCode: string;
     tsTier: string;
     tsAllowed: boolean;
+  }>;
+  frameRpcCases: Array<{
+    name: string;
+    raw: string;
+    maxLineBytes: number;
+    expectOk: boolean;
+    expectedFrames: unknown[];
+    errorCode: string | null;
+  }>;
+  envFakeBoundaryCases: Array<{
+    name: string;
+    base: Record<string, string>;
+    allowKeys: string[];
+    stripKeys: string[];
+    expectedRust: Record<string, string>;
+    expectedTsNonVitest: Record<string, string>;
+    expectedTsVitest: Record<string, string>;
   }>;
 }
 
@@ -428,6 +446,55 @@ describe("Rust/TS differential parity (provider-exec-parity.json)", () => {
         }
         expect(caught, tc.name).toBeInstanceOf(SubscriptionFsmError);
         expect((caught as SubscriptionFsmError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("matches all frameRpcCases in frameRpcLines", () => {
+    expect(FIXTURE.frameRpcCases.length).toBeGreaterThan(0);
+    for (const tc of FIXTURE.frameRpcCases) {
+      if (tc.expectOk) {
+        const lines = frameRpcLines(tc.raw, tc.maxLineBytes);
+        expect(
+          lines.map((line) => JSON.parse(line) as unknown),
+          tc.name,
+        ).toEqual(tc.expectedFrames);
+      } else {
+        let caught: unknown;
+        try {
+          frameRpcLines(tc.raw, tc.maxLineBytes);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, tc.name).toBeInstanceOf(FrameRpcError);
+        expect((caught as FrameRpcError).code, tc.name).toBe(tc.errorCode);
+      }
+    }
+  });
+
+  it("enforces FAKE_* boundary across VITEST=true and non-VITEST modes in envFakeBoundaryCases", () => {
+    expect(FIXTURE.envFakeBoundaryCases.length).toBeGreaterThan(0);
+    const prevVitest = process.env.VITEST;
+    try {
+      for (const tc of FIXTURE.envFakeBoundaryCases) {
+        process.env.VITEST = "true";
+        expect(
+          agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
+          `${tc.name} (VITEST=true)`,
+        ).toEqual(tc.expectedTsVitest);
+
+        delete process.env.VITEST;
+        expect(
+          agentEnv({}, tc.base, { allowKeys: tc.allowKeys, stripKeys: tc.stripKeys }),
+          `${tc.name} (VITEST unset)`,
+        ).toEqual(tc.expectedTsNonVitest);
+        expect(tc.expectedRust, `${tc.name} matches Rust boundary`).toEqual(tc.expectedTsNonVitest);
+      }
+    } finally {
+      if (prevVitest === undefined) {
+        delete process.env.VITEST;
+      } else {
+        process.env.VITEST = prevVitest;
       }
     }
   });

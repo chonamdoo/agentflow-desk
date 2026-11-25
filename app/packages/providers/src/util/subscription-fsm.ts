@@ -5,6 +5,18 @@ import type {
 } from "@codeden/contracts";
 
 export type SubscriptionFsmErrorCode = "invalid_transition" | "invalid_envelope";
+export type SubscriptionStepAction = SubscriptionStepOutput["action"];
+
+export interface SubscriptionStepInput {
+  readonly state: SubscriptionState;
+  readonly event: SubscriptionEvent;
+}
+
+export interface SubscriptionStepWireOutput {
+  readonly next_state: SubscriptionState;
+  readonly action: SubscriptionStepAction;
+  readonly reason: string;
+}
 
 export class SubscriptionFsmError extends Error {
   readonly code: SubscriptionFsmErrorCode;
@@ -24,10 +36,32 @@ const VALID_EVENTS: ReadonlySet<string> = new Set<SubscriptionEvent>([
   "handler_settled",
 ]);
 
-export function stepSubscription(input: {
-  state: SubscriptionState;
-  event: SubscriptionEvent;
-}): SubscriptionStepOutput {
+export function toSubscriptionStepWire(output: SubscriptionStepOutput): SubscriptionStepWireOutput {
+  return {
+    next_state: output.nextState,
+    action: output.action,
+    reason: output.reason,
+  };
+}
+
+export function fromSubscriptionStepWire(
+  wire: SubscriptionStepWireOutput | SubscriptionStepOutput,
+): SubscriptionStepOutput {
+  if ("nextState" in wire) {
+    return {
+      nextState: wire.nextState,
+      action: wire.action,
+      reason: wire.reason,
+    };
+  }
+  return {
+    nextState: wire.next_state,
+    action: wire.action,
+    reason: wire.reason,
+  };
+}
+
+export function stepSubscription(input: SubscriptionStepInput): SubscriptionStepOutput {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new SubscriptionFsmError(
       "invalid_envelope",
@@ -89,3 +123,5 @@ export function stepSubscription(input: {
     `invalid subscription state '${state}' or event '${event}'`,
   );
 }
+
+export const subscriptionStep = stepSubscription;

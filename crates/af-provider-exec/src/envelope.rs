@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ExecError, ExecResult};
-use crate::json::{self, JsonValue};
+use crate::json::{self, JsonRef, JsonValue};
 use crate::lock;
 
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
@@ -30,10 +31,10 @@ fn is_valid_subscription_source(source: &str) -> bool {
     )
 }
 
-pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecResult<JsonValue> {
-    for key in root.keys() {
+fn validate_extension_ref<'a>(root: &[(Cow<'a, str>, JsonRef<'a>)]) -> ExecResult<JsonValue> {
+    for (key, _) in root {
         if !matches!(
-            key.as_str(),
+            key.as_ref(),
             "schema" | "id" | "capability" | "entry" | "shims" | "metadata" | "trust"
         ) {
             return Err(invalid_envelope(format!(
@@ -42,7 +43,7 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
         }
     }
 
-    if let Some(trust_val) = root.get("trust") {
+    if let Some(trust_val) = json::obj_get(root, "trust") {
         let trust = trust_val
             .as_str()
             .ok_or_else(|| invalid_envelope("extension 'trust' must be a string"))?;
@@ -53,8 +54,7 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
         }
     }
 
-    let schema_val = root
-        .get("schema")
+    let schema_val = json::obj_get(root, "schema")
         .ok_or_else(|| invalid_envelope("extension envelope missing 'schema'"))?;
     let schema = schema_val
         .as_u64()
@@ -65,17 +65,15 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
         )));
     }
 
-    let id = root
-        .get("id")
-        .and_then(JsonValue::as_str)
+    let id = json::obj_get(root, "id")
+        .and_then(JsonRef::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_envelope("extension envelope missing non-empty string 'id'"))?;
     let expected_cap = expected_capability_for_extension(id)
         .ok_or_else(|| unsupported(format!("unsupported extension id '{id}'")))?;
 
-    let capability = root
-        .get("capability")
-        .and_then(JsonValue::as_str)
+    let capability = json::obj_get(root, "capability")
+        .and_then(JsonRef::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             invalid_envelope("extension envelope missing non-empty string 'capability'")
@@ -86,9 +84,8 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
         )));
     }
 
-    let entry = root
-        .get("entry")
-        .and_then(JsonValue::as_str)
+    let entry = json::obj_get(root, "entry")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| invalid_envelope("extension envelope missing string 'entry'"))?;
     if entry.is_empty()
         || entry.len() > 256
@@ -103,10 +100,9 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
         )));
     }
 
-    let shims_val = root
-        .get("shims")
+    let shims_val = json::obj_get(root, "shims")
         .ok_or_else(|| invalid_envelope("extension envelope missing 'shims'"))?;
-    let JsonValue::Array(shims_arr) = shims_val else {
+    let JsonRef::Array(shims_arr) = shims_val else {
         return Err(invalid_envelope("extension 'shims' must be an array"));
     };
     if shims_arr.is_empty() {
@@ -119,15 +115,15 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
             .as_str()
             .filter(|s| !s.is_empty() && !lock::has_control_chars(s))
             .ok_or_else(|| invalid_envelope("extension shim id must be a non-empty string"))?;
-        if !seen_shims.insert(shim_id.to_string()) {
+        if !seen_shims.insert(shim_id) {
             return Err(invalid_envelope(format!("duplicate shim id '{shim_id}'")));
         }
         shims_out.push(JsonValue::string(shim_id));
     }
 
-    let metadata = match root.get("metadata") {
+    let metadata = match json::obj_get(root, "metadata") {
         None => JsonValue::Object(BTreeMap::new()),
-        Some(val) if val.is_object() => val.clone(),
+        Some(val) if val.is_object() => val.clone().into_owned(),
         Some(_) => {
             return Err(invalid_envelope(
                 "extension 'metadata' must be a json object",
@@ -147,29 +143,42 @@ pub fn validate_extension_envelope(root: &BTreeMap<String, JsonValue>) -> ExecRe
     Ok(JsonValue::Object(out))
 }
 
-pub fn validate_subscription_envelope(root: &BTreeMap<String, JsonValue>) -> ExecResult<JsonValue> {
-    let source = root
-        .get("source")
-        .and_then(JsonValue::as_str)
+fn validate_subscription_ref<'a>(
+    root: &[(Cow<'a, str>, JsonRef<'a>)],
+) -> ExecResult<(&'a str, &'a str, u64, u64)> {
+    let source_raw = json::obj_get(root, "source")
+        .and_then(JsonRef::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid_envelope("subscription envelope missing string 'source'"))?;
-    if !is_valid_subscription_source(source) {
+    if !is_valid_subscription_source(source_raw) {
         return Err(unsupported(format!(
-            "unsupported subscription source '{source}'"
+            "unsupported subscription source '{source_raw}'"
         )));
     }
+    let source = match source_raw {
+        "webhook" => "webhook",
+        "mcp_event" => "mcp_event",
+        "email" => "email",
+        "channel" => "channel",
+        "watch" => "watch",
+        "schedule" => "schedule",
+        _ => "manual",
+    };
 
-    let trust = root
-        .get("trust")
-        .and_then(JsonValue::as_str)
+    let trust_raw = json::obj_get(root, "trust")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| invalid_envelope("subscription envelope missing string 'trust'"))?;
-    if !matches!(trust, "trusted" | "untrusted") {
-        return Err(invalid_envelope(format!(
-            "invalid subscription trust '{trust}'"
-        )));
-    }
+    let trust = match trust_raw {
+        "trusted" => "trusted",
+        "untrusted" => "untrusted",
+        _ => {
+            return Err(invalid_envelope(format!(
+                "invalid subscription trust '{trust_raw}'"
+            )));
+        }
+    };
 
-    let input_taint = match root.get("taint") {
+    let input_taint = match json::obj_get(root, "taint") {
         None => 0u64,
         Some(val) => match val.as_u64() {
             Some(0) => 0,
@@ -178,9 +187,15 @@ pub fn validate_subscription_envelope(root: &BTreeMap<String, JsonValue>) -> Exe
         },
     };
 
-    let ceiling_val = root
-        .get("authority_ceiling")
-        .or_else(|| root.get("authorityCeiling"));
+    let has_snake_ceiling = json::obj_contains(root, "authority_ceiling");
+    let has_camel_ceiling = json::obj_contains(root, "authorityCeiling");
+    if has_snake_ceiling && has_camel_ceiling {
+        return Err(invalid_envelope(
+            "conflicting duplicate keys 'authority_ceiling' and 'authorityCeiling'",
+        ));
+    }
+    let ceiling_val = json::obj_get(root, "authority_ceiling")
+        .or_else(|| json::obj_get(root, "authorityCeiling"));
     let input_ceiling = match ceiling_val {
         None => 1u64,
         Some(val) => {
@@ -206,18 +221,30 @@ pub fn validate_subscription_envelope(root: &BTreeMap<String, JsonValue>) -> Exe
     } else {
         input_ceiling
     };
+    Ok((source, trust, effective_taint, effective_ceiling))
+}
 
-    let mut out = BTreeMap::new();
-    out.insert("ok".to_string(), JsonValue::Bool(true));
-    out.insert("kind".to_string(), JsonValue::string("subscription"));
-    out.insert("source".to_string(), JsonValue::string(source));
-    out.insert("trust".to_string(), JsonValue::string(trust));
-    out.insert("taint".to_string(), JsonValue::u64(effective_taint));
-    out.insert(
-        "authority_ceiling".to_string(),
-        JsonValue::u64(effective_ceiling),
-    );
-    Ok(JsonValue::Object(out))
+pub fn validate_subscription_write_json(raw_json: &str, out: &mut String) -> ExecResult<()> {
+    if raw_json.len() > MAX_ENVELOPE_BYTES {
+        return Err(invalid_envelope(format!(
+            "envelope exceeds {MAX_ENVELOPE_BYTES} bytes"
+        )));
+    }
+    let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
+    let root = parsed
+        .as_object()
+        .ok_or_else(|| invalid_envelope("envelope must be a json object"))?;
+    let (source, trust, taint, ceiling) = validate_subscription_ref(root)?;
+    out.push_str(r#"{"authority_ceiling":"#);
+    out.push((b'0' + ceiling as u8) as char);
+    out.push_str(r#","kind":"subscription","ok":true,"source":""#);
+    out.push_str(source);
+    out.push_str(r#"","taint":"#);
+    out.push((b'0' + taint as u8) as char);
+    out.push_str(r#","trust":""#);
+    out.push_str(trust);
+    out.push_str(r#""}"#);
+    Ok(())
 }
 
 pub fn validate_envelope_str(kind: &str, raw_json: &str) -> ExecResult<JsonValue> {
@@ -229,13 +256,23 @@ pub fn validate_envelope_str(kind: &str, raw_json: &str) -> ExecResult<JsonValue
             "envelope exceeds {MAX_ENVELOPE_BYTES} bytes"
         )));
     }
-    let parsed = json::parse(raw_json).map_err(|err| invalid_envelope(err.message))?;
+    let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
     let root = parsed
         .as_object()
         .ok_or_else(|| invalid_envelope("envelope must be a json object"))?;
     match kind {
-        "extension" => validate_extension_envelope(root),
-        "subscription" => validate_subscription_envelope(root),
+        "extension" => validate_extension_ref(root),
+        "subscription" => {
+            let (source, trust, taint, ceiling) = validate_subscription_ref(root)?;
+            let mut out = BTreeMap::new();
+            out.insert("ok".to_string(), JsonValue::Bool(true));
+            out.insert("kind".to_string(), JsonValue::string("subscription"));
+            out.insert("source".to_string(), JsonValue::string(source));
+            out.insert("trust".to_string(), JsonValue::string(trust));
+            out.insert("taint".to_string(), JsonValue::u64(taint));
+            out.insert("authority_ceiling".to_string(), JsonValue::u64(ceiling));
+            Ok(JsonValue::Object(out))
+        }
         _ => Err(unsupported(format!("unsupported envelope kind '{kind}'"))),
     }
 }
@@ -264,23 +301,23 @@ pub fn step_subscription(
     }
 }
 
-pub fn subscription_step_str(raw_json: &str) -> ExecResult<JsonValue> {
+fn parse_subscription_step_fields(
+    raw_json: &str,
+) -> ExecResult<(&'static str, &'static str, &'static str)> {
     if raw_json.len() > MAX_ENVELOPE_BYTES {
         return Err(invalid_envelope(format!(
             "subscription step input exceeds {MAX_ENVELOPE_BYTES} bytes"
         )));
     }
-    let parsed = json::parse(raw_json).map_err(|err| invalid_envelope(err.message))?;
+    let parsed = json::parse_borrowed(raw_json).map_err(|err| invalid_envelope(err.message))?;
     let root = parsed
         .as_object()
         .ok_or_else(|| invalid_envelope("subscription step input must be a json object"))?;
-    let state = root
-        .get("state")
-        .and_then(JsonValue::as_str)
+    let state = json::obj_get(root, "state")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| invalid_envelope("subscription step missing string 'state'"))?;
-    let event = root
-        .get("event")
-        .and_then(JsonValue::as_str)
+    let event = json::obj_get(root, "event")
+        .and_then(JsonRef::as_str)
         .ok_or_else(|| invalid_envelope("subscription step missing string 'event'"))?;
     if !matches!(state, "open" | "closing" | "closed") {
         return Err(invalid_envelope(format!(
@@ -292,8 +329,23 @@ pub fn subscription_step_str(raw_json: &str) -> ExecResult<JsonValue> {
             "invalid subscription event '{event}'"
         )));
     }
+    step_subscription(state, event)
+}
 
-    let (next_state, action, reason) = step_subscription(state, event)?;
+pub fn subscription_step_write_json(raw_json: &str, out: &mut String) -> ExecResult<()> {
+    let (next_state, action, reason) = parse_subscription_step_fields(raw_json)?;
+    out.push_str(r#"{"action":""#);
+    out.push_str(action);
+    out.push_str(r#"","next_state":""#);
+    out.push_str(next_state);
+    out.push_str(r#"","reason":""#);
+    out.push_str(reason);
+    out.push_str(r#""}"#);
+    Ok(())
+}
+
+pub fn subscription_step_str(raw_json: &str) -> ExecResult<JsonValue> {
+    let (next_state, action, reason) = parse_subscription_step_fields(raw_json)?;
     let mut out = BTreeMap::new();
     out.insert("next_state".to_string(), JsonValue::string(next_state));
     out.insert("action".to_string(), JsonValue::string(action));

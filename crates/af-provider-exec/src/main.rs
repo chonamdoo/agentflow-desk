@@ -327,6 +327,7 @@ fn run_frame_rpc(args: &[String]) -> ExecResult<()> {
 
 fn run_bench(args: &[String]) -> ExecResult<String> {
     let mut options = BenchOptions::new(1000);
+    options.enforce_speed_gate = !cfg!(debug_assertions);
     let mut index = 0;
 
     while index < args.len() {
@@ -426,8 +427,9 @@ fn run_redact_mcp_target(args: &[String]) -> ExecResult<String> {
         mcp_redact::MAX_REDACT_INPUT_BYTES,
         "redact record",
     )?;
-    let out = mcp_redact::redact_mcp_target_str(&raw)?;
-    Ok(out.to_json_string())
+    let mut out = String::with_capacity(256);
+    mcp_redact::redact_mcp_target_write_json(&raw, &mut out)?;
+    Ok(out)
 }
 
 fn run_shim_report(args: &[String]) -> ExecResult<String> {
@@ -466,8 +468,9 @@ fn run_shim_report(args: &[String]) -> ExecResult<String> {
         "shim report",
     )
     .map_err(|err| ExecError::new("invalid_report_input", err.message, 2))?;
-    let out = shim_report::compute_shim_report(days, &raw)?;
-    Ok(out.to_json_string())
+    let mut out = String::with_capacity(256);
+    shim_report::compute_shim_report_write_json(days, &raw, &mut out)?;
+    Ok(out)
 }
 
 fn run_validate_envelope(args: &[String]) -> ExecResult<String> {
@@ -506,6 +509,11 @@ fn run_validate_envelope(args: &[String]) -> ExecResult<String> {
         "envelope",
     )
     .map_err(|err| ExecError::new("invalid_envelope", err.message, 2))?;
+    if kind_str == "subscription" {
+        let mut out = String::with_capacity(256);
+        envelope::validate_subscription_write_json(&raw, &mut out)?;
+        return Ok(out);
+    }
     let out = envelope::validate_envelope_str(&kind_str, &raw)?;
     Ok(out.to_json_string())
 }
@@ -533,6 +541,7 @@ fn run_subscription_step(args: &[String]) -> ExecResult<String> {
         "subscription step",
     )
     .map_err(|err| ExecError::new("invalid_envelope", err.message, 2))?;
-    let out = envelope::subscription_step_str(&raw)?;
-    Ok(out.to_json_string())
+    let mut out = String::with_capacity(128);
+    envelope::subscription_step_write_json(&raw, &mut out)?;
+    Ok(out)
 }

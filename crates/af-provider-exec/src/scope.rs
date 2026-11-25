@@ -21,11 +21,20 @@ impl ProviderTier {
 }
 
 pub fn tier_for_provider(provider: &str) -> Option<ProviderTier> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "claude" | "codex" => Some(ProviderTier::Scoped),
-        "gemini" | "cursor" | "grok" | "opencode" | "generic-acp" => Some(ProviderTier::Unscoped),
-        "agy" => Some(ProviderTier::External),
-        _ => None,
+    let trimmed = provider.trim();
+    if trimmed.eq_ignore_ascii_case("claude") || trimmed.eq_ignore_ascii_case("codex") {
+        Some(ProviderTier::Scoped)
+    } else if trimmed.eq_ignore_ascii_case("gemini")
+        || trimmed.eq_ignore_ascii_case("cursor")
+        || trimmed.eq_ignore_ascii_case("grok")
+        || trimmed.eq_ignore_ascii_case("opencode")
+        || trimmed.eq_ignore_ascii_case("generic-acp")
+    {
+        Some(ProviderTier::Unscoped)
+    } else if trimmed.eq_ignore_ascii_case("agy") {
+        Some(ProviderTier::External)
+    } else {
+        None
     }
 }
 

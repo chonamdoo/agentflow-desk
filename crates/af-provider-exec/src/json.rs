@@ -1,8 +1,174 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::error::{ExecError, ExecResult};
 
 const MAX_JSON_DEPTH: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonRef<'a> {
+    Null,
+    Bool(bool),
+    Number(&'a str),
+    String(Cow<'a, str>),
+    Array(Vec<JsonRef<'a>>),
+    Object(Vec<(Cow<'a, str>, JsonRef<'a>)>),
+}
+
+impl<'a> JsonRef<'a> {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Number(raw) => parse_u64_exact(raw),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Number(raw) => parse_i64_exact(raw),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(Cow<'a, str>, JsonRef<'a>)]> {
+        match self {
+            Self::Object(entries) => Some(entries.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_))
+    }
+
+    pub fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+
+    pub fn into_owned(self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(b) => JsonValue::Bool(b),
+            Self::Number(raw) => JsonValue::Number(raw.to_string()),
+            Self::String(s) => JsonValue::String(s.into_owned()),
+            Self::Array(items) => {
+                JsonValue::Array(items.into_iter().map(JsonRef::into_owned).collect())
+            }
+            Self::Object(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in entries {
+                    map.insert(k.into_owned(), v.into_owned());
+                }
+                JsonValue::Object(map)
+            }
+        }
+    }
+
+    pub fn write_sorted_to(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(raw) => out.push_str(raw),
+            Self::String(text) => write_escaped_string(text.as_ref(), out),
+            Self::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write_sorted_to(out);
+                }
+                out.push(']');
+            }
+            Self::Object(entries) => {
+                out.push('{');
+                let len = entries.len();
+                if len == 1 {
+                    write_escaped_string(entries[0].0.as_ref(), out);
+                    out.push(':');
+                    entries[0].1.write_sorted_to(out);
+                } else if len > 1 {
+                    let mut stack = [0usize; 8];
+                    let mut heap = Vec::new();
+                    let indices: &mut [usize] = if len <= 8 {
+                        for (i, slot) in stack[..len].iter_mut().enumerate() {
+                            *slot = i;
+                        }
+                        &mut stack[..len]
+                    } else {
+                        heap.extend(0..len);
+                        &mut heap
+                    };
+                    indices
+                        .sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0).then_with(|| a.cmp(&b)));
+                    let mut wrote = false;
+                    for pos in 0..len {
+                        let idx = indices[pos];
+                        if pos + 1 < len && entries[idx].0 == entries[indices[pos + 1]].0 {
+                            continue;
+                        }
+                        if wrote {
+                            out.push(',');
+                        }
+                        wrote = true;
+                        write_escaped_string(entries[idx].0.as_ref(), out);
+                        out.push(':');
+                        entries[idx].1.write_sorted_to(out);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+pub fn obj_get<'a, 'b>(
+    entries: &'b [(Cow<'a, str>, JsonRef<'a>)],
+    key: &str,
+) -> Option<&'b JsonRef<'a>> {
+    entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k.as_ref() == key)
+        .map(|(_, v)| v)
+}
+
+pub fn obj_contains(entries: &[(Cow<'_, str>, JsonRef<'_>)], key: &str) -> bool {
+    entries.iter().any(|(k, _)| k.as_ref() == key)
+}
+
+fn parse_u64_exact(raw: &str) -> Option<u64> {
+    let (neg, val) = parse_json_integer_parts(raw)?;
+    if neg || val > u64::MAX as u128 {
+        None
+    } else {
+        Some(val as u64)
+    }
+}
+
+fn parse_i64_exact(raw: &str) -> Option<i64> {
+    let (neg, val) = parse_json_integer_parts(raw)?;
+    if neg {
+        let limit = (i64::MAX as u128) + 1;
+        if val > limit {
+            None
+        } else if val == limit {
+            Some(i64::MIN)
+        } else {
+            Some(-(val as i64))
+        }
+    } else {
+        u64::try_from(val).ok().and_then(|u| i64::try_from(u).ok())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonValue {
@@ -43,14 +209,14 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(raw) => raw.parse::<u64>().ok(),
+            Self::Number(raw) => parse_u64_exact(raw),
             _ => None,
         }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(raw) => raw.parse::<i64>().ok(),
+            Self::Number(raw) => parse_i64_exact(raw),
             _ => None,
         }
     }
@@ -76,7 +242,7 @@ impl JsonValue {
         out
     }
 
-    fn write_to(&self, out: &mut String) {
+    pub fn write_to(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
@@ -107,6 +273,66 @@ impl JsonValue {
             }
         }
     }
+}
+
+fn parse_json_integer_parts(raw: &str) -> Option<(bool, u128)> {
+    if !raw.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+        if raw == "-0" {
+            return Some((false, 0));
+        }
+        if let Some(rest) = raw.strip_prefix('-') {
+            return rest.parse::<u128>().ok().map(|v| (v != 0, v));
+        }
+        return raw.parse::<u128>().ok().map(|v| (false, v));
+    }
+
+    let (neg, unsigned) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (mantissa, exp_part) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    let mut exp10: i32 = match exp_part {
+        Some(exp_str) => exp_str.parse::<i32>().ok()?,
+        None => 0,
+    };
+    let (int_digits, frac_digits) = match mantissa.find('.') {
+        Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
+        None => (mantissa, ""),
+    };
+    exp10 = exp10.checked_sub(i32::try_from(frac_digits.len()).ok()?)?;
+
+    let mut trimmed_frac = frac_digits.as_bytes();
+    while trimmed_frac.last() == Some(&b'0') {
+        trimmed_frac = &trimmed_frac[..trimmed_frac.len() - 1];
+        exp10 = exp10.checked_add(1)?;
+    }
+    let mut trimmed_int = int_digits.as_bytes();
+    if trimmed_frac.is_empty() {
+        while trimmed_int.last() == Some(&b'0') {
+            trimmed_int = &trimmed_int[..trimmed_int.len() - 1];
+            exp10 = exp10.checked_add(1)?;
+        }
+    }
+    if trimmed_int.is_empty() && trimmed_frac.is_empty() {
+        return Some((false, 0));
+    }
+    if exp10 < 0 {
+        return None;
+    }
+
+    let mut val = 0u128;
+    for &b in trimmed_int.iter().chain(trimmed_frac.iter()) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+    }
+    let scale = 10u128.checked_pow(exp10 as u32)?;
+    val = val.checked_mul(scale)?;
+    Some((neg, val))
 }
 
 pub fn write_escaped_string(text: &str, out: &mut String) {
@@ -143,7 +369,7 @@ pub fn write_escaped_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-pub fn parse(input: &str) -> ExecResult<JsonValue> {
+pub fn parse_borrowed(input: &str) -> ExecResult<JsonRef<'_>> {
     let mut parser = Parser::new(input);
     parser.skip_whitespace();
     let value = parser.parse_value(0)?;
@@ -156,6 +382,10 @@ pub fn parse(input: &str) -> ExecResult<JsonValue> {
         ));
     }
     Ok(value)
+}
+
+pub fn parse(input: &str) -> ExecResult<JsonValue> {
+    parse_borrowed(input).map(JsonRef::into_owned)
 }
 
 struct Parser<'a> {
@@ -173,9 +403,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn skip_whitespace(&mut self) {
-        while let Some(&byte) = self.bytes.get(self.pos) {
-            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+        while self.pos < self.bytes.len() {
+            if matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
             } else {
                 break;
@@ -183,11 +414,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, depth: usize) -> ExecResult<JsonValue> {
+    fn parse_value(&mut self, depth: usize) -> ExecResult<JsonRef<'a>> {
         if depth > MAX_JSON_DEPTH {
             return Err(ExecError::new(
                 "invalid_json",
@@ -200,10 +432,10 @@ impl<'a> Parser<'a> {
             .peek()
             .ok_or_else(|| ExecError::new("invalid_json", "unexpected end of json input", 2))?;
         match byte {
-            b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-            b'"' => self.parse_string().map(JsonValue::String),
+            b'n' => self.parse_literal(b"null", JsonRef::Null),
+            b't' => self.parse_literal(b"true", JsonRef::Bool(true)),
+            b'f' => self.parse_literal(b"false", JsonRef::Bool(false)),
+            b'"' => self.parse_string().map(JsonRef::String),
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
@@ -215,7 +447,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> ExecResult<JsonValue> {
+    fn parse_literal(&mut self, expected: &[u8], value: JsonRef<'a>) -> ExecResult<JsonRef<'a>> {
         if self.bytes.get(self.pos..self.pos + expected.len()) != Some(expected) {
             return Err(ExecError::new(
                 "invalid_json",
@@ -227,13 +459,13 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_array(&mut self, depth: usize) -> ExecResult<JsonValue> {
+    fn parse_array(&mut self, depth: usize) -> ExecResult<JsonRef<'a>> {
         self.pos += 1;
         self.skip_whitespace();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonValue::Array(items));
+            return Ok(JsonRef::Array(items));
         }
         loop {
             let item = self.parse_value(depth)?;
@@ -245,7 +477,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Array(items));
+                    return Ok(JsonRef::Array(items));
                 }
                 _ => {
                     return Err(ExecError::new(
@@ -258,14 +490,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> ExecResult<JsonValue> {
+    fn parse_object(&mut self, depth: usize) -> ExecResult<JsonRef<'a>> {
         self.pos += 1;
         self.skip_whitespace();
-        let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(JsonValue::Object(map));
+            return Ok(JsonRef::Object(Vec::new()));
         }
+        let mut entries = Vec::with_capacity(6);
         loop {
             self.skip_whitespace();
             if self.peek() != Some(b'"') {
@@ -286,7 +518,7 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let value = self.parse_value(depth)?;
-            map.insert(key, value);
+            entries.push((key, value));
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => {
@@ -294,7 +526,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Object(map));
+                    return Ok(JsonRef::Object(entries));
                 }
                 _ => {
                     return Err(ExecError::new(
@@ -307,7 +539,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> ExecResult<String> {
+    #[inline]
+    fn parse_string(&mut self) -> ExecResult<Cow<'a, str>> {
         self.pos += 1;
         let mut run_start = self.pos;
         let mut out: Option<String> = None;
@@ -319,9 +552,9 @@ impl<'a> Parser<'a> {
                 return Ok(match out {
                     Some(mut acc) => {
                         acc.push_str(tail);
-                        acc
+                        Cow::Owned(acc)
                     }
-                    None => tail.to_string(),
+                    None => Cow::Borrowed(tail),
                 });
             }
             if byte < 0x20 {
@@ -436,7 +669,7 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_number(&mut self) -> ExecResult<JsonValue> {
+    fn parse_number(&mut self) -> ExecResult<JsonRef<'a>> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -488,7 +721,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        Ok(JsonValue::Number(self.input[start..self.pos].to_string()))
+        Ok(JsonRef::Number(&self.input[start..self.pos]))
     }
 }
 

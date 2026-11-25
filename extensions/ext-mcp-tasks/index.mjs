@@ -87,6 +87,7 @@ export function createExtension(host) {
           request.serverId,
           request.taskId,
           request.inputResponses ?? {},
+          request,
         );
         host.log({
           capability: "io.modelcontextprotocol/tasks",

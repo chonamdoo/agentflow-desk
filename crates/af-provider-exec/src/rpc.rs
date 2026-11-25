@@ -1,7 +1,7 @@
 use std::io::{BufRead, Write};
 
 use crate::error::{ExecError, ExecResult};
-use crate::json::{self, JsonValue};
+use crate::json::{self, JsonRef, JsonValue};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ALLOWED_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -55,19 +55,19 @@ pub fn read_bounded_line<R: BufRead>(
     }
 }
 
-fn is_valid_rpc_id(value: &JsonValue) -> bool {
+fn is_valid_rpc_id_ref(value: &JsonRef<'_>) -> bool {
     matches!(
         value,
-        JsonValue::String(_) | JsonValue::Number(_) | JsonValue::Null
+        JsonRef::String(_) | JsonRef::Number(_) | JsonRef::Null
     )
 }
 
-pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
+pub fn validate_jsonrpc_ref<'a>(value: JsonRef<'a>) -> ExecResult<JsonRef<'a>> {
     let map = value.as_object().ok_or_else(|| {
         ExecError::new("invalid_rpc", "json-rpc 2.0 frame must be a json object", 2)
     })?;
 
-    if map.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+    if json::obj_get(map, "jsonrpc").and_then(JsonRef::as_str) != Some("2.0") {
         return Err(ExecError::new(
             "invalid_rpc",
             "json-rpc 2.0 frame must contain \"jsonrpc\":\"2.0\"",
@@ -75,9 +75,9 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
         ));
     }
 
-    let has_method = map.contains_key("method");
-    let has_result = map.contains_key("result");
-    let has_error = map.contains_key("error");
+    let has_method = json::obj_contains(map, "method");
+    let has_result = json::obj_contains(map, "result");
+    let has_error = json::obj_contains(map, "error");
 
     if has_method {
         if has_result || has_error {
@@ -87,9 +87,8 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
                 2,
             ));
         }
-        let method = map
-            .get("method")
-            .and_then(JsonValue::as_str)
+        let method = json::obj_get(map, "method")
+            .and_then(JsonRef::as_str)
             .ok_or_else(|| ExecError::new("invalid_rpc", "'method' must be a string", 2))?;
         if method.is_empty() {
             return Err(ExecError::new(
@@ -98,8 +97,8 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
                 2,
             ));
         }
-        if let Some(id) = map.get("id")
-            && !is_valid_rpc_id(id)
+        if let Some(id) = json::obj_get(map, "id")
+            && !is_valid_rpc_id_ref(id)
         {
             return Err(ExecError::new(
                 "invalid_rpc",
@@ -107,7 +106,7 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
                 2,
             ));
         }
-        if let Some(params) = map.get("params")
+        if let Some(params) = json::obj_get(map, "params")
             && !params.is_array()
             && !params.is_object()
         {
@@ -127,10 +126,9 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
             2,
         ));
     }
-    let id = map
-        .get("id")
+    let id = json::obj_get(map, "id")
         .ok_or_else(|| ExecError::new("invalid_rpc", "json-rpc 2.0 response requires 'id'", 2))?;
-    if !is_valid_rpc_id(id) {
+    if !is_valid_rpc_id_ref(id) {
         return Err(ExecError::new(
             "invalid_rpc",
             "'id' must be string, number, or null",
@@ -138,18 +136,28 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
         ));
     }
 
-    if let Some(error_val) = map.get("error") {
+    if let Some(error_val) = json::obj_get(map, "error") {
         let err_obj = error_val.as_object().ok_or_else(|| {
             ExecError::new("invalid_rpc", "json-rpc 2.0 'error' must be an object", 2)
         })?;
-        if err_obj.get("code").and_then(JsonValue::as_i64).is_none() {
+        let Some(code) = json::obj_get(err_obj, "code").and_then(JsonRef::as_i64) else {
+            return Err(ExecError::new(
+                "invalid_rpc",
+                "json-rpc 2.0 error object requires integer 'code'",
+                2,
+            ));
+        };
+        if !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(&code) {
             return Err(ExecError::new(
                 "invalid_rpc",
                 "json-rpc 2.0 error object requires integer 'code'",
                 2,
             ));
         }
-        if err_obj.get("message").and_then(JsonValue::as_str).is_none() {
+        if json::obj_get(err_obj, "message")
+            .and_then(JsonRef::as_str)
+            .is_none()
+        {
             return Err(ExecError::new(
                 "invalid_rpc",
                 "json-rpc 2.0 error object requires string 'message'",
@@ -162,8 +170,8 @@ pub fn validate_jsonrpc_value(value: JsonValue) -> ExecResult<JsonValue> {
 }
 
 pub fn validate_jsonrpc_line(line: &str) -> ExecResult<JsonValue> {
-    let value = json::parse(line)?;
-    validate_jsonrpc_value(value)
+    let value = json::parse_borrowed(line)?;
+    validate_jsonrpc_ref(value).map(JsonRef::into_owned)
 }
 
 pub fn frame_stream<R: BufRead, W: Write>(
@@ -182,7 +190,8 @@ pub fn frame_stream<R: BufRead, W: Write>(
         )));
     }
 
-    let mut buffer = Vec::with_capacity(max_line_bytes.min(8192));
+    let mut buffer = Vec::with_capacity(max_line_bytes.min(256));
+    let mut encoded = String::with_capacity(256);
     let mut frames = 0u64;
 
     while read_bounded_line(reader, max_line_bytes, &mut buffer)? {
@@ -192,19 +201,20 @@ pub fn frame_stream<R: BufRead, W: Write>(
         let Ok(line) = std::str::from_utf8(&buffer) else {
             continue;
         };
-        let Ok(value) = json::parse(line) else {
+        let Ok(value) = json::parse_borrowed(line) else {
             continue;
         };
         if !value.is_object() {
             continue;
         }
-        let Ok(validated) = validate_jsonrpc_value(value) else {
+        let Ok(validated) = validate_jsonrpc_ref(value) else {
             continue;
         };
-        let encoded = validated.to_json_string();
+        encoded.clear();
+        validated.write_sorted_to(&mut encoded);
+        encoded.push('\n');
         writer
             .write_all(encoded.as_bytes())
-            .and_then(|()| writer.write_all(b"\n"))
             .map_err(|err| ExecError::io(format!("failed writing rpc frame: {err}")))?;
         frames += 1;
     }

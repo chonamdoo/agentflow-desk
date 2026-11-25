@@ -29,6 +29,10 @@ export {
 export * from "./registry";
 export * from "./replay";
 export {
+  type VerifiedToolsLock,
+  verifyToolsLock,
+} from "./util/af-provider";
+export {
   type AgentEnvFilterOptions,
   agentEnv,
   isAllowedAgentEnvKey,
@@ -73,13 +77,24 @@ export {
   type PreparedSpawnInput,
   type ProviderEnvOptions,
   type ProviderScopeTier,
+  type ResolveNativeExecOptions,
   resolveNativeProviderExec,
+  resolveNativeProviderExecInfo,
   SCOPE_TIER_BY_PROVIDER,
   scopeTierForProvider,
   spawnPreparedProcess,
   spawnWithEnvelope,
   stripPathIfPinned,
 } from "./util/execution-envelope";
+export {
+  DEFAULT_MAX_RPC_LINE_BYTES,
+  FrameRpcError,
+  type FrameRpcErrorCode,
+  frameRpcLines,
+  MAX_ALLOWED_RPC_LINE_BYTES,
+  validateJsonRpcFrame,
+  validateJsonRpcLine,
+} from "./util/frame-rpc";
 export { noAutoMaintenanceOverrides, withNoAutoMaintenanceEnv } from "./util/git-env";
 export { acquireInstallLock, type InstallLockOptions } from "./util/install-lock";
 export { type KnownLocationOptions, knownLocations } from "./util/known-locations";
@@ -143,9 +158,15 @@ export {
   verifySkillManifest,
 } from "./util/skill-manifest";
 export {
+  fromSubscriptionStepWire,
   SubscriptionFsmError,
   type SubscriptionFsmErrorCode,
+  type SubscriptionStepAction,
+  type SubscriptionStepInput,
+  type SubscriptionStepWireOutput,
   stepSubscription,
+  subscriptionStep,
+  toSubscriptionStepWire,
 } from "./util/subscription-fsm";
 export {
   expandWindowsVars,

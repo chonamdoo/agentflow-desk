@@ -97,18 +97,58 @@ function executableFileInfo(filePath: string): NativeBinaryInfo | undefined {
   }
 }
 
-function resolveNativeProviderExecInfo(overridePath?: string): NativeBinaryInfo | undefined {
+export interface ResolveNativeExecOptions {
+  readonly moduleDir?: string;
+  readonly resourcesPath?: string;
+  readonly allowSourceFallback?: boolean;
+}
+
+function nativeExecBinaryName(): string {
+  return process.platform === "win32" ? "af-provider-exec.exe" : "af-provider-exec";
+}
+
+function packagedBinaryCandidates(moduleDir: string, resourcesPath?: string): string[] {
+  const binName = nativeExecBinaryName();
+  const candidates = [
+    resolve(moduleDir, "dist/bin", binName),
+    resolve(moduleDir, "bin", binName),
+    resolve(moduleDir, "../bin", binName),
+  ];
+  const resPath = resourcesPath?.trim();
+  if (resPath) {
+    candidates.push(resolve(resPath, "bin", binName));
+    candidates.push(resolve(resPath, "app/dist/bin", binName));
+  }
+  return candidates;
+}
+
+export function resolveNativeProviderExecInfo(
+  overridePath?: string,
+  options?: ResolveNativeExecOptions,
+): NativeBinaryInfo | undefined {
   const explicit = overridePath?.trim() || process.env.AF_PROVIDER_EXEC_PATH?.trim();
   if (explicit) {
     return executableFileInfo(explicit);
   }
-  if (process.env.VITEST === "true") return undefined;
-  const candidate = resolve(import.meta.dirname, "../../../../../target/release/af-provider-exec");
+  const moduleDir = options?.moduleDir ?? import.meta.dirname;
+  const resourcesPath =
+    options?.resourcesPath ??
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  for (const candidate of packagedBinaryCandidates(moduleDir, resourcesPath)) {
+    const info = executableFileInfo(candidate);
+    if (info) return info;
+  }
+  const allowSource = options?.allowSourceFallback ?? process.env.VITEST !== "true";
+  if (!allowSource) return undefined;
+  const candidate = resolve(moduleDir, "../../../../../target/release", nativeExecBinaryName());
   return executableFileInfo(candidate);
 }
 
-export function resolveNativeProviderExec(overridePath?: string): string | undefined {
-  return resolveNativeProviderExecInfo(overridePath)?.path;
+export function resolveNativeProviderExec(
+  overridePath?: string,
+  options?: ResolveNativeExecOptions,
+): string | undefined {
+  return resolveNativeProviderExecInfo(overridePath, options)?.path;
 }
 
 function runNativeScopeCheck(

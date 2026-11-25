@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,7 @@ use af_provider_exec::harness;
 use af_provider_exec::json::{self, JsonValue};
 use af_provider_exec::lock::{self, VerifyLockRequest};
 use af_provider_exec::mcp_redact;
+use af_provider_exec::rpc;
 use af_provider_exec::scope;
 use af_provider_exec::sha256;
 use af_provider_exec::shim_report;
@@ -872,6 +873,63 @@ fn parity_fixture_self_test_matches_env_lock_secret_scope_and_harness() {
             let err = res.expect_err(&format!("subscriptionStepCase '{name}' should fail"));
             assert_eq!(err.code, expected_err, "subscriptionStepCase '{name}'");
         }
+    }
+
+    for case in as_array(&root, "frameRpcCases") {
+        let obj = case.as_object().expect("frameRpcCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let raw = obj.get("raw").and_then(JsonValue::as_str).expect("raw");
+        let max_line_bytes = obj
+            .get("maxLineBytes")
+            .and_then(JsonValue::as_u64)
+            .expect("maxLineBytes") as usize;
+        let expect_ok = matches!(obj.get("expectOk"), Some(JsonValue::Bool(true)));
+        let mut cursor = Cursor::new(raw.as_bytes());
+        let mut out = Vec::new();
+        let res = rpc::frame_stream(&mut cursor, &mut out, max_line_bytes);
+        if expect_ok {
+            let count = res.unwrap_or_else(|e| panic!("frameRpcCase '{name}' failed: {e:?}"));
+            let out_str = String::from_utf8(out).expect("utf8 rpc output");
+            let actual_frames: Vec<JsonValue> = out_str
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| json::parse(line).expect("valid emitted frame"))
+                .collect();
+            let expected_frames = obj
+                .get("expectedFrames")
+                .and_then(|v| match v {
+                    JsonValue::Array(items) => Some(items.clone()),
+                    _ => None,
+                })
+                .expect("expectedFrames");
+            assert_eq!(
+                count as usize,
+                expected_frames.len(),
+                "frameRpcCase '{name}' count"
+            );
+            assert_eq!(
+                actual_frames, expected_frames,
+                "frameRpcCase '{name}' frames"
+            );
+        } else {
+            let expected_err = obj
+                .get("errorCode")
+                .and_then(JsonValue::as_str)
+                .expect("errorCode");
+            let err = res.expect_err(&format!("frameRpcCase '{name}' should fail"));
+            assert_eq!(err.code, expected_err, "frameRpcCase '{name}'");
+        }
+    }
+
+    for case in as_array(&root, "envFakeBoundaryCases") {
+        let obj = case.as_object().expect("envFakeBoundaryCase");
+        let name = obj.get("name").and_then(JsonValue::as_str).expect("name");
+        let base = as_string_map(obj.get("base").expect("base"));
+        let allow = as_string_set(obj.get("allowKeys"));
+        let strip = as_string_set(obj.get("stripKeys"));
+        let expected = as_string_map(obj.get("expectedRust").expect("expectedRust"));
+        let actual = env::sanitize_map(&base, &allow, &strip);
+        assert_eq!(actual, expected, "envFakeBoundaryCase '{name}' mismatch");
     }
 
     let _ = fs::remove_dir_all(&dir);
