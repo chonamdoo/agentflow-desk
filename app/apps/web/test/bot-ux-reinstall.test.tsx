@@ -5,6 +5,7 @@ import { BotCreateModal } from "@/components/bots/bot-create-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { fetchBotsInitialHydration } from "@/components/bots/bots-api";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
+import { renderWithClient } from "./utils";
 
 const HEX = "a".repeat(64);
 
@@ -132,7 +133,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     const onToggleRoutine = vi.fn();
     const onOpenCreateBot = vi.fn();
 
-    render(
+    renderWithClient(
       <BotWorkspace
         bots={[makeBot()]}
         rooms={[]}
@@ -209,7 +210,7 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
     expect(screen.getByTestId("pack-bundle-sha").textContent).toBe(HEX);
-    const confirmBtn = within(modal).getByRole("button", { name: "Confirm L0 Install" });
+    const confirmBtn = within(modal).getByRole("button", { name: "안전 모드로 추가" });
     expect(confirmBtn.textContent).toBe("안전 모드로 추가");
   });
 });

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useClient } from "@/lib/api";
-import type { Suggestion } from "./suggestion-menu";
+import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
 
 /**
@@ -75,16 +75,23 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     };
     const commandItems = ranked.filter((c) => c.kind !== "skill").map(toSuggestion);
     const skillItems = ranked.filter((c) => c.kind === "skill").map(toSuggestion);
-    return [...commandItems, ...skillItems];
+    return orderSuggestions([...commandItems, ...skillItems]);
   }, [trigger, mentions.data, commands.data]);
 
-  const triggerKey = trigger ? `${trigger.kind}:${trigger.query}` : "";
+  const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${sourceKey.join("\0")}`;
+  const prevResetKeyRef = useRef(resetKey);
   useEffect(() => {
-    if (triggerKey !== undefined) {
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey;
       setActive(0);
     }
-  }, [triggerKey]);
+  }, [resetKey]);
 
+  useEffect(() => {
+    setActive((prev) => (items.length > 0 ? Math.min(prev, items.length - 1) : 0));
+  }, [items.length]);
+
+  const safeActive = items.length > 0 ? Math.min(active, items.length - 1) : 0;
   const open = Boolean(trigger) && dismissedAt !== trigger?.start;
   const query = trigger?.kind === "mention" ? mentions : commands;
   return {
@@ -93,7 +100,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     open,
     /** The active trigger's results have not arrived yet. */
     loading: Boolean(trigger) && query.isPending,
-    active,
+    active: safeActive,
     setActive,
     dismiss: () => setDismissedAt(trigger?.start ?? null),
     title: trigger?.kind === "mention" ? "Files" : "Commands & skills",

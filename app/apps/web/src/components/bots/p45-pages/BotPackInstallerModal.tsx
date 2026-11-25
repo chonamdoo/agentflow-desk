@@ -93,7 +93,7 @@ export function BotPackInstallerModal({
               </dd>
               <dt className="font-semibold text-muted-foreground">Scripts</dt>
               <dd className="font-mono text-foreground">
-                {preview.scriptsInert ? "Inert" : "Executable"}
+                {preview.scriptsInert ? "비활성" : "실행 가능"}
               </dd>
               <dt className="font-semibold text-muted-foreground">Enabled Capabilities</dt>
               <dd className="font-mono text-foreground">{preview.enabledCapabilities.length}</dd>
@@ -159,7 +159,7 @@ export function BotPackInstallerModal({
           </button>
           <button
             type="button"
-            aria-label="Confirm L0 Install"
+            aria-label="안전 모드로 추가"
             disabled={!canConfirm}
             onClick={() => onConfirmInstall(preview.intentId)}
             className={AF_BTN_ACTION}

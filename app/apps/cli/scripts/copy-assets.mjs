@@ -49,9 +49,10 @@ rmSync(extDestRoot, { recursive: true, force: true });
 mkdirSync(extDestRoot, { recursive: true });
 for (const extName of ["ext-mcp-tasks", "ext-mcp-skills", "ext-mcp-files"]) {
   const extSrc = resolve(repoRoot, "extensions", extName);
-  if (existsSync(extSrc)) {
-    cpSync(extSrc, resolve(extDestRoot, extName), { recursive: true });
+  if (!existsSync(extSrc)) {
+    throw new Error(`Missing required built-in extension directory at ${extSrc}`);
   }
+  cpSync(extSrc, resolve(extDestRoot, extName), { recursive: true });
 }
 console.log(
   "copied drizzle migrations, automation templates, web assets, Dockerfile, af-provider-exec and extensions",

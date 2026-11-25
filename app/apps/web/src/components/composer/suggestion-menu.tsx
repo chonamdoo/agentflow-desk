@@ -1,5 +1,5 @@
 import { Box, File, Folder, SquareSlash } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
 
@@ -12,6 +12,31 @@ export interface Suggestion {
   icon: "file" | "dir" | "command" | "skill";
   /** Text inserted in place of the trigger. */
   insert: string;
+}
+
+const isSlashSuggestion = (item: Suggestion): boolean =>
+  item.group === "command" ||
+  item.group === "skill" ||
+  item.icon === "command" ||
+  item.icon === "skill";
+
+const resolveSlashGroup = (item: Suggestion): "command" | "skill" =>
+  item.group ?? (item.icon === "skill" ? "skill" : "command");
+
+export function orderSuggestions(items: readonly Suggestion[]): Suggestion[] {
+  if (!items.some(isSlashSuggestion)) {
+    return items.slice();
+  }
+  const commands: Suggestion[] = [];
+  const skills: Suggestion[] = [];
+  for (const item of items) {
+    if (resolveSlashGroup(item) === "skill") {
+      skills.push(item);
+    } else {
+      commands.push(item);
+    }
+  }
+  return [...commands, ...skills];
 }
 
 const icons = { file: File, dir: Folder, command: SquareSlash, skill: Box };
@@ -66,6 +91,7 @@ export function SuggestionMenu({
   onHover: (i: number) => void;
   onPick: (s: Suggestion) => void;
 }) {
+  const orderedItems = useMemo(() => orderSuggestions(items), [items]);
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     listRef.current
@@ -88,18 +114,12 @@ export function SuggestionMenu({
         aria-labelledby={`${id}-title`}
         className="max-h-72 overflow-y-auto p-1.5 scroll-thin"
       >
-        {items.length === 0 && (
+        {orderedItems.length === 0 && (
           <div className="px-2.5 py-2 text-xs text-muted-foreground">No matches</div>
         )}
         {(() => {
-          const indexed = items.map((item, index) => ({ item, index }));
-          const hasSlashEntries = indexed.some(
-            ({ item }) =>
-              item.group === "command" ||
-              item.group === "skill" ||
-              item.icon === "command" ||
-              item.icon === "skill",
-          );
+          const indexed = orderedItems.map((item, index) => ({ item, index }));
+          const hasSlashEntries = indexed.some(({ item }) => isSlashSuggestion(item));
 
           const renderRow = (s: Suggestion, i: number) => {
             const Icon = icons[s.icon];
@@ -207,26 +227,33 @@ export function SuggestionMenu({
           }
 
           const commandEntries = indexed.filter(
-            ({ item }) =>
-              (item.group ?? (item.icon === "skill" ? "skill" : "command")) === "command",
+            ({ item }) => resolveSlashGroup(item) === "command",
           );
-          const skillEntries = indexed.filter(
-            ({ item }) => (item.group ?? (item.icon === "skill" ? "skill" : "command")) === "skill",
-          );
+          const skillEntries = indexed.filter(({ item }) => resolveSlashGroup(item) === "skill");
 
           return (
             <>
               {commandEntries.length > 0 && (
-                <div className="flex flex-col gap-0.5">
-                  <div className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
+                <fieldset
+                  aria-label="명령어"
+                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+                >
+                  <div
+                    aria-hidden="true"
+                    className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground"
+                  >
                     명령어
                   </div>
                   {commandEntries.map(({ item, index }) => renderRow(item, index))}
-                </div>
+                </fieldset>
               )}
               {skillEntries.length > 0 && (
-                <div className="flex flex-col gap-0.5">
+                <fieldset
+                  aria-label="스킬"
+                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+                >
                   <div
+                    aria-hidden="true"
                     className={cn(
                       "px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
                       commandEntries.length > 0 ? "pt-2.5" : "pt-1.5",
@@ -235,7 +262,7 @@ export function SuggestionMenu({
                     스킬
                   </div>
                   {skillEntries.map(({ item, index }) => renderRow(item, index))}
-                </div>
+                </fieldset>
               )}
             </>
           );

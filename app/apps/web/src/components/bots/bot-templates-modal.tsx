@@ -13,6 +13,7 @@ import {
 export interface BotTemplatesModalProps {
   readonly open: boolean;
   readonly data: BotTemplatesResponse | null;
+  readonly selectedBotId?: string | null;
   readonly busy?: boolean;
   readonly onClose: () => void;
   readonly onOpenBlankBot: () => void;
@@ -28,6 +29,7 @@ const REQUIREMENT_LABELS: Record<"required" | "any_of" | "optional", string> = {
 export function BotTemplatesModal({
   open,
   data,
+  selectedBotId = null,
   busy = false,
   onClose,
   onOpenBlankBot,
@@ -65,7 +67,11 @@ export function BotTemplatesModal({
     setPreviewBusy(true);
     setErrorMsg(null);
     try {
-      const selection = await fetchBotTemplatePreview(template.templateId, template.packVersion);
+      const selection = await fetchBotTemplatePreview(
+        template.templateId,
+        template.packVersion,
+        selectedBotId ?? undefined,
+      );
       onPreviewReady(selection);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "템플릿 미리보기를 불러오지 못했습니다.");

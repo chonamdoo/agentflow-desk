@@ -1,9 +1,4 @@
-import {
-  type BotRealtimeEvent,
-  isBotEnvelope,
-  type WorkBoardSnapshot,
-  type WorkBoardStreamMessage,
-} from "@codeden/contracts";
+import { type BotRealtimeEvent, isBotEnvelope, type WorkBoardSnapshot } from "@codeden/contracts";
 import type {
   BotLibraryEntry,
   CompiledPageBundle,
@@ -166,9 +161,6 @@ export function BotsPage({
   const [runBusy, setRunBusy] = useState(false);
   const [pendingPackPolicyEpoch, setPendingPackPolicyEpoch] = useState<number | null>(null);
   const [boardSnapshot, setBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
-  const [boardStreamMessage, setBoardStreamMessage] = useState<WorkBoardStreamMessage | null>(null);
-  const boardEpochRef = useRef(1);
-  const boardDeltaSeqRef = useRef(0);
   const socketState = useConnectionStore((s) => s.socket);
   const prevSocketStateRef = useRef(socketState);
 
@@ -335,13 +327,11 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
-          if (snap.epoch > boardEpochRef.current) {
-            boardEpochRef.current = snap.epoch;
-            boardDeltaSeqRef.current = snap.seq;
-          } else if (snap.epoch === boardEpochRef.current && snap.seq > boardDeltaSeqRef.current) {
-            boardDeltaSeqRef.current = snap.seq;
+          if (snap.epoch > 0) {
+            setBoardSnapshot(snap);
+          } else {
+            setBoardSnapshot(snap);
           }
-          setBoardSnapshot(snap);
         }
       })
       .catch(() => undefined);
@@ -379,13 +369,6 @@ export function BotsPage({
 
       switch (event.type) {
         case "bot.estop_changed":
-          {
-            const nextEpoch = Math.max(boardEpochRef.current, event.payload.estopEpoch, 1);
-            if (nextEpoch > boardEpochRef.current) {
-              boardEpochRef.current = nextEpoch;
-              boardDeltaSeqRef.current = 0;
-            }
-          }
           setStatus((prev) => ({
             estop: event.payload.active,
             estopEpoch: event.payload.estopEpoch,
@@ -431,42 +414,6 @@ export function BotsPage({
                 : item,
             ),
           );
-          if (event.payload.runId) {
-            const nextSeq = ++boardDeltaSeqRef.current;
-            const parsedTs = Date.parse(event.ts);
-            const tsMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
-            const upper = event.payload.state.toUpperCase();
-            const bucket =
-              upper === "NEEDS_YOU" || upper === "WAITING_APPROVAL"
-                ? "needs_you"
-                : upper === "RUNNING" || upper === "PRECHECK" || upper === "VERIFYING"
-                  ? "in_progress"
-                  : upper === "QUEUED"
-                    ? "planned"
-                    : "closed";
-            setBoardStreamMessage({
-              kind: "delta",
-              epoch: boardEpochRef.current,
-              seq: nextSeq,
-              asOf: tsMs,
-              upsertedRows: [
-                {
-                  truth: "bot",
-                  rowId: `bot:${event.payload.runId}`,
-                  bucket,
-                  botId: event.payload.botId,
-                  runId: event.payload.runId,
-                  botRunState: event.payload.state,
-                  deliverableSealed: false,
-                  title: event.payload.reason ?? event.payload.runId,
-                  unread: bucket === "needs_you",
-                  updatedAt: tsMs,
-                  stopReason: null,
-                },
-              ],
-              removedRowIds: [],
-            });
-          }
           break;
         case "bot.approval_resolved":
           setNeedsYouCards((prev) =>
@@ -536,13 +483,11 @@ export function BotsPage({
           typeof snap.epoch === "number" &&
           Array.isArray(snap.rows)
         ) {
-          if (snap.epoch > boardEpochRef.current) {
-            boardEpochRef.current = snap.epoch;
-            boardDeltaSeqRef.current = snap.seq;
-          } else if (snap.epoch === boardEpochRef.current && snap.seq > boardDeltaSeqRef.current) {
-            boardDeltaSeqRef.current = snap.seq;
+          if (snap.epoch > 0) {
+            setBoardSnapshot(snap);
+          } else {
+            setBoardSnapshot(snap);
           }
-          setBoardSnapshot(snap);
         }
       })
       .catch(() => undefined);
@@ -1026,7 +971,6 @@ export function BotsPage({
           onRunBot={handleRunBot}
           onToggleRoutine={handleToggleRoutine}
           boardSnapshot={boardSnapshot}
-          boardStreamMessage={boardStreamMessage}
           guaranteeGrade={status?.guaranteeGrade ?? null}
           estopEpoch={status?.estopEpoch ?? 0}
           onAcceptFirstChatProposal={(botId, templateId) => {

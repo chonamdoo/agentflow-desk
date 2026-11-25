@@ -1,9 +1,10 @@
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRunSummaryRow } from "@/components/bots/bots-api";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 
@@ -140,7 +141,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       return jsonResponse({});
     });
 
-    render(<BotsPage />);
+    renderWithClient(<BotsPage />);
 
     const botButton = await screen.findByRole("button", { name: /Alpha Ops/ });
     fireEvent.click(botButton);
@@ -288,7 +289,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       return jsonResponse({});
     });
 
-    render(<BotsPage />);
+    renderWithClient(<BotsPage />);
 
     const botButton = await screen.findByRole("button", { name: /Beta Ops/ });
     fireEvent.click(botButton);
@@ -462,7 +463,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       return jsonResponse({});
     });
 
-    render(<BotsPage />);
+    renderWithClient(<BotsPage />);
 
     const installBtn = await screen.findByTestId("install-pack-btn-research_watch");
     fireEvent.click(installBtn);
@@ -489,7 +490,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(releaseStaleGetBots).not.toBeNull();
     });
 
-    fireEvent.click(within(modal).getByRole("button", { name: "Confirm L0 Install" }));
+    fireEvent.click(within(modal).getByRole("button", { name: "안전 모드로 추가" }));
 
     const threadView = await screen.findByTestId("bot-thread-view");
     await waitFor(() => {

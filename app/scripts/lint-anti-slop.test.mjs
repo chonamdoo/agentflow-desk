@@ -86,17 +86,63 @@ describe("lint-anti-slop", () => {
   });
 
   it("rejects forbidden primary UI tokens outside diagnostics drawer while permitting them inside diagnostics drawer", () => {
-    const primary = scanSourceForAntiSlop(
+    for (const filePath of [
       "app/apps/web/src/components/bots/work-board.tsx",
-      "export function WorkBoard() { return <div>L0 Arbiter SOUL SHA-256</div>; }\n",
-    );
-    expect(primary.map((v) => v.rule)).toContain("no-primary-ui-forbidden-tokens");
+      "app/apps/web/src/components/bots/bot-workspace.tsx",
+      "app/apps/web/src/components/bots/p45-pages/BotPackInstallerModal.tsx",
+      "app/apps/web/src/routes/bots.tsx",
+    ]) {
+      const primary = scanSourceForAntiSlop(
+        filePath,
+        "export function View() { return <div>L0 InputArbiter Arbiter Inert SOUL SHA-256</div>; }\n",
+      );
+      expect(primary.map((v) => v.rule)).toContain("no-primary-ui-forbidden-tokens");
+    }
 
     const drawer = scanSourceForAntiSlop(
       "app/apps/web/src/components/bots/diagnostics-drawer.tsx",
-      "export function DiagnosticsDrawer() { return <div>L0 Arbiter SOUL SHA-256</div>; }\n",
+      "export function DiagnosticsDrawer() { return <div>L0 InputArbiter Arbiter SOUL SHA-256</div>; }\n",
     );
     expect(drawer).toEqual([]);
+  });
+
+  it("enforces no-silent-catch on subscriptions/fsm.ts even without strict mode", () => {
+    const violations = scanSourceForAntiSlop(
+      "app/apps/server/src/bots/subscriptions/fsm.ts",
+      "export function step() { try { return 1; } catch {} }\n",
+    );
+    expect(violations.map((v) => v.rule)).toContain("no-silent-catch");
+  });
+
+  it("fails closed when the base main ref is missing", () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), "anti-slop-missing-main-"));
+    try {
+      const git = (args) =>
+        execFileSync("git", args, {
+          cwd: repoRoot,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      git(["init", "-b", "trunk"]);
+      mkdirSync(join(repoRoot, "app/apps/web/src/components/bots"), { recursive: true });
+      writeFileSync(
+        join(repoRoot, "app/apps/web/src/components/bots/panel.tsx"),
+        "export function Panel() { return <div>clean</div>; }\n",
+        "utf8",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "base"]);
+
+      expect(() => runAntiSlopLint({ repoRoot })).toThrow(/merge-base/i);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 
   it("enforces strict anti-slop checks against committed branch diff main...HEAD on a clean checkout", () => {

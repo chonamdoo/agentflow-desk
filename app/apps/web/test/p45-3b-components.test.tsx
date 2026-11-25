@@ -183,7 +183,7 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
     );
 
     const confirmBtn = screen.getByRole("button", {
-      name: "Confirm L0 Install",
+      name: "안전 모드로 추가",
     }) as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
     expect(screen.getByTestId("loss-report-topology")).toBeTruthy();
@@ -203,7 +203,7 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
     );
     expect((screen.getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
     expect(
-      (screen.getByRole("button", { name: "Confirm L0 Install" }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: "안전 모드로 추가" }) as HTMLButtonElement).disabled,
     ).toBe(true);
 
     rerender(
@@ -214,7 +214,7 @@ describe("P4.5-3B Web UI Components (E2-clean)", () => {
       />,
     );
     expect(
-      (screen.getByRole("button", { name: "Confirm L0 Install" }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: "안전 모드로 추가" }) as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(screen.getByTestId("install-blockers").textContent).toContain("stdio_mcp_forbidden");
   });

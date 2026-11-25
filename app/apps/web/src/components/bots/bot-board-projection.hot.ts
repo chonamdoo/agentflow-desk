@@ -150,7 +150,7 @@ export function applyWorkBoardSnapshot(
     return current;
   }
   const sortedRows = sortRowsDesc(snapshot.rows);
-  const bots = Array.isArray(snapshot.bots) ? snapshot.bots : current.bots;
+  const bots = Array.isArray(snapshot.bots) ? snapshot.bots.slice() : current.bots.slice();
   getRowIndexMap(sortedRows);
   getBotIndexMap(bots);
   return {
@@ -179,24 +179,24 @@ export function applyWorkBoardStreamMessage(
     return current;
   }
   if (msg.removedRowIds.length === 0 && msg.upsertedRows.length === 0) {
-    if (msg.bots) getBotIndexMap(msg.bots);
+    const nextBots = msg.bots ? msg.bots.slice() : undefined;
+    if (nextBots) getBotIndexMap(nextBots);
     return {
       ...current,
       epoch: msg.epoch,
       seq: msg.seq,
       asOf: msg.asOf,
-      ...(msg.bots ? { bots: msg.bots } : {}),
+      ...(nextBots ? { bots: nextBots } : {}),
     };
   }
 
-  const nextRows = current.rows as WorkBoardRow[];
-  const nextBots = (msg.bots ?? current.bots) as BotTreeSummary[];
+  const nextRows = current.rows.slice();
+  const nextBots = (msg.bots ?? current.bots).slice();
   const rowMap = getRowIndexMap(nextRows);
   const botMap = getBotIndexMap(nextBots);
   let workingCount = current.workingCount;
   let needsYouCount = current.needsYouCount;
   const applyBotCountDeltas = !msg.bots;
-  let minShiftedIdx = nextRows.length;
 
   for (let i = 0; i < msg.removedRowIds.length; i += 1) {
     const removedId = msg.removedRowIds[i];
@@ -207,7 +207,6 @@ export function applyWorkBoardStreamMessage(
     nextRows.splice(idx, 1);
     rowMap.delete(removedId);
     updateRowIndicesFrom(nextRows, rowMap, idx);
-    if (idx < minShiftedIdx) minShiftedIdx = idx;
     if (oldRow) {
       const wd = isActiveWorkingRow(oldRow) ? -1 : 0;
       const nd = oldRow.bucket === "needs_you" ? -1 : 0;

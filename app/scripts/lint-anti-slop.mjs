@@ -39,7 +39,7 @@ const INSPIRATION_NAMES_RE =
   /\b(?:orca|rakazo|hermes|openclaw|nanoclaw|goose|antigravity|paseo)\b/gi;
 
 const PRIMARY_UI_FORBIDDEN_RE =
-  /\b(?:L0|L1|L2|L3|Class\s+B|Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/g;
+  /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/g;
 
 const HOT_TIMER_RE = /\b(?:setInterval|setTimeout|setImmediate)\s*\(/g;
 
@@ -65,7 +65,6 @@ const P5_SCOPED_PATH_RE =
 
 const P5_LEGACY_SILENT_ALLOWLIST = new Set([
   "app/apps/server/src/bots/import/bring-it-over.ts",
-  "app/apps/server/src/bots/subscriptions/fsm.ts",
   "app/apps/server/src/bots/runtime/file-bridge.ts",
   "app/apps/server/src/bots/runtime/skill-staging.ts",
   "app/apps/server/src/routes/bots-p45.ts",
@@ -78,15 +77,13 @@ const ENTRYPOINT_OR_BARREL_RE =
   /(?:^|\/)(?:index|server|app|main)\.[cm]?[jt]sx?$|\.d\.[cm]?ts$|\/routes\/|\/src\/db\/schema[^/]*\.ts$|app\/packages\/contracts\//;
 
 const P5_PRIMARY_UI_PATH_RE =
-  /^app\/apps\/web\/src\/components\/bots\/(?!.*diagnostics-drawer).*\.tsx$/;
+  /^(?:app\/apps\/web\/src\/components\/bots\/(?!.*diagnostics-drawer).*\.tsx|app\/apps\/web\/src\/routes\/bots\.tsx)$/;
 
 const LEGACY_P4_UI_ALLOWLIST = new Set([
-  "app/apps/web/src/components/bots/bot-workspace.tsx",
   "app/apps/web/src/components/bots/bot-create-modal.tsx",
   "app/apps/web/src/components/bots/bot-chat-pane.tsx",
   "app/apps/web/src/components/bots/bot-inspector.tsx",
   "app/apps/web/src/components/bots/bot-pack-gallery.tsx",
-  "app/apps/web/src/components/bots/p45-pages/BotPackInstallerModal.tsx",
   "app/apps/web/src/components/bots/p45-pages/BotsNeedsYouCard.tsx",
   "app/apps/web/src/components/bots/p45-pages/BotsWorkspacePage.tsx",
   "app/apps/web/src/components/bots/p45-pages/ScenarioGalleryPage.tsx",
@@ -125,18 +122,15 @@ function walkFiles(rootDir, baseDir, out) {
 }
 
 function listGitPaths(repoRoot, args) {
-  try {
-    const stdout = execFileSync("git", args, {
-      cwd: repoRoot,
-      encoding: "utf8",
-    });
-    return stdout
-      .split(/\r?\n/)
-      .map((line) => toPosix(line.trim()))
-      .filter((line) => line.length > 0);
-  } catch {
-    return [];
-  }
+  const stdout = execFileSync("git", args, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => toPosix(line.trim()))
+    .filter((line) => line.length > 0);
 }
 
 function listStagedFiles(repoRoot) {
@@ -144,35 +138,38 @@ function listStagedFiles(repoRoot) {
 }
 
 function resolveGitMergeBase(repoRoot, baseBranch = "main") {
+  let out;
   try {
-    const out = execFileSync("git", ["merge-base", baseBranch, "HEAD"], {
+    out = execFileSync("git", ["merge-base", baseBranch, "HEAD"], {
       cwd: repoRoot,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    return out.length > 0 ? out : null;
-  } catch {
-    return null;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `lint-anti-slop: failed to resolve merge-base against "${baseBranch}": ${message}`,
+    );
   }
+  if (out.length === 0) {
+    throw new Error(`lint-anti-slop: empty merge-base against "${baseBranch}"`);
+  }
+  return out;
 }
 
 function listChangedFiles(repoRoot, baseBranch = "main") {
+  resolveGitMergeBase(repoRoot, baseBranch);
   const paths = [
     ...listGitPaths(repoRoot, ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]),
     ...listGitPaths(repoRoot, ["diff", "--name-only", "--diff-filter=ACMR"]),
     ...listGitPaths(repoRoot, ["ls-files", "--others", "--exclude-standard"]),
+    ...listGitPaths(repoRoot, [
+      "diff",
+      "--name-only",
+      "--diff-filter=ACMR",
+      `${baseBranch}...HEAD`,
+    ]),
   ];
-  const mergeBase = resolveGitMergeBase(repoRoot, baseBranch);
-  if (mergeBase) {
-    paths.push(
-      ...listGitPaths(repoRoot, [
-        "diff",
-        "--name-only",
-        "--diff-filter=ACMR",
-        `${baseBranch}...HEAD`,
-      ]),
-    );
-  }
   return new Set(paths);
 }
 
@@ -373,7 +370,7 @@ export function runAntiSlopLint(options = {}) {
   const baseBranch = options.baseBranch ?? "main";
   const stagedSet = stagedOnly ? listStagedFiles(repoRoot) : new Set();
   const changedSet = stagedOnly ? stagedSet : listChangedFiles(repoRoot, baseBranch);
-  const baseRef = stagedOnly ? "HEAD" : (resolveGitMergeBase(repoRoot, baseBranch) ?? "HEAD");
+  const baseRef = stagedOnly ? "HEAD" : resolveGitMergeBase(repoRoot, baseBranch);
 
   const files = [];
   for (const sub of ["app", "crates", "extensions"]) {

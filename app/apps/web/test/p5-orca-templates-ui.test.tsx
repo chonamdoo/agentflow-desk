@@ -8,8 +8,12 @@ import type {
 
 type BotTemplateCategory = (typeof BOT_TEMPLATE_CATEGORIES)[number]["id"];
 
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { type ReactNode, StrictMode, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { dispatchBotEvent } from "@/lib/realtime";
 import {
   applyWorkBoardStreamMessage,
   createEmptyWorkBoardProjection,
@@ -27,7 +31,74 @@ import { RoutineEditor } from "../src/components/bots/routine-editor";
 import { BotsPage } from "../src/routes/bots";
 
 const PROHIBITED_PRIMARY_UI_RE =
-  /\b(?:L0|L1|L2|L3|Class\s+B|Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
+  /\b(?:L0|L1|L2|L3|Class\s+B|(?:Input)?Arbiter|SOUL\s+SHA-256|native_recipe_v2|Inert)\b/;
+
+const clientWrapper = ({ children }: { children: ReactNode }) => (
+  <ClientProvider client={createMockClient()}>{children}</ClientProvider>
+);
+
+function StrictBoardProbe() {
+  const [proj, setProj] = useState(() =>
+    applyWorkBoardStreamMessage(createEmptyWorkBoardProjection(1_000_000), {
+      kind: "snapshot",
+      epoch: 1,
+      seq: 1,
+      asOf: 1_700_000_000_000,
+      workingCount: 0,
+      needsYouCount: 0,
+      bots: [
+        {
+          botId: "bot-strict",
+          displayName: "Strict Bot",
+          workingCount: 0,
+          needsYouCount: 0,
+          activeRing: false,
+          estopped: false,
+        },
+      ],
+      rows: [],
+      nextCursor: null,
+    }),
+  );
+  return (
+    <div>
+      <span data-testid="strict-working-count">{proj.workingCount}</span>
+      <span data-testid="strict-bot-working">{proj.bots[0]?.workingCount ?? 0}</span>
+      <button
+        type="button"
+        data-testid="strict-apply-delta"
+        onClick={() =>
+          setProj((prev) =>
+            applyWorkBoardStreamMessage(prev, {
+              kind: "delta",
+              epoch: 1,
+              seq: 2,
+              asOf: 1_700_000_010_000,
+              upsertedRows: [
+                {
+                  truth: "bot",
+                  rowId: "bot:r-strict",
+                  bucket: "in_progress",
+                  botId: "bot-strict",
+                  runId: "r-strict",
+                  botRunState: "RUNNING",
+                  deliverableSealed: false,
+                  title: "Strict run",
+                  unread: false,
+                  updatedAt: 1_700_000_010_000,
+                  stopReason: null,
+                },
+              ],
+              removedRowIds: [],
+            }),
+          )
+        }
+      >
+        apply
+      </button>
+    </div>
+  );
+}
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
   return {
@@ -216,6 +287,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         onDispatchTicket={() => {}}
         onToggleRoutine={() => {}}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toContain("Grade D");
@@ -440,6 +512,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         onDispatchTicket={() => {}}
         onAcceptFirstChatProposal={onAcceptFirstChat}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("m4-guarantee-grade").textContent).toBe("Grade B · sandbox");
@@ -615,8 +688,19 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
     }
   });
 
-  it("M16+M10+O8: bot-board-projection.hot mutates arrays in-place without cloning, approveAndCommitPackInstall fetches live policyEpoch, and BotsPage status bar hides Class B/Arbiter in diagnostics drawer", async () => {
+  it("M16+M10+O8: bot-board-projection.hot uses copy-on-write immutability under StrictMode, approveAndCommitPackInstall fetches live policyEpoch, and BotsPage status bar hides Class B/Arbiter in diagnostics drawer", async () => {
     let state = createEmptyWorkBoardProjection(1_000_000);
+    const initialBots = Object.freeze([
+      Object.freeze({
+        botId: "bot-m16",
+        displayName: "M16 Bot",
+        workingCount: 0,
+        needsYouCount: 0,
+        activeRing: false,
+        estopped: false,
+      }),
+    ]);
+    const initialRows = Object.freeze([]);
     state = applyWorkBoardStreamMessage(state, {
       kind: "snapshot",
       epoch: 1,
@@ -624,32 +708,25 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       asOf: 1_700_000_000_000,
       workingCount: 0,
       needsYouCount: 0,
-      bots: [
-        {
-          botId: "bot-m16",
-          displayName: "M16 Bot",
-          workingCount: 0,
-          needsYouCount: 0,
-          activeRing: false,
-          estopped: false,
-        },
-      ],
-      rows: [],
+      bots: initialBots.map((b) => ({ ...b })),
+      rows: initialRows.slice(),
       nextCursor: null,
     });
     const rowsRef = state.rows;
     const botsRef = state.bots;
+    Object.freeze(rowsRef);
+    Object.freeze(botsRef);
 
-    state = applyWorkBoardStreamMessage(state, {
-      kind: "delta",
+    const deltaMsg = {
+      kind: "delta" as const,
       epoch: 1,
       seq: 2,
       asOf: 1_700_000_010_000,
       upsertedRows: [
         {
-          truth: "bot",
+          truth: "bot" as const,
           rowId: "bot:r-m16",
-          bucket: "in_progress",
+          bucket: "in_progress" as const,
           botId: "bot-m16",
           runId: "r-m16",
           botRunState: "RUNNING",
@@ -661,11 +738,26 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         },
       ],
       removedRowIds: [],
-    });
-    expect(state.rows).toBe(rowsRef);
-    expect(state.bots).toBe(botsRef);
-    expect(state.workingCount).toBe(1);
-    expect(state.bots[0]?.workingCount).toBe(1);
+    };
+    const next1 = applyWorkBoardStreamMessage(state, deltaMsg);
+    const next2 = applyWorkBoardStreamMessage(state, deltaMsg);
+    expect(next1.rows).not.toBe(rowsRef);
+    expect(next1.bots).not.toBe(botsRef);
+    expect(rowsRef).toHaveLength(0);
+    expect(botsRef[0]?.workingCount).toBe(0);
+    expect(next1).toEqual(next2);
+    expect(next1.workingCount).toBe(1);
+    expect(next1.bots[0]?.workingCount).toBe(1);
+    state = next1;
+
+    render(
+      <StrictMode>
+        <StrictBoardProbe />
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByTestId("strict-apply-delta"));
+    expect(screen.getByTestId("strict-working-count").textContent).toBe("1");
+    expect(screen.getByTestId("strict-bot-working").textContent).toBe("1");
 
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
@@ -743,7 +835,9 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       );
       expect(JSON.parse(String(approvalCall?.[1]?.body))).toMatchObject({ policyEpoch: 5 });
 
-      render(<BotsPage initialBots={[makeBot({ status: "paused" })]} />);
+      render(<BotsPage initialBots={[makeBot({ status: "paused" })]} />, {
+        wrapper: clientWrapper,
+      });
       const statusBar = await screen.findByTestId("bots-status-bar");
       expect(statusBar.textContent).toContain("E-STOP: ACTIVE");
       const primaryTextWithoutDetails = Array.from(statusBar.childNodes)
@@ -751,6 +845,168 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
         .map((node) => node.textContent ?? "")
         .join(" ");
       expect(primaryTextWithoutDetails).not.toMatch(PROHIBITED_PRIMARY_UI_RE);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("MIN-1 & MAJ-4: BotTemplatesModal forwards selectedBotId to preview and BotsPage refreshes authoritative board snapshots on bot.status_changed without fabricating seq", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/bots/templates/tpl-1/preview")) {
+        return new Response(
+          JSON.stringify({
+            templateId: "tpl-1",
+            policyEpoch: 3,
+            listing: makeTemplatesData().templates[0],
+            preview: {
+              intentId: "intent-tpl-1",
+              ownerId: "local",
+              format: "native_recipe_v2",
+              importerVersion: 1,
+              bundleSha256: "a".repeat(64),
+              previewSha256: "b".repeat(64),
+              packSha256: "c".repeat(64),
+              pack: {
+                schema: "afdesk.scenario-pack",
+                version: 1,
+                packId: "tpl-1",
+                packVersion: 1,
+                title: "tpl-1",
+                summary: "summary",
+                category: "coding",
+                domain: "custom",
+                executionProfile: "standard",
+                instructionsMd: "do work",
+                setupNoteMd: "",
+                sampleOutputMd: "",
+                skills: [],
+                routines: [],
+                connectorSlots: [],
+                requestedCapabilities: [],
+                deliverables: [],
+                pinnedLanEndpoints: [],
+                autonomyLevel: 0,
+                providerBinding: null,
+                enabledCapabilities: [],
+                execTier: 1,
+              },
+              hasBlockers: false,
+              findings: [],
+              lossReport: {
+                droppedKeys: [],
+                droppedMultiAgentTopology: false,
+                droppedRooms: [],
+                droppedChiefOfStaff: false,
+                droppedRequiredApps: [],
+                splitAgentPreviews: [],
+              },
+              expiresAt: Date.now() + 60_000,
+              forced: {
+                autonomyLevel: 0,
+                providerBinding: null,
+                enabledCapabilities: [],
+                routinesPaused: true,
+                scriptsInert: true,
+              },
+            },
+            files: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/bots/status")) {
+        return new Response(
+          JSON.stringify({
+            estop: false,
+            estopEpoch: 1,
+            runDriverRunning: true,
+            classBEnabled: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/bots/board")) {
+        return new Response(
+          JSON.stringify({
+            kind: "snapshot",
+            epoch: 1,
+            seq: 2,
+            asOf: 1_700_000_020_000,
+            workingCount: 0,
+            needsYouCount: 0,
+            bots: [],
+            rows: [
+              {
+                truth: "bot",
+                rowId: "bot:run-sealed-1",
+                bucket: "closed",
+                botId: "bot-ui-1",
+                runId: "run-sealed-1",
+                botRunState: "DONE",
+                deliverableSealed: true,
+                title: "Authoritative sealed deliverable",
+                unread: false,
+                updatedAt: 1_700_000_020_000,
+                stopReason: null,
+              },
+            ],
+            nextCursor: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ bots: [], cards: [], packs: [], rooms: [], library: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      const onPreviewReady = vi.fn();
+      render(
+        <BotTemplatesModal
+          open
+          data={makeTemplatesData()}
+          selectedBotId="bot-target-9"
+          onClose={() => {}}
+          onOpenBlankBot={() => {}}
+          onPreviewReady={onPreviewReady}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("use-template-btn-tpl-1"));
+      await waitFor(() => {
+        expect(onPreviewReady).toHaveBeenCalledTimes(1);
+      });
+      const previewCall = fetchSpy.mock.calls.find(([u]) =>
+        String(u).includes("/api/bots/templates/tpl-1/preview"),
+      );
+      expect(JSON.parse(String(previewCall?.[1]?.body))).toMatchObject({
+        packVersion: 1,
+        botId: "bot-target-9",
+      });
+
+      render(<BotsPage initialBots={[makeBot()]} />, { wrapper: clientWrapper });
+      for (let i = 0; i < 4; i += 1) {
+        act(() => {
+          dispatchBotEvent({
+            type: "bot.status_changed",
+            payload: {
+              botId: "bot-ui-1",
+              runId: "run-sealed-1",
+              state: `DONE_${i}`,
+            },
+            ts: "2026-11-26T00:00:00.000Z",
+          });
+        });
+      }
+
+      await waitFor(() => {
+        expect(screen.getByText("Authoritative sealed deliverable")).toBeTruthy();
+      });
+      const sealedRow = screen.getByTestId("work-board-row-bot:run-sealed-1");
+      expect(sealedRow.textContent).toContain("봇 실행 · DONE");
+      expect(sealedRow.innerHTML).toContain("--done");
     } finally {
       fetchSpy.mockRestore();
     }

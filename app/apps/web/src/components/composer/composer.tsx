@@ -86,6 +86,8 @@ export function Composer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -98,7 +100,7 @@ export function Composer({
         suggestions.setActive((suggestions.active - 1 + n) % n);
         return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      if ((e.key === "Enter" || e.key === "Tab") && unmodified) {
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
         if (s) pick(s.insert);

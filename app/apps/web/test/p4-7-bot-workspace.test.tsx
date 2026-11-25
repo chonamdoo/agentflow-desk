@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type CardTicketDispatch, safeAfHref } from "@/components/bots/bot-cards";
 import {
@@ -7,6 +8,8 @@ import {
   type BotCharacterState,
 } from "@/components/bots/bot-character";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
 
 afterEach(() => {
   cleanup();
@@ -212,6 +215,12 @@ const SAMPLE_CARDS: BotCardItem[] = [
   },
 ];
 
+function withClientWrapper(children: ReactNode) {
+  return <ClientProvider client={createMockClient()}>{children}</ClientProvider>;
+}
+
+const clientWrapper = ({ children }: { children: ReactNode }) => withClientWrapper(children);
+
 describe("P4-7 BotWorkspace & BotCardView", () => {
   it("renders 4 sidebar groups with Work collapsed by default, separates Desk ActionDescriptor summary from bot prose, renders af items link-only, and exercises all 7 Inspector tabs", () => {
     const dispatched: CardTicketDispatch[] = [];
@@ -251,6 +260,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         onAutonomyChange={autonomySpy}
         onSubscribeComputerFrames={subscribeSpy}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("sidebar-group-needs-you")).toBeTruthy();
@@ -412,6 +422,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
+      { wrapper: clientWrapper },
     );
 
     const card = screen.getByTestId("bot-card-card-stealth-delegation");
@@ -485,6 +496,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         afProjects={[]}
         onDispatchTicket={() => {}}
       />,
+      { wrapper: clientWrapper },
     );
 
     expect(screen.getByTestId("sidebar-bot-avatar-bot-chief")).toBeTruthy();
@@ -498,7 +510,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     fireEvent.click(within(inspector).getByRole("tab", { name: "Live Computer" }));
     const computerPanel = screen.getByTestId("inspector-panel-live_computer");
     expect(computerPanel.textContent).toContain("입력 소유자: 사람 — 봇 관측 완전 차단");
-    expect(computerPanel.textContent).toContain("InputArbiter 소유권");
+    expect(computerPanel.textContent).toContain("제어권 상태");
     expect(screen.getByTestId("live-computer-bot-avatar").getAttribute("data-bot-state")).toBe(
       "HUMAN_CONTROL",
     );

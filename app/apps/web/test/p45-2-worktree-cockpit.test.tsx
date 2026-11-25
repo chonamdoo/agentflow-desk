@@ -7,6 +7,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorktreeCockpitPanel } from "../src/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { BotsPage } from "../src/routes/bots";
+import { renderWithClient } from "./utils";
 
 function makeSnapshot(nodeCount: number, fileCount: number): WorktreeCockpitSnapshot {
   const nodes = Array.from(
@@ -181,7 +182,7 @@ describe("P4.5-2 WorktreeCockpitPanel & WalkthroughSvgGraph", () => {
     });
     const onHumanSteer = vi.fn();
 
-    render(<BotsPage initialWorktree={makeSnapshot(3, 2)} onHumanSteer={onHumanSteer} />);
+    renderWithClient(<BotsPage initialWorktree={makeSnapshot(3, 2)} onHumanSteer={onHumanSteer} />);
 
     const input = screen.getByLabelText("Human steer message");
     fireEvent.change(input, { target: { value: "Check test failure before commit" } });
