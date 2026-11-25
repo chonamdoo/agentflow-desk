@@ -1,8 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { computeAfRunArtifactSha256 } from "../af-delegation/af-delegation";
 import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import {
+  AfRunReceiptPayloadSchema,
   type ArtifactVault,
+  type ArtifactVaultBlob,
   computeSealedSha256,
   createDefaultValidatorRegistry,
   DEFAULT_SIGNOFF_REQUIRED,
@@ -201,7 +204,9 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
       if (db.isTransaction) {
         try {
           db.exec("ROLLBACK;");
-        } catch {}
+        } catch (rbErr) {
+          console.error("Failed to rollback SQLite transaction", rbErr);
+        }
       }
       throw err;
     } finally {
@@ -210,7 +215,9 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
     for (const hook of postCommitHooks) {
       try {
         hook();
-      } catch {}
+      } catch (hookErr) {
+        console.error("Post-commit hook failed", hookErr);
+      }
     }
     return result;
   }
@@ -233,7 +240,9 @@ export function runInSavepointTx<T>(db: DatabaseSync, fn: () => T): T {
     try {
       db.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
       db.exec(`RELEASE SAVEPOINT ${sp};`);
-    } catch {}
+    } catch (rbErr) {
+      console.error(`Failed to rollback savepoint ${sp}`, rbErr);
+    }
     throw err;
   } finally {
     if (parentHooks) {
@@ -522,12 +531,61 @@ export function sanitizeFailureEvidencePacket(
   });
 }
 
+function verifyDeliverableVaultBinding(opts: {
+  readonly type: DeliverableType;
+  readonly expectedArtifactSha256: string;
+  readonly vaultRef: string;
+  readonly blob: ArtifactVaultBlob;
+}): boolean {
+  const expected = opts.expectedArtifactSha256.toLowerCase();
+  const refClean = opts.vaultRef.trim().toLowerCase();
+  if (refClean.startsWith("sha256:") && opts.blob.sha256 !== refClean.slice("sha256:".length)) {
+    return false;
+  }
+  if (opts.type !== "af_run") {
+    return opts.blob.sha256 === expected;
+  }
+  if (opts.blob.sha256 === expected) {
+    return true;
+  }
+  try {
+    const parsed = AfRunReceiptPayloadSchema.safeParse(
+      JSON.parse(opts.blob.bytes.toString("utf8")),
+    );
+    if (!parsed.success) {
+      return false;
+    }
+    const canonicalSha = computeAfRunArtifactSha256({
+      stepId: parsed.data.stepId,
+      afRunId: parsed.data.afRunId,
+      repoId: parsed.data.repoId,
+      headCommitSha: parsed.data.headCommitSha,
+      runDoneEventSha256: parsed.data.runDoneEventSha256,
+      tamperVerdictSha256: parsed.data.tamperVerdictSha256,
+      scopeExecOutputSha256: parsed.data.scopeExecOutputSha256,
+      compositeArtifactSha256: parsed.data.compositeArtifactSha256,
+    });
+    return canonicalSha.toLowerCase() === expected;
+  } catch (err) {
+    console.error("Failed to verify af_run canonical artifact digest", err);
+    return false;
+  }
+}
+
 function verifyDeliverableVaultIntegrity(
   d: BotDeliverableRecord,
   vault: ArtifactVault,
 ): string | null {
   const blob = vault.get(d.vaultRef);
-  if (!blob || blob.sha256 !== d.artifactSha256.toLowerCase()) {
+  if (
+    !blob ||
+    !verifyDeliverableVaultBinding({
+      type: d.type,
+      expectedArtifactSha256: d.artifactSha256,
+      vaultRef: d.vaultRef,
+      blob,
+    })
+  ) {
     return `Deliverable '${d.deliverableId}' vault artifact tampered or missing`;
   }
   if (d.type === "image_set") {
@@ -951,7 +1009,9 @@ export class BotRunRuntime {
       for (const item of items) {
         try {
           this.onEvent(item.topic, item.record);
-        } catch {}
+        } catch (err) {
+          console.error("Bot run event callback failed", err);
+        }
       }
     }
     return items.length;
@@ -979,7 +1039,9 @@ export class BotRunRuntime {
             for (const item of snapshot) {
               try {
                 onEvent(item.topic, item.record);
-              } catch {}
+              } catch (err) {
+                console.error("Bot run post-commit event callback failed", err);
+              }
             }
           });
         }
@@ -1625,7 +1687,15 @@ export class BotRunRuntime {
       if (!blob) {
         throw new ReceiptTamperError(`Artifact vaultRef '${input.vaultRef}' not found`);
       }
-      if (blob.sha256 !== input.artifactSha256.toLowerCase()) {
+      const normalizedArtifactSha256 = input.artifactSha256.toLowerCase();
+      if (
+        !verifyDeliverableVaultBinding({
+          type: validatedType,
+          expectedArtifactSha256: normalizedArtifactSha256,
+          vaultRef: input.vaultRef,
+          blob,
+        })
+      ) {
         throw new ReceiptTamperError(
           `Artifact SHA-256 mismatch at draft registration for '${input.deliverableId}'`,
         );
@@ -1649,7 +1719,7 @@ export class BotRunRuntime {
           boundStepId,
           issuer,
           validatedType,
-          blob.sha256,
+          normalizedArtifactSha256,
           blob.bytes.byteLength,
           input.vaultRef,
           required ? 1 : 0,
@@ -1668,7 +1738,7 @@ export class BotRunRuntime {
         issuer,
         ...(boundStepId ? { stepId: boundStepId } : {}),
         ...(supersedesId ? { supersedesDeliverableId: supersedesId } : {}),
-        artifactSha256: blob.sha256,
+        artifactSha256: normalizedArtifactSha256,
         required,
         signoffRequired,
       });
@@ -1706,7 +1776,14 @@ export class BotRunRuntime {
           `Vault blob '${deliverable.vaultRef}' missing during validation`,
         );
       }
-      if (blob.sha256 !== deliverable.artifactSha256) {
+      if (
+        !verifyDeliverableVaultBinding({
+          type: deliverable.type,
+          expectedArtifactSha256: deliverable.artifactSha256,
+          vaultRef: deliverable.vaultRef,
+          blob,
+        })
+      ) {
         throw new ReceiptTamperError(
           `Artifact bytes changed before validation for '${deliverableId}'`,
         );
@@ -1714,7 +1791,7 @@ export class BotRunRuntime {
 
       const result = this.validators.validate({
         type: deliverable.type,
-        artifactSha256: deliverable.artifactSha256,
+        artifactSha256: deliverable.type === "af_run" ? blob.sha256 : deliverable.artifactSha256,
         vaultRef: deliverable.vaultRef,
         bytes: blob.bytes,
         expectedStepId: deliverable.stepId,
@@ -1782,7 +1859,15 @@ export class BotRunRuntime {
         );
       }
       const blob = this.vault.get(deliverable.vaultRef);
-      if (!blob || blob.sha256 !== deliverable.artifactSha256) {
+      if (
+        !blob ||
+        !verifyDeliverableVaultBinding({
+          type: deliverable.type,
+          expectedArtifactSha256: deliverable.artifactSha256,
+          vaultRef: deliverable.vaultRef,
+          blob,
+        })
+      ) {
         throw new ReceiptTamperError(
           `Artifact tampered before sign-off for deliverable '${deliverableId}'`,
         );

@@ -41,6 +41,7 @@ import {
 } from "@codeden/contracts/bots";
 import {
   ExtensionHost,
+  type ExtensionHostOptions,
   type McpLogRedactedRecord,
   ShimRegistry,
   type UnshipReconcileResult,
@@ -71,7 +72,11 @@ import type {
 import { TakeoverController } from "../computer/takeover-fsm";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
-import { HttpMcpTransport, OutboundMcpClient } from "../mcp-client";
+import {
+  HttpMcpTransport,
+  type McpServerDiscoverCapabilities,
+  OutboundMcpClient,
+} from "../mcp-client";
 import { McpTasksRuntime, type ReconcileRestoreMcpTasksResult } from "../mcp-tasks";
 import { ActionTicketStore } from "../omnichannel/omnichannel-tickets";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
@@ -80,7 +85,7 @@ import {
   type ArtifactVaultBlob,
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
-import { TriggerPipeline } from "../routines/trigger-pipeline";
+import { SqliteTriggerDedupStore, TriggerPipeline } from "../routines/trigger-pipeline";
 import { abortActiveBotRuns } from "../runtime/bot-live-run";
 import { McpFileBridge } from "../runtime/file-bridge";
 import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
@@ -99,6 +104,7 @@ import {
 import { ScenarioStore } from "../scenarios/scenario-store";
 import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
 import { SubscriptionManager } from "../subscriptions";
+import { OccurrenceOutbox } from "../watches/occurrence-outbox";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
 import {
   computeWorkflowDefinitionSha256,
@@ -151,8 +157,8 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
       } catch (err) {
         try {
           rmSync(tmpPath, { force: true });
-        } catch {
-          void 0;
+        } catch (rmErr) {
+          console.error("Failed to remove temp artifact vault file", rmErr);
         }
         throw err;
       }
@@ -798,18 +804,22 @@ function collectSensitiveDarwinReadPaths(homeDir?: string): string[] {
   const addWithReal = (target: string) => {
     const resolved = resolve(target);
     denied.add(resolved);
-    try {
-      denied.add(realpathSync(resolved));
-    } catch {
-      void 0;
+    if (existsSync(resolved)) {
+      try {
+        denied.add(realpathSync(resolved));
+      } catch (err) {
+        console.error(`Failed to resolve realpath for ${resolved}`, err);
+      }
     }
   };
   const osHome = homedir();
   const osHomes = new Set<string>([resolve(osHome)]);
-  try {
-    osHomes.add(realpathSync(osHome));
-  } catch {
-    void 0;
+  if (existsSync(osHome)) {
+    try {
+      osHomes.add(realpathSync(osHome));
+    } catch (err) {
+      console.error(`Failed to resolve realpath for ${osHome}`, err);
+    }
   }
   const sensitiveRelPaths = [
     ".ssh",
@@ -1027,26 +1037,22 @@ export function createProcessJailSpawnPort(opts: {
             if (typeof child.pid === "number" && child.pid > 0) {
               try {
                 process.kill(-child.pid, "SIGKILL");
-              } catch {
-                void 0;
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
+                  console.error(`Failed to kill process group ${child.pid}`, err);
+                }
               }
             }
             try {
               child.kill("SIGKILL");
-            } catch {
-              void 0;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") {
+                console.error("Failed to kill jail child process", err);
+              }
             }
             if (destroyStreams) {
-              try {
-                child.stdout?.destroy();
-              } catch {
-                void 0;
-              }
-              try {
-                child.stderr?.destroy();
-              } catch {
-                void 0;
-              }
+              child.stdout?.destroy();
+              child.stderr?.destroy();
             }
           };
 
@@ -1229,13 +1235,11 @@ export function createWorkflowDefinitionResolver(opts: {
 
     if (expectedBotId) {
       const candidatePacks = [...BUILTIN_SCENARIO_PACKS];
-      try {
+      if (hasSqliteTable(opts.db, "bot_scenario_packs")) {
         const storedPacks = new ScenarioStore(opts.db, { skipSchemaInit: true }).listPacks();
         for (const stored of storedPacks) {
           candidatePacks.push(stored.pack);
         }
-      } catch {
-        void 0;
       }
       for (const pack of candidatePacks) {
         for (const routine of pack.routines) {
@@ -2486,11 +2490,17 @@ export interface BotPlatformWiring {
   readonly fileBridge: McpFileBridge;
   readonly triggerPipeline: TriggerPipeline;
   readonly subscriptions: SubscriptionManager;
+  readonly nativeSkillServerIds: ReadonlySet<string>;
+  readonly setTriggerRunQueuedHandler: (handler: (runId: string) => void | Promise<void>) => void;
   readonly registerMcpEndpoint: (
     serverId: string,
     endpoint: {
       readonly url: string;
       readonly headers?: Readonly<Record<string, string>>;
+      readonly protocolVersion?: McpProtocolVersion;
+      readonly sessionId?: string;
+      readonly capabilities?: McpServerDiscoverCapabilities;
+      readonly connectorOrigin?: string;
     },
   ) => void;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
@@ -2515,6 +2525,7 @@ export function createBotPlatformWiring(opts: {
   readonly extensionEnv?: Readonly<Record<string, string | undefined>>;
   readonly extensionHost?: ExtensionHost;
   readonly mcpClient?: OutboundMcpClient;
+  readonly onTriggerRunQueued?: (runId: string) => void | Promise<void>;
   readonly onExtensionLog?: (record: McpLogRedactedRecord) => void;
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
@@ -2557,14 +2568,56 @@ export function createBotPlatformWiring(opts: {
           },
         })
       : null;
-  const delegationManager = afBridge
-    ? new AfDelegationManager({
-        controlBridge: afBridge.controlBridge,
-        tamperGate: afBridge.tamperGate,
-        store: new SqliteAfDelegationStore(opts.db),
-        persistedEstop,
-      })
-    : null;
+  const delegationStore = afBridge ? new SqliteAfDelegationStore(opts.db) : null;
+  const delegationManager =
+    afBridge && delegationStore
+      ? new AfDelegationManager({
+          controlBridge: afBridge.controlBridge,
+          tamperGate: afBridge.tamperGate,
+          store: delegationStore,
+          persistedEstop,
+          verifyOwnerApproval: (input) => {
+            if (ports.estop.isEstopped()) return false;
+            if (hasSqliteTable(opts.db, "bot_approvals")) {
+              const row = opts.db
+                .prepare(
+                  "SELECT run_id, action_class, payload_sha256, policy_epoch FROM bot_approvals WHERE approval_id = ?",
+                )
+                .get(input.approvalId) as
+                | {
+                    readonly run_id?: string;
+                    readonly action_class?: string;
+                    readonly payload_sha256?: string;
+                    readonly policy_epoch?: number;
+                  }
+                | undefined;
+              if (row?.run_id && row.action_class === "af_delegate") {
+                const botRow = opts.db
+                  .prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?")
+                  .get(input.botId) as { readonly policy_epoch?: number } | undefined;
+                if (typeof botRow?.policy_epoch !== "number") return false;
+                const res = consumeApprovalRecord(opts.db, {
+                  approvalId: input.approvalId,
+                  botId: input.botId,
+                  runId: row.run_id,
+                  actionClass: "af_delegate",
+                  payloadSha256: input.taskSha256,
+                  policyEpoch: botRow.policy_epoch,
+                  nowMs: Date.now(),
+                });
+                return res.consumed;
+              }
+            }
+            return delegationStore.consumeApprovalGrant({
+              approvalId: input.approvalId,
+              botId: input.botId,
+              repoId: input.repoId,
+              taskSha256: input.taskSha256,
+              now: Date.now(),
+            });
+          },
+        })
+      : null;
   const worktreeStore = new WorktreeStore(opts.db);
   const worktreeRunner =
     opts.worktreeRunner ??
@@ -2660,15 +2713,8 @@ export function createBotPlatformWiring(opts: {
     string,
     { readonly url: string; readonly headers?: Readonly<Record<string, string>> }
   >();
-  const registerMcpEndpoint = (
-    serverId: string,
-    endpoint: {
-      readonly url: string;
-      readonly headers?: Readonly<Record<string, string>>;
-    },
-  ): void => {
-    mcpServerEndpoints.set(serverId, endpoint);
-  };
+  const mcpConnectorOrigins = new Map<string, string>();
+  const mcpNativeSkillServerIds = new Set<string>();
   const outboundMcpClient =
     opts.mcpClient ??
     new OutboundMcpClient(
@@ -2682,6 +2728,51 @@ export function createBotPlatformWiring(opts: {
         },
       }),
     );
+  const registerMcpEndpoint = (
+    serverId: string,
+    endpoint: {
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly protocolVersion?: McpProtocolVersion;
+      readonly sessionId?: string;
+      readonly capabilities?: McpServerDiscoverCapabilities;
+      readonly connectorOrigin?: string;
+    },
+  ): void => {
+    mcpServerEndpoints.set(serverId, {
+      url: endpoint.url,
+      ...(endpoint.headers ? { headers: endpoint.headers } : {}),
+    });
+    const connectorOrigin =
+      endpoint.connectorOrigin ??
+      (URL.canParse(endpoint.url) ? new URL(endpoint.url).origin : undefined);
+    if (connectorOrigin) {
+      mcpConnectorOrigins.set(serverId, connectorOrigin);
+    }
+    const capsRecord = endpoint.capabilities as
+      | {
+          readonly extensions?: Readonly<Record<string, unknown>>;
+          readonly experimental?: Readonly<Record<string, unknown>>;
+        }
+      | undefined;
+    if (
+      capsRecord?.extensions?.["io.modelcontextprotocol/skills"] ||
+      capsRecord?.experimental?.["io.modelcontextprotocol/skills"]
+    ) {
+      mcpNativeSkillServerIds.add(serverId);
+    }
+    const serverConfig = {
+      serverId,
+      protocolVersion: endpoint.protocolVersion ?? ("2026-07-28" as McpProtocolVersion),
+      ...(endpoint.sessionId ? { sessionId: endpoint.sessionId } : {}),
+      ...(endpoint.capabilities ? { capabilities: endpoint.capabilities } : {}),
+      url: endpoint.url,
+      ...(endpoint.headers ? { headers: endpoint.headers } : {}),
+    };
+    outboundMcpClient.registerServer(
+      serverConfig as Parameters<OutboundMcpClient["registerServer"]>[0],
+    );
+  };
   const shimRegistry = opts.extensionHost?.registry ?? new ShimRegistry();
   const skillStaging = new SkillStagingService({
     db: opts.db,
@@ -2706,7 +2797,16 @@ export function createBotPlatformWiring(opts: {
         }
       : undefined,
   });
-  const triggerPipeline = new TriggerPipeline();
+  const triggerDedupStore = new SqliteTriggerDedupStore(opts.db);
+  const occurrenceOutbox = new OccurrenceOutbox(opts.db);
+  let onTriggerRunQueued = opts.onTriggerRunQueued;
+  const triggerPipeline = new TriggerPipeline({
+    store: triggerDedupStore,
+    outbox: occurrenceOutbox,
+    onRunQueued: async (runId) => {
+      await onTriggerRunQueued?.(runId);
+    },
+  });
   const subscriptions = new SubscriptionManager(triggerPipeline);
   let extensionHostRef: ExtensionHost | null = opts.extensionHost ?? null;
   const mcpTasksRuntime = new McpTasksRuntime({
@@ -2715,134 +2815,195 @@ export function createBotPlatformWiring(opts: {
     skipSchemaInit: true,
     isShimAvailable: (shimId) => extensionHostRef?.isShimLoaded(shimId) ?? false,
   });
-  const extensionHost =
-    opts.extensionHost ??
-    new ExtensionHost({
-      extensionsDir: opts.extensionsDir,
-      classBEnabled: opts.classBEnabled,
-      env: opts.extensionEnv,
-      registry: shimRegistry,
-      onLog: opts.onExtensionLog,
-      ports: {
-        taskLedger: {
-          createTask: async (input) =>
-            mcpTasksRuntime.startTaskFromToolResult({
-              serverId: String(input.serverId ?? ""),
-              botId: String(input.botId ?? ""),
-              runId: String(input.runId ?? ""),
-              stepId: String(input.stepId ?? ""),
-              toolName: String(input.toolName ?? ""),
-              routeMode: "shim",
-              shimId: typeof input.shimId === "string" ? input.shimId : "mcp_tasks_polyfill",
-              task: {
-                protocolVersion: (input.protocolVersion === "2026-07-28"
-                  ? "2026-07-28"
-                  : "2025-11-25") as McpProtocolVersion,
-                resultType: "task",
-                taskId: String(input.taskId ?? ""),
-                status: (typeof input.status === "string"
-                  ? input.status
-                  : "working") as McpTaskStatus,
-                statusMessage: typeof input.statusMessage === "string" ? input.statusMessage : null,
-                createdAt: typeof input.createdAt === "string" ? input.createdAt : null,
-                lastUpdatedAt: typeof input.lastUpdatedAt === "string" ? input.lastUpdatedAt : null,
-                ttlMs: typeof input.ttlMs === "number" ? input.ttlMs : null,
-                pollIntervalMs:
-                  typeof input.pollIntervalMs === "number" ? input.pollIntervalMs : undefined,
-                inputRequests: Array.isArray(input.inputRequests) ? input.inputRequests : undefined,
-                isError: input.isError === true,
-              },
-            }),
-          getTask: async (serverId, taskId) =>
-            mcpTasksRuntime.store.getTask(String(serverId ?? ""), String(taskId ?? "")),
-          updateTask: async (serverId, taskId, inputResponses) =>
-            outboundMcpClient.tasksUpdate({
-              serverId: String(serverId ?? ""),
-              taskId: String(taskId ?? ""),
-              inputResponses:
-                inputResponses && typeof inputResponses === "object"
-                  ? (inputResponses as Record<string, unknown>)
-                  : {},
-            }),
-          cancelTask: async (serverId, taskId) =>
-            outboundMcpClient.tasksCancel({
-              serverId: String(serverId ?? ""),
-              taskId: String(taskId ?? ""),
-            }),
-        },
-        skillGate: {
-          listSkills: async (serverId) => outboundMcpClient.skillsList(String(serverId ?? "")),
-          stageSkillManifest: async (input) =>
-            skillStaging.stageAndVerifyFromMcp({
-              botId: String(input.botId ?? ""),
-              serverId: String(input.serverId ?? ""),
-              skillUri: String(input.skillUri ?? ""),
-            }),
-          readSkillResource: async (input) =>
-            outboundMcpClient.resourcesRead({
-              serverId: String(input.serverId ?? ""),
-              uri: String(input.uri ?? ""),
-            }),
-        },
-        fileBridge: {
-          handleUpload: async (input) => {
-            const payloadsRaw =
-              input.payload && typeof input.payload === "object"
-                ? (input.payload as Record<string, unknown>)
-                : {};
-            const payloadsByField: Record<string, Buffer> = {};
-            for (const [key, value] of Object.entries(payloadsRaw)) {
-              if (Buffer.isBuffer(value)) {
-                payloadsByField[key] = value;
-              } else if (typeof value === "string") {
-                payloadsByField[key] = Buffer.from(value, "utf8");
-              }
+  const extensionHostOptions: ExtensionHostOptions & { readonly mcpClient?: OutboundMcpClient } = {
+    extensionsDir: opts.extensionsDir,
+    classBEnabled: opts.classBEnabled,
+    env: opts.extensionEnv,
+    registry: shimRegistry,
+    mcpClient: outboundMcpClient,
+    onLog: opts.onExtensionLog,
+    ports: {
+      taskLedger: {
+        createTask: async (input) =>
+          mcpTasksRuntime.startTaskFromToolResult({
+            serverId: String(input.serverId ?? ""),
+            botId: String(input.botId ?? ""),
+            runId: String(input.runId ?? ""),
+            stepId: String(input.stepId ?? ""),
+            toolName: String(input.toolName ?? ""),
+            routeMode: "shim",
+            shimId: typeof input.shimId === "string" ? input.shimId : "mcp_tasks_polyfill",
+            task: {
+              protocolVersion: (input.protocolVersion === "2026-07-28"
+                ? "2026-07-28"
+                : "2025-11-25") as McpProtocolVersion,
+              resultType: "task",
+              taskId: String(input.taskId ?? ""),
+              status: (typeof input.status === "string"
+                ? input.status
+                : "working") as McpTaskStatus,
+              statusMessage: typeof input.statusMessage === "string" ? input.statusMessage : null,
+              createdAt: typeof input.createdAt === "string" ? input.createdAt : null,
+              lastUpdatedAt: typeof input.lastUpdatedAt === "string" ? input.lastUpdatedAt : null,
+              ttlMs: typeof input.ttlMs === "number" ? input.ttlMs : null,
+              pollIntervalMs:
+                typeof input.pollIntervalMs === "number" ? input.pollIntervalMs : undefined,
+              inputRequests: Array.isArray(input.inputRequests) ? input.inputRequests : undefined,
+              isError: input.isError === true,
+            },
+          }),
+        getTask: async (serverId, taskId) =>
+          mcpTasksRuntime.store.getTask(String(serverId ?? ""), String(taskId ?? "")),
+        updateTask: (async (
+          serverId: unknown,
+          taskId: unknown,
+          inputResponses: unknown,
+          requestMeta?: unknown,
+        ) => {
+          const serverIdStr = String(serverId ?? "");
+          const taskIdStr = String(taskId ?? "");
+          const responses =
+            inputResponses && typeof inputResponses === "object"
+              ? (inputResponses as Record<string, unknown>)
+              : {};
+          const extra =
+            requestMeta && typeof requestMeta === "object"
+              ? (requestMeta as Record<string, unknown>)
+              : {};
+          const gated = (
+            mcpTasksRuntime as {
+              updateTaskGated?: (input: Record<string, unknown>) => Promise<unknown>;
             }
-            const res = await fileBridge.uploadRequiredFiles({
-              botId: String(input.botId ?? ""),
-              wire: input.uploadRequired as McpFileUploadRequiredWire,
-              payloadsByField,
+          ).updateTaskGated;
+          if (typeof gated === "function") {
+            return gated({
+              serverId: serverIdStr,
+              taskId: taskIdStr,
+              inputResponses: responses,
+              ...extra,
             });
-            const totalBytes = res.uploaded.reduce((acc, item) => acc + item.bytes, 0);
-            return {
-              ok: true,
-              code: "ok",
-              statusClass: "2xx",
-              bytes: totalBytes,
-              requestState: res.requestState,
-              uploaded: res.uploaded,
-            };
-          },
-          handleDownload: async (input) => {
-            const refs = Array.isArray(input.downloads)
-              ? (input.downloads as McpFileDownloadRefWire[])
-              : [];
-            const downloaded = [];
-            let totalBytes = 0;
-            for (const ref of refs) {
-              const item = await fileBridge.downloadFile({
-                botId: String(input.botId ?? ""),
-                ref,
-              });
-              totalBytes += item.size;
-              downloaded.push({
-                uri: item.uri,
-                sha256: item.sha256,
-                size: item.size,
-                mimeType: item.mimeType,
-              });
+          }
+          const existingTask = mcpTasksRuntime.store.getTask(serverIdStr, taskIdStr);
+          const approvalId = typeof extra.approvalId === "string" ? extra.approvalId : "";
+          const botId = typeof extra.botId === "string" ? extra.botId : (existingTask?.botId ?? "");
+          const runId = typeof extra.runId === "string" ? extra.runId : (existingTask?.runId ?? "");
+          const botRow = hasSqliteTable(opts.db, "bots")
+            ? (opts.db.prepare("SELECT policy_epoch FROM bots WHERE bot_id = ?").get(botId) as
+                | { policy_epoch?: number }
+                | undefined)
+            : undefined;
+          const policyEpoch =
+            typeof extra.policyEpoch === "number" ? extra.policyEpoch : (botRow?.policy_epoch ?? 0);
+          const actionClass =
+            extra.actionClass === "bot_contact" || extra.actionClass === "write_external"
+              ? extra.actionClass
+              : undefined;
+          return mcpTasksRuntime.submitTaskApprovalResponse({
+            serverId: serverIdStr,
+            taskId: taskIdStr,
+            approvalId,
+            botId,
+            runId,
+            policyEpoch,
+            inputResponses: responses,
+            ...(actionClass ? { actionClass } : {}),
+          });
+        }) as NonNullable<ExtensionHostOptions["ports"]>["taskLedger"] extends infer L
+          ? L extends { updateTask: infer U }
+            ? U
+            : never
+          : never,
+        cancelTask: async (serverId, taskId) =>
+          outboundMcpClient.tasksCancel({
+            serverId: String(serverId ?? ""),
+            taskId: String(taskId ?? ""),
+          }),
+      },
+      skillGate: {
+        listSkills: async (serverId) => outboundMcpClient.skillsList(String(serverId ?? "")),
+        stageSkillManifest: async (input) =>
+          skillStaging.stageAndVerifyFromMcp({
+            botId: String(input.botId ?? ""),
+            serverId: String(input.serverId ?? ""),
+            skillUri: String(input.skillUri ?? ""),
+          }),
+        readSkillResource: async (input) =>
+          outboundMcpClient.resourcesRead({
+            serverId: String(input.serverId ?? ""),
+            uri: String(input.uri ?? ""),
+          }),
+      },
+      fileBridge: {
+        handleUpload: async (input) => {
+          const payloadsRaw =
+            input.payload && typeof input.payload === "object"
+              ? (input.payload as Record<string, unknown>)
+              : {};
+          const payloadsByField: Record<string, Buffer> = {};
+          for (const [key, value] of Object.entries(payloadsRaw)) {
+            if (Buffer.isBuffer(value)) {
+              payloadsByField[key] = value;
+            } else if (typeof value === "string") {
+              payloadsByField[key] = Buffer.from(value, "utf8");
             }
-            return {
-              ok: true,
-              code: "ok",
-              statusClass: "2xx",
-              bytes: totalBytes,
-              downloaded,
-            };
-          },
+          }
+          const serverIdStr = typeof input.serverId === "string" ? input.serverId : "";
+          const connectorOrigin =
+            typeof input.connectorOrigin === "string" && input.connectorOrigin.length > 0
+              ? input.connectorOrigin
+              : mcpConnectorOrigins.get(serverIdStr);
+          const res = await fileBridge.uploadRequiredFiles({
+            botId: String(input.botId ?? ""),
+            wire: input.uploadRequired as McpFileUploadRequiredWire,
+            payloadsByField,
+            ...(connectorOrigin ? { connectorOrigin } : {}),
+          });
+          const totalBytes = res.uploaded.reduce((acc, item) => acc + item.bytes, 0);
+          return {
+            ok: true,
+            code: "ok",
+            statusClass: "2xx",
+            bytes: totalBytes,
+            uploaded: res.uploaded,
+          };
+        },
+        handleDownload: async (input) => {
+          const refs = Array.isArray(input.downloads)
+            ? (input.downloads as McpFileDownloadRefWire[])
+            : [];
+          const downloaded = [];
+          let totalBytes = 0;
+          for (const ref of refs) {
+            const item = await fileBridge.downloadFile({
+              botId: String(input.botId ?? ""),
+              ref,
+            });
+            const maybeVaultItem = item as { readonly vaultRef?: unknown };
+            const vaultRef =
+              typeof maybeVaultItem.vaultRef === "string" && maybeVaultItem.vaultRef.length > 0
+                ? maybeVaultItem.vaultRef
+                : ports.vault.put(item.bytes).vaultRef;
+            totalBytes += item.size;
+            downloaded.push({
+              uri: item.uri,
+              vaultRef,
+              sha256: item.sha256,
+              size: item.size,
+              ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+            });
+          }
+          return {
+            ok: true,
+            code: "ok",
+            statusClass: "2xx",
+            bytes: totalBytes,
+            downloaded,
+          };
         },
       },
-    });
+    },
+  };
+  const extensionHost = opts.extensionHost ?? new ExtensionHost(extensionHostOptions);
   extensionHostRef = extensionHost;
 
   return {
@@ -2869,6 +3030,10 @@ export function createBotPlatformWiring(opts: {
     fileBridge,
     triggerPipeline,
     subscriptions,
+    nativeSkillServerIds: mcpNativeSkillServerIds,
+    setTriggerRunQueuedHandler: (handler) => {
+      onTriggerRunQueued = handler;
+    },
     registerMcpEndpoint,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
@@ -2912,6 +3077,7 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly pathExists?: (p: string) => boolean;
   readonly extensionHost?: ExtensionHost;
   readonly mcpTasksRuntime?: McpTasksRuntime;
+  readonly nativeSkillServerIds?: ReadonlySet<string>;
   readonly nowMs?: number;
 }): {
   readonly estopActive: boolean;
@@ -2988,11 +3154,17 @@ export function recoverBotPlatformOnBoot(opts: {
         transitionedIds.add(row.run_id);
       }
       if (canReconcileUnshipped && opts.extensionHost) {
-        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, { runtime });
+        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, {
+          runtime,
+          ...(opts.nativeSkillServerIds ? { nativeSkillServerIds: opts.nativeSkillServerIds } : {}),
+        });
       }
     } else {
       if (canReconcileUnshipped && opts.extensionHost) {
-        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, { runtime });
+        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, {
+          runtime,
+          ...(opts.nativeSkillServerIds ? { nativeSkillServerIds: opts.nativeSkillServerIds } : {}),
+        });
         for (const runId of unshipReconcile.transitionedRunIds) {
           transitionedIds.add(runId);
         }
@@ -3011,7 +3183,9 @@ export function recoverBotPlatformOnBoot(opts: {
     }
     recoveredRuns = transitionedIds.size;
   } else if (canReconcileUnshipped && opts.extensionHost) {
-    unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db);
+    unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, {
+      ...(opts.nativeSkillServerIds ? { nativeSkillServerIds: opts.nativeSkillServerIds } : {}),
+    });
   }
 
   let arbiterOwner: string | null = null;
@@ -3057,13 +3231,67 @@ export function recoverBotPlatformOnBoot(opts: {
   }
 
   let mcpTaskRestoreReconcile: ReconcileRestoreMcpTasksResult | null = null;
-  if (opts.mcpTasksRuntime && hasSqliteTable(opts.db, "bot_mcp_tasks")) {
-    const restoreRow = opts.db
-      .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
-      .get() as { readonly value?: string } | undefined;
-    if (restoreRow?.value === "1") {
-      mcpTaskRestoreReconcile = opts.mcpTasksRuntime.reconcileOnRestore();
-    }
+  const mcpTasksRuntime = opts.mcpTasksRuntime;
+  if (
+    mcpTasksRuntime &&
+    hasSqliteTable(opts.db, "desk_flags") &&
+    hasSqliteTable(opts.db, "bot_mcp_tasks")
+  ) {
+    mcpTaskRestoreReconcile = runInSavepointTx(opts.db, () => {
+      const restoreRow = opts.db
+        .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
+        .get() as { readonly value?: string } | undefined;
+      if (restoreRow?.value !== "1") {
+        return null;
+      }
+      const genRow = opts.db
+        .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_generation'")
+        .get() as { readonly value?: string } | undefined;
+      const consumedGenRow = opts.db
+        .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_consumed_generation'")
+        .get() as { readonly value?: string } | undefined;
+      const generation = genRow?.value ?? null;
+      const alreadyConsumedSameGeneration =
+        generation !== null && consumedGenRow?.value === generation;
+      const cols = opts.db.prepare("PRAGMA table_info(desk_flags)").all() as Array<{
+        name: string;
+      }>;
+      const hasUpdatedAt = cols.some((c) => c.name === "updated_at");
+      const clearRes = hasUpdatedAt
+        ? opts.db
+            .prepare(
+              "UPDATE desk_flags SET value = '0', updated_at = ? WHERE key = 'post_restore_sanitized' AND value = '1'",
+            )
+            .run(now)
+        : opts.db
+            .prepare(
+              "UPDATE desk_flags SET value = '0' WHERE key = 'post_restore_sanitized' AND value = '1'",
+            )
+            .run();
+      if (Number(clearRes.changes) !== 1 || alreadyConsumedSameGeneration) {
+        return null;
+      }
+      if (generation !== null) {
+        if (hasUpdatedAt) {
+          opts.db
+            .prepare(
+              `INSERT INTO desk_flags (key, value, updated_at)
+               VALUES ('post_restore_consumed_generation', ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+            )
+            .run(generation, now);
+        } else {
+          opts.db
+            .prepare(
+              `INSERT INTO desk_flags (key, value)
+               VALUES ('post_restore_consumed_generation', ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+            )
+            .run(generation);
+        }
+      }
+      return mcpTasksRuntime.reconcileOnRestore();
+    });
   }
 
   return {

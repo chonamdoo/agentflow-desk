@@ -38,7 +38,37 @@ export interface AfDelegationRequest {
   acceptance: string;
   taint: 0 | 1;
   autonomyLevel: 0 | 1 | 2 | 3;
+  provenance?: string;
+  requireOwnerApproval?: boolean;
   ownerApprovalId?: string;
+}
+
+const AUTOMATION_DELEGATION_PROVENANCES = new Set([
+  "schedule",
+  "cron",
+  "watch",
+  "webhook",
+  "mcp_event",
+  "email",
+  "channel",
+  "automation",
+  "trigger",
+  "ledger",
+  "external",
+]);
+
+function isAutomationDelegationProvenance(provenance: string | undefined): boolean {
+  if (!provenance) return false;
+  const norm = provenance.trim().toLowerCase();
+  if (AUTOMATION_DELEGATION_PROVENANCES.has(norm)) return true;
+  return (
+    norm.startsWith("watch") ||
+    norm.startsWith("schedule") ||
+    norm.startsWith("cron") ||
+    norm.startsWith("webhook") ||
+    norm.startsWith("automation") ||
+    norm.startsWith("trigger")
+  );
 }
 
 export interface OwnerApprovalGrant {
@@ -162,7 +192,11 @@ export type DelegationStartOutcome =
     }
   | {
       outcome: "ask";
-      reason: "tainted_chain" | "repeat_failed_task" | "autonomy_requires_approval";
+      reason:
+        | "tainted_chain"
+        | "repeat_failed_task"
+        | "automation_requires_approval"
+        | "autonomy_requires_approval";
       taskSha256: string;
       repoId: string;
     }
@@ -744,15 +778,18 @@ export class AfDelegationManager {
     const requiredAskReason:
       | "tainted_chain"
       | "repeat_failed_task"
+      | "automation_requires_approval"
       | "autonomy_requires_approval"
       | null =
       req.taint === 1
         ? "tainted_chain"
         : this.hasFailedTask(repeatKey)
           ? "repeat_failed_task"
-          : req.autonomyLevel < 2
-            ? "autonomy_requires_approval"
-            : null;
+          : req.requireOwnerApproval || isAutomationDelegationProvenance(req.provenance)
+            ? "automation_requires_approval"
+            : req.autonomyLevel < 2
+              ? "autonomy_requires_approval"
+              : null;
 
     if (requiredAskReason !== null) {
       const approved = await this.consumeOwnerApproval({

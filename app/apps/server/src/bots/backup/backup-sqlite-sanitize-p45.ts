@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import type { SqliteRestoreSanitizationReport } from "./backup-constants-and-schemas";
@@ -104,11 +105,14 @@ function sanitizeP45TablesInTx(
            VALUES (?, ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         );
+    const generationId = randomUUID();
     if (flagCols.has("updated_at")) {
       upsertFlag.run("post_restore_sanitized", "1", ctx.nowMs);
+      upsertFlag.run("post_restore_generation", generationId, ctx.nowMs);
       if (ctx.liveEstopActive) upsertFlag.run("estop", "1", ctx.nowMs);
     } else {
       upsertFlag.run("post_restore_sanitized", "1");
+      upsertFlag.run("post_restore_generation", generationId);
       if (ctx.liveEstopActive) upsertFlag.run("estop", "1");
     }
   }
@@ -283,17 +287,18 @@ export async function sanitizeAndVerifyRestoredDeskDb(
     assertQuickCheckOk(db);
 
     const tables = listSqliteTables(db);
+    let inTx = false;
     db.exec("BEGIN IMMEDIATE");
+    inTx = true;
     try {
       sanitizeCoreTablesInTx(db, tables, ctx);
       sanitizeP45TablesInTx(db, tables, ctx);
       db.exec("COMMIT");
+      inTx = false;
       db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
     } catch (txErr) {
-      try {
+      if (inTx) {
         db.exec("ROLLBACK");
-      } catch {
-        undefined;
       }
       throw txErr;
     }

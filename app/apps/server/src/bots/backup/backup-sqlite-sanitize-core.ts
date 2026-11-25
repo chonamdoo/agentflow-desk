@@ -248,14 +248,25 @@ export function sanitizeCoreTablesInTx(
 
   if (tables.has("bot_runs")) {
     requireSqliteColumns(db, "bot_runs", ["state"]);
+    let backupEstopActive = false;
+    if (tables.has("desk_flags")) {
+      const estopRow = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      backupEstopActive = estopRow?.value === "1";
+    }
+    const effectiveEstopActive = ctx.liveEstopActive || backupEstopActive;
+    const targetRunState = effectiveEstopActive ? "ESTOPPED" : "NEEDS_YOU";
     const res = db
       .prepare(
         `UPDATE bot_runs
-         SET state = 'ESTOPPED'
+         SET state = ?
          WHERE state NOT IN ('DONE','NEEDS_YOU','FAILED','CANCELLED','ESTOPPED','QUIET_SKIP')`,
       )
-      .run();
-    ctx.estoppedRuns += Number(res.changes);
+      .run(targetRunState);
+    if (effectiveEstopActive) {
+      ctx.estoppedRuns += Number(res.changes);
+    }
   }
 
   if (tables.has("bot_run_steps")) {

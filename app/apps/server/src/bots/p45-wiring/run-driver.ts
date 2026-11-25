@@ -9,7 +9,10 @@ import {
   type WorkflowDefinition,
   type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
+import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
+import type { AfDelegationManager } from "../af-delegation/af-delegation";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
+import { BotStore } from "../core/bot-store";
 import type { OutboundMcpClient } from "../mcp-client";
 import {
   type HandleMcpTasksEstopResult,
@@ -17,6 +20,11 @@ import {
   type ReconcileRestoreMcpTasksResult,
 } from "../mcp-tasks";
 import type { ArtifactVault } from "../receipts/receipt-validators";
+import {
+  type BotModelExecutor,
+  executeBotRunLive,
+  finalizeCodingDelegationOutcome,
+} from "../runtime/bot-live-run";
 import { BotRunRuntime } from "../runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../scenarios/progressive-skill-loader";
 import type {
@@ -123,6 +131,11 @@ export interface P45RunDriverOptions {
   readonly mcpTasksRuntime?: McpTasksRuntime;
   readonly isShimAvailable?: (shimId: string) => boolean;
   readonly subscriptions?: SubscriptionManager;
+  readonly modelExecutor?: BotModelExecutor | (() => BotModelExecutor | undefined);
+  readonly broadcaster?: BotRealtimeBroadcaster;
+  readonly delegationManager?: AfDelegationManager;
+  readonly flushShimTelemetry?: () => number | undefined;
+  readonly shimFlushIntervalMs?: number;
   readonly consumerOwnerId?: string;
   readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
@@ -132,6 +145,8 @@ export interface P45RunDriverOptions {
 
 export class P45RunDriver {
   private readonly db: DatabaseSync;
+  private readonly vault?: ArtifactVault;
+  private readonly botStore: BotStore;
   private readonly outbox: OccurrenceOutbox;
   private readonly handoffDispatch: HandoffDispatch;
   private readonly workflowRunner?: WorkflowRunner;
@@ -149,6 +164,14 @@ export class P45RunDriver {
   private readonly mcpTasksRuntime?: McpTasksRuntime;
   private readonly isShimAvailable?: (shimId: string) => boolean;
   private readonly subscriptions?: SubscriptionManager;
+  private modelExecutorOption?: BotModelExecutor | (() => BotModelExecutor | undefined);
+  private readonly hasModelExecutorConfig: boolean;
+  private readonly broadcaster?: BotRealtimeBroadcaster;
+  private readonly delegationManager?: AfDelegationManager;
+  private readonly flushShimTelemetry?: () => number | undefined;
+  private readonly shimFlushIntervalMs: number;
+  private lastShimFlushAtMs = 0;
+  private readonly notifiedRunIds = new Set<string>();
   private readonly onOccurrenceClaimed?: (
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
@@ -160,7 +183,15 @@ export class P45RunDriver {
 
   constructor(opts: P45RunDriverOptions) {
     this.db = opts.db;
+    this.vault = opts.vault;
+    this.botStore = new BotStore(this.db, { skipSchemaInit: true });
     this.clock = opts.clock ?? { nowMs: () => Date.now() };
+    this.modelExecutorOption = opts.modelExecutor;
+    this.hasModelExecutorConfig = opts.modelExecutor !== undefined;
+    this.broadcaster = opts.broadcaster;
+    this.delegationManager = opts.delegationManager;
+    this.flushShimTelemetry = opts.flushShimTelemetry;
+    this.shimFlushIntervalMs = Math.max(0, opts.shimFlushIntervalMs ?? 5_000);
     this.estop = opts.estop ?? {
       isEstopped: () => {
         try {
@@ -388,11 +419,53 @@ export class P45RunDriver {
     return this.started;
   }
 
+  setModelExecutor(
+    executor: BotModelExecutor | (() => BotModelExecutor | undefined) | undefined,
+  ): void {
+    this.modelExecutorOption = executor;
+  }
+
+  private resolveModelExecutor(): BotModelExecutor | undefined {
+    if (typeof this.modelExecutorOption === "function") {
+      return this.modelExecutorOption();
+    }
+    return this.modelExecutorOption;
+  }
+
+  private extractOccurrencePrompt(occ: ClaimedOutboxItem["occurrence"]): string {
+    try {
+      const parsed = JSON.parse(occ.payloadJson) as {
+        readonly turnInput?: {
+          readonly instructionBlock?: unknown;
+          readonly externalDataBlock?: unknown;
+        };
+        readonly prompt?: unknown;
+        readonly instruction?: unknown;
+      };
+      if (typeof parsed.turnInput?.instructionBlock === "string") {
+        return typeof parsed.turnInput.externalDataBlock === "string" &&
+          parsed.turnInput.externalDataBlock.length > 0
+          ? `${parsed.turnInput.instructionBlock}\n\n${parsed.turnInput.externalDataBlock}`
+          : parsed.turnInput.instructionBlock;
+      }
+      if (typeof parsed.prompt === "string" && parsed.prompt.trim().length > 0) {
+        return parsed.prompt;
+      }
+      if (typeof parsed.instruction === "string" && parsed.instruction.trim().length > 0) {
+        return parsed.instruction;
+      }
+    } catch (err) {
+      console.error("Failed to parse occurrence payloadJson", err);
+    }
+    return `Execute routine '${occ.routineId}' for source '${occ.source}'`;
+  }
+
   private async dispatchClaimedOccurrenceDefault(
     item: ClaimedOutboxItem,
   ): Promise<OccurrenceDispatchOutcome> {
     const occ = item.occurrence;
-    if (this.runRuntime.getRun(occ.runId)) {
+    const existing = this.runRuntime.getRun(occ.runId);
+    if (existing && existing.state !== "QUEUED") {
       return "completed";
     }
     if (!isRoutineActiveForOutboxDispatch(this.db, occ.botId, occ.routineId)) {
@@ -402,6 +475,40 @@ export class P45RunDriver {
       .prepare("SELECT policy_epoch, state FROM bots WHERE bot_id = ?")
       .get(occ.botId) as { policy_epoch?: number; state?: string } | undefined;
     if (botRow?.state !== "active") {
+      return "failed";
+    }
+    if (this.hasModelExecutorConfig || this.modelExecutorOption !== undefined) {
+      const executor = this.resolveModelExecutor();
+      if (!executor) {
+        return "retry";
+      }
+      const prompt = this.extractOccurrencePrompt(occ);
+      const res = await executeBotRunLive({
+        db: this.db,
+        botId: occ.botId,
+        actorId: occ.source,
+        prompt,
+        runId: occ.runId,
+        chainId: occ.occurrenceId,
+        routineId: occ.routineId,
+        occurrenceId: occ.occurrenceId,
+        taint: occ.taint === 1,
+        authorityCeiling: occ.authorityCeiling,
+        modelExecutor: executor,
+        vault: this.vault,
+        broadcaster: this.broadcaster,
+        now: () => this.clock.nowMs(),
+      });
+      if (res.ok) {
+        return "completed";
+      }
+      if (
+        res.code === "bot_busy" ||
+        res.code === "bot_concurrency_limit" ||
+        res.code === "no_provider_available"
+      ) {
+        return "retry";
+      }
       return "failed";
     }
     this.runRuntime.createRun({
@@ -419,6 +526,49 @@ export class P45RunDriver {
       await this.onRunQueued(occ.runId);
     }
     return "completed";
+  }
+
+  private async pollActiveCodingDelegations(limit: number): Promise<number> {
+    if (!this.delegationManager) return 0;
+    const rows = this.db
+      .prepare(
+        `SELECT r.run_id, r.bot_id, d.delegation_id, d.step_id
+         FROM bot_runs r
+         JOIN af_delegations d ON d.run_id = r.run_id
+         WHERE r.state = 'WAITING_DELEGATION'
+           AND d.status IN ('PENDING', 'RUNNING')
+           AND d.af_run_id IS NOT NULL
+         ORDER BY r.updated_at ASC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<{
+      readonly run_id: string;
+      readonly bot_id: string;
+      readonly delegation_id: string;
+      readonly step_id: string;
+    }>;
+    let resolved = 0;
+    for (const row of rows) {
+      if (this.estop.isEstopped()) break;
+      const verified = await this.delegationManager.verifyCompletion(row.delegation_id);
+      if (verified.status === "RUNNING") continue;
+      const bot = this.botStore.getBot(row.bot_id);
+      if (!bot) continue;
+      const prompt = `Coding delegation ${row.delegation_id}`;
+      finalizeCodingDelegationOutcome({
+        db: this.db,
+        bot,
+        runId: row.run_id,
+        stepId: row.step_id,
+        prompt,
+        verified,
+        vault: this.vault,
+        broadcaster: this.broadcaster,
+        now: () => this.clock.nowMs(),
+      });
+      resolved += 1;
+    }
+    return resolved;
   }
 
   private async deliverWorkflowHandoff(event: WorkflowHandoffDispatchEvent): Promise<void> {
@@ -636,15 +786,21 @@ export class P45RunDriver {
       const dispatchedHandoffs = await this.dispatchPendingHandoffs(nowMs);
       const progressedWorkflows = await this.progressPendingWorkflowRuns(nowMs);
 
-      const claimed = this.outbox.claimNextDue({
-        consumerId: this.consumerOwnerId,
-        leaseMs: 30_000,
-        nowMs,
-      });
+      const canClaimOutbox =
+        this.onOccurrenceClaimed !== undefined ||
+        !this.hasModelExecutorConfig ||
+        this.resolveModelExecutor() !== undefined;
+      const claimed = canClaimOutbox
+        ? this.outbox.claimNextDue({
+            consumerId: this.consumerOwnerId,
+            leaseMs: 30_000,
+            nowMs,
+          })
+        : null;
 
       let claimedDeliveries = 0;
       let completedDeliveries = 0;
-      const notifiedRunIds = new Set<string>();
+      this.notifiedRunIds.clear();
       if (claimed) {
         claimedDeliveries = 1;
         let outcome: OccurrenceDispatchOutcome;
@@ -653,7 +809,7 @@ export class P45RunDriver {
             outcome = await this.onOccurrenceClaimed(claimed);
           } else {
             outcome = await this.dispatchClaimedOccurrenceDefault(claimed);
-            notifiedRunIds.add(claimed.occurrence.runId);
+            this.notifiedRunIds.add(claimed.occurrence.runId);
           }
         } catch {
           outcome = "retry";
@@ -681,7 +837,7 @@ export class P45RunDriver {
         if (this.estop.isEstopped()) break;
         if (this.advanceQueuedRunToPrecheck(queuedRunId)) {
           advancedQueuedRuns += 1;
-          if (this.onRunQueued && !notifiedRunIds.has(queuedRunId)) {
+          if (this.onRunQueued && !this.notifiedRunIds.has(queuedRunId)) {
             await this.onRunQueued(queuedRunId);
           }
         }
@@ -694,6 +850,15 @@ export class P45RunDriver {
           isShimAvailable: this.isShimAvailable,
         });
         polledMcpTasks = mcpRes.polled;
+      }
+
+      if (this.delegationManager && !this.estop.isEstopped()) {
+        await this.pollActiveCodingDelegations(25);
+      }
+
+      if (this.flushShimTelemetry && nowMs - this.lastShimFlushAtMs >= this.shimFlushIntervalMs) {
+        this.lastShimFlushAtMs = nowMs;
+        this.flushShimTelemetry();
       }
 
       return {

@@ -9,9 +9,13 @@ import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
 import { DESK_SERVER_LOCK_FILENAME } from "./bots/backup/backup-constants-and-schemas";
-import { acquireExclusiveServerLock } from "./bots/backup/backup-path-guards";
+import {
+  acquireExclusiveServerLock,
+  releaseOwnedServerLockSync,
+} from "./bots/backup/backup-path-guards";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
+import { createRunnerBotModelExecutor } from "./bots/runtime/bot-live-run";
 import { openDatabase } from "./db/client";
 import { EventStore } from "./events/store";
 import { DockerBackend } from "./execution/docker/backend";
@@ -56,7 +60,7 @@ export async function acquireDeskServerLock(homeDir: string): Promise<DeskServer
   const onProcessExit = () => {
     if (released) return;
     released = true;
-    rmSync(lockPath, { force: true });
+    releaseOwnedServerLockSync(lockPath);
   };
   process.once("exit", onProcessExit);
   return {
@@ -97,8 +101,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     } else {
       try {
         openDb?.close();
-      } catch {
-        void 0;
+      } catch (closeErr) {
+        console.error("Failed to close database during startup failure cleanup", closeErr);
       }
       await deskLock.release();
     }
@@ -295,6 +299,7 @@ async function startServerWithLock(
     takeover: botPlatform.takeover,
     extensionHost: botPlatform.extensionHost,
     mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+    nativeSkillServerIds: botPlatform.nativeSkillServerIds,
   });
   const botRunDriver = new P45RunDriver({
     db: database.client,
@@ -315,9 +320,16 @@ async function startServerWithLock(
     mcpTasksRuntime: botPlatform.mcpTasksRuntime,
     isShimAvailable: (shimId) => botPlatform.extensionHost.isShimLoaded(shimId),
     subscriptions: botPlatform.subscriptions,
+    modelExecutor: () => createRunnerBotModelExecutor(runners.home()),
+    broadcaster: botBroadcaster,
+    delegationManager: botPlatform.delegationManager ?? undefined,
+    flushShimTelemetry: () => botPlatform.extensionHost.flushShimTelemetry(database.client),
     onRunQueued: (runId) => {
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
+  });
+  botPlatform.setTriggerRunQueuedHandler(() => {
+    void botRunDriver.drainOnce();
   });
   const afStarted = af.start();
   // Find out early whether `generate_image` can be offered to agents.
@@ -533,8 +545,8 @@ async function startServerWithLock(
       botPlatform.subscriptions.abortAll("server_shutdown");
       try {
         botPlatform.extensionHost.flushShimTelemetry(database.client);
-      } catch {
-        void 0;
+      } catch (flushErr) {
+        log(`failed to flush shim telemetry on shutdown: ${String(flushErr)}`);
       }
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();

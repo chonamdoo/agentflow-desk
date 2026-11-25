@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { scanSourceForAntiSlop } from "./lint-anti-slop.mjs";
+import { findUnreferencedInternalExports, scanSourceForAntiSlop } from "./lint-anti-slop.mjs";
 
 describe("lint-anti-slop", () => {
   it("rejects static imports from extensions/ext-mcp-* in core", () => {
@@ -10,28 +10,71 @@ describe("lint-anti-slop", () => {
     expect(violations.map((v) => v.rule)).toContain("no-static-extension-import");
   });
 
-  it("rejects timers in *.hot.ts modules", () => {
+  it("rejects timers and per-tick allocations or sorts in *.hot.ts modules", () => {
     const violations = scanSourceForAntiSlop(
       "app/apps/server/src/bots/board/projector.hot.ts",
-      "export function tick() { setInterval(() => {}, 1000); }\n",
+      [
+        "export function tick(items: string[]) {",
+        "  setInterval(() => {}, 1000);",
+        "  const seen = new Set<string>(items);",
+        "  return [...seen].sort();",
+        "}",
+      ].join("\n"),
     );
-    expect(violations.map((v) => v.rule)).toContain("hot-path-no-timers");
+    const rules = violations.map((v) => v.rule);
+    expect(rules).toContain("hot-path-no-timers");
+    expect(rules).toContain("hot-path-no-per-tick-alloc-or-sort");
   });
 
-  it("rejects inspiration names, banners, suppressions, and empty catches in P5 scoped files", () => {
-    const violations = scanSourceForAntiSlop(
-      "app/apps/server/src/bots/mcp-tasks/runner.ts",
+  it("rejects inspiration names, banners, suppressions, silent void catches, and stub ok:true returns across runtime and UI paths", () => {
+    const runtimeViolations = scanSourceForAntiSlop(
+      "app/apps/server/src/bots/runtime/bot-live-run.ts",
       [
         "// === banner ===",
         "const label = 'paseo style';",
         "// biome-ignore lint/suspicious/noExplicitAny: excuse",
         "try { work(); } catch {}",
+        "try { work(); } catch (err) { void err; }",
+        "export function fakeHandler() { return { ok: true }; }",
       ].join("\n"),
     );
-    const rules = violations.map((v) => v.rule);
-    expect(rules).toContain("no-inspiration-names");
-    expect(rules).toContain("p5-no-slop-comments-or-empty-catch");
-    expect(violations.length).toBeGreaterThanOrEqual(4);
+    const runtimeRules = runtimeViolations.map((v) => v.rule);
+    expect(runtimeRules).toContain("no-inspiration-names");
+    expect(runtimeRules).toContain("p5-no-slop-comments-or-empty-catch");
+    expect(runtimeRules).toContain("no-silent-catch");
+    expect(runtimeRules).toContain("no-stub-ok-true");
+
+    const uiViolations = scanSourceForAntiSlop(
+      "app/apps/web/src/components/bots/bot-workspace.tsx",
+      "try { load(); } catch (err) { void err; }\nexport function stub() { return { ok: true }; }\n",
+      { strict: true },
+    );
+    const uiRules = uiViolations.map((v) => v.rule);
+    expect(uiRules).toContain("no-silent-catch");
+    expect(uiRules).toContain("no-stub-ok-true");
+  });
+
+  it("rejects unreferenced internal exports in modified or new modules", () => {
+    const strictMap = new Map([
+      [
+        "app/apps/server/src/bots/p45-wiring/adapters.ts",
+        [
+          "export function deadInternalHelper() { return 42; }",
+          "export function usedInternalHelper() { return 7; }",
+        ].join("\n"),
+      ],
+    ]);
+    const allMap = new Map([
+      ...strictMap,
+      [
+        "app/apps/server/src/bots/p45-wiring/run-driver.ts",
+        "import { usedInternalHelper } from './adapters';\nconsole.log(usedInternalHelper());\n",
+      ],
+    ]);
+    const violations = findUnreferencedInternalExports(strictMap, allMap);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.rule).toBe("no-unreferenced-internal-export");
+    expect(violations[0]?.snippet).toContain("deadInternalHelper");
   });
 
   it("rejects forbidden primary UI tokens outside diagnostics drawer while permitting them inside diagnostics drawer", () => {

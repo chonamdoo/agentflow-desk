@@ -1,13 +1,31 @@
 import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AfDelegationManager,
+  computeAfRunArtifactSha256,
   computeApprovalPayloadSha256,
   computeDelegationRequestId,
   SqliteAfDelegationStore,
 } from "../../src/bots/af-delegation/af-delegation";
+import { DESK_SERVER_LOCK_FILENAME } from "../../src/bots/backup/backup-constants-and-schemas";
+import {
+  createEncryptedBackup,
+  restoreEncryptedBackup,
+} from "../../src/bots/backup/encrypted-backup";
+import {
+  approveRequestRecord,
+  createApprovalRequestRecord,
+  mapApprovalRow,
+} from "../../src/bots/core/bot-approvals-store";
 import { BotStore } from "../../src/bots/core/bot-store";
 import { FakeHarness } from "../../src/bots/harness/fake-harness";
+import {
+  createBotPlatformWiring,
+  recoverBotPlatformOnBoot,
+} from "../../src/bots/p45-wiring/adapters";
 import { P45RunDriver } from "../../src/bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
 import { SqliteTriggerDedupStore, TriggerPipeline } from "../../src/bots/routines/trigger-pipeline";
@@ -15,14 +33,16 @@ import {
   type BotModelExecutionRequest,
   createFakeHarnessModelExecutor,
   createRunnerBotModelExecutor,
-  type ExecuteBotRunLiveResult,
   executeBotRunLive,
+  resolveBotAllowedMcpTools,
 } from "../../src/bots/runtime/bot-live-run";
-import { BotRunRuntime } from "../../src/bots/runtime/run-fsm";
+import { BotRunRuntime, computeNeedsYouResumePayloadSha256 } from "../../src/bots/runtime/run-fsm";
 import { SubscriptionManager } from "../../src/bots/subscriptions";
 import { OccurrenceOutbox } from "../../src/bots/watches/occurrence-outbox";
 import { openDatabase } from "../../src/db/client";
+import { acquireDeskServerLock, startServer } from "../../src/server";
 import type { RunnerPort } from "../../src/services/runner-port";
+import { removeTree } from "../support/remove-tree";
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -141,6 +161,14 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
         source: "watch",
       });
 
+      db.prepare(
+        `INSERT INTO bot_watch_cursors (
+           watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+           last_digest_sha256, watermark_json, consecutive_errors,
+           needs_you_card_id, watch_disabled, updated_at
+         ) VALUES ('w-e2e-watch', ?, 'rt-e2e-watch', 1, 0, NULL, '{}', 0, NULL, 0, ?)`,
+      ).run(bot.botId, nowMs);
+
       const pushRes = await sub.push({
         triggerId: "trig-e2e-1",
         dedupKey: "alert-001",
@@ -148,40 +176,29 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       });
       expect(pushRes.delivered).toBe(true);
 
-      const runHolder: { result: ExecuteBotRunLiveResult | null } = { result: null };
       const driver = new P45RunDriver({
         db,
         clock: { nowMs: () => nowMs + 10 },
         subscriptions: subs,
-        onOccurrenceClaimed: async (item) => {
-          const res = await executeBotRunLive({
-            db,
-            botId: item.occurrence.botId,
-            prompt: "Investigate p99 latency alert from watch",
-            actorId: "watch-trigger",
-            vault,
-            modelExecutor,
-          });
-          runHolder.result = res;
-          return res.ok ? "completed" : "failed";
-        },
+        vault,
+        modelExecutor,
       });
 
       const drain = await driver.drainOnce();
       expect(drain.completedDeliveries).toBe(1);
-      const liveRunResult = runHolder.result;
-      expect(liveRunResult?.ok).toBe(true);
-      if (liveRunResult?.ok) {
-        expect(liveRunResult.run.state).toBe("DONE");
-        expect(liveRunResult.run.summary).toContain("connection pool saturation");
-        const rt = new BotRunRuntime(db, {
-          vault,
-          skipSchemaInit: true,
-          approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
-        });
-        const events = rt.listRunEvents(liveRunResult.run.runId).map((e) => e.type);
-        expect(events).toContain("deliverable.sealed");
-      }
+      const occ = db
+        .prepare("SELECT run_id, state FROM bot_occurrences WHERE bot_id = ?")
+        .get(bot.botId) as { run_id: string; state: string };
+      expect(occ.state).toBe("completed");
+      const rt = new BotRunRuntime(db, {
+        vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      const doneRun = rt.getRun(occ.run_id);
+      expect(doneRun?.state).toBe("DONE");
+      const events = rt.listRunEvents(occ.run_id).map((e) => e.type);
+      expect(events).toContain("deliverable.sealed");
 
       expect(capturedRequests).toHaveLength(1);
       expect(capturedRequests[0]?.instructionsMd).toBe(fullInstructions);
@@ -437,6 +454,660 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       expect(afCallsLog.some((c) => c.op === "abort")).toBe(false);
     } finally {
       opened.close();
+    }
+  });
+
+  it("delivers production TriggerPipeline -> outbox -> server restart -> FakeHarness -> deliverable -> Work Board (O10)", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "af-o10-prod-"));
+    const token = "b".repeat(64);
+    try {
+      const server1 = await startServer({
+        port: 0,
+        dataDir,
+        token,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+      });
+      let occurrenceId = "";
+      let expectedRunId = "";
+      try {
+        const botStore = new BotStore(server1.database.client);
+        const instructions = "# Production Watch Ops\nSummarize latency incidents cleanly.";
+        botStore.createBot({
+          botId: "bot-o10-prod",
+          slug: "o10-prod",
+          displayName: "O10 Prod Bot",
+          kind: "specialist",
+          role: "ops",
+          soulSha256: sha256Hex(instructions),
+          autonomyLevel: 2,
+          execTier: 1,
+          capabilities: [{ capability: "metrics.query", scopeJson: "{}" }],
+        });
+        server1.database.client
+          .prepare(
+            `INSERT INTO bot_watch_cursors (
+               watch_id, bot_id, routine_id, baseline_recorded, change_seq,
+               last_digest_sha256, watermark_json, consecutive_errors,
+               needs_you_card_id, watch_disabled, updated_at
+             ) VALUES ('w-o10', 'bot-o10-prod', 'rt-o10', 1, 0, NULL, '{}', 0, NULL, 0, ?)`,
+          )
+          .run(Date.now());
+        server1.botPlatform?.triggerPipeline.registerRoutine({
+          routineId: "rt-o10",
+          botId: "bot-o10-prod",
+          instruction: "Inspect production latency spike",
+          authorityCeiling: 2,
+          state: "enabled",
+        });
+        const sub = server1.botPlatform?.subscriptions.open({
+          subscriptionId: "sub-o10",
+          botId: "bot-o10-prod",
+          routineId: "rt-o10",
+          source: "watch",
+        });
+        expect(sub).toBeDefined();
+        if (!sub) throw new Error("Expected subscription to open");
+        server1.botRunDriver?.stop();
+        const pushRes = await sub.push({
+          triggerId: "trig-o10-1",
+          dedupKey: "o10-key-1",
+          payloadText: "p99 rose above 950ms",
+        });
+        expect(pushRes.delivered).toBe(true);
+        const occRow = server1.database.client
+          .prepare(
+            "SELECT occurrence_id, run_id, state, taint FROM bot_occurrences WHERE bot_id = ?",
+          )
+          .get("bot-o10-prod") as {
+          occurrence_id: string;
+          run_id: string;
+          state: string;
+          taint: number;
+        };
+        expect(occRow.state).toBe("pending");
+        expect(occRow.taint).toBe(1);
+        occurrenceId = occRow.occurrence_id;
+        expectedRunId = occRow.run_id;
+      } finally {
+        await server1.close();
+      }
+
+      const fakeHarness = new FakeHarness();
+      const fakeExecutor = createFakeHarnessModelExecutor({
+        harness: fakeHarness,
+        availableCapabilities: { mcp: true },
+        scriptEvents: [
+          {
+            type: "tool_call",
+            toolName: "metrics.query",
+            args: { window: "5m" },
+            sideEffect: false,
+            tokens: 10,
+          },
+          {
+            type: "assistant_text",
+            text: "Recovered after restart: pool saturation caused p99 latency.",
+            tokens: 15,
+          },
+        ],
+      });
+      const server2 = await startServer({
+        port: 0,
+        dataDir,
+        token,
+        runner: false,
+        secrets: "memory",
+        checkSetupOnStart: false,
+      });
+      try {
+        expect(server2.botRunDriver).toBeDefined();
+        if (!server2.botRunDriver) throw new Error("Expected botRunDriver");
+        server2.botRunDriver.setModelExecutor(fakeExecutor);
+        const drain = await server2.botRunDriver.drainOnce();
+        expect(drain.completedDeliveries).toBe(1);
+
+        const occAfter = server2.database.client
+          .prepare("SELECT state, run_id FROM bot_occurrences WHERE occurrence_id = ?")
+          .get(occurrenceId) as { state: string; run_id: string };
+        expect(occAfter.state).toBe("completed");
+        expect(occAfter.run_id).toBe(expectedRunId);
+
+        const boardRes = await fetch(`${server2.url}/api/bots/board`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(boardRes.status).toBe(200);
+        const boardJson = (await boardRes.json()) as {
+          rows: Array<{ runId?: string; botRunState?: string; deliverableSealed?: boolean }>;
+        };
+        const matched = boardJson.rows.find((r) => r.runId === expectedRunId);
+        expect(matched).toBeDefined();
+        expect(matched?.botRunState).toBe("DONE");
+        expect(matched?.deliverableSealed).toBe(true);
+      } finally {
+        await server2.close();
+      }
+    } finally {
+      await removeTree(dataDir);
+    }
+  });
+
+  it("consumes post_restore_sanitized once across boots and preserves post-restore approvals (B04)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "af-b04-"));
+    const srcDir = join(workDir, "src");
+    const restoreDir = join(workDir, "restored");
+    const outDir = join(workDir, "out");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(restoreDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+    const bundlePath = join(outDir, "b04.afbk");
+    try {
+      const srcDbPath = join(srcDir, "desk.db");
+      const srcOpened = openDatabase(srcDbPath);
+      const now = 2_000_000;
+      const botStore = new BotStore(srcOpened.client);
+      botStore.createBot({
+        botId: "bot-b04",
+        slug: "b04-bot",
+        displayName: "B04 Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("b04-soul"),
+        autonomyLevel: 2,
+        execTier: 1,
+      });
+      srcOpened.client
+        .prepare(
+          `INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at)
+           VALUES ('run-b04-live', 'bot-b04', 'custom', 'chain-b04', 'owner', 0, 2, 1, 'RUNNING', 5000, ?, ?)`,
+        )
+        .run(now, now);
+      createApprovalRequestRecord(
+        srcOpened.client,
+        {
+          approvalId: "apr-pre-restore",
+          botId: "bot-b04",
+          runId: "run-b04-live",
+          actionId: "step-1",
+          actionClass: "write_external",
+          payloadSha256: sha256Hex("pre"),
+          ttlSec: 300,
+        },
+        now,
+      );
+      srcOpened.close();
+
+      await createEncryptedBackup({
+        sourceDir: srcDir,
+        outputFilePath: bundlePath,
+        passphrase: "b04-passphrase-value-check",
+      });
+      await restoreEncryptedBackup({
+        bundleFilePath: bundlePath,
+        targetDir: restoreDir,
+        passphrase: "b04-passphrase-value-check",
+      });
+
+      const restoredOpened = openDatabase(join(restoreDir, "desk.db"));
+      try {
+        const preRun = restoredOpened.client
+          .prepare("SELECT state FROM bot_runs WHERE run_id = 'run-b04-live'")
+          .get() as { state: string };
+        expect(preRun.state).toBe("NEEDS_YOU");
+        const preApr = restoredOpened.client
+          .prepare("SELECT status FROM bot_approvals WHERE approval_id = 'apr-pre-restore'")
+          .get() as { status: string };
+        expect(preApr.status).toBe("void");
+
+        const platform = createBotPlatformWiring({
+          db: restoredOpened.client,
+          homeDir: restoreDir,
+          runners: { home: () => undefined } as never,
+        });
+        recoverBotPlatformOnBoot({
+          db: restoredOpened.client,
+          homeDir: restoreDir,
+          extensionHost: platform.extensionHost,
+          mcpTasksRuntime: platform.mcpTasksRuntime,
+        });
+
+        const markerAfterBoot1 = restoredOpened.client
+          .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
+          .get() as { value: string } | undefined;
+        expect(markerAfterBoot1?.value).toBe("0");
+
+        createApprovalRequestRecord(
+          restoredOpened.client,
+          {
+            approvalId: "apr-post-restore",
+            botId: "bot-b04",
+            runId: "run-b04-live",
+            actionId: "step-2",
+            actionClass: "write_external",
+            payloadSha256: sha256Hex("post"),
+            ttlSec: 300,
+          },
+          now + 10_000,
+        );
+
+        recoverBotPlatformOnBoot({
+          db: restoredOpened.client,
+          homeDir: restoreDir,
+          extensionHost: platform.extensionHost,
+          mcpTasksRuntime: platform.mcpTasksRuntime,
+        });
+
+        const postAprRow = restoredOpened.client
+          .prepare("SELECT * FROM bot_approvals WHERE approval_id = 'apr-post-restore'")
+          .get() as Record<string, unknown>;
+        expect(mapApprovalRow(postAprRow).status).toBe("pending");
+      } finally {
+        restoredOpened.close();
+      }
+    } finally {
+      await removeTree(workDir);
+    }
+  });
+
+  it("enforces strict tool intersection, fail-closed empty allowlist, and capability confirmation (B10)", async () => {
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const botStore = new BotStore(db);
+      botStore.upsertProviderBinding({
+        bindingId: "bind-b10",
+        harness: "claude-code",
+        model: "claude-sonnet-4-5",
+        authMode: "host_cli_login",
+        vaultRef: null,
+        endpoint: null,
+      });
+      const bot = botStore.createBot({
+        botId: "bot-b10",
+        slug: "b10-bot",
+        displayName: "B10 Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("b10-soul"),
+        autonomyLevel: 2,
+        execTier: 1,
+        bindingId: "bind-b10",
+        capabilities: [
+          { capability: "metrics.query", scopeJson: "{}" },
+          { capability: "metrics.write", scopeJson: "{}" },
+          { capability: "logs.read", scopeJson: "{}" },
+        ],
+      }).bot;
+      db.prepare(
+        `INSERT INTO bot_connections (bot_id, connector_id, tool_manifest_sha256, verified_read_only, vault_ref)
+         VALUES (?, 'metrics', ?, 1, NULL)`,
+      ).run(bot.botId, sha256Hex("manifest"));
+      db.prepare(
+        `INSERT INTO bot_skill_catalog (
+           bot_id, skill_id, git_commit, tree_sha256, name, description,
+           triggers_json, allowed_tools_json, version, manifest_json,
+           instructions_bytes, origin, pinned_by, pinned_at
+         ) VALUES (?, 'sk-b10', ?, ?, 'B10 Skill', 'Tool test', '[]', ?, '1.0.0', '[]', 16, 'owner', 'owner', 1000)`,
+      ).run(
+        bot.botId,
+        "a".repeat(40),
+        sha256Hex("skill"),
+        JSON.stringify(["metrics.query", "metrics.write", "slack.post"]),
+      );
+
+      expect(resolveBotAllowedMcpTools(db, bot.botId)).toEqual(["metrics.query"]);
+      expect(resolveBotAllowedMcpTools(db, bot.botId, ["slack.post"])).toEqual([]);
+
+      const harness = new FakeHarness();
+      const executor = createFakeHarnessModelExecutor({
+        harness,
+        allowedProviders: ["claude"],
+        availableCapabilities: { mcp: true },
+        scriptEvents: [
+          { type: "tool_call", toolName: "slack.post", args: {}, sideEffect: true, tokens: 5 },
+          { type: "assistant_text", text: "should not reach", tokens: 5 },
+        ],
+      });
+      const deniedToolRes = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Try ungranted slack.post",
+        actorId: "owner-1",
+        allowedMcpTools: ["slack.post"],
+        modelExecutor: executor,
+      });
+      expect(deniedToolRes.ok).toBe(false);
+      if (!deniedToolRes.ok) {
+        expect(deniedToolRes.code).toBe("capability_unavailable");
+      }
+
+      const runnerWithoutCaps: RunnerPort = {
+        isConnected: () => true,
+        runnerId: () => "r-nocaps",
+        providers: () => [
+          {
+            id: "claude",
+            displayName: "claude",
+            capabilities: {
+              resume: true,
+              steer: false,
+              interrupt: true,
+              approvals: true,
+              userQuestions: false,
+              subagents: false,
+              rollback: false,
+              fork: false,
+              images: false,
+              planMode: false,
+              reasoningEffort: false,
+              mcp: false,
+              skills: false,
+            },
+            models: [{ id: "claude-sonnet-4-5", label: "claude", efforts: [], isDefault: true }],
+          },
+        ],
+        mcpProxyUrl: () => null,
+        waitForConnection: async () => true,
+        request: async () => ({ text: "unused", model: "claude-sonnet-4-5" }) as never,
+      };
+      const runnerExec = createRunnerBotModelExecutor(runnerWithoutCaps);
+      const unconfirmedRes = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Check required capability rejection",
+        actorId: "owner-1",
+        modelExecutor: runnerExec,
+        requiredCapabilities: ["mcp"],
+      });
+      expect(unconfirmedRes.ok).toBe(false);
+      if (!unconfirmedRes.ok) {
+        expect(unconfirmedRes.code).toBe("capability_unavailable");
+      }
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("pauses automation coding delegations at Needs you, polls WAITING_DELEGATION to run.done, and stores canonical 8-field AfRunReceipt digest (B11)", async () => {
+    const opened = openDatabase(":memory:");
+    const db = opened.client;
+    try {
+      const nowMs = 5_000_000;
+      const botStore = new BotStore(db);
+      const bot = botStore.createBot({
+        botId: "bot-b11",
+        slug: "b11-coder",
+        displayName: "B11 Coder",
+        kind: "specialist",
+        role: "coding_coordinator",
+        soulSha256: sha256Hex("b11-soul"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+      const outbox = new OccurrenceOutbox(db);
+      const occ = outbox.enqueueOccurrenceAtomic({
+        botId: bot.botId,
+        routineId: "rt-b11",
+        routineRev: 1,
+        source: "schedule",
+        externalOccurrenceKey: "b11-tick-1",
+        taint: 0,
+        authorityCeiling: 2,
+        payload: { prompt: "Fix failing test" },
+        nowMs,
+      });
+
+      let remoteDone = false;
+      const afRequests: Array<{ requestId: string }> = [];
+      const delegationManager = new AfDelegationManager({
+        store: new SqliteAfDelegationStore(db),
+        now: () => nowMs,
+        controlBridge: {
+          async submitRun(input) {
+            afRequests.push({ requestId: input.requestId });
+            return { afRunId: "af-run-b11" };
+          },
+          async readRunStatus(afRunId) {
+            return {
+              afRunId,
+              repoId: "repo-b11",
+              fresh: true,
+              state: remoteDone ? "done" : "running",
+              baseCommit: "1".repeat(40),
+              headCommitSha: "3".repeat(40),
+              runDoneEventSha256: remoteDone ? sha256Hex("b11-run-done") : undefined,
+              diffSnapshot: "diff --git a/x.ts b/x.ts",
+              evidence: remoteDone
+                ? {
+                    diffSummary: "fixed x.ts",
+                    scopeExecOutputSha256: sha256Hex("b11-scope"),
+                  }
+                : undefined,
+            };
+          },
+        },
+        tamperGate: {
+          async evaluate(input) {
+            return {
+              passed: true,
+              baseCommit: input.baseCommit ?? "1".repeat(40),
+              headCommit: input.headCommit,
+              ruleVersion: "v1",
+              resultSha256: sha256Hex("b11-tamper"),
+            };
+          },
+        },
+      });
+
+      const pausedRes = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Automated scheduled fix",
+        actorId: "schedule",
+        now: () => nowMs,
+        codingDelegation: {
+          manager: delegationManager,
+          repoId: "repo-b11",
+          allowedRepoIds: ["repo-b11"],
+          task: "Fix flaky unit test",
+          acceptance: "Tests pass",
+          runId: occ.runId,
+          occurrenceId: occ.occurrenceId,
+          routineId: "rt-b11",
+        },
+      });
+      expect(pausedRes.ok).toBe(true);
+      if (pausedRes.ok) {
+        expect(pausedRes.run.state).toBe("NEEDS_YOU");
+      }
+      expect(afRequests).toHaveLength(0);
+
+      const stepRow = db
+        .prepare("SELECT step_id FROM bot_run_steps WHERE run_id = ? AND kind = 'af_delegate'")
+        .get(occ.runId) as { step_id: string };
+      const pausedRunRow = db
+        .prepare("SELECT last_event_seq, last_event_sha256 FROM bot_runs WHERE run_id = ?")
+        .get(occ.runId) as { last_event_seq: number; last_event_sha256: string };
+      createApprovalRequestRecord(
+        db,
+        {
+          approvalId: "apr-b11-resume",
+          botId: bot.botId,
+          runId: occ.runId,
+          actionId: "resume",
+          actionClass: "resume_run",
+          reversible: true,
+          tainted: false,
+          payloadSha256: computeNeedsYouResumePayloadSha256({
+            runId: occ.runId,
+            to: "RUNNING",
+            lastEventSeq: pausedRunRow.last_event_seq,
+            lastEventSha256: pausedRunRow.last_event_sha256,
+          }),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      approveRequestRecord(db, "apr-b11-resume", {
+        approvedBy: "owner-1",
+        channel: "desktop",
+        nowMs,
+      });
+      const taskSha = computeApprovalPayloadSha256({
+        repoId: "repo-b11",
+        task: "Fix flaky unit test",
+        acceptance: "Tests pass",
+      });
+      delegationManager.registerOwnerApproval({
+        approvalId: "apr-b11-owner",
+        botId: bot.botId,
+        repoId: "repo-b11",
+        taskSha256: taskSha,
+      });
+
+      const waitingRes = await executeBotRunLive({
+        db,
+        botId: bot.botId,
+        prompt: "Automated scheduled fix",
+        actorId: "owner-1",
+        now: () => nowMs,
+        codingDelegation: {
+          manager: delegationManager,
+          repoId: "repo-b11",
+          allowedRepoIds: ["repo-b11"],
+          task: "Fix flaky unit test",
+          acceptance: "Tests pass",
+          runId: occ.runId,
+          stepId: stepRow.step_id,
+          occurrenceId: occ.occurrenceId,
+          ownerApprovalId: "apr-b11-owner",
+          resumeApprovalId: "apr-b11-resume",
+        },
+      });
+      expect(waitingRes.ok).toBe(true);
+      if (waitingRes.ok) {
+        expect(waitingRes.run.state).toBe("WAITING_DELEGATION");
+      }
+      expect(afRequests[0]?.requestId).toBe(computeDelegationRequestId(occ.runId, stepRow.step_id));
+
+      remoteDone = true;
+      const driver = new P45RunDriver({
+        db,
+        delegationManager,
+        clock: { nowMs: () => nowMs + 1000 },
+      });
+      await driver.drainOnce();
+
+      const finalRun = db.prepare("SELECT state FROM bot_runs WHERE run_id = ?").get(occ.runId) as {
+        state: string;
+      };
+      expect(finalRun.state).toBe("DONE");
+
+      const delivRow = db
+        .prepare("SELECT artifact_sha256 FROM bot_deliverables WHERE run_id = ?")
+        .get(occ.runId) as { artifact_sha256: string };
+      const delegRecord = db
+        .prepare("SELECT receipt_json FROM af_delegations WHERE run_id = ?")
+        .get(occ.runId) as { receipt_json: string };
+      const parsedReceipt = JSON.parse(delegRecord.receipt_json) as {
+        stepId: string;
+        afRunId: string;
+        repoId: string;
+        headCommitSha: string;
+        runDoneEventSha256: string;
+        tamperVerdictSha256: string;
+        scopeExecOutputSha256: string;
+        compositeArtifactSha256: string;
+        artifactSha256: string;
+      };
+      expect(delivRow.artifact_sha256).toBe(
+        computeAfRunArtifactSha256({
+          stepId: parsedReceipt.stepId,
+          afRunId: parsedReceipt.afRunId,
+          repoId: parsedReceipt.repoId,
+          headCommitSha: parsedReceipt.headCommitSha,
+          runDoneEventSha256: parsedReceipt.runDoneEventSha256,
+          tamperVerdictSha256: parsedReceipt.tamperVerdictSha256,
+          scopeExecOutputSha256: parsedReceipt.scopeExecOutputSha256,
+          compositeArtifactSha256: parsedReceipt.compositeArtifactSha256,
+        }),
+      );
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("registers MCP endpoint capabilities and reclaims dead-PID desk.server.lock safely while blocking live owners (B08, M18)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "af-m18-b08-"));
+    try {
+      const opened = openDatabase(":memory:");
+      try {
+        const wiring = createBotPlatformWiring({
+          db: opened.client,
+          homeDir: workDir,
+          runners: { home: () => undefined } as never,
+        });
+        wiring.registerMcpEndpoint("srv-b08", {
+          url: "https://mcp.example.com/rpc",
+          protocolVersion: "2026-07-28",
+          sessionId: "sess-b08",
+          capabilities: {
+            tools: {},
+            extensions: { "io.modelcontextprotocol/skills": {} },
+          },
+        });
+        expect(wiring.outboundMcpClient.getServerConfig("srv-b08").sessionId).toBe("sess-b08");
+        expect(wiring.nativeSkillServerIds.has("srv-b08")).toBe(true);
+      } finally {
+        opened.close();
+      }
+
+      const staleHome = join(workDir, "stale-home");
+      const srcHome = join(workDir, "src-home");
+      const restoreTarget = join(workDir, "restore-target");
+      const bundleDir = join(workDir, "bundle-out");
+      mkdirSync(staleHome, { recursive: true });
+      mkdirSync(srcHome, { recursive: true });
+      mkdirSync(restoreTarget, { recursive: true });
+      mkdirSync(bundleDir, { recursive: true });
+      const srcDb = openDatabase(join(srcHome, "desk.db"));
+      srcDb.close();
+      const bundlePath = join(bundleDir, "m18.afbk");
+      await createEncryptedBackup({
+        sourceDir: srcHome,
+        outputFilePath: bundlePath,
+        passphrase: "m18-passphrase-check-1234",
+      });
+
+      const staleLockPath = join(staleHome, DESK_SERVER_LOCK_FILENAME);
+      writeFileSync(staleLockPath, "999999\n");
+
+      const handle = await acquireDeskServerLock(staleHome);
+      expect(existsSync(staleLockPath)).toBe(true);
+      await expect(acquireDeskServerLock(staleHome)).rejects.toThrow(/exclusive server lock/i);
+      await expect(
+        restoreEncryptedBackup({
+          bundleFilePath: bundlePath,
+          targetDir: restoreTarget,
+          passphrase: "m18-passphrase-check-1234",
+          liveHomeDir: staleHome,
+        }),
+      ).rejects.toThrow(/exclusive server lock/i);
+      await handle.release();
+      expect(existsSync(staleLockPath)).toBe(false);
+
+      writeFileSync(staleLockPath, "999999\n");
+      const restored = await restoreEncryptedBackup({
+        bundleFilePath: bundlePath,
+        targetDir: restoreTarget,
+        passphrase: "m18-passphrase-check-1234",
+        liveHomeDir: staleHome,
+      });
+      expect(restored.restoredFileCount).toBeGreaterThan(0);
+      expect(existsSync(staleLockPath)).toBe(false);
+    } finally {
+      await removeTree(workDir);
     }
   });
 });
