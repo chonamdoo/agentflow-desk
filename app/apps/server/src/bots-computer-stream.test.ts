@@ -155,6 +155,22 @@ describe("bots-computer-stream", () => {
     expect(capturedRgba?.[maskedPixelOffset + 3]).toBe(255);
     const unmaskedPixelOffset = 0;
     expect(capturedRgba?.[unmaskedPixelOffset]).toBe(200);
+
+    expect(hub.getLatestFrame("bot_sec")).not.toBeNull();
+    const blockedBadDpr = hub.publishFrame("bot_sec", {
+      mimeType: "image/png",
+      rgba: createTestRgba(16, 16, 200),
+      width: 16,
+      height: 16,
+      dpr: 0,
+      url: "https://bank.example.com/auth",
+      liveBoxes: [{ backendNodeId: 42, x: 2, y: 2, width: 4, height: 4 }],
+    });
+    expect(blockedBadDpr.delivered).toBe(false);
+    if (!blockedBadDpr.delivered) {
+      expect(blockedBadDpr.reason).toBe("E_STALE_REDACTION_COORDS");
+    }
+    expect(hub.getLatestFrame("bot_sec")).toBeNull();
   });
 
   it("blocks frames while estop is active and streams SSE frames cleanly until aborted", async () => {

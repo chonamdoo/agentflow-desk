@@ -9,9 +9,11 @@ import {
   LibraryIntegrityStatusSchema,
   MAX_RENDERED_LIBRARY_ROWS,
   MAX_WALKTHROUGH_VISIBLE_NODES,
+  P45_WORKFLOW_LIMITS,
   P45ExternalEffectKindSchema,
   P45ExternalEffectStateSchema,
   SafeAbsolutePathSchema,
+  SHA256_HEX_RE,
   type WalkthroughEdge,
   type WalkthroughGraph,
   WalkthroughGraphSchema,
@@ -544,6 +546,8 @@ function readBackupHeaderOnly(filePath: string): Promise<EncryptedBackupHeader |
   })();
 }
 
+const WATCH_FETCH_TIMEOUT_MS = 10_000;
+
 function createSsrfSafeWatchFetcher(): WatchFetchPort {
   return {
     async fetchText(url: string): Promise<string> {
@@ -551,13 +555,126 @@ function createSsrfSafeWatchFetcher(): WatchFetchPort {
       const res = await fetch(validated.url.toString(), {
         method: "GET",
         redirect: "error",
+        signal: AbortSignal.timeout(WATCH_FETCH_TIMEOUT_MS),
       });
       if (!res.ok) {
         throw new Error(`Watch upstream returned HTTP ${res.status}`);
       }
-      return res.text();
+      const maxBytes = P45_WORKFLOW_LIMITS.maxWatchRawBytes;
+      const contentLengthHeader = res.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declared = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          await res.body?.cancel().catch(() => undefined);
+          throw new Error("Watch response exceeds maximum allowed size");
+        }
+      }
+      if (!res.body) {
+        const text = await res.text();
+        if (Buffer.byteLength(text, "utf8") > maxBytes) {
+          throw new Error("Watch response exceeds maximum allowed size");
+        }
+        return text;
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error("Watch response exceeds maximum allowed size");
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
     },
   };
+}
+
+function resolveWorktreeAfCompletion(
+  db: DatabaseSync,
+  worktree: { readonly botId: string; readonly runId: string; readonly repoId: string },
+): {
+  readonly afCompletionStatus: WorktreeCockpitSnapshot["afCompletionStatus"];
+  readonly afRunId: string | null;
+  readonly afRunDoneEventSha256: string | null;
+} {
+  if (!hasTable(db, "af_delegations")) {
+    return {
+      afCompletionStatus: "pending",
+      afRunId: null,
+      afRunDoneEventSha256: null,
+    };
+  }
+  const row = db
+    .prepare(
+      `SELECT af_run_id, status, run_done_event_sha256, receipt_json
+       FROM af_delegations
+       WHERE bot_id = ? AND run_id = ? AND repo_id = ?
+       ORDER BY COALESCE(observed_at, 0) DESC, delegation_id DESC
+       LIMIT 1`,
+    )
+    .get(worktree.botId, worktree.runId, worktree.repoId) as
+    | {
+        readonly af_run_id: string | null;
+        readonly status: string;
+        readonly run_done_event_sha256: string | null;
+        readonly receipt_json: string | null;
+      }
+    | undefined;
+  if (!row) {
+    return {
+      afCompletionStatus: "pending",
+      afRunId: null,
+      afRunDoneEventSha256: null,
+    };
+  }
+  const afRunId =
+    typeof row.af_run_id === "string" && row.af_run_id.trim().length > 0 ? row.af_run_id : null;
+  const runDoneSha =
+    typeof row.run_done_event_sha256 === "string" && SHA256_HEX_RE.test(row.run_done_event_sha256)
+      ? row.run_done_event_sha256
+      : null;
+
+  if (row.status === "DONE_VERIFIED" && afRunId && runDoneSha && row.receipt_json) {
+    try {
+      const receipt = JSON.parse(row.receipt_json) as {
+        readonly type?: unknown;
+        readonly afRunId?: unknown;
+        readonly runDoneEventSha256?: unknown;
+      };
+      if (
+        receipt.type === "af_run" &&
+        receipt.afRunId === afRunId &&
+        receipt.runDoneEventSha256 === runDoneSha
+      ) {
+        return {
+          afCompletionStatus: "run_done_verified",
+          afRunId,
+          afRunDoneEventSha256: runDoneSha,
+        };
+      }
+    } catch {}
+  }
+
+  if (row.status === "RUNNING" || row.status === "SUBMITTED") {
+    return { afCompletionStatus: "running", afRunId, afRunDoneEventSha256: null };
+  }
+  if (row.status === "FAILED") {
+    return { afCompletionStatus: "failed", afRunId, afRunDoneEventSha256: null };
+  }
+  if (row.status === "CANCELLED") {
+    return { afCompletionStatus: "aborted", afRunId, afRunDoneEventSha256: null };
+  }
+  return { afCompletionStatus: "pending", afRunId, afRunDoneEventSha256: null };
 }
 
 function parseWatchCursorRow(row: {
@@ -881,18 +998,12 @@ export function createBotsP45Routes(deps: BotsP45RoutesDeps): Hono {
           totalNodeCount: 0,
         };
       const followUps = store.listQueuedFollowUps(worktreeId);
+      const afCompletion = resolveWorktreeAfCompletion(db, worktree);
       const snapshot: WorktreeCockpitSnapshot = WorktreeCockpitSnapshotSchema.parse({
         worktree,
-        afCompletionStatus:
-          worktree.status === "FAILED"
-            ? "failed"
-            : worktree.status === "RELEASED"
-              ? "run_done_verified"
-              : worktree.status === "ACTIVE"
-                ? "running"
-                : "pending",
-        afRunId: null,
-        afRunDoneEventSha256: null,
+        afCompletionStatus: afCompletion.afCompletionStatus,
+        afRunId: afCompletion.afRunId,
+        afRunDoneEventSha256: afCompletion.afRunDoneEventSha256,
         deskPreviewStatus: worktree.status === "RESTORE_QUARANTINE" ? "quarantined" : "none",
         conflictPreview: null,
         graph,

@@ -266,6 +266,16 @@ export class BotComputerStreamHub {
       return { delivered: false, reason: "E_ESTOP", status };
     }
 
+    const redactor = this.getRedactor?.(botId);
+    const sensitiveActive =
+      input.sensitiveFieldsActive === true || Boolean(redactor?.hasSensitiveFieldsActive());
+
+    if (sensitiveActive && (!Number.isFinite(input.dpr) || input.dpr <= 0)) {
+      this.latestFrameByBot.delete(botId);
+      const status = this.publishStatus(botId, "E_STALE_REDACTION_COORDS");
+      return { delivered: false, reason: "E_STALE_REDACTION_COORDS", status };
+    }
+
     if (
       !Number.isInteger(input.width) ||
       input.width <= 0 ||
@@ -274,13 +284,13 @@ export class BotComputerStreamHub {
       !Number.isFinite(input.dpr) ||
       input.dpr <= 0
     ) {
+      if (sensitiveActive) {
+        this.latestFrameByBot.delete(botId);
+      }
       const status = this.publishStatus(botId, "E_INVALID_FRAME_DIMENSIONS");
       return { delivered: false, reason: "E_INVALID_FRAME_DIMENSIONS", status };
     }
 
-    const redactor = this.getRedactor?.(botId);
-    const sensitiveActive =
-      input.sensitiveFieldsActive === true || Boolean(redactor?.hasSensitiveFieldsActive());
     let encodedBase64 = input.dataBase64 ?? "";
     let redacted = false;
     let maskedBoxCount = 0;

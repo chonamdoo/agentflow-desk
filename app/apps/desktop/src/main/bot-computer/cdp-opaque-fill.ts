@@ -276,17 +276,23 @@ export function unsealVaultEnvelopeToBuffer(
   const hostId = assertNonEmptyBindingField(binding.hostId, "hostId");
   const info = Buffer.from(`${VAULT_MAGIC}:${hostId}`, "utf8");
   const derivedKey = Buffer.from(hkdfSync("sha256", masterKey, salt, info, KEY_BYTES));
+  let firstChunk: Buffer | null = null;
+  let finalChunk: Buffer | null = null;
   try {
     const decipher = createDecipheriv("aes-256-gcm", derivedKey, iv);
     decipher.setAAD(aad);
     decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    firstChunk = decipher.update(ciphertext);
+    finalChunk = decipher.final();
+    return Buffer.concat([firstChunk, finalChunk]);
   } catch {
     throw new ElectronCdpOpaqueFillError(
       "E_VAULT_DECRYPT_FAILED",
       "Vault envelope authentication or decryption failed",
     );
   } finally {
+    firstChunk?.fill(0);
+    finalChunk?.fill(0);
     derivedKey.fill(0);
   }
 }

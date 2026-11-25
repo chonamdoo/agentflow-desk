@@ -319,7 +319,74 @@ describe("routes/bots-p45", () => {
     const cockpitJson = (await cockpitRes.json()) as { snapshot: unknown };
     const parsedCockpit = WorktreeCockpitSnapshotSchema.parse(cockpitJson.snapshot);
     expect(parsedCockpit.worktree.worktreeId).toBe("wt_alpha_1");
-    expect(parsedCockpit.afCompletionStatus).toBe("running");
+    expect(parsedCockpit.afCompletionStatus).toBe("pending");
+    expect(parsedCockpit.afRunId).toBeNull();
+    expect(parsedCockpit.afRunDoneEventSha256).toBeNull();
+
+    wtStore.transitionWorktreeStatus(wt.worktreeId, ["ACTIVE"], "RELEASING");
+    wtStore.retireWorktree(wt.worktreeId, "completed cleanup");
+    const releasedNoReceipt = await app.request("/api/bots/bot_alpha/worktrees/wt_alpha_1/cockpit");
+    expect(releasedNoReceipt.status).toBe(200);
+    const releasedSnap = WorktreeCockpitSnapshotSchema.parse(
+      ((await releasedNoReceipt.json()) as { snapshot: unknown }).snapshot,
+    );
+    expect(releasedSnap.worktree.status).toBe("RELEASED");
+    expect(releasedSnap.afCompletionStatus).toBe("pending");
+
+    const verifiedRunDoneSha = sha256("af-run-done-event");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS af_delegations (
+        delegation_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        task_sha256 TEXT NOT NULL,
+        repeat_failed_task_key TEXT NOT NULL,
+        taint INTEGER NOT NULL,
+        af_run_id TEXT,
+        status TEXT NOT NULL,
+        observed_at INTEGER,
+        run_done_event_sha256 TEXT,
+        tamper_verdict_sha256 TEXT,
+        receipt_json TEXT
+      );
+    `);
+    db.prepare(
+      `INSERT INTO af_delegations (
+        delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'DONE_VERIFIED', ?, ?, ?, ?)`,
+    ).run(
+      "del_af_1",
+      "req_af_1",
+      "bot_alpha",
+      "run_1",
+      "step_1",
+      "repo_1",
+      sha256("task"),
+      sha256("repeat"),
+      "af_run_001",
+      1_700_000_000_000,
+      verifiedRunDoneSha,
+      sha256("tamper"),
+      JSON.stringify({
+        type: "af_run",
+        afRunId: "af_run_001",
+        runDoneEventSha256: verifiedRunDoneSha,
+      }),
+    );
+
+    const verifiedCockpit = await app.request("/api/bots/bot_alpha/worktrees/wt_alpha_1/cockpit");
+    expect(verifiedCockpit.status).toBe(200);
+    const verifiedSnap = WorktreeCockpitSnapshotSchema.parse(
+      ((await verifiedCockpit.json()) as { snapshot: unknown }).snapshot,
+    );
+    expect(verifiedSnap.afCompletionStatus).toBe("run_done_verified");
+    expect(verifiedSnap.afRunId).toBe("af_run_001");
+    expect(verifiedSnap.afRunDoneEventSha256).toBe(verifiedRunDoneSha);
 
     const missingBot = await app.request("/api/bots/nonexistent_bot/walkthrough");
     expect(missingBot.status).toBe(404);
