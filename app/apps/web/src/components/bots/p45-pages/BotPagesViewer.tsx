@@ -8,6 +8,14 @@ import {
   PREVIEW_BLOB_LRU_MAX_ENTRIES,
 } from "@codeden/contracts/bots";
 import { useEffect, useMemo, useState } from "react";
+import {
+  AF_BTN_DANGER,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  AF_SURFACE_CARD,
+  AF_SURFACE_WELL,
+  tonePillStyle,
+} from "../bot-design-tokens";
 
 export interface BlobUrlApi {
   createObjectURL: (blob: Blob) => string;
@@ -340,17 +348,17 @@ export function BotPagesViewer({
 
   return (
     <section
-      className="p45-pages-viewer flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      className={`p45-pages-viewer flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
       data-testid="bot-pages-viewer"
     >
       <header className="p45-pages-viewer-header flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-foreground">{bundle.title}</h2>
+        <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{bundle.title}</h2>
         <div className="p45-pages-viewer-actions flex items-center gap-2">
           {onShareRequest ? (
             <button
               type="button"
               onClick={onShareRequest}
-              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
             >
               Share Page
             </button>
@@ -359,7 +367,7 @@ export function BotPagesViewer({
             <button
               type="button"
               onClick={onRevokeShare}
-              className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/20"
+              className={`${AF_BTN_DANGER} px-2.5 py-1 text-[11px]`}
             >
               Revoke Share
             </button>
@@ -373,17 +381,16 @@ export function BotPagesViewer({
             <div
               key={kpi.id}
               data-testid={`kpi-check-${kpi.id}`}
-              className="flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs"
+              className={`${AF_SURFACE_WELL} flex items-center gap-2 px-3 py-1.5 text-xs`}
             >
               <span className="text-muted-foreground">{kpi.label}</span>
-              <strong className="font-mono text-foreground">{kpi.computedValue}</strong>
+              <strong className="font-mono text-foreground tabular-nums">
+                {kpi.computedValue}
+              </strong>
               <span
                 data-verified={String(kpi.verified)}
-                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  kpi.verified
-                    ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
-                    : "bg-destructive/15 text-destructive"
-                }`}
+                style={tonePillStyle(kpi.verified ? "sealed" : "failed")}
+                className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
               >
                 {kpi.verified ? "KPI_VERIFIED" : "KPI_MISMATCH"}
               </span>
@@ -395,7 +402,7 @@ export function BotPagesViewer({
       {bundle.dataSnapshot.columns.length > 0 ? (
         <div
           data-testid="host-filter-controls"
-          className="flex flex-col gap-2 rounded-lg border border-border bg-surface p-3 text-xs"
+          className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3 text-xs`}
         >
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -404,7 +411,7 @@ export function BotPagesViewer({
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               placeholder="Filter rows..."
-              className="rounded-md border border-input bg-card px-2.5 py-1 text-xs text-foreground"
+              className={`${AF_INPUT_CLASS} py-1`}
             />
             {bundle.dataSnapshot.dateColumn ? (
               <>
@@ -413,14 +420,14 @@ export function BotPagesViewer({
                   type="date"
                   value={dateFrom}
                   onChange={(e) => setDateFrom(e.target.value)}
-                  className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+                  className={`${AF_INPUT_CLASS} py-1`}
                 />
                 <input
                   aria-label="Date to"
                   type="date"
                   value={dateTo}
                   onChange={(e) => setDateTo(e.target.value)}
-                  className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+                  className={`${AF_INPUT_CLASS} py-1`}
                 />
               </>
             ) : null}
@@ -428,7 +435,7 @@ export function BotPagesViewer({
               aria-label="Sort column"
               value={effectiveSortColumn ?? ""}
               onChange={(e) => setSortColumn(e.target.value || null)}
-              className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+              className={`${AF_INPUT_CLASS} py-1`}
             >
               {bundle.dataSnapshot.columns.map((c) => (
                 <option key={c.key} value={c.key}>
@@ -439,30 +446,33 @@ export function BotPagesViewer({
             <button
               type="button"
               onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-              className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
             >
               Sort: {sortDir.toUpperCase()}
             </button>
-            <span data-testid="projected-row-count" className="ml-auto text-muted-foreground">
+            <span
+              data-testid="projected-row-count"
+              className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums"
+            >
               Showing {projected.rows.length} of {projected.totalMatched}
             </span>
           </div>
-          <div className="overflow-x-auto rounded-md border border-border">
-            <table className="w-full border-collapse text-left text-xs">
+          <div className="overflow-x-auto rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]">
+            <table className="w-full border-collapse text-left text-[11.5px]">
               <thead>
-                <tr className="border-b border-border bg-muted/50">
+                <tr className="border-b border-[var(--line-2,var(--border))] text-[10px] tracking-[0.07em] text-muted-foreground uppercase">
                   {bundle.dataSnapshot.columns.map((c) => (
-                    <th key={c.key} className="px-2.5 py-1.5 font-semibold text-muted-foreground">
+                    <th key={c.key} className="px-3 py-2 font-bold">
                       {c.label}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
+              <tbody className="divide-y divide-[var(--line,var(--border))]">
                 {projected.rows.map((entry) => (
                   <tr key={entry.rowKey}>
                     {bundle.dataSnapshot.columns.map((c) => (
-                      <td key={c.key} className="px-2.5 py-1.5 text-foreground">
+                      <td key={c.key} className="px-3 py-2 text-foreground">
                         {entry.row[c.key] === null || entry.row[c.key] === undefined
                           ? ""
                           : String(entry.row[c.key])}
@@ -479,7 +489,7 @@ export function BotPagesViewer({
       {bundle.assets.length > 0 ? (
         <div
           data-testid="asset-carousel"
-          className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface p-2.5 text-xs"
+          className={`${AF_SURFACE_WELL} flex flex-wrap items-center gap-2 p-2.5 text-xs`}
         >
           <button
             type="button"
@@ -487,7 +497,7 @@ export function BotPagesViewer({
             onClick={() =>
               setCarouselIndex((i) => Math.max(0, Math.min(i, bundle.assets.length - 1) - 1))
             }
-            className="rounded-md border border-border bg-card px-2.5 py-1 font-medium disabled:opacity-50"
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
           >
             Prev Slide
           </button>
@@ -499,7 +509,7 @@ export function BotPagesViewer({
                 Math.min(bundle.assets.length - 1, Math.min(i, bundle.assets.length - 1) + 1),
               )
             }
-            className="rounded-md border border-border bg-card px-2.5 py-1 font-medium disabled:opacity-50"
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
           >
             Next Slide
           </button>
@@ -513,10 +523,10 @@ export function BotPagesViewer({
               <span
                 key={asset.assetId}
                 data-testid={`carousel-item-${asset.assetId}`}
-                className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
                   asset.assetId === activeAsset?.assetId
-                    ? "border-primary bg-primary/15 text-foreground"
-                    : "border-border bg-card text-muted-foreground"
+                    ? "bg-[var(--action,var(--foreground))] font-semibold text-[var(--action-ink,var(--background))]"
+                    : "border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground"
                 }`}
               >
                 {asset.assetId}
@@ -531,7 +541,7 @@ export function BotPagesViewer({
         title={bundle.title}
         sandbox={bundle.sandboxAttr}
         srcDoc={bundle.html}
-        className="min-h-[280px] w-full rounded-lg border border-border bg-white"
+        className="min-h-[280px] w-full rounded-[12px] border border-[var(--line,var(--border))] bg-white"
       />
     </section>
   );

@@ -114,7 +114,7 @@ export function ConfigFileEditor({
   const exists = content.data?.exists ?? file.exists;
   return (
     <div hidden={hidden} className="flex min-w-0 flex-1 flex-col" data-testid="config-file-editor">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-4 max-md:h-auto max-md:flex-wrap max-md:gap-y-1 max-md:px-2 max-md:py-1">
+      <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-4 py-1.5 max-md:h-auto max-md:flex-wrap max-md:gap-y-1 max-md:px-2">
         {onBack && (
           <Button
             size="icon-sm"
@@ -126,32 +126,30 @@ export function ConfigFileEditor({
             <ArrowLeft />
           </Button>
         )}
-        {/* Phones show the whole path, wrapped, instead of cutting off the file name. */}
         <code
-          className="truncate font-mono text-xs max-md:min-w-0 max-md:flex-1 max-md:break-all max-md:whitespace-normal"
+          className="truncate font-mono text-[11.5px] text-muted-foreground max-md:min-w-0 max-md:flex-1 max-md:break-all max-md:whitespace-normal"
           title={file.absolutePath}
         >
           {file.absolutePath}
         </code>
         {!exists && (
-          <span className="shrink-0 rounded bg-muted px-1.5 text-3xs text-muted-foreground">
+          <span className="shrink-0 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
             new file
           </span>
         )}
         {dirty && (
           <span
-            className="size-1.5 shrink-0 rounded-full bg-status-waiting"
+            className="size-1.5 shrink-0 rounded-full bg-[var(--needs,var(--status-waiting))]"
             title="Unsaved changes"
           />
         )}
-        {/* Phones: the actions start a second row. */}
         <span aria-hidden className="hidden max-md:block max-md:basis-full" />
-        <span className="ml-auto shrink-0 text-3xs text-muted-foreground">
+        <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
           {file.modifiedAt ? `edited ${ageShort(file.modifiedAt)} ago` : ""}
         </span>
         <Button
           size="xs"
-          variant="ghost"
+          variant="outline"
           disabled={!dirty}
           onClick={() => setDraft(content.data?.content ?? "")}
         >
@@ -160,7 +158,7 @@ export function ConfigFileEditor({
         {exists && (
           <Button
             size="xs"
-            variant="ghost"
+            variant="outline"
             className="pointer-coarse:min-w-10"
             onClick={() => setConfirmDelete(true)}
             aria-label={`Delete ${file.name}`}
@@ -168,11 +166,16 @@ export function ConfigFileEditor({
             <Trash2 />
           </Button>
         )}
-        <Button size="xs" disabled={!dirty} onClick={() => void openReview()}>
+        <Button
+          size="xs"
+          disabled={!dirty}
+          onClick={() => void openReview()}
+          className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
+        >
           <Save /> Review & save
         </Button>
       </div>
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 flex-1 bg-[var(--sunk,var(--panel))]">
         {content.data ? (
           <CodeEditor
             docKey={`${file.absolutePath}-${content.dataUpdatedAt}`}

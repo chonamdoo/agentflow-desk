@@ -1,10 +1,16 @@
 import { CheckCircle2, Copy, Plug, Send, ShieldCheck, ShieldOff, Unplug } from "lucide-react";
 import { useState } from "react";
+import {
+  AF_SURFACE_CARD,
+  AF_SURFACE_WELL,
+  TONE_VARS,
+  tonePillStyle,
+  toneSurfaceStyle,
+} from "@/components/bots/bot-design-tokens";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { serverOrigin } from "@/lib/api";
-import { cn } from "@/lib/utils";
 import {
   type ConnectorTestResponse,
   MESSENGER_PROVIDER_LABELS,
@@ -173,14 +179,15 @@ export function ConnectorCards({
     <section className="flex flex-col gap-3" data-testid="channels-connectors-section">
       {cardError ? (
         <div
-          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          style={toneSurfaceStyle("failed")}
+          className="rounded-[12px] px-3.5 py-2.5 text-xs font-medium text-[var(--failed,var(--status-failed))]"
           data-testid="connector-error-banner"
         >
           {cardError}
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
         {connectors.map((connector) => {
           const isEditing = editingProvider === connector.provider;
           const isTesting = testingProvider === connector.provider;
@@ -190,27 +197,25 @@ export function ConnectorCards({
             <div
               key={connector.provider}
               data-testid={`connector-card-${connector.provider}`}
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+              className={`flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex flex-col gap-1">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-semibold">
+                    <h2 className="text-[14px] font-semibold tracking-tight">
                       {MESSENGER_PROVIDER_LABELS[connector.provider]}
                     </h2>
                     <span
                       data-testid={`connector-status-${connector.provider}`}
-                      className={cn(
-                        "rounded-full px-2 py-0.5 text-[11px] font-medium",
-                        connector.configured
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-muted text-muted-foreground",
-                      )}
+                      style={tonePillStyle(connector.configured ? "done" : "idle")}
+                      className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                     >
                       {connector.configured ? `Connected (${connector.mode})` : "Not configured"}
                     </span>
                   </div>
-                  <p className="text-xs text-muted-foreground">{connector.signatureAlgorithm}</p>
+                  <p className="font-mono text-[11px] text-muted-foreground">
+                    {connector.signatureAlgorithm}
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -242,25 +247,25 @@ export function ConnectorCards({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
+              <div className={`${AF_SURFACE_WELL} grid grid-cols-2 gap-2 p-3 text-xs`}>
                 <div className="flex items-center gap-1.5">
                   {connector.signatureVerified ? (
-                    <ShieldCheck className="size-3.5 text-emerald-500" />
+                    <ShieldCheck className="size-3.5" style={{ color: TONE_VARS.done }} />
                   ) : (
-                    <ShieldOff className="size-3.5 text-muted-foreground" />
+                    <ShieldOff className="size-3.5" style={{ color: TONE_VARS.refusal }} />
                   )}
                   <span data-testid={`connector-sig-status-${connector.provider}`}>
                     {connector.signatureVerified ? "Signature verified" : "Awaiting signed webhook"}
                   </span>
                 </div>
-                <div className="truncate text-right text-muted-foreground">
+                <div className="truncate text-right font-mono text-[11px] text-muted-foreground">
                   {connector.credentialFingerprint
                     ? `Key ${connector.credentialFingerprint}`
                     : "No credentials bound"}
                 </div>
-                <div className="col-span-2 flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+                <div className="col-span-2 flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] pt-2">
                   <code
-                    className="truncate text-[11px] text-muted-foreground"
+                    className="truncate font-mono text-[11px] text-muted-foreground"
                     data-testid={`connector-webhook-url-${connector.provider}`}
                   >
                     {webhookUrl}
@@ -272,7 +277,7 @@ export function ConnectorCards({
                     onClick={() => void copyWebhookUrl(connector.provider, connector.webhookPath)}
                   >
                     {copiedProvider === connector.provider ? (
-                      <CheckCircle2 className="size-3 text-emerald-500" />
+                      <CheckCircle2 className="size-3" style={{ color: TONE_VARS.done }} />
                     ) : (
                       <Copy className="size-3" />
                     )}
@@ -280,14 +285,15 @@ export function ConnectorCards({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] text-muted-foreground">
                 <span>Last inbound: {connector.lastInboundAt ?? "never"}</span>
                 <span>Last outbound: {connector.lastOutboundAt ?? "never"}</span>
               </div>
 
               {connector.lastError ? (
                 <div
-                  className="rounded border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
+                  style={toneSurfaceStyle("failed")}
+                  className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
                   data-testid={`connector-last-error-${connector.provider}`}
                 >
                   Last error: {connector.lastError}
