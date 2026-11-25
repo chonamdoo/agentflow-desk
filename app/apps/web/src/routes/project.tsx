@@ -130,14 +130,14 @@ export function ProjectPage({
                   data-testid="af-kit-version"
                   className="font-mono text-2xs text-muted-foreground"
                 >
-                  {kit.version === null ? "kit 없음" : `kit v${kit.version}`}
+                  {kit.version === null ? "엔진 없음" : `kit v${kit.version}`}
                 </span>
                 {kit.differs_from_machine && (
                   <span
                     data-testid="af-kit-differs"
                     className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--needs,var(--status-waiting))]"
                   >
-                    기계와 다름
+                    업데이트 필요
                   </span>
                 )}
                 <AfKitInstallButton projectId={effectiveAfProjId} testId="af-kit-install" />

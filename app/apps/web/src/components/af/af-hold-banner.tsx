@@ -151,7 +151,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
       data-testid="af-hold-button-cancel-trigger"
     >
       <AlertOctagon className="mr-1.5 size-3.5" />
-      취소 보류
+      중단 · 보류
     </Button>
   );
 
@@ -194,7 +194,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
         <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
           <DialogContent data-testid="af-cancel-hold-dialog">
             <DialogHeader>
-              <DialogTitle>저장소 취소 보류 확인</DialogTitle>
+              <DialogTitle>저장소 중단 · 보류 확인</DialogTitle>
               <DialogDescription>
                 저장소의 모든 작업을 취소하고 보류 상태로 전환하시겠습니까? 진행 중인 모든
                 프로세스가 중단됩니다.
@@ -213,7 +213,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
                 }}
                 data-testid="af-cancel-hold-confirm"
               >
-                취소 보류 실행
+                중단 · 보류 실행
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -267,7 +267,7 @@ export function AfGlobalHoldButton({ compact = false }: { compact?: boolean }) {
       className={compact ? "h-7 px-2 text-xs" : undefined}
     >
       <AlertOctagon className="mr-1 size-3.5" />
-      전체 취소 보류
+      전체 중단 · 보류
     </Button>
   );
 
@@ -318,7 +318,7 @@ export function AfGlobalHoldButton({ compact = false }: { compact?: boolean }) {
         <Dialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
           <DialogContent data-testid="af-global-cancel-hold-dialog">
             <DialogHeader>
-              <DialogTitle>전체 취소 보류 확인</DialogTitle>
+              <DialogTitle>전체 중단 · 보류 확인</DialogTitle>
               <DialogDescription>
                 등록된 모든 저장소의 작업을 취소하고 전체 보류 상태로 전환하시겠습니까? 진행 중인
                 모든 프로세스가 중단됩니다.
@@ -337,7 +337,7 @@ export function AfGlobalHoldButton({ compact = false }: { compact?: boolean }) {
                 }}
                 data-testid="af-global-cancel-hold-confirm"
               >
-                전체 취소 보류 실행
+                전체 중단 · 보류 실행
               </Button>
             </DialogFooter>
           </DialogContent>

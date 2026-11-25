@@ -431,6 +431,19 @@ export async function ensureBundledAfInstalled(
     switchCurrentAfLink(stateRoot, paths.dirName, platform);
   }
 
+  if (platform === "darwin" && !existsSync(join(stateRoot, "scope.json"))) {
+    const scopeResult = await runAfBootstrap({
+      executable: paths.targetBinary,
+      argv: ["scope", "init"],
+      env: childEnv,
+      cwd: stateRoot,
+    });
+    if (scopeResult.timedOut || scopeResult.code !== 0) {
+      const msg = (scopeResult.stderr || scopeResult.stdout || `exit ${scopeResult.code}`).trim();
+      opts.log?.(`first-run: af scope init failed: ${msg}`);
+    }
+  }
+
   const pruneResult = toolsResolveOk
     ? pruneOldAfVersions({
         stateRoot,
@@ -445,7 +458,7 @@ export async function ensureBundledAfInstalled(
   const pathHint = buildPathHint(paths.currentLink, platform, childEnv);
   const scopeInitPrompt = existsSync(join(stateRoot, "scope.json"))
     ? null
-    : "실행 범위 설정을 위해 터미널에서 af scope init 을 한 번 실행하라.";
+    : "안전한 작업 격리를 위해 터미널에서 af scope init을 한 번 실행해 주세요.";
 
   if (pathHint) {
     opts.log?.(`first-run: add ${pathHint.dir} to PATH (${pathHint.exportLine})`);

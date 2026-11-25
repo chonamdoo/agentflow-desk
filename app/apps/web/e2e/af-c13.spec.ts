@@ -119,7 +119,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const sidebarDiffers = page.getByTestId("sidebar-af-kit-differs");
     await expect(sidebarDiffers).toBeVisible();
-    await expect(sidebarDiffers).toHaveText("기계와 다름");
+    await expect(sidebarDiffers).toHaveText("업데이트 필요");
 
     const kitVersion = page.getByTestId("af-kit-version");
     await expect(kitVersion).toBeVisible();
@@ -127,7 +127,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const kitDiffers = page.getByTestId("af-kit-differs");
     await expect(kitDiffers).toBeVisible();
-    await expect(kitDiffers).toHaveText("기계와 다름");
+    await expect(kitDiffers).toHaveText("업데이트 필요");
 
     await expect(page.getByTestId("af-kit-install")).toBeVisible();
     const kitInstallBtn = page.getByTestId("sidebar-af-kit-install");
@@ -367,7 +367,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
     const dialog = page.getByTestId("af-cancel-hold-dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("저장소 취소 보류 확인")).toBeVisible();
+    await expect(dialog.getByText("저장소 중단 · 보류 확인")).toBeVisible();
 
     const confirmBtn = page.getByTestId("af-cancel-hold-confirm");
     const [holdRes] = await Promise.all([

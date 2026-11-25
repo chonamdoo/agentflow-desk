@@ -88,7 +88,7 @@ export function GlobalHaltControl({
             <span className="grid min-w-0 flex-1 gap-1">
               <span className="t-2xs font-bold text-fg">안전 경계</span>
               <span className="t-2xs ink2">
-                전역 정지는 실행 중인 원장을 직접 수정하지 않습니다. 코딩 중단은{" "}
+                전역 정지는 실행 중인 작업 기록을 직접 수정하지 않습니다. 코딩 중단은{" "}
                 <code>af abort</code> 정식 동사로만 수행합니다.
               </span>
             </span>
@@ -129,7 +129,7 @@ export function HoldControls({
         </Button>
         <Button variant="danger" onClick={onCancelHold}>
           <DsIcon name="cancelled" size={14} />
-          <span>취소 보류</span>
+          <span>중단 · 보류</span>
         </Button>
         <Button variant="secondary" onClick={onClearHold}>
           <DsIcon name="play" size={14} />
@@ -137,7 +137,7 @@ export function HoldControls({
         </Button>
       </div>
       <p className="mt-4 t-2xs ink3">
-        취소 보류 위에 일시정지를 올릴 수 없습니다. 해제는 끝나지 않은 run이 있으면{" "}
+        중단 · 보류 상태에서는 일시정지로 전환할 수 없습니다. 해제는 끝나지 않은 run이 있으면{" "}
         <code>hold_unfulfilled</code>로 막힙니다.
       </p>
     </Card>

@@ -171,7 +171,7 @@ describe("Status badges, waiting chips, and buttons", () => {
       </div>,
     );
     expect(container.querySelectorAll('[data-slot="badge"]')).toHaveLength(11);
-    expect(screen.getByText("당신 차례")).toBeTruthy();
+    expect(screen.getByText("확인 필요")).toBeTruthy();
     expect(screen.getByText("병합 준비")).toBeTruthy();
     expect(screen.getByText("취소 접수·정리 중")).toBeTruthy();
   });
@@ -202,7 +202,7 @@ describe("Status badges, waiting chips, and buttons", () => {
           접수됨
         </Button>
         <FilterChip pressed onClick={onToggle} icon="needs">
-          당신 차례 3
+          확인 필요 3
         </FilterChip>
       </>,
     );
@@ -210,7 +210,7 @@ describe("Status badges, waiting chips, and buttons", () => {
     expect(btn.getAttribute("data-pending")).toBe("true");
     expect(btn.getAttribute("aria-busy")).toBe("true");
 
-    const chip = screen.getByRole("button", { name: /당신 차례 3/ });
+    const chip = screen.getByRole("button", { name: /확인 필요 3/ });
     expect(chip.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(chip);
     expect(onToggle).toHaveBeenCalledTimes(1);

@@ -545,7 +545,7 @@ export function AfCardRow({
             }
           >
             <Pin className="mr-1 size-3" />
-            여기에 붙이기
+            여기에 연결
           </Button>
         )}
 

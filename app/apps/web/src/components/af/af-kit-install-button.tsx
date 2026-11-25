@@ -12,9 +12,9 @@ export function AfKitInstallButton({ projectId, testId }: { projectId: string; t
     mutationFn: () => client.afOp("install", { project: projectId }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: snapshotKey });
-      toast.success("kit 업그레이드가 완료되었습니다.");
+      toast.success("프로젝트 엔진 업데이트가 완료되었습니다.");
     },
-    onError: (error) => toast.error("kit 업그레이드 실패", { description: error.message }),
+    onError: (error) => toast.error("프로젝트 엔진 업데이트 실패", { description: error.message }),
   });
 
   return (
@@ -28,7 +28,7 @@ export function AfKitInstallButton({ projectId, testId }: { projectId: string; t
       className="h-6 shrink-0 px-1.5 text-2xs whitespace-nowrap"
     >
       <ArrowUpCircle className="size-3 shrink-0" />
-      kit 올리기
+      업데이트
     </Button>
   );
 }

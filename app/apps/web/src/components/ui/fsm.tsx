@@ -121,7 +121,7 @@ export const ACTION_CLASS_SPEC: Readonly<
   read_local: {
     sideEffectForced: false,
     promotable: true,
-    descriptionKo: "이 기계의 파일을 읽습니다",
+    descriptionKo: "이 기기의 로컬 파일을 읽습니다",
   },
   read_remote_verified: {
     sideEffectForced: false,
@@ -188,7 +188,7 @@ export const ANTI_LOOP_CONDITIONS = [
     limit: "정규화 (to, brief_sha256)",
     descriptionKo: "같은 상대에게 같은 내용을 다시 보내면 멈춥니다",
   },
-  { id: "wall_clock", label: "벽시계", limit: "30분", descriptionKo: "WakeScheduler" },
+  { id: "wall_clock", label: "최대 실행 시간", limit: "30분", descriptionKo: "WakeScheduler" },
   { id: "call_rate", label: "호출 빈도", limit: "분당 12회", descriptionKo: "LoopGuard" },
 ] as const;
 

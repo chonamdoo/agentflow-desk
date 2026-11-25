@@ -27,7 +27,7 @@ export const EXIT_CODE_SPEC: Readonly<
   },
   4: {
     tone: "needs",
-    labelKo: "접수됐다. 정리나 원장 기록이 남았다",
+    labelKo: "접수되었습니다. 정리 및 작업 기록이 남아 있습니다",
     labelEn: "Accepted — cleanup or ledger record pending",
   },
   78: {

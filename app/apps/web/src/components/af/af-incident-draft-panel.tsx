@@ -671,7 +671,7 @@ export function AfIncidentDraftPanel({
 
         <div className="mt-4">
           <div className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
-            공용 발송 원장 상태
+            공용 발송 기록 상태
           </div>
           {draftDispatches.length === 0 ? (
             <p className="mt-1.5 text-xs text-[var(--fg3,var(--muted-foreground))]">

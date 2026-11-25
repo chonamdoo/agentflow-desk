@@ -20,7 +20,7 @@ function fakeDesktop() {
         stateRoot: "/tmp/state",
         currentLink: "/tmp/state/install/current",
         pathExportLine: 'export PATH="/tmp/state/install/current:$PATH"',
-        scopeInitPrompt: "실행 범위 설정을 위해 터미널에서 af scope init 을 한 번 실행하라.",
+        scopeInitPrompt: "안전한 작업 격리를 위해 터미널에서 af scope init을 한 번 실행해 주세요.",
         toolsResolveError: null,
       },
     }),
