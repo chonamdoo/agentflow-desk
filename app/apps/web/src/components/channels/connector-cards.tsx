@@ -1,0 +1,546 @@
+import { CheckCircle2, Copy, Plug, Send, ShieldCheck, ShieldOff, Unplug } from "lucide-react";
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { serverOrigin } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import {
+  type ConnectorTestResponse,
+  MESSENGER_PROVIDER_LABELS,
+  type MessengerAdapterStatus,
+  type MessengerProvider,
+} from "./channels-api";
+
+export interface ConnectorCardsProps {
+  readonly connectors: readonly MessengerAdapterStatus[];
+  readonly onConfigure: (
+    provider: MessengerProvider,
+    config: Record<string, unknown>,
+  ) => Promise<void>;
+  readonly onDisconnect: (provider: MessengerProvider) => Promise<void>;
+  readonly onTestDelivery: (
+    provider: MessengerProvider,
+    input: { channelId: string; text?: string; dryRun: boolean },
+  ) => Promise<ConnectorTestResponse>;
+}
+
+interface ProviderDraft {
+  botToken: string;
+  webhookSecretToken: string;
+  signingSecret: string;
+  appToken: string;
+  publicKeyHex: string;
+  accessToken: string;
+  phoneNumberId: string;
+  appSecret: string;
+  verifyToken: string;
+  mode: "webhook" | "polling" | "socket";
+}
+
+function emptyDraft(): ProviderDraft {
+  return {
+    botToken: "",
+    webhookSecretToken: "",
+    signingSecret: "",
+    appToken: "",
+    publicKeyHex: "",
+    accessToken: "",
+    phoneNumberId: "",
+    appSecret: "",
+    verifyToken: "",
+    mode: "webhook",
+  };
+}
+
+function buildConfigPayload(
+  provider: MessengerProvider,
+  draft: ProviderDraft,
+): Record<string, unknown> {
+  if (provider === "telegram") {
+    return {
+      botToken: draft.botToken.trim(),
+      mode: draft.mode === "polling" ? "polling" : "webhook",
+      ...(draft.webhookSecretToken.trim()
+        ? { webhookSecretToken: draft.webhookSecretToken.trim() }
+        : {}),
+    };
+  }
+  if (provider === "slack") {
+    return {
+      botToken: draft.botToken.trim(),
+      signingSecret: draft.signingSecret.trim(),
+      mode: draft.mode === "socket" ? "socket" : "webhook",
+      ...(draft.appToken.trim() ? { appToken: draft.appToken.trim() } : {}),
+    };
+  }
+  if (provider === "discord") {
+    return {
+      botToken: draft.botToken.trim(),
+      publicKeyHex: draft.publicKeyHex.trim(),
+      mode: draft.mode === "socket" ? "socket" : "webhook",
+    };
+  }
+  return {
+    accessToken: draft.accessToken.trim(),
+    phoneNumberId: draft.phoneNumberId.trim(),
+    appSecret: draft.appSecret.trim(),
+    ...(draft.verifyToken.trim() ? { verifyToken: draft.verifyToken.trim() } : {}),
+  };
+}
+
+export function ConnectorCards({
+  connectors,
+  onConfigure,
+  onDisconnect,
+  onTestDelivery,
+}: ConnectorCardsProps) {
+  const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(null);
+  const [draft, setDraft] = useState<ProviderDraft>(() => emptyDraft());
+  const [testingProvider, setTestingProvider] = useState<MessengerProvider | null>(null);
+  const [testChannelId, setTestChannelId] = useState("");
+  const [testResult, setTestResult] = useState<{
+    readonly provider: MessengerProvider;
+    readonly formattedJson: string;
+  } | null>(null);
+  const [busyProvider, setBusyProvider] = useState<MessengerProvider | null>(null);
+  const [copiedProvider, setCopiedProvider] = useState<MessengerProvider | null>(null);
+  const [cardError, setCardError] = useState<string | null>(null);
+
+  const openEditor = (provider: MessengerProvider) => {
+    setCardError(null);
+    setEditingProvider(provider);
+    setDraft(emptyDraft());
+  };
+
+  const handleSave = async (provider: MessengerProvider) => {
+    setCardError(null);
+    setBusyProvider(provider);
+    try {
+      await onConfigure(provider, buildConfigPayload(provider, draft));
+      setDraft(emptyDraft());
+      setEditingProvider(null);
+    } catch (error) {
+      setCardError(error instanceof Error ? error.message : "Failed to save connector");
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const handleDisconnect = async (provider: MessengerProvider) => {
+    setCardError(null);
+    setBusyProvider(provider);
+    try {
+      await onDisconnect(provider);
+      if (editingProvider === provider) setEditingProvider(null);
+      if (testingProvider === provider) setTestingProvider(null);
+    } catch (error) {
+      setCardError(error instanceof Error ? error.message : "Failed to disconnect connector");
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const handleTest = async (provider: MessengerProvider, dryRun: boolean) => {
+    const channelId = testChannelId.trim();
+    if (!channelId) {
+      setCardError("Enter a target channel ID to run a delivery check");
+      return;
+    }
+    setCardError(null);
+    setBusyProvider(provider);
+    try {
+      const result = await onTestDelivery(provider, { channelId, dryRun });
+      setTestResult({ provider: result.provider, formattedJson: JSON.stringify(result, null, 2) });
+    } catch (error) {
+      setCardError(error instanceof Error ? error.message : "Connector test failed");
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
+  const copyWebhookUrl = async (provider: MessengerProvider, path: string) => {
+    const url = `${serverOrigin}${path}`;
+    try {
+      await navigator.clipboard?.writeText(url);
+      setCopiedProvider(provider);
+    } catch {
+      setCopiedProvider(null);
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-3" data-testid="channels-connectors-section">
+      {cardError ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          data-testid="connector-error-banner"
+        >
+          {cardError}
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        {connectors.map((connector) => {
+          const isEditing = editingProvider === connector.provider;
+          const isTesting = testingProvider === connector.provider;
+          const isBusy = busyProvider === connector.provider;
+          const webhookUrl = `${serverOrigin}${connector.webhookPath}`;
+          return (
+            <div
+              key={connector.provider}
+              data-testid={`connector-card-${connector.provider}`}
+              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-4"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold">
+                      {MESSENGER_PROVIDER_LABELS[connector.provider]}
+                    </h2>
+                    <span
+                      data-testid={`connector-status-${connector.provider}`}
+                      className={cn(
+                        "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                        connector.configured
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-muted text-muted-foreground",
+                      )}
+                    >
+                      {connector.configured ? `Connected (${connector.mode})` : "Not configured"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{connector.signatureAlgorithm}</p>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`connector-configure-btn-${connector.provider}`}
+                    onClick={() =>
+                      isEditing ? setEditingProvider(null) : openEditor(connector.provider)
+                    }
+                    disabled={isBusy}
+                  >
+                    <Plug className="mr-1 size-3.5" />
+                    {isEditing ? "Close" : connector.configured ? "Reconfigure" : "Configure"}
+                  </Button>
+                  {connector.configured ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`connector-disconnect-btn-${connector.provider}`}
+                      onClick={() => void handleDisconnect(connector.provider)}
+                      disabled={isBusy}
+                    >
+                      <Unplug className="size-3.5 text-muted-foreground" />
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 rounded-md bg-muted/40 p-2.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  {connector.signatureVerified ? (
+                    <ShieldCheck className="size-3.5 text-emerald-500" />
+                  ) : (
+                    <ShieldOff className="size-3.5 text-muted-foreground" />
+                  )}
+                  <span data-testid={`connector-sig-status-${connector.provider}`}>
+                    {connector.signatureVerified ? "Signature verified" : "Awaiting signed webhook"}
+                  </span>
+                </div>
+                <div className="truncate text-right text-muted-foreground">
+                  {connector.credentialFingerprint
+                    ? `Key ${connector.credentialFingerprint}`
+                    : "No credentials bound"}
+                </div>
+                <div className="col-span-2 flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+                  <code
+                    className="truncate text-[11px] text-muted-foreground"
+                    data-testid={`connector-webhook-url-${connector.provider}`}
+                  >
+                    {webhookUrl}
+                  </code>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void copyWebhookUrl(connector.provider, connector.webhookPath)}
+                  >
+                    {copiedProvider === connector.provider ? (
+                      <CheckCircle2 className="size-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="size-3" />
+                    )}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>Last inbound: {connector.lastInboundAt ?? "never"}</span>
+                <span>Last outbound: {connector.lastOutboundAt ?? "never"}</span>
+              </div>
+
+              {connector.lastError ? (
+                <div
+                  className="rounded border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-[11px] text-destructive"
+                  data-testid={`connector-last-error-${connector.provider}`}
+                >
+                  Last error: {connector.lastError}
+                </div>
+              ) : null}
+
+              {connector.configured ? (
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid={`connector-test-toggle-${connector.provider}`}
+                    onClick={() => {
+                      setTestingProvider(isTesting ? null : connector.provider);
+                      setTestResult(null);
+                    }}
+                  >
+                    <Send className="mr-1 size-3" />
+                    {isTesting ? "Hide Test" : "Test Outbound Card"}
+                  </Button>
+                </div>
+              ) : null}
+
+              {isTesting ? (
+                <div
+                  className="flex flex-col gap-2 rounded-md border border-border bg-background/60 p-3"
+                  data-testid={`connector-test-panel-${connector.provider}`}
+                >
+                  <Label htmlFor={`test-channel-${connector.provider}`} className="text-xs">
+                    Target Channel / Chat ID
+                  </Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id={`test-channel-${connector.provider}`}
+                      data-testid={`connector-test-channel-${connector.provider}`}
+                      value={testChannelId}
+                      onChange={(event) => setTestChannelId(event.target.value)}
+                      placeholder="chat-123 / C01234 / 15551234567"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`connector-dryrun-btn-${connector.provider}`}
+                      onClick={() => void handleTest(connector.provider, true)}
+                      disabled={isBusy}
+                    >
+                      Dry-Run
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid={`connector-sendtest-btn-${connector.provider}`}
+                      onClick={() => void handleTest(connector.provider, false)}
+                      disabled={isBusy}
+                    >
+                      Send
+                    </Button>
+                  </div>
+                  {testResult && testResult.provider === connector.provider ? (
+                    <pre
+                      className="max-h-40 overflow-auto rounded bg-muted p-2 text-[11px]"
+                      data-testid={`connector-test-output-${connector.provider}`}
+                    >
+                      {testResult.formattedJson}
+                    </pre>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {isEditing ? (
+                <div
+                  className="flex flex-col gap-2.5 rounded-md border border-border bg-background/60 p-3"
+                  data-testid={`connector-form-${connector.provider}`}
+                >
+                  {connector.provider === "telegram" ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="tg-bot-token" className="text-xs">
+                          Bot Token
+                        </Label>
+                        <Input
+                          id="tg-bot-token"
+                          type="password"
+                          data-testid="telegram-bot-token-input"
+                          value={draft.botToken}
+                          onChange={(e) => setDraft({ ...draft, botToken: e.target.value })}
+                          placeholder="123456789:AABBccDD..."
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="tg-webhook-secret" className="text-xs">
+                          Webhook Secret Token (16+ chars)
+                        </Label>
+                        <Input
+                          id="tg-webhook-secret"
+                          type="password"
+                          data-testid="telegram-webhook-secret-input"
+                          value={draft.webhookSecretToken}
+                          onChange={(e) =>
+                            setDraft({ ...draft, webhookSecretToken: e.target.value })
+                          }
+                          placeholder="whsec_telegram_secret_token"
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  {connector.provider === "slack" ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="slack-bot-token" className="text-xs">
+                          Bot OAuth Token
+                        </Label>
+                        <Input
+                          id="slack-bot-token"
+                          type="password"
+                          data-testid="slack-bot-token-input"
+                          value={draft.botToken}
+                          onChange={(e) => setDraft({ ...draft, botToken: e.target.value })}
+                          placeholder="xoxb-..."
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="slack-signing-secret" className="text-xs">
+                          Signing Secret (16+ bytes)
+                        </Label>
+                        <Input
+                          id="slack-signing-secret"
+                          type="password"
+                          data-testid="slack-signing-secret-input"
+                          value={draft.signingSecret}
+                          onChange={(e) => setDraft({ ...draft, signingSecret: e.target.value })}
+                          placeholder="Slack app signing secret"
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  {connector.provider === "discord" ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="discord-bot-token" className="text-xs">
+                          Bot Token
+                        </Label>
+                        <Input
+                          id="discord-bot-token"
+                          type="password"
+                          data-testid="discord-bot-token-input"
+                          value={draft.botToken}
+                          onChange={(e) => setDraft({ ...draft, botToken: e.target.value })}
+                          placeholder="Discord bot token"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="discord-pubkey" className="text-xs">
+                          Ed25519 Public Key (64 hex chars)
+                        </Label>
+                        <Input
+                          id="discord-pubkey"
+                          data-testid="discord-public-key-input"
+                          value={draft.publicKeyHex}
+                          onChange={(e) => setDraft({ ...draft, publicKeyHex: e.target.value })}
+                          placeholder="64-char hex Ed25519 public key"
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  {connector.provider === "whatsapp" ? (
+                    <>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="wa-access-token" className="text-xs">
+                          Cloud API Access Token
+                        </Label>
+                        <Input
+                          id="wa-access-token"
+                          type="password"
+                          data-testid="whatsapp-access-token-input"
+                          value={draft.accessToken}
+                          onChange={(e) => setDraft({ ...draft, accessToken: e.target.value })}
+                          placeholder="Meta permanent system token"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex flex-col gap-1">
+                          <Label htmlFor="wa-phone-id" className="text-xs">
+                            Phone Number ID
+                          </Label>
+                          <Input
+                            id="wa-phone-id"
+                            data-testid="whatsapp-phone-id-input"
+                            value={draft.phoneNumberId}
+                            onChange={(e) => setDraft({ ...draft, phoneNumberId: e.target.value })}
+                            placeholder="109876543210"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <Label htmlFor="wa-verify-token" className="text-xs">
+                            Verify Token
+                          </Label>
+                          <Input
+                            id="wa-verify-token"
+                            type="password"
+                            data-testid="whatsapp-verify-token-input"
+                            value={draft.verifyToken}
+                            onChange={(e) => setDraft({ ...draft, verifyToken: e.target.value })}
+                            placeholder="Webhook verify token"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <Label htmlFor="wa-app-secret" className="text-xs">
+                          App Secret (HMAC-SHA256)
+                        </Label>
+                        <Input
+                          id="wa-app-secret"
+                          type="password"
+                          data-testid="whatsapp-app-secret-input"
+                          value={draft.appSecret}
+                          onChange={(e) => setDraft({ ...draft, appSecret: e.target.value })}
+                          placeholder="Meta App Secret"
+                        />
+                      </div>
+                    </>
+                  ) : null}
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setEditingProvider(null)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid={`connector-save-btn-${connector.provider}`}
+                      onClick={() => void handleSave(connector.provider)}
+                      disabled={isBusy}
+                    >
+                      Save Credentials
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

@@ -202,6 +202,32 @@ export class ChannelActionTicketStore {
     return consumed;
   }
 
+  get(actionId: string): ChannelActionTicket | undefined {
+    const existing = this.tickets.get(actionId);
+    if (!existing) return undefined;
+    if (existing.consumedAt === null && isExpiredTimestamp(existing.expiresAt, this.now())) {
+      this.tickets.delete(actionId);
+      return undefined;
+    }
+    return existing;
+  }
+
+  list(): readonly ChannelActionTicket[] {
+    const nowMs = this.now();
+    for (const [id, ticket] of this.tickets.entries()) {
+      if (ticket.consumedAt === null && isExpiredTimestamp(ticket.expiresAt, nowMs)) {
+        this.tickets.delete(id);
+      }
+    }
+    return Object.freeze([...this.tickets.values()]);
+  }
+
+  revoke(actionId: string): boolean {
+    const existing = this.tickets.get(actionId);
+    if (!existing || existing.consumedAt !== null) return false;
+    return this.tickets.delete(actionId);
+  }
+
   private pruneExpiredAndConsumed(nowMs: number): void {
     for (const [id, ticket] of this.tickets.entries()) {
       if (isExpiredTimestamp(ticket.expiresAt, nowMs)) {

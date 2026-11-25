@@ -1,0 +1,290 @@
+import { serverOrigin } from "@/lib/api";
+
+export type MessengerProvider = "telegram" | "slack" | "discord" | "whatsapp";
+export type ChannelProvider = MessengerProvider | "matrix" | "webhook";
+export type ChannelScope = "board:read" | "request:start" | "action:approve" | "run:abort";
+
+export const CHANNEL_SCOPES: readonly ChannelScope[] = [
+  "board:read",
+  "request:start",
+  "action:approve",
+  "run:abort",
+];
+
+export const MESSENGER_PROVIDER_LABELS: Readonly<Record<MessengerProvider, string>> = {
+  telegram: "Telegram",
+  slack: "Slack",
+  discord: "Discord",
+  whatsapp: "WhatsApp",
+};
+
+export interface MessengerAdapterStatus {
+  readonly provider: MessengerProvider;
+  readonly configured: boolean;
+  readonly enabled: boolean;
+  readonly mode: "webhook" | "polling" | "socket";
+  readonly webhookPath: string;
+  readonly signatureAlgorithm: string;
+  readonly signatureHeader: string;
+  readonly signatureVerified: boolean;
+  readonly hasCredentials: boolean;
+  readonly credentialFingerprint: string | null;
+  readonly lastInboundAt: string | null;
+  readonly lastOutboundAt: string | null;
+  readonly lastError: string | null;
+  readonly pollingActive: boolean;
+}
+
+export interface ChannelConnectorEvent {
+  readonly id: string;
+  readonly provider: MessengerProvider;
+  readonly direction: "inbound" | "outbound" | "config";
+  readonly outcome: "ok" | "rejected" | "ignored" | "challenge";
+  readonly detail: string;
+  readonly at: string;
+}
+
+export interface PairedChannelRecord {
+  readonly id: string;
+  readonly provider: ChannelProvider;
+  readonly senderId: string;
+  readonly displayName: string;
+  readonly provenance: `channel:${ChannelProvider}`;
+  readonly scopes: readonly ChannelScope[];
+  readonly allowedProjects?: readonly string[];
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly revokedAt: string | null;
+}
+
+export interface PendingPairingRequest {
+  readonly pairingId: string;
+  readonly provider: ChannelProvider;
+  readonly senderId: string;
+  readonly displayName: string;
+  readonly requestedScopes: readonly ChannelScope[];
+  readonly allowedProjects?: readonly string[];
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+export interface ChannelActionTicket {
+  readonly actionId: string;
+  readonly recordId: string;
+  readonly provider: ChannelProvider;
+  readonly channelId: string;
+  readonly project: string;
+  readonly run: string;
+  readonly actionKey: string;
+  readonly op: "approve" | "decide";
+  readonly choiceIndex?: number;
+  readonly choiceKey?: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly consumedAt: string | null;
+}
+
+export interface OutboundDeliveryResult {
+  readonly ok: boolean;
+  readonly provider: MessengerProvider;
+  readonly channelId: string;
+  readonly externalMessageId: string | null;
+  readonly status: number;
+  readonly deliveredAt: string;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+}
+
+export interface ConnectorTestResponse {
+  readonly ok: boolean;
+  readonly dryRun: boolean;
+  readonly provider: MessengerProvider;
+  readonly formattedPayload: Record<string, unknown>;
+  readonly delivery?: OutboundDeliveryResult;
+}
+
+export interface InboundSimulationResponse {
+  readonly taggedMessage: {
+    readonly source: string;
+    readonly provider: ChannelProvider;
+    readonly senderId: string;
+    readonly channelId: string;
+    readonly messageId: string;
+    readonly untrusted: true;
+    readonly canAuthorizeOwnerTrustWords: false;
+    readonly canUnlockLocalFiles: false;
+    readonly canUnlockComputerUse: false;
+    readonly rawText: string;
+    readonly receivedAt: string;
+  };
+  readonly parsedCommand:
+    | {
+        readonly kind: "board_status";
+        readonly requiredScope: ChannelScope;
+        readonly projectId?: string;
+      }
+    | {
+        readonly kind: "request_start";
+        readonly requiredScope: ChannelScope;
+        readonly projectId: string;
+        readonly task: string;
+      }
+    | {
+        readonly kind: "action_approve";
+        readonly requiredScope: ChannelScope;
+        readonly actionId: string;
+      }
+    | {
+        readonly kind: "run_abort";
+        readonly requiredScope: ChannelScope;
+        readonly runId: string;
+        readonly projectId?: string;
+      }
+    | { readonly kind: "untrusted_text"; readonly text: string }
+    | { readonly kind: "rejected"; readonly code: string; readonly reason: string };
+  readonly senderPaired: boolean;
+  readonly pairedRecord: PairedChannelRecord | null;
+  readonly wouldAllow: boolean;
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${serverOrigin}/api/channels${path}`, {
+    credentials: "include",
+    ...init,
+    headers: {
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const data = (await res.json().catch(() => null)) as
+    | (T & { error?: { code?: string; message?: string } })
+    | null;
+  if (!res.ok) {
+    const message = data?.error?.message ?? `Request failed (${res.status})`;
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export function fetchChannelConnectors(signal?: AbortSignal) {
+  return requestJson<{
+    connectors: MessengerAdapterStatus[];
+    recentEvents: ChannelConnectorEvent[];
+  }>("/connectors", { ...(signal ? { signal } : {}) });
+}
+
+export function configureChannelConnector(
+  provider: MessengerProvider,
+  config: Record<string, unknown>,
+) {
+  return requestJson<{ connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
+    method: "PUT",
+    body: JSON.stringify(config),
+  });
+}
+
+export function removeChannelConnector(provider: MessengerProvider) {
+  return requestJson<{ ok: true; connector: MessengerAdapterStatus }>(`/connectors/${provider}`, {
+    method: "DELETE",
+  });
+}
+
+export function testChannelConnector(
+  provider: MessengerProvider,
+  input: { channelId: string; text?: string; dryRun?: boolean },
+) {
+  return requestJson<ConnectorTestResponse>(`/connectors/${provider}/test`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function sendChannelTicketCard(
+  provider: MessengerProvider,
+  input: { ticketId: string; channelId?: string; title?: string; summary?: string },
+) {
+  return requestJson<{ delivery: OutboundDeliveryResult }>(`/connectors/${provider}/send`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function fetchChannelPairings(signal?: AbortSignal) {
+  return requestJson<{
+    pairings: PairedChannelRecord[];
+    pending: PendingPairingRequest[];
+  }>("/pairings", { ...(signal ? { signal } : {}) });
+}
+
+export function requestChannelPairing(input: {
+  provider: ChannelProvider;
+  senderId: string;
+  displayName: string;
+  requestedScopes: ChannelScope[];
+  allowedProjects?: string[];
+}) {
+  return requestJson<{ pending: PendingPairingRequest }>("/pairings/request", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function confirmChannelPairing(input: {
+  pairingId: string;
+  confirmationCode: string;
+  confirmedHuman: true;
+  grantedScopes?: ChannelScope[];
+  grantedProjects?: string[];
+}) {
+  return requestJson<{ token: string; record: PairedChannelRecord }>("/pairings/confirm", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function revokeChannelPairing(id: string) {
+  return requestJson<{ ok: true }>(`/pairings/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchChannelTickets(signal?: AbortSignal) {
+  return requestJson<{ tickets: ChannelActionTicket[] }>("/tickets", {
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function issueChannelTicket(input: {
+  recordId: string;
+  provider: ChannelProvider;
+  channelId: string;
+  project: string;
+  run: string;
+  actionKey: string;
+  op: "approve" | "decide";
+  choiceIndex?: number;
+  choiceKey?: string;
+}) {
+  return requestJson<{ ticket: ChannelActionTicket }>("/tickets", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function revokeChannelTicket(actionId: string) {
+  return requestJson<{ ok: true }>(`/tickets/${encodeURIComponent(actionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function simulateChannelInbound(input: {
+  provider: ChannelProvider;
+  senderId: string;
+  channelId: string;
+  text: string;
+}) {
+  return requestJson<InboundSimulationResponse>("/inbound/test", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
