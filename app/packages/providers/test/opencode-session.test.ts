@@ -105,7 +105,9 @@ class Reader {
 }
 
 const sessions: ProviderSession[] = [];
-const adapter = () => new OpenCodeAdapter({ executable: fakeOpenCode, noGuardPlugin: true });
+const catalog = { pollMs: 10, settlePolls: 2 };
+const adapter = () =>
+  new OpenCodeAdapter({ executable: fakeOpenCode, noGuardPlugin: true, catalog });
 
 async function open(extra: Partial<SessionOptions> = {}, a = adapter()) {
   const session = await a.openSession(options(extra));

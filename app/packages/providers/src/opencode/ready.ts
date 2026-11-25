@@ -16,6 +16,12 @@ export interface CatalogReader {
   get<T>(path: string, signal?: AbortSignal): Promise<T>;
 }
 
+export interface CatalogPolling {
+  pollMs?: number;
+  settlePolls?: number;
+  deadlineMs?: number;
+}
+
 /**
  * Read `GET /api/provider` + `GET /api/model` + `GET /api/model/default` until they settle.
  *
@@ -27,7 +33,7 @@ export interface CatalogReader {
 export async function readProviderCatalog(
   client: CatalogReader,
   signal: AbortSignal,
-  opts: { pollMs?: number; settlePolls?: number; deadlineMs?: number } = {},
+  opts: CatalogPolling = {},
 ): Promise<OcCatalog> {
   const pollMs = opts.pollMs ?? CATALOG_POLL_MS;
   const settlePolls = Math.max(1, opts.settlePolls ?? CATALOG_SETTLE_POLLS);

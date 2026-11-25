@@ -1,5 +1,6 @@
 import { gitTopLevel } from "../util/git-head";
 import { binName, CD, namedArg, unwrap } from "./command-words";
+import { namesCurrentFolder } from "./current-folder";
 import {
   isKnownFolder,
   isUnknownDir,
@@ -102,6 +103,7 @@ function afterPop<T extends PathContext>(bin: string, words: string[], ctx: T): 
  * folder only known when the command runs (`cd $X`, `cd -`: `UNKNOWN_DIR`, #614).
  */
 export function moveTo<T extends PathContext>(given: string, ctx: T): T {
+  if (ctx.psDrive && namesCurrentFolder(given.trim().replace(/^["']/, ""))) return ctx;
   const target = withTopLevel(given, ctx);
   const provider = providerPath(target, ctx);
   if (provider && provider.path === undefined) return { ...ctx, psDrive: provider.drive };
@@ -124,7 +126,7 @@ const TOP_LEVEL =
  */
 function withTopLevel(target: string, ctx: PathContext): string {
   const match = TOP_LEVEL.exec(target.trim());
-  if (!match || ctx.gitEnv || isUnknownDir(ctx.dir) || ctx.psDrive) return target;
+  if (!match || ctx.gitEnv || ctx.redefines || isUnknownDir(ctx.dir) || ctx.psDrive) return target;
   if ((ctx.platform ?? process.platform) !== process.platform) return target;
   const top = gitTopLevel(resolveAgainst(".", ctx));
   return top === undefined ? target : `${match[1]}${top}${target.trim().slice(match[0].length)}`;

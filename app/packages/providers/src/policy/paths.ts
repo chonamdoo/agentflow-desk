@@ -1,6 +1,9 @@
 import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { currentFolderLength } from "./current-folder";
+import { fromDevicePath } from "./device-paths";
+import type { ShellDialect } from "./shell-builder";
 
 export { isSecretPath } from "./secret-paths";
 
@@ -34,6 +37,8 @@ export interface PathContext {
    * `git rev-parse --show-toplevel` prints: a `cd` there lands in a folder only known when it runs.
    */
   gitEnv?: boolean;
+  redefines?: boolean;
+  shell?: ShellDialect;
   /** Extra writable roots (SessionOptions.additionalDirectories). */
   extraRoots?: readonly string[];
   /** The OS temp directories. Defaults to `osTempRoots()` for the running platform. */
@@ -136,6 +141,9 @@ function fromGitBash(value: string, temp: string | undefined): string {
  */
 function expand(target: string, ctx: PathContext): string {
   let value = target.trim().replace(/^["']|["']$/g, "");
+  if (isWin(ctx)) value = fromDevicePath(value);
+  const here = hereLength(value, ctx);
+  if (here > 0) value = (ctx.dir ?? ctx.cwd) + value.slice(here);
   const home = homeOf(ctx);
   if (value === "~" || value.startsWith("~/") || value.startsWith("~\\")) {
     value = home + value.slice(1);
@@ -159,6 +167,11 @@ const UNKNOWN_ROOT = { posix: "/\0unknown", win32: "\\\\\0unknown\\folder" };
 /** True when `dir` is the folder of `UNKNOWN_DIR`. */
 export const isUnknownDir = (dir: string | undefined): boolean => dir === UNKNOWN_DIR;
 
+export function hereLength(value: string, ctx: PathContext): number {
+  if (isUnknownDir(ctx.dir) || ctx.psDrive) return 0;
+  return currentFolderLength(value, ctx);
+}
+
 /**
  * True when `value` (expanded) names the same place wherever the shell is: an absolute path, on
  * Windows with its drive (`\x` is on the current drive) or a UNC path.
@@ -176,7 +189,9 @@ function rooted(value: string, ctx: PathContext): boolean {
  * (`cdPath`), only a rooted one or one starting with `.` or `..`.
  */
 export function isKnownFolder(target: string, ctx: PathContext): boolean {
-  const raw = target.trim().replace(/^["']|["']$/g, "");
+  const written = target.trim().replace(/^["']|["']$/g, "");
+  const here = hereLength(written, ctx);
+  const raw = here > 0 ? `.${written.slice(here)}` : written;
   if (/^[+-]\d*$/.test(raw) || /^~[^\\/]/.test(raw)) return false;
   if (/[*?[`]|^\(|\{[^}]*\}/.test(raw)) return false;
   const value = expand(target, ctx);
@@ -205,7 +220,12 @@ export function resolveAgainst(target: string, ctx: PathContext): string {
 /** True when `target` resolves inside `root` (or equals it). Case-insensitive on Windows. */
 export function isInside(target: string, root: string, ctx: PathContext): boolean {
   const rel = relative(root, target, ctx);
-  return rel === "" || (!rel.startsWith("..") && !pathApi(ctx).isAbsolute(rel));
+  return rel === "" || (!climbsOut(rel) && !pathApi(ctx).isAbsolute(rel));
+}
+
+function climbsOut(rel: string): boolean {
+  const first = rel.split(/[\\/]/, 1)[0] ?? "";
+  return first.startsWith("..") && !/^\.{3,}$/.test(first);
 }
 
 function relative(root: string, target: string, ctx: PathContext): string {

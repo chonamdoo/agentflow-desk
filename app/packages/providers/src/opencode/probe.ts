@@ -3,7 +3,12 @@ import type { ModelInfo } from "@codeden/contracts";
 import type { ResolvedCommand } from "../util/exec";
 import { openCodeModelList } from "./models";
 import type { OcCredential, OcProvider } from "./protocol";
-import { CATALOG_DEADLINE_MS, CATALOG_POLL_MS, readProviderCatalog } from "./ready";
+import {
+  CATALOG_DEADLINE_MS,
+  CATALOG_POLL_MS,
+  type CatalogPolling,
+  readProviderCatalog,
+} from "./ready";
 import { OpenCodeServer } from "./server";
 
 /** How long a probe may take, server start-up included. */
@@ -13,6 +18,7 @@ export interface OpenCodeProbeOptions {
   timeoutMs?: number;
   modelWaitMs?: number;
   modelPollIntervalMs?: number;
+  catalog?: CatalogPolling;
 }
 
 /** What a short-lived OpenCode server reports: version, providers, credentials and models. */
@@ -37,6 +43,7 @@ export async function probeOpenCode(
   opts: OpenCodeProbeOptions = {},
 ): Promise<OpenCodeProbe> {
   const timeoutMs = opts.timeoutMs ?? OPENCODE_PROBE_TIMEOUT_MS;
+  const budgetEnd = Date.now() + timeoutMs;
   const abort = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -46,7 +53,7 @@ export async function probeOpenCode(
     );
   });
   try {
-    return await Promise.race([run(exe, abort.signal, timeoutMs, opts), timeout]);
+    return await Promise.race([run(exe, abort.signal, timeoutMs, budgetEnd, opts), timeout]);
   } finally {
     clearTimeout(timer);
     abort.abort();
@@ -57,9 +64,9 @@ async function run(
   exe: ResolvedCommand,
   signal: AbortSignal,
   timeoutMs: number,
+  budgetEnd: number,
   opts: OpenCodeProbeOptions,
 ): Promise<OpenCodeProbe> {
-  const startedAt = Date.now();
   const server = await OpenCodeServer.start(exe, {
     cwd: tmpdir(),
     signal,
@@ -68,19 +75,18 @@ async function run(
   });
   try {
     const c = server.client;
-    const remainingMs = Math.max(0, startedAt + timeoutMs - 1_500 - Date.now());
-    const deadlineMs =
-      opts.modelWaitMs !== undefined
-        ? Math.min(Math.max(0, opts.modelWaitMs), remainingMs)
-        : Math.min(CATALOG_DEADLINE_MS, remainingMs);
+    const remainingMs = Math.max(0, budgetEnd - Date.now() - 1_500);
+    const requestedDeadlineMs = opts.catalog?.deadlineMs ?? opts.modelWaitMs ?? CATALOG_DEADLINE_MS;
+    const deadlineMs = Math.min(Math.max(0, requestedDeadlineMs), remainingMs);
     const pollMs =
-      opts.modelPollIntervalMs !== undefined
+      opts.catalog?.pollMs ??
+      (opts.modelPollIntervalMs !== undefined
         ? Math.max(1, opts.modelPollIntervalMs)
-        : CATALOG_POLL_MS;
+        : CATALOG_POLL_MS);
     const [info, credentials, catalog] = await Promise.all([
       c.get<{ version?: string }>("/api/info", signal).catch(() => undefined),
       c.get<{ data: OcCredential[] }>("/api/credential", signal).catch(() => ({ data: [] })),
-      readProviderCatalog(c, signal, { deadlineMs, pollMs }),
+      readProviderCatalog(c, signal, { ...opts.catalog, deadlineMs, pollMs }),
     ]);
     const connected = [
       ...new Set(

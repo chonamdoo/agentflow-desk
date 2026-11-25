@@ -5,6 +5,7 @@ import { listOnlyReads, locationsThrough, ranLists, withFunctions } from "./bloc
 import { codedenCommand, pathsOf } from "./codeden-command";
 import { binName, DISCARD, unwrap } from "./command-words";
 import { copyWrites } from "./copies";
+import { redefinesFolderCommands } from "./current-folder";
 import { classifyDelete, listedPaths } from "./deletes";
 import { downloadWrites } from "./downloads";
 import { dumpsEnvironment } from "./env-dumps";
@@ -70,7 +71,11 @@ export function classifyCommand(command: string, given: RiskContext): RiskAssess
   const ctx = {
     ...given,
     cdPath: given.cdPath || /\bCDPATH\b/.test(command),
-    gitEnv: given.gitEnv || /\bGIT_(?:DIR|WORK_TREE)\b/.test(command),
+    gitEnv:
+      given.gitEnv ||
+      /\bGIT_(?:DIR|WORK_TREE)\b|\bPATH\b/.test(command) ||
+      /\benv:path\b|SetEnvironmentVariable/i.test(command),
+    redefines: given.redefines || redefinesFolderCommands(command),
   };
   // Every part is weighed, and the most severe verdict returned (#627): a risk Full allows (a
   // downloaded script, a force push) must not hide a later write outside the worktree.
