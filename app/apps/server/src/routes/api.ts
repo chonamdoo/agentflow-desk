@@ -60,6 +60,7 @@ import { channelGatewayRoutes, webhookIngressRoutes } from "./channels";
 import { executionRoutes } from "./execution";
 import { factoryRoutes, projectFactoryRoutes } from "./factory";
 import { githubRoutes, projectGithubRoutes, prRoutes, sessionGithubRoutes } from "./github";
+import { createHarnessProgressRoutes } from "./harness-progress";
 import { imageRoutes } from "./images";
 import { inboxRoutes } from "./inbox";
 import { authRoutes, type NetworkRouteContext, networkRoutes } from "./network";
@@ -404,11 +405,20 @@ export function createApi(ctx: ApiContext) {
         channelGatewayRoutes({
           pairingStore: channelPairingStore,
           gateway: ctx.channelGateway,
+          db: ctx.botDb,
           flags: s.flags,
           getProjectionDb,
           resolveProjectPath,
           af: afInvokeFn,
           deliverPairingCode: ctx.deliverChannelPairingCode,
+          log: ctx.log,
+        }),
+      )
+      .route(
+        "/",
+        createHarnessProgressRoutes({
+          getProjectionDb,
+          resolveActor: resolveBotRouteActor,
           log: ctx.log,
         }),
       )

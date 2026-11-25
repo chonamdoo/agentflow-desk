@@ -46,7 +46,9 @@ export function assertNoQaEvidenceSecrets(input: QaEvidenceSubmitRequest): void 
   const texts = collectStringsForSecretScan(input);
   for (const text of texts) {
     if (DEMO_PASSWORD_RE.test(text)) {
-      throw badRequest("Demo or reviewer account passwords must not be stored in Desk QA evidence");
+      throw badRequest(
+        "Demo or reviewer account passwords must not be stored in AgentFlow QA evidence",
+      );
     }
   }
   if (texts.length > 0) {

@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { afActionKey } from "@codeden/contracts";
 import { type Context, Hono } from "hono";
 import { z } from "zod";
@@ -49,6 +50,8 @@ export interface ChannelRoutesDeps {
   readonly pairingStore: ChannelPairingStore;
   readonly gateway?: ChannelGateway;
   readonly connectorRegistry?: MessengerConnectorRegistry;
+  readonly db?: DatabaseSync;
+  readonly ticketSigningKey?: Buffer | string;
   readonly flags: Readonly<AfdeskFlags>;
   readonly getProjectionDb: () => ProjectionDb | null | undefined;
   readonly resolveProjectPath: (projectId: string) => Promise<string | undefined>;
@@ -333,6 +336,8 @@ export function channelGatewayRoutes(deps: ChannelRoutesDeps) {
       pairingStore: deps.pairingStore,
       bridge,
       flags: deps.flags,
+      db: deps.db,
+      ticketSigningKey: deps.db ? (deps.ticketSigningKey ?? randomBytes(32)) : undefined,
     });
   const registry = deps.connectorRegistry ?? new MessengerConnectorRegistry();
   const deliverCode: PairingCodeDeliverySink =

@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { type AfdeskFlagOverrides, type AfdeskFlags, resolveAfdeskFlags } from "../afdesk-flags";
 import { assertNoPlaintextSecrets } from "../security/secret-ingress-guard";
 import {
@@ -70,6 +71,8 @@ export interface ChannelGatewayOptions {
   readonly expectedPort?: number;
   readonly allowedOrigins?: readonly string[];
   readonly requireHttpHeaders?: boolean;
+  readonly db?: DatabaseSync;
+  readonly ticketSigningKey?: Buffer | string;
   readonly now?: () => number;
 }
 
@@ -175,7 +178,13 @@ export class ChannelGateway {
       if (normalized) normalizedOrigins.add(normalized);
     }
     this.allowedOrigins = normalizedOrigins;
-    this.actionTickets = new ChannelActionTicketStore(this.now);
+    this.actionTickets = opts.db
+      ? new ChannelActionTicketStore({
+          now: this.now,
+          db: opts.db,
+          signingKey: opts.ticketSigningKey,
+        })
+      : new ChannelActionTicketStore(this.now);
   }
 
   desiredBindHost(): "127.0.0.1" | "0.0.0.0" {
