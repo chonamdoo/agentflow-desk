@@ -8,7 +8,7 @@ import {
   GitBranch,
   MessageSquarePlus,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
@@ -30,7 +30,6 @@ import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { useProjectStatus } from "@/lib/orchestration";
 import { useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
-import { cn } from "@/lib/utils";
 import { PageHeader } from "./page-header";
 
 export type ProjectTab = "overview" | "github" | "settings";
@@ -125,17 +124,19 @@ export function ProjectPage({
             )}
             <AutonomyModeButton project={project} />
             {kit && (
-              <span className="flex items-center gap-1.5 ml-2 border-l border-border/40 pl-2">
+              <span className="ml-2 flex items-center gap-1.5 border-l border-[var(--line)] pl-2">
                 <span
                   data-testid="af-kit-version"
-                  className="font-mono text-2xs text-muted-foreground"
+                  className="chip t-3xs py-0.5 font-mono text-[var(--fg3)]"
                 >
                   {kit.version === null ? "엔진 없음" : `kit v${kit.version}`}
                 </span>
                 {kit.differs_from_machine && (
                   <span
                     data-testid="af-kit-differs"
-                    className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_14%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--needs,var(--status-waiting))]"
+                    data-tone=""
+                    style={{ "--tone": "var(--needs)" } as CSSProperties}
+                    className="chip t-3xs py-0.5 font-medium"
                   >
                     업데이트 필요
                   </span>
@@ -161,7 +162,7 @@ export function ProjectPage({
             </Button>
             <Button
               size="sm"
-              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
               asChild
             >
               <Link to="/projects/$projectId/new" params={{ projectId }}>
@@ -171,34 +172,33 @@ export function ProjectPage({
           </>
         }
       />
-      <div
-        className="flex h-10 shrink-0 items-end gap-5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/50 px-6"
-        role="tablist"
-      >
-        {(["overview", "github", "settings"] as const).map((t) => (
-          <button
-            key={t}
-            type="button"
-            role="tab"
-            aria-selected={tab === t}
-            onClick={() => go(t === "overview" ? {} : { tab: t })}
-            className={cn(
-              "-mb-px border-b-2 border-transparent pb-2 text-[13px] font-medium text-[var(--fg3,var(--muted-foreground))] transition-colors hover:text-[var(--fg,var(--foreground))]",
-              tab === t &&
-                "border-[var(--ember,var(--primary))] text-[var(--fg,var(--foreground))]",
-            )}
-          >
-            {TAB_LABELS[t]}
-          </button>
-        ))}
+      <div className="flex shrink-0 items-center border-b border-[var(--line)] bg-[var(--s1)]/60 px-6 py-2">
+        <div className="seg" role="tablist" aria-label="Project sections">
+          {(["overview", "github", "settings"] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="tab"
+              aria-selected={tab === t}
+              className={
+                tab === t
+                  ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+                  : undefined
+              }
+              onClick={() => go(t === "overview" ? {} : { tab: t })}
+            >
+              {TAB_LABELS[t]}
+            </button>
+          ))}
+        </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-        <div className="mx-auto w-full max-w-6xl space-y-8 px-6 py-6">
+        <div className="mx-auto w-full max-w-[1120px] space-y-8 px-6 py-6">
           <AfHoldBanner projectId={effectiveAfProjId} />
           {tab === "github" ? (
             <ProjectGithub project={project} />
           ) : tab === "settings" ? (
-            <div className="max-w-3xl">
+            <div className="max-w-3xl space-y-6">
               <ProjectSettings project={project} />
               <ProjectExecution project={project} />
             </div>
@@ -222,28 +222,24 @@ export function ProjectPage({
               {factory && <FactoryPanel project={project} />}
               <ProjectSpendCard projectId={projectId} />
               <section ref={sessionsRef} className="scroll-mt-6" aria-label="Sessions">
-                <div className="mb-2 flex items-center gap-3">
+                <div className="mb-3 flex flex-wrap items-center gap-3">
                   <SectionLabel>Sessions</SectionLabel>
-                  <div
-                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))] p-[3px]"
-                    role="tablist"
-                    aria-label="Show"
-                  >
+                  <div className="seg" role="tablist" aria-label="Show">
                     {(["active", "archived"] as const).map((view) => (
                       <button
                         key={view}
                         type="button"
                         role="tab"
                         aria-selected={sessionView === view}
+                        className={
+                          sessionView === view
+                            ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+                            : undefined
+                        }
                         onClick={() => {
                           const { archived: _archived, ...rest } = tabSearch;
                           go(view === "archived" ? { ...rest, archived: true } : rest);
                         }}
-                        className={cn(
-                          "rounded-full px-2.5 py-0.5 text-2xs font-medium text-[var(--fg3,var(--muted-foreground))] transition-all hover:text-[var(--fg,var(--foreground))]",
-                          sessionView === view &&
-                            "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]",
-                        )}
                       >
                         {view === "active" ? "Active" : "Archived"} · {counts[view]}
                       </button>
@@ -256,7 +252,7 @@ export function ProjectPage({
                   <SessionsList sessions={active} />
                 ) : (
                   <div
-                    className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-6 text-center text-xs text-[var(--fg3,var(--muted-foreground))]"
+                    className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
                     data-testid="sessions-empty"
                   >
                     <p>
@@ -265,7 +261,7 @@ export function ProjectPage({
                     </p>
                     <Button
                       size="sm"
-                      className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+                      className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
                       asChild
                     >
                       <Link to="/projects/$projectId/new" params={{ projectId }}>
@@ -281,7 +277,7 @@ export function ProjectPage({
                   <Link
                     to="/projects/$projectId/automations"
                     params={{ projectId }}
-                    className="ml-auto text-2xs text-muted-foreground hover:text-foreground"
+                    className="ml-auto text-2xs text-[var(--ember)] hover:underline"
                   >
                     Manage, runs and templates →
                   </Link>

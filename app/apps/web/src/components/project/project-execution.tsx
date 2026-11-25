@@ -69,7 +69,7 @@ export function ProjectExecution({ project }: { project: Project }) {
           ]}
         />
         {blocked && (
-          <p className="text-2xs text-muted-foreground" data-testid="docker-unavailable">
+          <p className="text-2xs text-[var(--refusal)]" data-testid="docker-unavailable">
             {reason}
           </p>
         )}

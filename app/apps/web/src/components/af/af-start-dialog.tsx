@@ -1,5 +1,5 @@
 import type { AfCard, AfPresetSummary } from "@codeden/contracts";
-import { ShieldAlert } from "lucide-react";
+import { AlertTriangle, FolderGit2, ShieldAlert, ShieldBan } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,8 @@ export function AfStartDialog({
   projectId,
   card: startTargetCard,
   presets = [],
+  activeCards = [],
+  refusalMessage = null,
   busy,
   bestEffortNotice = false,
   onOpenChange,
@@ -27,6 +29,8 @@ export function AfStartDialog({
   projectId: string;
   card: AfCard | null;
   presets?: AfPresetSummary[];
+  activeCards?: AfCard[];
+  refusalMessage?: string | null;
   busy: boolean;
   bestEffortNotice?: boolean;
   onOpenChange: (open: boolean) => void;
@@ -43,6 +47,13 @@ export function AfStartDialog({
     return "claude";
   })();
   const [startProvider, setStartProvider] = useState<string>(initialProvider);
+  const normalizedTitle = startTitle.trim().toLowerCase();
+  const duplicateCard = activeCards.find(
+    (item) =>
+      (startTargetCard && item.key === startTargetCard.key) ||
+      (normalizedTitle.length > 0 && (item.title ?? "").trim().toLowerCase() === normalizedTitle),
+  );
+  const workKeyLabel = startTargetCard?.origin ?? startTargetCard?.key ?? "신규 작업 키 자동 생성";
 
   const onStartSubmit = async () => {
     if (!startTitle.trim()) {
@@ -74,24 +85,69 @@ export function AfStartDialog({
 
   return (
     <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent data-testid="af-start-dialog">
+      <DialogContent
+        data-testid="af-start-dialog"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[520px]"
+      >
         <DialogHeader>
-          <DialogTitle>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</DialogTitle>
-          <DialogDescription>실행할 작업 내용과 모델 제공자를 지정하세요.</DialogDescription>
+          <DialogTitle className="flex items-center gap-2">
+            {startTargetCard && (
+              <span className="chip t-3xs py-0.5 font-mono">{startTargetCard.key}</span>
+            )}
+            <span>{startTargetCard ? "작업 시작" : "새 AgentFlow 작업 시작"}</span>
+          </DialogTitle>
+          <DialogDescription className="text-[var(--fg3)]">
+            실행 위치·모델·권한을 확인한 뒤 시작합니다. 보내는 순간 값이 고정됩니다.
+          </DialogDescription>
         </DialogHeader>
+        {duplicateCard && (
+          <div
+            role="status"
+            data-testid="af-start-duplicate-notice"
+            className="flex items-start gap-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_42%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3 py-2.5 text-xs text-[var(--fg2)]"
+          >
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" />
+            <div>
+              <p className="font-medium text-[var(--fg)]">같은 작업이 이미 진행 중입니다</p>
+              <p className="mt-0.5 font-mono text-3xs text-[var(--fg3)]">
+                {duplicateCard.title || duplicateCard.key} · {duplicateCard.card_state}
+              </p>
+            </div>
+          </div>
+        )}
+        {refusalMessage && (
+          <div
+            role="alert"
+            data-testid="af-start-refusal-notice"
+            className="flex items-start gap-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--refusal)_38%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_12%,var(--s1))] px-3 py-2.5 text-xs text-[var(--refusal)]"
+          >
+            <ShieldBan className="mt-0.5 size-4 shrink-0" />
+            <span>{refusalMessage}</span>
+          </div>
+        )}
         {bestEffortNotice && (
           <div
             role="alert"
             data-testid="af-start-best-effort-notice"
-            className="flex items-start gap-2 rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
+            className="flex items-start gap-2 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-3 py-2 text-xs text-[var(--needs)]"
           >
             <ShieldAlert className="mt-0.5 size-4 shrink-0" />
             <span>{BEST_EFFORT_NOTICE}</span>
           </div>
         )}
-        <div className="space-y-3 py-2 text-sm">
+        <dl className="kv rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)] px-3.5 py-2.5">
+          <dt>작업 키</dt>
+          <dd className="text-[var(--fg)]">{workKeyLabel}</dd>
+          <dt>실행 위치</dt>
+          <dd className="inline-flex items-center gap-1.5 text-[var(--fg2)]">
+            <FolderGit2 className="size-3.5 text-[var(--fg4)]" />새 워크트리
+          </dd>
+          <dt>권한</dt>
+          <dd className="text-[var(--fg2)]">프로젝트 기본값 · 게이트 검증 적용</dd>
+        </dl>
+        <div className="space-y-3 py-1 text-sm">
           <div className="space-y-1">
-            <label htmlFor="af-task-title" className="text-xs font-medium text-foreground">
+            <label htmlFor="af-task-title" className="text-xs font-medium text-[var(--fg2)]">
               작업 제목
             </label>
             <Input
@@ -103,7 +159,7 @@ export function AfStartDialog({
             />
           </div>
           <div className="space-y-1">
-            <label htmlFor="af-task-desc" className="text-xs font-medium text-foreground">
+            <label htmlFor="af-task-desc" className="text-xs font-medium text-[var(--fg2)]">
               작업 내용 (Task)
             </label>
             <Input
@@ -115,7 +171,7 @@ export function AfStartDialog({
             />
           </div>
           <div className="space-y-1">
-            <label htmlFor="af-task-provider" className="text-xs font-medium text-foreground">
+            <label htmlFor="af-task-provider" className="text-xs font-medium text-[var(--fg2)]">
               모델 제공자 / 프리셋
             </label>
             <select
@@ -123,7 +179,7 @@ export function AfStartDialog({
               data-testid="af-task-provider-select"
               value={startProvider}
               onChange={(e) => setStartProvider(e.target.value)}
-              className="w-full rounded-lg border border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--background))] px-3 py-1.5 text-xs text-[var(--fg,var(--foreground))] outline-none focus:border-[var(--ring)]"
+              className="in w-full px-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-[var(--ring)]"
             >
               <option value="claude">Claude</option>
               <option value="codex">Codex</option>
@@ -147,7 +203,7 @@ export function AfStartDialog({
           </Button>
           <Button
             data-testid="af-start-dialog-submit"
-            className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+            className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
             onClick={onStartSubmit}
             disabled={busy}
           >

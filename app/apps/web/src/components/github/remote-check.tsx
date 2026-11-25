@@ -87,10 +87,10 @@ export function RemoteWarningBanner({ project }: { project: Project }) {
   return (
     <div
       role="alert"
-      className="flex items-start gap-3 rounded-xl border border-status-waiting/30 bg-status-waiting/10 px-4 py-3"
+      className="flex items-start gap-3 rounded-[var(--r-lg)] border border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] px-4 py-3 shadow-[var(--lift-1)]"
       data-testid="remote-warning"
     >
-      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-status-waiting" />
+      <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--needs)]" />
       <div className="min-w-0 flex-1 space-y-1">
         <p className="text-[13px] font-medium">The GitHub remote is missing</p>
         <p className="text-xs leading-relaxed text-muted-foreground">

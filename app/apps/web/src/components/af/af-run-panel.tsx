@@ -23,19 +23,14 @@ export function AfRunPanel({
   const hasDiagnostics = Boolean(attempt || lock || run.scope?.grade || run.scope?.containment);
 
   return (
-    <div
-      data-testid="af-run-panel"
-      className="rounded-xl border border-[color-mix(in_oklch,var(--fg,var(--foreground))_18%,transparent)] bg-[var(--s2,var(--card))] p-4 space-y-4 shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
-    >
-      <div className="flex items-center justify-between border-b border-[var(--line,var(--border))] pb-3">
+    <div data-testid="af-run-panel" className="authority space-y-4 p-4">
+      <div className="flex items-center justify-between border-b border-[var(--line)] pb-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 text-3xs font-semibold uppercase tracking-[0.07em] text-[var(--fg4,var(--muted-foreground))]">
-            <ShieldCheck className="size-3.5 text-[var(--fg3,var(--muted-foreground))]" />
+          <span className="ah mb-0">
+            <ShieldCheck className="size-3.5 text-[var(--fg3)]" />
             권위 실행 사실
           </span>
-          <span className="font-mono text-sm font-semibold text-[var(--fg,var(--foreground))]">
-            Run {run.run}
-          </span>
+          <span className="font-mono text-sm font-semibold text-[var(--fg)]">Run {run.run}</span>
           <span
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-2xs font-medium uppercase tracking-[0.02em]",
@@ -46,9 +41,7 @@ export function AfRunPanel({
             {run.card_state}
           </span>
           {run.desired && (
-            <span className="inline-flex items-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s1,var(--secondary))] px-2 py-0.5 font-mono text-3xs font-medium text-[var(--fg2,var(--secondary-foreground))]">
-              desired: {run.desired}
-            </span>
+            <span className="chip t-3xs py-0.5 font-mono">desired: {run.desired}</span>
           )}
         </div>
         <Button size="icon" variant="ghost" className="size-7" onClick={onClose}>
@@ -56,15 +49,13 @@ export function AfRunPanel({
         </Button>
       </div>
 
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg border border-[var(--line,var(--border))] bg-[var(--s1,var(--background))]/70 px-3.5 py-2.5 text-xs">
-        <dt className="text-[var(--fg4,var(--muted-foreground))]">워크트리 경로</dt>
-        <dd className="truncate font-mono text-[var(--fg,var(--foreground))]">
-          {run.worktree || "없음"}
-        </dd>
+      <dl className="kv rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)]/80 px-3.5 py-2.5">
+        <dt>워크트리 경로</dt>
+        <dd className="text-[var(--fg)]">{run.worktree || "없음"}</dd>
         {waiting && waiting.kind !== "none" && (
           <>
-            <dt className="text-[var(--fg4,var(--muted-foreground))]">대기 사유</dt>
-            <dd className="font-mono font-medium text-[var(--needs,var(--status-waiting))]">
+            <dt>대기 사유</dt>
+            <dd className="font-medium text-[var(--needs)]">
               {waiting.kind}
               {waiting.retries ? ` (재시도: ${waiting.retries})` : ""}
             </dd>
@@ -72,8 +63,8 @@ export function AfRunPanel({
         )}
         {run.scope?.grade && (
           <>
-            <dt className="text-[var(--fg4,var(--muted-foreground))]">scope.grade</dt>
-            <dd className="font-mono text-[var(--fg,var(--foreground))]">{run.scope.grade}</dd>
+            <dt>scope.grade</dt>
+            <dd className="text-[var(--fg)]">{run.scope.grade}</dd>
           </>
         )}
       </dl>
@@ -81,22 +72,20 @@ export function AfRunPanel({
       {hasCleanup && cleanup && (
         <div
           data-testid="af-run-cleanup"
-          className="rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_32%,transparent)] bg-[var(--sunk,var(--muted))]/70 p-3 space-y-2 text-xs"
+          className="space-y-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_32%,transparent)] bg-[var(--sunk)]/80 p-3 text-xs"
         >
           <div className="flex items-center justify-between">
-            <span className="font-medium text-[var(--fg,var(--foreground))]">
-              정리(Cleanup) 상태
-            </span>
-            <span className="font-mono text-3xs text-[var(--needs,var(--status-waiting))]">
+            <span className="font-medium text-[var(--fg)]">정리(Cleanup) 상태</span>
+            <span className="font-mono text-3xs text-[var(--needs)]">
               cleanup.pending: {cleanup.pending?.length ?? 0}
             </span>
           </div>
           {cleanup.pending && cleanup.pending.length > 0 && (
             <div className="space-y-1">
-              <div className="text-[var(--fg3,var(--muted-foreground))]">
+              <div className="text-[var(--fg3)]">
                 대기 중인 정리 작업: {cleanup.pending.length}건
               </div>
-              <ul className="list-disc list-inside space-y-0.5 text-2xs font-mono text-[var(--fg2,var(--muted-foreground))]">
+              <ul className="list-inside list-disc space-y-0.5 font-mono text-2xs text-[var(--fg2)]">
                 {cleanup.pending
                   .map((p, i) => {
                     const text =
@@ -112,11 +101,11 @@ export function AfRunPanel({
             </div>
           )}
           {cleanup.recovery && cleanup.recovery.length > 0 ? (
-            <div className="font-mono text-2xs text-[var(--fg3,var(--muted-foreground))]">
+            <div className="font-mono text-2xs text-[var(--fg3)]">
               복구 단계: {cleanup.recovery.join(", ")}
             </div>
           ) : (
-            <div className="text-2xs text-[var(--fg4,var(--muted-foreground))]">
+            <div className="text-2xs text-[var(--fg4)]">
               복구 단계: 비어 있습니다. 범위 밖에서 다음 조작이 일어날 때 정리됩니다.
             </div>
           )}
@@ -126,24 +115,24 @@ export function AfRunPanel({
       {hasDiagnostics && (
         <details
           open
-          className="rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/50 px-3.5 py-2.5 text-xs"
+          className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--sunk)]/60 px-3.5 py-2.5 text-xs"
         >
-          <summary className="cursor-pointer select-none text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]">
+          <summary className="cursor-pointer select-none text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4)] hover:text-[var(--fg)]">
             자세히 — 진단용
           </summary>
-          <dl className="mt-2.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 font-mono text-2xs">
+          <dl className="kv mt-2.5">
             {attempt && (
               <>
-                <dt className="text-[var(--fg4,var(--muted-foreground))]">시도(Attempt)</dt>
-                <dd className="text-[var(--fg2,var(--foreground))]">
+                <dt>시도(Attempt)</dt>
+                <dd className="text-[var(--fg2)]">
                   {attempt.task} (#{attempt.n})
                 </dd>
               </>
             )}
             {lock && (
               <>
-                <dt className="text-[var(--fg4,var(--muted-foreground))]">잠금(Lock)</dt>
-                <dd className="text-[var(--fg2,var(--foreground))]">
+                <dt>잠금(Lock)</dt>
+                <dd className="text-[var(--fg2)]">
                   {lock.held ? "점유 중" : "해제됨"} {lock.pid ? `(PID: ${lock.pid})` : ""}{" "}
                   {lock.verb ? `[${lock.verb}]` : ""}
                 </dd>
@@ -151,8 +140,8 @@ export function AfRunPanel({
             )}
             {run.scope?.containment && (
               <>
-                <dt className="text-[var(--fg4,var(--muted-foreground))]">containment</dt>
-                <dd className="text-[var(--fg2,var(--foreground))]">{run.scope.containment}</dd>
+                <dt>containment</dt>
+                <dd className="text-[var(--fg2)]">{run.scope.containment}</dd>
               </>
             )}
           </dl>

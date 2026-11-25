@@ -1,10 +1,19 @@
 import type { ScheduledRun, WorkSummary } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Bot, CalendarClock, SkipForward, User, Workflow } from "lucide-react";
+import {
+  AlertCircle,
+  Bot,
+  CalendarClock,
+  Layers,
+  LoaderCircle,
+  SkipForward,
+  User,
+  Workflow,
+} from "lucide-react";
+import type { CSSProperties } from "react";
 import { toast } from "sonner";
 import { SectionLabel } from "@/components/common/bits";
-import { StatusDot } from "@/components/common/status-dot";
 import { useClient } from "@/lib/api";
 import { automationKeys, useUpcomingRuns } from "@/lib/automations";
 import { formatAt } from "@/lib/cron";
@@ -19,7 +28,6 @@ const starterLabel = {
   automation: "automation",
 };
 
-/** Body text while the work has not reported progress yet. */
 function idleText(status: string): string {
   if (status === "queued") return "Queued behind running work";
   if (status === "waiting") return "Waiting for your answer in the inbox";
@@ -31,31 +39,48 @@ function NowCard({ work, title }: { work: WorkSummary; title?: string | null }) 
   const Icon = starterIcon[work.startedBy.kind];
   const waiting = work.status === "waiting";
   const queued = work.status === "queued";
+  const tone = waiting ? "var(--needs)" : queued ? "var(--idle)" : "var(--running)";
+  const badgeLabel = waiting ? "Waiting on you" : queued ? "Queued" : "Working";
+  const StateGlyph = waiting ? AlertCircle : queued ? Layers : LoaderCircle;
   const body = (
     <>
-      <div className="flex items-center gap-2">
-        <StatusDot tone={waiting ? "waiting" : queued ? "idle" : "running"} />
-        <span className="truncate text-[13px] font-medium">{title ?? work.purpose}</span>
-      </div>
-      <p className="line-clamp-2 min-h-8 text-2xs leading-4 text-muted-foreground">
-        {work.progress?.text ?? idleText(work.status)}
-      </p>
-      <div className="flex items-center gap-1.5 text-3xs text-muted-foreground/80">
-        <Icon className="size-3" aria-label={`Started by ${starterLabel[work.startedBy.kind]}`} />
-        <code className="truncate font-mono" title="Work key">
-          {work.workKey}
-        </code>
+      <div className="flex items-center gap-2.5">
+        <span className="badge" style={{ "--tone": tone } as CSSProperties}>
+          <StateGlyph
+            className={cn("size-3 shrink-0", !waiting && !queued && "motion-safe:animate-spin")}
+          />
+          <span>{badgeLabel}</span>
+        </span>
+        <span className="min-w-0 flex-1 truncate t-ui text-[var(--fg)]">
+          {title ?? work.purpose}
+        </span>
         <span
-          className={cn("ml-auto shrink-0", waiting && "font-medium text-status-waiting")}
+          className={cn(
+            "shrink-0 font-mono text-3xs tabular-nums",
+            waiting ? "font-semibold text-[var(--needs)]" : "text-[var(--fg4)]",
+          )}
           title={`Started ${new Date(work.startedAt).toLocaleString()}`}
         >
-          {waiting ? "Waiting on you" : queued ? "Queued" : ageShort(work.startedAt)}
+          {waiting ? "Waiting" : queued ? "Queued" : ageShort(work.startedAt)}
         </span>
+      </div>
+      <p className="mt-1.5 line-clamp-2 text-2xs leading-relaxed text-[var(--fg3)]">
+        {work.progress?.text ?? idleText(work.status)}
+      </p>
+      <div className="mt-1.5 flex items-center gap-2 text-3xs text-[var(--fg4)]">
+        <span className="inline-flex items-center gap-1">
+          <Icon className="size-3" aria-label={`Started by ${starterLabel[work.startedBy.kind]}`} />
+          <span>Started by {starterLabel[work.startedBy.kind]}</span>
+        </span>
+        <span aria-hidden="true">·</span>
+        <code className="truncate font-mono text-[var(--fg4)]" title="Work key">
+          {work.workKey}
+        </code>
       </div>
     </>
   );
   const cls =
-    "group flex w-64 shrink-0 flex-col gap-1.5 rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))] transition-all hover:border-[var(--line-2,var(--border))] hover:bg-[var(--s2,var(--card))] hover:shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]";
+    "block w-full px-4 py-3.5 text-left transition-colors [box-shadow:inset_0_-1px_0_var(--line)] last:[box-shadow:none] hover:bg-[var(--s2)]/70";
   if (!work.sessionId)
     return (
       <div className={cls} data-testid="now-card">
@@ -87,38 +112,48 @@ function NextRow({ run }: { run: ScheduledRun }) {
   });
   return (
     <div
-      className={cn(
-        "group flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px]",
-        run.skipped && "opacity-60",
-      )}
+      className={cn("lrow py-2.5 text-[13px]", run.skipped && "opacity-65")}
       data-testid="next-run"
       data-skipped={run.skipped || undefined}
       title={`${run.workKey} · ${formatAt(run.at)}`}
     >
-      <CalendarClock className="size-3.5 shrink-0 text-muted-foreground" />
-      {run.projectId ? (
-        <Link
-          to="/projects/$projectId/automations/$automationId"
-          params={{ projectId: run.projectId, automationId: run.automationId }}
-          className={cn("truncate hover:underline", run.skipped && "line-through")}
-        >
-          {run.name}
-        </Link>
-      ) : (
-        <span className={cn("truncate", run.skipped && "line-through")}>{run.name}</span>
-      )}
-      <span className="ml-auto shrink-0 text-2xs text-muted-foreground tabular-nums">
-        {until(run.at)}
-      </span>
+      <CalendarClock className="g size-4 shrink-0 text-[var(--fg4)]" />
+      <div className="min-w-0">
+        {run.projectId ? (
+          <Link
+            to="/projects/$projectId/automations/$automationId"
+            params={{ projectId: run.projectId, automationId: run.automationId }}
+            className={cn(
+              "block truncate font-medium text-[var(--fg2)] hover:text-[var(--fg)] hover:underline",
+              run.skipped && "line-through",
+            )}
+          >
+            {run.name}
+          </Link>
+        ) : (
+          <span className={cn("block truncate text-[var(--fg2)]", run.skipped && "line-through")}>
+            {run.name}
+          </span>
+        )}
+        <span className="block font-mono text-3xs text-[var(--fg4)] tabular-nums">
+          {until(run.at)}
+        </span>
+      </div>
       {run.skipped ? (
-        <span className="shrink-0 px-1.5 text-3xs text-status-waiting">Skipped</span>
+        <span
+          className="chip t-3xs py-0.5"
+          data-tone=""
+          style={{ "--tone": "var(--refusal)" } as CSSProperties}
+        >
+          Skipped
+        </span>
       ) : (
         <button
           type="button"
           onClick={() => skip.mutate()}
           disabled={skip.isPending || !run.projectId}
           aria-label={`Skip the next ${run.name} run`}
-          className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-3xs text-muted-foreground hover:bg-accent hover:text-foreground pointer-coarse:min-h-10 pointer-coarse:px-2.5"
+          className="btn sm pointer-coarse:min-h-10"
         >
           <SkipForward className="size-3" /> Skip
         </button>
@@ -127,17 +162,13 @@ function NextRow({ run }: { run: ScheduledRun }) {
   );
 }
 
-/** Upcoming scheduled runs of a project, live from the scheduler, with skip-next inline. */
 export function NextRuns({ projectId, limit = 6 }: { projectId: string; limit?: number }) {
   const { data, isLoading } = useUpcomingRuns(projectId);
   const runs = data ?? [];
   return (
-    <div
-      className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
-      data-testid="next-runs"
-    >
+    <div className="lst" data-testid="next-runs">
       {runs.length === 0 ? (
-        <p className="px-3 py-5 text-center text-xs text-muted-foreground">
+        <p className="px-4 py-5 text-center text-xs text-[var(--fg3)]">
           {isLoading
             ? "Loading the schedule…"
             : "No scheduled runs. Enabled scheduled automations show their next runs here."}
@@ -149,10 +180,6 @@ export function NextRuns({ projectId, limit = 6 }: { projectId: string; limit?: 
   );
 }
 
-/**
- * Now / Next (§8.4): running and queued work in the project (work key, purpose, progress, age)
- * and the upcoming scheduled runs.
- */
 export function NowNext({
   work,
   projectId,
@@ -160,33 +187,28 @@ export function NowNext({
 }: {
   work: WorkSummary[];
   projectId: string;
-  /** Session titles from the live snapshot, when known. */
   titleOf?: (sessionId: string | null) => string | null;
 }) {
   const running = work.filter((w) => w.status !== "queued").length;
+  const queued = work.length - running;
   return (
     <section
-      className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[minmax(0,1fr)_300px]"
+      className="grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]"
       data-testid="now-next"
     >
       <div className="min-w-0">
-        <SectionLabel className="mb-2 flex items-center gap-2">
-          Now{" "}
-          <span className="rounded-full bg-[color-mix(in_oklch,var(--running,var(--status-running))_15%,transparent)] px-1.5 text-[var(--running,var(--status-running))] tabular-nums">
-            {running}
+        <div className="mb-2.5 flex items-center gap-2">
+          <SectionLabel>Now</SectionLabel>
+          <span className="chip t-3xs py-0.5 font-mono tabular-nums">
+            {running} running{queued > 0 ? ` · ${queued} queued` : ""}
           </span>
-          {work.length > running && (
-            <span className="font-normal normal-case tracking-normal">
-              · {work.length - running} queued
-            </span>
-          )}
-        </SectionLabel>
+        </div>
         {work.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-6 text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
+          <div className="rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]">
             Nothing running right now.
           </div>
         ) : (
-          <div className="flex gap-2 overflow-x-auto pb-1 scroll-thin">
+          <div className="lst">
             {work.map((w) => (
               <NowCard key={w.id} work={w} title={titleOf?.(w.sessionId)} />
             ))}
@@ -194,7 +216,7 @@ export function NowNext({
         )}
       </div>
       <div>
-        <SectionLabel className="mb-2">Next</SectionLabel>
+        <SectionLabel className="mb-2.5">Next</SectionLabel>
         <NextRuns projectId={projectId} limit={5} />
       </div>
     </section>

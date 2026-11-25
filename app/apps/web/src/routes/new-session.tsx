@@ -69,14 +69,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
       <div className="flex min-h-0 flex-1 flex-col justify-end overflow-y-auto px-4 pb-6 sm:px-6">
-        <div className="mx-auto flex w-full max-w-2xl flex-col items-center py-8 text-center">
-          <div className="mb-4 flex size-12 items-center justify-center rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border)),var(--lift-1,0_1px_2px_oklch(0_0_0/22%))]">
+        <div className="mx-auto flex w-full max-w-[860px] flex-col items-center py-8 text-center">
+          <div className="card mb-4 flex size-12 items-center justify-center text-[var(--fg3)]">
             <MessageSquareDashed className="size-5" />
           </div>
-          <h2 className="text-[27px] leading-[34px] font-bold tracking-[-0.024em] text-foreground">
-            New session
-          </h2>
-          <p className="mt-2.5 max-w-md text-[14px] leading-[22px] text-muted-foreground">
+          <h2 className="t-display text-[var(--fg)]">New session</h2>
+          <p className="t-body ink2 mt-2.5 max-w-[52ch]">
             {resolved.workspace === "repo_root"
               ? "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree."
               : "Describe the task. The agent works in its own worktree and branch."}{" "}
@@ -84,44 +82,53 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           </p>
           <div
             data-testid="new-session-preflight"
-            className="mt-5 flex flex-wrap items-center justify-center gap-1.5"
+            className="mt-5 flex flex-wrap items-center justify-center gap-2"
           >
-            <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+            <span className="chip t-3xs font-mono" data-preflight="location">
               {resolved.workspace === "repo_root" ? "Project folder" : "New worktree"}
             </span>
-            {resolved.provider && (
-              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
-                {resolved.model ?? resolved.provider.displayName}
-                {resolved.effort ? ` · ${resolved.effort}` : ""}
-              </span>
-            )}
-            <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-muted-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]">
+            <span className="chip t-3xs font-mono" data-preflight="model">
+              {resolved.provider
+                ? `${resolved.model ?? resolved.provider.displayName}${resolved.effort ? ` · ${resolved.effort}` : ""}`
+                : "No provider"}
+            </span>
+            <span className="chip t-3xs font-mono" data-preflight="permission">
               {resolved.autonomy}
             </span>
-            {resolved.planMode && (
-              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))]">
-                Plan first
-              </span>
-            )}
-            {resolved.untilChecksPass && (
-              <span className="rounded-full bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 font-mono text-3xs text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border))]">
-                Checks ×{resolved.checkRounds}
-              </span>
-            )}
+            <span
+              className={
+                resolved.planMode
+                  ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+                  : "chip t-3xs font-mono text-[var(--fg3)]"
+              }
+              data-preflight="plan"
+              data-active={resolved.planMode || undefined}
+            >
+              {resolved.planMode ? "Plan first" : "Plan: off"}
+            </span>
+            <span
+              className={
+                resolved.untilChecksPass
+                  ? "chip t-3xs font-mono text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+                  : "chip t-3xs font-mono text-[var(--fg3)]"
+              }
+              data-preflight="checks"
+              data-active={resolved.untilChecksPass || undefined}
+            >
+              {resolved.untilChecksPass ? `Checks ×${resolved.checkRounds}` : "Checks: off"}
+            </span>
           </div>
         </div>
       </div>
       {start.conflict && (
-        <div className="mx-auto w-full max-w-[46rem] px-3 pb-2 sm:px-6">
-          <div className="rounded-[var(--r-xl,16px)] shadow-[0_0_0_1px_color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]">
-            <ConflictCard
-              conflict={start.conflict}
-              decideWith={start.decide}
-              onResolved={start.onConflictResolved}
-              startBlocked={start.startBlocked}
-              replace
-            />
-          </div>
+        <div className="mx-auto w-full max-w-[860px] px-3 pb-3 sm:px-6">
+          <ConflictCard
+            conflict={start.conflict}
+            decideWith={start.decide}
+            onResolved={start.onConflictResolved}
+            startBlocked={start.startBlocked}
+            replace
+          />
         </div>
       )}
       <Composer

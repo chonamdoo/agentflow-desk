@@ -6,8 +6,8 @@ import type {
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Clock, GitMerge, ListPlus, SkipForward, Swords, Zap } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, Clock, GitMerge, ListPlus, SkipForward, Zap } from "lucide-react";
+import { type CSSProperties, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { Button } from "@/components/ui/button";
@@ -96,60 +96,60 @@ export function ConflictCard({
 
   return (
     <div
-      className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
+      className="card p-4 [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_color-mix(in_oklch,var(--needs)_38%,transparent),var(--lift-1)]"
       data-testid="conflict-card"
     >
-      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
-        <Swords className="size-4 text-[var(--needs,var(--status-waiting))]" />
-        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
-          Already running
+      <div className="mb-3 flex flex-wrap items-center gap-2.5">
+        <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>Already running</span>
         </span>
-        <span className="text-3xs text-[var(--fg3,var(--muted-foreground))]">
-          {ago(conflict.createdAt)}
-        </span>
-        <code className="ml-auto rounded-md border border-[var(--line,var(--border))] bg-[var(--sunk,var(--background))]/70 px-1.5 py-px font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]">
-          {conflict.request.workKey}
-        </code>
+        <span className="t-3xs ink4">{ago(conflict.createdAt)}</span>
+        <code className="chip t-3xs ml-auto py-0.5 font-mono">{conflict.request.workKey}</code>
       </div>
-      <div className="space-y-3 px-3.5 py-3">
-        <p className="text-[13px]">
-          <span className="font-medium">{startedBy[conflict.request.startedBy.kind]}</span> asked to{" "}
-          <span className="font-medium">“{conflict.request.purpose}”</span>, but matching work is
-          already in progress:
+      <div className="space-y-3">
+        <p className="text-2xs leading-relaxed text-[var(--fg2)]">
+          <strong className="font-semibold text-[var(--fg)]">
+            {startedBy[conflict.request.startedBy.kind]}
+          </strong>{" "}
+          asked to{" "}
+          <strong className="font-semibold text-[var(--fg)]">“{conflict.request.purpose}”</strong>,
+          but matching work is already in progress:
         </p>
-        {conflict.existing.map((work) => (
-          <div
-            key={work.id}
-            className="flex items-start gap-2.5 rounded-lg border border-border bg-surface px-3 py-2"
-          >
-            <StatusDot tone={work.status === "running" ? "running" : "waiting"} className="mt-1" />
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium">{work.purpose}</div>
-              <div className="text-2xs text-muted-foreground">
-                {startedBy[work.startedBy.kind]} · {work.status} · {ago(work.startedAt)}
-                {work.progress && ` · ${work.progress.text}`}
+        <div className="lst">
+          {conflict.existing.map((work) => (
+            <div key={work.id} className="lrow py-2.5">
+              <span className="g flex items-center justify-center">
+                <StatusDot tone={work.status === "running" ? "running" : "waiting"} />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate t-ui text-[var(--fg)]">{work.purpose}</div>
+                <div className="mt-0.5 font-mono text-3xs text-[var(--fg4)]">
+                  {startedBy[work.startedBy.kind]} · {work.status} · {ago(work.startedAt)}
+                  {work.progress && ` · ${work.progress.text}`}
+                </div>
               </div>
+              {work.sessionId && (
+                <Link
+                  to="/sessions/$sessionId"
+                  params={{ sessionId: work.sessionId }}
+                  className="shrink-0 text-3xs font-medium text-[var(--ember)] hover:underline"
+                >
+                  Open
+                </Link>
+              )}
             </div>
-            {work.sessionId && (
-              <Link
-                to="/sessions/$sessionId"
-                params={{ sessionId: work.sessionId }}
-                className="shrink-0 text-2xs text-primary hover:underline"
-              >
-                Open
-              </Link>
-            )}
-          </div>
-        ))}
+          ))}
+        </div>
         {forcing ? (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               autoFocus
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               placeholder="Why start a duplicate? (recorded)"
               aria-label="Reason to start anyway"
-              className="h-8 text-[13px]"
+              className="h-8 min-w-[200px] flex-1 text-[13px]"
             />
             <Button
               size="sm"
@@ -164,49 +164,52 @@ export function ConflictCard({
             </Button>
           </div>
         ) : (
-          <div className="flex flex-wrap gap-1.5">
-            <Button
-              size="sm"
-              onClick={() => resolve.mutate({ resolution: "wait", behindId: existing?.id })}
-              disabled={blocked || resolve.isPending}
-            >
-              <Clock /> Wait
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={!existing?.sessionId || blocked || resolve.isPending}
-              onClick={() =>
-                existing?.sessionId &&
-                resolve.mutate({ resolution: "join", sessionId: existing.sessionId })
-              }
-            >
-              <GitMerge /> Join
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => resolve.mutate({ resolution: "skip" })}
-              disabled={resolve.isPending}
-            >
-              <SkipForward /> Skip
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-muted-foreground"
-              disabled={blocked}
-              onClick={() => setForcing(true)}
-            >
-              <Zap /> Force…
-            </Button>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                onClick={() => resolve.mutate({ resolution: "wait", behindId: existing?.id })}
+                disabled={blocked || resolve.isPending}
+              >
+                <Clock /> Wait
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!existing?.sessionId || blocked || resolve.isPending}
+                onClick={() =>
+                  existing?.sessionId &&
+                  resolve.mutate({ resolution: "join", sessionId: existing.sessionId })
+                }
+              >
+                <GitMerge /> Join
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => resolve.mutate({ resolution: "skip" })}
+                disabled={resolve.isPending}
+              >
+                <SkipForward /> Skip
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)]"
+                disabled={blocked}
+                onClick={() => setForcing(true)}
+              >
+                <Zap /> Force…
+              </Button>
+            </div>
             {startBlocked ? (
-              <span className="ml-auto self-center text-3xs text-chart-5">{startBlocked}</span>
+              <p className="text-3xs text-[var(--needs)]">{startBlocked}</p>
             ) : (
-              <span className="ml-auto flex items-center gap-1 self-center text-3xs text-muted-foreground/70">
-                <ListPlus className="size-3" /> Wait queues it to start when the current run
-                finishes
-              </span>
+              <p className="flex items-center gap-1.5 text-3xs text-[var(--fg4)]">
+                <ListPlus className="size-3 shrink-0" /> Wait queues it to start when the current
+                run finishes
+              </p>
             )}
           </div>
         )}

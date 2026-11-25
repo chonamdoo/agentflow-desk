@@ -73,6 +73,7 @@ function MergeButton({ pr }: { pr: GithubPrDetails }) {
   return (
     <Button
       size="sm"
+      className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
       onClick={() => merge.mutate()}
       disabled={blocked || merge.isPending}
       title={why}
