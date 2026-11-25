@@ -6,10 +6,12 @@ import type {
   PlaybookStatus,
   PlaybookStep,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInImmediateSavepoint } from "../watches/occurrence-outbox.js";
 
 export function ensurePlaybookSchema(db: DatabaseSync): void {
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, ["bot_playbooks"], (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS bot_playbooks (
       playbook_id TEXT PRIMARY KEY CHECK (length(trim(playbook_id)) > 0),
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
@@ -37,6 +39,7 @@ export function ensurePlaybookSchema(db: DatabaseSync): void {
       )
     );
   `);
+  });
 }
 
 interface RawPlaybookRow {

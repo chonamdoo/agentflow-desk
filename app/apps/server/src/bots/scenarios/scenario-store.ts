@@ -6,6 +6,7 @@ import {
   type ScenarioPackV1,
   ScenarioPackV1Schema,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { canonicalJson, runInP45SavepointTx, sha256Hex } from "./scenario-ports";
 
 export interface StoredScenarioPackRecord {
@@ -39,9 +40,12 @@ export interface StoredInstallIntentRecord {
   readonly updatedAt: number;
 }
 
+const P45_SCENARIO_TABLES = ["p45_scenario_packs", "p45_install_intents"] as const;
+
 export function ensureP45ScenarioSchema(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, P45_SCENARIO_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS p45_scenario_packs (
       pack_sha256 TEXT PRIMARY KEY CHECK (length(pack_sha256) = 64 AND pack_sha256 NOT GLOB '*[^0-9a-f]*'),
       pack_id TEXT NOT NULL CHECK (length(pack_id) BETWEEN 3 AND 48),
@@ -89,6 +93,7 @@ export function ensureP45ScenarioSchema(db: DatabaseSync): void {
       UNIQUE (owner_id, bundle_sha256, preview_sha256)
     );
   `);
+  });
 }
 
 interface RawPackRow {

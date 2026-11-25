@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 const INTERNAL_BOT_PREFIX = "/api/internal/bot/";
 const DEFAULT_CAP_TTL_MS = 60 * 60_000;
@@ -56,7 +57,10 @@ export class SqliteEstopStore implements PersistedEstopPort {
   private readonly now: () => number;
   private closed = false;
 
-  constructor(dbOrPath: DatabaseSync | string, opts: { now?: () => number } = {}) {
+  constructor(
+    dbOrPath: DatabaseSync | string,
+    opts: { now?: () => number; skipSchemaInit?: boolean } = {},
+  ) {
     if (typeof dbOrPath === "string") {
       this.db = new DatabaseSync(dbOrPath);
       this.ownsDb = true;
@@ -65,8 +69,15 @@ export class SqliteEstopStore implements PersistedEstopPort {
       this.ownsDb = false;
     }
     this.now = opts.now ?? Date.now;
-    this.db.exec(
-      "CREATE TABLE IF NOT EXISTS desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);",
+    bootstrapBotSchemaIfMissing(
+      this.db,
+      ["desk_flags"],
+      (database) => {
+        database.exec(
+          "CREATE TABLE IF NOT EXISTS desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0);",
+        );
+      },
+      { skipSchemaInit: opts.skipSchemaInit },
     );
   }
 

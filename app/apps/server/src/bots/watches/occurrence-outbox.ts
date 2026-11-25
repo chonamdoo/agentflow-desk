@@ -9,6 +9,7 @@ import {
   P45_WORKFLOW_LIMITS,
   type WatchCursorRecord,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInSavepointTx } from "../runtime/run-fsm";
 
 const P45_OCCURRENCE_NAMESPACE_BYTES = Buffer.from("a74f9c2e81b450d39e2a7c410b6d5e91", "hex");
@@ -48,8 +49,16 @@ export function computeDeterministicRunId(occurrenceId: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+const OCCURRENCE_OUTBOX_TABLES = [
+  "bot_occurrences",
+  "bot_watch_cursors",
+  "bot_outbox_deliveries",
+  "bot_occurrence_ticks",
+] as const;
+
 export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, OCCURRENCE_OUTBOX_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS bot_occurrences (
       occurrence_id TEXT PRIMARY KEY CHECK (length(occurrence_id) = 64 AND occurrence_id NOT GLOB '*[^0-9a-f]*'),
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
@@ -101,6 +110,7 @@ export function ensureOccurrenceOutboxSchema(db: DatabaseSync): void {
       at INTEGER NOT NULL CHECK (at >= 0)
     );
   `);
+  });
 }
 
 export interface WatchCursorUpdate {

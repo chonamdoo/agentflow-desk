@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInSavepointTx } from "../runtime/run-fsm";
 import type {
   InternalRoomState,
@@ -40,8 +41,21 @@ function runInSavepoint(db: DatabaseSync, fn: () => void): void {
   runInSavepointTx(db, fn);
 }
 
+const ROOM_SQLITE_TABLES = [
+  "p4_room_bots",
+  "p4_rooms",
+  "p4_room_members",
+  "p4_room_chains",
+  "p4_room_messages",
+  "p4_room_handoffs",
+  "p4_room_approvals",
+  "p4_room_owner_cards",
+  "p4_room_meta",
+] as const;
+
 export function ensureRoomSqliteSchema(db: DatabaseSync): void {
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, ROOM_SQLITE_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS p4_room_bots (
       bot_id TEXT PRIMARY KEY,
       slug TEXT NOT NULL,
@@ -155,6 +169,7 @@ export function ensureRoomSqliteSchema(db: DatabaseSync): void {
       value TEXT NOT NULL
     );
   `);
+  });
 }
 
 function serializeNumberMap(map: ReadonlyMap<string, number>): string {

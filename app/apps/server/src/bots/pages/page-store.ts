@@ -21,6 +21,7 @@ import {
   type PageVisibility,
   SafeEntityIdSchema,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import { runInSavepointTx } from "../runtime/run-fsm";
 import { authorizePageShare, type PageApprovalConsumePort } from "./page-approval-gate";
 import { compileSandboxedPage, verifyCompiledPageBundle } from "./sandboxed-page-compiler";
@@ -214,6 +215,7 @@ export type SharePageResult =
 
 export interface PageStoreOptions {
   ensureSchema?: boolean;
+  skipSchemaInit?: boolean;
 }
 
 export class PageStore {
@@ -223,9 +225,15 @@ export class PageStore {
   constructor(db: DatabaseSync, homeDir: string, options?: PageStoreOptions) {
     this.db = db;
     this.homeDir = resolve(homeDir);
-    if (options?.ensureSchema !== false) {
-      this.db.exec(BOT_PAGES_DDL);
-    }
+    const skip = options?.skipSchemaInit === true || options?.ensureSchema === false;
+    bootstrapBotSchemaIfMissing(
+      this.db,
+      ["bot_pages"],
+      (database) => {
+        database.exec(BOT_PAGES_DDL);
+      },
+      { skipSchemaInit: skip },
+    );
   }
 
   private resolveBundlePath(botId: string, pageId: string, version: number): string {

@@ -13,6 +13,7 @@ import {
   SafeAbsolutePathSchema,
   WorktreeSlugSchema,
 } from "@codeden/contracts/bots";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 
 export class WorktreeStoreError extends Error {
   readonly code:
@@ -175,10 +176,10 @@ export class WorktreeStore {
   private readonly clock: () => number;
   private savepointSeq = 0;
 
-  constructor(db: DatabaseSync, options: { clock?: () => number } = {}) {
+  constructor(db: DatabaseSync, options: { clock?: () => number; skipSchemaInit?: boolean } = {}) {
     this.db = db;
     this.clock = options.clock ?? (() => Date.now());
-    this.initSchema();
+    this.initSchema(options.skipSchemaInit === true);
   }
 
   private runInSavepoint<T>(fn: () => T): T {
@@ -212,80 +213,107 @@ export class WorktreeStore {
     }
   }
 
-  private initSchema(): void {
+  private initSchema(skipSchemaInit: boolean): void {
     this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS retired_worktree_slugs (
-        slug TEXT PRIMARY KEY,
-        canonical_path TEXT NOT NULL UNIQUE,
-        retired_reason TEXT NOT NULL,
-        retired_at INTEGER NOT NULL
+    bootstrapBotSchemaIfMissing(
+      this.db,
+      ["retired_worktree_slugs", "bot_worktrees", "bot_worktree_followups"],
+      (database) => {
+        database.exec(`
+          CREATE TABLE IF NOT EXISTS retired_worktree_slugs (
+            slug TEXT PRIMARY KEY,
+            canonical_path TEXT NOT NULL UNIQUE,
+            retired_reason TEXT NOT NULL,
+            retired_at INTEGER NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS bot_worktrees (
+            worktree_id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            repo_id TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            canonical_path TEXT NOT NULL UNIQUE,
+            mirror_repo_path TEXT NOT NULL,
+            commit_sha TEXT NOT NULL CHECK (length(commit_sha) = 40),
+            status TEXT NOT NULL CHECK (status IN ('PREPARING','ACTIVE','RELEASING','RELEASED','RESTORE_QUARANTINE','FAILED')),
+            lock_reason TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS bot_worktree_followups (
+            follow_up_id TEXT PRIMARY KEY,
+            worktree_id TEXT NOT NULL REFERENCES bot_worktrees(worktree_id) ON DELETE CASCADE,
+            bot_id TEXT NOT NULL,
+            repo_id TEXT NOT NULL,
+            raw_task TEXT NOT NULL CHECK (length(raw_task) >= 1),
+            raw_acceptance TEXT NOT NULL CHECK (length(raw_acceptance) >= 1),
+            brief_sha256 TEXT NOT NULL CHECK (length(brief_sha256) = 64),
+            taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
+            approval_id TEXT,
+            status TEXT NOT NULL CHECK (status IN ('queued','dispatching','dispatched','cancelled')),
+            delegated_request_id TEXT,
+            created_at INTEGER NOT NULL,
+            dispatched_at INTEGER,
+            UNIQUE(worktree_id, brief_sha256)
+          );
+        `);
+      },
+      { skipSchemaInit },
+    );
+    if (!skipSchemaInit) {
+      const triggerNames = [
+        "trg_retired_worktree_slugs_no_update",
+        "trg_retired_worktree_slugs_no_delete",
+        "trg_bot_worktrees_block_retired_insert",
+        "trg_bot_worktrees_block_retired_update",
+      ];
+      const existing = new Set(
+        (
+          this.db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?, ?)",
+            )
+            .all(...triggerNames) as Array<{ readonly name: string }>
+        ).map((r) => r.name),
       );
+      if (existing.size < triggerNames.length) {
+        this.db.exec(`
+          CREATE TRIGGER IF NOT EXISTS trg_retired_worktree_slugs_no_update
+          BEFORE UPDATE ON retired_worktree_slugs
+          BEGIN
+            SELECT RAISE(ABORT, 'E_RETIRED_TOMBSTONE_IMMUTABLE');
+          END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_retired_worktree_slugs_no_update
-      BEFORE UPDATE ON retired_worktree_slugs
-      BEGIN
-        SELECT RAISE(ABORT, 'E_RETIRED_TOMBSTONE_IMMUTABLE');
-      END;
+          CREATE TRIGGER IF NOT EXISTS trg_retired_worktree_slugs_no_delete
+          BEFORE DELETE ON retired_worktree_slugs
+          BEGIN
+            SELECT RAISE(ABORT, 'E_RETIRED_TOMBSTONE_IMMUTABLE');
+          END;
 
-      CREATE TRIGGER IF NOT EXISTS trg_retired_worktree_slugs_no_delete
-      BEFORE DELETE ON retired_worktree_slugs
-      BEGIN
-        SELECT RAISE(ABORT, 'E_RETIRED_TOMBSTONE_IMMUTABLE');
-      END;
+          CREATE TRIGGER IF NOT EXISTS trg_bot_worktrees_block_retired_insert
+          BEFORE INSERT ON bot_worktrees
+          WHEN EXISTS (
+            SELECT 1 FROM retired_worktree_slugs
+            WHERE slug = NEW.slug OR canonical_path = NEW.canonical_path
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'E_RETIRED_SLUG_OR_PATH_REUSE');
+          END;
 
-      CREATE TABLE IF NOT EXISTS bot_worktrees (
-        worktree_id TEXT PRIMARY KEY,
-        bot_id TEXT NOT NULL,
-        run_id TEXT NOT NULL,
-        repo_id TEXT NOT NULL,
-        slug TEXT NOT NULL UNIQUE,
-        canonical_path TEXT NOT NULL UNIQUE,
-        mirror_repo_path TEXT NOT NULL,
-        commit_sha TEXT NOT NULL CHECK (length(commit_sha) = 40),
-        status TEXT NOT NULL CHECK (status IN ('PREPARING','ACTIVE','RELEASING','RELEASED','RESTORE_QUARANTINE','FAILED')),
-        lock_reason TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TRIGGER IF NOT EXISTS trg_bot_worktrees_block_retired_insert
-      BEFORE INSERT ON bot_worktrees
-      WHEN EXISTS (
-        SELECT 1 FROM retired_worktree_slugs
-        WHERE slug = NEW.slug OR canonical_path = NEW.canonical_path
-      )
-      BEGIN
-        SELECT RAISE(ABORT, 'E_RETIRED_SLUG_OR_PATH_REUSE');
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS trg_bot_worktrees_block_retired_update
-      BEFORE UPDATE ON bot_worktrees
-      WHEN EXISTS (
-        SELECT 1 FROM retired_worktree_slugs
-        WHERE slug = NEW.slug OR canonical_path = NEW.canonical_path
-      )
-      BEGIN
-        SELECT RAISE(ABORT, 'E_RETIRED_SLUG_OR_PATH_REUSE');
-      END;
-
-      CREATE TABLE IF NOT EXISTS bot_worktree_followups (
-        follow_up_id TEXT PRIMARY KEY,
-        worktree_id TEXT NOT NULL REFERENCES bot_worktrees(worktree_id) ON DELETE CASCADE,
-        bot_id TEXT NOT NULL,
-        repo_id TEXT NOT NULL,
-        raw_task TEXT NOT NULL CHECK (length(raw_task) >= 1),
-        raw_acceptance TEXT NOT NULL CHECK (length(raw_acceptance) >= 1),
-        brief_sha256 TEXT NOT NULL CHECK (length(brief_sha256) = 64),
-        taint INTEGER NOT NULL CHECK (taint IN (0, 1)),
-        approval_id TEXT,
-        status TEXT NOT NULL CHECK (status IN ('queued','dispatching','dispatched','cancelled')),
-        delegated_request_id TEXT,
-        created_at INTEGER NOT NULL,
-        dispatched_at INTEGER,
-        UNIQUE(worktree_id, brief_sha256)
-      );
-    `);
+          CREATE TRIGGER IF NOT EXISTS trg_bot_worktrees_block_retired_update
+          BEFORE UPDATE ON bot_worktrees
+          WHEN EXISTS (
+            SELECT 1 FROM retired_worktree_slugs
+            WHERE slug = NEW.slug OR canonical_path = NEW.canonical_path
+          )
+          BEGIN
+            SELECT RAISE(ABORT, 'E_RETIRED_SLUG_OR_PATH_REUSE');
+          END;
+        `);
+      }
+    }
   }
 
   allocateWorktree(input: AllocateWorktreeInput): BotWorktreeRecord {

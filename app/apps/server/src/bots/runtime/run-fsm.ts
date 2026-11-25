@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { bootstrapBotSchemaIfMissing } from "../core/ddl-bootstrap";
 import {
   type ArtifactVault,
   computeSealedSha256,
@@ -646,10 +647,13 @@ export function evaluateDoneGuard(
   return { allowed: reasons.length === 0, reasons };
 }
 
+const BOT_RUNTIME_TABLES = ["bot_runs", "bot_run_steps", "bot_deliverables"] as const;
+
 export function ensureBotRuntimeSchema(db: DatabaseSync): void {
   db.exec("PRAGMA foreign_keys = ON;");
   ensureBotRunEventsSchema(db);
-  db.exec(`
+  bootstrapBotSchemaIfMissing(db, BOT_RUNTIME_TABLES, (database) => {
+    database.exec(`
     CREATE TABLE IF NOT EXISTS bot_runs (
       run_id TEXT PRIMARY KEY CHECK (length(trim(run_id)) > 0),
       bot_id TEXT NOT NULL CHECK (length(trim(bot_id)) > 0),
@@ -756,6 +760,7 @@ export function ensureBotRuntimeSchema(db: DatabaseSync): void {
       ON bot_deliverables(external_effect_ref)
       WHERE external_effect_ref IS NOT NULL;
   `);
+  });
 }
 
 interface RawRunRow {
