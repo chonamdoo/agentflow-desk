@@ -20,11 +20,11 @@ const AF_STATUS_LABELS: Record<WorktreeCockpitSnapshot["afCompletionStatus"], st
   aborted: "af Aborted",
 };
 
-const DESK_PREVIEW_LABELS: Record<WorktreeCockpitSnapshot["deskPreviewStatus"], string> = {
-  none: "Desk Preview: None",
-  clean_preview: "Desk Preview: Clean Merge",
-  conflict_preview: "Desk Preview: Conflicts",
-  quarantined: "Desk Preview: Quarantined",
+const MERGE_PREVIEW_LABELS: Record<WorktreeCockpitSnapshot["deskPreviewStatus"], string> = {
+  none: "Merge Preview: None",
+  clean_preview: "Merge Preview: Clean Merge",
+  conflict_preview: "Merge Preview: Conflicts",
+  quarantined: "Merge Preview: Quarantined",
 };
 
 export function WorktreeCockpitPanel({
@@ -78,30 +78,32 @@ export function WorktreeCockpitPanel({
 
   return (
     <div className="flex flex-col gap-4" data-testid="worktree-cockpit-panel">
-      <header className="flex flex-wrap items-center justify-between gap-2 rounded border p-3">
+      <header className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
         <div>
-          <h2 className="text-sm font-semibold">{snapshot.worktree.slug}</h2>
-          <p className="text-xs text-slate-600">{snapshot.worktree.canonicalPath}</p>
+          <h2 className="text-sm font-semibold text-foreground">{snapshot.worktree.slug}</h2>
+          <p className="font-mono text-xs text-muted-foreground">
+            {snapshot.worktree.canonicalPath}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span
             data-testid="af-completion-badge"
-            className="rounded bg-emerald-100 px-2 py-0.5 font-medium text-emerald-900"
+            className="rounded-full border border-status-done/35 bg-status-done/15 px-2.5 py-0.5 font-medium text-status-done"
           >
             {AF_STATUS_LABELS[snapshot.afCompletionStatus]}
           </span>
           <span
             data-testid="desk-preview-badge"
-            className="rounded bg-slate-100 px-2 py-0.5 font-medium text-slate-800"
+            className="rounded-full border border-border bg-muted px-2.5 py-0.5 font-medium text-foreground"
           >
-            {DESK_PREVIEW_LABELS[snapshot.deskPreviewStatus]}
+            {MERGE_PREVIEW_LABELS[snapshot.deskPreviewStatus]}
           </span>
           {snapshot.ptyViewer && !snapshot.ptyViewer.detached ? (
             <button
               type="button"
               data-testid="detach-pty-viewer-btn"
               onClick={() => onDetachPtyViewer?.(snapshot.ptyViewer?.viewerToken ?? "")}
-              className="rounded border px-2 py-0.5"
+              className="rounded-md border border-border bg-surface px-2.5 py-0.5 text-foreground transition-colors hover:bg-accent"
             >
               Detach Read-Only PTY
             </button>
@@ -116,15 +118,18 @@ export function WorktreeCockpitPanel({
       />
 
       {selectedNode ? (
-        <div data-testid="selected-node-summary" className="rounded border bg-blue-50 p-2 text-xs">
+        <div
+          data-testid="selected-node-summary"
+          className="rounded-lg border border-primary/30 bg-primary/10 p-2.5 text-xs text-foreground"
+        >
           <span className="font-semibold">{selectedNode.label}: </span>
           <span>{selectedNode.summary}</span>
         </div>
       ) : null}
 
-      <section aria-label="Changed files" className="rounded border p-3">
+      <section aria-label="Changed files" className="rounded-xl border border-border bg-card p-3.5">
         <div className="mb-2 flex items-center justify-between text-xs">
-          <span className="font-semibold">
+          <span className="font-semibold text-foreground">
             Changed Files ({visibleFiles.length} shown / {filteredFiles.length} total)
           </span>
           {totalPages > 1 ? (
@@ -133,41 +138,41 @@ export function WorktreeCockpitPanel({
                 type="button"
                 disabled={clampedPage === 0}
                 onClick={() => setPageIndex(Math.max(0, clampedPage - 1))}
-                className="rounded border px-2 py-0.5"
+                className="rounded-md border border-border bg-surface px-2 py-0.5 disabled:opacity-50"
               >
                 Prev
               </button>
-              <span>
+              <span className="tabular-nums text-muted-foreground">
                 {clampedPage + 1} / {totalPages}
               </span>
               <button
                 type="button"
                 disabled={clampedPage >= totalPages - 1}
                 onClick={() => setPageIndex(Math.min(totalPages - 1, clampedPage + 1))}
-                className="rounded border px-2 py-0.5"
+                className="rounded-md border border-border bg-surface px-2 py-0.5 disabled:opacity-50"
               >
                 Next
               </button>
             </div>
           ) : null}
         </div>
-        <ul data-testid="cockpit-file-list" className="divide-y text-xs">
+        <ul data-testid="cockpit-file-list" className="divide-y divide-border text-xs">
           {visibleFiles.map((file) => (
             <li
               key={file.filePath}
               data-testid="cockpit-file-row"
-              className="flex items-center justify-between py-1"
+              className="flex items-center justify-between py-1.5"
             >
-              <span className="font-mono">{file.filePath}</span>
-              <span className="text-slate-600">{file.summary}</span>
+              <span className="font-mono text-foreground">{file.filePath}</span>
+              <span className="text-muted-foreground">{file.summary}</span>
             </li>
           ))}
         </ul>
       </section>
 
-      <section aria-label="Diff hunks" className="rounded border p-3">
+      <section aria-label="Diff hunks" className="rounded-xl border border-border bg-card p-3.5">
         <div className="mb-2 flex items-center justify-between text-xs">
-          <h3 className="font-semibold">
+          <h3 className="font-semibold text-foreground">
             Diff Hunks ({Math.min(filteredHunks.length, MAX_COCKPIT_VISIBLE_FILES)} shown /{" "}
             {filteredHunks.length} total)
           </h3>
@@ -175,7 +180,7 @@ export function WorktreeCockpitPanel({
             {snapshot.conflictPreview?.truncatedFiles ? (
               <span
                 data-testid="file-overflow-badge"
-                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+                className="rounded-full border border-status-waiting/35 bg-status-waiting/15 px-2 py-0.5 text-status-waiting"
               >
                 File list truncated
               </span>
@@ -184,7 +189,7 @@ export function WorktreeCockpitPanel({
             snapshot.conflictPreview?.truncatedHunks ? (
               <span
                 data-testid="hunk-overflow-badge"
-                className="rounded bg-amber-100 px-2 py-0.5 text-amber-900"
+                className="rounded-full border border-status-waiting/35 bg-status-waiting/15 px-2 py-0.5 text-status-waiting"
               >
                 {filteredHunks.length > MAX_COCKPIT_VISIBLE_FILES
                   ? `+${filteredHunks.length - MAX_COCKPIT_VISIBLE_FILES} more hunks`
@@ -198,27 +203,32 @@ export function WorktreeCockpitPanel({
             <article
               key={hunk.hunkId}
               data-testid="cockpit-hunk-card"
-              className="rounded border p-2"
+              className="rounded-lg border border-border bg-surface p-2.5"
             >
-              <div className="mb-1 flex items-center justify-between text-xs font-mono">
-                <span>{hunk.filePath}</span>
+              <div className="mb-1 flex items-center justify-between font-mono text-xs text-muted-foreground">
+                <span className="text-foreground">{hunk.filePath}</span>
                 <span>{hunk.header}</span>
               </div>
-              <pre className="overflow-x-auto text-xs">{hunk.snippet}</pre>
+              <pre className="overflow-x-auto font-mono text-xs text-foreground">
+                {hunk.snippet}
+              </pre>
             </article>
           ))}
         </div>
       </section>
 
-      <section aria-label="Queued follow-ups" className="rounded border p-3">
-        <h3 className="mb-2 text-xs font-semibold">
+      <section
+        aria-label="Queued follow-ups"
+        className="rounded-xl border border-border bg-card p-3.5"
+      >
+        <h3 className="mb-2 text-xs font-semibold text-foreground">
           Follow-Up Queue ({visibleFollowUps.length} / {MAX_FOLLOW_UPS_PER_WORKTREE})
         </h3>
-        <ul data-testid="followup-queue-list" className="divide-y text-xs">
+        <ul data-testid="followup-queue-list" className="divide-y divide-border text-xs">
           {visibleFollowUps.map((item) => (
-            <li key={item.followUpId} className="flex items-center justify-between py-1">
-              <span>{item.rawTask}</span>
-              <span className="rounded bg-slate-100 px-1.5 py-0.5">
+            <li key={item.followUpId} className="flex items-center justify-between py-1.5">
+              <span className="text-foreground">{item.rawTask}</span>
+              <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
                 {item.taint === 1 ? "tainted" : "clean"} · {item.status}
               </span>
             </li>
@@ -228,7 +238,7 @@ export function WorktreeCockpitPanel({
 
       <form
         aria-label="Human-only active session steer"
-        className="flex items-center gap-2 rounded border p-3"
+        className="flex items-center gap-2 rounded-xl border border-border bg-card p-3"
         onSubmit={(e) => {
           e.preventDefault();
           const trimmed = steerInput.trim();
@@ -246,12 +256,12 @@ export function WorktreeCockpitPanel({
           onChange={(e) => setSteerInput(e.target.value)}
           disabled={!canSteer}
           placeholder="Human-only steer active coding session..."
-          className="flex-1 rounded border px-2 py-1 text-xs"
+          className="flex-1 rounded-md border border-input bg-surface px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground disabled:opacity-50"
         />
         <button
           type="submit"
           disabled={!canSteer || steerInput.trim().length === 0}
-          className="rounded border px-3 py-1 text-xs font-medium"
+          className="rounded-md border border-primary bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
         >
           Steer Active Session
         </button>

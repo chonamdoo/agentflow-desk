@@ -339,17 +339,28 @@ export function BotPagesViewer({
   );
 
   return (
-    <section className="p45-pages-viewer" data-testid="bot-pages-viewer">
-      <header className="p45-pages-viewer-header">
-        <h2>{bundle.title}</h2>
-        <div className="p45-pages-viewer-actions">
+    <section
+      className="p45-pages-viewer flex flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      data-testid="bot-pages-viewer"
+    >
+      <header className="p45-pages-viewer-header flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-foreground">{bundle.title}</h2>
+        <div className="p45-pages-viewer-actions flex items-center gap-2">
           {onShareRequest ? (
-            <button type="button" onClick={onShareRequest}>
+            <button
+              type="button"
+              onClick={onShareRequest}
+              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+            >
               Share Page
             </button>
           ) : null}
           {onRevokeShare ? (
-            <button type="button" onClick={onRevokeShare}>
+            <button
+              type="button"
+              onClick={onRevokeShare}
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/20"
+            >
               Revoke Share
             </button>
           ) : null}
@@ -357,12 +368,23 @@ export function BotPagesViewer({
       </header>
 
       {kpiChecks.length > 0 ? (
-        <div data-testid="kpi-verification-bar">
+        <div data-testid="kpi-verification-bar" className="flex flex-wrap gap-2">
           {kpiChecks.map((kpi) => (
-            <div key={kpi.id} data-testid={`kpi-check-${kpi.id}`}>
-              <span>{kpi.label}</span>
-              <strong>{kpi.computedValue}</strong>
-              <span data-verified={String(kpi.verified)}>
+            <div
+              key={kpi.id}
+              data-testid={`kpi-check-${kpi.id}`}
+              className="flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs"
+            >
+              <span className="text-muted-foreground">{kpi.label}</span>
+              <strong className="font-mono text-foreground">{kpi.computedValue}</strong>
+              <span
+                data-verified={String(kpi.verified)}
+                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  kpi.verified
+                    ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                    : "bg-destructive/15 text-destructive"
+                }`}
+              >
                 {kpi.verified ? "KPI_VERIFIED" : "KPI_MISMATCH"}
               </span>
             </div>
@@ -371,80 +393,101 @@ export function BotPagesViewer({
       ) : null}
 
       {bundle.dataSnapshot.columns.length > 0 ? (
-        <div data-testid="host-filter-controls">
-          <input
-            aria-label="Filter rows"
-            type="text"
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Filter rows..."
-          />
-          {bundle.dataSnapshot.dateColumn ? (
-            <>
-              <input
-                aria-label="Date from"
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-              />
-              <input
-                aria-label="Date to"
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-              />
-            </>
-          ) : null}
-          <select
-            aria-label="Sort column"
-            value={effectiveSortColumn ?? ""}
-            onChange={(e) => setSortColumn(e.target.value || null)}
-          >
-            {bundle.dataSnapshot.columns.map((c) => (
-              <option key={c.key} value={c.key}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-          <button type="button" onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}>
-            Sort: {sortDir.toUpperCase()}
-          </button>
-          <span data-testid="projected-row-count">
-            Showing {projected.rows.length} of {projected.totalMatched}
-          </span>
-          <table>
-            <thead>
-              <tr>
-                {bundle.dataSnapshot.columns.map((c) => (
-                  <th key={c.key}>{c.label}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {projected.rows.map((entry) => (
-                <tr key={entry.rowKey}>
+        <div
+          data-testid="host-filter-controls"
+          className="flex flex-col gap-2 rounded-lg border border-border bg-surface p-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="Filter rows"
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="Filter rows..."
+              className="rounded-md border border-input bg-card px-2.5 py-1 text-xs text-foreground"
+            />
+            {bundle.dataSnapshot.dateColumn ? (
+              <>
+                <input
+                  aria-label="Date from"
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                  className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+                />
+                <input
+                  aria-label="Date to"
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                  className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+                />
+              </>
+            ) : null}
+            <select
+              aria-label="Sort column"
+              value={effectiveSortColumn ?? ""}
+              onChange={(e) => setSortColumn(e.target.value || null)}
+              className="rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground"
+            >
+              {bundle.dataSnapshot.columns.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+              className="rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+            >
+              Sort: {sortDir.toUpperCase()}
+            </button>
+            <span data-testid="projected-row-count" className="ml-auto text-muted-foreground">
+              Showing {projected.rows.length} of {projected.totalMatched}
+            </span>
+          </div>
+          <div className="overflow-x-auto rounded-md border border-border">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-border bg-muted/50">
                   {bundle.dataSnapshot.columns.map((c) => (
-                    <td key={c.key}>
-                      {entry.row[c.key] === null || entry.row[c.key] === undefined
-                        ? ""
-                        : String(entry.row[c.key])}
-                    </td>
+                    <th key={c.key} className="px-2.5 py-1.5 font-semibold text-muted-foreground">
+                      {c.label}
+                    </th>
                   ))}
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {projected.rows.map((entry) => (
+                  <tr key={entry.rowKey}>
+                    {bundle.dataSnapshot.columns.map((c) => (
+                      <td key={c.key} className="px-2.5 py-1.5 text-foreground">
+                        {entry.row[c.key] === null || entry.row[c.key] === undefined
+                          ? ""
+                          : String(entry.row[c.key])}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : null}
 
       {bundle.assets.length > 0 ? (
-        <div data-testid="asset-carousel">
+        <div
+          data-testid="asset-carousel"
+          className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface p-2.5 text-xs"
+        >
           <button
             type="button"
             disabled={clampedCarouselIndex <= 0}
             onClick={() =>
               setCarouselIndex((i) => Math.max(0, Math.min(i, bundle.assets.length - 1) - 1))
             }
+            className="rounded-md border border-border bg-card px-2.5 py-1 font-medium disabled:opacity-50"
           >
             Prev Slide
           </button>
@@ -456,6 +499,7 @@ export function BotPagesViewer({
                 Math.min(bundle.assets.length - 1, Math.min(i, bundle.assets.length - 1) + 1),
               )
             }
+            className="rounded-md border border-border bg-card px-2.5 py-1 font-medium disabled:opacity-50"
           >
             Next Slide
           </button>
@@ -463,9 +507,18 @@ export function BotPagesViewer({
             data-testid="carousel-window-items"
             data-active-asset={activeAsset?.assetId ?? ""}
             data-preview-url={activePreviewUrl ?? ""}
+            className="flex flex-wrap items-center gap-1.5"
           >
             {visibleAssets.map((asset) => (
-              <span key={asset.assetId} data-testid={`carousel-item-${asset.assetId}`}>
+              <span
+                key={asset.assetId}
+                data-testid={`carousel-item-${asset.assetId}`}
+                className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+                  asset.assetId === activeAsset?.assetId
+                    ? "border-primary bg-primary/15 text-foreground"
+                    : "border-border bg-card text-muted-foreground"
+                }`}
+              >
                 {asset.assetId}
               </span>
             ))}
@@ -478,6 +531,7 @@ export function BotPagesViewer({
         title={bundle.title}
         sandbox={bundle.sandboxAttr}
         srcDoc={bundle.html}
+        className="min-h-[280px] w-full rounded-lg border border-border bg-white"
       />
     </section>
   );
