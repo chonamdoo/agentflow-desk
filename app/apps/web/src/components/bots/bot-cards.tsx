@@ -305,7 +305,7 @@ export function BotCardView({ card, onDispatchTicket }: BotCardViewProps) {
           style={{ color: TONE_VARS.failed }}
         >
           <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
-          <span>생체 인증 필수 — financial / destructive (허용량 승격 불가)</span>
+          <span>생체 인증 필수 — financial / destructive (일일 허용 한도 전환 불가)</span>
         </p>
       ) : null}
 

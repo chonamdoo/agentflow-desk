@@ -104,6 +104,16 @@ export interface WorktreeSummaryRow {
   readonly updatedAt: number;
 }
 
+export interface BotRunSummaryRow {
+  readonly runId: string;
+  readonly botId: string;
+  readonly state: string;
+  readonly prompt: string;
+  readonly summary: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
 export interface ComputerStreamStatusEvent {
   readonly type: "status";
   readonly botId: string;
@@ -545,6 +555,83 @@ export async function deleteBot(
       return { ok: false, error: await readApiErrorMessage(res, "Archive bot failed") };
     }
     return { ok: true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function fetchBotRuns(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<BotRunSummaryRow[] | null> {
+  const payload = await fetchJsonOptional<{ runs?: BotRunSummaryRow[] }>(
+    `/api/bots/${encodeURIComponent(botId)}/runs`,
+    signal,
+  );
+  return Array.isArray(payload?.runs) ? payload.runs : null;
+}
+
+export async function postBotRun(
+  botId: string,
+  payload: { readonly prompt: string; readonly projectId?: string },
+): Promise<{ ok: true; run: BotRunSummaryRow } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/runs`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        prompt: payload.prompt,
+        ...(payload.projectId ? { projectId: payload.projectId } : {}),
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Run bot failed") };
+    }
+    const body = (await res.json()) as { run?: BotRunSummaryRow };
+    if (!body.run) {
+      return { ok: false, error: "Bot run record missing from response" };
+    }
+    return { ok: true, run: body.run };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function patchBotRoutine(
+  botId: string,
+  routineId: string,
+  paused: boolean,
+): Promise<
+  | { ok: true; routineId: string; state: "paused" | "active"; paused: boolean }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines/${encodeURIComponent(routineId)}`,
+      {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ paused }),
+      },
+    );
+    if (!res.ok) {
+      return { ok: false, error: await readApiErrorMessage(res, "Update routine failed") };
+    }
+    const body = (await res.json().catch(() => ({}))) as {
+      routineId?: string;
+      state?: "paused" | "active";
+      paused?: boolean;
+    };
+    const nextPaused = body.paused ?? paused;
+    const nextState = body.state ?? (nextPaused ? "paused" : "active");
+    return {
+      ok: true,
+      routineId: body.routineId ?? routineId,
+      state: nextState,
+      paused: nextPaused,
+    };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

@@ -1,0 +1,513 @@
+import type { ScenarioPackV1 } from "@codeden/contracts/bots";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotRunSummaryRow } from "@/components/bots/bots-api";
+import { dispatchBotEvent } from "@/lib/realtime";
+import { BotsPage } from "@/routes/bots";
+
+const HEX_A = "a".repeat(64);
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("BotsPage Direct Execution & Routine Toggle", () => {
+  it("submits direct prompts to POST /api/bots/:id/runs, renders bot-runs-list, toggles routines via PATCH, and disables controls on E-Stop", async () => {
+    let estopState = false;
+    let routinePaused = true;
+    const runs: BotRunSummaryRow[] = [
+      {
+        runId: "run-existing-1",
+        botId: "bot-alpha",
+        state: "done",
+        prompt: "Check overnight alerts",
+        summary: "No critical alerts found.",
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+    ];
+
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+      calls.push({ method, path, body: parsedBody });
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return jsonResponse({
+          estop: estopState,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-alpha",
+              slug: "alpha-ops",
+              displayName: "Alpha Ops",
+              kind: "specialist",
+              role: "Operations Assistant",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/af/state") {
+        return jsonResponse({
+          projects: [{ id: "proj-1", name: "agentflow-desk", path: "/repos/desk" }],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-alpha") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-alpha",
+            slug: "alpha-ops",
+            displayName: "Alpha Ops",
+            kind: "specialist",
+            role: "Operations Assistant",
+            soulSha256: HEX_A,
+            autonomyLevel: 1,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+          routines: [
+            {
+              routineId: "rt-watch",
+              triggerKind: "watch",
+              state: routinePaused ? "paused" : "active",
+              lastTickResult: routinePaused ? "paused" : "active",
+            },
+          ],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-alpha/runs") {
+        return jsonResponse({ runs });
+      }
+      if (method === "POST" && path === "/api/bots/bot-alpha/runs") {
+        const body = parsedBody as { prompt: string; projectId?: string };
+        const created: BotRunSummaryRow = {
+          runId: "run-direct-2",
+          botId: "bot-alpha",
+          state: "done",
+          prompt: body.prompt,
+          summary: body.projectId ? `Executed for ${body.projectId}` : "Executed directly",
+          createdAt: 3000,
+          updatedAt: 3100,
+        };
+        runs.unshift(created);
+        return jsonResponse({ run: created }, 201);
+      }
+      if (method === "PATCH" && path === "/api/bots/bot-alpha/routines/rt-watch") {
+        const body = parsedBody as { paused: boolean };
+        routinePaused = body.paused;
+        return jsonResponse({
+          routineId: "rt-watch",
+          state: routinePaused ? "paused" : "active",
+          paused: routinePaused,
+        });
+      }
+      if (method === "POST" && path === "/api/bots/estop") {
+        const body = parsedBody as { active: boolean };
+        estopState = body.active;
+        return jsonResponse({ estop: estopState, estopEpoch: 2 });
+      }
+      return jsonResponse({});
+    });
+
+    render(<BotsPage />);
+
+    const botButton = await screen.findByRole("button", { name: /Alpha Ops/ });
+    fireEvent.click(botButton);
+
+    const threadView = await screen.findByTestId("bot-thread-view");
+    expect(within(threadView).getByTestId("bot-run-form")).toBeTruthy();
+
+    const runsList = await within(threadView).findByTestId("bot-runs-list");
+    await waitFor(() => {
+      expect(runsList.textContent).toContain("Check overnight alerts");
+      expect(runsList.textContent).toContain("No critical alerts found.");
+    });
+
+    const promptInput = within(threadView).getByTestId(
+      "bot-run-prompt-input",
+    ) as HTMLTextAreaElement;
+    const submitBtn = within(threadView).getByTestId("bot-run-submit-btn") as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.change(promptInput, { target: { value: "Summarize today PR queue" } });
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/api/bots/bot-alpha/runs" &&
+            (c.body as { prompt?: string })?.prompt === "Summarize today PR queue",
+        ),
+      ).toBe(true);
+      expect(screen.getByTestId("bot-runs-list").textContent).toContain("Summarize today PR queue");
+      expect(screen.getByTestId("bot-runs-list").textContent).toContain("Executed directly");
+      expect(promptInput.value).toBe("");
+    });
+
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Routines" }));
+
+    const toggleBtn = await screen.findByTestId("routine-toggle-rt-watch");
+    expect(toggleBtn.textContent).toBe("활성화");
+    fireEvent.click(toggleBtn);
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/api/bots/bot-alpha/routines/rt-watch" &&
+            (c.body as { paused?: boolean })?.paused === false,
+        ),
+      ).toBe(true);
+      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("일시정지");
+    });
+
+    fireEvent.click(screen.getByTestId("routine-toggle-rt-watch"));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PATCH" &&
+            c.path === "/api/bots/bot-alpha/routines/rt-watch" &&
+            (c.body as { paused?: boolean })?.paused === true,
+        ),
+      ).toBe(true);
+      expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("활성화");
+    });
+
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("E-STOP: ACTIVE");
+    });
+
+    fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
+      target: { value: "Blocked during estop" },
+    });
+    expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("routine-toggle-rt-watch") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("renders empty state in bot-runs-list and keeps prompt when direct run request fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const path = new URL(url, "http://127.0.0.1:4317").pathname;
+
+      if (method === "GET" && path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-beta",
+              slug: "beta-ops",
+              displayName: "Beta Ops",
+              kind: "specialist",
+              role: "QA Bot",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-beta") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-beta",
+            slug: "beta-ops",
+            displayName: "Beta Ops",
+            kind: "specialist",
+            role: "QA Bot",
+            soulSha256: HEX_A,
+            autonomyLevel: 1,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "active",
+          },
+          routines: [],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-beta/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      if (method === "POST" && path === "/api/bots/bot-beta/runs") {
+        return jsonResponse({ error: { message: "Bot run rejected" } }, 400);
+      }
+      return jsonResponse({});
+    });
+
+    render(<BotsPage />);
+
+    const botButton = await screen.findByRole("button", { name: /Beta Ops/ });
+    fireEvent.click(botButton);
+
+    const runsList = await screen.findByTestId("bot-runs-list");
+    expect(runsList.textContent).toContain("아직 실행 기록이 없습니다.");
+
+    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    fireEvent.change(promptInput, { target: { value: "Run diagnostics" } });
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("Bot run rejected");
+    });
+    expect(promptInput.value).toBe("Run diagnostics");
+  });
+
+  it("ignores stale pre-commit hydration responses so newly installed pack bot selection is never reverted", async () => {
+    const pack: ScenarioPackV1 = {
+      schema: "afdesk.scenario-pack",
+      version: 1,
+      packId: "research_watch",
+      packVersion: 1,
+      title: "Research & Watch Bot",
+      summary: "Monitors allowlisted feeds.",
+      category: "research_watch",
+      domain: "research",
+      executionProfile: "standard",
+      instructionsMd: "Monitor feeds.",
+      setupNoteMd: "Connect feeds.",
+      sampleOutputMd: "# Brief",
+      skills: [],
+      routines: [
+        {
+          routineId: "daily_watch",
+          title: "Daily Watch",
+          triggerKind: "watch",
+          promptMd: "Summarize deltas.",
+          paused: true,
+          authorityCeiling: 1,
+        },
+      ],
+      connectorSlots: [],
+      requestedCapabilities: [],
+      deliverables: [],
+      pinnedLanEndpoints: [],
+      autonomyLevel: 0,
+      providerBinding: null,
+      enabledCapabilities: [],
+      execTier: 1,
+    };
+
+    const existingBot = {
+      botId: "bot-coding",
+      slug: "coding-coordinator",
+      displayName: "Coding Coordinator Bot",
+      kind: "specialist",
+      role: "Coding Coordinator",
+      soulSha256: HEX_A,
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+    const installedBot = {
+      botId: "bot-research",
+      slug: "research-watch",
+      displayName: "Research & Watch Bot",
+      kind: "specialist",
+      role: "Research Watch",
+      soulSha256: HEX_A,
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    };
+
+    let releaseStaleGetBots: (() => void) | null = null;
+    let getBotsCallCount = 0;
+    let committed = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (path === "/api/bots") {
+        getBotsCallCount += 1;
+        if (getBotsCallCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseStaleGetBots = resolve;
+          });
+          return jsonResponse({ bots: [existingBot] });
+        }
+        return jsonResponse({ bots: committed ? [existingBot, installedBot] : [existingBot] });
+      }
+      if (path === "/api/bots/packs") {
+        return jsonResponse({ packs: [pack] });
+      }
+      if (path === "/api/bots/packs/preview") {
+        return jsonResponse({
+          intentId: "intent-rw-race",
+          ownerId: "local-human",
+          format: "native_recipe_v2",
+          importerVersion: 1,
+          bundleSha256: HEX_A,
+          previewSha256: HEX_A,
+          packSha256: HEX_A,
+          pack,
+          hasBlockers: false,
+          findings: [],
+          lossReport: {
+            droppedKeys: [],
+            droppedMultiAgentTopology: false,
+            droppedRooms: [],
+            droppedChiefOfStaff: false,
+            droppedRequiredApps: [],
+            splitAgentPreviews: [],
+          },
+          expiresAt: Date.now() + 600_000,
+          forced: {
+            autonomyLevel: 0,
+            providerBinding: null,
+            enabledCapabilities: [],
+            routinesPaused: true,
+            scriptsInert: true,
+          },
+        });
+      }
+      if (path === "/api/bots/packs/install-approvals") {
+        return jsonResponse({ approval: { approvalId: "appr-rw-race" } }, 201);
+      }
+      if (path === "/api/bots/packs/install-approvals/appr-rw-race/approve") {
+        return jsonResponse({ approved: true, approvalId: "appr-rw-race" });
+      }
+      if (path === "/api/bots/packs/commit") {
+        committed = true;
+        return jsonResponse({
+          status: "created",
+          intentId: "intent-rw-race",
+          botId: "bot-research",
+        });
+      }
+      if (path === "/api/bots/bot-research") {
+        return jsonResponse({
+          bot: installedBot,
+          routines: [
+            {
+              routineId: "daily_watch",
+              triggerKind: "watch",
+              state: "paused",
+              lastTickResult: "paused",
+            },
+          ],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      if (path === "/api/bots/bot-research/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      return jsonResponse({});
+    });
+
+    render(<BotsPage />);
+
+    const installBtn = await screen.findByTestId("install-pack-btn-research_watch");
+    fireEvent.click(installBtn);
+
+    const modal = await screen.findByTestId("bot-pack-installer-modal");
+    fireEvent.click(within(modal).getByRole("checkbox"));
+
+    act(() => {
+      dispatchBotEvent({
+        type: "bot.approval_created",
+        payload: {
+          approvalId: "appr-rw-race",
+          botId: "bot-coding",
+          runId: "run-pre",
+          actionClass: "send",
+          policyEpoch: 1,
+          expiresAt: "2026-11-26T00:00:00.000Z",
+        },
+        ts: "2026-11-25T15:00:00.000Z",
+      });
+    });
+
+    await waitFor(() => {
+      expect(releaseStaleGetBots).not.toBeNull();
+    });
+
+    fireEvent.click(within(modal).getByRole("button", { name: "Confirm L0 Install" }));
+
+    const threadView = await screen.findByTestId("bot-thread-view");
+    await waitFor(() => {
+      expect(
+        within(threadView).getByRole("heading", { name: "Research & Watch Bot" }),
+      ).toBeTruthy();
+    });
+
+    await act(async () => {
+      releaseStaleGetBots?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      within(screen.getByTestId("bot-thread-view")).getByRole("heading", {
+        name: "Research & Watch Bot",
+      }),
+    ).toBeTruthy();
+  });
+});
