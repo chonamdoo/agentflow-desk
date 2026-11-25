@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { BotRecord } from "@codeden/contracts/bots";
+import { isLocalEndpointHarness, resolveProviderIdForHarness } from "@codeden/providers";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
 import type { RunnerPort } from "../../services/runner-port";
 import { runnerOneShot } from "../../services/utility";
@@ -79,20 +80,7 @@ export class BotModelExecutionError extends Error {
 const VALID_RUN_DOMAINS = new Set<string>(BOT_RUN_DOMAINS);
 const PROMPT_CHUNK_CHARS = 3500;
 const LIVE_BOT_ONESHOT_TIMEOUT_MS = 60_000;
-const LOCAL_ENDPOINT_HARNESSES = new Set<string>(["ollama", "lmstudio"]);
 const ACP_PROVIDER_CANDIDATES = ["opencode", "acp", "generic-acp"] as const;
-const DIRECT_HARNESS_TO_PROVIDER: Readonly<Record<string, string>> = Object.freeze({
-  "claude-code": "claude",
-  claude: "claude",
-  claude_cli: "claude",
-  codex: "codex",
-  codex_cli: "codex",
-  gemini: "gemini",
-  gemini_cli: "gemini",
-  grok: "grok",
-  cursor: "cursor",
-  opencode: "opencode",
-});
 
 const ROLE_KEYWORD_GROUPS: ReadonlyArray<{
   readonly roles: readonly string[];
@@ -741,33 +729,32 @@ function resolveLiveProviderId(
   }
 
   const harness = binding.harness.trim().toLowerCase();
-  if (harness === "agy") {
-    throw new BotModelExecutionError(
-      "external_only_policy",
-      "external_only_policy: agy harness is external-only and cannot be invoked directly",
-    );
-  }
-  if (LOCAL_ENDPOINT_HARNESSES.has(harness)) {
+  if (isLocalEndpointHarness(harness)) {
     throw new BotModelExecutionError(
       "unsupported_local_endpoint",
       `Local endpoint harness '${harness}' is not supported without a configured local endpoint handler`,
     );
   }
-  if (harness === "acp" || harness === "generic-acp") {
+  const mapped = resolveProviderIdForHarness(harness);
+  if (!mapped) {
+    throw new BotModelExecutionError(
+      "unsupported_harness",
+      `Unsupported bot harness '${binding.harness}'`,
+    );
+  }
+  if (mapped === "agy") {
+    throw new BotModelExecutionError(
+      "external_only_policy",
+      "external_only_policy: agy harness is external-only and cannot be invoked directly",
+    );
+  }
+  if (mapped === "generic-acp") {
     for (const candidate of ACP_PROVIDER_CANDIDATES) {
       if (available.includes(candidate)) return candidate;
     }
     throw new BotModelExecutionError(
       "provider_unavailable",
       `No ACP provider (opencode/acp) is available on runner for harness '${harness}'`,
-    );
-  }
-
-  const mapped = DIRECT_HARNESS_TO_PROVIDER[harness];
-  if (!mapped) {
-    throw new BotModelExecutionError(
-      "unsupported_harness",
-      `Unsupported bot harness '${binding.harness}'`,
     );
   }
   if (!available.includes(mapped)) {
