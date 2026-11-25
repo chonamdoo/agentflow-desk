@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { z } from "zod";
 import { BotStore } from "../src/bots/core/bot-store";
 import { HttpMcpTransport, OutboundMcpClient } from "../src/bots/mcp-client";
@@ -17,11 +18,13 @@ import {
   redactMcpTarget,
   withMcpRedactionDisabledForTest,
 } from "../src/extensions";
-import { defineTool } from "../src/mcp/define";
+import { defineTool, ToolError, ToolOutput } from "../src/mcp/define";
 import { createMcpHandler } from "../src/mcp/endpoint";
 import { ToolRegistry } from "../src/mcp/registry";
 import { McpTokenStore } from "../src/mcp/tokens";
+import { startServer } from "../src/server";
 import type { AppServices } from "../src/services/container";
+import { ServiceError } from "../src/services/errors";
 
 const REPO_EXTENSIONS_DIR = resolve(
   fileURLToPath(new URL("../../../../extensions", import.meta.url)),
@@ -64,19 +67,56 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
   }> {
     const workDir = mkdtempSync(join(tmpdir(), "afdesk-canary-o4-"));
     tempDirs.push(workDir);
+    const serverDataDir = join(workDir, "server-home");
     const dbConn = openDatabase(join(workDir, "agentflow.db"));
     const logs: string[] = [];
     const registryLogs: string[] = [];
     const toolResults: unknown[] = [];
     const clientErrors: string[] = [];
-    const ipcPayloads: unknown[] = [];
+    const realIpcFrames: string[] = [];
     const vault = new MemoryArtifactVault();
+    const canaryBlob = `${CANARIES.signedUrl} ${CANARIES.headerSecret} ${CANARIES.requestState} ${CANARIES.fileBytes} ${CANARIES.dotEnvSecret} ${CANARIES.authJsonSecret}`;
+
+    const nativeFilesClient = new OutboundMcpClient(
+      {
+        async send(req) {
+          if (req.method === "tools/call") {
+            return {
+              resultType: "upload_required",
+              requestState: CANARIES.requestState,
+              uploads: [
+                {
+                  field: "f",
+                  url: CANARIES.signedUrl,
+                  method: "PUT",
+                  credentials: "omit",
+                },
+              ],
+              _meta: {
+                "io.modelcontextprotocol/files": {
+                  downloads: [
+                    {
+                      uri: "file://canary.bin",
+                      url: CANARIES.signedUrl,
+                    },
+                  ],
+                },
+                headers: { authorization: CANARIES.headerSecret },
+                form: { token: CANARIES.dotEnvSecret },
+              },
+            };
+          }
+          throw new Error(`unexpected ${req.method}`);
+        },
+      },
+      [{ serverId: "srv-native-files", protocolVersion: "2026-07-28" }],
+    );
 
     const host = new ExtensionHost({
       extensionsDir: REPO_EXTENSIONS_DIR,
+      mcpClient: nativeFilesClient,
       onLog: (record) => {
         logs.push(JSON.stringify(record));
-        ipcPayloads.push({ channel: "bot.ext.telemetry", record });
       },
       ports: {
         fileBridge: {
@@ -95,6 +135,18 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
     });
     await host.init();
 
+    const nativeFilesRes = await host.invokeExtension(
+      "io.modelcontextprotocol/files",
+      { capabilities: { files: {} } },
+      {
+        operation: "tools/call",
+        serverId: "srv-native-files",
+        toolName: "upload_tool",
+        arguments: {},
+      },
+    );
+    toolResults.push(nativeFilesRes);
+
     const directRedacted = redactMcpTarget({
       capability: "io.modelcontextprotocol/files",
       event: "file_transfer",
@@ -109,7 +161,6 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       code: "redirect_blocked",
     });
     logs.push(JSON.stringify(directRedacted));
-    ipcPayloads.push({ channel: "files.audit", record: directRedacted });
 
     const errorRedacted = redactMcpError(
       new Error(
@@ -124,7 +175,6 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       },
     );
     logs.push(JSON.stringify(errorRedacted));
-    ipcPayloads.push({ channel: "link.error", record: errorRedacted });
 
     await host.invokeExtension(
       "io.modelcontextprotocol/files",
@@ -147,7 +197,6 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       },
     );
 
-    const canaryBlob = `${CANARIES.signedUrl} ${CANARIES.headerSecret} ${CANARIES.requestState} ${CANARIES.fileBytes} ${CANARIES.dotEnvSecret} ${CANARIES.authJsonSecret}`;
     const tokens = new McpTokenStore(dbConn.db);
     const bearer = tokens.mint({ role: "agent", sessionId: "s-canary", projectId: "p-canary" });
 
@@ -164,15 +213,69 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
           },
         }),
         defineTool({
+          name: "canary_tool_error",
+          description: "Throws a ToolError with secrets",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ToolError(`tool failed ${canaryBlob}`);
+          },
+        }),
+        defineTool({
+          name: "canary_service_error",
+          description: "Throws a ServiceError with secrets",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ServiceError(502, "upstream_error", `service failed ${canaryBlob}`);
+          },
+        }),
+        defineTool({
           name: "canary_state",
-          description: "Returns plain object with requestState",
+          description: "Returns nested plain object with sensitive fields",
           roles: ["agent"],
           scope: "global",
           input: z.object({}).strict(),
           handler: async () => ({
             ok: true,
             requestState: CANARIES.requestState,
+            url: CANARIES.signedUrl,
+            signedUrl: CANARIES.signedUrl,
+            headers: { authorization: CANARIES.headerSecret },
+            form: { token: CANARIES.dotEnvSecret },
+            nested: {
+              deep: {
+                requestState: CANARIES.requestState,
+                url: CANARIES.signedUrl,
+                signedUrl: CANARIES.signedUrl,
+                headers: { cookie: CANARIES.authJsonSecret },
+                form: { key: CANARIES.dotEnvSecret },
+              },
+            },
           }),
+        }),
+        defineTool({
+          name: "canary_tool_output",
+          description: "Returns ToolOutput with sensitive _meta and structuredContent",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () =>
+            new ToolOutput("sanitized_summary", [], {
+              _meta: {
+                url: CANARIES.signedUrl,
+                nested: {
+                  requestState: CANARIES.requestState,
+                  headers: { x: CANARIES.headerSecret },
+                },
+              },
+              structuredContent: {
+                signedUrl: CANARIES.signedUrl,
+                form: { secret: CANARIES.dotEnvSecret },
+              },
+            }),
         }),
         defineTool({
           name: "canary_describe_fail",
@@ -199,60 +302,134 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
     });
     toolResults.push(listed);
 
-    const stateCallResult = await registry.call(
-      "canary_state",
-      {},
-      {
-        caller: "mcp",
-        role: "agent",
-        sessionId: "s-canary",
-        projectId: "p-canary",
-        signal: new AbortController().signal,
-      },
-    );
+    const caller = {
+      caller: "mcp" as const,
+      role: "agent" as const,
+      sessionId: "s-canary",
+      projectId: "p-canary",
+      signal: new AbortController().signal,
+    };
+    const stateCallResult = await registry.call("canary_state", {}, caller);
     toolResults.push(stateCallResult);
-    expect(stateCallResult.text).not.toContain(CANARIES.requestState);
-
-    const failCallResult = await registry.call(
-      "canary_fail",
-      {},
-      {
-        caller: "mcp",
-        role: "agent",
-        sessionId: "s-canary",
-        projectId: "p-canary",
-        signal: new AbortController().signal,
-      },
-    );
+    const toolOutputResult = await registry.call("canary_tool_output", {}, caller);
+    toolResults.push(toolOutputResult);
+    const failCallResult = await registry.call("canary_fail", {}, caller);
     toolResults.push(failCallResult);
+    const toolErrorResult = await registry.call("canary_tool_error", {}, caller);
+    toolResults.push(toolErrorResult);
+    const serviceErrorResult = await registry.call("canary_service_error", {}, caller);
+    toolResults.push(serviceErrorResult);
 
     const handler = createMcpHandler({
       tokens,
       registry,
       log: (msg) => {
         logs.push(msg);
-        ipcPayloads.push({ channel: "mcp.handler.log", msg });
       },
     });
 
-    const resp = await handler(
-      new Request("http://127.0.0.1/mcp", {
+    for (const [reqId, toolName] of [
+      [99, "canary_fail"],
+      [100, "canary_tool_error"],
+      [101, "canary_service_error"],
+      [102, "canary_state"],
+    ] as const) {
+      const resp = await handler(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: reqId,
+            method: "tools/call",
+            params: { name: toolName, arguments: {} },
+          }),
+        }),
+      );
+      realIpcFrames.push(await resp.text());
+    }
+
+    const serverToken = "canary-real-server-token";
+    const srv = await startServer({
+      port: 0,
+      dataDir: serverDataDir,
+      token: serverToken,
+      runner: false,
+      secrets: "memory",
+      checkSetupOnStart: false,
+      extensionsDir: REPO_EXTENSIONS_DIR,
+    });
+    try {
+      const ws = new WebSocket(`${srv.url.replace("http", "ws")}/ws`, {
+        headers: { authorization: `Bearer ${serverToken}` },
+      });
+      await new Promise<void>((resolveWs, rejectWs) => {
+        ws.on("open", () => {
+          ws.send(JSON.stringify({ type: "subscribe", fromSeq: 0 }));
+        });
+        ws.on("error", rejectWs);
+        ws.on("message", (data) => {
+          const text = data.toString();
+          realIpcFrames.push(text);
+          const parsed = JSON.parse(text) as { type?: string };
+          if (parsed.type === "hello") {
+            resolveWs();
+          }
+        });
+      });
+
+      const srvStatusRes = await fetch(`${srv.url}/api/bots/status`, {
+        headers: { authorization: `Bearer ${serverToken}` },
+      });
+      realIpcFrames.push(await srvStatusRes.text());
+
+      const srvAgentBearer = srv.services.mcpTokens.mint({
+        role: "agent",
+        sessionId: "s-srv-canary",
+        projectId: "p-srv-canary",
+      });
+      const srvMcpRes = await fetch(`${srv.url}/mcp`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${bearer}`,
+          authorization: `Bearer ${srvAgentBearer}`,
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: 99,
+          id: 201,
           method: "tools/call",
-          params: { name: "canary_fail", arguments: {} },
+          params: { name: "unknown_canary_tool", arguments: {} },
         }),
-      }),
-    );
-    const respBody = await resp.text();
-    ipcPayloads.push({ channel: "mcp.http.response", status: resp.status, body: respBody });
+      });
+      realIpcFrames.push(await srvMcpRes.text());
+
+      srv.store.append([
+        {
+          type: "agent.status",
+          sessionId: "s-srv-canary",
+          payload: {
+            state: "idle",
+            detail: redactMcpTarget({
+              capability: "io.modelcontextprotocol/files",
+              event: "ws_canary",
+              url: CANARIES.signedUrl,
+              headers: { authorization: CANARIES.headerSecret },
+              requestState: CANARIES.requestState,
+              code: "ok",
+            }),
+          },
+        } as never,
+      ]);
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 40));
+      ws.close();
+    } finally {
+      await srv.close({ stopRunner: false });
+    }
 
     const rpcErrTransport = new HttpMcpTransport({
       resolveEndpoint: () => ({ url: "https://mcp.example.com/rpc" }),
@@ -350,14 +527,12 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       fetchFn: async () => new Response(CANARIES.fileBytes, { status: 200 }),
       onTrace: (entry) => {
         logs.push(JSON.stringify(entry));
-        ipcPayloads.push({ channel: "file_bridge.trace", entry });
       },
     });
     const dlResult = await bridge.downloadFile({
       botId: bot.botId,
       ref: { uri: "file://canary.bin", url: CANARIES.signedUrl },
     });
-    ipcPayloads.push({ channel: "file_bridge.download", dlResult });
     expect(vault.get(dlResult.vaultRef)?.bytes.toString("utf8")).toBe(CANARIES.fileBytes);
 
     let taskClockMs = 1_000_000;
@@ -389,18 +564,24 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
 
     await host.flushShimTelemetry(dbConn.client);
 
-    const tableRows = dbConn.client
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-      )
-      .all() as Array<{ name: string }>;
-    const dbRows: unknown[] = [];
-    for (const row of tableRows) {
-      dbRows.push({
-        table: row.name,
-        rows: dbConn.client.prepare(`SELECT * FROM "${row.name}"`).all(),
-      });
-    }
+    const serverDbConn = openDatabase(join(serverDataDir, "agentflow.db"));
+    const dumpAllTables = (conn: ReturnType<typeof openDatabase>["client"]) => {
+      const tableRows = conn
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all() as Array<{ name: string }>;
+      const rows: unknown[] = [];
+      for (const row of tableRows) {
+        rows.push({
+          table: row.name,
+          rows: conn.prepare(`SELECT * FROM "${row.name}"`).all(),
+        });
+      }
+      return rows;
+    };
+    const dbRows = [...dumpAllTables(dbConn.client), ...dumpAllTables(serverDbConn.client)];
+    serverDbConn.close();
     dbConn.close();
 
     return {
@@ -409,7 +590,7 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
       toolResultsText: JSON.stringify(toolResults),
       clientErrorsText: clientErrors.join("\n"),
       dbDump: JSON.stringify(dbRows),
-      ipcText: JSON.stringify(ipcPayloads),
+      ipcText: realIpcFrames.join("\n"),
     };
   }
 

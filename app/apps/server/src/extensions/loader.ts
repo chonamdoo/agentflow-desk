@@ -30,11 +30,15 @@ export interface ExtensionScopedPorts {
       request?: Record<string, unknown>,
     ): Promise<unknown>;
     cancelTask(serverId: unknown, taskId: unknown): Promise<unknown>;
+    listTasks?(serverId?: unknown): Promise<unknown[]>;
   };
   readonly skillGate?: {
-    listSkills(serverId: unknown): Promise<unknown>;
-    stageSkillManifest(input: Record<string, unknown>): Promise<unknown>;
+    listSkills?(serverId: unknown, request?: Record<string, unknown>): Promise<unknown>;
+    stageSkillManifest?(input: Record<string, unknown>): Promise<unknown>;
     readSkillResource(input: Record<string, unknown>): Promise<unknown>;
+    listTools?(serverId: unknown): Promise<unknown>;
+    callTool?(input: Record<string, unknown>): Promise<unknown>;
+    listResources?(serverId: unknown): Promise<unknown>;
   };
   readonly fileBridge?: {
     handleUpload(input: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -73,12 +77,26 @@ function hasAnyBuiltinExtension(dir: string): boolean {
   return ALLOWED_BUILTIN_EXTENSION_IDS.some((id) => existsSync(join(dir, id, "extension.json")));
 }
 
+function isPackagedDistLayout(moduleDir: string): boolean {
+  if (/(?:^|[\\/])dist(?:[\\/]|$)/.test(moduleDir)) {
+    return true;
+  }
+  return (
+    existsSync(resolve(moduleDir, "bin")) ||
+    existsSync(resolve(moduleDir, "../bin")) ||
+    existsSync(resolve(moduleDir, "drizzle")) ||
+    existsSync(resolve(moduleDir, "../drizzle"))
+  );
+}
+
 function isPackagedRuntime(
   env: Readonly<Record<string, string | undefined>> = process.env,
+  moduleDir: string = import.meta.dirname,
+  resourcesPath: unknown = (process as { resourcesPath?: unknown }).resourcesPath,
 ): boolean {
   if (env.AFDESK_PACKAGED === "1") return true;
-  if (env.VITEST === "true") return false;
-  return typeof (process as { resourcesPath?: unknown }).resourcesPath === "string";
+  if (typeof resourcesPath === "string" && resourcesPath.trim().length > 0) return true;
+  return isPackagedDistLayout(moduleDir);
 }
 
 function isValidRealDirectory(candidate: string): boolean {
@@ -93,21 +111,43 @@ function isValidRealDirectory(candidate: string): boolean {
 export function resolveBuiltinExtensionsDir(
   explicit?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  opts?: { readonly moduleDir?: string; readonly resourcesPath?: unknown },
 ): string | null {
   if (explicit !== undefined) {
     return isValidRealDirectory(explicit) ? realpathSync(explicit) : null;
   }
-  const here = import.meta.dirname;
-  if (isPackagedRuntime(env)) {
-    const resourcesPath = (process as { resourcesPath?: unknown }).resourcesPath;
-    const pinnedRoot =
-      typeof resourcesPath === "string" &&
-      isValidRealDirectory(resolve(resourcesPath, "extensions"))
-        ? resolve(resourcesPath, "extensions")
-        : resolve(here, "extensions");
-    return isValidRealDirectory(pinnedRoot) && hasAnyBuiltinExtension(pinnedRoot)
-      ? realpathSync(pinnedRoot)
-      : null;
+  const here = opts?.moduleDir ?? import.meta.dirname;
+  const resourcesPath =
+    opts && "resourcesPath" in opts
+      ? opts.resourcesPath
+      : (process as { resourcesPath?: unknown }).resourcesPath;
+  if (isPackagedRuntime(env, here, resourcesPath)) {
+    const packagedCandidates: string[] = [];
+    if (typeof resourcesPath === "string" && resourcesPath.trim().length > 0) {
+      packagedCandidates.push(resolve(resourcesPath, "extensions"));
+      packagedCandidates.push(resolve(resourcesPath, "app/dist/extensions"));
+    }
+    packagedCandidates.push(resolve(here, "extensions"));
+    if (
+      isValidRealDirectory(resolve(here, "../bin")) ||
+      isValidRealDirectory(resolve(here, "../drizzle")) ||
+      /[\\/]dist[\\/][^\\/]+$/.test(here)
+    ) {
+      packagedCandidates.push(resolve(here, "../extensions"));
+    }
+    const matchedPackaged = packagedCandidates.find(
+      (candidate) =>
+        candidate !== here && isValidRealDirectory(candidate) && hasAnyBuiltinExtension(candidate),
+    );
+    return matchedPackaged ? realpathSync(matchedPackaged) : null;
+  }
+  const isDevMode =
+    env.AFDESK_DEV === "1" ||
+    env.NODE_ENV === "development" ||
+    env.VITEST === "true" ||
+    /[\\/]src[\\/]extensions$/.test(here);
+  if (!isDevMode) {
+    return null;
   }
   const candidates = [
     resolve(here, "extensions"),

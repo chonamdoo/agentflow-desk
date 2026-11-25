@@ -40,6 +40,10 @@ interface NonTerminalStagingRow {
   readonly staging_id: string;
   readonly bot_id: string;
   readonly server_id: string;
+  readonly route_mode?: string | null;
+  readonly shim_id?: string | null;
+  readonly run_id?: string | null;
+  readonly approval_id?: string | null;
   readonly files_json: string;
 }
 
@@ -258,7 +262,7 @@ export function reconcileUnshippedExtensions(opts: UnshipReconcileOptions): Unsh
 
     const stagingRows = opts.db
       .prepare(
-        `SELECT staging_id, bot_id, server_id, files_json
+        `SELECT staging_id, bot_id, server_id, route_mode, shim_id, run_id, approval_id, files_json
            FROM bot_skill_staging
           WHERE status IN ('staged', 'verified')`,
       )
@@ -272,124 +276,84 @@ export function reconcileUnshippedExtensions(opts: UnshipReconcileOptions): Unsh
           AND status IN ('staged', 'verified')`,
     );
 
-    const listActiveBotRunsStmt = opts.db.prepare(
-      `SELECT run_id
-         FROM bot_runs
-        WHERE bot_id = ?
-          AND state NOT IN ('QUIET_SKIP', 'DONE', 'FAILED', 'CANCELLED', 'ESTOPPED', 'NEEDS_YOU')`,
-    );
+    for (const staging of stagingRows) {
+      const envProv = extractStagingProvenance(staging.files_json);
+      const routeMode = staging.route_mode ?? envProv.routeMode;
+      const shimId = staging.shim_id ?? envProv.shimId;
+      const runId = staging.run_id ?? envProv.runId;
+      const approvalId = staging.approval_id ?? envProv.approvalId;
+      if (routeMode === "native" || opts.nativeSkillServerIds?.has(staging.server_id)) {
+        continue;
+      }
+      if (routeMode !== "shim" && !shimId) {
+        continue;
+      }
+      const targetShimId = shimId ?? "mcp_skills_polyfill";
+      if (isExtensionLoadedForShim(targetShimId, opts.registry, opts.loadedExtensions)) {
+        continue;
+      }
 
-    const skillsExtensionLoaded = opts.loadedExtensions.has("io.modelcontextprotocol/skills");
-    if (!skillsExtensionLoaded) {
-      for (const staging of stagingRows) {
-        const prov = extractStagingProvenance(staging.files_json);
-        if (prov.routeMode === "native" || opts.nativeSkillServerIds?.has(staging.server_id)) {
-          continue;
+      const res = rejectStagingStmt.run(ts, staging.staging_id);
+      if (Number(res.changes) > 0) {
+        rejectedStagingIds.push(staging.staging_id);
+        if (approvalId) {
+          voidApprovalById(approvalId);
         }
-        if (prov.routeMode !== "shim" && !prov.shimId) {
-          continue;
-        }
-        if (
-          prov.shimId &&
-          isExtensionLoadedForShim(prov.shimId, opts.registry, opts.loadedExtensions)
-        ) {
-          continue;
-        }
-
-        const res = rejectStagingStmt.run(ts, staging.staging_id);
-        if (Number(res.changes) > 0) {
-          rejectedStagingIds.push(staging.staging_id);
-          if (prov.approvalId) {
-            voidApprovalById(prov.approvalId);
-          }
-          if (prov.runId) {
-            if (approvalsTableExists) {
-              const voidRunRes = opts.db
-                .prepare(
-                  "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND run_id = ? AND action_class = 'write_scoped' AND status IN ('pending', 'approved')",
-                )
-                .run(staging.bot_id, prov.runId);
-              voidedApprovalsCount += Number(voidRunRes.changes);
-            }
-            transitionRunToNeedsYou(
-              opts.db,
-              runtime,
-              prov.runId,
-              {
-                code: "capability_unavailable",
-                shimId: prov.shimId ?? "mcp_skills_polyfill",
-                stagingId: staging.staging_id,
-              },
-              transitionedRunIds,
-            );
-          } else {
-            const activeRuns = listActiveBotRunsStmt.all(staging.bot_id) as Array<{
-              readonly run_id: string;
-            }>;
-            for (const r of activeRuns) {
-              transitionRunToNeedsYou(
-                opts.db,
-                runtime,
-                r.run_id,
-                {
-                  code: "capability_unavailable",
-                  shimId: prov.shimId ?? "mcp_skills_polyfill",
-                  stagingId: staging.staging_id,
-                },
-                transitionedRunIds,
-              );
-            }
-          }
-          logsToEmit.push(
-            redactMcpTarget({
-              capability: "io.modelcontextprotocol/skills",
-              event: "unship_staging_needs_you",
+        if (runId) {
+          transitionRunToNeedsYou(
+            opts.db,
+            runtime,
+            runId,
+            {
               code: "capability_unavailable",
-            }),
+              shimId: targetShimId,
+              stagingId: staging.staging_id,
+            },
+            transitionedRunIds,
           );
         }
+        logsToEmit.push(
+          redactMcpTarget({
+            capability: "io.modelcontextprotocol/skills",
+            event: "unship_staging_needs_you",
+            code: "capability_unavailable",
+          }),
+        );
       }
     }
 
     const rejectedShimStagings = opts.db
       .prepare(
-        `SELECT staging_id, bot_id, files_json
+        `SELECT staging_id, bot_id, server_id, route_mode, shim_id, run_id, approval_id, files_json
            FROM bot_skill_staging
           WHERE status = 'rejected'`,
       )
-      .all() as unknown as Array<{
-      readonly staging_id: string;
-      readonly bot_id: string;
-      readonly files_json: string;
-    }>;
+      .all() as unknown as NonTerminalStagingRow[];
     for (const rej of rejectedShimStagings) {
-      const prov = extractStagingProvenance(rej.files_json);
-      if (prov.routeMode !== "shim" && !prov.shimId) continue;
-      if (
-        prov.shimId &&
-        isExtensionLoadedForShim(prov.shimId, opts.registry, opts.loadedExtensions)
-      ) {
+      const envProv = extractStagingProvenance(rej.files_json);
+      const routeMode = rej.route_mode ?? envProv.routeMode;
+      const shimId = rej.shim_id ?? envProv.shimId;
+      const runId = rej.run_id ?? envProv.runId;
+      const approvalId = rej.approval_id ?? envProv.approvalId;
+      if (routeMode === "native" || opts.nativeSkillServerIds?.has(rej.server_id)) {
         continue;
       }
-      if (prov.approvalId) {
-        voidApprovalById(prov.approvalId);
+      if (routeMode !== "shim" && !shimId) continue;
+      const targetShimId = shimId ?? "mcp_skills_polyfill";
+      if (isExtensionLoadedForShim(targetShimId, opts.registry, opts.loadedExtensions)) {
+        continue;
       }
-      if (prov.runId) {
-        if (approvalsTableExists) {
-          const voidRunRes = opts.db
-            .prepare(
-              "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND run_id = ? AND action_class = 'write_scoped' AND status IN ('pending', 'approved')",
-            )
-            .run(rej.bot_id, prov.runId);
-          voidedApprovalsCount += Number(voidRunRes.changes);
-        }
+      if (approvalId) {
+        voidApprovalById(approvalId);
+      }
+      if (runId) {
         transitionRunToNeedsYou(
           opts.db,
           runtime,
-          prov.runId,
+          runId,
           {
             code: "capability_unavailable",
-            shimId: prov.shimId ?? "mcp_skills_polyfill",
+            shimId: targetShimId,
             stagingId: rej.staging_id,
           },
           transitionedRunIds,

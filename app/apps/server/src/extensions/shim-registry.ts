@@ -164,8 +164,7 @@ export class ShimRegistry {
     return [...this.pending.values()].map((d) => ({ ...d }));
   }
 
-  flushToDb(db: DatabaseSync): number {
-    if (this.pending.size === 0) return 0;
+  private applyPendingFlushInTx(db: DatabaseSync, items: readonly PendingBucketDelta[]): void {
     const stmt = db.prepare(`
       INSERT INTO shim_firings (
         shim_id,
@@ -189,22 +188,74 @@ export class ShimRegistry {
           ELSE shim_firings.last_fired_at
         END
     `);
+    for (const item of items) {
+      stmt.run(
+        item.shimId,
+        item.bucketDay,
+        item.capability,
+        item.category,
+        item.evaluations,
+        item.bypassed,
+        item.firings,
+        item.lastFiredAt,
+      );
+    }
+  }
 
+  private applySealBeforeInTx(db: DatabaseSync, currentBucketDay: string): number {
+    const candidates = db
+      .prepare(
+        "SELECT DISTINCT bucket_day FROM shim_firings WHERE bucket_day < ? AND bucket_complete = 0 ORDER BY bucket_day ASC",
+      )
+      .all(currentBucketDay) as Array<{ readonly bucket_day: string }>;
+    let updated = 0;
+    const sealStmt = db.prepare(
+      "UPDATE shim_firings SET bucket_complete = 1 WHERE bucket_day = ? AND bucket_complete = 0",
+    );
+    for (const row of candidates) {
+      if (!BUCKET_DAY_RE.test(row.bucket_day)) continue;
+      const dayStart = startOfUtcDayMs(row.bucket_day);
+      if (dayStart >= this.continuousObservedSinceMs) {
+        const res = sealStmt.run(row.bucket_day);
+        updated += Number(res.changes);
+      }
+    }
+    return updated;
+  }
+
+  flushAndSealBefore(
+    db: DatabaseSync,
+    currentBucketDay: string,
+    nowMs?: number,
+  ): { readonly flushed: number; readonly sealed: number } {
+    if (!BUCKET_DAY_RE.test(currentBucketDay)) {
+      throw new Error(`Invalid bucket_day format: ${currentBucketDay}`);
+    }
+    if (nowMs !== undefined && nowMs < this.continuousObservedSinceMs) {
+      this.continuousObservedSinceMs = nowMs;
+    }
     const items = [...this.pending.values()];
     db.exec("BEGIN IMMEDIATE");
     try {
-      for (const item of items) {
-        stmt.run(
-          item.shimId,
-          item.bucketDay,
-          item.capability,
-          item.category,
-          item.evaluations,
-          item.bypassed,
-          item.firings,
-          item.lastFiredAt,
-        );
+      if (items.length > 0) {
+        this.applyPendingFlushInTx(db, items);
       }
+      const sealed = this.applySealBeforeInTx(db, currentBucketDay);
+      db.exec("COMMIT");
+      this.pending.clear();
+      return { flushed: items.length, sealed };
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  flushToDb(db: DatabaseSync): number {
+    if (this.pending.size === 0) return 0;
+    const items = [...this.pending.values()];
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      this.applyPendingFlushInTx(db, items);
       db.exec("COMMIT");
       this.pending.clear();
       return items.length;
@@ -222,26 +273,9 @@ export class ShimRegistry {
       this.continuousObservedSinceMs = nowMs;
     }
 
-    const candidates = db
-      .prepare(
-        "SELECT DISTINCT bucket_day FROM shim_firings WHERE bucket_day < ? AND bucket_complete = 0 ORDER BY bucket_day ASC",
-      )
-      .all(currentBucketDay) as Array<{ readonly bucket_day: string }>;
-
-    let updated = 0;
-    const sealStmt = db.prepare(
-      "UPDATE shim_firings SET bucket_complete = 1 WHERE bucket_day = ? AND bucket_complete = 0",
-    );
     db.exec("BEGIN IMMEDIATE");
     try {
-      for (const row of candidates) {
-        if (!BUCKET_DAY_RE.test(row.bucket_day)) continue;
-        const dayStart = startOfUtcDayMs(row.bucket_day);
-        if (dayStart >= this.continuousObservedSinceMs) {
-          const res = sealStmt.run(row.bucket_day);
-          updated += Number(res.changes);
-        }
-      }
+      const updated = this.applySealBeforeInTx(db, currentBucketDay);
       db.exec("COMMIT");
       return updated;
     } catch (error) {

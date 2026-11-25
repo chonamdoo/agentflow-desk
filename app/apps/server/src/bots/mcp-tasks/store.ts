@@ -31,7 +31,9 @@ export interface RawBotMcpTaskRow {
   readonly send_intent_id: string | null;
   readonly send_intent_state: McpSendIntentState | null;
   readonly send_intent_payload_sha256: string | null;
+  readonly send_intent_input_key: string | null;
   readonly stop_requested_at: number | null;
+  readonly remote_stop_confirmed_at: number | null;
   readonly result_sha256: string | null;
   readonly result_is_error: number;
   readonly error_json: string | null;
@@ -67,7 +69,12 @@ export function canonicalJsonSha256(value: unknown): string {
     .digest("hex");
 }
 
-export function mapBotMcpTaskRow(row: RawBotMcpTaskRow): McpTaskRecord {
+export type McpTaskStoreRecord = McpTaskRecord & {
+  readonly sendIntentInputKey?: string | null;
+  readonly remoteStopConfirmedAt?: number | null;
+};
+
+export function mapBotMcpTaskRow(row: RawBotMcpTaskRow): McpTaskStoreRecord {
   return {
     serverId: row.server_id,
     taskId: row.task_id,
@@ -90,7 +97,9 @@ export function mapBotMcpTaskRow(row: RawBotMcpTaskRow): McpTaskRecord {
     sendIntentId: row.send_intent_id,
     sendIntentState: row.send_intent_state,
     sendIntentPayloadSha256: row.send_intent_payload_sha256,
+    sendIntentInputKey: row.send_intent_input_key ?? null,
     stopRequestedAt: row.stop_requested_at,
+    remoteStopConfirmedAt: row.remote_stop_confirmed_at ?? null,
     resultSha256: row.result_sha256,
     resultIsError: row.result_is_error === 1,
     errorJson: row.error_json,
@@ -132,7 +141,9 @@ export function ensureBotMcpTasksSchema(db: DatabaseSync, skipSchemaInit = false
           send_intent_id TEXT,
           send_intent_state TEXT CHECK (send_intent_state IS NULL OR send_intent_state IN ('pending', 'sent', 'acked', 'reconcile_required')),
           send_intent_payload_sha256 TEXT,
+          send_intent_input_key TEXT,
           stop_requested_at INTEGER,
+          remote_stop_confirmed_at INTEGER,
           result_sha256 TEXT CHECK (result_sha256 IS NULL OR (length(result_sha256) = 64 AND result_sha256 NOT GLOB '*[^0-9a-f]*')),
           result_is_error INTEGER NOT NULL DEFAULT 0 CHECK (result_is_error IN (0, 1)),
           error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
@@ -162,7 +173,7 @@ export class McpTasksStore {
     ensureBotMcpTasksSchema(db, opts.skipSchemaInit === true);
   }
 
-  insertTaskInTx(record: McpTaskRecord): McpTaskRecord {
+  insertTaskInTx(record: McpTaskStoreRecord): McpTaskStoreRecord {
     return runInSavepointTx(this.db, () => {
       this.db
         .prepare(
@@ -171,8 +182,9 @@ export class McpTasksStore {
             protocol_version, status, status_message, ttl_ms, remote_poll_interval_ms,
             effective_poll_interval_ms, next_poll_at, expires_at, input_requests_json,
             needs_you_card_id, send_intent_id, send_intent_state, send_intent_payload_sha256,
-            stop_requested_at, result_sha256, result_is_error, error_json, created_at, updated_at, terminal_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            send_intent_input_key, stop_requested_at, remote_stop_confirmed_at,
+            result_sha256, result_is_error, error_json, created_at, updated_at, terminal_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           record.serverId,
@@ -196,7 +208,9 @@ export class McpTasksStore {
           record.sendIntentId,
           record.sendIntentState,
           record.sendIntentPayloadSha256,
+          record.sendIntentInputKey ?? null,
           record.stopRequestedAt,
+          record.remoteStopConfirmedAt ?? null,
           record.resultSha256,
           record.resultIsError ? 1 : 0,
           record.errorJson,
@@ -208,14 +222,34 @@ export class McpTasksStore {
     });
   }
 
-  getTask(serverId: string, taskId: string): McpTaskRecord | null {
+  getTask(serverId: string, taskId: string): McpTaskStoreRecord | null {
     const row = this.db
       .prepare("SELECT * FROM bot_mcp_tasks WHERE server_id = ? AND task_id = ?")
       .get(serverId, taskId) as unknown as RawBotMcpTaskRow | undefined;
     return row ? mapBotMcpTaskRow(row) : null;
   }
 
-  listTasksForRun(runId: string): readonly McpTaskRecord[] {
+  findTaskByTaskId(taskId: string): McpTaskStoreRecord | null {
+    const rows = this.db
+      .prepare("SELECT * FROM bot_mcp_tasks WHERE task_id = ? LIMIT 2")
+      .all(taskId) as unknown as RawBotMcpTaskRow[];
+    if (rows.length !== 1) return null;
+    const row = rows[0];
+    return row ? mapBotMcpTaskRow(row) : null;
+  }
+
+  listAllTasks(serverId?: string): readonly McpTaskStoreRecord[] {
+    const rows = (serverId
+      ? this.db
+          .prepare("SELECT * FROM bot_mcp_tasks WHERE server_id = ? ORDER BY created_at ASC")
+          .all(serverId)
+      : this.db
+          .prepare("SELECT * FROM bot_mcp_tasks ORDER BY created_at ASC")
+          .all()) as unknown as RawBotMcpTaskRow[];
+    return rows.map(mapBotMcpTaskRow);
+  }
+
+  listTasksForRun(runId: string): readonly McpTaskStoreRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM bot_mcp_tasks WHERE run_id = ? ORDER BY created_at ASC")
       .all(runId) as unknown as RawBotMcpTaskRow[];
@@ -289,7 +323,7 @@ export class McpTasksStore {
     nowMs: number,
     limit = 25,
     startupCheckKeys?: ReadonlySet<string>,
-  ): readonly McpTaskRecord[] {
+  ): readonly McpTaskStoreRecord[] {
     const capped = Math.max(1, Math.min(25, Math.floor(limit)));
     const dueRows = this.db
       .prepare(
@@ -301,6 +335,7 @@ export class McpTasksStore {
                stop_requested_at IS NULL
                AND (
                  (status = 'working' AND next_poll_at <= ?)
+                 OR (status = 'input_required' AND send_intent_state = 'acked' AND next_poll_at <= ?)
                  OR send_intent_state = 'reconcile_required'
                  OR (expires_at IS NOT NULL AND expires_at <= ?)
                )
@@ -309,7 +344,7 @@ export class McpTasksStore {
          ORDER BY next_poll_at ASC, created_at ASC
          LIMIT ?`,
       )
-      .all(nowMs, nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
+      .all(nowMs, nowMs, nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
 
     const result: McpTaskRecord[] = dueRows.map(mapBotMcpTaskRow);
     if (!startupCheckKeys || startupCheckKeys.size === 0 || result.length >= capped) {
@@ -378,15 +413,21 @@ export class McpTasksStore {
       readonly resultIsError?: boolean;
       readonly errorJson?: string | null;
       readonly preserveStopRequestedAt?: boolean;
+      readonly confirmRemoteStop?: boolean;
     } = {},
   ): boolean {
     const stopExpr = opts.preserveStopRequestedAt
       ? "stop_requested_at"
       : "COALESCE(stop_requested_at, ?)";
+    const confirmRemoteStop = opts.confirmRemoteStop === true || status === "stopped";
+    const remoteConfirmExpr = confirmRemoteStop
+      ? "COALESCE(remote_stop_confirmed_at, ?)"
+      : "remote_stop_confirmed_at";
     const stmt = this.db.prepare(
       `UPDATE bot_mcp_tasks
        SET status = ?,
            stop_requested_at = ${stopExpr},
+           remote_stop_confirmed_at = ${remoteConfirmExpr},
            result_sha256 = COALESCE(?, result_sha256),
            result_is_error = ?,
            error_json = COALESCE(?, error_json),
@@ -394,28 +435,19 @@ export class McpTasksStore {
            updated_at = ?
        WHERE server_id = ? AND task_id = ? AND terminal_at IS NULL`,
     );
-    const res = opts.preserveStopRequestedAt
-      ? stmt.run(
-          status,
-          opts.resultSha256 ?? null,
-          opts.resultIsError ? 1 : 0,
-          opts.errorJson ?? null,
-          nowMs,
-          nowMs,
-          serverId,
-          taskId,
-        )
-      : stmt.run(
-          status,
-          nowMs,
-          opts.resultSha256 ?? null,
-          opts.resultIsError ? 1 : 0,
-          opts.errorJson ?? null,
-          nowMs,
-          nowMs,
-          serverId,
-          taskId,
-        );
+    const args: Array<string | number | null> = [status];
+    if (!opts.preserveStopRequestedAt) args.push(nowMs);
+    if (confirmRemoteStop) args.push(nowMs);
+    args.push(
+      opts.resultSha256 ?? null,
+      opts.resultIsError ? 1 : 0,
+      opts.errorJson ?? null,
+      nowMs,
+      nowMs,
+      serverId,
+      taskId,
+    );
+    const res = stmt.run(...args);
     return Number(res.changes) === 1;
   }
 

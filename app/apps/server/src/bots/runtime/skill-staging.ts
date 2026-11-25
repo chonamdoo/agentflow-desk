@@ -40,7 +40,7 @@ export interface StagedSkillFile {
   readonly contentBase64: string;
 }
 
-export interface StagedSkillFilesEnvelope {
+interface StagedSkillFilesEnvelope {
   readonly schema: 1;
   readonly routeMode: "native" | "shim";
   readonly shimId: string | null;
@@ -347,6 +347,10 @@ export function ensureBotSkillStagingSchema(db: DatabaseSync, skipSchemaInit = f
           manifest_sha256 TEXT NOT NULL,
           tree_sha256 TEXT NOT NULL,
           is_dynamic INTEGER NOT NULL DEFAULT 0 CHECK (is_dynamic IN (0, 1)),
+          route_mode TEXT CHECK (route_mode IS NULL OR route_mode IN ('native', 'shim')),
+          shim_id TEXT,
+          run_id TEXT,
+          approval_id TEXT,
           files_json TEXT NOT NULL CHECK (json_valid(files_json)),
           status TEXT NOT NULL CHECK (status IN ('staged', 'verified', 'rejected', 'promoted')),
           created_at INTEGER NOT NULL,
@@ -367,13 +371,17 @@ interface RawStagingRow {
   readonly manifest_sha256: string;
   readonly tree_sha256: string;
   readonly is_dynamic: number;
+  readonly route_mode?: "native" | "shim" | null;
+  readonly shim_id?: string | null;
+  readonly run_id?: string | null;
+  readonly approval_id?: string | null;
   readonly files_json: string;
   readonly status: StagedSkillRecord["status"];
   readonly created_at: number;
   readonly updated_at: number;
 }
 
-export function parseStagedFilesEnvelope(filesJson: string): StagedSkillFilesEnvelope {
+function parseStagedFilesEnvelope(filesJson: string): StagedSkillFilesEnvelope {
   const parsed = JSON.parse(filesJson) as unknown;
   if (Array.isArray(parsed)) {
     return {
@@ -404,6 +412,14 @@ export function parseStagedFilesEnvelope(filesJson: string): StagedSkillFilesEnv
 
 function mapStagingRow(row: RawStagingRow): StagedSkillRecord {
   const envelope = parseStagedFilesEnvelope(row.files_json);
+  const routeMode =
+    row.route_mode === "shim" || row.route_mode === "native" ? row.route_mode : envelope.routeMode;
+  const shimId = row.shim_id !== undefined && row.shim_id !== null ? row.shim_id : envelope.shimId;
+  const runId = row.run_id !== undefined && row.run_id !== null ? row.run_id : envelope.runId;
+  const approvalId =
+    row.approval_id !== undefined && row.approval_id !== null
+      ? row.approval_id
+      : envelope.approvalId;
   return {
     stagingId: row.staging_id,
     botId: row.bot_id,
@@ -412,10 +428,10 @@ function mapStagingRow(row: RawStagingRow): StagedSkillRecord {
     manifestSha256: row.manifest_sha256,
     treeSha256: row.tree_sha256,
     isDynamic: row.is_dynamic === 1,
-    routeMode: envelope.routeMode,
-    shimId: envelope.shimId,
-    runId: envelope.runId,
-    approvalId: envelope.approvalId,
+    routeMode,
+    shimId,
+    runId,
+    approvalId,
     files: envelope.files,
     status: row.status,
     createdAt: row.created_at,
@@ -554,13 +570,14 @@ export class SkillStagingService {
       if (isDynamic) {
         const priorRows = this.db
           .prepare(
-            `SELECT staging_id, tree_sha256, files_json
+            `SELECT staging_id, tree_sha256, approval_id, files_json
              FROM bot_skill_staging
              WHERE bot_id = ? AND server_id = ? AND skill_uri = ?`,
           )
           .all(input.botId, input.serverId, skill.uri) as Array<{
           readonly staging_id: string;
           readonly tree_sha256: string;
+          readonly approval_id: string | null;
           readonly files_json: string;
         }>;
         const hasBotApprovals = Boolean(
@@ -573,22 +590,13 @@ export class SkillStagingService {
         for (const prior of priorRows) {
           if (prior.tree_sha256 === treeSha256) continue;
           const priorEnv = parseStagedFilesEnvelope(prior.files_json);
-          if (hasBotApprovals && priorEnv.approvalId) {
+          const linkedApprovalId = prior.approval_id ?? priorEnv.approvalId;
+          if (hasBotApprovals && linkedApprovalId) {
             this.db
               .prepare(
                 "UPDATE bot_approvals SET status = 'void' WHERE approval_id = ? AND status IN ('pending', 'approved')",
               )
-              .run(priorEnv.approvalId);
-          }
-          if (hasBotApprovals && (priorEnv.runId || input.runId)) {
-            const targetRunId = priorEnv.runId ?? input.runId;
-            if (targetRunId) {
-              this.db
-                .prepare(
-                  "UPDATE bot_approvals SET status = 'void' WHERE bot_id = ? AND run_id = ? AND action_class = 'write_scoped' AND status IN ('pending', 'approved')",
-                )
-                .run(input.botId, targetRunId);
-            }
+              .run(linkedApprovalId);
           }
         }
       }
@@ -597,11 +605,15 @@ export class SkillStagingService {
         .prepare(
           `INSERT INTO bot_skill_staging (
             staging_id, bot_id, server_id, skill_uri, manifest_sha256, tree_sha256,
-            is_dynamic, files_json, status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)
+            is_dynamic, route_mode, shim_id, run_id, approval_id, files_json, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)
           ON CONFLICT(bot_id, server_id, skill_uri, tree_sha256) DO UPDATE SET
             manifest_sha256 = excluded.manifest_sha256,
             is_dynamic = excluded.is_dynamic,
+            route_mode = excluded.route_mode,
+            shim_id = excluded.shim_id,
+            run_id = excluded.run_id,
+            approval_id = COALESCE(excluded.approval_id, bot_skill_staging.approval_id),
             files_json = excluded.files_json,
             status = 'staged',
             updated_at = excluded.updated_at`,
@@ -614,6 +626,10 @@ export class SkillStagingService {
           manifestSha256,
           treeSha256,
           isDynamic ? 1 : 0,
+          provenance.routeMode,
+          provenance.shimId,
+          input.runId ?? null,
+          input.approvalId ?? null,
           JSON.stringify(filesEnvelope),
           nowMs,
           nowMs,
@@ -795,9 +811,15 @@ export class SkillStagingService {
       };
       this.db
         .prepare(
-          "UPDATE bot_skill_staging SET status = 'promoted', files_json = ?, updated_at = ? WHERE staging_id = ?",
+          "UPDATE bot_skill_staging SET status = 'promoted', run_id = ?, approval_id = ?, files_json = ?, updated_at = ? WHERE staging_id = ?",
         )
-        .run(JSON.stringify(updatedEnvelope), nowMs, staged.stagingId);
+        .run(
+          input.runId,
+          input.approvalId,
+          JSON.stringify(updatedEnvelope),
+          nowMs,
+          staged.stagingId,
+        );
 
       return {
         ok: true,

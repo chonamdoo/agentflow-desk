@@ -270,6 +270,16 @@ function transitionRunEstoppedInTx(
   return true;
 }
 
+function computeSendIntentInputKey(
+  needsYouCardId: string,
+  inputRequestsJson: string | null,
+): string {
+  return canonicalJsonSha256({
+    needsYouCardId,
+    inputRequestsJson,
+  });
+}
+
 function createInputRequiredCardInTx(opts: {
   readonly db: DatabaseSync;
   readonly botId: string;
@@ -694,6 +704,7 @@ export class McpTasksRuntime {
         let nextSendIntentState = latest.sendIntentState;
         let nextNeedsYouCardId = latest.needsYouCardId;
         const wasReconcileRequired = latest.sendIntentState === "reconcile_required";
+        const wasAcked = latest.sendIntentState === "acked";
 
         if (wasReconcileRequired) {
           if (remote.status === "input_required") {
@@ -703,13 +714,14 @@ export class McpTasksRuntime {
           }
         }
 
-        let nextInputRequestsJson = latest.inputRequestsJson;
+        let nextInputRequestsJson =
+          remote.status === "input_required" ? latest.inputRequestsJson : null;
         if (remote.inputRequests !== undefined) {
           nextInputRequestsJson = JSON.stringify(remote.inputRequests);
         }
 
         if (remote.status === "input_required") {
-          if (!nextNeedsYouCardId || wasReconcileRequired) {
+          if (!nextNeedsYouCardId || wasReconcileRequired || wasAcked) {
             nextNeedsYouCardId = createInputRequiredCardInTx({
               db: this.db,
               botId: latest.botId,
@@ -720,6 +732,7 @@ export class McpTasksRuntime {
               inputRequests: remote.inputRequests,
               nowMs: applyNow,
             });
+            nextSendIntentState = null;
           }
           transitionRunNeedsYouInTx(
             this.db,
@@ -733,6 +746,8 @@ export class McpTasksRuntime {
             },
             this.now,
           );
+        } else {
+          nextNeedsYouCardId = null;
         }
 
         const resultSha256 =
@@ -834,6 +849,10 @@ export class McpTasksRuntime {
       if (task.sendIntentState === "reconcile_required") {
         return { ok: false as const, code: "reconcile_required" };
       }
+      const inputKey = computeSendIntentInputKey(task.needsYouCardId, task.inputRequestsJson);
+      if (task.sendIntentState === "acked" && task.sendIntentInputKey === inputKey) {
+        return { ok: false as const, code: "send_intent_in_flight" };
+      }
       if (!validateTaskInputResponses(task.inputRequestsJson, input.inputResponses)) {
         return { ok: false as const, code: "invalid_input_keys" };
       }
@@ -885,6 +904,7 @@ export class McpTasksRuntime {
            SET send_intent_id = ?,
                send_intent_state = 'pending',
                send_intent_payload_sha256 = ?,
+               send_intent_input_key = ?,
                updated_at = ?
            WHERE server_id = ?
              AND task_id = ?
@@ -894,11 +914,18 @@ export class McpTasksRuntime {
              AND needs_you_card_id = ?
              AND terminal_at IS NULL
              AND status = 'input_required'
-             AND send_intent_state IS NULL`,
+             AND (
+               send_intent_state IS NULL
+               OR (
+                 send_intent_state = 'acked'
+                 AND (send_intent_input_key IS NULL OR send_intent_input_key != ?)
+               )
+             )`,
         )
         .run(
           sendIntentId,
           expectedPayloadSha256,
+          inputKey,
           nowMs,
           task.serverId,
           task.taskId,
@@ -906,6 +933,7 @@ export class McpTasksRuntime {
           task.runId,
           task.stepId,
           task.needsYouCardId,
+          inputKey,
         );
 
       if (Number(upd.changes) !== 1) {
@@ -1007,6 +1035,37 @@ export class McpTasksRuntime {
                 remote.content ?? { status: remote.status, isError: remote.isError === true },
               )
             : latest.resultSha256;
+        let nextNeedsYouCardId: string | null = null;
+        let nextSendIntentState: "acked" | null = "acked";
+        const nextInputRequestsJson: string | null =
+          remote.inputRequests !== undefined ? JSON.stringify(remote.inputRequests) : null;
+
+        if (remote.status === "input_required") {
+          nextNeedsYouCardId = createInputRequiredCardInTx({
+            db: this.db,
+            botId: latest.botId,
+            runId: latest.runId,
+            stepId: latest.stepId,
+            serverId: latest.serverId,
+            taskId: latest.taskId,
+            inputRequests: remote.inputRequests,
+            nowMs: reconcileNow,
+          });
+          nextSendIntentState = null;
+          transitionRunNeedsYouInTx(
+            this.db,
+            latest.runId,
+            "mcp_task_input_required",
+            {
+              serverId: latest.serverId,
+              taskId: latest.taskId,
+              taint: 1,
+              needsYouCardId: nextNeedsYouCardId,
+            },
+            this.now,
+          );
+        }
+
         this.store.applyPollUpdateIfNonTerminal({
           serverId: latest.serverId,
           taskId: latest.taskId,
@@ -1015,12 +1074,9 @@ export class McpTasksRuntime {
           remotePollIntervalMs: remote.pollIntervalMs ?? latest.remotePollIntervalMs,
           effectivePollIntervalMs,
           nextPollAt: reconcileNow + effectivePollIntervalMs,
-          inputRequestsJson:
-            remote.inputRequests !== undefined
-              ? JSON.stringify(remote.inputRequests)
-              : latest.inputRequestsJson,
-          needsYouCardId: latest.needsYouCardId,
-          sendIntentState: "acked",
+          inputRequestsJson: nextInputRequestsJson,
+          needsYouCardId: nextNeedsYouCardId,
+          sendIntentState: nextSendIntentState,
           resultSha256,
           resultIsError: remote.isError === true,
           errorJson:
@@ -1057,7 +1113,12 @@ export class McpTasksRuntime {
     readonly action?: string;
     readonly actionClass?: "write_external" | "bot_contact";
   }): Promise<SubmitTaskApprovalResult> {
-    if (!input.approvalId || typeof input.policyEpoch !== "number") {
+    if (
+      !input.approvalId ||
+      typeof input.policyEpoch !== "number" ||
+      !Number.isInteger(input.policyEpoch) ||
+      input.policyEpoch <= 0
+    ) {
       return { ok: false, code: "approval_required" };
     }
     return this.submitTaskApprovalResponse({
@@ -1115,6 +1176,7 @@ export class McpTasksRuntime {
           stopNow,
           {
             preserveStopRequestedAt: true,
+            confirmRemoteStop: true,
             resultSha256: remoteResultSha256,
             resultIsError: remoteIsError,
           },
@@ -1149,6 +1211,7 @@ export class McpTasksRuntime {
             confirmNow,
             {
               preserveStopRequestedAt: true,
+              confirmRemoteStop: true,
               resultSha256:
                 remote.content !== undefined ? canonicalJsonSha256(remote.content) : null,
               resultIsError: remote.isError === true,
@@ -1158,9 +1221,29 @@ export class McpTasksRuntime {
         return true;
       }
     } catch {
-      return this.cancelSingleTaskBounded(task, timeoutMs);
+      const retryNow = this.now();
+      runInSavepointTx(this.db, () => {
+        transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+        this.store.bumpNextPollIfNonTerminal(
+          task.serverId,
+          task.taskId,
+          retryNow + task.effectivePollIntervalMs,
+          retryNow,
+        );
+      });
+      return false;
     }
-    return this.cancelSingleTaskBounded(task, timeoutMs);
+    const retryNow = this.now();
+    runInSavepointTx(this.db, () => {
+      transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+      this.store.bumpNextPollIfNonTerminal(
+        task.serverId,
+        task.taskId,
+        retryNow + task.effectivePollIntervalMs,
+        retryNow,
+      );
+    });
+    return false;
   }
 
   async handleEstop(

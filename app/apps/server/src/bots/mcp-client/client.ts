@@ -70,52 +70,126 @@ interface JsonRpcPayload {
   error?: { code?: number; message?: string };
 }
 
+function extractJsonRpcPayloadForId(candidate: unknown, expectedId: number): JsonRpcPayload | null {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return null;
+  }
+  const parsed = candidate as JsonRpcPayload;
+  if (parsed.id !== expectedId) {
+    return null;
+  }
+  if (!("result" in parsed || "error" in parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+function tryParseJsonRpcText(jsonText: string, expectedId: number): JsonRpcPayload | null {
+  const trimmed = jsonText.trim();
+  if (!trimmed || trimmed === "[DONE]") return null;
+  try {
+    return extractJsonRpcPayloadForId(JSON.parse(trimmed), expectedId);
+  } catch {
+    return null;
+  }
+}
+
+function parseSseBlockForId(block: string, expectedId: number): JsonRpcPayload | null {
+  if (!block.trim()) return null;
+  const dataLines: string[] = [];
+  for (const line of block.split("\n")) {
+    if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return tryParseJsonRpcText(dataLines.join("\n"), expectedId);
+}
+
 function parseSseJsonRpcResponse(rawText: string, expectedId: number): JsonRpcPayload | null {
   const normalized = rawText.replace(/\r\n/g, "\n");
-  const blocks = normalized.split("\n\n");
-  let fallback: JsonRpcPayload | null = null;
-
-  for (const block of blocks) {
-    if (!block.trim()) continue;
-    const dataLines: string[] = [];
-    for (const line of block.split("\n")) {
-      if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length === 0) continue;
-    const jsonText = dataLines.join("\n").trim();
-    if (!jsonText || jsonText === "[DONE]") continue;
-    let parsed: JsonRpcPayload;
-    try {
-      parsed = JSON.parse(jsonText) as JsonRpcPayload;
-    } catch {
-      continue;
-    }
-    if (parsed.id === expectedId) {
-      return parsed;
-    }
-    if (!fallback && ("result" in parsed || "error" in parsed)) {
-      fallback = parsed;
-    }
+  for (const block of normalized.split("\n\n")) {
+    const matched = parseSseBlockForId(block, expectedId);
+    if (matched) return matched;
   }
-
   for (const line of normalized.split("\n")) {
     if (!line.startsWith("data:")) continue;
-    const jsonText = line.slice(5).trim();
-    if (!jsonText || jsonText === "[DONE]") continue;
-    let parsed: JsonRpcPayload | null = null;
-    try {
-      parsed = JSON.parse(jsonText) as JsonRpcPayload;
-    } catch {
-      parsed = null;
-    }
-    if (!parsed || typeof parsed !== "object") continue;
-    if (parsed.id === expectedId) return parsed;
-    if (!fallback && ("result" in parsed || "error" in parsed)) fallback = parsed;
+    const matched = tryParseJsonRpcText(line.slice(5), expectedId);
+    if (matched) return matched;
   }
+  return null;
+}
 
-  return fallback;
+async function readSseJsonRpcResponse(
+  response: Response,
+  expectedId: number,
+): Promise<JsonRpcPayload | null> {
+  if (!response.body) {
+    return parseSseJsonRpcResponse(await response.text(), expectedId);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let pendingDataLines: string[] = [];
+
+  const flushPendingEvent = (): JsonRpcPayload | null => {
+    if (pendingDataLines.length === 0) return null;
+    const raw = pendingDataLines.join("\n");
+    pendingDataLines = [];
+    return tryParseJsonRpcText(raw, expectedId);
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let newlineIdx = buffer.indexOf("\n");
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          if (line.trim() === "") {
+            const matched = flushPendingEvent();
+            if (matched) {
+              await reader.cancel().catch(() => undefined);
+              return matched;
+            }
+          } else if (line.startsWith("data:")) {
+            const dataPayload = line.slice(5).trimStart();
+            pendingDataLines.push(dataPayload);
+            if (pendingDataLines.length === 1 && dataPayload !== "[DONE]") {
+              try {
+                const immediate = extractJsonRpcPayloadForId(JSON.parse(dataPayload), expectedId);
+                if (immediate) {
+                  await reader.cancel().catch(() => undefined);
+                  return immediate;
+                }
+              } catch {
+                pendingDataLines = pendingDataLines.slice();
+              }
+            }
+          }
+          newlineIdx = buffer.indexOf("\n");
+        }
+      }
+      if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, "\n");
+        if (buffer.length > 0) {
+          for (const tailLine of buffer.split("\n")) {
+            if (tailLine.trim() === "") {
+              const matched = flushPendingEvent();
+              if (matched) return matched;
+            } else if (tailLine.startsWith("data:")) {
+              pendingDataLines.push(tailLine.slice(5).trimStart());
+            }
+          }
+        }
+        return flushPendingEvent();
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export class HttpMcpTransport implements McpTransport {
@@ -179,6 +253,18 @@ export class HttpMcpTransport implements McpTransport {
       headers["mcp-name"] = req.mcpName;
     }
 
+    const sseAbortController = new AbortController();
+    const onCallerAbort = (): void => {
+      sseAbortController.abort();
+    };
+    if (req.signal) {
+      if (req.signal.aborted) {
+        sseAbortController.abort();
+      } else {
+        req.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+
     let response: Response;
     try {
       response = await this.fetchFn(target.url, {
@@ -191,9 +277,10 @@ export class HttpMcpTransport implements McpTransport {
           params: req.params,
         }),
         redirect: "manual",
-        signal: req.signal,
+        signal: sseAbortController.signal,
       });
     } catch (err) {
+      req.signal?.removeEventListener("abort", onCallerAbort);
       if (err instanceof McpClientError) throw err;
       throw new McpClientError(
         "upstream_unreachable",
@@ -202,9 +289,13 @@ export class HttpMcpTransport implements McpTransport {
     }
 
     if (response.status >= 300 && response.status < 400) {
+      req.signal?.removeEventListener("abort", onCallerAbort);
+      sseAbortController.abort();
       throw new McpClientError("redirect_blocked", "redirect_blocked");
     }
     if (!response.ok) {
+      req.signal?.removeEventListener("abort", onCallerAbort);
+      sseAbortController.abort();
       const statusCode =
         response.status === 401 || response.status === 403
           ? "unauthorized"
@@ -218,21 +309,34 @@ export class HttpMcpTransport implements McpTransport {
     let payload: JsonRpcPayload;
     try {
       if (contentType.includes("text/event-stream")) {
-        const sseText = await response.text();
-        const parsed = parseSseJsonRpcResponse(sseText, id);
+        const parsed = await readSseJsonRpcResponse(response, id);
+        sseAbortController.abort();
         if (!parsed) {
-          throw new McpClientError("upstream_error", "empty_sse_response");
+          throw new McpClientError("upstream_error", "mismatched_or_empty_sse_response");
         }
         payload = parsed;
       } else {
-        payload = (await response.json()) as JsonRpcPayload;
+        const rawJson = (await response.json()) as unknown;
+        const matched = Array.isArray(rawJson)
+          ? rawJson.reduce<JsonRpcPayload | null>(
+              (acc, item) => acc ?? extractJsonRpcPayloadForId(item, id),
+              null,
+            )
+          : extractJsonRpcPayloadForId(rawJson, id);
+        if (!matched) {
+          throw new McpClientError("upstream_error", "mismatched_rpc_id");
+        }
+        payload = matched;
       }
     } catch (err) {
+      sseAbortController.abort();
       if (err instanceof McpClientError) throw err;
       throw new McpClientError(
         "upstream_error",
         err instanceof Error ? err.message : "invalid_response_payload",
       );
+    } finally {
+      req.signal?.removeEventListener("abort", onCallerAbort);
     }
 
     if (payload.error) {
@@ -426,6 +530,36 @@ export class OutboundMcpClient {
       signal: input.signal,
     });
     return normalizeMcpTaskWire(cfg.protocolVersion, raw, "cancel");
+  }
+
+  async toolsList(
+    serverId: string,
+    opts: { readonly signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    const cfg = this.getServerConfig(serverId);
+    return this.transport.send({
+      serverId,
+      protocolVersion: cfg.protocolVersion,
+      sessionId: cfg.sessionId,
+      method: "tools/list",
+      params: {},
+      signal: opts.signal,
+    });
+  }
+
+  async resourcesList(
+    serverId: string,
+    opts: { readonly signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    const cfg = this.getServerConfig(serverId);
+    return this.transport.send({
+      serverId,
+      protocolVersion: cfg.protocolVersion,
+      sessionId: cfg.sessionId,
+      method: "resources/list",
+      params: {},
+      signal: opts.signal,
+    });
   }
 
   async skillsList(

@@ -30,9 +30,9 @@ import { type ArtifactVault, MemoryArtifactVault } from "../receipts/receipt-val
 import { storeDeliverableArtifact } from "./bot-run-shared";
 
 export const MAX_BOT_MCP_FILE_HOSTS = 50;
-export const DEFAULT_MAX_FILE_TRANSFER_BYTES = 16 * 1024 * 1024;
-export const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 30_000;
-export const LARGE_UPLOAD_CREDENTIALS_THRESHOLD_BYTES = 1024 * 1024;
+const DEFAULT_MAX_FILE_TRANSFER_BYTES = 16 * 1024 * 1024;
+const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 30_000;
+const LARGE_UPLOAD_CREDENTIALS_THRESHOLD_BYTES = 1024 * 1024;
 
 const FORBIDDEN_MCP_FILE_HEADERS = new Set([
   "authorization",
@@ -71,7 +71,7 @@ function resolveProvidersRedactMcpTarget(): ProvidersRedactMcpTargetFn | null {
     : null;
 }
 
-export function computeTargetRef(url: string | undefined): string | null {
+function computeTargetRef(url: string | undefined): string | null {
   if (!url) return null;
   return createHash("sha256").update(url, "utf8").digest("hex").slice(0, 16);
 }
@@ -173,7 +173,7 @@ export function ensureBotMcpFileHostsSchema(db: DatabaseSync, skipSchemaInit = f
   );
 }
 
-export function normalizeAllowedFileHost(rawHost: string): string {
+function normalizeAllowedFileHost(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase().replace(/\.+$/, "");
   if (trimmed.length === 0 || /[\0\r\n/@\\?\s#:]/.test(trimmed)) {
     throw new McpFileBridgeError("invalid_host", "register_host");
@@ -218,9 +218,7 @@ export function isBotMcpFileHostAllowed(
   return Boolean(row);
 }
 
-export function assertAllowedFileHeaders(
-  headers: Readonly<Record<string, string>> | undefined,
-): void {
+function assertAllowedFileHeaders(headers: Readonly<Record<string, string>> | undefined): void {
   if (!headers) return;
   for (const key of Object.keys(headers)) {
     if (FORBIDDEN_MCP_FILE_HEADERS.has(key.trim().toLowerCase())) {
@@ -229,7 +227,7 @@ export function assertAllowedFileHeaders(
   }
 }
 
-export function assertUploadCredentialsAllowed(input: {
+function assertUploadCredentialsAllowed(input: {
   readonly credentials: "omit" | "include";
   readonly targetUrl: URL;
   readonly connectorOrigin?: string;
@@ -371,13 +369,34 @@ function executePinnedHttpsTransfer(input: {
       (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {
-          res.resume();
+          res.destroy();
+          req.destroy();
           finishReject("redirect_blocked");
           return;
+        }
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          req.destroy();
+          finishReject("upstream_http_error");
+          return;
+        }
+        const rawContentLength = res.headers["content-length"];
+        const contentLengthVal = Array.isArray(rawContentLength)
+          ? rawContentLength[0]
+          : rawContentLength;
+        if (contentLengthVal !== undefined) {
+          const parsedLength = Number.parseInt(contentLengthVal, 10);
+          if (Number.isFinite(parsedLength) && parsedLength > input.maxResponseBytes) {
+            res.destroy();
+            req.destroy();
+            finishReject("size_limit_exceeded");
+            return;
+          }
         }
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         res.on("data", (chunk: Buffer) => {
+          if (settled) return;
           totalBytes += chunk.length;
           if (totalBytes > input.maxResponseBytes) {
             res.destroy();
@@ -650,6 +669,106 @@ export class McpFileBridge {
     }
   }
 
+  private async runBoundedUrlTransfer(input: {
+    readonly botId: string;
+    readonly rawUrl: string;
+    readonly method: string;
+    readonly headers: Record<string, string>;
+    readonly body?: Uint8Array;
+    readonly credentials: "omit" | "include";
+    readonly maxResponseBytes: number;
+    readonly timeoutMs: number;
+    readonly event: string;
+    readonly signal?: AbortSignal;
+    readonly beforeSend?: (validatedUrl: URL) => void;
+  }): Promise<{ readonly status: number; readonly body: Buffer }> {
+    const controller = new AbortController();
+    const unlinkAbort = linkAbortSignal(input.signal, controller);
+    let timedOut = false;
+    const startedAt = Date.now();
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("transfer_timeout"));
+    }, input.timeoutMs);
+    deadlineTimer.unref?.();
+
+    const raceWithDeadline = <T>(promise: Promise<T>): Promise<T> =>
+      new Promise<T>((resolvePromise, rejectPromise) => {
+        if (controller.signal.aborted) {
+          rejectPromise(
+            new McpFileBridgeError(
+              timedOut ? "transfer_timeout" : "transfer_aborted",
+              input.event,
+              input.rawUrl,
+            ),
+          );
+          return;
+        }
+        const onAbort = () => {
+          rejectPromise(
+            new McpFileBridgeError(
+              timedOut ? "transfer_timeout" : "transfer_aborted",
+              input.event,
+              input.rawUrl,
+            ),
+          );
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolvePromise(value);
+          },
+          (err) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            rejectPromise(err);
+          },
+        );
+      });
+
+    try {
+      const { url: validatedUrl, guard } = await raceWithDeadline(
+        this.validateTargetUrl(input.botId, input.rawUrl, input.event),
+      );
+      input.beforeSend?.(validatedUrl);
+      const elapsed = Date.now() - startedAt;
+      const remainingTimeoutMs = Math.max(1, input.timeoutMs - elapsed);
+      return await this.sendWithGuard({
+        validatedUrl,
+        guard,
+        method: input.method,
+        headers: input.headers,
+        body: input.body,
+        credentials: input.credentials,
+        maxResponseBytes: input.maxResponseBytes,
+        timeoutMs: remainingTimeoutMs,
+        event: input.event,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof McpFileBridgeError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : "";
+      const errCode =
+        msg === "redirect_blocked"
+          ? "redirect_blocked"
+          : msg === "size_limit_exceeded"
+            ? "size_limit_exceeded"
+            : msg === "upstream_http_error"
+              ? "upstream_http_error"
+              : msg === "transfer_timeout" || timedOut
+                ? "transfer_timeout"
+                : msg === "transfer_aborted"
+                  ? "transfer_aborted"
+                  : "upstream_error";
+      throw new McpFileBridgeError(errCode, input.event, input.rawUrl);
+    } finally {
+      clearTimeout(deadlineTimer);
+      unlinkAbort();
+    }
+  }
+
   private async sendWithGuard(input: {
     readonly validatedUrl: URL;
     readonly guard: SafeEgressGuard;
@@ -693,8 +812,17 @@ export class McpFileBridge {
         egressGuard: input.guard,
       });
       if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
         throw new McpFileBridgeError(
           "redirect_blocked",
+          input.event,
+          input.validatedUrl.toString(),
+        );
+      }
+      if (response.status < 200 || response.status >= 300) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new McpFileBridgeError(
+          "upstream_http_error",
           input.event,
           input.validatedUrl.toString(),
         );
@@ -757,25 +885,12 @@ export class McpFileBridge {
         throw new McpFileBridgeError("size_limit_exceeded", "file_upload", spec.url, data.length);
       }
 
-      const { url: validatedUrl, guard } = await this.validateTargetUrl(
-        input.botId,
-        spec.url,
-        "file_upload",
-      );
-      assertUploadCredentialsAllowed({
-        credentials: spec.credentials,
-        targetUrl: validatedUrl,
-        connectorOrigin,
-        byteLength: data.length,
-        totalUploadsInBatch: totalUploads,
-      });
-
       const sha256 = createHash("sha256").update(data).digest("hex");
       let transferRes: { readonly status: number; readonly body: Buffer };
       try {
-        transferRes = await this.sendWithGuard({
-          validatedUrl,
-          guard,
+        transferRes = await this.runBoundedUrlTransfer({
+          botId: input.botId,
+          rawUrl: spec.url,
           method: spec.method,
           headers: { ...(input.extraHeaders ?? {}) },
           body: new Uint8Array(data),
@@ -784,6 +899,15 @@ export class McpFileBridge {
           timeoutMs,
           event: "file_upload",
           signal: input.signal,
+          beforeSend: (validatedUrl) => {
+            assertUploadCredentialsAllowed({
+              credentials: spec.credentials,
+              targetUrl: validatedUrl,
+              connectorOrigin,
+              byteLength: data.length,
+              totalUploadsInBatch: totalUploads,
+            });
+          },
         });
       } catch (err) {
         if (err instanceof McpFileBridgeError) {
@@ -881,17 +1005,12 @@ export class McpFileBridge {
 
     if (input.ref.url) {
       assertAllowedFileHeaders(input.extraHeaders);
-      const { url: validatedUrl, guard } = await this.validateTargetUrl(
-        input.botId,
-        input.ref.url,
-        "file_download",
-      );
 
       let transferRes: { readonly status: number; readonly body: Buffer };
       try {
-        transferRes = await this.sendWithGuard({
-          validatedUrl,
-          guard,
+        transferRes = await this.runBoundedUrlTransfer({
+          botId: input.botId,
+          rawUrl: input.ref.url,
           method: "GET",
           headers: { ...(input.extraHeaders ?? {}) },
           credentials: "omit",

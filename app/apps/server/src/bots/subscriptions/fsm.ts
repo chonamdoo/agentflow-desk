@@ -26,6 +26,7 @@ const RustSubscriptionStepWireSchema = z.strictObject({
 });
 
 const RustSubscriptionStepErrorSchema = z.strictObject({
+  ok: z.literal(false).optional(),
   error: z.string().optional(),
   code: z.enum(["invalid_transition", "invalid_envelope"]),
   message: z.string().min(1),

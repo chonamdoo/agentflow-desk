@@ -1,4 +1,4 @@
-import type { McpTokenClaims } from "@codeden/contracts";
+import { type McpTokenClaims, redactSecrets } from "@codeden/contracts";
 import { z } from "zod";
 import { isMcpRedactionDisabledForTest, redactMcpError } from "../extensions/redact";
 import type { AppServices } from "../services/container";
@@ -45,14 +45,58 @@ export type McpExtensionMethodHandler = (
   caller: ToolCaller,
 ) => Promise<Record<string, unknown> | undefined>;
 
-function sanitizePlainObjectOutput(obj: Record<string, unknown>): Record<string, unknown> {
-  if (!("requestState" in obj)) return obj;
-  const copy: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === "requestState") continue;
-    copy[k] = v;
+const SENSITIVE_OUTPUT_KEYS = new Set(["requestState", "url", "signedUrl", "headers", "form"]);
+
+function stripSensitiveOutputValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (isMcpRedactionDisabledForTest()) {
+    return value;
   }
-  return copy;
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveOutputValue(item, seen));
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_OUTPUT_KEYS.has(k)) continue;
+      out[k] = stripSensitiveOutputValue(v, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizePlainObjectOutput(obj: Record<string, unknown>): Record<string, unknown> {
+  return stripSensitiveOutputValue(obj) as Record<string, unknown>;
+}
+
+function containsSensitiveErrorContent(message: string): boolean {
+  if (/(?:https?:|file:|data:)\S+/i.test(message)) return true;
+  if (
+    /\b(?:requestState|signedUrl|headers|form|authorization|cookie|x-amz-|bearer)\b/i.test(message)
+  ) {
+    return true;
+  }
+  if (/(?:^|[\s"'/])(?:\.env|auth\.json)\s*[=:]/i.test(message)) return true;
+  if (/[?&][a-z0-9_]+=/i.test(message)) return true;
+  if (
+    /\b(?:token|secret|password|apikey|api_key|state|auth|env|url|header|body|payload)\s*[=:]/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+  if (/\bCANARY_[A-Z0-9_]+/i.test(message)) return true;
+  if (/\b(?:sk|pk|rk|ghp|gho|glpat|xoxb|xoxp|AKIA)[_-]?[A-Za-z0-9]{16,}/i.test(message)) {
+    return true;
+  }
+  if (
+    /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(message)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export class ToolRegistry {
@@ -104,6 +148,10 @@ export class ToolRegistry {
     );
   }
 
+  hasExtensionDispatcher(): boolean {
+    return Boolean(this.extensionDispatcher);
+  }
+
   async dispatchExtensionMethod(
     method: string,
     params: Readonly<Record<string, unknown>>,
@@ -143,30 +191,36 @@ export class ToolRegistry {
         ...(caller.extensionHost ? { extensionHost: caller.extensionHost } : {}),
       } as never);
       if (output instanceof ToolOutput) {
+        const cleanMeta =
+          output._meta !== undefined
+            ? (stripSensitiveOutputValue(output._meta) as Record<string, unknown>)
+            : undefined;
+        const cleanStructured =
+          output.structuredContent !== undefined
+            ? (stripSensitiveOutputValue(output.structuredContent) as Record<string, unknown>)
+            : undefined;
         return {
           text: output.text,
           isError: false,
           images: output.images,
-          ...(output._meta !== undefined ? { _meta: output._meta } : {}),
-          ...(output.structuredContent !== undefined
-            ? { structuredContent: output.structuredContent }
-            : {}),
+          ...(cleanMeta !== undefined ? { _meta: cleanMeta } : {}),
+          ...(cleanStructured !== undefined ? { structuredContent: cleanStructured } : {}),
         };
       }
       if (output !== null && typeof output === "object" && !Array.isArray(output)) {
         const rec = output as Record<string, unknown>;
         const meta =
           rec._meta !== null && typeof rec._meta === "object" && !Array.isArray(rec._meta)
-            ? (rec._meta as Record<string, unknown>)
+            ? (stripSensitiveOutputValue(rec._meta) as Record<string, unknown>)
             : undefined;
         const structuredContent =
           rec.structuredContent !== null &&
           typeof rec.structuredContent === "object" &&
           !Array.isArray(rec.structuredContent)
-            ? (rec.structuredContent as Record<string, unknown>)
+            ? (stripSensitiveOutputValue(rec.structuredContent) as Record<string, unknown>)
             : undefined;
         const content = Array.isArray(rec.content)
-          ? (rec.content as Array<Record<string, unknown>>)
+          ? (stripSensitiveOutputValue(rec.content) as Array<Record<string, unknown>>)
           : undefined;
         const text =
           typeof rec.text === "string" ? rec.text : JSON.stringify(sanitizePlainObjectOutput(rec));
@@ -180,14 +234,39 @@ export class ToolRegistry {
       }
       return { text: typeof output === "string" ? output : JSON.stringify(output), isError: false };
     } catch (error) {
-      if (error instanceof ToolError || error instanceof ServiceError) {
-        return { text: error.message, isError: true };
-      }
       if (isMcpRedactionDisabledForTest()) {
+        if (error instanceof ToolError || error instanceof ServiceError) {
+          return { text: error.message, isError: true };
+        }
         this.log?.(
           `tool ${name} failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
         );
         return { text: `${name} failed: ${errorMessage(error)}`, isError: true };
+      }
+      if (error instanceof ServiceError) {
+        const redacted = redactMcpError(error, {
+          event: "mcp_tool_call_error",
+          capability: name,
+          status: error.status,
+          fallbackCode: error.code,
+        });
+        this.log?.(`tool: ${JSON.stringify(redacted)}`);
+        if (containsSensitiveErrorContent(error.message)) {
+          return { text: redacted.code ?? "internal_error", isError: true };
+        }
+        return { text: redactSecrets(error.message), isError: true };
+      }
+      if (error instanceof ToolError) {
+        const redacted = redactMcpError(error, {
+          event: "mcp_tool_call_error",
+          capability: name,
+          fallbackCode: "tool_error",
+        });
+        this.log?.(`tool: ${JSON.stringify(redacted)}`);
+        if (containsSensitiveErrorContent(error.message)) {
+          return { text: redacted.code ?? "tool_error", isError: true };
+        }
+        return { text: redactSecrets(error.message), isError: true };
       }
       const redacted = redactMcpError(error, {
         event: "mcp_tool_call_error",

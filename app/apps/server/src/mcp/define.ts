@@ -25,7 +25,7 @@ export interface ServerTool<TInput extends z.ZodType = z.ZodType, S extends Tool
     services: AppServices,
     caller?: ToolAvailabilityContext,
   ) => Promise<Record<string, string>>;
-  handler: (input: z.output<TInput>, ctx: ServerToolContext<S>) => Promise<unknown>;
+  handler(input: z.output<TInput>, ctx: ServerToolContext<S>): Promise<unknown>;
 }
 
 export interface ToolAvailabilityContext {
@@ -39,8 +39,7 @@ export function defineTool<TInput extends z.ZodType, S extends ToolScope>(
   return tool;
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: registries hold heterogeneous tools.
-export type AnyServerTool = ServerTool<any, ToolScope>;
+export type AnyServerTool = ServerTool<z.ZodType, ToolScope>;
 
 export interface ToolImage {
   data: string;

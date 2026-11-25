@@ -1,13 +1,23 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { McpFileUploadRequiredWire, McpSkillManifestWire } from "@codeden/contracts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CreateTaskResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { AfDelegationManager } from "../../src/bots/af-delegation/af-delegation";
 import {
   approveRequestRecord,
   createApprovalRequestRecord,
@@ -22,6 +32,7 @@ import {
   OutboundMcpClient,
 } from "../../src/bots/mcp-client";
 import { computeEffectivePollIntervalMs, McpTasksRuntime } from "../../src/bots/mcp-tasks";
+import { createRealAfControlBridgeAdapter } from "../../src/bots/p45-wiring/adapters";
 import { P45RunDriver } from "../../src/bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
 import {
@@ -38,7 +49,10 @@ import {
 } from "../../src/bots/runtime/skill-staging";
 import { SkillCatalogStore } from "../../src/bots/scenarios/skill-catalog-store";
 import { openDatabase } from "../../src/db/client";
-import { evaluateCapabilityGate as evaluateExtCapabilityGate } from "../../src/extensions";
+import {
+  ExtensionHost,
+  evaluateCapabilityGate as evaluateExtCapabilityGate,
+} from "../../src/extensions";
 import { defineTool, ToolOutput } from "../../src/mcp/define";
 import { createMcpHandler } from "../../src/mcp/endpoint";
 import { ToolRegistry } from "../../src/mcp/registry";
@@ -162,6 +176,7 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       { serverId: "srv-2026", protocolVersion: "2026-07-28", sessionId: "sess-26" },
     ]);
 
+    expect(() => CreateTaskResultSchema.parse(fix2025.tasks.createResponse)).not.toThrow();
     const t25 = await client.callTool({
       serverId: "srv-2025",
       toolName: "diag_tool",
@@ -385,24 +400,123 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
           },
         }),
     });
-    const roundtripRegistry = new ToolRegistry(
-      [roundtripTool],
-      {} as AppServices,
-      undefined,
-      async (method, params) => {
-        if (method === "tasks/get") {
-          return {
-            resultType: "task",
-            taskId: String(params.taskId ?? "t-rt"),
-            status: "working",
-            ttlMs: 12000,
-            _meta: { trace: "rt-2026" },
-          };
-        }
-        return undefined;
+    const roundtripRegistry = new ToolRegistry([roundtripTool], {} as AppServices);
+    const srvBotStore = new BotStore(serverDbConn.client);
+    const srvBot = srvBotStore.createBot({
+      botId: "bot-rt-1",
+      slug: "rt-worker",
+      displayName: "RT Worker",
+      kind: "specialist",
+      role: "ops",
+      soulSha256: sha256Hex("soul-rt"),
+      autonomyLevel: 2,
+      execTier: 1,
+    }).bot;
+    const srvRuntime = new BotRunRuntime(serverDbConn.client, {
+      vault: new MemoryArtifactVault(),
+      skipSchemaInit: true,
+      approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+    });
+    const srvRunId = "run-rt-1";
+    srvRuntime.createRun({
+      runId: srvRunId,
+      botId: srvBot.botId,
+      domain: "custom",
+      chainId: "chain-rt-1",
+      rootPrincipal: "owner-1",
+      taint: false,
+      authorityCeiling: 2,
+      policyEpoch: srvBot.policyEpoch,
+    });
+    srvRuntime.transitionRun(srvRunId, "RUNNING", { reasonCode: "rt_start" });
+    const upstreamTaskMock = new OutboundMcpClient(
+      {
+        async send(req) {
+          if (req.method === "tasks/update") {
+            return {
+              resultType: "task",
+              taskId: String(req.params.taskId),
+              status: "working",
+              ttlMs: 12_000,
+              pollIntervalMs: 300,
+            };
+          }
+          if (req.method === "tasks/get") {
+            return {
+              resultType: "complete",
+              taskId: String(req.params.taskId),
+              status: "completed",
+              ttlMs: null,
+              isError: false,
+              content: [{ type: "text", text: "remote done" }],
+            };
+          }
+          if (req.method === "tasks/cancel") {
+            return {
+              resultType: "complete",
+              taskId: String(req.params.taskId),
+              status: "cancelled",
+              ttlMs: null,
+            };
+          }
+          throw new Error(`unexpected ${req.method}`);
+        },
       },
+      [{ serverId: "srv-loopback", protocolVersion: "2026-07-28" }],
     );
-    const mcpHandler = createMcpHandler({ tokens: srvTokens, registry: roundtripRegistry });
+    const srvTasksRt = new McpTasksRuntime({
+      db: serverDbConn.client,
+      mcpClient: upstreamTaskMock,
+    });
+    await srvTasksRt.startTaskFromToolResult({
+      serverId: "srv-loopback",
+      botId: srvBot.botId,
+      runId: srvRunId,
+      stepId: "step-rt-1",
+      toolName: "echo_meta_tool",
+      routeMode: "native",
+      task: {
+        protocolVersion: "2026-07-28",
+        resultType: "task",
+        taskId: "t-rt-2026",
+        status: "input_required",
+        statusMessage: "need approval",
+        createdAt: null,
+        lastUpdatedAt: null,
+        ttlMs: 12000,
+        pollIntervalMs: 300,
+        inputRequests: [{ key: "confirm_rt", prompt: "Approve?" }],
+      },
+    });
+    const rtApproval = srvTasksRt.createTaskInputApproval({
+      serverId: "srv-loopback",
+      taskId: "t-rt-2026",
+      inputResponses: { confirm_rt: "approved" },
+    });
+    approveRequestRecord(serverDbConn.client, rtApproval.approvalId, {
+      approvedBy: "owner-1",
+      channel: "desktop",
+      paired: true,
+      biometricVerified: true,
+      nowMs: Date.now(),
+    });
+    const rtExtHost = new ExtensionHost({
+      mcpTasksRuntime: srvTasksRt,
+      ports: {
+        skillGate: {
+          listSkills: async () => [{ uri: "skill://remote/demo/SKILL.md", name: "demo" }],
+          readSkillResource: async (input) => ({
+            contents: [{ uri: String(input.uri ?? ""), text: "demo skill body" }],
+          }),
+        },
+      },
+    });
+    await rtExtHost.init();
+    const mcpHandler = createMcpHandler({
+      tokens: srvTokens,
+      registry: roundtripRegistry,
+      extensionHost: rtExtHost,
+    });
     const httpSrv = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -424,9 +538,43 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       res.end(Buffer.from(await webRes.arrayBuffer()));
     });
     await new Promise<void>((resolveListen) => httpSrv.listen(0, "127.0.0.1", resolveListen));
+    let sseStreamCancelCount = 0;
+    const sseSrv = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number | string };
+      if (req.url === "/sse-infinite") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream");
+        res.write(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 999999, result: { wrong: true } })}\n\n`,
+        );
+        res.write(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { ok: true, matchedId: rpc.id } })}\n\n`,
+        );
+        res.on("close", () => {
+          sseStreamCancelCount += 1;
+        });
+        return;
+      }
+      if (req.url === "/sse-mismatch") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream");
+        res.end(
+          `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 888888, result: { wrong: true } })}\n\n`,
+        );
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 777777, result: { wrong: true } }));
+    });
+    await new Promise<void>((resolveListen) => sseSrv.listen(0, "127.0.0.1", resolveListen));
     try {
       const addr = httpSrv.address() as { port: number };
       const endpointUrl = `http://127.0.0.1:${addr.port}/mcp`;
+      const sseAddr = sseSrv.address() as { port: number };
+      const sseBaseUrl = `http://127.0.0.1:${sseAddr.port}`;
 
       const sdkTransport = new StreamableHTTPClientTransport(new URL(endpointUrl), {
         requestInit: { headers: { authorization: `Bearer ${srvBearer}` } },
@@ -445,10 +593,21 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       await sdkTransport.close();
 
       const outboundTransport = new HttpMcpTransport({
-        resolveEndpoint: () => ({
-          url: endpointUrl,
-          headers: { authorization: `Bearer ${srvBearer}` },
-        }),
+        resolveEndpoint: (srvId) => {
+          if (srvId === "srv-sse-inf") {
+            return { url: `${sseBaseUrl}/sse-infinite` };
+          }
+          if (srvId === "srv-sse-bad") {
+            return { url: `${sseBaseUrl}/sse-mismatch` };
+          }
+          if (srvId === "srv-json-bad") {
+            return { url: `${sseBaseUrl}/json-mismatch` };
+          }
+          return {
+            url: endpointUrl,
+            headers: { authorization: `Bearer ${srvBearer}` },
+          };
+        },
       });
       const outbound = new OutboundMcpClient(outboundTransport);
       outbound.registerServer({
@@ -459,6 +618,25 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         headers: { authorization: `Bearer ${srvBearer}` },
         capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
       });
+      outbound.registerServer({
+        serverId: "srv-sse-inf",
+        protocolVersion: "2026-07-28",
+        url: `${sseBaseUrl}/sse-infinite`,
+      });
+      outbound.registerServer({
+        serverId: "srv-sse-bad",
+        protocolVersion: "2026-07-28",
+        url: `${sseBaseUrl}/sse-mismatch`,
+      });
+      outbound.registerServer({
+        serverId: "srv-json-bad",
+        protocolVersion: "2026-07-28",
+        url: `${sseBaseUrl}/json-mismatch`,
+      });
+
+      const discoveredCaps = await outbound.discover("srv-loopback");
+      expect(discoveredCaps.tasks).toBeDefined();
+
       const loopbackCall = await outbound.callTool({
         serverId: "srv-loopback",
         toolName: "echo_meta_tool",
@@ -473,9 +651,81 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         taskId: "t-rt-2026",
       });
       expect(loopbackTask.taskId).toBe("t-rt-2026");
-      expect(loopbackTask.meta?.trace).toBe("rt-2026");
+      expect(loopbackTask.status).toBe("input_required");
+
+      const listRes = (await outboundTransport.send({
+        serverId: "srv-loopback",
+        protocolVersion: "2026-07-28",
+        method: "tasks/list",
+        params: {},
+      })) as { tasks: Array<{ taskId: string }> };
+      expect(listRes.tasks.some((t) => t.taskId === "t-rt-2026")).toBe(true);
+
+      const deniedHttpUpdate = (await outboundTransport.send({
+        serverId: "srv-loopback",
+        protocolVersion: "2026-07-28",
+        method: "tasks/update",
+        params: {
+          serverId: "srv-loopback",
+          taskId: "t-rt-2026",
+          inputResponses: { confirm_rt: "approved" },
+        },
+      })) as { ok: boolean; code?: string };
+      expect(deniedHttpUpdate.ok).toBe(false);
+      expect(deniedHttpUpdate.code).toBe("approval_required");
+
+      const allowedHttpUpdate = (await outboundTransport.send({
+        serverId: "srv-loopback",
+        protocolVersion: "2026-07-28",
+        method: "tasks/update",
+        params: {
+          serverId: "srv-loopback",
+          taskId: "t-rt-2026",
+          approvalId: rtApproval.approvalId,
+          policyEpoch: srvBot.policyEpoch,
+          inputResponses: { confirm_rt: "approved" },
+        },
+      })) as { ok: boolean };
+      expect(allowedHttpUpdate.ok).toBe(true);
+
+      const skillsListHttp = (await outbound.skillsList("srv-loopback")) as unknown[];
+      expect(skillsListHttp.length).toBe(1);
+      const readHttp = await outbound.resourcesRead({
+        serverId: "srv-loopback",
+        uri: "skill://remote/demo/SKILL.md",
+      });
+      expect(readHttp.contents[0]?.text).toBe("demo skill body");
+
+      const infSseRes = (await outboundTransport.send({
+        serverId: "srv-sse-inf",
+        protocolVersion: "2026-07-28",
+        method: "tools/list",
+        params: {},
+      })) as { ok: boolean; matchedId: number };
+      expect(infSseRes.ok).toBe(true);
+      await new Promise<void>((r) => setTimeout(r, 25));
+      expect(sseStreamCancelCount).toBeGreaterThanOrEqual(1);
+
+      await expect(
+        outboundTransport.send({
+          serverId: "srv-sse-bad",
+          protocolVersion: "2026-07-28",
+          method: "tools/list",
+          params: {},
+        }),
+      ).rejects.toMatchObject({ code: "upstream_error" });
+
+      await expect(
+        outboundTransport.send({
+          serverId: "srv-json-bad",
+          protocolVersion: "2026-07-28",
+          method: "tools/list",
+          params: {},
+        }),
+      ).rejects.toMatchObject({ code: "upstream_error" });
     } finally {
       await new Promise<void>((resolveClose) => httpSrv.close(() => resolveClose()));
+      await new Promise<void>((resolveClose) => sseSrv.close(() => resolveClose()));
       serverDbConn.close();
     }
   });
@@ -889,6 +1139,170 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       const expiredFailed = restartedTasksRt.store.getTask("srv-a", "t-exp");
       expect(expiredFailed?.status).toBe("failed");
       expect(expiredFailed?.errorJson).toContain("task_expired_unreachable");
+
+      let seqRound: 1 | 2 | "done" = 1;
+      let seqGetFailOnce = false;
+      const seqClient = new OutboundMcpClient(
+        {
+          async send(req) {
+            if (req.method === "tasks/update") {
+              return {
+                resultType: "task",
+                taskId: String(req.params.taskId),
+                status: "working",
+                ttlMs: 10_000,
+              };
+            }
+            if (req.method === "tasks/get") {
+              if (seqGetFailOnce) {
+                seqGetFailOnce = false;
+                throw new Error("transient_get_error");
+              }
+              if (seqRound === 1) {
+                seqRound = 2;
+                return {
+                  resultType: "task",
+                  taskId: String(req.params.taskId),
+                  status: "input_required",
+                  ttlMs: 10_000,
+                  inputRequests: [{ key: "round_two", prompt: "Confirm round 2?" }],
+                };
+              }
+              return {
+                resultType: "complete",
+                taskId: String(req.params.taskId),
+                status: "completed",
+                ttlMs: null,
+                isError: false,
+                content: [{ type: "text", text: "multi-round ok" }],
+              };
+            }
+            throw new Error(`unexpected ${req.method}`);
+          },
+        },
+        [{ serverId: "srv-seq", protocolVersion: "2026-07-28" }],
+      );
+      const seqTasksRt = new McpTasksRuntime({
+        db: reopenedDb,
+        mcpClient: seqClient,
+        localPollIntervalMs: 100,
+        now: () => nowMs,
+      });
+      await seqTasksRt.startTaskFromToolResult({
+        serverId: "srv-seq",
+        botId: bot.botId,
+        runId,
+        stepId: "step-seq-1",
+        toolName: "multi_round_tool",
+        routeMode: "native",
+        task: {
+          protocolVersion: "2026-07-28",
+          resultType: "task",
+          taskId: "t-seq-1",
+          status: "input_required",
+          statusMessage: null,
+          createdAt: null,
+          lastUpdatedAt: null,
+          ttlMs: 30_000,
+          pollIntervalMs: 100,
+          inputRequests: [{ key: "round_one", prompt: "Confirm round 1?" }],
+        },
+      });
+      const seqHost = new ExtensionHost({ mcpTasksRuntime: seqTasksRt });
+      await seqHost.init();
+      const nativeDenied = await seqHost.invokeExtension(
+        "io.modelcontextprotocol/tasks",
+        {
+          protocolVersion: "2026-07-28",
+          capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+        },
+        {
+          operation: "tasks/update",
+          serverId: "srv-seq",
+          taskId: "t-seq-1",
+          inputResponses: { round_one: "yes" },
+        },
+      );
+      expect(nativeDenied.ok).toBe(false);
+      expect(nativeDenied.code).toBe("approval_required");
+
+      const card1 = seqTasksRt.store.getTask("srv-seq", "t-seq-1")?.needsYouCardId ?? "";
+      const aprR1 = seqTasksRt.createTaskInputApproval({
+        serverId: "srv-seq",
+        taskId: "t-seq-1",
+        inputResponses: { round_one: "yes" },
+      });
+      approveRequestRecord(reopenedDb, aprR1.approvalId, {
+        approvedBy: "owner-1",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs,
+      });
+      seqGetFailOnce = true;
+      const r1Submit = await seqHost.invokeExtension(
+        "io.modelcontextprotocol/tasks",
+        {
+          protocolVersion: "2026-07-28",
+          capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } },
+        },
+        {
+          operation: "tasks/update",
+          serverId: "srv-seq",
+          taskId: "t-seq-1",
+          approvalId: aprR1.approvalId,
+          policyEpoch: bot.policyEpoch,
+          inputResponses: { round_one: "yes" },
+        },
+      );
+      expect(r1Submit.ok).toBe(true);
+      const afterR1Task = seqTasksRt.store.getTask("srv-seq", "t-seq-1");
+      expect(afterR1Task?.sendIntentState).toBe("acked");
+      expect(afterR1Task?.sendIntentInputKey).not.toBeNull();
+
+      const r1SameKeyReplay = await seqTasksRt.submitTaskApprovalResponse({
+        serverId: "srv-seq",
+        taskId: "t-seq-1",
+        approvalId: aprR1.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { round_one: "yes" },
+      });
+      expect(r1SameKeyReplay.ok).toBe(false);
+
+      nowMs += 500;
+      const seqDriver = new P45RunDriver({
+        db: reopenedDb,
+        clock: { nowMs: () => nowMs },
+        mcpTasksRuntime: seqTasksRt,
+      });
+      await seqDriver.drainOnce();
+      const round2Task = seqTasksRt.store.getTask("srv-seq", "t-seq-1");
+      expect(round2Task?.status).toBe("input_required");
+      expect(round2Task?.sendIntentState).toBeNull();
+      expect(round2Task?.needsYouCardId).toBeTruthy();
+      expect(round2Task?.needsYouCardId).not.toBe(card1);
+
+      const aprR2 = seqTasksRt.createTaskInputApproval({
+        serverId: "srv-seq",
+        taskId: "t-seq-1",
+        inputResponses: { round_two: "yes" },
+      });
+      approveRequestRecord(reopenedDb, aprR2.approvalId, {
+        approvedBy: "owner-1",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs,
+      });
+      const r2Submit = await seqTasksRt.submitTaskApprovalResponse({
+        serverId: "srv-seq",
+        taskId: "t-seq-1",
+        approvalId: aprR2.approvalId,
+        policyEpoch: bot.policyEpoch,
+        inputResponses: { round_two: "yes" },
+      });
+      expect(r2Submit.ok).toBe(true);
+      expect(seqTasksRt.store.getTask("srv-seq", "t-seq-1")?.status).toBe("completed");
     } finally {
       if (opened.client.isOpen) opened.close();
       rmSync(workDir, { recursive: true, force: true });
@@ -905,7 +1319,6 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       writeFileSync(join(afDir, "control.jsonl"), '{"event":"control.init"}\n', "utf8");
       writeFileSync(join(afDir, "tools.lock.json"), '{"tools":[]}\n', "utf8");
       const afCallsLogPath = join(o7HomeDir, "af-calls.jsonl");
-      writeFileSync(afCallsLogPath, '{"cmd":"run","ok":true}\n', "utf8");
 
       const hashDirTree = (dir: string): string => {
         const entries = readdirSync(dir).sort();
@@ -918,10 +1331,43 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       };
       const initialAfTreeSha = hashDirTree(afDir);
 
+      const { controlBridge, tamperGate } = createRealAfControlBridgeAdapter({
+        invoker: async (call) => {
+          appendFileSync(
+            afCallsLogPath,
+            `${JSON.stringify({ kind: call.kind, argv: call.argv })}\n`,
+            "utf8",
+          );
+          return {
+            code: 0,
+            stdout: JSON.stringify({ run_id: "af-run-o7-1" }),
+            stderr: "",
+          };
+        },
+        resolveRepoPath: () => o7HomeDir,
+      });
+      const delegationMgr = new AfDelegationManager({
+        controlBridge,
+        tamperGate,
+      });
+      const delegationOut = await delegationMgr.delegate({
+        botId: bot.botId,
+        runId,
+        stepId: "step-o7-af",
+        repoId: "repo-o7",
+        allowedRepoIds: ["repo-o7"],
+        task: "Inspect o7 safety",
+        acceptance: "No side effect on .agent-flow",
+        taint: 0,
+        autonomyLevel: 2,
+      });
+      expect(delegationOut.outcome).toBe("submitted");
+
       let nowMs = 5_000_000;
       const cancelCalls: string[] = [];
       let estopped = false;
       let cancelShouldTimeout = false;
+      let unconfRemoteCancelled = false;
       const client = new OutboundMcpClient(
         {
           async send(req) {
@@ -938,6 +1384,14 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
               };
             }
             if (req.method === "tasks/get") {
+              if (String(req.params.taskId) === "t-unconf-stop" && unconfRemoteCancelled) {
+                return {
+                  resultType: "complete",
+                  taskId: String(req.params.taskId),
+                  status: "cancelled",
+                  ttlMs: null,
+                };
+              }
               return {
                 resultType: "task",
                 taskId: String(req.params.taskId),
@@ -1052,10 +1506,12 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       });
       cancelShouldTimeout = true;
       estopped = true;
+      delegationMgr.estop();
       botStore.triggerEstop();
       await driver.handleEstop();
       const unconfStopped = tasksRt.store.getTask("srv-estop", "t-unconf-stop");
       expect(unconfStopped?.stopRequestedAt).not.toBeNull();
+      expect(unconfStopped?.remoteStopConfirmedAt).toBeNull();
       expect(unconfStopped?.terminalAt).toBeNull();
 
       botStore.clearEstop({ clearedBy: "owner-1", channel: "desktop" });
@@ -1063,14 +1519,24 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       cancelShouldTimeout = false;
       nowMs += 500;
       await driver.drainOnce();
+      const stillWorkingStop = tasksRt.store.getTask("srv-estop", "t-unconf-stop");
+      expect(stillWorkingStop?.terminalAt).toBeNull();
+      expect(cancelCalls).toEqual(["t-estop-1", "t-unconf-stop"]);
+
+      unconfRemoteCancelled = true;
+      nowMs += 500;
+      await driver.drainOnce();
       const confirmedAfterUnestop = tasksRt.store.getTask("srv-estop", "t-unconf-stop");
       expect(confirmedAfterUnestop?.status).toBe("stopped");
+      expect(confirmedAfterUnestop?.remoteStopConfirmedAt).not.toBeNull();
       expect(confirmedAfterUnestop?.terminalAt).not.toBeNull();
-      expect(cancelCalls).toEqual(["t-estop-1", "t-unconf-stop", "t-unconf-stop"]);
+      expect(cancelCalls).toEqual(["t-estop-1", "t-unconf-stop"]);
 
       const afLogLines = readFileSync(afCallsLogPath, "utf8")
         .split("\n")
         .filter((l) => l.trim().length > 0);
+      expect(afLogLines.length).toBeGreaterThanOrEqual(1);
+      expect(afLogLines.some((line) => line.includes('"start"'))).toBe(true);
       expect(afLogLines.some((line) => line.includes('"abort"'))).toBe(false);
       expect(hashDirTree(afDir)).toBe(initialAfTreeSha);
 
@@ -1210,7 +1676,14 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
               if (uri.endsWith("SKILL.md")) {
                 return {
                   contents: [
-                    { uri, text: serveCorrupt ? skillMd.replace("safely", "unsafe") : skillMd },
+                    {
+                      uri,
+                      text: serveCorrupt
+                        ? skillMd.replace("safely", "unsafe")
+                        : dynamicMode
+                          ? skillMd.replace("carefully.", "dynamically.")
+                          : skillMd,
+                    },
                   ],
                 };
               }
@@ -1364,6 +1837,33 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         biometricVerified: true,
         nowMs: Date.now(),
       });
+      const unrelatedWriteScopedApr = createApprovalRequestRecord(
+        db,
+        {
+          botId: bot.botId,
+          runId,
+          actionId: "unrelated-write-scoped",
+          actionClass: "write_scoped",
+          payloadSha256: sha256Hex("unrelated-write-payload"),
+          ttlSec: 300,
+        },
+        Date.now(),
+      );
+      approveRequestRecord(db, unrelatedWriteScopedApr.approvalId, {
+        approvedBy: "owner-1",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
+        nowMs: Date.now(),
+      });
+      await staging.stageAndVerifyFromMcp({
+        botId: bot.botId,
+        serverId: "srv-skills",
+        skillUri: "skill://remote/pr-review/SKILL.md",
+        extraResourceUris: ["skill://remote/pr-review/scripts/run.sh"],
+        runId,
+        approvalId: secondAprForInvalidate.approvalId,
+      });
 
       dynamicMode = true;
       const dynStage = await staging.stageAndVerifyFromMcp({
@@ -1381,6 +1881,10 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
         .get(secondAprForInvalidate.approvalId) as { status: string };
       expect(invalidatedRow.status).toBe("void");
+      const unrelatedRow = db
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(unrelatedWriteScopedApr.approvalId) as { status: string };
+      expect(unrelatedRow.status).toBe("approved");
 
       const dynPromoteSha = computeSkillPromotePayloadSha256({
         botId: dynStage.staged.botId,
@@ -1739,6 +2243,34 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
         }
 
         expect(() => new McpClientError("redirect_blocked", "blocked")).not.toThrow();
+
+        const slowDnsBridge = new McpFileBridge({
+          db,
+          vault: bridgeVault,
+          mcpClient: resumeClient,
+          allowedDownloadRoots: [allowedDownloadDir],
+          persistedEstop: {
+            readEstopState: () => ({ estopped: false, estopEpoch: 1 }),
+          },
+          ssrfOptions: {
+            resolveAll: async () => {
+              await new Promise<void>((r) => setTimeout(r, 400));
+              return [{ address: "93.184.216.34", family: 4 }];
+            },
+          },
+        });
+        const startedSlowDnsAt = Date.now();
+        await expect(
+          slowDnsBridge.downloadFile({
+            botId: bot.botId,
+            ref: {
+              uri: "file://slow-dns.txt",
+              url: "https://host-0.example.com/slow.txt",
+            },
+            timeoutMs: 60,
+          }),
+        ).rejects.toMatchObject({ code: "transfer_timeout" });
+        expect(Date.now() - startedSlowDnsAt).toBeLessThan(350);
       } finally {
         rmSync(allowedDownloadDir, { recursive: true, force: true });
       }

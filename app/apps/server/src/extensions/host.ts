@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { CapabilityGateResult, ExtensionCapability } from "@codeden/contracts";
 import type { OutboundMcpClient } from "../bots/mcp-client";
+import type { McpTasksRuntime } from "../bots/mcp-tasks";
 import type { BotRunRuntime } from "../bots/runtime/run-fsm";
 import {
   type DiscoveredServerCapabilities,
@@ -12,7 +13,11 @@ import {
   isClassBExtensionsDisabled,
   loadBuiltinExtensions,
 } from "./loader";
-import { type McpLogRedactedRecord, normalizeStructuredErrorCode } from "./redact";
+import {
+  isMcpRedactionDisabledForTest,
+  type McpLogRedactedRecord,
+  normalizeStructuredErrorCode,
+} from "./redact";
 import { formatUtcBucketDay, ShimRegistry } from "./shim-registry";
 import { reconcileUnshippedExtensions, type UnshipReconcileResult } from "./unship-guard";
 
@@ -22,6 +27,7 @@ export interface ExtensionHostOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly ports?: ExtensionScopedPorts;
   readonly mcpClient?: OutboundMcpClient;
+  readonly mcpTasksRuntime?: McpTasksRuntime;
   readonly nativeInvoke?: (
     capability: ExtensionCapability,
     request: Record<string, unknown>,
@@ -38,7 +44,105 @@ const DEFAULT_SHIM_BY_CAPABILITY: Readonly<Record<ExtensionCapability, string>> 
   "io.modelcontextprotocol/files": "mcp_files_polyfill",
 });
 
+const SENSITIVE_FILE_RESULT_KEYS = new Set(["requestState", "url", "signedUrl", "headers", "form"]);
+
+function stripSensitiveFields(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (isMcpRedactionDisabledForTest()) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveFields(item, seen));
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_FILE_RESULT_KEYS.has(k)) continue;
+      out[k] = stripSensitiveFields(v, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
+function toWireTaskFromRecord(record: Record<string, unknown>): Record<string, unknown> {
+  const status = typeof record.status === "string" ? record.status : "working";
+  const isTerminal = status === "completed" || status === "failed" || status === "stopped";
+  const createdMs = typeof record.createdAt === "number" ? record.createdAt : Date.now();
+  const updatedMs = typeof record.updatedAt === "number" ? record.updatedAt : createdMs;
+  return {
+    resultType: isTerminal ? "complete" : "task",
+    taskId: String(record.taskId ?? ""),
+    status,
+    statusMessage: typeof record.statusMessage === "string" ? record.statusMessage : undefined,
+    createdAt: new Date(createdMs).toISOString(),
+    lastUpdatedAt: new Date(updatedMs).toISOString(),
+    ttlMs: typeof record.ttlMs === "number" ? record.ttlMs : null,
+    ...(typeof record.remotePollIntervalMs === "number"
+      ? { pollIntervalMs: record.remotePollIntervalMs }
+      : typeof record.pollIntervalMs === "number"
+        ? { pollIntervalMs: record.pollIntervalMs }
+        : {}),
+    isError: record.resultIsError === true || record.isError === true,
+  };
+}
+
+async function dispatchGatedTaskUpdate(
+  opts: ExtensionHostOptions,
+  serverId: string,
+  taskId: string,
+  inputResponses: Record<string, unknown>,
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  if (opts.mcpTasksRuntime) {
+    const res = await opts.mcpTasksRuntime.updateTaskGated({
+      serverId,
+      taskId,
+      inputResponses,
+      approvalId: typeof request.approvalId === "string" ? request.approvalId : undefined,
+      botId: typeof request.botId === "string" ? request.botId : undefined,
+      runId: typeof request.runId === "string" ? request.runId : undefined,
+      stepId: typeof request.stepId === "string" ? request.stepId : undefined,
+      needsYouCardId:
+        typeof request.needsYouCardId === "string" ? request.needsYouCardId : undefined,
+      policyEpoch: typeof request.policyEpoch === "number" ? request.policyEpoch : undefined,
+      action: typeof request.action === "string" ? request.action : undefined,
+      actionClass:
+        request.actionClass === "bot_contact" || request.actionClass === "write_external"
+          ? request.actionClass
+          : undefined,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: res.code,
+        ...(res.sendIntentId ? { sendIntentId: res.sendIntentId } : {}),
+      };
+    }
+    return { ok: true, sendIntentId: res.sendIntentId, task: res.task };
+  }
+  const ledger = opts.ports?.taskLedger;
+  if (ledger) {
+    const res = await ledger.updateTask(serverId, taskId, inputResponses, request);
+    if (res && typeof res === "object" && (res as { ok?: unknown }).ok === false) {
+      const denied = res as Record<string, unknown>;
+      return {
+        ok: false,
+        code: typeof denied.code === "string" ? denied.code : "approval_required",
+        ...(typeof denied.sendIntentId === "string" ? { sendIntentId: denied.sendIntentId } : {}),
+      };
+    }
+    if (res && typeof res === "object" && "task" in res) {
+      return { ok: true, ...(res as Record<string, unknown>) };
+    }
+    return { ok: true, task: res };
+  }
+  return { ok: false, code: "approval_required" };
+}
+
 async function dispatchNativeViaMcpClient(
+  opts: ExtensionHostOptions,
   mcpClient: OutboundMcpClient,
   capability: ExtensionCapability,
   request: Record<string, unknown>,
@@ -66,12 +170,27 @@ async function dispatchNativeViaMcpClient(
       request.inputResponses &&
       typeof request.inputResponses === "object"
     ) {
-      const task = await mcpClient.tasksUpdate({
+      const gated = await dispatchGatedTaskUpdate(
+        opts,
         serverId,
-        taskId: request.taskId,
-        inputResponses: request.inputResponses as Record<string, unknown>,
-      });
-      return { ok: true, mode: "native", capability, task };
+        request.taskId,
+        request.inputResponses as Record<string, unknown>,
+        request,
+      );
+      if (gated.ok === false) {
+        return {
+          ...gated,
+          ok: false,
+          mode: "native",
+          capability,
+        };
+      }
+      return {
+        ...gated,
+        ok: true,
+        mode: "native",
+        capability,
+      };
     }
     return null;
   }
@@ -108,7 +227,12 @@ async function dispatchNativeViaMcpClient(
         toolName: request.toolName,
         arguments: request.arguments as Record<string, unknown>,
       });
-      return { ok: true, mode: "native", capability, result: res };
+      return {
+        ok: true,
+        mode: "native",
+        capability,
+        result: stripSensitiveFields(res) as Record<string, unknown>,
+      };
     }
     return null;
   }
@@ -184,8 +308,211 @@ export class ExtensionHost {
     );
     if (!hasTable) return 0;
     const nowMs = this.now();
-    this.registry.markCompletedBucketsBefore(db, formatUtcBucketDay(nowMs), nowMs);
-    return this.registry.flushToDb(db);
+    return this.registry.flushAndSealBefore(db, formatUtcBucketDay(nowMs), nowMs).flushed;
+  }
+
+  hasTaskPort(): boolean {
+    return Boolean(this.opts.mcpTasksRuntime || this.opts.ports?.taskLedger || this.opts.mcpClient);
+  }
+
+  hasSkillPort(): boolean {
+    return Boolean(this.opts.ports?.skillGate || this.opts.mcpClient);
+  }
+
+  async dispatchPortMethod(
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    caller: { readonly mcpName?: string },
+  ): Promise<Record<string, unknown> | undefined> {
+    const serverId = typeof params.serverId === "string" ? params.serverId : "";
+    const taskId =
+      typeof params.taskId === "string"
+        ? params.taskId
+        : typeof caller.mcpName === "string"
+          ? caller.mcpName
+          : "";
+
+    if (method === "tasks/get") {
+      if (this.opts.mcpTasksRuntime && taskId) {
+        const task = serverId
+          ? this.opts.mcpTasksRuntime.store.getTask(serverId, taskId)
+          : this.opts.mcpTasksRuntime.store.findTaskByTaskId(taskId);
+        return task
+          ? toWireTaskFromRecord(task as unknown as Record<string, unknown>)
+          : { ok: false, code: "task_not_found" };
+      }
+      if (this.opts.ports?.taskLedger && taskId) {
+        const task = await this.opts.ports.taskLedger.getTask(serverId, taskId);
+        if (!task || typeof task !== "object") {
+          return { ok: false, code: "task_not_found" };
+        }
+        return toWireTaskFromRecord(task as Record<string, unknown>);
+      }
+      if (this.opts.mcpClient && serverId && taskId) {
+        const task = await this.opts.mcpClient.tasksGet({ serverId, taskId });
+        return task as unknown as Record<string, unknown>;
+      }
+      return undefined;
+    }
+
+    if (method === "tasks/list") {
+      if (this.opts.ports?.taskLedger?.listTasks) {
+        const tasks = await this.opts.ports.taskLedger.listTasks(serverId || undefined);
+        return { tasks };
+      }
+      if (this.opts.mcpTasksRuntime && typeof params.runId === "string") {
+        const tasks = this.opts.mcpTasksRuntime.store.listTasksForRun(params.runId);
+        return {
+          tasks: tasks.map((t) => toWireTaskFromRecord(t as unknown as Record<string, unknown>)),
+        };
+      }
+      if (this.opts.mcpTasksRuntime) {
+        const tasks = this.opts.mcpTasksRuntime.store.listAllTasks(serverId || undefined);
+        return {
+          tasks: tasks.map((t) => toWireTaskFromRecord(t as unknown as Record<string, unknown>)),
+        };
+      }
+      if (this.hasTaskPort()) {
+        return { tasks: [] };
+      }
+      return undefined;
+    }
+
+    if (method === "tasks/update") {
+      if (!taskId || !params.inputResponses || typeof params.inputResponses !== "object") {
+        return { ok: false, code: "bad_request" };
+      }
+      if (!this.opts.mcpTasksRuntime && !this.opts.ports?.taskLedger) {
+        return undefined;
+      }
+      const effectiveServerId =
+        serverId || (this.opts.mcpTasksRuntime?.store.findTaskByTaskId(taskId)?.serverId ?? "");
+      return dispatchGatedTaskUpdate(
+        this.opts,
+        effectiveServerId,
+        taskId,
+        params.inputResponses as Record<string, unknown>,
+        params as Record<string, unknown>,
+      );
+    }
+
+    if (method === "tasks/cancel") {
+      if (this.opts.ports?.taskLedger && taskId) {
+        const task = await this.opts.ports.taskLedger.cancelTask(serverId, taskId);
+        if (!task || typeof task !== "object") {
+          return { ok: false, code: "task_not_found" };
+        }
+        return toWireTaskFromRecord(task as Record<string, unknown>);
+      }
+      if (this.opts.mcpTasksRuntime && taskId) {
+        const task = serverId
+          ? this.opts.mcpTasksRuntime.store.getTask(serverId, taskId)
+          : this.opts.mcpTasksRuntime.store.findTaskByTaskId(taskId);
+        if (!task) {
+          return { ok: false, code: "task_not_found" };
+        }
+        this.opts.mcpTasksRuntime.store.markTerminalConfirmed(
+          task.serverId,
+          task.taskId,
+          "stopped",
+          this.now(),
+          { confirmRemoteStop: true },
+        );
+        const updated = this.opts.mcpTasksRuntime.store.getTask(task.serverId, task.taskId);
+        return toWireTaskFromRecord((updated ?? task) as unknown as Record<string, unknown>);
+      }
+      if (this.opts.mcpClient && serverId && taskId) {
+        const task = await this.opts.mcpClient.tasksCancel({ serverId, taskId });
+        return task as unknown as Record<string, unknown>;
+      }
+      return undefined;
+    }
+
+    if (method === "tasks/result") {
+      if (this.opts.mcpTasksRuntime && taskId) {
+        const task = serverId
+          ? this.opts.mcpTasksRuntime.store.getTask(serverId, taskId)
+          : this.opts.mcpTasksRuntime.store.findTaskByTaskId(taskId);
+        return task
+          ? toWireTaskFromRecord(task as unknown as Record<string, unknown>)
+          : { ok: false, code: "task_not_found" };
+      }
+      if (this.opts.mcpClient && serverId && taskId) {
+        const task = await this.opts.mcpClient.tasksResult({ serverId, taskId });
+        return task as unknown as Record<string, unknown>;
+      }
+      if (this.opts.ports?.taskLedger && taskId) {
+        const task = await this.opts.ports.taskLedger.getTask(serverId, taskId);
+        if (!task || typeof task !== "object") {
+          return { ok: false, code: "task_not_found" };
+        }
+        return toWireTaskFromRecord(task as Record<string, unknown>);
+      }
+      return undefined;
+    }
+
+    if (method === "skills/list") {
+      if (this.opts.ports?.skillGate?.listSkills) {
+        const skills = await this.opts.ports.skillGate.listSkills(serverId, {
+          ...params,
+          operation: "skills/list",
+        });
+        if (skills && typeof skills === "object" && "skills" in skills) {
+          return skills as Record<string, unknown>;
+        }
+        return { skills: Array.isArray(skills) ? skills : [] };
+      }
+      if (this.opts.mcpClient && serverId) {
+        const skills = await this.opts.mcpClient.skillsList(serverId);
+        return { skills };
+      }
+      return undefined;
+    }
+
+    if (method === "skills/get") {
+      if (this.opts.mcpClient && serverId) {
+        const res = await this.opts.mcpClient.skillsGet({
+          serverId,
+          uri: typeof params.uri === "string" ? params.uri : undefined,
+          name: typeof params.name === "string" ? params.name : undefined,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+      if (this.opts.ports?.skillGate?.stageSkillManifest) {
+        const res = await this.opts.ports.skillGate.stageSkillManifest({ ...params });
+        return (res && typeof res === "object" ? res : { skill: res }) as Record<string, unknown>;
+      }
+      return undefined;
+    }
+
+    if (method === "resources/read") {
+      if (this.opts.ports?.skillGate?.readSkillResource && typeof params.uri === "string") {
+        const res = await this.opts.ports.skillGate.readSkillResource({ ...params });
+        if (res && typeof res === "object" && "contents" in res) {
+          return res as Record<string, unknown>;
+        }
+        return { contents: Array.isArray(res) ? res : [] };
+      }
+      if (this.opts.mcpClient && serverId && typeof params.uri === "string") {
+        const res = await this.opts.mcpClient.resourcesRead({ serverId, uri: params.uri });
+        return res as unknown as Record<string, unknown>;
+      }
+      return undefined;
+    }
+
+    if (method === "resources/directory/read") {
+      if (this.opts.mcpClient && serverId && typeof params.uri === "string") {
+        const res = await this.opts.mcpClient.resourcesDirectoryRead({ serverId, uri: params.uri });
+        return res as unknown as Record<string, unknown>;
+      }
+      if (this.opts.ports?.skillGate?.listResources) {
+        const res = await this.opts.ports.skillGate.listResources(serverId);
+        return (res && typeof res === "object" ? res : { contents: [] }) as Record<string, unknown>;
+      }
+      return undefined;
+    }
+
+    return undefined;
   }
 
   evaluateCapability(
@@ -213,10 +540,47 @@ export class ExtensionHost {
   ): Promise<Record<string, unknown>> {
     const decision = this.evaluateCapability(capability, discovered);
     if (decision.mode === "native") {
+      if (
+        capability === "io.modelcontextprotocol/tasks" &&
+        request.operation === "tasks/update" &&
+        typeof request.taskId === "string" &&
+        request.inputResponses &&
+        typeof request.inputResponses === "object" &&
+        (this.opts.mcpTasksRuntime || this.opts.ports?.taskLedger)
+      ) {
+        const gated = await dispatchGatedTaskUpdate(
+          this.opts,
+          typeof request.serverId === "string" ? request.serverId : "",
+          request.taskId,
+          request.inputResponses as Record<string, unknown>,
+          request,
+        );
+        return {
+          ...gated,
+          mode: "native",
+          capability,
+        };
+      }
       if (this.opts.nativeInvoke) {
         try {
           const nativeRes = await this.opts.nativeInvoke(capability, request, discovered);
-          return { ok: true, mode: "native", capability, ...nativeRes };
+          const sanitizedNative =
+            capability === "io.modelcontextprotocol/files"
+              ? (stripSensitiveFields(nativeRes) as Record<string, unknown>)
+              : nativeRes;
+          if (
+            sanitizedNative &&
+            typeof sanitizedNative === "object" &&
+            sanitizedNative.ok === false
+          ) {
+            return {
+              mode: "native",
+              capability,
+              ...sanitizedNative,
+              ok: false,
+            };
+          }
+          return { ok: true, mode: "native", capability, ...sanitizedNative };
         } catch (err) {
           return {
             ok: false,
@@ -229,6 +593,7 @@ export class ExtensionHost {
       if (this.opts.mcpClient) {
         try {
           const clientRes = await dispatchNativeViaMcpClient(
+            this.opts,
             this.opts.mcpClient,
             capability,
             request,
@@ -252,7 +617,10 @@ export class ExtensionHost {
     if (!ext) {
       return { ok: false, mode: "unavailable", capability, code: "capability_unavailable" };
     }
-    return ext.invoke(request);
+    return ext.invoke({
+      ...request,
+      capabilities: request.capabilities ?? discovered.capabilities,
+    });
   }
 
   reconcileUnshipped(

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -5,20 +6,23 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExtensionManifestSchema } from "@codeden/contracts";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   approveRequestRecord,
   createApprovalRequestRecord,
 } from "../src/bots/core/bot-approvals-store";
-import { OutboundMcpClient } from "../src/bots/mcp-client";
+import { HttpMcpTransport, OutboundMcpClient } from "../src/bots/mcp-client";
 import { openDatabase } from "../src/db/client";
 import {
   assertUntrustedImportBlocked,
@@ -31,11 +35,13 @@ import {
   ShimRegistry,
   UnregisteredShimError,
 } from "../src/extensions";
+import { defineTool } from "../src/mcp/define";
 import { createMcpHandler } from "../src/mcp/endpoint";
-import type { ToolRegistry } from "../src/mcp/registry";
+import { ToolRegistry } from "../src/mcp/registry";
 import { McpTokenStore } from "../src/mcp/tokens";
 import { startServer } from "../src/server";
 import type { RunningServer } from "../src/server-types";
+import type { AppServices } from "../src/services/container";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const REPO_EXTENSIONS_DIR = join(REPO_ROOT, "extensions");
@@ -116,8 +122,9 @@ function insertStagedSkill(
 ) {
   db.prepare(
     `INSERT INTO bot_skill_staging (
-       staging_id, bot_id, server_id, skill_uri, manifest_sha256, tree_sha256, is_dynamic, files_json, status, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'staged', ?, ?)`,
+       staging_id, bot_id, server_id, skill_uri, manifest_sha256, tree_sha256, is_dynamic,
+       route_mode, shim_id, run_id, approval_id, files_json, status, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'staged', ?, ?)`,
   ).run(
     opts.stagingId,
     opts.botId,
@@ -125,6 +132,10 @@ function insertStagedSkill(
     `skill://remote/${opts.stagingId}/SKILL.md`,
     sha256(`manifest-${opts.stagingId}`),
     sha256(`tree-${opts.stagingId}`),
+    opts.routeMode ?? "shim",
+    opts.shimId ?? null,
+    opts.runId ?? null,
+    opts.approvalId ?? null,
     JSON.stringify({
       schema: 1,
       routeMode: opts.routeMode ?? "shim",
@@ -227,6 +238,9 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
           listSkills: async () => [{ uri: "skill://builtin/check/SKILL.md" }],
           stageSkillManifest: async (input) => ({ staged: true, uri: input.skillUri }),
           readSkillResource: async (input) => [{ uri: input.uri, text: "# Skill" }],
+          listTools: async () => [{ name: "skill_tool", description: "Skill tool" }],
+          callTool: async (input) => ({ ok: true, toolName: input.toolName }),
+          listResources: async () => [{ uri: "skill://builtin/check/SKILL.md" }],
         },
         fileBridge: {
           handleUpload: async () => ({ code: "ok", bytes: 42, statusClass: "2xx" }),
@@ -289,8 +303,8 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
 
     const skillsShimRes = await host.invokeExtension(
       "io.modelcontextprotocol/skills",
-      { providerMcp: true, capabilities: { resources: {} } },
-      { operation: "skills/list", serverId: "srv-1" },
+      { providerMcp: true, capabilities: { tools: {}, resources: {} } },
+      { operation: "skills/list", serverId: "srv-1", toolName: "skill_tool" },
     );
     expect(skillsShimRes).toMatchObject({ ok: true, shimId: "mcp_skills_polyfill" });
 
@@ -356,6 +370,46 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     expect(symLoaded.extensions.has("io.modelcontextprotocol/tasks")).toBe(false);
 
     expect(resolveBuiltinExtensionsDir(undefined, { AFDESK_PACKAGED: "1" })).toBeNull();
+
+    const m03Root = makeTempDir("afdesk-m03-packaged-");
+    const cliDistDir = join(m03Root, "cli", "dist");
+    mkdirSync(join(cliDistDir, "bin"), { recursive: true });
+    mkdirSync(join(cliDistDir, "drizzle"), { recursive: true });
+    cpSync(REPO_EXTENSIONS_DIR, join(cliDistDir, "extensions"), { recursive: true });
+    expect(
+      resolveBuiltinExtensionsDir(
+        undefined,
+        {},
+        { moduleDir: cliDistDir, resourcesPath: undefined },
+      ),
+    ).toBe(realpathSync(join(cliDistDir, "extensions")));
+    rmSync(join(cliDistDir, "extensions"), { recursive: true, force: true });
+    expect(
+      resolveBuiltinExtensionsDir(
+        undefined,
+        {},
+        { moduleDir: cliDistDir, resourcesPath: undefined },
+      ),
+    ).toBeNull();
+
+    const desktopResDir = join(m03Root, "desktop-resources");
+    mkdirSync(desktopResDir, { recursive: true });
+    cpSync(REPO_EXTENSIONS_DIR, join(desktopResDir, "extensions"), { recursive: true });
+    expect(
+      resolveBuiltinExtensionsDir(
+        undefined,
+        {},
+        { moduleDir: join(m03Root, "desktop-main"), resourcesPath: desktopResDir },
+      ),
+    ).toBe(realpathSync(join(desktopResDir, "extensions")));
+    rmSync(join(desktopResDir, "extensions"), { recursive: true, force: true });
+    expect(
+      resolveBuiltinExtensionsDir(
+        undefined,
+        {},
+        { moduleDir: join(m03Root, "desktop-main"), resourcesPath: desktopResDir },
+      ),
+    ).toBeNull();
 
     process.env.AFDESK_B_OFF = "1";
     const bOffHost = new ExtensionHost({ extensionsDir: REPO_EXTENSIONS_DIR });
@@ -453,6 +507,36 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       const sealedRows = regGapFree.readRowsFromDb(bucketDbConn.client);
       expect(sealedRows.every((r) => r.bucketComplete === true)).toBe(true);
 
+      const atomicDbConn = openDatabase(join(makeTempDir("afdesk-m02-atomic-"), "m02atomic.db"));
+      try {
+        let atomicClockMs = Date.UTC(2026, 10, 24, 23, 59, 50);
+        const atomicReg = new ShimRegistry(undefined, {
+          observedSinceMs: Date.UTC(2026, 10, 24, 0, 0, 0),
+        });
+        const atomicHost = new ExtensionHost({
+          extensionsDir: REPO_EXTENSIONS_DIR,
+          registry: atomicReg,
+          now: () => atomicClockMs,
+        });
+        await atomicHost.init();
+        atomicReg.recordEvaluation("mcp_tasks_polyfill", "extension", "2026-11-24", atomicClockMs);
+        atomicReg.recordFiring("mcp_tasks_polyfill", "2026-11-24", atomicClockMs);
+        atomicClockMs = Date.UTC(2026, 10, 25, 0, 0, 5);
+        const flushedAtomic = atomicHost.flushShimTelemetry(atomicDbConn.client);
+        expect(flushedAtomic).toBe(1);
+        const atomicRows = atomicReg.readRowsFromDb(atomicDbConn.client);
+        expect(atomicRows).toHaveLength(1);
+        expect(atomicRows[0]).toMatchObject({
+          shimId: "mcp_tasks_polyfill",
+          bucketDay: "2026-11-24",
+          evaluations: 1,
+          firings: 1,
+          bucketComplete: true,
+        });
+      } finally {
+        atomicDbConn.close();
+      }
+
       const partialDbConn = openDatabase(join(makeTempDir("afdesk-m02-gap-"), "m02gap.db"));
       try {
         const regWithGap = new ShimRegistry(undefined, { observedSinceMs: midDayStartMs });
@@ -480,7 +564,22 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
     dbConn.close();
   });
 
-  it("handles 4-way rm -rf unship with real server start/call/restart without orphans or silent fallback, preserving native, remaining shims, and unrelated runs", async () => {
+  it("handles 4-way rm -rf unship with real copy-assets/CLI/Desktop pinning, real HTTP MCP native dispatch, and start/call/restart without orphans", async () => {
+    const cliCopyOut = execFileSync("node", ["apps/cli/scripts/copy-assets.mjs"], {
+      cwd: APP_ROOT,
+      encoding: "utf8",
+    });
+    expect(cliCopyOut).toContain("extensions");
+    const desktopStageRel = "dist-unship-test";
+    const desktopStageDir = join(APP_ROOT, "apps/desktop", desktopStageRel);
+    tempDirs.push(desktopStageDir);
+    const desktopCopyOut = execFileSync("node", ["apps/desktop/scripts/copy-assets.mjs"], {
+      cwd: APP_ROOT,
+      env: { ...process.env, AFDESK_TSDOWN_OUT_DIR: desktopStageRel },
+      encoding: "utf8",
+    });
+    expect(desktopCopyOut).toContain("extensions");
+
     const deletionSets: ReadonlyArray<ReadonlyArray<string>> = [
       ["ext-mcp-tasks"],
       ["ext-mcp-skills"],
@@ -493,7 +592,7 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       const dataDir = join(workDir, "data");
       mkdirSync(dataDir, { recursive: true });
       const extCopy = join(workDir, "extensions");
-      cpSync(REPO_EXTENSIONS_DIR, extCopy, { recursive: true });
+      cpSync(join(desktopStageDir, "extensions"), extCopy, { recursive: true });
       for (const name of deleted) {
         rmSync(join(extCopy, name), { recursive: true, force: true });
         expect(existsSync(join(extCopy, name))).toBe(false);
@@ -548,6 +647,26 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         shimId: "mcp_skills_polyfill",
         runId: "run-skills",
         approvalId: aprShim.approvalId,
+        nowMs,
+      });
+
+      const aprUnrelatedSkillsRun = createApprovalRequestRecord(
+        dbConn.client,
+        {
+          botId: "bot-skills",
+          runId: "run-skills",
+          actionId: "unrelated-write-scoped",
+          actionClass: "write_scoped",
+          payloadSha256: sha256("apr-unrelated-skills"),
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      approveRequestRecord(dbConn.client, aprUnrelatedSkillsRun.approvalId, {
+        approvedBy: "owner",
+        channel: "desktop",
+        paired: true,
+        biometricVerified: true,
         nowMs,
       });
 
@@ -688,29 +807,78 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
         ["ext-mcp-files", "io.modelcontextprotocol/files"],
       ]);
 
-      const rpcNativeClient = new OutboundMcpClient(
-        {
-          async send(req) {
-            if (req.method === "tasks/get") {
-              return {
-                resultType: "task",
-                taskId: String(req.params.taskId ?? "t-native"),
-                status: "working",
-                ttlMs: 30_000,
-              };
-            }
-            if (req.method === "skills/list") {
-              return { skills: [] };
-            }
-            throw new Error(`unexpected ${req.method}`);
-          },
+      const nativeDbConn = openDatabase(":memory:");
+      const nativeTokens = new McpTokenStore(nativeDbConn.db);
+      const nativeBearer = nativeTokens.mint({
+        role: "agent",
+        sessionId: "sess-unship-native",
+        projectId: "proj-unship-native",
+      });
+      const nativeFilesTool = defineTool({
+        name: "native_upload_tool",
+        description: "Native files tool",
+        roles: ["agent"],
+        scope: "global",
+        input: z.object({}).strict(),
+        handler: async () => ({ ok: true, status: "uploaded" }),
+      });
+      const nativeRegistry = new ToolRegistry(
+        [nativeFilesTool],
+        {} as AppServices,
+        undefined,
+        async (method, params) => {
+          if (method === "tasks/get") {
+            return {
+              resultType: "task",
+              taskId: String(params.taskId ?? "t-native"),
+              status: "working",
+              ttlMs: 30_000,
+            };
+          }
+          if (method === "skills/list") {
+            return { skills: [{ uri: "skill://remote/native/SKILL.md", name: "native" }] };
+          }
+          return undefined;
         },
-        [{ serverId: "srv-1", protocolVersion: "2026-07-28" }],
       );
+      const nativeMcpHandler = createMcpHandler({ tokens: nativeTokens, registry: nativeRegistry });
+      const nativeHttpSrv = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const reqHeaders = new Headers();
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (typeof v === "string") reqHeaders.set(k, v);
+        }
+        const webRes = await nativeMcpHandler(
+          new Request(`http://127.0.0.1${req.url ?? "/mcp"}`, {
+            method: req.method,
+            headers: reqHeaders,
+            body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
+          }),
+        );
+        res.statusCode = webRes.status;
+        webRes.headers.forEach((v, k) => {
+          res.setHeader(k, v);
+        });
+        res.end(Buffer.from(await webRes.arrayBuffer()));
+      });
+      await new Promise<void>((resolveListen) =>
+        nativeHttpSrv.listen(0, "127.0.0.1", resolveListen),
+      );
+      const nativePort = (nativeHttpSrv.address() as { port: number }).port;
+      const nativeEndpointUrl = `http://127.0.0.1:${nativePort}/mcp`;
+
+      const rpcNativeClient = new OutboundMcpClient(new HttpMcpTransport(), [
+        {
+          serverId: "srv-1",
+          protocolVersion: "2026-07-28",
+          url: nativeEndpointUrl,
+          headers: { authorization: `Bearer ${nativeBearer}` },
+        },
+      ]);
       const nativeCheckHost = new ExtensionHost({
         extensionsDir: extCopy,
         mcpClient: rpcNativeClient,
-        nativeInvoke: async (cap) => ({ ok: true, mode: "native", capability: cap }),
         ports: {
           taskLedger: {
             createTask: async (input) => ({ taskId: input.taskId, status: "working" }),
@@ -722,6 +890,9 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
             listSkills: async () => [],
             stageSkillManifest: async () => ({ staged: true }),
             readSkillResource: async () => [],
+            listTools: async () => [{ name: "skill_tool", description: "Skill tool" }],
+            callTool: async (input) => ({ ok: true, toolName: input.toolName }),
+            listResources: async () => [{ uri: "skill://remote/check/SKILL.md" }],
           },
           fileBridge: {
             handleUpload: async () => ({ code: "ok", bytes: 10, statusClass: "2xx" }),
@@ -731,50 +902,70 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       });
       await nativeCheckHost.init();
 
-      for (const [extId, cap] of capByExt) {
-        const nativeCall = await nativeCheckHost.invokeExtension(
-          cap,
-          { protocolVersion: "2026-07-28", capabilities: { extensions: { [cap]: {} } } },
-          {
-            operation: cap === "io.modelcontextprotocol/tasks" ? "tasks/get" : "noop",
-            serverId: "srv-1",
-            taskId: "t-native",
-          },
-        );
-        expect(nativeCall).toMatchObject({ ok: true, mode: "native" });
+      try {
+        for (const [extId, cap] of capByExt) {
+          const nativeReq =
+            cap === "io.modelcontextprotocol/tasks"
+              ? { operation: "tasks/get", serverId: "srv-1", taskId: "t-native" }
+              : cap === "io.modelcontextprotocol/skills"
+                ? { operation: "skills/list", serverId: "srv-1" }
+                : {
+                    operation: "tools/call",
+                    serverId: "srv-1",
+                    toolName: "native_upload_tool",
+                    arguments: {},
+                  };
+          const nativeCall = await nativeCheckHost.invokeExtension(
+            cap,
+            { protocolVersion: "2026-07-28", capabilities: { extensions: { [cap]: {} } } },
+            nativeReq,
+          );
+          expect(nativeCall).toMatchObject({ ok: true, mode: "native" });
 
-        const req =
-          cap === "io.modelcontextprotocol/tasks"
-            ? { operation: "tasks/get", serverId: "srv-1", taskId: "t-check" }
-            : cap === "io.modelcontextprotocol/skills"
-              ? { operation: "skills/list", serverId: "srv-1" }
-              : {
-                  operation: "files/upload",
-                  botId: "bot-1",
-                  runId: "run-1",
-                  uploadRequired: {
-                    resultType: "upload_required",
-                    requestState: "s",
-                    uploads: [{ field: "f", url: "https://example.com/u", method: "PUT" }],
-                  },
-                };
-        const shimCall = await nativeCheckHost.invokeExtension(cap, { capabilities: {} }, req);
-        let srvShimCall: Record<string, unknown>;
-        try {
-          srvShimCall = await host.invokeExtension(cap, { capabilities: {} }, req);
-        } catch (err) {
-          srvShimCall = {
-            ok: false,
-            code: err instanceof Error ? err.message : "upstream_error",
-          };
+          const req =
+            cap === "io.modelcontextprotocol/tasks"
+              ? { operation: "tasks/get", serverId: "srv-1", taskId: "t-check" }
+              : cap === "io.modelcontextprotocol/skills"
+                ? {
+                    operation: "resources/read",
+                    serverId: "srv-1",
+                    uri: "skill://remote/check/SKILL.md",
+                  }
+                : {
+                    operation: "files/upload",
+                    botId: "bot-1",
+                    runId: "run-1",
+                    uploadRequired: {
+                      resultType: "upload_required",
+                      requestState: "s",
+                      uploads: [{ field: "f", url: "https://example.com/u", method: "PUT" }],
+                    },
+                  };
+          const shimCaps =
+            cap === "io.modelcontextprotocol/skills"
+              ? { capabilities: { tools: {}, resources: {} } }
+              : { capabilities: {} };
+          const shimCall = await nativeCheckHost.invokeExtension(cap, shimCaps, req);
+          let srvShimCall: Record<string, unknown>;
+          try {
+            srvShimCall = await host.invokeExtension(cap, shimCaps, req);
+          } catch (err) {
+            srvShimCall = {
+              ok: false,
+              code: err instanceof Error ? err.message : "upstream_error",
+            };
+          }
+          if (deleted.includes(extId)) {
+            expect(shimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
+            expect(srvShimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
+          } else {
+            expect(shimCall).toMatchObject({ ok: true });
+            expect(srvShimCall.code).not.toBe("capability_unavailable");
+          }
         }
-        if (deleted.includes(extId)) {
-          expect(shimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
-          expect(srvShimCall).toMatchObject({ ok: false, code: "capability_unavailable" });
-        } else {
-          expect(shimCall).toMatchObject({ ok: true });
-          expect(srvShimCall.code).not.toBe("capability_unavailable");
-        }
+      } finally {
+        await new Promise<void>((resolveClose) => nativeHttpSrv.close(() => resolveClose()));
+        nativeDbConn.close();
       }
 
       const verifyDb1 = openDatabase(dbPath);
@@ -821,6 +1012,10 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
           .get(aprShim.approvalId) as { status: string };
         expect(shimAprRow.status).toBe("approved");
       }
+      const unrelatedSkillsAprRow = verifyDb1.client
+        .prepare("SELECT status FROM bot_approvals WHERE approval_id = ?")
+        .get(aprUnrelatedSkillsRun.approvalId) as { status: string };
+      expect(unrelatedSkillsAprRow.status).toBe("approved");
       verifyDb1.close();
 
       await srv1.close({ stopRunner: false });
@@ -846,7 +1041,7 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
           cap === "io.modelcontextprotocol/tasks"
             ? { operation: "tasks/get", serverId: "srv-1", taskId: "t-restart" }
             : cap === "io.modelcontextprotocol/skills"
-              ? { operation: "skills/list", serverId: "srv-1" }
+              ? { operation: "skills/list", serverId: "srv-1", toolName: "skill_tool" }
               : {
                   operation: "files/upload",
                   botId: "bot-1",
@@ -857,9 +1052,13 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
                     uploads: [{ field: "f", url: "https://example.com/u", method: "PUT" }],
                   },
                 };
+        const shimCaps =
+          cap === "io.modelcontextprotocol/skills"
+            ? { capabilities: { tools: {}, resources: {} } }
+            : { capabilities: {} };
         let restartedCall: Record<string, unknown>;
         try {
-          restartedCall = await restartedHost.invokeExtension(cap, { capabilities: {} }, req);
+          restartedCall = await restartedHost.invokeExtension(cap, shimCaps, req);
         } catch (err) {
           restartedCall = {
             ok: false,

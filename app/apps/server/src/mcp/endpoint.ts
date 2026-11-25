@@ -36,6 +36,7 @@ const EXTENSION_METHODS = [
   "tasks/result",
   "tasks/update",
   "tasks/cancel",
+  "tasks/list",
   "skills/list",
   "skills/get",
   "resources/read",
@@ -337,13 +338,28 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
                 loadedCaps[ext.manifest.capability] = { supported: true };
               }
             }
+            const hasTaskDispatch = Boolean(
+              deps.extensionMethods ||
+                deps.registry.hasExtensionDispatcher?.() ||
+                deps.extensionHost?.hasTaskPort(),
+            );
             return {
               protocolVersion: negotiatedProtocol ?? DUAL_MCP_2026,
               resources: {},
               tools: { listChanged: false },
-              tasks: { list: {}, cancel: {} },
+              ...(hasTaskDispatch ? { tasks: { list: {}, cancel: {} } } : {}),
               extensions: loadedCaps,
             };
+          }
+          if (deps.extensionHost) {
+            const hostDispatched = await deps.extensionHost.dispatchPortMethod(
+              extMethod,
+              params,
+              caller,
+            );
+            if (hostDispatched !== undefined) {
+              return hostDispatched;
+            }
           }
           return { ok: false, code: "capability_unavailable" };
         } catch (error) {
