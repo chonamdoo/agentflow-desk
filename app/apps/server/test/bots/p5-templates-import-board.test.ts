@@ -638,12 +638,65 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
     expect(routine0).toBeDefined();
     if (!routine0) return;
 
-    const dryRes = await routes.request(
+    const noRunnerDryRes = await routes.request(
+      `/${botA}/routines/${encodeURIComponent(routine0.routineId)}/run`,
+      { method: "POST" },
+      LOOPBACK,
+    );
+    expect(noRunnerDryRes.status).toBe(503);
+    expect(((await noRunnerDryRes.json()) as { error: { code: string } }).error.code).toBe(
+      "runner_unavailable",
+    );
+
+    let dryRunAllowedTools: readonly string[] | undefined;
+    const dryRunRunner: RunnerPort = {
+      isConnected: () => true,
+      runnerId: () => "local",
+      providers: () => [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: {
+            resume: true,
+            steer: false,
+            interrupt: true,
+            approvals: true,
+            userQuestions: true,
+            subagents: false,
+            rollback: false,
+            fork: false,
+            images: false,
+            planMode: false,
+            reasoningEffort: false,
+            mcp: false,
+            skills: false,
+            oneShot: true,
+          },
+          models: [],
+        },
+      ],
+      mcpProxyUrl: () => null,
+      waitForConnection: async () => true,
+      request: async (cmd) => {
+        if (cmd.name === "provider.oneShot") {
+          dryRunAllowedTools = (cmd as RunnerCommandOf<"provider.oneShot">).allowedMcpTools;
+          return { text: "Safe dry-run preview" } as never;
+        }
+        return {} as never;
+      },
+    };
+    const routesWithRunner = createBotsRoutes({
+      db,
+      runner: dryRunRunner,
+      resolveActor: () => ({ kind: "desktop_owner", id: "owner-local" }),
+    });
+    const dryRes = await routesWithRunner.request(
       `/${botA}/routines/${encodeURIComponent(routine0.routineId)}/run`,
       { method: "POST" },
       LOOPBACK,
     );
     expect(dryRes.status).toBe(201);
+    expect(dryRunAllowedTools).toEqual([]);
     const dryBody = (await dryRes.json()) as {
       ok: boolean;
       routineRemainedPaused: boolean;
@@ -1217,13 +1270,13 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
         }),
       },
     ];
-    expect(
+    expect(() =>
       importerNoDdl.previewInstall({
         ownerId: "owner-local",
         format: "native_recipe_v2",
         files: cleanRecipe,
-      }).hasBlockers,
-    ).toBe(false);
+      }),
+    ).toThrow("p45_install_intent_raw table missing");
     expect(
       rawDbWithoutIntentRaw
         .prepare(
@@ -1231,6 +1284,9 @@ describe("P5 Working Bots 2.0 Templates, Import, Hosts, Routine Dry-Run & Board"
         )
         .get(),
     ).toBeUndefined();
+    expect(
+      rawDbWithoutIntentRaw.prepare("SELECT COUNT(*) AS n FROM p45_install_intents").get(),
+    ).toEqual({ n: 0 });
     rawDbWithoutIntentRaw.close();
 
     const db = createTestBotDb();

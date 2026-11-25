@@ -393,13 +393,14 @@ describe("Unified Subscription + AbortSignal Pipeline & Dedup Invariance", () =>
       db.prepare(
         "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES ('rt-legacy-null', NULL, NULL, 0, 'enabled')",
       ).run();
-      expect(isRoutineActiveForOutboxDispatch(db, bot.botId, "rt-legacy-null")).toBe(true);
+      expect(isRoutineActiveForOutboxDispatch(db, bot.botId, "rt-legacy-null")).toBe(false);
       db.prepare(
         "CREATE TABLE IF NOT EXISTS bot_routines (routine_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, name TEXT, trigger_kind TEXT, schedule_json TEXT, prompt_template TEXT, authority_ceiling INTEGER, state TEXT, watch_disabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER, updated_at INTEGER)",
       ).run();
       db.prepare(
         "INSERT INTO bot_routines (routine_id, bot_id, name, trigger_kind, schedule_json, prompt_template, authority_ceiling, state, created_at, updated_at) VALUES ('rt-legacy-null', 'bot-sub-2', 'Legacy', 'schedule', '{}', 'hi', 1, 'active', ?, ?)",
       ).run(nowMs, nowMs);
+      expect(isRoutineActiveForOutboxDispatch(db, "bot-sub-2", "rt-legacy-null")).toBe(true);
       expect(isRoutineActiveForOutboxDispatch(db, bot.botId, "rt-legacy-null")).toBe(false);
     } finally {
       opened.close();

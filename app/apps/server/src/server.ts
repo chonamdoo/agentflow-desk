@@ -36,6 +36,7 @@ import { mountBrowserSockets } from "./realtime/browser-routes";
 import { WsHub } from "./realtime/hub";
 import { mountTerminalSocket } from "./realtime/terminal-routes";
 import { TerminalBridge } from "./realtime/terminals";
+import { agUiRoutes } from "./routes/ag-ui";
 import { createApi } from "./routes/api";
 import { findWebDir, mountWeb } from "./routes/static";
 import { RunnerHub } from "./runner/hub";
@@ -475,6 +476,7 @@ async function startServerWithLock(
   app.get("/.well-known/afdesk/environment", async (c) =>
     c.json(await tailscale.environmentInfo()),
   );
+  app.route("/api/ag-ui", agUiRoutes({ db: database.client, broadcaster: botBroadcaster }));
   app.route("/api", api);
   const mcp = createMcpHandler({
     tokens: services.mcpTokens,
