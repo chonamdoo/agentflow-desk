@@ -1,16 +1,9 @@
 import { KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { useState } from "react";
-import {
-  AF_SURFACE_CARD,
-  AF_SURFACE_WELL,
-  TONE_VARS,
-  tonePillStyle,
-  toneSurfaceStyle,
-} from "@/components/bots/bot-design-tokens";
 import { Button } from "@/components/ui/button";
+import { Badge, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { cn } from "@/lib/utils";
 import {
   CHANNEL_SCOPES,
   type ChannelProvider,
@@ -143,8 +136,7 @@ export function PairingsPanel({
     <section className="flex flex-col gap-4" data-testid="channels-pairings-section">
       {error ? (
         <div
-          style={toneSurfaceStyle("failed")}
-          className="rounded-[12px] px-3.5 py-2.5 text-xs font-medium text-[var(--failed,var(--status-failed))]"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2.5 text-xs font-medium text-[var(--failed)]"
           data-testid="pairings-error-banner"
         >
           {error}
@@ -153,12 +145,11 @@ export function PairingsPanel({
 
       {issuedToken ? (
         <div
-          style={toneSurfaceStyle("done")}
-          className="flex flex-col gap-2 rounded-[12px] p-3.5 text-xs"
+          className="flex flex-col gap-2 rounded-lg border border-[color-mix(in_oklch,var(--done)_40%,transparent)] bg-[color-mix(in_oklch,var(--done)_10%,transparent)] p-3.5 text-xs"
           data-testid="pairing-issued-token-banner"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold" style={{ color: TONE_VARS.done }}>
+            <span className="font-semibold text-[var(--done)]">
               Channel paired for {issuedToken.displayName} — copy this token now (shown once)
             </span>
             <Button type="button" size="xs" variant="ghost" onClick={() => setIssuedToken(null)}>
@@ -166,7 +157,7 @@ export function PairingsPanel({
             </Button>
           </div>
           <code
-            className="break-all rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 font-mono text-[11px]"
+            className="term break-all px-2.5 py-1.5 text-2xs"
             data-testid="pairing-issued-token-value"
           >
             {issuedToken.token}
@@ -174,10 +165,10 @@ export function PairingsPanel({
         </div>
       ) : null}
 
-      <div className={`p-4 ${AF_SURFACE_CARD}`}>
+      <div className="card p-4">
         <div className="mb-3 flex items-center gap-2">
-          <Plus className="size-4 text-muted-foreground" />
-          <h2 className="text-[14px] font-semibold tracking-tight">Request Channel Pairing</h2>
+          <Plus className="size-4 text-fg4" />
+          <h2 className="t-ui font-semibold text-fg">Request Channel Pairing</h2>
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="flex flex-col gap-1">
@@ -189,7 +180,7 @@ export function PairingsPanel({
               data-testid="pairing-provider-select"
               value={provider}
               onChange={(e) => setProvider(e.target.value as ChannelProvider)}
-              className="h-9 rounded-[9px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-2.5 text-xs"
+              className="in h-9 px-2.5 text-xs"
             >
               {PROVIDERS.map((item) => (
                 <option key={item} value={item}>
@@ -225,25 +216,18 @@ export function PairingsPanel({
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-xs text-muted-foreground">Allowed scopes:</span>
+          <span className="text-xs text-fg3">Allowed scopes:</span>
           {CHANNEL_SCOPES.map((scope) => {
             const active = selectedScopes.includes(scope);
             return (
-              <button
+              <FilterChip
                 key={scope}
-                type="button"
-                aria-pressed={active}
+                pressed={active}
                 data-testid={`pairing-scope-${scope}`}
                 onClick={() => toggleScope(scope)}
-                className={cn(
-                  "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors",
-                  active
-                    ? "border-transparent bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-                    : "border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground hover:text-foreground",
-                )}
               >
                 {scope}
-              </button>
+              </FilterChip>
             );
           })}
         </div>
@@ -267,7 +251,7 @@ export function PairingsPanel({
             data-testid="pairing-request-submit"
             onClick={() => void handleRequest()}
             disabled={busy}
-            className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
+            className="border-0 bg-action text-action-ink hover:opacity-90"
           >
             Create Pairing Request
           </Button>
@@ -275,25 +259,26 @@ export function PairingsPanel({
       </div>
 
       {pending.length > 0 ? (
-        <div style={toneSurfaceStyle("needs")} className="rounded-[16px] p-4">
+        <div className="card border-[color-mix(in_oklch,var(--needs)_38%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,var(--s1))] p-4">
           <div className="mb-2.5 flex items-center gap-2">
-            <KeyRound className="size-4" style={{ color: TONE_VARS.needs }} />
-            <h3 className="text-[14px] font-semibold">
+            <KeyRound className="size-4 text-[var(--needs)]" />
+            <h3 className="t-ui font-semibold text-fg">
               Pending Local Confirmations ({pending.length})
             </h3>
           </div>
-          <div className="flex flex-col gap-2">
+          <div className="lst">
             {pending.map((item) => (
               <div
                 key={item.pairingId}
                 data-testid={`pending-pairing-${item.pairingId}`}
-                className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 sm:flex-row sm:items-center sm:justify-between"
+                style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
+                className="lrow flex-wrap gap-3 text-xs"
               >
-                <div className="flex flex-col gap-0.5 text-xs">
-                  <span className="font-semibold">
+                <div className="flex flex-col gap-0.5">
+                  <span className="font-semibold text-fg">
                     {item.displayName} ({item.provider}:{item.senderId})
                   </span>
-                  <span className="font-mono text-[11px] text-muted-foreground">
+                  <span className="font-mono text-2xs text-fg3">
                     Scopes: {item.requestedScopes.join(", ")} · Expires {item.expiresAt}
                   </span>
                 </div>
@@ -313,7 +298,7 @@ export function PairingsPanel({
                     data-testid={`confirm-pairing-btn-${item.pairingId}`}
                     onClick={() => void handleConfirm(item.pairingId)}
                     disabled={busy}
-                    className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:opacity-90"
+                    className="border-0 bg-action text-action-ink hover:opacity-90"
                   >
                     <ShieldCheck className="mr-1 size-3.5" />
                     Confirm Locally
@@ -325,46 +310,43 @@ export function PairingsPanel({
         </div>
       ) : null}
 
-      <div className={`p-4 ${AF_SURFACE_CARD}`}>
-        <h3 className="mb-3 text-[14px] font-semibold tracking-tight">
-          Paired Channels ({pairings.length})
-        </h3>
+      <div className="card p-4">
+        <h3 className="t-ui mb-3 font-semibold text-fg">Paired Channels ({pairings.length})</h3>
         {pairings.length === 0 ? (
-          <p className="text-xs text-muted-foreground" data-testid="pairings-empty">
+          <p className="text-xs text-fg3" data-testid="pairings-empty">
             No paired channels yet. Create a pairing request above and confirm it locally.
           </p>
         ) : (
-          <div className="flex flex-col gap-2">
+          <div className="lst">
             {pairings.map((record) => {
               const isRevoked = record.revokedAt !== null;
               return (
                 <div
                   key={record.id}
                   data-testid={`paired-record-${record.id}`}
-                  className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between`}
+                  style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
+                  className="lrow text-xs"
                 >
-                  <div className="flex flex-col gap-0.5 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold">{record.displayName}</span>
-                      <span className="rounded-[6px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-1.5 py-0.5 font-mono text-[11px]">
+                  <div className="flex min-w-0 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-fg">{record.displayName}</span>
+                      <Chip className="px-2 py-0.5 font-mono text-3xs">
                         {record.provider}:{record.senderId}
-                      </span>
-                      <span
-                        style={tonePillStyle(isRevoked ? "failed" : "done")}
-                        className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      </Chip>
+                      <Badge
+                        tone={isRevoked ? "failed" : "done"}
+                        icon={isRevoked ? "blocked" : "check"}
                       >
                         {isRevoked ? "Revoked" : "Active"}
-                      </span>
+                      </Badge>
                     </div>
-                    <span className="text-muted-foreground">
+                    <span className="text-fg3">
                       Scopes: {record.scopes.join(", ")}
                       {record.allowedProjects
                         ? ` · Projects: ${record.allowedProjects.join(", ")}`
                         : " · All projects"}
                     </span>
-                    <span className="font-mono text-[10.5px] text-muted-foreground">
-                      Expires {record.expiresAt}
-                    </span>
+                    <span className="font-mono text-3xs text-fg4">Expires {record.expiresAt}</span>
                   </div>
                   {!isRevoked ? (
                     <Button
@@ -375,7 +357,7 @@ export function PairingsPanel({
                       onClick={() => void handleRevoke(record.id)}
                       disabled={busy}
                     >
-                      <Trash2 className="mr-1 size-3.5 text-destructive" />
+                      <Trash2 className="mr-1 size-3.5 text-[var(--failed)]" />
                       Revoke
                     </Button>
                   ) : null}

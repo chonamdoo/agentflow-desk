@@ -106,7 +106,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         }
       />
 
-      <div className="flex items-center gap-0.5 border-b border-[var(--line,var(--border))] px-4 sm:px-6">
+      <div className="flex items-center gap-0.5 border-b border-line px-4 sm:px-6">
         {CHANNEL_TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
@@ -116,12 +116,10 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
               data-testid={`channels-tab-${tab.id}`}
               aria-current={active ? "page" : undefined}
               onClick={() => setActiveTab(tab.id)}
-              style={
-                active ? { boxShadow: "inset 0 -2px 0 var(--ember, var(--primary))" } : undefined
-              }
+              style={active ? { boxShadow: "inset 0 -2px 0 var(--ember)" } : undefined}
               className={cn(
-                "px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-foreground",
-                active ? "font-semibold text-foreground" : "font-normal text-muted-foreground",
+                "px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
+                active ? "font-semibold text-fg" : "font-normal text-fg3",
               )}
             >
               {tab.label}
@@ -130,10 +128,10 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         })}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6 scroll-thin">
         {loadError ? (
           <div
-            className="mb-4 rounded-[12px] border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_38%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_10%,transparent)] px-3.5 py-2.5 text-xs text-[var(--failed,var(--status-failed))]"
+            className="mb-4 rounded-lg border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3.5 py-2.5 text-xs text-[var(--failed)]"
             data-testid="channels-load-error"
           >
             {loadError}

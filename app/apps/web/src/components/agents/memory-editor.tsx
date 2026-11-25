@@ -1,7 +1,7 @@
+import { Chip } from "@/components/ui/design-system";
 import { ConfigFilesView } from "./config-files-view";
 import { useSkillSwitches } from "./skill-switches";
 
-/** Memory files of every provider (CLAUDE.md, rules, auto memory, AGENTS.md), edited in place. */
 export function MemoryEditor({ projectId }: { projectId: string | null }) {
   return (
     <ConfigFilesView
@@ -12,15 +12,11 @@ export function MemoryEditor({ projectId }: { projectId: string | null }) {
   );
 }
 
-/**
- * Each provider's user and project skill folders (`<name>/SKILL.md`), each with a switch that
- * writes its provider's own setting.
- */
 const SKILL_SWITCH_STAGES = [
-  { label: "끔", desc: "에이전트에게 보이지도 않고 제안도 되지 않습니다" },
-  { label: "이름만", desc: "설명 없이 이름만 보입니다" },
-  { label: "나만", desc: "에이전트에게는 안 보이지만 내가 /이름으로 부를 수 있습니다" },
-  { label: "켬", desc: "그대로 보입니다" },
+  { label: "Off", desc: "Hidden from the agent and not offered in / commands" },
+  { label: "Name only", desc: "Only the skill name is shown without its description" },
+  { label: "You only", desc: "Hidden from the agent, but you can invoke it with /name" },
+  { label: "On", desc: "Visible and available to the agent as written" },
 ] as const;
 
 export function SkillsView({ projectId }: { projectId: string | null }) {
@@ -36,16 +32,11 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         rowAddon={switches.addon}
         onFilesChanged={() => void switches.refetch()}
       />
-      <div className="hidden shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2 text-[11px] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] md:flex">
-        <span className="font-semibold text-foreground">스킬 스위치 네 단계</span>
+      <div className="card hidden shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-2xs md:flex">
+        <span className="font-semibold text-fg">Skill switch levels</span>
         {SKILL_SWITCH_STAGES.map((stage) => (
-          <span
-            key={stage.label}
-            className="inline-flex items-center gap-1.5 text-muted-foreground"
-          >
-            <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-px font-mono text-[10px] font-semibold text-foreground">
-              {stage.label}
-            </span>
+          <span key={stage.label} className="inline-flex items-center gap-1.5 text-fg3">
+            <Chip className="px-2 py-px text-3xs">{stage.label}</Chip>
             <span>{stage.desc}</span>
           </span>
         ))}

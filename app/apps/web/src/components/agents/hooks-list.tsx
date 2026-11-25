@@ -28,8 +28,7 @@ import { HookDialog, hookTarget, PROVIDER_LABELS, SCOPE_LABELS } from "./hook-di
 import { hookSummary, isEditableHook } from "./hook-form";
 import { PatchDialog } from "./patch-dialog";
 
-const chip =
-  "rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-px text-3xs text-muted-foreground";
+const chip = "chip px-2 py-px text-3xs";
 
 const sourceKey = (s: Pick<HookSource, "provider" | "scope" | "projectId">) =>
   `${s.provider}:${s.scope}:${s.projectId ?? ""}`;
@@ -151,18 +150,14 @@ export function HooksList({ projectId }: { projectId: string | null }) {
           const notice = source.error || source.disableAllHooks;
           if (own.length === 0 && !notice && hooks.length === 0) return null;
           return (
-            <section
-              key={sourceKey(source)}
-              data-hook-source={source.scope}
-              className="overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]"
-            >
-              <header className="flex items-center gap-2 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-4 py-2.5">
+            <section key={sourceKey(source)} data-hook-source={source.scope} className="lst">
+              <header className="flex items-center gap-2 border-b border-line bg-sunk px-4 py-2.5">
                 <ProviderMark provider={source.provider} className="size-4" />
-                <span className="text-[13px] font-medium">{SCOPE_LABELS[source.scope]}</span>
-                <span className="min-w-0 flex-1 truncate font-mono text-3xs text-muted-foreground">
+                <span className="t-ui font-medium text-fg">{SCOPE_LABELS[source.scope]}</span>
+                <span className="min-w-0 flex-1 truncate font-mono text-3xs text-fg4">
                   {source.file}
                 </span>
-                <span className="hidden text-2xs text-muted-foreground lg:inline">
+                <span className="hidden text-2xs text-fg3 lg:inline">
                   {PROVIDER_LABELS[source.provider]}
                 </span>
               </header>
@@ -262,26 +257,21 @@ function HookRow({
   const off = !h.enabled || offByFile;
   const name = `${h.event} ${h.matcher ?? ""}`.trim();
   return (
-    <div
-      data-hook={h.event}
-      className="flex items-center gap-3 border-b border-border px-4 py-3 last:border-0"
-    >
-      <Webhook className="size-4 shrink-0 text-muted-foreground" />
+    <div data-hook={h.event} className="lrow">
+      <Webhook className="g size-4 shrink-0 text-fg4" />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
-          <span className={cn(off && "text-muted-foreground", !h.enabled && "line-through")}>
+          <span className={cn(off ? "text-fg3" : "text-fg", !h.enabled && "line-through")}>
             {h.event}
           </span>
-          <span className="rounded bg-muted px-1.5 py-px font-mono text-3xs font-normal text-muted-foreground">
+          <span className="rounded bg-s2 px-1.5 py-px font-mono text-3xs font-normal text-fg3">
             {h.matcher ?? "all"}
           </span>
           <span className={chip}>{h.handler.type}</span>
           {h.handler.timeout !== undefined && <span className={chip}>{h.handler.timeout}s</span>}
           {!h.enabled && <span className={chip}>disabled</span>}
         </div>
-        <div className="truncate font-mono text-3xs text-muted-foreground">
-          {hookSummary(h.handler)}
-        </div>
+        <div className="truncate font-mono text-3xs text-fg4">{hookSummary(h.handler)}</div>
       </div>
       <div className="flex gap-1">
         {h.enabled && isEditableHook(h.handler) && (

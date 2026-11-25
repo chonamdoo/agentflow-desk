@@ -17,32 +17,30 @@ function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div
-      role="tablist"
-      aria-label={label}
-      className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
-    >
-      {options.map((o) => (
-        <button
-          key={o.id}
-          type="button"
-          role="tab"
-          aria-selected={value === o.id}
-          onClick={() => onChange(o.id)}
-          className={cn(
-            "h-[26px] rounded-full px-2.5 whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground",
-            value === o.id &&
-              "bg-[var(--s2,var(--card))] font-medium text-foreground shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_1px_2px_oklch(0_0_0/24%)]",
-          )}
-        >
-          {o.label}
-        </button>
-      ))}
+    <div role="tablist" aria-label={label} className="seg">
+      {options.map((o) => {
+        const active = value === o.id;
+        return (
+          <button
+            key={o.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(o.id)}
+            className={cn(
+              "transition-colors hover:text-fg",
+              active &&
+                "bg-s2 font-semibold text-fg shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]",
+            )}
+          >
+            {o.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
 
-/** The daily stacked chart and its breakdown table, sharing one dimension picker. */
 export function SpendCard({
   report,
   dimension,
@@ -61,12 +59,12 @@ export function SpendCard({
   onPick: (key: string) => void;
 }) {
   return (
-    <section className="rounded-[var(--r-xl,16px)] border border-border bg-card shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+    <section className="card overflow-hidden">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3.5">
         <div className="mr-auto min-w-0">
-          <h2 className="text-[15.5px] font-semibold tracking-[-0.012em]">
+          <h2 className="t-title text-fg">
             {metric === "cost" ? "Daily spend" : "Daily tokens"}
-            <span className="ml-2 text-2xs font-normal tracking-normal text-muted-foreground">
+            <span className="ml-2 text-2xs font-normal tracking-normal text-fg4">
               by {DIMENSION_LABELS[dimension].toLowerCase()} · click a bar for its sessions
             </span>
           </h2>
@@ -87,10 +85,10 @@ export function SpendCard({
           ]}
         />
       </div>
-      <div className="px-3 pt-4 pb-2">
+      <div className="px-5 pt-4 pb-4">
         <DailyChart report={report} dimension={dimension} metric={metric} onDrill={onDrill} />
       </div>
-      <div className="border-t border-border px-2 pb-1">
+      <div className="overflow-x-auto border-t border-line">
         <BreakdownTable report={report} dimension={dimension} onPick={onPick} />
       </div>
     </section>

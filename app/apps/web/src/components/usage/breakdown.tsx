@@ -39,27 +39,15 @@ export function BreakdownTable({
     );
   }
   return (
-    <Table className="text-xs">
+    <Table className="dt">
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            {DIMENSION_LABELS[dimension]}
-          </TableHead>
-          <TableHead className="h-8 w-[28%] text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Share of spend
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Cost
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Tokens
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Turns
-          </TableHead>
-          <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-            Sessions
-          </TableHead>
+          <TableHead>{DIMENSION_LABELS[dimension]}</TableHead>
+          <TableHead className="w-[28%]">Share of spend</TableHead>
+          <TableHead className="text-right">Cost</TableHead>
+          <TableHead className="text-right">Tokens</TableHead>
+          <TableHead className="text-right">Turns</TableHead>
+          <TableHead className="text-right">Sessions</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -78,40 +66,33 @@ export function BreakdownTable({
               onClick={pickable ? () => onPick?.(s.key) : undefined}
               title={pickable ? `Show only ${s.label}` : undefined}
             >
-              <TableCell className="max-w-56 py-2">
+              <TableCell className="max-w-56">
                 <span className="flex items-center gap-2">
                   <span className="size-2.5 shrink-0 rounded-[3px]" style={{ background: color }} />
-                  <span className="truncate font-medium">{s.label}</span>
+                  <span className="truncate font-mono text-fg">{s.label}</span>
                 </span>
               </TableCell>
-              <TableCell className="py-2">
-                <span className="flex items-center gap-2">
-                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
-                    <span
-                      className="block h-full rounded-full"
+              <TableCell>
+                <span className="flex items-center gap-2.5">
+                  <span className="meter max-w-[120px] flex-1">
+                    <i
                       style={{
                         width: `${Math.max(share * 100, share > 0 ? 1.5 : 0)}%`,
                         background: color,
                       }}
                     />
                   </span>
-                  <span className="w-9 text-right font-mono text-2xs text-muted-foreground tabular-nums">
+                  <span className="w-9 text-right font-mono text-2xs text-fg3 tabular-nums">
                     {percent(share)}
                   </span>
                 </span>
               </TableCell>
-              <TableCell className="py-2 text-right font-mono font-medium tabular-nums">
+              <TableCell className="num font-medium">
                 {money(s.costUsd, s.estimatedCostUsd > 0)}
               </TableCell>
-              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
-                {tokens(s.tokens)}
-              </TableCell>
-              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
-                {s.turns.toLocaleString("en-US")}
-              </TableCell>
-              <TableCell className="py-2 text-right font-mono text-muted-foreground tabular-nums">
-                {s.sessions.toLocaleString("en-US")}
-              </TableCell>
+              <TableCell className="num text-fg2">{tokens(s.tokens)}</TableCell>
+              <TableCell className="num text-fg2">{s.turns.toLocaleString("en-US")}</TableCell>
+              <TableCell className="num text-fg2">{s.sessions.toLocaleString("en-US")}</TableCell>
             </TableRow>
           );
         })}

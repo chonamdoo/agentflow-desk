@@ -146,23 +146,17 @@ export function McpTestResultView({
       <>
         <p className="break-words text-2xs text-status-failed/90">{r.error}</p>
         {r.stderrTail && (
-          <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted px-2 py-1.5 font-mono text-3xs text-muted-foreground">
+          <pre className="term max-h-40 overflow-auto whitespace-pre-wrap break-all px-2.5 py-2 text-3xs text-fg3">
             {r.stderrTail}
           </pre>
         )}
-        {r.note && <p className="text-2xs text-muted-foreground">{r.note}</p>}
+        {r.note && <p className="text-2xs text-fg3">{r.note}</p>}
       </>
     );
   }
 
   return (
-    <div
-      data-testid="mcp-test-result"
-      className={cn(
-        "space-y-1.5 rounded-lg border border-border bg-background/50 px-3 py-2",
-        className,
-      )}
-    >
+    <div data-testid="mcp-test-result" className={cn("well space-y-1.5 px-3 py-2", className)}>
       <div className="flex items-center gap-2 text-xs">
         {icon}
         <div className="min-w-0 flex-1">{headline}</div>

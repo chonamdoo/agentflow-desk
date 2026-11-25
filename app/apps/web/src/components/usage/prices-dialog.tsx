@@ -157,7 +157,7 @@ export function PricesDialog() {
             overrides win.
           </DialogDescription>
         </DialogHeader>
-        <div className="grid grid-cols-3 gap-2 rounded-[var(--r-lg,12px)] bg-[var(--sunk,var(--muted))] p-3 text-xs shadow-[inset_0_0_0_1px_var(--line,var(--border))] md:grid-cols-7">
+        <div className="well grid grid-cols-3 gap-2 p-3 text-xs md:grid-cols-7">
           <Input
             aria-label="Provider"
             className="h-7"
@@ -191,27 +191,18 @@ export function PricesDialog() {
             </Button>
           </div>
         </div>
-        <Table className="text-xs">
+        <Table className="dt">
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-                Provider
-              </TableHead>
-              <TableHead className="h-8 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-                Model
-              </TableHead>
+              <TableHead>Provider</TableHead>
+              <TableHead>Model</TableHead>
               {FIELDS.map(([k, label]) => (
-                <TableHead
-                  key={k}
-                  className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase"
-                >
+                <TableHead key={k} className="text-right">
                   {label}
                 </TableHead>
               ))}
-              <TableHead className="h-8 text-right text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-                Checked
-              </TableHead>
-              <TableHead className="h-8 w-8" />
+              <TableHead className="text-right">Checked</TableHead>
+              <TableHead className="w-8" />
             </TableRow>
           </TableHeader>
           <TableBody>

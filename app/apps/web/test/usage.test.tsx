@@ -1,7 +1,14 @@
-import type { RateLimitsResponse, RateLimitWindow, SubagentCost } from "@codeden/contracts";
+import type {
+  BudgetStatus,
+  RateLimitsResponse,
+  RateLimitWindow,
+  SubagentCost,
+} from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { BreakdownTable } from "@/components/usage/breakdown";
+import { BudgetsPanel } from "@/components/usage/budgets";
+import { DailyChart } from "@/components/usage/daily-chart";
 import {
   money,
   percent,
@@ -10,7 +17,7 @@ import {
   tokens,
   trend,
 } from "@/components/usage/format";
-import { mockReport } from "@/components/usage/mock-data";
+import { mockReport, mockUsageApi } from "@/components/usage/mock-data";
 import { colorSlots } from "@/components/usage/palette";
 import { presetRange } from "@/components/usage/range-picker";
 import { RateLimitMeters } from "@/components/usage/rate-limits";
@@ -251,10 +258,118 @@ describe("usage components", () => {
     renderWithClient(<RateLimitMeters data={data} />);
     expect(screen.queryByText(/—/)).toBeNull();
     expect(screen.queryAllByRole("meter")).toHaveLength(0);
+    expect(screen.queryAllByRole("progressbar")).toHaveLength(0);
     expect(screen.getByText("Within limit")).toBeTruthy();
     expect(screen.getByText("Close to the limit")).toBeTruthy();
     expect(screen.getByText(/Limit reached/)).toBeTruthy();
     expect(screen.getAllByText(/^Resets /)).toHaveLength(3);
+  });
+
+  it("omits zero-value bars in DailyChart and drills into clicked segments", () => {
+    const onDrill = vi.fn();
+    const sparse = {
+      ...report,
+      days: ["2026-11-01", "2026-11-02"],
+      series: {
+        ...report.series,
+        provider: [
+          {
+            key: "claude",
+            label: "Claude",
+            costUsd: 10,
+            estimatedCostUsd: 0,
+            tokens: 1000,
+            turns: 2,
+            sessions: 1,
+            dailyCostUsd: [10, 0],
+            dailyTokens: [1000, 0],
+          },
+          {
+            key: "codex",
+            label: "Codex",
+            costUsd: 0,
+            estimatedCostUsd: 0,
+            tokens: 0,
+            turns: 0,
+            sessions: 0,
+            dailyCostUsd: [0, 0],
+            dailyTokens: [0, 0],
+          },
+        ],
+      },
+    };
+    renderWithClient(
+      <DailyChart report={sparse} dimension="provider" metric="cost" onDrill={onDrill} />,
+    );
+    const segments = screen.getAllByTestId("chart-bar-segment");
+    expect(segments).toHaveLength(1);
+    expect(segments[0]?.dataset.day).toBe("2026-11-01");
+    expect(segments[0]?.dataset.series).toBe("claude");
+    fireEvent.click(segments[0] as HTMLElement);
+    expect(onDrill).toHaveBeenCalledWith({
+      day: "2026-11-01",
+      dimension: "provider",
+      key: "claude",
+      label: "Claude",
+    });
+  });
+
+  it("renders all three budget states distinct from subscription rate-limit labels", async () => {
+    const budgets: BudgetStatus[] = [
+      {
+        budget: {
+          id: "b-ok",
+          projectId: null,
+          period: "daily",
+          limitUsd: 25,
+          warnAtPercent: 80,
+          enabled: true,
+        },
+        periodStart: "2026-11-01",
+        spentUsd: 18.4,
+        percent: 74,
+        state: "ok",
+      },
+      {
+        budget: {
+          id: "b-warn",
+          projectId: null,
+          period: "monthly",
+          limitUsd: 300,
+          warnAtPercent: 80,
+          enabled: true,
+        },
+        periodStart: "2026-11-01",
+        spentUsd: 258,
+        percent: 86,
+        state: "warning",
+      },
+      {
+        budget: {
+          id: "b-over",
+          projectId: null,
+          period: "monthly",
+          limitUsd: 1000,
+          warnAtPercent: 90,
+          enabled: true,
+        },
+        periodStart: "2026-11-01",
+        spentUsd: 1041,
+        percent: 104,
+        state: "exceeded",
+      },
+    ];
+    const spy = vi.spyOn(mockUsageApi, "budgets").mockResolvedValue({ budgets });
+    try {
+      renderWithClient(<BudgetsPanel />);
+      const rows = await screen.findAllByTestId("budget-row");
+      expect(rows.map((row) => row.dataset.budgetState)).toEqual(["ok", "warning", "exceeded"]);
+      expect(screen.getByText("On track")).toBeTruthy();
+      expect(screen.getByText("Near the limit")).toBeTruthy();
+      expect(screen.getByText("Over the limit")).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("explains empty rate limits", () => {
@@ -265,6 +380,7 @@ describe("usage components", () => {
   it("renders the reports screen from the usage API", async () => {
     renderWithClient(<ReportsPage />, undefined, { withRouter: true });
     await waitFor(() => expect(screen.getByTestId("usage-total")).toBeTruthy());
+    expect(screen.getByTestId("usage-api-equivalent-banner")).toBeTruthy();
     expect(screen.getByText("Daily spend")).toBeTruthy();
     expect(screen.getByText("Top sessions by cost")).toBeTruthy();
     expect(screen.getByText("Budgets and alerts")).toBeTruthy();

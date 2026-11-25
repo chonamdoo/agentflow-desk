@@ -10,6 +10,7 @@ import { PatchView } from "@/components/agents/patch-dialog";
 import { LoadedConfig } from "@/components/workbench/loaded-config";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { AgentsPage } from "@/routes/agents";
 import { renderWithClient } from "./utils";
 
 describe("McpServers", () => {
@@ -148,6 +149,8 @@ describe("SkillsView", () => {
       { name: "playwright-e2e", description: "", kind: "skill", provider: "claude" },
     ]);
     const toggle = await screen.findByRole("switch", { name: "playwright-e2e: on" });
+    expect(toggle.className).toContain("tgl");
+    expect(toggle.hasAttribute("data-on")).toBe(true);
     // A partial Claude state shows its native name; the skill stays switched on.
     expect(screen.getByText("name-only")).toBeTruthy();
     expect(screen.getByRole("switch", { name: "frontend-design: on" })).toBeTruthy();
@@ -408,6 +411,24 @@ describe("LoadedConfig", () => {
     });
     expect(await screen.findByText("frontend-design")).toBeTruthy();
     expect(screen.queryByTestId("loaded-hooks")).toBeNull();
+  });
+});
+
+describe("AgentsPage", () => {
+  it("renders native-file SSOT banner in page header and all five tabs", async () => {
+    renderWithClient(<AgentsPage tab="skills" projectId="p-storefront" />, createMockClient(), {
+      withRouter: true,
+    });
+    expect(await screen.findByText("Agent configuration")).toBeTruthy();
+    expect(
+      screen.getByText("Native files are the source of truth — edits show up in the CLI too"),
+    ).toBeTruthy();
+    const strip = within(screen.getByTestId("agents-tab-strip"));
+    expect(strip.getByRole("button", { name: "Memory" })).toBeTruthy();
+    expect(strip.getByRole("button", { name: "Skills" }).getAttribute("aria-current")).toBe("page");
+    expect(strip.getByRole("button", { name: "Subagents" })).toBeTruthy();
+    expect(strip.getByRole("button", { name: "MCP servers" })).toBeTruthy();
+    expect(strip.getByRole("button", { name: "Hooks" })).toBeTruthy();
   });
 });
 

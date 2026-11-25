@@ -3,16 +3,27 @@ import {
   AF_INCIDENT_REOPEN_DECISION_LABELS,
   type AfIncidentDispatchRecord,
   type AfIncidentDraft,
+  type AfIncidentLifecycleStage,
   type AfIncidentReopenDecision,
   type AfIncidentRepoTrack,
   type AfIncidentTrackingRecord,
   computeIncidentLifecycleStage,
   hasValidRolloutEvidence,
 } from "@codeden/contracts";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Badge, Chip, DsIcon } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+
+const LIFECYCLE_STAGES: readonly AfIncidentLifecycleStage[] = [
+  "reported",
+  "issue_linked",
+  "fix_pr",
+  "merged",
+  "awaiting_rollout_verification",
+  "rollout_verified",
+];
 
 interface AfIncidentTrackingPanelProps {
   draft: AfIncidentDraft;
@@ -261,32 +272,67 @@ export function AfIncidentTrackingPanel({
     }
   }
 
+  const stageIndex = LIFECYCLE_STAGES.indexOf(stage);
+
   return (
     <div className="flex flex-col gap-4" data-testid="incident-tracking-panel">
-      <section className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
+      <section className="card p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold text-[var(--fg,var(--foreground))]">
-              B. 수정·배포 추적
-            </h3>
-            <p className="text-xs text-[var(--fg3,var(--muted-foreground))]">
+            <h3 className="t-title text-fg">B. 수정·배포 추적</h3>
+            <p className="mt-1 text-xs text-fg3">
               확인된 결함만 사람이 배정합니다. PR 생성 승인은 Core #153을 따르며, Desk는 별도 PR
               생성·병합 도구나 이슈 기반 자동 run 시작을 제공하지 않습니다.
             </p>
           </div>
-          <span
+          <Badge
+            tone={stage === "rollout_verified" ? "sealed" : "needs"}
+            icon={stage === "rollout_verified" ? "check" : "working"}
             data-testid="incident-lifecycle-stage"
             data-stage={stage}
-            className="rounded-full border border-[color-mix(in_oklch,var(--ember,var(--primary))_40%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2.5 py-0.5 text-xs font-semibold text-[var(--ember,var(--primary))]"
           >
             {AF_INCIDENT_LIFECYCLE_LABELS[stage]}
-          </span>
+          </Badge>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-xs">
-          <span>
+        <section
+          className="flow mt-4 rounded-lg bg-sunk p-3 shadow-[inset_0_0_0_1px_var(--line)]"
+          data-testid="incident-lifecycle-flow"
+          aria-label="장애 수명주기 6단계"
+        >
+          {LIFECYCLE_STAGES.map((step, idx) => {
+            const isCurrent = step === stage;
+            const isDone = idx < stageIndex;
+            const isEnd = step === "rollout_verified";
+            return (
+              <Fragment key={step}>
+                {idx > 0 && (
+                  <span className="a" aria-hidden="true">
+                    <DsIcon name="chevR" />
+                  </span>
+                )}
+                <span
+                  className={`n ${
+                    isCurrent
+                      ? "bg-s3 font-semibold text-fg shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1.5px_color-mix(in_oklch,var(--ember)_62%,transparent)]"
+                      : isDone
+                        ? "text-fg2 opacity-90"
+                        : "text-fg4"
+                  }`}
+                  data-t={isEnd ? "end" : undefined}
+                  aria-current={isCurrent ? "step" : undefined}
+                >
+                  {AF_INCIDENT_LIFECYCLE_LABELS[step]}
+                </span>
+              </Fragment>
+            );
+          })}
+        </section>
+
+        <div className="well mt-3 flex flex-wrap items-center gap-2 p-3 text-xs">
+          <span className="text-fg2">
             배정 상태:{" "}
-            <strong data-testid="incident-assigned-status">
+            <strong className="text-fg" data-testid="incident-assigned-status">
               {tracking?.assigned ? `사람 배정 완료 (${tracking.assignedBy ?? "human"})` : "미배정"}
             </strong>
           </span>
@@ -300,18 +346,15 @@ export function AfIncidentTrackingPanel({
             {tracking?.assigned ? "배정 해제" : "확인된 결함 배정"}
           </Button>
           {!canAssign && (
-            <span
-              className="text-[var(--needs,var(--status-waiting))]"
-              data-testid="incident-assign-blocked"
-            >
+            <span className="text-[var(--needs)]" data-testid="incident-assign-blocked">
               미확정 초안({draft.status})은 배정할 수 없습니다.
             </span>
           )}
         </div>
 
         <div className="mt-4 grid gap-4 md:grid-cols-2">
-          <div className="rounded-md border border-border/70 p-3">
-            <h4 className="text-xs font-semibold">1. 재현 증거 (기본: 미재현)</h4>
+          <div className="well p-3.5">
+            <h4 className="text-xs font-semibold text-fg">1. 재현 증거 (기본: 미재현)</h4>
             <div className="mt-2 flex flex-col gap-2 text-xs">
               <select
                 aria-label="재현 상태"
@@ -347,8 +390,8 @@ export function AfIncidentTrackingPanel({
             </div>
           </div>
 
-          <div className="rounded-md border border-border/70 p-3">
-            <h4 className="text-xs font-semibold">2. 수정 SHA 검증 · 정상 대조</h4>
+          <div className="well p-3.5">
+            <h4 className="text-xs font-semibold text-fg">2. 수정 SHA 검증 · 정상 대조</h4>
             <div className="mt-2 flex flex-col gap-2 text-xs">
               <Input
                 placeholder="수정 SHA (fix SHA)"
@@ -386,8 +429,8 @@ export function AfIncidentTrackingPanel({
         </div>
 
         <div className="mt-4 grid gap-4 md:grid-cols-2">
-          <div className="rounded-md border border-border/70 p-3">
-            <h4 className="text-xs font-semibold">3. 독립 리뷰 · PR 링크 (Core #153)</h4>
+          <div className="well p-3.5">
+            <h4 className="text-xs font-semibold text-fg">3. 독립 리뷰 · PR 링크 (Core #153)</h4>
             <div className="mt-2 flex flex-col gap-2 text-xs">
               <Input
                 placeholder="PR 링크 (https://github.com/owner/repo/pull/N)"
@@ -432,10 +475,7 @@ export function AfIncidentTrackingPanel({
                 />
               </div>
               {isSelfReview && reviewVerdict === "approved" && (
-                <p
-                  className="text-red-600 dark:text-red-400"
-                  data-testid="incident-self-review-warning"
-                >
+                <p className="text-[var(--failed)]" data-testid="incident-self-review-warning">
                   작성 봇은 자기 PR을 승인·병합할 수 없습니다.
                 </p>
               )}
@@ -466,8 +506,8 @@ export function AfIncidentTrackingPanel({
             </div>
           </div>
 
-          <div className="rounded-md border border-border/70 p-3">
-            <h4 className="text-xs font-semibold">
+          <div className="well p-3.5">
+            <h4 className="text-xs font-semibold text-fg">
               4. 배포 확인 (#180 빌드 증거 + 계약 전제 표본)
             </h4>
             <p className="mt-1 text-[11px] text-muted-foreground">
@@ -726,20 +766,17 @@ export function AfIncidentTrackingPanel({
         </div>
       </section>
 
-      <section
-        className="rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
-        data-testid="incident-recurrence-section"
-      >
+      <section className="card p-5" data-testid="incident-recurrence-section">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-3xs font-semibold uppercase tracking-[0.06em] text-[var(--fg4,var(--muted-foreground))]">
+          <h4 className="caps text-3xs font-bold text-fg4">
             구 kit 늦은 보고 집계 · 수정 포함 빌드 재발 판정 (#180 evaluate-reopen)
           </h4>
-          <span
+          <Chip
             data-testid="incident-late-old-kit-count"
-            className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-2xs tabular-nums"
+            className="font-mono text-3xs tabular-nums"
           >
             구 kit 늦은 보고 집계: {tracking?.lateOldKitReports ?? 0}건
-          </span>
+          </Chip>
         </div>
 
         <div className="mt-3 grid gap-2 text-xs md:grid-cols-2">

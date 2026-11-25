@@ -13,8 +13,7 @@ import { McpServerDialog } from "./mcp-server-dialog";
 import { McpTestResultView, useMcpTest } from "./mcp-test-result";
 import { PatchDialog } from "./patch-dialog";
 
-const scopeChip =
-  "rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-px text-3xs capitalize text-muted-foreground";
+const scopeChip = "chip px-2 py-px text-3xs capitalize";
 const providerLabel = { claude: "Claude Code", codex: "Codex", codeden: "AgentFlow" };
 
 const entryKey = (s: McpServerEntry) => `${s.provider}:${s.scope}:${s.projectId ?? ""}:${s.name}`;
@@ -73,9 +72,9 @@ export function McpServers({ projectId }: { projectId: string | null }) {
           <Plus /> Add server
         </Button>
       </div>
-      <div className="overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]">
+      <div className="lst">
         {list.isLoading && <Skeleton className="m-3 h-10" />}
-        {list.error && <p className="p-4 text-xs text-status-failed">{list.error.message}</p>}
+        {list.error && <p className="p-4 text-xs text-[var(--failed)]">{list.error.message}</p>}
         {list.data && servers.length === 0 && (
           <EmptyState icon={<Plug />} title="No MCP servers configured">
             Add one to give your agents extra tools.
@@ -83,7 +82,6 @@ export function McpServers({ projectId }: { projectId: string | null }) {
         )}
         {servers.map((s) => (
           <McpServerRow
-            // A saved edit starts the row afresh, so no test result outlives its definition.
             key={`${entryKey(s)}:${JSON.stringify(s.spec)}`}
             server={s}
             testTarget={target(s)}
@@ -129,27 +127,25 @@ function McpServerRow({
   const test = useMcpTest();
   const running = test.state?.status === "running";
   return (
-    <div data-mcp={s.name} className="border-b border-border px-4 py-3 last:border-0">
+    <div data-mcp={s.name} style={{ gridTemplateColumns: "minmax(0, 1fr)" }} className="lrow">
       <div className="flex items-center gap-3">
-        <Plug className="size-4 shrink-0 text-muted-foreground" />
+        <Plug className="size-4 shrink-0 text-fg4" />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[13.5px] font-medium">
-            <span className={cn(s.spec.enabled === false && "text-muted-foreground line-through")}>
+          <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+            <span className={cn(s.spec.enabled === false ? "text-fg3 line-through" : "text-fg")}>
               {s.name}
             </span>
-            <span className="rounded bg-muted px-1.5 py-px font-mono text-3xs font-normal text-muted-foreground">
+            <span className="rounded bg-s2 px-1.5 py-px font-mono text-3xs font-normal text-fg3">
               {s.spec.type}
             </span>
             <span className={scopeChip}>{s.scope}</span>
             {s.provider === "codeden" && <span className={scopeChip}>built in</span>}
             {s.spec.enabled === false && <span className={scopeChip}>disabled</span>}
           </div>
-          <div className="truncate font-mono text-3xs text-muted-foreground">
-            {specSummary(s.spec)}
-          </div>
-          <div className="truncate text-3xs text-muted-foreground/70">from {s.file}</div>
+          <div className="truncate font-mono text-3xs text-fg3">{specSummary(s.spec)}</div>
+          <div className="truncate text-3xs text-fg4">from {s.file}</div>
         </div>
-        <span className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+        <span className="flex items-center gap-1.5 text-2xs text-fg3">
           <ProviderMark provider={s.provider} className="size-5" />
           <span className="hidden lg:inline">{providerLabel[s.provider]}</span>
         </span>

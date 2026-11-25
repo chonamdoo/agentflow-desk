@@ -18,23 +18,18 @@ function Tile({
   testId?: string;
 }) {
   return (
-    <div className="min-w-0 rounded-[var(--r-xl,16px)] border border-border bg-card px-4 py-3.5 shadow-[var(--lift-1,inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/18%))]">
-      <div className="flex items-center gap-1.5 text-3xs font-medium tracking-[0.06em] text-muted-foreground uppercase">
-        {label}
-      </div>
-      <div className="mt-1.5 flex items-baseline gap-2">
-        <span
-          data-testid={testId}
-          className="truncate text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums"
-        >
+    <div className="stat min-w-0">
+      <div className="l flex items-center gap-1.5">{label}</div>
+      <div className="v flex items-baseline gap-2 text-fg">
+        <span data-testid={testId} className="truncate">
           {value}
         </span>
         {delta && (
           <span
             title="Compared with the previous period of the same length"
             className={cn(
-              "inline-flex items-center text-2xs font-medium tabular-nums",
-              delta.up ? "text-status-waiting" : "text-status-done",
+              "inline-flex items-center text-2xs font-semibold tabular-nums",
+              delta.up ? "text-[var(--needs)]" : "text-[var(--done)]",
             )}
           >
             {delta.up ? <ArrowUpRight className="size-3" /> : <ArrowDownRight className="size-3" />}
@@ -42,7 +37,7 @@ function Tile({
           </span>
         )}
       </div>
-      <div className="mt-1 truncate text-2xs text-muted-foreground tabular-nums">{sub}</div>
+      <div className="d truncate tabular-nums">{sub}</div>
     </div>
   );
 }
@@ -63,7 +58,7 @@ export function UsageTotals({ report }: { report: UsageReport }) {
             {apiEquivalent ? "API-equivalent cost" : "Spend"}
             {apiEquivalent && (
               <span
-                className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-px text-3xs font-medium tracking-normal normal-case shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
+                className="chip px-2 py-px text-3xs font-medium tracking-normal normal-case"
                 title="You use a subscription login: this is what the same work would cost on API credits, not your bill."
               >
                 subscription
