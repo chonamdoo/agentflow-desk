@@ -14,6 +14,7 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostValidationResult
 import com.agentflow.mobile.core.model.PairingParseResult
+import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -76,7 +77,12 @@ class ResolveApprovalUseCase @Inject constructor(
                 ),
             )
         }
-        return approvalRepository.resolveApproval(decision)
+        val enrichedDecision = decision.copy(
+            cardId = decision.cardId?.takeIf { it.isNotBlank() } ?: item.cardId.ifBlank { "apr:${item.approvalId}" },
+            payloadSha256 = decision.payloadSha256.ifBlank { item.descriptor.payloadSha256 },
+            policyEpoch = if (decision.policyEpoch > 0) decision.policyEpoch else item.descriptor.policyEpoch,
+        )
+        return approvalRepository.resolveApproval(enrichedDecision)
     }
 }
 
@@ -110,7 +116,13 @@ class ConnectRemoteHostUseCase @Inject constructor(
         rawEndpoint: String,
         bearerToken: String?,
     ): Result<HostProfile> {
-        val validated = when (val result = TailscaleHostValidator.validateEndpoint(rawEndpoint)) {
+        val trimmedToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val validated = when (
+            val result = TailscaleHostValidator.validateEndpoint(
+                rawInput = rawEndpoint,
+                requiresBearerAuth = trimmedToken != null,
+            )
+        ) {
             is HostValidationResult.Valid -> result
             is HostValidationResult.Invalid -> return Result.failure(IllegalArgumentException(result.reason))
         }
@@ -123,7 +135,7 @@ class ConnectRemoteHostUseCase @Inject constructor(
             transportKind = validated.transportKind,
             isActive = true,
         )
-        hostRepository.saveAndActivateProfile(profile, bearerToken?.trim()?.takeIf { it.isNotEmpty() })
+        hostRepository.saveAndActivateProfile(profile, trimmedToken)
         return Result.success(profile)
     }
 
@@ -137,6 +149,11 @@ class ConnectRemoteHostUseCase @Inject constructor(
         }
         return hostRepository.pairFromPayload(parsed, deviceLabel)
     }
+
+    suspend fun connectParsedPairingPayload(
+        payload: PairingPayload,
+        deviceLabel: String,
+    ): Result<HostProfile> = hostRepository.pairFromPayload(payload, deviceLabel)
 }
 
 class ObserveBotLiveRunUseCase @Inject constructor(

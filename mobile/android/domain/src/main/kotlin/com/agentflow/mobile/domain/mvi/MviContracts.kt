@@ -10,6 +10,9 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.PairingParseResult
+import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.PairingUriParser
 import com.agentflow.mobile.core.model.VpnTransportState
 
 data class Reduction<S, E>(
@@ -188,6 +191,19 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
         }
 }
 
+data class PendingPairingConfirmation(
+    val rawPayload: String,
+    val payload: PairingPayload,
+    val existingProfile: HostProfile? = null,
+    val activeProfile: HostProfile? = null,
+) {
+    val willOverwriteExistingProfile: Boolean
+        get() = existingProfile != null
+
+    val willSwitchActiveHost: Boolean
+        get() = activeProfile != null && activeProfile.baseUrl != payload.primaryBaseUrl
+}
+
 data class ConnectionUiState(
     val profiles: List<HostProfile> = emptyList(),
     val activeProfile: HostProfile? = null,
@@ -196,6 +212,7 @@ data class ConnectionUiState(
     val manualNameInput: String = "",
     val manualTokenInput: String = "",
     val pairingInput: String = "",
+    val pendingPairingConfirmation: PendingPairingConfirmation? = null,
     val lastProbe: HostProbeResult? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
@@ -212,6 +229,9 @@ sealed interface ConnectionUiIntent {
     data class UpdateManualName(val value: String) : ConnectionUiIntent
     data class UpdateManualToken(val value: String) : ConnectionUiIntent
     data class UpdatePairingInput(val value: String) : ConnectionUiIntent
+    data class IncomingPairingDeepLink(val rawPayload: String) : ConnectionUiIntent
+    data object ConfirmPendingPairing : ConnectionUiIntent
+    data object DismissPendingPairing : ConnectionUiIntent
     data object BeginWork : ConnectionUiIntent
     data class ProbeCompleted(val result: HostProbeResult) : ConnectionUiIntent
     data class OperationSucceeded(val message: String) : ConnectionUiIntent
@@ -220,6 +240,7 @@ sealed interface ConnectionUiIntent {
 
 sealed interface ConnectionUiEffect {
     data class Notify(val message: String) : ConnectionUiEffect
+    data class ExecutePairing(val payload: PairingPayload) : ConnectionUiEffect
 }
 
 object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, ConnectionUiEffect> {
@@ -239,6 +260,60 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
             is ConnectionUiIntent.UpdateManualName -> Reduction(state.copy(manualNameInput = intent.value))
             is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value))
             is ConnectionUiIntent.UpdatePairingInput -> Reduction(state.copy(pairingInput = intent.value, errorMessage = null))
+            is ConnectionUiIntent.IncomingPairingDeepLink -> {
+                when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
+                    is PairingParseResult.Failure -> Reduction(
+                        state.copy(
+                            pendingPairingConfirmation = null,
+                            errorMessage = parsed.reason,
+                            statusMessage = null,
+                        ),
+                        listOf(ConnectionUiEffect.Notify(parsed.reason)),
+                    )
+                    is PairingParseResult.Success -> {
+                        val payload = parsed.payload
+                        val hostName = payload.primaryBaseUrl.substringAfter("://").substringBefore("/")
+                        val derivedId = "pair-${hostName.replace(":", "-").replace(".", "-")}"
+                        val existing = state.profiles.firstOrNull { profile ->
+                            profile.id == derivedId ||
+                                profile.baseUrl == payload.primaryBaseUrl ||
+                                (!payload.environmentId.isNullOrBlank() && profile.environmentId == payload.environmentId)
+                        }
+                        Reduction(
+                            state.copy(
+                                pairingInput = intent.rawPayload,
+                                pendingPairingConfirmation = PendingPairingConfirmation(
+                                    rawPayload = intent.rawPayload,
+                                    payload = payload,
+                                    existingProfile = existing,
+                                    activeProfile = state.activeProfile,
+                                ),
+                                errorMessage = null,
+                                statusMessage = null,
+                            ),
+                        )
+                    }
+                }
+            }
+            ConnectionUiIntent.ConfirmPendingPairing -> {
+                val pending = state.pendingPairingConfirmation
+                if (pending == null) {
+                    Reduction(state)
+                } else {
+                    Reduction(
+                        state.copy(
+                            pendingPairingConfirmation = null,
+                            isBusy = true,
+                            errorMessage = null,
+                            statusMessage = null,
+                        ),
+                        listOf(ConnectionUiEffect.ExecutePairing(pending.payload)),
+                    )
+                }
+            }
+            ConnectionUiIntent.DismissPendingPairing -> Reduction(
+                state.copy(pendingPairingConfirmation = null),
+            )
             ConnectionUiIntent.BeginWork -> Reduction(state.copy(isBusy = true, errorMessage = null, statusMessage = null))
             is ConnectionUiIntent.ProbeCompleted -> Reduction(
                 state.copy(
@@ -249,11 +324,21 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 ),
             )
             is ConnectionUiIntent.OperationSucceeded -> Reduction(
-                state.copy(isBusy = false, statusMessage = intent.message, errorMessage = null, pairingInput = ""),
+                state.copy(
+                    isBusy = false,
+                    pendingPairingConfirmation = null,
+                    statusMessage = intent.message,
+                    errorMessage = null,
+                    pairingInput = "",
+                ),
                 listOf(ConnectionUiEffect.Notify(intent.message)),
             )
             is ConnectionUiIntent.OperationFailed -> Reduction(
-                state.copy(isBusy = false, errorMessage = intent.message),
+                state.copy(
+                    isBusy = false,
+                    pendingPairingConfirmation = null,
+                    errorMessage = intent.message,
+                ),
                 listOf(ConnectionUiEffect.Notify(intent.message)),
             )
         }

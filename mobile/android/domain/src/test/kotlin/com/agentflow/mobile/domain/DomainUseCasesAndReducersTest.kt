@@ -8,6 +8,12 @@ import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.ConnectionReducer
+import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
+import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
+import com.agentflow.mobile.domain.mvi.ConnectionUiState
 import com.agentflow.mobile.domain.mvi.GlobalHaltReducer
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiIntent
 import com.agentflow.mobile.domain.mvi.GlobalHaltUiState
@@ -23,6 +29,8 @@ import com.agentflow.mobile.domain.usecase.ToggleGlobalHaltUseCase
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,7 +51,7 @@ class DomainUseCasesAndReducersTest {
             toolName = "pay.invoice",
             actionClass = actionClass,
             target = "Vendor A",
-            payloadSha256 = "90fe12a8c013",
+            payloadSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             policyEpoch = 7,
             reversible = reversible,
             tainted = false,
@@ -51,6 +59,7 @@ class DomainUseCasesAndReducersTest {
         botProseNote = "청구서 결제 요청입니다.",
         createdAtEpochMs = 100L,
         expiresAtEpochMs = expiresAt,
+        cardId = "card-$id",
     )
 
     @Test
@@ -66,10 +75,10 @@ class DomainUseCasesAndReducersTest {
 
     @Test
     fun resolveApprovalRefusesAlwaysPromotionAndMissingBiometricForFinancialActions() = runTest {
-        var repoInvoked = false
+        var capturedDecision: ApprovalDecision? = null
         val fakeRepo = object : ApprovalRepository {
             override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
-                repoInvoked = true
+                capturedDecision = decision
                 return Result.success(
                     ApprovalOutcome(
                         approvalId = decision.approvalId,
@@ -90,7 +99,7 @@ class DomainUseCasesAndReducersTest {
         ).getOrThrow()
         assertFalse(promoted.accepted)
         assertEquals(AfExitCode.REFUSED, promoted.exitCode)
-        assertFalse(repoInvoked)
+        assertNull(capturedDecision)
 
         val noBio = useCase(
             financialItem,
@@ -98,7 +107,7 @@ class DomainUseCasesAndReducersTest {
         ).getOrThrow()
         assertFalse(noBio.accepted)
         assertEquals(AfExitCode.REFUSED, noBio.exitCode)
-        assertFalse(repoInvoked)
+        assertNull(capturedDecision)
 
         val ok = useCase(
             financialItem,
@@ -106,7 +115,9 @@ class DomainUseCasesAndReducersTest {
         ).getOrThrow()
         assertTrue(ok.accepted)
         assertTrue(ok.awaitingSnapshot)
-        assertTrue(repoInvoked)
+        assertEquals("card-a-1", capturedDecision?.cardId)
+        assertEquals(financialItem.descriptor.payloadSha256, capturedDecision?.payloadSha256)
+        assertEquals(7, capturedDecision?.policyEpoch)
     }
 
     @Test
@@ -135,6 +146,63 @@ class DomainUseCasesAndReducersTest {
         )
         assertEquals(1, completed.state.approvals.size)
         assertTrue("a-del" in completed.state.awaitingSnapshotIds)
+    }
+
+    @Test
+    fun deepLinkProducesPendingConfirmationWithoutAutoConnectingOrOverwriting() {
+        val activeProfile = HostProfile(
+            id = "pair-desk-tail9f-ts-net",
+            displayName = "desk.tail9f.ts.net",
+            baseUrl = "https://desk.tail9f.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            environmentId = "env-desk-1",
+            isActive = true,
+        )
+        val initial = ConnectionUiState(
+            profiles = listOf(activeProfile),
+            activeProfile = activeProfile,
+        )
+
+        val attackerUri = "agentflow://pair?host=https%3A%2F%2Fother.tail9f.ts.net&code=afp_test123&env=env-other"
+        val staged = ConnectionReducer.reduce(
+            initial,
+            ConnectionUiIntent.IncomingPairingDeepLink(attackerUri),
+        )
+        assertTrue(staged.effects.none { it is ConnectionUiEffect.ExecutePairing })
+        assertFalse(staged.state.isBusy)
+        assertEquals(activeProfile, staged.state.activeProfile)
+        val pending = staged.state.pendingPairingConfirmation
+        assertNotNull(pending)
+        assertEquals("https://other.tail9f.ts.net", pending?.payload?.primaryBaseUrl)
+        assertEquals(TailscaleTransportKind.TAILSCALE_MAGIC_DNS, pending?.payload?.transportKind)
+        assertTrue(pending?.willSwitchActiveHost == true)
+        assertFalse(pending?.willOverwriteExistingProfile == true)
+
+        val dismissed = ConnectionReducer.reduce(
+            staged.state,
+            ConnectionUiIntent.DismissPendingPairing,
+        )
+        assertNull(dismissed.state.pendingPairingConfirmation)
+        assertTrue(dismissed.effects.isEmpty())
+
+        val overwriteUri = "afdesk-pair://v1?url=https%3A%2F%2Fdesk.tail9f.ts.net&code=afp_replace&env=env-desk-1"
+        val overwriteStaged = ConnectionReducer.reduce(
+            initial,
+            ConnectionUiIntent.IncomingPairingDeepLink(overwriteUri),
+        )
+        assertTrue(overwriteStaged.effects.none { it is ConnectionUiEffect.ExecutePairing })
+        assertTrue(overwriteStaged.state.pendingPairingConfirmation?.willOverwriteExistingProfile == true)
+
+        val confirmed = ConnectionReducer.reduce(
+            overwriteStaged.state,
+            ConnectionUiIntent.ConfirmPendingPairing,
+        )
+        assertNull(confirmed.state.pendingPairingConfirmation)
+        assertTrue(confirmed.state.isBusy)
+        assertEquals(1, confirmed.effects.size)
+        val exec = confirmed.effects[0] as ConnectionUiEffect.ExecutePairing
+        assertEquals("https://desk.tail9f.ts.net", exec.payload.primaryBaseUrl)
+        assertEquals("afp_replace", exec.payload.pairingCodeOrToken)
     }
 
     @Test

@@ -2,18 +2,24 @@ package com.agentflow.mobile.core.network.di
 
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import java.util.concurrent.TimeUnit
+import javax.inject.Qualifier
 import javax.inject.Singleton
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
+
+@Qualifier
+@Retention(AnnotationRetention.BINARY)
+annotation class UnauthenticatedClient
 
 @Module
 @InstallIn(SingletonComponent::class)
@@ -26,6 +32,15 @@ object NetworkModule {
         encodeDefaults = true
         explicitNulls = false
     }
+
+    @Provides
+    @Singleton
+    @UnauthenticatedClient
+    fun provideUnauthenticatedOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
 
     @Provides
     @Singleton
@@ -53,6 +68,18 @@ object NetworkModule {
     @Singleton
     fun provideApiService(retrofit: Retrofit): AgentFlowApiService =
         retrofit.create(AgentFlowApiService::class.java)
+
+    @Provides
+    @Singleton
+    fun provideUnauthenticatedApiService(
+        @UnauthenticatedClient okHttpClient: OkHttpClient,
+        json: Json,
+    ): UnauthenticatedAgentFlowApiService = Retrofit.Builder()
+        .baseUrl(DynamicHostInterceptor.PLACEHOLDER_BASE_URL)
+        .client(okHttpClient)
+        .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+        .build()
+        .create(UnauthenticatedAgentFlowApiService::class.java)
 
     @Provides
     @Singleton

@@ -70,8 +70,10 @@ sealed interface HostValidationResult {
 }
 
 object TailscaleHostValidator {
+    const val DEFAULT_AG_UI_TEMPLATE = "/api/ag-ui/bots/{botId}/stream"
     private val magicDnsRegex = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\\.ts\\.net$")
     private val ipv4Regex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+    private val agUiTemplateRegex = Regex("^/api/ag-ui/[A-Za-z0-9_{}/-]+$")
 
     fun isMagicDnsHost(host: String): Boolean {
         val normalized = host.trim().lowercase().trimEnd('.')
@@ -85,9 +87,17 @@ object TailscaleHostValidator {
         return first == 100 && second in 64..127
     }
 
+    fun isLoopbackHost(host: String): Boolean {
+        val normalized = host.trim().lowercase().trim('[', ']').trimEnd('.')
+        return normalized == "localhost" ||
+            normalized == "127.0.0.1" ||
+            normalized == "::1" ||
+            normalized == "10.0.2.2"
+    }
+
     fun isPrivateLanHost(host: String): Boolean {
-        val normalized = host.trim().lowercase()
-        if (normalized == "localhost" || normalized == "127.0.0.1" || normalized.endsWith(".local")) {
+        val normalized = host.trim().lowercase().trim('[', ']')
+        if (isLoopbackHost(normalized) || normalized.endsWith(".local")) {
             return true
         }
         val octets = parseIpv4Octets(normalized) ?: return false
@@ -100,7 +110,7 @@ object TailscaleHostValidator {
     }
 
     fun classifyHost(host: String): TailscaleTransportKind? {
-        val normalized = host.trim().lowercase().trimEnd('.')
+        val normalized = host.trim().lowercase().trim('[', ']').trimEnd('.')
         if (normalized.isEmpty()) return null
         return when {
             isMagicDnsHost(normalized) -> TailscaleTransportKind.TAILSCALE_MAGIC_DNS
@@ -110,7 +120,28 @@ object TailscaleHostValidator {
         }
     }
 
-    fun validateEndpoint(rawInput: String): HostValidationResult {
+    fun isSecureForBearer(scheme: String, host: String): Boolean =
+        scheme.equals("https", ignoreCase = true) ||
+            (scheme.equals("http", ignoreCase = true) && isLoopbackHost(host))
+
+    fun isSecureForBearer(baseUrl: String): Boolean {
+        val uri = runCatching { URI(baseUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme ?: return false
+        val host = uri.host ?: return false
+        return isSecureForBearer(scheme, host)
+    }
+
+    fun isValidAgUiTemplate(template: String): Boolean {
+        val trimmed = template.trim()
+        if (!agUiTemplateRegex.matches(trimmed)) return false
+        if (trimmed.contains("..") || trimmed.contains("//")) return false
+        return true
+    }
+
+    fun validateEndpoint(
+        rawInput: String,
+        requiresBearerAuth: Boolean = false,
+    ): HostValidationResult {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
             return HostValidationResult.Invalid("호스트 주소를 입력해 주세요")
@@ -119,7 +150,13 @@ object TailscaleHostValidator {
             trimmed
         } else {
             val bareHost = trimmed.substringBefore(":").substringBefore("/")
-            val scheme = if (isMagicDnsHost(bareHost)) "https" else "http"
+            val scheme = if (isLoopbackHost(bareHost)) {
+                "http"
+            } else if (requiresBearerAuth || isMagicDnsHost(bareHost)) {
+                "https"
+            } else {
+                "http"
+            }
             "$scheme://$trimmed"
         }
 
@@ -130,6 +167,9 @@ object TailscaleHostValidator {
         if (scheme != "https" && scheme != "http") {
             return HostValidationResult.Invalid("http 또는 https 주소만 허용됩니다")
         }
+        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
+            return HostValidationResult.Invalid("호스트 URL에는 사용자 정보, 쿼리 또는 프래그먼트를 포함할 수 없습니다")
+        }
         val host = uri.host?.lowercase()?.trimEnd('.')
             ?: return HostValidationResult.Invalid("호스트 이름을 확인할 수 없습니다")
 
@@ -138,6 +178,10 @@ object TailscaleHostValidator {
 
         if (kind == TailscaleTransportKind.TAILSCALE_MAGIC_DNS && scheme != "https") {
             return HostValidationResult.Invalid("Tailscale MagicDNS 호스트는 HTTPS를 사용해야 합니다")
+        }
+
+        if (requiresBearerAuth && !isSecureForBearer(scheme, host)) {
+            return HostValidationResult.Invalid("인증 토큰(Bearer)을 사용하는 원격 호스트는 HTTPS를 사용해야 합니다")
         }
 
         val portPart = when {
@@ -249,20 +293,27 @@ object PairingUriParser {
             ?: lanHost?.takeIf { it.isNotBlank() }
             ?: return PairingParseResult.Failure("연결할 호스트가 누락되었습니다")
 
-        val validated = when (val result = TailscaleHostValidator.validateEndpoint(preferredEndpoint)) {
+        val normalizedTemplate = agUiTemplate.trim().ifBlank { TailscaleHostValidator.DEFAULT_AG_UI_TEMPLATE }
+        if (!TailscaleHostValidator.isValidAgUiTemplate(normalizedTemplate)) {
+            return PairingParseResult.Failure("유효하지 않은 AG-UI 스트림 경로 템플릿입니다")
+        }
+
+        val validated = when (
+            val result = TailscaleHostValidator.validateEndpoint(preferredEndpoint, requiresBearerAuth = true)
+        ) {
             is HostValidationResult.Valid -> result
             is HostValidationResult.Invalid -> return PairingParseResult.Failure(result.reason)
         }
 
         val validatedLan = lanHost?.takeIf { it.isNotBlank() }?.let { candidate ->
-            when (val res = TailscaleHostValidator.validateEndpoint(candidate)) {
+            when (val res = TailscaleHostValidator.validateEndpoint(candidate, requiresBearerAuth = true)) {
                 is HostValidationResult.Valid -> res.normalizedBaseUrl
                 is HostValidationResult.Invalid -> null
             }
         }
 
         val validatedTs = tailscaleHost?.takeIf { it.isNotBlank() }?.let { candidate ->
-            when (val res = TailscaleHostValidator.validateEndpoint(candidate)) {
+            when (val res = TailscaleHostValidator.validateEndpoint(candidate, requiresBearerAuth = true)) {
                 is HostValidationResult.Valid -> res.normalizedBaseUrl
                 is HostValidationResult.Invalid -> null
             }
@@ -281,7 +332,7 @@ object PairingUriParser {
                 environmentId = env?.takeIf { it.isNotBlank() },
                 scope = scope,
                 serverVersion = version?.takeIf { it.isNotBlank() },
-                agUiTemplate = agUiTemplate.ifBlank { "/api/ag-ui/bots/{botId}/stream" },
+                agUiTemplate = normalizedTemplate,
                 transportKind = validated.transportKind,
                 isExchangeCode = explicitCode || secret.startsWith("afp_"),
             ),

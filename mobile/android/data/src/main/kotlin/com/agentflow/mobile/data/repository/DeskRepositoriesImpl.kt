@@ -10,7 +10,8 @@ import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
-import com.agentflow.mobile.core.network.dto.TicketDispatchRequestDto
+import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
+import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
@@ -86,47 +87,92 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
-        return runCatching {
-            val response = apiService.dispatchBotTicket(
-                TicketDispatchRequestDto(
+        val normalizedDigest = decision.payloadSha256.trim().lowercase()
+        if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
+            return Result.success(
+                ApprovalOutcome(
                     approvalId = decision.approvalId,
-                    decision = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve",
-                    scope = decision.scope.name.lowercase(),
-                    reason = decision.rejectionReason,
-                    biometricVerified = decision.biometricVerified,
+                    accepted = false,
+                    exitCode = AfExitCode.REFUSED,
+                    awaitingSnapshot = false,
+                    detail = "거부 — 서명 티켓 발급에 필요한 payloadSha256 또는 policyEpoch가 유효하지 않습니다",
                 ),
             )
-            when {
-                response.isSuccessful -> ApprovalOutcome(
+        }
+        return runCatching {
+            val action = if (decision.scope == ApprovalScopeChoice.REJECT) "deny" else "approve"
+            val issueResponse = apiService.issueBotTicket(
+                IssueBotTicketRequestDto(
+                    approvalId = decision.approvalId,
+                    cardId = decision.cardId?.trim()?.takeIf { it.isNotEmpty() },
+                    action = action,
+                    payloadSha256 = normalizedDigest,
+                    policyEpoch = decision.policyEpoch,
+                ),
+            )
+            val signedTicket = issueResponse.body()?.ticket
+            if (!issueResponse.isSuccessful || signedTicket == null) {
+                return@runCatching mapFailureOutcome(
+                    approvalId = decision.approvalId,
+                    httpCode = issueResponse.code(),
+                    stageLabel = "서명 티켓 발급",
+                )
+            }
+
+            val dispatchResponse = apiService.dispatchBotTicket(
+                SignedTicketDispatchRequestDto(
+                    kind = "ticket",
+                    ticket = signedTicket,
+                ),
+            )
+            if (dispatchResponse.isSuccessful) {
+                ApprovalOutcome(
                     approvalId = decision.approvalId,
                     accepted = true,
                     exitCode = AfExitCode.OK,
                     awaitingSnapshot = true,
                     detail = "접수됨 · 다음 스냅숏 대기",
                 )
-                response.code() == 403 || response.code() == 409 -> ApprovalOutcome(
+            } else {
+                mapFailureOutcome(
                     approvalId = decision.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.REFUSED,
-                    awaitingSnapshot = false,
-                    detail = "거부 (HTTP ${response.code()}) — 요청한 일은 실행되지 않았습니다",
-                )
-                response.code() == 423 || response.code() == 429 -> ApprovalOutcome(
-                    approvalId = decision.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.BUSY,
-                    awaitingSnapshot = false,
-                    detail = "바쁨 (HTTP ${response.code()}) — 잠시 후 다시 시도하세요",
-                )
-                else -> ApprovalOutcome(
-                    approvalId = decision.approvalId,
-                    accepted = false,
-                    exitCode = AfExitCode.IO_OR_CORRUPT,
-                    awaitingSnapshot = false,
-                    detail = "전송 오류 (HTTP ${response.code()})",
+                    httpCode = dispatchResponse.code(),
+                    stageLabel = "승인 티켓 전달",
                 )
             }
         }
+    }
+
+    private fun mapFailureOutcome(
+        approvalId: String,
+        httpCode: Int,
+        stageLabel: String,
+    ): ApprovalOutcome = when (httpCode) {
+        403, 409 -> ApprovalOutcome(
+            approvalId = approvalId,
+            accepted = false,
+            exitCode = AfExitCode.REFUSED,
+            awaitingSnapshot = false,
+            detail = "거부 ($stageLabel HTTP $httpCode) — 요청한 일은 실행되지 않았습니다",
+        )
+        423, 429 -> ApprovalOutcome(
+            approvalId = approvalId,
+            accepted = false,
+            exitCode = AfExitCode.BUSY,
+            awaitingSnapshot = false,
+            detail = "바쁨 ($stageLabel HTTP $httpCode) — 잠시 후 다시 시도하세요",
+        )
+        else -> ApprovalOutcome(
+            approvalId = approvalId,
+            accepted = false,
+            exitCode = AfExitCode.IO_OR_CORRUPT,
+            awaitingSnapshot = false,
+            detail = "전송 오류 ($stageLabel HTTP $httpCode)",
+        )
+    }
+
+    companion object {
+        private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     }
 }
 

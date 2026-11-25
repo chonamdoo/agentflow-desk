@@ -1,8 +1,10 @@
 package com.agentflow.mobile.core.network.interceptor
 
+import com.agentflow.mobile.core.model.TailscaleHostValidator
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -34,11 +36,14 @@ class DynamicHostInterceptor @Inject constructor(
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
-        val endpoint = registry.snapshot() ?: return chain.proceed(original)
+        val endpoint = registry.snapshot()
+        val targetBase = endpoint?.baseUrl?.toHttpUrlOrNull()
 
         val requestBuilder = original.newBuilder()
+        var effectiveUrl: HttpUrl = original.url
+        val isTargetOrigin: Boolean
+
         if (original.url.host == PLACEHOLDER_HOST) {
-            val targetBase = endpoint.baseUrl.toHttpUrlOrNull()
             if (targetBase != null) {
                 val rewrittenUrl = original.url.newBuilder()
                     .scheme(targetBase.scheme)
@@ -46,11 +51,27 @@ class DynamicHostInterceptor @Inject constructor(
                     .port(targetBase.port)
                     .build()
                 requestBuilder.url(rewrittenUrl)
+                effectiveUrl = rewrittenUrl
+                isTargetOrigin = true
+            } else {
+                isTargetOrigin = false
             }
+        } else {
+            isTargetOrigin = targetBase != null &&
+                original.url.scheme == targetBase.scheme &&
+                original.url.host == targetBase.host &&
+                original.url.port == targetBase.port
         }
 
-        if (original.header("Authorization").isNullOrBlank() && !endpoint.bearerToken.isNullOrBlank()) {
-            requestBuilder.header("Authorization", "Bearer ${endpoint.bearerToken}")
+        val secureTransport = TailscaleHostValidator.isSecureForBearer(effectiveUrl.scheme, effectiveUrl.host)
+        val existingAuth = original.header("Authorization")
+
+        if (!existingAuth.isNullOrBlank()) {
+            if (!secureTransport && existingAuth.trim().startsWith("Bearer ", ignoreCase = true)) {
+                requestBuilder.removeHeader("Authorization")
+            }
+        } else if (isTargetOrigin && secureTransport && !endpoint?.bearerToken.isNullOrBlank()) {
+            requestBuilder.header("Authorization", "Bearer ${endpoint?.bearerToken}")
         }
 
         return chain.proceed(requestBuilder.build())

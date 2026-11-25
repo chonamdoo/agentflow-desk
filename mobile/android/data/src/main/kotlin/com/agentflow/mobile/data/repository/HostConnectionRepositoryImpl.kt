@@ -3,8 +3,9 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
+import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.model.VpnTransportState
-import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.storage.EncryptedHostProfileStore
@@ -24,7 +25,7 @@ import kotlinx.coroutines.launch
 class HostConnectionRepositoryImpl @Inject constructor(
     private val store: EncryptedHostProfileStore,
     private val activeHostRegistry: ActiveHostRegistry,
-    private val apiService: AgentFlowApiService,
+    private val unauthenticatedApiService: UnauthenticatedAgentFlowApiService,
     private val vpnMonitor: AndroidVpnTransportMonitor,
 ) : HostConnectionRepository {
 
@@ -87,13 +88,20 @@ class HostConnectionRepositoryImpl @Inject constructor(
 
     override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> {
         val baseUrl = payload.primaryBaseUrl.trimEnd('/')
+        if (!TailscaleHostValidator.isSecureForBearer(baseUrl)) {
+            return Result.failure(IllegalArgumentException("인증 토큰(Bearer)을 사용하는 원격 호스트는 HTTPS를 사용해야 합니다"))
+        }
+        if (!TailscaleHostValidator.isValidAgUiTemplate(payload.agUiTemplate)) {
+            return Result.failure(IllegalArgumentException("유효하지 않은 AG-UI 스트림 경로 템플릿입니다"))
+        }
+
         var resolvedToken = payload.pairingCodeOrToken
         var resolvedScope = payload.scope
         var resolvedEnv = payload.environmentId
 
         if (payload.isExchangeCode) {
             val envId = resolvedEnv ?: runCatching {
-                apiService.getEnvironmentInfo("$baseUrl/.well-known/afdesk/environment").body()?.environmentId
+                unauthenticatedApiService.getEnvironmentInfo("$baseUrl/.well-known/afdesk/environment").body()?.environmentId
             }.getOrNull().orEmpty()
 
             if (envId.isBlank()) {
@@ -101,7 +109,7 @@ class HostConnectionRepositoryImpl @Inject constructor(
             }
 
             val exchangeResponse = runCatching {
-                apiService.exchangePairingCode(
+                unauthenticatedApiService.exchangePairingCode(
                     fullUrl = "$baseUrl/api/auth/pair/exchange",
                     request = PairExchangeRequestDto(
                         code = payload.pairingCodeOrToken,
@@ -143,9 +151,8 @@ class HostConnectionRepositoryImpl @Inject constructor(
         vpnMonitor.refresh()
         val cleanBase = baseUrl.trimEnd('/')
         val started = System.currentTimeMillis()
-        val authHeader = bearerToken?.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
         return runCatching {
-            val response = apiService.probeHealth("$cleanBase/api/health", authHeader)
+            val response = unauthenticatedApiService.probeHealth("$cleanBase/api/health")
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             val body = response.body()
             if (response.isSuccessful && body?.ok == true) {

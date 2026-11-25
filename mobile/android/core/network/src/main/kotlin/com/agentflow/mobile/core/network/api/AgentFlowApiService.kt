@@ -10,25 +10,25 @@ import com.agentflow.mobile.core.network.dto.EnvironmentInfoDto
 import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.EstopResponseDto
 import com.agentflow.mobile.core.network.dto.HealthResponseDto
+import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
+import com.agentflow.mobile.core.network.dto.IssueBotTicketResponseDto
 import com.agentflow.mobile.core.network.dto.PairExchangeRequestDto
 import com.agentflow.mobile.core.network.dto.PairExchangeResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
+import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
-import com.agentflow.mobile.core.network.dto.TicketDispatchRequestDto
 import com.agentflow.mobile.core.network.dto.TicketDispatchResponseDto
 import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.GET
-import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Url
 
-interface AgentFlowApiService {
+interface UnauthenticatedAgentFlowApiService {
     @GET
     suspend fun probeHealth(
         @Url fullUrl: String,
-        @Header("Authorization") authHeader: String? = null,
     ): Response<HealthResponseDto>
 
     @GET
@@ -41,7 +41,9 @@ interface AgentFlowApiService {
         @Url fullUrl: String,
         @Body request: PairExchangeRequestDto,
     ): Response<PairExchangeResponseDto>
+}
 
+interface AgentFlowApiService {
     @GET("/api/auth/status")
     suspend fun getAuthStatus(): Response<AuthStatusDto>
 
@@ -57,9 +59,14 @@ interface AgentFlowApiService {
     @GET("/api/bots/approvals")
     suspend fun getBotApprovals(): Response<BotApprovalsResponseDto>
 
+    @POST("/api/bots/tickets/issue")
+    suspend fun issueBotTicket(
+        @Body request: IssueBotTicketRequestDto,
+    ): Response<IssueBotTicketResponseDto>
+
     @POST("/api/bots/tickets/dispatch")
     suspend fun dispatchBotTicket(
-        @Body request: TicketDispatchRequestDto,
+        @Body request: SignedTicketDispatchRequestDto,
     ): Response<TicketDispatchResponseDto>
 
     @POST("/api/bots/estop")

@@ -56,6 +56,7 @@ object DeskMappers {
             botProseNote = "봇 ${dto.botName.ifBlank { dto.botId }} 요청 (판정 입력은 위 검증 요약 기준)",
             createdAtEpochMs = System.currentTimeMillis(),
             expiresAtEpochMs = dto.expiresAtMs,
+            cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
         )
     }
 

@@ -64,6 +64,7 @@ data class BotApprovalItem(
     val createdAtEpochMs: Long,
     val expiresAtEpochMs: Long,
     val cardState: CardState = CardState.NEEDS_YOU,
+    val cardId: String = "",
 )
 
 enum class ApprovalScopeChoice {
@@ -79,6 +80,9 @@ data class ApprovalDecision(
     val scope: ApprovalScopeChoice,
     val rejectionReason: String? = null,
     val biometricVerified: Boolean = false,
+    val cardId: String? = null,
+    val payloadSha256: String = "",
+    val policyEpoch: Int = 0,
 )
 
 @Serializable

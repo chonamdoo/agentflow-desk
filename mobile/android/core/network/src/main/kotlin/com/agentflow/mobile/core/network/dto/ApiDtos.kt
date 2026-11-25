@@ -70,6 +70,7 @@ data class BotsStatusDto(
 @Serializable
 data class BotApprovalDto(
     val approvalId: String,
+    val cardId: String = "",
     val botId: String = "",
     val botName: String = "",
     val runId: String = "",
@@ -111,16 +112,44 @@ data class BotApprovalsResponseDto(
 )
 
 @Serializable
-data class TicketDispatchRequestDto(
+data class IssueBotTicketRequestDto(
     val approvalId: String,
-    val decision: String,
-    val scope: String,
-    val reason: String? = null,
-    val biometricVerified: Boolean = false,
+    val cardId: String? = null,
+    val action: String,
+    val payloadSha256: String,
+    val policyEpoch: Int,
+)
+
+@Serializable
+data class SignedActionTicketDto(
+    val ticketId: String,
+    val cardId: String,
+    val approvalId: String,
+    val action: String,
+    val payloadSha256: String,
+    val botId: String,
+    val policyEpoch: Int,
+    val channel: String,
+    val deviceBinding: String,
+    val exp: Long,
+    val nonce: String,
+    val mac: String,
+)
+
+@Serializable
+data class IssueBotTicketResponseDto(
+    val ticket: SignedActionTicketDto? = null,
+)
+
+@Serializable
+data class SignedTicketDispatchRequestDto(
+    val kind: String = "ticket",
+    val ticket: SignedActionTicketDto,
 )
 
 @Serializable
 data class TicketDispatchResponseDto(
+    val dispatched: Boolean = false,
     val ok: Boolean = false,
     val code: String? = null,
     val message: String? = null,

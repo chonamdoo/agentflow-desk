@@ -92,7 +92,7 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingPairingUri) {
         if (!incomingPairingUri.isNullOrBlank()) {
-            connectionViewModel.pairFromPayload(incomingPairingUri)
+            connectionViewModel.handleIncomingDeepLink(incomingPairingUri)
             backStack.clear()
             backStack.add(AppDestination.Connection)
             onPairingUriConsumed()
@@ -303,8 +303,10 @@ fun AgentFlowAppShell(
                             connectionViewModel.dispatch(ConnectionUiIntent.UpdatePairingInput(it))
                         },
                         onSubmitPairing = {
-                            connectionViewModel.pairFromPayload(connectionState.pairingInput)
+                            connectionViewModel.stagePairingPayload(connectionState.pairingInput)
                         },
+                        onConfirmPendingPairing = connectionViewModel::confirmPendingPairing,
+                        onDismissPendingPairing = connectionViewModel::dismissPendingPairing,
                         onUpdateManualName = {
                             connectionViewModel.dispatch(ConnectionUiIntent.UpdateManualName(it))
                         },

@@ -163,6 +163,9 @@ class InboxViewModel @Inject constructor(
                     scope = scope,
                     rejectionReason = rejectionReason,
                     biometricVerified = biometricVerified,
+                    cardId = item.cardId.ifBlank { "apr:${item.approvalId}" },
+                    payloadSha256 = item.descriptor.payloadSha256,
+                    policyEpoch = item.descriptor.policyEpoch,
                 ),
             ).onSuccess { outcome ->
                 dispatch(InboxUiIntent.DecisionCompleted(outcome))
@@ -300,17 +303,37 @@ class ConnectionViewModel @Inject constructor(
         }
     }
 
-    fun pairFromPayload(rawPayload: String, deviceLabel: String = "Android") {
-        dispatch(ConnectionUiIntent.BeginWork)
-        viewModelScope.launch {
-            connectRemoteHost.connectFromPairingPayload(rawPayload, deviceLabel)
-                .onSuccess { profile ->
-                    dispatch(ConnectionUiIntent.OperationSucceeded("${profile.displayName} 페어링 완료"))
-                    probeActiveHost()
+    fun handleIncomingDeepLink(rawPayload: String) {
+        dispatch(ConnectionUiIntent.IncomingPairingDeepLink(rawPayload))
+    }
+
+    fun stagePairingPayload(rawPayload: String) {
+        dispatch(ConnectionUiIntent.IncomingPairingDeepLink(rawPayload))
+    }
+
+    fun dismissPendingPairing() {
+        dispatch(ConnectionUiIntent.DismissPendingPairing)
+    }
+
+    fun confirmPendingPairing(deviceLabel: String = "Android") {
+        val reduction = ConnectionReducer.reduce(mutableState.value, ConnectionUiIntent.ConfirmPendingPairing)
+        mutableState.value = reduction.state
+        reduction.effects.forEach { effect ->
+            when (effect) {
+                is ConnectionUiEffect.ExecutePairing -> {
+                    viewModelScope.launch {
+                        connectRemoteHost.connectParsedPairingPayload(effect.payload, deviceLabel)
+                            .onSuccess { profile ->
+                                dispatch(ConnectionUiIntent.OperationSucceeded("${profile.displayName} 페어링 완료"))
+                                probeActiveHost()
+                            }
+                            .onFailure { error ->
+                                dispatch(ConnectionUiIntent.OperationFailed(error.message ?: "페어링 실패"))
+                            }
+                    }
                 }
-                .onFailure { error ->
-                    dispatch(ConnectionUiIntent.OperationFailed(error.message ?: "페어링 실패"))
-                }
+                is ConnectionUiEffect.Notify -> effectChannel.trySend(effect)
+            }
         }
     }
 

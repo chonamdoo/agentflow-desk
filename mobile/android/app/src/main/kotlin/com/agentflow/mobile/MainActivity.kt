@@ -53,7 +53,10 @@ class MainActivity : FragmentActivity() {
     private fun capturePairingIntent(intent: Intent?) {
         val data = intent?.data ?: return
         val scheme = data.scheme?.lowercase()
-        if (scheme == "agentflow" || scheme == "afdesk-pair") {
+        val host = data.host?.lowercase()
+        val isAgentFlowPair = scheme == "agentflow" && host == "pair"
+        val isAfdeskPair = scheme == "afdesk-pair" && (host == "v1" || host.isNullOrEmpty())
+        if (isAgentFlowPair || isAfdeskPair) {
             pendingPairingUri = data.toString()
         }
     }

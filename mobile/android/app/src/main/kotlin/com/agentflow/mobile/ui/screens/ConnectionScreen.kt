@@ -13,10 +13,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,8 @@ fun ConnectionScreen(
     onToggleTheme: () -> Unit,
     onUpdatePairingInput: (String) -> Unit,
     onSubmitPairing: () -> Unit,
+    onConfirmPendingPairing: () -> Unit,
+    onDismissPendingPairing: () -> Unit,
     onUpdateManualName: (String) -> Unit,
     onUpdateManualHost: (String) -> Unit,
     onUpdateManualToken: (String) -> Unit,
@@ -245,5 +249,60 @@ fun ConnectionScreen(
                 )
             }
         }
+    }
+
+    state.pendingPairingConfirmation?.let { pending ->
+        AlertDialog(
+            onDismissRequest = onDismissPendingPairing,
+            containerColor = tokens.s1,
+            titleContentColor = tokens.fg,
+            textContentColor = tokens.fg2,
+            title = {
+                Text("호스트 페어링 확인", style = MaterialTheme.typography.titleLarge, color = tokens.fg)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "대상 호스트: ${pending.payload.primaryBaseUrl}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                    )
+                    Text(
+                        text = "전송 경로: ${pending.payload.transportKind.labelKo}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg2,
+                    )
+                    Text(
+                        text = "권한 범위: ${pending.payload.scope}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                    if (pending.willOverwriteExistingProfile) {
+                        Text(
+                            text = "경고: 기존 프로필(${pending.existingProfile?.displayName})과 저장된 자격 증명을 덮어씁니다.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.refusal,
+                        )
+                    }
+                    if (pending.willSwitchActiveHost) {
+                        Text(
+                            text = "주의: 현재 활성 호스트(${pending.activeProfile?.displayName}, ${pending.activeProfile?.baseUrl})에서 새 호스트로 전환됩니다. 이후 승인 및 전역 정지(E-Stop) 요청이 새 호스트로 전송됩니다.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.needs,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onConfirmPendingPairing) {
+                    Text("확인 및 연결", color = tokens.fg)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPendingPairing) {
+                    Text("취소", color = tokens.fg3)
+                }
+            },
+        )
     }
 }
