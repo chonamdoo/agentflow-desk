@@ -27,13 +27,20 @@ export function detectTrigger(text: string, caret: number): Trigger | null {
 }
 
 /** Commands whose name contains `query`, those starting with it first, otherwise in order. */
-export function rankCommands<T extends { name: string }>(
+export function rankCommands<T extends { name: string; kind?: string }>(
   commands: readonly T[],
   query: string,
 ): T[] {
   const q = query.toLowerCase();
-  const matches = commands.filter((c) => c.name.toLowerCase().includes(q));
-  const starts = (c: T) => c.name.toLowerCase().startsWith(q);
+  const keys = (c: T): string[] => {
+    const lower = c.name.toLowerCase();
+    if (c.kind === "skill" && !lower.startsWith("skill:")) {
+      return [lower, `skill:${lower}`];
+    }
+    return [lower];
+  };
+  const matches = commands.filter((c) => keys(c).some((k) => k.includes(q)));
+  const starts = (c: T) => keys(c).some((k) => k.startsWith(q));
   return [...matches.filter(starts), ...matches.filter((c) => !starts(c))];
 }
 

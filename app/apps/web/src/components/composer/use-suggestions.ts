@@ -55,17 +55,35 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         insert: `@${m.path}`,
       }));
     }
-    return rankCommands(commands.data ?? [], trigger.query).map((c) => ({
-      id: c.name,
-      label: `/${c.name}`,
-      description: c.description,
-      icon: c.kind === "skill" ? ("skill" as const) : ("command" as const),
-      insert: `/${c.name}`,
-    }));
+    const ranked = rankCommands(commands.data ?? [], trigger.query);
+    const toSuggestion = (c: (typeof ranked)[number]): Suggestion => {
+      const isSkill = c.kind === "skill";
+      const label = c.name.startsWith("skill:")
+        ? `/${c.name}`
+        : isSkill
+          ? `/skill:${c.name}`
+          : `/${c.name}`;
+      return {
+        id: c.name,
+        label,
+        description: c.description,
+        argumentHint: c.argumentHint ?? (isSkill ? "arguments" : undefined),
+        group: isSkill ? "skill" : "command",
+        icon: isSkill ? ("skill" as const) : ("command" as const),
+        insert: `/${c.name}`,
+      };
+    };
+    const commandItems = ranked.filter((c) => c.kind !== "skill").map(toSuggestion);
+    const skillItems = ranked.filter((c) => c.kind === "skill").map(toSuggestion);
+    return [...commandItems, ...skillItems];
   }, [trigger, mentions.data, commands.data]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection when the query changes.
-  useEffect(() => setActive(0), [trigger?.kind, trigger?.query]);
+  const triggerKey = trigger ? `${trigger.kind}:${trigger.query}` : "";
+  useEffect(() => {
+    if (triggerKey !== undefined) {
+      setActive(0);
+    }
+  }, [triggerKey]);
 
   const open = Boolean(trigger) && dismissedAt !== trigger?.start;
   const query = trigger?.kind === "mention" ? mentions : commands;

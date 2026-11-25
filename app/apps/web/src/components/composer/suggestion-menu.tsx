@@ -1,4 +1,4 @@
-import { File, Folder, Sparkles, SquareSlash } from "lucide-react";
+import { Box, File, Folder, SquareSlash } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
@@ -7,12 +7,14 @@ export interface Suggestion {
   id: string;
   label: string;
   description?: string;
+  argumentHint?: string;
+  group?: "command" | "skill";
   icon: "file" | "dir" | "command" | "skill";
   /** Text inserted in place of the trigger. */
   insert: string;
 }
 
-const icons = { file: File, dir: Folder, command: SquareSlash, skill: Sparkles };
+const icons = { file: File, dir: Folder, command: SquareSlash, skill: Box };
 /** What a screen reader hears after an option's label. */
 const kinds = { file: "file", dir: "folder", command: "command", skill: "skill" };
 
@@ -84,61 +86,160 @@ export function SuggestionMenu({
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
-        className="max-h-64 overflow-y-auto p-1 scroll-thin"
+        className="max-h-72 overflow-y-auto p-1.5 scroll-thin"
       >
         {items.length === 0 && (
           <div className="px-2.5 py-2 text-xs text-muted-foreground">No matches</div>
         )}
-        {items.map((s, i) => {
-          const Icon = icons[s.icon];
-          const optionId = suggestionOptionId(id, s);
-          return (
-            <div
-              key={s.id}
-              id={optionId}
-              role="option"
-              tabIndex={-1}
-              aria-selected={i === active}
-              aria-label={`${s.label}, ${kinds[s.icon]}`}
-              aria-describedby={s.description ? `${optionId}-description` : undefined}
-              data-index={i}
-              onMouseEnter={() => onHover(i)}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                onPick(s);
-              }}
-              className={cn(
-                "flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px]",
-                i === active && "bg-accent",
-              )}
-            >
-              <Icon
+        {(() => {
+          const indexed = items.map((item, index) => ({ item, index }));
+          const hasSlashEntries = indexed.some(
+            ({ item }) =>
+              item.group === "command" ||
+              item.group === "skill" ||
+              item.icon === "command" ||
+              item.icon === "skill",
+          );
+
+          const renderRow = (s: Suggestion, i: number) => {
+            const Icon = icons[s.icon];
+            const optionId = suggestionOptionId(id, s);
+            const isSlashEntry =
+              s.group === "command" ||
+              s.group === "skill" ||
+              s.icon === "command" ||
+              s.icon === "skill";
+            const accessibleLabel = `${isSlashEntry ? s.insert : s.label}, ${kinds[s.icon]}`;
+
+            if (isSlashEntry) {
+              return (
+                <div
+                  key={`${s.icon}:${s.id}`}
+                  id={optionId}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={i === active}
+                  aria-label={accessibleLabel}
+                  aria-describedby={s.description ? `${optionId}-description` : undefined}
+                  data-index={i}
+                  onMouseEnter={() => onHover(i)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onPick(s);
+                  }}
+                  className={cn(
+                    "flex cursor-pointer flex-col gap-0.5 rounded-md px-2.5 py-2 text-[13px] transition-colors",
+                    i === active && "bg-accent",
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Icon
+                      className={cn(
+                        "size-3.5 shrink-0",
+                        s.icon === "skill" ? "text-primary" : "text-muted-foreground",
+                      )}
+                    />
+                    <span className="truncate font-medium text-foreground">{s.label}</span>
+                    {s.argumentHint && (
+                      <span className="shrink-0 truncate font-mono text-2xs text-muted-foreground">
+                        {s.argumentHint}
+                      </span>
+                    )}
+                  </div>
+                  {s.description && (
+                    <span
+                      id={`${optionId}-description`}
+                      title={s.description}
+                      className="truncate pl-5 text-xs text-muted-foreground"
+                    >
+                      {s.description}
+                    </span>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={`${s.icon}:${s.id}`}
+                id={optionId}
+                role="option"
+                tabIndex={-1}
+                aria-selected={i === active}
+                aria-label={accessibleLabel}
+                aria-describedby={s.description ? `${optionId}-description` : undefined}
+                data-index={i}
+                onMouseEnter={() => onHover(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onPick(s);
+                }}
                 className={cn(
-                  "size-3.5 shrink-0",
-                  s.icon === "skill" ? "text-primary" : "text-muted-foreground",
-                )}
-              />
-              {/* The name keeps its width (up to most of the row); a long description is cut. */}
-              <span
-                className={cn(
-                  "max-w-[70%] shrink-0 truncate",
-                  (s.icon === "file" || s.icon === "dir") && "font-mono text-[12px]",
+                  "flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px]",
+                  i === active && "bg-accent",
                 )}
               >
-                {s.label}
-              </span>
-              {s.description && (
+                <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+                {/* The name keeps its width (up to most of the row); a long description is cut. */}
                 <span
-                  id={`${optionId}-description`}
-                  title={s.description}
-                  className="ml-auto min-w-0 truncate pl-3 text-2xs text-muted-foreground"
+                  className={cn(
+                    "max-w-[70%] shrink-0 truncate",
+                    (s.icon === "file" || s.icon === "dir") && "font-mono text-[12px]",
+                  )}
                 >
-                  {s.description}
+                  {s.label}
                 </span>
-              )}
-            </div>
+                {s.description && (
+                  <span
+                    id={`${optionId}-description`}
+                    title={s.description}
+                    className="ml-auto min-w-0 truncate pl-3 text-2xs text-muted-foreground"
+                  >
+                    {s.description}
+                  </span>
+                )}
+              </div>
+            );
+          };
+
+          if (!hasSlashEntries) {
+            return indexed.map(({ item, index }) => renderRow(item, index));
+          }
+
+          const commandEntries = indexed.filter(
+            ({ item }) =>
+              (item.group ?? (item.icon === "skill" ? "skill" : "command")) === "command",
           );
-        })}
+          const skillEntries = indexed.filter(
+            ({ item }) => (item.group ?? (item.icon === "skill" ? "skill" : "command")) === "skill",
+          );
+
+          return (
+            <>
+              {commandEntries.length > 0 && (
+                <div className="flex flex-col gap-0.5">
+                  <div className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
+                    명령어
+                  </div>
+                  {commandEntries.map(({ item, index }) => renderRow(item, index))}
+                </div>
+              )}
+              {skillEntries.length > 0 && (
+                <div className="flex flex-col gap-0.5">
+                  <div
+                    className={cn(
+                      "px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
+                      commandEntries.length > 0 ? "pt-2.5" : "pt-1.5",
+                    )}
+                  >
+                    스킬
+                  </div>
+                  {skillEntries.map(({ item, index }) => renderRow(item, index))}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </div>
     </div>
   );

@@ -1,10 +1,27 @@
 import type {
+  SlashCommand,
   StopReason,
   VerifiedScopeReceipt,
   WorkBoardSnapshot,
   WorkBoardStreamMessage,
 } from "@codeden/contracts";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { type CodeDenClient, createClient, serverOrigin } from "@/lib/api";
+import {
+  type Suggestion,
+  SuggestionMenu,
+  suggestionOptionId,
+  suggestionStatus,
+} from "../composer/suggestion-menu";
+import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
 import {
   applyWorkBoardSnapshot,
   applyWorkBoardStreamMessage,
@@ -126,6 +143,12 @@ export interface BotRosterItem {
     costUsd24h: number;
     detectorAlert?: string | null;
   };
+  skills?: ReadonlyArray<{
+    skillId: string;
+    name: string;
+    description?: string;
+    argumentHint?: string;
+  }>;
 }
 
 export interface BotRoomSummary {
@@ -179,6 +202,7 @@ export interface BotWorkspaceProps {
   readonly reviewReceipt?: VerifiedScopeReceipt | null;
   readonly onAcceptFirstChatProposal?: (botId: string, templateId: string) => void;
   readonly onRefreshWorkspace?: () => void;
+  readonly listProjectSlashCommands?: CodeDenClient["listProjectSlashCommands"];
 }
 
 const CORE_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -195,6 +219,56 @@ const SECONDARY_INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: stri
 ];
 
 const WORK_RECENT_CAP = 5;
+
+interface BotSlashEntry {
+  readonly name: string;
+  readonly description: string;
+  readonly kind: "command" | "skill";
+  readonly argumentHint?: string;
+}
+
+const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
+  {
+    name: "status",
+    description: "봇의 현재 상태와 최근 실행 요약을 확인합니다",
+    kind: "command",
+  },
+  {
+    name: "dry-run",
+    description: "외부 쓰기 없이 안전 테스트로 작업을 시뮬레이션합니다",
+    argumentHint: "<task>",
+    kind: "command",
+  },
+  {
+    name: "pause",
+    description: "이 봇의 자동 실행을 일시 중지합니다",
+    kind: "command",
+  },
+  {
+    name: "resume",
+    description: "일시 중지된 봇을 다시 활성화합니다",
+    kind: "command",
+  },
+  {
+    name: "skills",
+    description: "현재 봇에서 사용할 수 있는 스킬 목록을 확인합니다",
+    kind: "command",
+  },
+];
+
+const BOT_BUILTIN_SKILLS: ReadonlyArray<BotSlashEntry> = [
+  {
+    name: "status-brief",
+    description:
+      "현재 저장소, 실행 상태, 미확인 항목을 읽기 전용으로 요약해 브리핑 초안을 작성합니다.",
+    kind: "skill",
+  },
+  {
+    name: "pr-review-checklist",
+    description: "PR 변경분과 테스트 근거를 점검해 읽기 전용 리뷰 체크리스트 초안을 작성합니다.",
+    kind: "skill",
+  },
+];
 
 const AUTONOMY_TONES: Record<0 | 1 | 2 | 3, ToneKey> = {
   0: "needs",
@@ -349,11 +423,16 @@ export function BotWorkspace({
   reviewReceipt = null,
   onAcceptFirstChatProposal,
   onRefreshWorkspace,
+  listProjectSlashCommands,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
   }, [bots]);
 
+  const defaultClient = useMemo(() => createClient(), []);
+  const slashListId = useId();
+  const runPromptRef = useRef<HTMLTextAreaElement>(null);
+  const selectionRafRef = useRef<number | null>(null);
   const [selectedView, setSelectedView] = useState<"needs_you" | "bot" | "room">("needs_you");
   const [internalSelectedBotId, setInternalSelectedBotId] = useState<string>(
     orderedBots[0]?.botId ?? "",
@@ -366,6 +445,11 @@ export function BotWorkspace({
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const [selectedProjectId, setSelectedProjectId] = useState<string>(afProjects[0]?.id ?? "");
   const [runPrompt, setRunPrompt] = useState("");
+  const [runPromptCaret, setRunPromptCaret] = useState(0);
+  const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
+  const [slashActive, setSlashActive] = useState(0);
+  const [botCatalogSkills, setBotCatalogSkills] = useState<BotSlashEntry[]>([]);
+  const [projectSkills, setProjectSkills] = useState<SlashCommand[]>([]);
   const [runProjectId, setRunProjectId] = useState("");
   const [loadedBoardSnapshot, setLoadedBoardSnapshot] = useState<WorkBoardSnapshot | null>(null);
   const [boardProjection, setBoardProjection] = useState(() =>
@@ -509,6 +593,234 @@ export function BotWorkspace({
       ? liveComputerFrame.arbiterOwner
       : (activeComputerMeta?.owner ?? "none");
 
+  const runPromptDisabled = estopActive || activeBot?.status === "paused" || runBusy;
+  const runProjectProvider =
+    activeBot &&
+    /^[a-z][a-z0-9-]{0,39}$/.test(activeBot.harnessLabel) &&
+    !activeBot.harnessLabel.startsWith("tier-")
+      ? activeBot.harnessLabel
+      : "claude";
+  const fetchProjectCommands = listProjectSlashCommands ?? defaultClient.listProjectSlashCommands;
+
+  useEffect(() => {
+    if (selectedView !== "bot" || !activeBotId) {
+      setBotCatalogSkills([]);
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`${serverOrigin}/api/bots/${encodeURIComponent(activeBotId)}/skills`, {
+      credentials: "include",
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          payload: {
+            skills?: Array<{
+              skillId?: string;
+              name?: string;
+              description?: string;
+              argumentHint?: string;
+            }>;
+          } | null,
+        ) => {
+          if (controller.signal.aborted) return;
+          const rows = Array.isArray(payload?.skills) ? payload.skills : [];
+          setBotCatalogSkills(
+            rows
+              .filter(
+                (
+                  r,
+                ): r is {
+                  name: string;
+                  skillId?: string;
+                  description?: string;
+                  argumentHint?: string;
+                } => typeof r?.name === "string" && r.name.trim().length > 0,
+              )
+              .map((r) => ({
+                name: r.name.trim(),
+                description: typeof r.description === "string" ? r.description : "",
+                argumentHint: typeof r.argumentHint === "string" ? r.argumentHint : undefined,
+                kind: "skill" as const,
+              })),
+          );
+        },
+      )
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setBotCatalogSkills([]);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [selectedView, activeBotId]);
+
+  useEffect(() => {
+    if (!effectiveRunProjectId) {
+      setProjectSkills([]);
+      return;
+    }
+    let active = true;
+    fetchProjectCommands(effectiveRunProjectId, runProjectProvider)
+      .then((commands) => {
+        if (!active) return;
+        setProjectSkills(commands.filter((cmd) => cmd.kind === "skill"));
+      })
+      .catch(() => {
+        if (active) setProjectSkills([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [effectiveRunProjectId, fetchProjectCommands, runProjectProvider]);
+
+  const slashTrigger = useMemo(() => {
+    const detected = detectTrigger(runPrompt, runPromptCaret);
+    return detected?.kind === "command" ? detected : null;
+  }, [runPrompt, runPromptCaret]);
+
+  const slashTriggerQuery = slashTrigger?.query ?? "";
+  useEffect(() => {
+    if (slashTriggerQuery !== undefined) {
+      setSlashActive(0);
+    }
+  }, [slashTriggerQuery]);
+
+  const slashSuggestions: Suggestion[] = useMemo(() => {
+    if (!slashTrigger) return [];
+    const skillMap = new Map<string, BotSlashEntry>();
+    for (const skill of activeBot?.skills ?? []) {
+      const name = (skill.name || skill.skillId).trim();
+      if (!name) continue;
+      skillMap.set(name, {
+        name,
+        description: skill.description ?? "",
+        argumentHint: skill.argumentHint,
+        kind: "skill",
+      });
+    }
+    for (const skill of botCatalogSkills) {
+      if (!skillMap.has(skill.name)) {
+        skillMap.set(skill.name, skill);
+      }
+    }
+    for (const skill of projectSkills) {
+      if (!skillMap.has(skill.name)) {
+        skillMap.set(skill.name, {
+          name: skill.name,
+          description: skill.description,
+          argumentHint: skill.argumentHint,
+          kind: "skill",
+        });
+      }
+    }
+    for (const skill of BOT_BUILTIN_SKILLS) {
+      if (!skillMap.has(skill.name)) {
+        skillMap.set(skill.name, skill);
+      }
+    }
+
+    const ranked = rankCommands(
+      [...BOT_WORKSPACE_COMMANDS, ...skillMap.values()],
+      slashTrigger.query,
+    );
+    const toSuggestion = (entry: BotSlashEntry): Suggestion => {
+      const isSkill = entry.kind === "skill";
+      const label = entry.name.startsWith("skill:")
+        ? `/${entry.name}`
+        : isSkill
+          ? `/skill:${entry.name}`
+          : `/${entry.name}`;
+      return {
+        id: entry.name,
+        label,
+        description: entry.description,
+        argumentHint: entry.argumentHint ?? (isSkill ? "arguments" : undefined),
+        group: isSkill ? "skill" : "command",
+        icon: isSkill ? "skill" : "command",
+        insert: label,
+      };
+    };
+    const commands = ranked.filter((entry) => entry.kind === "command").map(toSuggestion);
+    const skills = ranked.filter((entry) => entry.kind === "skill").map(toSuggestion);
+    return [...commands, ...skills];
+  }, [slashTrigger, activeBot?.skills, botCatalogSkills, projectSkills]);
+
+  const slashMenuOpen =
+    Boolean(slashTrigger) && !runPromptDisabled && slashDismissedAt !== slashTrigger?.start;
+  const activeSlashItem = slashSuggestions[slashActive];
+
+  useEffect(() => {
+    return () => {
+      if (selectionRafRef.current !== null) {
+        cancelAnimationFrame(selectionRafRef.current);
+      }
+    };
+  }, []);
+
+  const schedulePromptSelection = (expectedText: string, caret: number) => {
+    if (selectionRafRef.current !== null) {
+      cancelAnimationFrame(selectionRafRef.current);
+    }
+    selectionRafRef.current = requestAnimationFrame(() => {
+      selectionRafRef.current = null;
+      const el = runPromptRef.current;
+      if (!el || el.value !== expectedText) return;
+      el.focus();
+      el.setSelectionRange(caret, caret);
+    });
+  };
+
+  const handlePickSlashSuggestion = (suggestion: Suggestion) => {
+    if (!slashTrigger) return;
+    const next = applyTrigger(runPrompt, runPromptCaret, slashTrigger, suggestion.insert);
+    setRunPrompt(next.text);
+    setRunPromptCaret(next.caret);
+    setSlashDismissedAt(null);
+    schedulePromptSelection(next.text, next.caret);
+  };
+
+  const handleOpenSlashMenu = () => {
+    if (runPromptDisabled) return;
+    const nextText = runPrompt.startsWith("/") && !/\s/.test(runPrompt) ? runPrompt : "/";
+    const nextCaret = nextText.length;
+    setRunPrompt(nextText);
+    setRunPromptCaret(nextCaret);
+    setSlashDismissedAt(null);
+    setSlashActive(0);
+    schedulePromptSelection(nextText, nextCaret);
+  };
+
+  const handleRunPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!slashMenuOpen) return;
+    if (event.key === "ArrowDown" && slashSuggestions.length > 0) {
+      event.preventDefault();
+      setSlashActive((prev) => (prev + 1) % slashSuggestions.length);
+      return;
+    }
+    if (event.key === "ArrowUp" && slashSuggestions.length > 0) {
+      event.preventDefault();
+      setSlashActive((prev) => (prev - 1 + slashSuggestions.length) % slashSuggestions.length);
+      return;
+    }
+    if ((event.key === "Enter" || event.key === "Tab") && slashSuggestions.length > 0) {
+      event.preventDefault();
+      const picked = slashSuggestions[slashActive];
+      if (picked) {
+        handlePickSlashSuggestion(picked);
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (slashTrigger) {
+        setSlashDismissedAt(slashTrigger.start);
+      }
+    }
+  };
+
   const handleDirectRunSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!activeBot || estopActive || activeBot.status === "paused" || runBusy) {
@@ -523,10 +835,12 @@ export function BotWorkspace({
       void (result as PromiseLike<unknown>).then((ok) => {
         if (ok !== false) {
           setRunPrompt("");
+          setRunPromptCaret(0);
         }
       });
     } else if (result !== false) {
       setRunPrompt("");
+      setRunPromptCaret(0);
     }
   };
 
@@ -1037,7 +1351,18 @@ export function BotWorkspace({
               className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
             >
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-foreground">메시지 · 작업 요청</p>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs font-semibold text-foreground">메시지 · 작업 요청</p>
+                  <button
+                    type="button"
+                    data-testid="bot-run-slash-trigger-btn"
+                    disabled={runPromptDisabled}
+                    onClick={handleOpenSlashMenu}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                  >
+                    / 스킬
+                  </button>
+                </div>
                 {estopActive ? (
                   <ToneBadge tone="failed" glyph="lock">
                     E-STOP 활성
@@ -1048,16 +1373,56 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
-              <textarea
-                aria-label="봇 실행 프롬프트"
-                data-testid="bot-run-prompt-input"
-                rows={2}
-                value={runPrompt}
-                onChange={(event) => setRunPrompt(event.target.value)}
-                disabled={estopActive || activeBot.status === "paused" || runBusy}
-                placeholder="봇에게 지시할 작업이나 질문을 입력하세요..."
-                className={AF_INPUT_CLASS}
-              />
+              <div className="relative">
+                {slashMenuOpen && (
+                  <SuggestionMenu
+                    id={slashListId}
+                    title="명령어 및 스킬"
+                    items={slashSuggestions}
+                    active={slashActive}
+                    onHover={setSlashActive}
+                    onPick={handlePickSlashSuggestion}
+                  />
+                )}
+                <span role="status" className="sr-only">
+                  {suggestionStatus(slashMenuOpen, false, slashSuggestions.length, slashTrigger)}
+                </span>
+                <textarea
+                  ref={runPromptRef}
+                  aria-label="봇 실행 프롬프트"
+                  data-testid="bot-run-prompt-input"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={slashMenuOpen}
+                  aria-controls={slashMenuOpen ? slashListId : undefined}
+                  aria-activedescendant={
+                    slashMenuOpen && activeSlashItem
+                      ? suggestionOptionId(slashListId, activeSlashItem)
+                      : undefined
+                  }
+                  rows={2}
+                  value={runPrompt}
+                  onChange={(event) => {
+                    if (selectionRafRef.current !== null) {
+                      cancelAnimationFrame(selectionRafRef.current);
+                      selectionRafRef.current = null;
+                    }
+                    const nextValue = event.target.value;
+                    setRunPrompt(nextValue);
+                    setRunPromptCaret(event.target.selectionStart ?? nextValue.length);
+                    if (!nextValue.startsWith("/")) {
+                      setSlashDismissedAt(null);
+                    }
+                  }}
+                  onSelect={(event) =>
+                    setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
+                  }
+                  onKeyDown={handleRunPromptKeyDown}
+                  disabled={runPromptDisabled}
+                  placeholder="봇에게 지시할 작업이나 질문을 입력하세요... (/ 로 명령·스킬 호출)"
+                  className={AF_INPUT_CLASS}
+                />
+              </div>
               <div className="flex flex-wrap items-center justify-end gap-2">
                 {afProjects.length > 0 ? (
                   <select
