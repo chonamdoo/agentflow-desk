@@ -86,32 +86,59 @@ const ALLOWED_EXACT = new Set([
 const ALLOWED_PREFIXES = [/^LC_[A-Z0-9_]+$/i, /^XDG_[A-Z0-9_]+$/i, /^AGENT_FLOW_[A-Z0-9_]+$/i];
 const TEST_HARNESS_PREFIX = /^FAKE_(?:CODEX|OPENCODE|ACP|GEMINI|NPM)_[A-Z0-9_]+$/i;
 
-export function isAllowedAgentEnvKey(key: string): boolean {
+export interface AgentEnvFilterOptions {
+  allowKeys?: readonly string[];
+  stripKeys?: readonly string[];
+}
+
+function toUpperSet(keys: readonly string[] | undefined): ReadonlySet<string> {
+  if (!keys || keys.length === 0) return EMPTY_SET;
+  return new Set(keys.map((key) => key.toUpperCase()));
+}
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function isAllowedWithSets(
+  key: string,
+  allowSet: ReadonlySet<string>,
+  stripSet: ReadonlySet<string>,
+): boolean {
   const upper = key.toUpperCase();
-  if (
-    CODEDEN_VAR.test(key) ||
-    AF_BLOCKED_PREFIX.test(key) ||
-    BLOCKED_EXACT.has(upper) ||
-    SECRET_SUFFIX.test(key)
-  ) {
+  if (stripSet.has(upper)) return false;
+  if (CODEDEN_VAR.test(key) || AF_BLOCKED_PREFIX.test(key) || BLOCKED_EXACT.has(upper)) {
     return false;
   }
+  if (allowSet.has(upper)) return true;
+  if (SECRET_SUFFIX.test(key)) return false;
   if (ALLOWED_EXACT.has(upper)) return true;
   if (ALLOWED_PREFIXES.some((pattern) => pattern.test(key))) return true;
   if (process.env.VITEST === "true" && TEST_HARNESS_PREFIX.test(key)) return true;
   return false;
 }
 
+export function isAllowedAgentEnvKey(key: string, options?: AgentEnvFilterOptions): boolean {
+  return isAllowedWithSets(key, toUpperSet(options?.allowKeys), toUpperSet(options?.stripKeys));
+}
+
 export function agentEnv(
   extra: Record<string, string> = {},
   base: NodeJS.ProcessEnv = process.env,
+  options?: AgentEnvFilterOptions,
 ): Record<string, string> {
+  const allowSet = toUpperSet(options?.allowKeys);
+  const stripSet = toUpperSet(options?.stripKeys);
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
-    if (value === undefined || !isAllowedAgentEnvKey(key)) {
+    if (value === undefined || !isAllowedWithSets(key, allowSet, stripSet)) {
       continue;
     }
     out[key] = value;
   }
-  return { ...out, ...extra };
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined || stripSet.has(key.toUpperCase())) {
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
 }

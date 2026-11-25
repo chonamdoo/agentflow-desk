@@ -1,7 +1,5 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import type { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import type {
   CanUseTool,
   EffortLevel,
@@ -18,10 +16,16 @@ import {
   type SessionOptions,
   type UserInput,
 } from "@codeden/contracts";
-import { agentEnv } from "../util/agent-env";
-import { logSpawn, ownNodeEnv, type ResolvedCommand } from "../util/exec";
+import type { ResolvedCommand } from "../util/exec";
+import {
+  asExecutablePath,
+  buildProviderEnv,
+  type ExecutionEnvelope,
+  isPinnedAfPath,
+  spawnPreparedProcess,
+} from "../util/execution-envelope";
 import { explicitModel } from "../util/model";
-import { type AfScope, clearScopeStatus, wrapperScript } from "../util/scope";
+import type { AfScope } from "../util/scope";
 import type { ScopedWorkerLaunch } from "../util/worker-launch";
 import { permissionModeFor } from "./permissions";
 import { EDIT_TOOLS } from "./tools";
@@ -61,51 +65,34 @@ export function trustedMcpTools(
   return allowed.length > 0 ? { allowedTools: allowed } : {};
 }
 
-/** Point the SDK at the user's installed `claude` (native binary or JS entry point). */
 export function executableOptions(
   cmd: ResolvedCommand,
   scope?: AfScope,
   afPath?: string,
   workerLaunch?: ScopedWorkerLaunch,
 ): Pick<Options, "pathToClaudeCodeExecutable" | "executable"> {
-  if (scope) {
-    const script = wrapperScript(
-      scope,
-      cmd.kind === "node-script" ? cmd.script : cmd.path,
-      scope.afPath ?? afPath,
-      workerLaunch,
-    );
-    const scopeLabel = scope.run ?? `${scope.role ?? "role"}-${scope.project ?? "global"}`;
-    const safeRun = scopeLabel.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
-    const wrapperDir = mkdtempSync(
-      join(tmpdir(), `af-wrap-${safeRun}-${safeTask}-${scope.attempt ?? 0}-`),
-    );
-    const wrapperPath = join(wrapperDir, "wrapper.sh");
-    writeFileSync(wrapperPath, script, { mode: 0o755 });
-    chmodSync(wrapperPath, 0o755);
-    return { pathToClaudeCodeExecutable: wrapperPath };
-  }
-  if (cmd.kind === "native") return { pathToClaudeCodeExecutable: cmd.path };
-  if (cmd.kind === "node-script")
-    return { pathToClaudeCodeExecutable: cmd.script, executable: "node" };
-  throw new Error(
-    `Cannot launch ${cmd.path} directly. Install Claude Code with its native installer or npm.`,
-  );
+  const resolvedScope = scope
+    ? { ...scope, ...(afPath && !scope.afPath ? { afPath } : {}) }
+    : undefined;
+  const resolved = asExecutablePath({
+    providerId: "claude",
+    tier: "scoped",
+    executable: cmd,
+    afScope: resolvedScope,
+    workerLaunch,
+  });
+  return {
+    pathToClaudeCodeExecutable: resolved.path,
+    ...(resolved.runtime ? { executable: resolved.runtime } : {}),
+  };
 }
 
-/**
- * Environment for the Claude process: the user's env (`agentEnv`) plus session extras. The
- * entrypoint is always `sdk-ts`, which keeps CodeDen's sessions out of Claude Code's own
- * `/resume` pickers. The SDK only sets it when unset, so a CodeDen started from a Claude Code
- * terminal would otherwise pass on that terminal's `cli`.
- */
 export function claudeEnv(
   extra: Record<string, string> | undefined,
   opts?: { resume?: boolean },
 ): Record<string, string | undefined> {
   return {
-    ...agentEnv(extra),
+    ...buildProviderEnv(extra),
     CLAUDE_AGENT_SDK_CLIENT_APP: `codeden/${CODEDEN_VERSION}`,
     CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
     ...(opts?.resume ? { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: "0" } : {}),
@@ -144,21 +131,22 @@ function mcpConfigArgs(input: QueryOptionsInput): Pick<Options, "extraArgs"> {
 
 type SpawnOptionsLike = Parameters<NonNullable<Options["spawnClaudeCodeProcess"]>>[0];
 
-function withoutPath(env: SpawnOptionsLike["env"]): SpawnOptionsLike["env"] {
-  const rest = { ...env };
-  delete rest.PATH;
-  return rest;
-}
-
-/** Build the `query()` options for a session (§7.2). */
 export function buildQueryOptions(input: QueryOptionsInput): Options {
   const { session } = input;
   const permissionMode = permissionModeFor(session.autonomy, session.planMode);
-  // Under Full, a session that starts in plan mode switches to `bypassPermissions` once the
-  // plan is approved, which the CLI only accepts when it was launched allowing it.
   const bypass = permissionModeFor(session.autonomy, false) === "bypassPermissions";
   const effort = claudeEffort(session.effort);
-  const pinnedPath = Boolean(session.afScope?.afPath && isAbsolute(session.afScope.afPath));
+  const pinnedPath = isPinnedAfPath(session.afScope);
+  const envelope: ExecutionEnvelope = {
+    providerId: "claude",
+    tier: "scoped",
+    executable: input.executable,
+    afScope: session.afScope,
+    sessionId: session.sessionId,
+    cwd: session.cwd,
+    env: session.env,
+    workerLaunch: input.workerLaunch,
+  };
   return {
     ...executableOptions(
       input.executable,
@@ -173,11 +161,9 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
     permissionMode,
     ...(bypass ? { allowDangerouslySkipPermissions: true } : {}),
     includePartialMessages: true,
-    // Hook runs from the user's settings show in the transcript (`hook_run` items, §12.4).
     includeHookEvents: true,
     forwardSubagentText: true,
     ...(input.resume ? { resume: input.resume } : {}),
-    // Read-only sessions (orchestrator, PMs) never get the edit tools (§11.2).
     ...(session.readOnly ? { disallowedTools: [...EDIT_TOOLS] } : {}),
     ...mcpConfigArgs(input),
     ...trustedMcpTools(session.mcpServers),
@@ -190,23 +176,29 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
     ...(input.workerLaunch || pinnedPath || process.env.AFDESK_TEST === "1" || input.onSpawn
       ? {
           spawnClaudeCodeProcess: (spawnOpts: SpawnOptionsLike) => {
-            if (session.afScope) clearScopeStatus(session.afScope);
-            const env = pinnedPath ? withoutPath(spawnOpts.env) : spawnOpts.env;
-            const child: ChildProcess = spawn(spawnOpts.command, spawnOpts.args, {
-              cwd: spawnOpts.cwd,
-              env: input.workerLaunch ? ownNodeEnv(env) : env,
-              signal: spawnOpts.signal,
-              stdio:
-                input.stderr || input.workerLaunch
-                  ? ["pipe", "pipe", "pipe"]
-                  : ["pipe", "pipe", "ignore"],
-            });
-            input.workerLaunch?.observe(child);
-            if (input.stderr) {
-              child.stderr?.on("data", (chunk: Buffer | string) => input.stderr?.(String(chunk)));
+            const child = spawnPreparedProcess(
+              envelope,
+              {
+                command: spawnOpts.command,
+                args: spawnOpts.args,
+                cwd: spawnOpts.cwd,
+                env: spawnOpts.env,
+                signal: spawnOpts.signal,
+              },
+              {
+                stdio:
+                  input.stderr || input.workerLaunch
+                    ? ["pipe", "pipe", "pipe"]
+                    : ["pipe", "pipe", "ignore"],
+              },
+            );
+            if (input.stderr && child.stderr) {
+              const stderrStream = child.stderr;
+              const onData = (chunk: Buffer | string) => input.stderr?.(String(chunk));
+              stderrStream.on("data", onData);
+              child.once("close", () => stderrStream.off("data", onData));
             }
             input.onSpawn?.(child);
-            logSpawn(child.pid, spawnOpts.command, session.sessionId);
             return child as unknown as ReturnType<NonNullable<Options["spawnClaudeCodeProcess"]>>;
           },
         }

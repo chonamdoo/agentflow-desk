@@ -1,0 +1,295 @@
+import { type ChildProcess, execFileSync, type SpawnOptions, spawn } from "node:child_process";
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { ProviderSessionError } from "../adapter";
+import { agentEnv } from "./agent-env";
+import {
+  logSpawn,
+  markOwnedProcessGroup,
+  ownNodeEnv,
+  type ResolvedCommand,
+  spawnResolved,
+} from "./exec";
+import { type AfScope, clearScopeStatus, wrapperScript } from "./scope";
+import type { ScopedWorkerLaunch } from "./worker-launch";
+
+export type ProviderScopeTier = "scoped" | "unscoped" | "external";
+
+export const SCOPE_TIER_BY_PROVIDER: Record<string, ProviderScopeTier> = Object.freeze({
+  claude: "scoped",
+  codex: "scoped",
+  gemini: "unscoped",
+  cursor: "unscoped",
+  grok: "unscoped",
+  opencode: "unscoped",
+  "generic-acp": "unscoped",
+  agy: "external",
+});
+
+export interface ProviderEnvOptions {
+  allowKeys?: readonly string[];
+  stripKeys?: readonly string[];
+  base?: NodeJS.ProcessEnv;
+}
+
+export interface ExecutionEnvelope {
+  providerId: string;
+  tier?: ProviderScopeTier;
+  executable: ResolvedCommand;
+  afScope?: AfScope;
+  sessionId?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  envAllowKeys?: readonly string[];
+  envStripKeys?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+  workerLaunch?: ScopedWorkerLaunch;
+  ownedProcessGroup?: boolean;
+  nativeExecPath?: string;
+}
+
+export interface ExecutablePathResult {
+  path: string;
+  runtime?: "node";
+  wrapperDir?: string;
+  pinnedPath: boolean;
+  cleanup?: () => void;
+}
+
+export interface PreparedSpawnInput {
+  command: string;
+  args: readonly string[];
+  cwd?: string;
+  env: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+const NATIVE_HELPER_TIMEOUT_MS = 2_000;
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (process.platform !== "win32") accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveNativeProviderExec(overridePath?: string): string | undefined {
+  const explicit = overridePath?.trim() || process.env.AF_PROVIDER_EXEC_PATH?.trim();
+  if (explicit) {
+    return isExecutableFile(explicit) ? explicit : undefined;
+  }
+  if (process.env.VITEST === "true") return undefined;
+  const candidate = resolve(import.meta.dirname, "../../../../../target/release/af-provider-exec");
+  return isExecutableFile(candidate) ? candidate : undefined;
+}
+
+function tryNativeScopeCheck(
+  binary: string,
+  providerId: string,
+  scoped: boolean,
+): ProviderSessionError | undefined {
+  const args = ["check-scope", "--provider", providerId, ...(scoped ? ["--scoped"] : [])];
+  try {
+    execFileSync(binary, args, {
+      encoding: "utf8",
+      timeout: NATIVE_HELPER_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    return undefined;
+  } catch (error) {
+    const err = error as {
+      code?: string;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+      status?: number | null;
+    };
+    if (err.code === "ENOENT" || err.code === "EACCES" || err.code === "ETIMEDOUT") {
+      return undefined;
+    }
+    const raw = String(err.stdout ?? "") || String(err.stderr ?? "");
+    try {
+      const parsed = JSON.parse(raw.trim()) as { code?: unknown; message?: unknown };
+      if (parsed.code === "unsupported") {
+        const message =
+          typeof parsed.message === "string" && parsed.message.length > 0
+            ? parsed.message
+            : `Provider "${providerId}" does not support afScope execution.`;
+        return new ProviderSessionError("unsupported", message, "setup");
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+}
+
+export function scopeTierForProvider(providerId: string): ProviderScopeTier {
+  return SCOPE_TIER_BY_PROVIDER[providerId] ?? "unscoped";
+}
+
+export function isPinnedAfPath(afScope?: AfScope): boolean {
+  return Boolean(afScope?.afPath && isAbsolute(afScope.afPath));
+}
+
+export function stripPathIfPinned(env: NodeJS.ProcessEnv, afScope?: AfScope): NodeJS.ProcessEnv {
+  if (!isPinnedAfPath(afScope)) return env;
+  const rest = { ...env };
+  delete rest.PATH;
+  return rest;
+}
+
+export function assertScopeSupported(
+  providerId: string,
+  tier: ProviderScopeTier,
+  afScope?: AfScope,
+  options?: { nativeExecPath?: string },
+): void {
+  if (!afScope) return;
+  const nativeBinary = resolveNativeProviderExec(options?.nativeExecPath);
+  if (nativeBinary) {
+    const nativeError = tryNativeScopeCheck(nativeBinary, providerId, true);
+    if (nativeError) throw nativeError;
+  }
+  const registeredTier = SCOPE_TIER_BY_PROVIDER[providerId] ?? tier;
+  if (tier !== "scoped" || registeredTier !== "scoped") {
+    throw new ProviderSessionError(
+      "unsupported",
+      `Provider "${providerId}" (tier: ${registeredTier !== "scoped" ? registeredTier : tier}) does not support afScope execution; only scoped providers (claude, codex) may run under af scope.`,
+      "setup",
+    );
+  }
+}
+
+export function buildProviderEnv(
+  extra: Record<string, string> = {},
+  options: ProviderEnvOptions = {},
+): Record<string, string> {
+  return agentEnv(extra, options.base ?? process.env, {
+    allowKeys: options.allowKeys,
+    stripKeys: options.stripKeys,
+  });
+}
+
+export function asExecutablePath(envelope: ExecutionEnvelope): ExecutablePathResult {
+  const tier = envelope.tier ?? scopeTierForProvider(envelope.providerId);
+  assertScopeSupported(envelope.providerId, tier, envelope.afScope, {
+    nativeExecPath: envelope.nativeExecPath,
+  });
+  const cmd = envelope.executable;
+  if (envelope.afScope) {
+    const scope = envelope.afScope;
+    const script = wrapperScript(
+      scope,
+      cmd.kind === "node-script" ? cmd.script : cmd.path,
+      scope.afPath,
+      envelope.workerLaunch,
+    );
+    const scopeLabel = scope.run ?? `${scope.role ?? "role"}-${scope.project ?? "global"}`;
+    const safeRun = scopeLabel.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeTask = (scope.task ?? "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const wrapperDir = mkdtempSync(
+      join(tmpdir(), `af-wrap-${safeRun}-${safeTask}-${scope.attempt ?? 0}-`),
+    );
+    const wrapperPath = join(wrapperDir, "wrapper.sh");
+    writeFileSync(wrapperPath, script, { mode: 0o755 });
+    chmodSync(wrapperPath, 0o755);
+    return {
+      path: wrapperPath,
+      wrapperDir,
+      pinnedPath: isPinnedAfPath(scope),
+      cleanup: () => rmSync(wrapperDir, { recursive: true, force: true }),
+    };
+  }
+  if (cmd.kind === "native") {
+    return { path: cmd.path, pinnedPath: false };
+  }
+  if (cmd.kind === "node-script") {
+    return { path: cmd.script, runtime: "node", pinnedPath: false };
+  }
+  throw new Error(
+    `Cannot launch ${cmd.path} directly. Install ${envelope.providerId} with its native installer or npm.`,
+  );
+}
+
+export function spawnWithEnvelope(
+  envelope: ExecutionEnvelope,
+  args: readonly string[],
+  options: SpawnOptions = {},
+): ChildProcess {
+  const tier = envelope.tier ?? scopeTierForProvider(envelope.providerId);
+  assertScopeSupported(envelope.providerId, tier, envelope.afScope, {
+    nativeExecPath: envelope.nativeExecPath,
+  });
+  if (envelope.afScope) {
+    clearScopeStatus(envelope.afScope);
+  }
+  const env =
+    options.env ??
+    buildProviderEnv(envelope.env, {
+      allowKeys: envelope.envAllowKeys,
+      stripKeys: envelope.envStripKeys,
+      base: envelope.baseEnv,
+    });
+  return spawnResolved(
+    envelope.executable,
+    args,
+    {
+      ...options,
+      ...(envelope.cwd && !options.cwd ? { cwd: envelope.cwd } : {}),
+      env,
+    },
+    {
+      session: envelope.sessionId,
+      scope: envelope.afScope,
+      workerLaunch: envelope.workerLaunch,
+      ownedProcessGroup: envelope.ownedProcessGroup,
+    },
+  );
+}
+
+export function spawnPreparedProcess(
+  envelope: ExecutionEnvelope,
+  input: PreparedSpawnInput,
+  options: Pick<SpawnOptions, "stdio"> = {},
+): ChildProcess {
+  const tier = envelope.tier ?? scopeTierForProvider(envelope.providerId);
+  assertScopeSupported(envelope.providerId, tier, envelope.afScope, {
+    nativeExecPath: envelope.nativeExecPath,
+  });
+  if (envelope.afScope) {
+    clearScopeStatus(envelope.afScope);
+  }
+  const pinnedEnv = stripPathIfPinned(input.env, envelope.afScope);
+  const effectiveEnv = envelope.workerLaunch ? ownNodeEnv(pinnedEnv) : pinnedEnv;
+  const useOwnedProcessGroup = Boolean(
+    envelope.ownedProcessGroup && !envelope.afScope && process.platform !== "win32",
+  );
+  const child = spawn(input.command, [...input.args], {
+    cwd: input.cwd ?? envelope.cwd,
+    env: effectiveEnv,
+    signal: input.signal,
+    stdio: options.stdio ?? ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+    ...(useOwnedProcessGroup ? { detached: true } : {}),
+  });
+  if (useOwnedProcessGroup) {
+    markOwnedProcessGroup(child);
+  }
+  envelope.workerLaunch?.observe(child);
+  logSpawn(child.pid, input.command, envelope.sessionId);
+  return child;
+}
