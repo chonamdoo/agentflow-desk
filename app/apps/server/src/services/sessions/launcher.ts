@@ -380,7 +380,9 @@ export class SessionLauncher {
     const refreshedScope = refreshRoleAfScope(session, afStateRoot);
     const effectiveSession =
       refreshedScope !== session.afScope ? { ...session, afScope: refreshedScope } : session;
-    assertAfScopeSupportedProvider(effectiveSession);
+    assertAfScopeSupportedProvider(effectiveSession, {
+      allowFakeAfScope: this.deps.allowFakeAfScope,
+    });
     const proxyUrl = await this.resolveMcpProxyUrl(runner, effectiveSession);
     const token = proxyUrl
       ? this.deps.tokens.mint({
@@ -454,7 +456,10 @@ export class SessionLauncher {
     resolvedProxyUrl?: string | null,
   ): SessionOptions {
     const afScope = refreshRoleAfScope(session, afStateRoot);
-    assertAfScopeSupportedProvider({ provider: session.provider, afScope });
+    assertAfScopeSupportedProvider(
+      { provider: session.provider, afScope },
+      { allowFakeAfScope: this.deps.allowFakeAfScope },
+    );
     const project = this.projectOf(session);
     const proxyUrl = resolvedProxyUrl ?? runnerForSession(this.deps, session.id).mcpProxyUrl();
     const mcpServers: McpServerConfig[] = [];

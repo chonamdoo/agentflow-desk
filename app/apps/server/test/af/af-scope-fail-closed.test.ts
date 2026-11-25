@@ -380,27 +380,21 @@ describe("Decision 2: afScope fail-closed guard and role afPath refresh", () => 
       expect(loop.getScopeRefusals()).toEqual([]);
     });
 
-    it("rejects fake provider fail-closed outside VITEST environment", async () => {
-      const prevVitest = process.env.VITEST;
-      delete process.env.VITEST;
-      try {
-        applyIdleCard({
-          key: "card:fake-prod",
-          run: "run-fake-prod",
-          cardProvider: "fake",
-          runProvider: "fake",
-        });
+    it("rejects fake provider fail-closed by default unless allowFakeAfScope is enabled", async () => {
+      applyIdleCard({
+        key: "card:fake-prod",
+        run: "run-fake-prod",
+        cardProvider: "fake",
+        runProvider: "fake",
+      });
 
-        const loop = createLoop();
-        const res = await loop.tick();
-        await loop.stop();
+      const loop = createLoop();
+      const res = await loop.tick();
+      await loop.stop();
 
-        expect(res.attachedCardKeys).toEqual([]);
-        expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:fake-prod`]);
-        expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(0);
-      } finally {
-        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
-      }
+      expect(res.attachedCardKeys).toEqual([]);
+      expect(res.skippedCardKeys).toEqual([`${env.githubProject.id}:card:fake-prod`]);
+      expect(runnerCalls.filter((c) => c.name === "session.start")).toHaveLength(0);
     });
   });
 
@@ -446,27 +440,39 @@ describe("Decision 2: afScope fail-closed guard and role afPath refresh", () => 
       },
     );
 
-    it("rejects fake provider with afScope when VITEST is unset", async () => {
-      const prevVitest = process.env.VITEST;
-      delete process.env.VITEST;
-      try {
-        const session = env.addSession({
-          status: "idle",
-          provider: "fake",
-          afScope: {
-            run: "run-fake-non-vitest",
-            task: "t1",
-            attempt: 1,
-            statusFile: join(env.dir, "status-fake.json"),
-          },
-        });
+    it("rejects fake provider with afScope by default unless allowFakeAfScope is enabled", async () => {
+      const session = env.addSession({
+        status: "idle",
+        provider: "fake",
+        afScope: {
+          run: "run-fake-default-denied",
+          task: "t1",
+          attempt: 1,
+          statusFile: join(env.dir, "status-fake.json"),
+        },
+      });
 
-        expect(() => launcher.sessionOptions(session, null, stateRoot)).toThrow(ServiceError);
-        await expect(launcher.resume(session)).rejects.toMatchObject({ code: "unsupported" });
-        expect(runnerCalls).toHaveLength(0);
-      } finally {
-        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
-      }
+      expect(() => launcher.sessionOptions(session, null, stateRoot)).toThrow(ServiceError);
+      await expect(launcher.resume(session)).rejects.toMatchObject({ code: "unsupported" });
+      expect(runnerCalls).toHaveLength(0);
+
+      const allowedLauncher = new SessionLauncher({
+        repo: env.repo,
+        projects: {
+          get: (id: string) => (id === env.githubProject.id ? env.githubProject : env.localProject),
+        } as unknown as ProjectService,
+        runner,
+        inbox: env.inbox,
+        home: env.dir,
+        worktreesDir: join(env.dir, "wt"),
+        orchestratorDir: join(env.dir, "orchestrator"),
+        tokens,
+        resolveAfStateRoot: async () => stateRoot,
+        allowFakeAfScope: true,
+        log: (message) => logs.push(message),
+      });
+      const opts = allowedLauncher.sessionOptions(session, null, stateRoot);
+      expect(opts.afScope?.run).toBe("run-fake-default-denied");
     });
 
     it.each(["gemini", "cursor", "grok", "opencode"] as const)(

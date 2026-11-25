@@ -176,6 +176,7 @@ export interface ServicesOptions {
     Parameters<typeof createAfRuntime>[0],
     "db" | "invoker" | "getHostId" | "isProjectionReady" | "onBackoffChanged"
   >;
+  allowFakeAfScope?: boolean;
   computerCommitGate?: ComputerCommitGate;
   studioStore?: StudioStore;
   powerStateProvider?: PowerStateProvider;
@@ -354,6 +355,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     git: gitBroker,
     sandboxes,
     tokenSaver: () => opts.settings.get().tokenSaver,
+    allowFakeAfScope: opts.allowFakeAfScope,
     log: opts.log,
   });
   // Before the session service: a start in a project the start-up check hasn't reached checks it.
@@ -593,6 +595,7 @@ export function createServices(opts: ServicesOptions): AppServices {
           launcher,
           repo: sessionRepo,
           settings: opts.settings,
+          allowFakeAfScope: opts.allowFakeAfScope,
           getRunningWorkerTurnStartedAt: (projectId, run) =>
             sessionRepo.runningAfWorkerTurnStartedAt(projectId, run),
           onProgressCompleted: opts.refreshBoard

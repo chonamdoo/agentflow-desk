@@ -61,7 +61,9 @@ export const dispatchBot = defineTool({
       throw new ToolError(`${resolved.code}: ${resolved.message}`);
     }
     const vault = createDiskArtifactVault(services.paths.home);
-    const modelExecutor = createRunnerBotModelExecutor(services.runner);
+    const modelExecutor = createRunnerBotModelExecutor(services.runner, {
+      ...(services.settings ? { settings: () => services.settings.get() } : {}),
+    });
     const result = await executeBotRunLive({
       db: services.botDb,
       botId: resolved.bot.botId,

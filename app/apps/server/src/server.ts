@@ -251,6 +251,7 @@ async function startServerWithLock(
     afdeskFlags: opts.afdeskFlags,
     powerStateProvider: opts.powerStateProvider,
     afLegacyGuard: afGuard,
+    allowFakeAfScope: opts.enableFakeProvider === true,
     projectionDb: projectionDb ?? undefined,
     afInvoker,
     prObserver: opts.prObserver,

@@ -390,6 +390,7 @@ export function createApi(ctx: ApiContext) {
           botPlatform: ctx.botPlatform,
           broadcaster: botBroadcaster,
           runner: ctx.runner ?? s.runner,
+          settings: s.settings,
           resolveActor: resolveBotRouteActor,
         }),
       )

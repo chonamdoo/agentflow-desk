@@ -13,7 +13,7 @@ import { UNSET_ADVICE } from "./support/unset-advice";
  * (`packages/providers/test/codeden-home-reads.test.ts`). No brief names the home's path.
  */
 const RULE =
-  "Never read or list CodeDen's own home or database; use the CodeDen MCP tools for CodeDen state.";
+  "Never read or list AgentFlow's own home or database; use the AgentFlow MCP tools for AgentFlow state.";
 
 const item = (over: Record<string, unknown> = {}) =>
   ({
@@ -99,7 +99,9 @@ describe("CodeDen's home in the briefs (#320)", () => {
   it("no brief names the home's path or its variable", () => {
     for (const [role, text] of Object.entries(briefs())) {
       expect(text, role).not.toContain("CODEDEN_HOME");
+      expect(text, role).not.toContain("AFDESK_HOME");
       expect(text, role).not.toMatch(/[~/\\]\.codeden\b/);
+      expect(text, role).not.toMatch(/[~/\\]\.agentflow-desk\b/);
     }
   });
 });

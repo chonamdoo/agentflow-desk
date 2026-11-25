@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { homePaths } from "../../src/paths";
 import {
   type DesktopPathBHandle,
   driveRunToDone,
@@ -691,7 +692,7 @@ exit 0
 
     await h.close();
     handles.pop();
-    rmSync(join(dataDir, "codeden.db"), { force: true });
+    rmSync(homePaths(dataDir).db, { force: true });
     rmSync(join(dataDir, "af-projection.db"), { force: true });
 
     const work1 = runCliAf(ws, ["work", "--run", run1.run], { human: false });

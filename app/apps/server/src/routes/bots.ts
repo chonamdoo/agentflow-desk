@@ -65,6 +65,7 @@ import {
 import { WorktreeStore, WorktreeStoreError } from "../bots/worktrees/worktree-store";
 import type { BotRealtimeBroadcaster } from "../realtime/bot-events";
 import type { RunnerPort } from "../services/runner-port";
+import type { SettingsStore } from "../settings-store";
 
 export interface BotRouteActor {
   readonly kind: "desktop_owner" | "mobile_owner" | "mobile_readonly";
@@ -78,6 +79,7 @@ export interface BotsRoutesDeps {
   readonly worktreeManager?: BotWorktreeManager;
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly runner?: RunnerPort;
+  readonly settings?: Pick<SettingsStore, "get">;
   readonly resolveActor: (c: Context) => BotRouteActor | undefined;
 }
 
@@ -1367,7 +1369,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           400,
         );
       }
-      const modelExecutor = createRunnerBotModelExecutor(deps.runner);
+      const modelExecutor = createRunnerBotModelExecutor(deps.runner, {
+        ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+      });
       const result = await executeBotRunLive({
         db: deps.db,
         botId: c.req.param("botId"),
