@@ -25,15 +25,15 @@ const Toaster = ({ ...props }: ToasterProps) => {
       }}
       style={
         {
-          "--normal-bg": "var(--popover)",
-          "--normal-text": "var(--popover-foreground)",
-          "--normal-border": "var(--border)",
-          "--border-radius": "var(--radius)",
+          "--normal-bg": "var(--s3)",
+          "--normal-text": "var(--fg)",
+          "--normal-border": "var(--line-2)",
+          "--border-radius": "var(--r-lg)",
         } as CSSProperties
       }
       toastOptions={{
         classNames: {
-          toast: "cn-toast",
+          toast: "cn-toast shadow-[var(--lift-3)]",
         },
       }}
       {...props}

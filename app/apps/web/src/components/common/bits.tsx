@@ -6,19 +6,9 @@ import { providerHue, providerLogo } from "./provider-logos";
 
 /** Small uppercase section label used in sidebars and panels. */
 export function SectionLabel({ children, className }: { children: ReactNode; className?: string }) {
-  return (
-    <div
-      className={cn(
-        "text-2xs font-medium tracking-[0.08em] text-muted-foreground/80 uppercase",
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
+  return <div className={cn("t-3xs caps font-bold text-fg4", className)}>{children}</div>;
 }
 
-/** Centered empty state with an icon tile. */
 export function EmptyState({
   icon,
   title,
@@ -34,15 +24,13 @@ export function EmptyState({
 }) {
   return (
     <div
-      className={cn("flex flex-col items-center justify-center gap-2 p-8 text-center", className)}
+      className={cn("flex flex-col items-center justify-center gap-2.5 p-8 text-center", className)}
     >
-      <div className="mb-1 flex size-10 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground shadow-xs [&_svg]:size-[18px]">
+      <div className="mb-1 flex size-10 items-center justify-center rounded-[var(--r-lg)] border border-line bg-s1 text-fg3 shadow-[var(--lift-1)] [&_svg]:size-[18px]">
         {icon}
       </div>
-      <p className="text-sm font-medium">{title}</p>
-      {children && (
-        <div className="max-w-72 text-xs leading-relaxed text-muted-foreground">{children}</div>
-      )}
+      <p className="t-title text-fg">{title}</p>
+      {children && <div className="max-w-72 t-2xs leading-relaxed text-fg3">{children}</div>}
       {action && <div className="mt-2">{action}</div>}
     </div>
   );
@@ -108,19 +96,18 @@ const prIcon = {
   closed: GitPullRequest,
 };
 const prColor = {
-  draft: "text-muted-foreground",
-  open: "text-status-done",
-  merged: "text-chart-4",
-  closed: "text-status-failed",
+  draft: "text-fg3",
+  open: "text-human",
+  merged: "text-merged",
+  closed: "text-failed",
 };
 
-/** GitHub PR badge: `PR 57` with state colour. */
 export function PrBadge({ pr, className }: { pr: GitHubPrRef; className?: string }) {
   const Icon = prIcon[pr.state];
   return (
     <span
       className={cn(
-        "inline-flex h-[18px] items-center gap-1 rounded-full border border-border px-1.5 font-mono text-3xs text-muted-foreground tabular-nums",
+        "inline-flex h-[18px] items-center gap-1 rounded-full border border-line bg-s2 px-1.5 font-mono text-3xs text-fg3 tabular-nums shadow-[inset_0_1px_0_var(--hl)]",
         className,
       )}
       title={`${pr.title ?? "Pull request"} (${pr.state})`}
@@ -131,15 +118,11 @@ export function PrBadge({ pr, className }: { pr: GitHubPrRef; className?: string
   );
 }
 
-/** Inline keyboard hint like `Ctrl K`. */
 export function Hotkey({ keys, className }: { keys: string; className?: string }) {
   return (
     <span className={cn("inline-flex items-center gap-0.5", className)}>
       {keys.split(" ").map((k) => (
-        <kbd
-          key={k}
-          className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] border border-border bg-muted/60 px-1 font-sans text-3xs font-medium text-muted-foreground"
-        >
+        <kbd key={k} className="kbd min-w-[19px] justify-center">
           {k}
         </kbd>
       ))}
