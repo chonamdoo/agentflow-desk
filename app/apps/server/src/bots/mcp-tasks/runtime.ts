@@ -1136,10 +1136,38 @@ export class McpTasksRuntime {
     });
   }
 
+  async cancelTask(input: {
+    readonly serverId?: string;
+    readonly taskId: string;
+    readonly perTaskTimeoutMs?: number;
+  }): Promise<McpTaskRecord | null> {
+    const task = input.serverId
+      ? this.store.getTask(input.serverId, input.taskId)
+      : this.store.findTaskByTaskId(input.taskId);
+    if (!task) {
+      return null;
+    }
+    if (task.terminalAt !== null) {
+      return task;
+    }
+    const nowMs = this.now();
+    this.store.markStopRequestedIfUnset(task.serverId, task.taskId, nowMs);
+    const claimed: McpTaskRecord =
+      task.stopRequestedAt !== null ? task : { ...task, stopRequestedAt: nowMs };
+    const perTaskTimeoutMs = Math.max(
+      50,
+      input.perTaskTimeoutMs ?? DEFAULT_ESTOP_CANCEL_TIMEOUT_MS,
+    );
+    await this.cancelSingleTaskBounded(claimed, perTaskTimeoutMs, { estopRun: false });
+    return this.store.getTask(task.serverId, task.taskId) ?? claimed;
+  }
+
   private async cancelSingleTaskBounded(
     task: McpTaskRecord,
     perTaskTimeoutMs: number,
+    opts: { readonly estopRun?: boolean } = {},
   ): Promise<boolean> {
+    const estopRun = opts.estopRun ?? true;
     const controller = new AbortController();
     let confirmedTerminalStatus: "stopped" | "completed" | "failed" | null = null;
     let remoteResultSha256: string | null = null;
@@ -1167,7 +1195,9 @@ export class McpTasksRuntime {
     }
     const stopNow = this.now();
     runInSavepointTx(this.db, () => {
-      transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+      if (estopRun) {
+        transitionRunEstoppedInTx(this.db, task.runId, "E_ESTOP", this.now);
+      }
       if (confirmedTerminalStatus !== null) {
         this.store.markTerminalConfirmed(
           task.serverId,

@@ -3,7 +3,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -221,9 +223,6 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
           tasks: {
             list: {},
             cancel: {},
-            requests: {
-              tools: { call: {} },
-            },
           },
         },
         instructions:
@@ -311,6 +310,9 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
         params: z.record(z.string(), z.unknown()).optional(),
       });
       server.setRequestHandler(reqSchema, async (req, extra) => {
+        if (extMethod !== "server/discover" && claims.role !== "agent") {
+          throw new McpError(-32003, "forbidden");
+        }
         const params = (req.params ?? {}) as Readonly<Record<string, unknown>>;
         const caller = buildCaller(
           extra.signal,
@@ -332,12 +334,6 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
             }
           }
           if (extMethod === "server/discover") {
-            const loadedCaps: Record<string, unknown> = {};
-            if (deps.extensionHost) {
-              for (const ext of deps.extensionHost.listLoaded()) {
-                loadedCaps[ext.manifest.capability] = { supported: true };
-              }
-            }
             const hasTaskDispatch = Boolean(
               deps.extensionMethods ||
                 deps.registry.hasExtensionDispatcher?.() ||
@@ -348,7 +344,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
               resources: {},
               tools: { listChanged: false },
               ...(hasTaskDispatch ? { tasks: { list: {}, cancel: {} } } : {}),
-              extensions: loadedCaps,
+              extensions: {},
             };
           }
           if (deps.extensionHost) {
@@ -361,8 +357,18 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
               return hostDispatched;
             }
           }
-          return { ok: false, code: "capability_unavailable" };
+          throw new McpError(ErrorCode.MethodNotFound, "capability_unavailable");
         } catch (error) {
+          if (error instanceof McpError) {
+            throw error;
+          }
+          if (
+            error &&
+            typeof error === "object" &&
+            (error as { code?: unknown }).code === "forbidden"
+          ) {
+            throw new McpError(-32003, "forbidden");
+          }
           if (isMcpRedactionDisabledForTest()) {
             const msg = error instanceof Error ? error.message : String(error);
             deps.log?.(`mcp: ${msg}`);
@@ -375,7 +381,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
             fallbackCode: "internal_error",
           });
           deps.log?.(`mcp: ${JSON.stringify(redacted)}`);
-          return { ok: false, code: redacted.code ?? "internal_error" };
+          throw new McpError(ErrorCode.InternalError, redacted.code ?? "internal_error");
         }
       });
     }

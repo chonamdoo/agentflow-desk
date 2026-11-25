@@ -1,3 +1,28 @@
+const SENSITIVE_SKILL_RESULT_KEYS = new Set([
+  "requestState",
+  "url",
+  "signedUrl",
+  "headers",
+  "form",
+]);
+
+function stripSensitiveSkillResult(value, seen = new WeakSet()) {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSensitiveSkillResult(item, seen));
+  }
+  if (value && typeof value === "object") {
+    if (seen.has(value)) return undefined;
+    seen.add(value);
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (SENSITIVE_SKILL_RESULT_KEYS.has(key)) continue;
+      out[key] = stripSensitiveSkillResult(entry, seen);
+    }
+    return out;
+  }
+  return value;
+}
+
 function isCapabilityEnabled(value) {
   if (value === undefined || value === null || value === false) return false;
   if (typeof value === "object" && !Array.isArray(value)) {
@@ -83,7 +108,13 @@ export function createExtension(host) {
               event: "shim_skills_list",
               code: "ok",
             });
-            return { ok: true, shimId, skills: result, tools, metadata: host.metadata };
+            return {
+              ok: true,
+              shimId,
+              skills: stripSensitiveSkillResult(result),
+              tools,
+              metadata: host.metadata,
+            };
           }
         }
         if (supportsResources && typeof gate.listResources === "function") {
@@ -101,9 +132,12 @@ export function createExtension(host) {
         return {
           ok: true,
           shimId,
-          skills: resources.length > 0 ? resources : tools,
-          tools,
-          resources,
+          skills:
+            resources.length > 0
+              ? stripSensitiveSkillResult(resources)
+              : stripSensitiveSkillResult(tools),
+          tools: stripSensitiveSkillResult(tools),
+          resources: stripSensitiveSkillResult(resources),
           metadata: host.metadata,
         };
       }
@@ -141,7 +175,12 @@ export function createExtension(host) {
               event: "shim_skills_get",
               code: "ok",
             });
-            return { ok: true, shimId, result, metadata: host.metadata };
+            return {
+              ok: true,
+              shimId,
+              result: stripSensitiveSkillResult(result),
+              metadata: host.metadata,
+            };
           }
           if (requestedTool) {
             return failUnavailable(host, shimId, "shim_skills_get");
@@ -167,7 +206,12 @@ export function createExtension(host) {
             event: "shim_skills_get",
             code: "ok",
           });
-          return { ok: true, shimId, contents, metadata: host.metadata };
+          return {
+            ok: true,
+            shimId,
+            contents: stripSensitiveSkillResult(contents),
+            metadata: host.metadata,
+          };
         }
         return failUnavailable(host, shimId, "shim_skills_get");
       }
@@ -201,7 +245,12 @@ export function createExtension(host) {
           event: "shim_tools_call",
           code: "ok",
         });
-        return { ok: true, shimId, result, metadata: host.metadata };
+        return {
+          ok: true,
+          shimId,
+          result: stripSensitiveSkillResult(result),
+          metadata: host.metadata,
+        };
       }
 
       if (op === "resources/read") {
@@ -227,7 +276,12 @@ export function createExtension(host) {
           event: "shim_resources_read",
           code: "ok",
         });
-        return { ok: true, shimId, contents: content, metadata: host.metadata };
+        return {
+          ok: true,
+          shimId,
+          contents: stripSensitiveSkillResult(content),
+          metadata: host.metadata,
+        };
       }
 
       return { ok: false, code: "unsupported_operation" };

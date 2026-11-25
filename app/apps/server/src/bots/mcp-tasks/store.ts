@@ -336,15 +336,15 @@ export class McpTasksStore {
                AND (
                  (status = 'working' AND next_poll_at <= ?)
                  OR (status = 'input_required' AND send_intent_state = 'acked' AND next_poll_at <= ?)
-                 OR send_intent_state = 'reconcile_required'
-                 OR (expires_at IS NOT NULL AND expires_at <= ?)
+                 OR (send_intent_state = 'reconcile_required' AND next_poll_at <= ?)
+                 OR (expires_at IS NOT NULL AND expires_at <= ? AND next_poll_at <= ?)
                )
              )
            )
          ORDER BY next_poll_at ASC, created_at ASC
          LIMIT ?`,
       )
-      .all(nowMs, nowMs, nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
+      .all(nowMs, nowMs, nowMs, nowMs, nowMs, nowMs, capped) as unknown as RawBotMcpTaskRow[];
 
     const result: McpTaskRecord[] = dueRows.map(mapBotMcpTaskRow);
     if (!startupCheckKeys || startupCheckKeys.size === 0 || result.length >= capped) {

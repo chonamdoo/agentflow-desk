@@ -822,23 +822,25 @@ fn collect_bench_regressions(
             rust_total_ms,
             outcome.total_ms,
         );
-        if let Some(rust_cli) = rust_sha256_cli_ms {
-            push_metric_regression(
+        match rust_sha256_cli_ms {
+            Some(rust_cli) => push_metric_regression(
                 &mut regressions,
                 runtime,
                 "sha256_cli_wall_ms",
                 rust_cli,
                 outcome.sha256_cli_wall_ms,
-            );
+            ),
+            None => regressions.push(format!("{runtime}.sha256_cli_wall_ms: missing")),
         }
-        if let (Some(rust_start), Some(js_start)) = (rust_startup_ms, outcome.startup_ms) {
-            push_metric_regression(
+        match (rust_startup_ms, outcome.startup_ms) {
+            (Some(rust_start), Some(js_start)) => push_metric_regression(
                 &mut regressions,
                 runtime,
                 "startup_ms",
                 rust_start,
                 Some(js_start),
-            );
+            ),
+            _ => regressions.push(format!("{runtime}.startup_ms: missing")),
         }
         for key in MANDATORY_PARITY_HOTPATHS {
             if let Some(rust_t) = rust_timings.get(key) {

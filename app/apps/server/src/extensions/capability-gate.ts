@@ -32,6 +32,7 @@ export interface CapabilityGateInput {
   readonly discovered: DiscoveredServerCapabilities;
   readonly extensions: ReadonlyMap<ExtensionCapability, LoadedExtensionDescriptor>;
   readonly classBEnabled?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 const CAPABILITY_KEY_BY_URI: Readonly<Record<ExtensionCapability, "tasks" | "skills" | "files">> =
@@ -73,7 +74,8 @@ export function evaluateCapabilityGate(input: CapabilityGateInput): CapabilityGa
       capability: input.capability,
     });
   }
-  const classBAllowed = input.classBEnabled ?? process.env.AFDESK_B_OFF !== "1";
+  const env = input.env ?? process.env;
+  const classBAllowed = input.classBEnabled ?? env.AFDESK_B_OFF !== "1";
   if (classBAllowed) {
     const ext = input.extensions.get(input.capability);
     if (ext) {

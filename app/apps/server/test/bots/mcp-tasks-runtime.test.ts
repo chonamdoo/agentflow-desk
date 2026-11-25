@@ -32,7 +32,10 @@ import {
   OutboundMcpClient,
 } from "../../src/bots/mcp-client";
 import { computeEffectivePollIntervalMs, McpTasksRuntime } from "../../src/bots/mcp-tasks";
-import { createRealAfControlBridgeAdapter } from "../../src/bots/p45-wiring/adapters";
+import {
+  createBotPlatformWiring,
+  createRealAfControlBridgeAdapter,
+} from "../../src/bots/p45-wiring/adapters";
 import { P45RunDriver } from "../../src/bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../../src/bots/receipts/receipt-validators";
 import {
@@ -2278,6 +2281,460 @@ describe("Dual MCP Client, Durable Tasks Runtime, Skill Staging & File Bridge", 
       }
     } finally {
       opened.close();
+    }
+  });
+
+  it("enforces N1 durable tasks/cancel + role/bot scoping + JSON-RPC errors, BLK-2 discover non-bypass, MJ1 SSE cap, and MJ11 poll backoff", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "af-r3-n1-"));
+    const opened = openDatabase(":memory:");
+    try {
+      const db = opened.client;
+      const botStore = new BotStore(db);
+      const botA = botStore.createBot({
+        botId: "bot-n1-a",
+        slug: "bot-n1-a",
+        displayName: "Bot A",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-a"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+      const botB = botStore.createBot({
+        botId: "bot-n1-b",
+        slug: "bot-n1-b",
+        displayName: "Bot B",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256Hex("soul-b"),
+        autonomyLevel: 2,
+        execTier: 1,
+      }).bot;
+
+      const runtime = new BotRunRuntime(db, {
+        vault: new MemoryArtifactVault(),
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "unused" }) },
+      });
+      for (const [runId, bot] of [
+        ["run-a", botA],
+        ["run-b", botB],
+      ] as const) {
+        runtime.createRun({
+          runId,
+          botId: bot.botId,
+          domain: "custom",
+          chainId: `chain-${runId}`,
+          rootPrincipal: "owner",
+          taint: false,
+          authorityCeiling: 2,
+          policyEpoch: bot.policyEpoch,
+        });
+        runtime.transitionRun(runId, "RUNNING", { reasonCode: "start" });
+      }
+
+      const extDir = resolve(import.meta.dirname, "../../../../../extensions");
+      const wiring = createBotPlatformWiring({
+        db,
+        homeDir: workDir,
+        runners: { home: () => undefined } as never,
+        extensionsDir: extDir,
+      });
+      await wiring.extensionHost.init();
+
+      let remoteCancelBehaviour: "hang" | "stopped" = "hang";
+      const remoteSrv = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/json");
+        if (body.method === "tasks/cancel") {
+          if (remoteCancelBehaviour === "hang") {
+            res.statusCode = 503;
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                error: { code: -32000, message: "busy" },
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2026-07-28",
+                resultType: "complete",
+                taskId: String(body.params?.taskId ?? ""),
+                status: "cancelled",
+                ttlMs: null,
+              },
+            }),
+          );
+          return;
+        }
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }));
+      });
+      await new Promise<void>((r) => remoteSrv.listen(0, "127.0.0.1", r));
+
+      const oversizeSrv = createServer((_req, res) => {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/event-stream");
+        res.write(`data: ${"x".repeat(4096)}\n\n`);
+        res.end();
+      });
+      await new Promise<void>((r) => oversizeSrv.listen(0, "127.0.0.1", r));
+
+      try {
+        const remotePort = (remoteSrv.address() as { port: number }).port;
+        wiring.registerMcpEndpoint("remote-srv", {
+          url: `http://127.0.0.1:${remotePort}/mcp`,
+          protocolVersion: "2026-07-28",
+        });
+
+        wiring.registerMcpEndpoint("desk", {
+          url: `http://127.0.0.1:${remotePort}/mcp`,
+          protocolVersion: "2026-07-28",
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/tasks": { supported: true },
+              "io.modelcontextprotocol/skills": { supported: true },
+            },
+          },
+        });
+        expect(wiring.nativeSkillServerIds.has("desk")).toBe(false);
+
+        await wiring.mcpTasksRuntime.startTaskFromToolResult({
+          serverId: "remote-srv",
+          botId: botA.botId,
+          runId: "run-a",
+          stepId: "step-a",
+          toolName: "demo.run",
+          routeMode: "native",
+          task: {
+            protocolVersion: "2026-07-28",
+            resultType: "task",
+            taskId: "task-a-1",
+            status: "working",
+            statusMessage: null,
+            createdAt: null,
+            lastUpdatedAt: null,
+            ttlMs: 60_000,
+          },
+        });
+        await wiring.mcpTasksRuntime.startTaskFromToolResult({
+          serverId: "remote-srv",
+          botId: botB.botId,
+          runId: "run-b",
+          stepId: "step-b",
+          toolName: "demo.run",
+          routeMode: "native",
+          task: {
+            protocolVersion: "2026-07-28",
+            resultType: "task",
+            taskId: "task-b-1",
+            status: "working",
+            statusMessage: null,
+            createdAt: null,
+            lastUpdatedAt: null,
+            ttlMs: 60_000,
+          },
+        });
+
+        const tokens = new McpTokenStore(opened.db);
+        const tokenBotA = tokens.mint({
+          role: "agent",
+          sessionId: `bot:${botA.botId}:sess-1`,
+          projectId: null,
+        });
+        const tokenPm = tokens.mint({
+          role: "pm",
+          sessionId: `bot:${botA.botId}:pm-1`,
+          projectId: null,
+        });
+        const tokenUser = tokens.mint({
+          role: "agent",
+          sessionId: "user-session-1",
+          projectId: null,
+        });
+
+        const registry = new ToolRegistry(
+          [],
+          {} as AppServices,
+          undefined,
+          wiring.mcpExtensionDispatcher,
+        );
+        const mcpHandler = createMcpHandler({
+          tokens,
+          registry,
+          extensionHost: wiring.extensionHost,
+        });
+
+        const callMcp = async (
+          bearer: string,
+          method: string,
+          params: Record<string, unknown> = {},
+        ) => {
+          const res = await mcpHandler(
+            new Request("http://127.0.0.1/mcp", {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${bearer}`,
+                "content-type": "application/json",
+                accept: "application/json, text/event-stream",
+              },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            }),
+          );
+          const rawText = await res.text();
+          const contentType = res.headers.get("content-type") ?? "";
+          let payloadText = rawText;
+          if (contentType.includes("text/event-stream")) {
+            const dataLine = rawText.split(/\r?\n/).find((line) => line.startsWith("data: "));
+            payloadText = dataLine ? dataLine.slice(6) : rawText;
+          }
+          return JSON.parse(payloadText) as {
+            result?: Record<string, unknown>;
+            error?: { code: number; message: string };
+          };
+        };
+
+        const initRpc = await callMcp(tokenBotA, "initialize", {
+          protocolVersion: "2026-07-28",
+          capabilities: {},
+          clientInfo: { name: "test", version: "1.0" },
+        });
+        const caps = (initRpc.result?.capabilities ?? {}) as {
+          tasks?: { requests?: unknown };
+        };
+        expect(caps.tasks?.requests).toBeUndefined();
+
+        const discoverRpc = await callMcp(tokenBotA, "server/discover");
+        expect(discoverRpc.result?.extensions).toEqual({});
+        const gateAfterDiscover = wiring.extensionHost.evaluateCapability(
+          "io.modelcontextprotocol/tasks",
+          { capabilities: discoverRpc.result as Record<string, unknown> },
+        );
+        expect(gateAfterDiscover.mode).toBe("extension");
+        const shimSummary = wiring.extensionHost.registry
+          .pendingSnapshots()
+          .find((s) => s.shimId === "mcp_tasks_polyfill");
+        expect(shimSummary?.bypassed).toBe(0);
+
+        const pmCancel = await callMcp(tokenPm, "tasks/cancel", { taskId: "task-a-1" });
+        expect(pmCancel.error).toBeDefined();
+
+        const userList = await callMcp(tokenUser, "tasks/list");
+        expect(userList.error).toBeDefined();
+
+        const crossCancel = await callMcp(tokenBotA, "tasks/cancel", { taskId: "task-b-1" });
+        expect(crossCancel.error).toBeDefined();
+
+        const scopedList = await callMcp(tokenBotA, "tasks/list");
+        expect(
+          ((scopedList.result?.tasks ?? []) as Array<{ taskId: string }>).map((t) => t.taskId),
+        ).toEqual(["task-a-1"]);
+
+        const stagedSkill = {
+          skillId: "staged-only",
+          botId: botA.botId,
+          serverId: "remote-srv",
+          skillUri: "skill://remote-srv/staged-only/SKILL.md",
+        };
+        const now = Date.now();
+        db.prepare(
+          `INSERT INTO bot_skill_staging (
+             staging_id, bot_id, server_id, skill_uri, manifest_sha256,
+             tree_sha256, is_dynamic, route_mode, files_json, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 0, 'native', ?, 'staged', ?, ?)`,
+        ).run(
+          "stg-unapproved",
+          botA.botId,
+          stagedSkill.serverId,
+          stagedSkill.skillUri,
+          "a".repeat(64),
+          "b".repeat(64),
+          JSON.stringify({
+            schema: 1,
+            routeMode: "native",
+            files: [
+              {
+                uri: "skill://remote-srv/staged-only/SKILL.md",
+                relPath: "SKILL.md",
+                role: "instructions",
+                sha256: "c".repeat(64),
+                bytes: 12,
+                contentBase64: Buffer.from("secret draft", "utf8").toString("base64"),
+              },
+            ],
+          }),
+          now,
+          now,
+        );
+        const readUnapproved = await callMcp(tokenBotA, "resources/read", {
+          uri: "skill://remote-srv/staged-only/SKILL.md",
+        });
+        expect(readUnapproved.result).toEqual({ ok: false, code: "resource_not_found" });
+
+        const catalogStore = new SkillCatalogStore(db, { skipSchemaInit: true });
+        catalogStore.pinSkillMetadata({
+          botId: botB.botId,
+          skillId: "bot-b-skill",
+          gitCommit: "1".repeat(40),
+          treeSha256: "2".repeat(64),
+          name: "Bot B Skill",
+          description: "Private to Bot B",
+          triggers: [],
+          allowedTools: [],
+          manifest: [],
+          instructionsBytes: 10,
+          origin: "imported",
+          pinnedAt: now,
+        });
+        const crossSkillGet = await callMcp(tokenBotA, "skills/get", {
+          uri: `skill://${botB.botId}/bot-b-skill`,
+        });
+        expect(crossSkillGet.error).toBeDefined();
+
+        remoteCancelBehaviour = "hang";
+        const pendingCancel = await callMcp(tokenBotA, "tasks/cancel", { taskId: "task-a-1" });
+        expect(pendingCancel.result?.status).toBe("working");
+        const taskAfterHang = wiring.mcpTasksRuntime.store.getTask("remote-srv", "task-a-1");
+        expect(taskAfterHang?.stopRequestedAt).not.toBeNull();
+        expect(taskAfterHang?.terminalAt).toBeNull();
+
+        remoteCancelBehaviour = "stopped";
+        const confirmedCancel = await callMcp(tokenBotA, "tasks/cancel", { taskId: "task-a-1" });
+        expect(confirmedCancel.result?.status).toBe("stopped");
+        const taskAfterConfirm = wiring.mcpTasksRuntime.store.getTask("remote-srv", "task-a-1");
+        expect(taskAfterConfirm?.terminalAt).not.toBeNull();
+
+        const noHandlerEndpoint = createMcpHandler({
+          tokens,
+          registry: new ToolRegistry([], {} as AppServices),
+        });
+        const unavailRes = await noHandlerEndpoint(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${tokenBotA}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 7,
+              method: "tasks/get",
+              params: { taskId: "x" },
+            }),
+          }),
+        );
+        const unavailRaw = await unavailRes.text();
+        const unavailData = (unavailRes.headers.get("content-type") ?? "").includes(
+          "text/event-stream",
+        )
+          ? (unavailRaw
+              .split(/\r?\n/)
+              .find((l) => l.startsWith("data: "))
+              ?.slice(6) ?? unavailRaw)
+          : unavailRaw;
+        const unavailJson = JSON.parse(unavailData) as {
+          error?: { code: number; message: string };
+        };
+        expect(unavailJson.error?.message).toContain("capability_unavailable");
+
+        const oversizePort = (oversizeSrv.address() as { port: number }).port;
+        const cappedTransport = new HttpMcpTransport({
+          maxSseBytes: 512,
+          resolveEndpoint: () => ({ url: `http://127.0.0.1:${oversizePort}/sse` }),
+        });
+        await expect(
+          cappedTransport.send({
+            serverId: "oversize",
+            protocolVersion: "2026-07-28",
+            method: "tools/list",
+            params: {},
+          }),
+        ).rejects.toMatchObject({ code: "size_limit_exceeded" });
+
+        for (let i = 0; i < 25; i += 1) {
+          wiring.mcpTasksRuntime.store.insertTaskInTx({
+            serverId: "remote-srv",
+            taskId: `starve-${i}`,
+            botId: botA.botId,
+            runId: "run-a",
+            stepId: `step-s-${i}`,
+            toolName: "demo.run",
+            routeMode: "native",
+            shimId: null,
+            protocolVersion: "2026-07-28",
+            status: "working",
+            statusMessage: null,
+            ttlMs: 1_000,
+            remotePollIntervalMs: 500,
+            effectivePollIntervalMs: 500,
+            nextPollAt: now + 10_000,
+            expiresAt: now - 100,
+            inputRequestsJson: null,
+            needsYouCardId: null,
+            sendIntentId: null,
+            sendIntentState: "reconcile_required",
+            sendIntentPayloadSha256: null,
+            stopRequestedAt: null,
+            resultSha256: null,
+            resultIsError: false,
+            errorJson: null,
+            createdAt: now - 1_000,
+            updatedAt: now,
+            terminalAt: null,
+          });
+        }
+        wiring.mcpTasksRuntime.store.insertTaskInTx({
+          serverId: "remote-srv",
+          taskId: "due-worker-task",
+          botId: botA.botId,
+          runId: "run-a",
+          stepId: "step-due",
+          toolName: "demo.run",
+          routeMode: "native",
+          shimId: null,
+          protocolVersion: "2026-07-28",
+          status: "working",
+          statusMessage: null,
+          ttlMs: 60_000,
+          remotePollIntervalMs: 500,
+          effectivePollIntervalMs: 500,
+          nextPollAt: now - 5,
+          expiresAt: now + 60_000,
+          inputRequestsJson: null,
+          needsYouCardId: null,
+          sendIntentId: null,
+          sendIntentState: null,
+          sendIntentPayloadSha256: null,
+          stopRequestedAt: null,
+          resultSha256: null,
+          resultIsError: false,
+          errorJson: null,
+          createdAt: now,
+          updatedAt: now,
+          terminalAt: null,
+        });
+        const due = wiring.mcpTasksRuntime.store.listDueTasks(now, 25);
+        expect(due.map((d) => d.taskId)).toContain("due-worker-task");
+      } finally {
+        await new Promise<void>((r) => remoteSrv.close(() => r()));
+        await new Promise<void>((r) => oversizeSrv.close(() => r()));
+      }
+    } finally {
+      opened.close();
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 });

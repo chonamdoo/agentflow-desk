@@ -2526,6 +2526,10 @@ export interface BotPlatformWiring {
     serverId: string,
     endpoint: Omit<BotPlatformMcpEndpointInput, "serverId">,
   ) => void;
+  readonly discoverAndRegisterMcpEndpoint: (
+    serverId: string,
+    endpoint: Omit<BotPlatformMcpEndpointInput, "serverId">,
+  ) => Promise<McpServerDiscoverCapabilities>;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
   readonly scanWorkspaceNestedRepos: (params: {
     readonly workspaceRoot: string;
@@ -2766,17 +2770,42 @@ export function createBotPlatformWiring(opts: {
     if (connectorOrigin) {
       mcpConnectorOrigins.set(serverId, connectorOrigin);
     }
-    const capsRecord = endpoint.capabilities as
+    const rawCaps = endpoint.capabilities as
       | {
-          readonly skills?: unknown;
+          readonly protocolVersion?: unknown;
+          readonly resources?: Readonly<Record<string, unknown>>;
+          readonly tools?: Readonly<Record<string, unknown>>;
+          readonly tasks?: Readonly<Record<string, unknown>>;
+          readonly skills?: Readonly<Record<string, unknown>>;
+          readonly files?: Readonly<Record<string, unknown>>;
           readonly extensions?: Readonly<Record<string, unknown>>;
           readonly experimental?: Readonly<Record<string, unknown>>;
         }
       | undefined;
+    const isDeskLoopback = serverId === "desk";
+    const normalizedExtensions =
+      rawCaps?.extensions && isDeskLoopback
+        ? Object.fromEntries(
+            Object.entries(rawCaps.extensions).filter(
+              ([cap]) => !extensionHostRef?.getExtension(cap as never),
+            ),
+          )
+        : rawCaps?.extensions;
+    const effectiveCapabilities = rawCaps
+      ? {
+          ...rawCaps,
+          ...(normalizedExtensions !== undefined ? { extensions: normalizedExtensions } : {}),
+        }
+      : undefined;
     if (
-      isExtensionNegotiatedValue(capsRecord?.skills) ||
-      isExtensionNegotiatedValue(capsRecord?.extensions?.["io.modelcontextprotocol/skills"]) ||
-      isExtensionNegotiatedValue(capsRecord?.experimental?.["io.modelcontextprotocol/skills"])
+      !isDeskLoopback &&
+      (isExtensionNegotiatedValue(effectiveCapabilities?.skills) ||
+        isExtensionNegotiatedValue(
+          effectiveCapabilities?.extensions?.["io.modelcontextprotocol/skills"],
+        ) ||
+        isExtensionNegotiatedValue(
+          effectiveCapabilities?.experimental?.["io.modelcontextprotocol/skills"],
+        ))
     ) {
       mcpNativeSkillServerIds.add(serverId);
     } else {
@@ -2786,13 +2815,26 @@ export function createBotPlatformWiring(opts: {
       serverId,
       protocolVersion: endpoint.protocolVersion ?? ("2026-07-28" as McpProtocolVersion),
       ...(endpoint.sessionId ? { sessionId: endpoint.sessionId } : {}),
-      ...(endpoint.capabilities ? { capabilities: endpoint.capabilities } : {}),
+      ...(effectiveCapabilities ? { capabilities: effectiveCapabilities } : {}),
       url: endpoint.url,
       ...(endpoint.headers ? { headers: endpoint.headers } : {}),
     };
     outboundMcpClient.registerServer(
       serverConfig as Parameters<OutboundMcpClient["registerServer"]>[0],
     );
+  };
+  const discoverAndRegisterMcpEndpoint = async (
+    serverId: string,
+    endpoint: Omit<BotPlatformMcpEndpointInput, "serverId">,
+  ): Promise<McpServerDiscoverCapabilities> => {
+    registerMcpEndpoint(serverId, endpoint);
+    const discovered = await outboundMcpClient.discover(serverId);
+    registerMcpEndpoint(serverId, {
+      ...endpoint,
+      protocolVersion: discovered.protocolVersion ?? endpoint.protocolVersion,
+      capabilities: discovered,
+    });
+    return discovered;
   };
   for (const srv of opts.mcpServers ?? []) {
     registerMcpEndpoint(srv.serverId, srv);
@@ -2939,8 +2981,8 @@ export function createBotPlatformWiring(opts: {
             : never
           : never,
         cancelTask: async (serverId, taskId) =>
-          outboundMcpClient.tasksCancel({
-            serverId: String(serverId ?? ""),
+          mcpTasksRuntime.cancelTask({
+            serverId: typeof serverId === "string" && serverId.length > 0 ? serverId : undefined,
             taskId: String(taskId ?? ""),
           }),
       },
@@ -2960,35 +3002,7 @@ export function createBotPlatformWiring(opts: {
           if (caps && Object.hasOwn(caps, "tools") && !isExtensionNegotiatedValue(caps.tools)) {
             throw new Error("capability_unavailable");
           }
-          const maybeClient = outboundMcpClient as unknown as {
-            toolsList?: (idArg: string) => Promise<unknown>;
-          };
-          if (typeof maybeClient.toolsList === "function") {
-            return maybeClient.toolsList(id);
-          }
-          const endpoint = mcpServerEndpoints.get(id);
-          if (!endpoint) throw new Error(`mcp_server_not_found:${id}`);
-          const cfg = outboundMcpClient.getServerConfig(id);
-          const response = await fetch(endpoint.url, {
-            method: "POST",
-            headers: {
-              ...(endpoint.headers ?? {}),
-              accept: "application/json, text/event-stream",
-              "content-type": "application/json",
-              "mcp-protocol-version": cfg.protocolVersion,
-              "mcp-method": "tools/list",
-              ...(cfg.sessionId ? { "mcp-session-id": cfg.sessionId } : {}),
-            },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-            redirect: "manual",
-          });
-          if (!response.ok) throw new Error(`mcp_http_error:${response.status}`);
-          const parsed = (await response.json()) as {
-            readonly result?: unknown;
-            readonly error?: { readonly message?: string };
-          };
-          if (parsed.error) throw new Error(parsed.error.message ?? "mcp_rpc_error");
-          return parsed.result;
+          return outboundMcpClient.toolsList(id);
         },
         callTool: async (input: Record<string, unknown>) => {
           const id = String(input.serverId ?? "");
@@ -3025,35 +3039,7 @@ export function createBotPlatformWiring(opts: {
           ) {
             throw new Error("capability_unavailable");
           }
-          const maybeClient = outboundMcpClient as unknown as {
-            resourcesList?: (idArg: string) => Promise<unknown>;
-          };
-          if (typeof maybeClient.resourcesList === "function") {
-            return maybeClient.resourcesList(id);
-          }
-          const endpoint = mcpServerEndpoints.get(id);
-          if (!endpoint) throw new Error(`mcp_server_not_found:${id}`);
-          const cfg = outboundMcpClient.getServerConfig(id);
-          const response = await fetch(endpoint.url, {
-            method: "POST",
-            headers: {
-              ...(endpoint.headers ?? {}),
-              accept: "application/json, text/event-stream",
-              "content-type": "application/json",
-              "mcp-protocol-version": cfg.protocolVersion,
-              "mcp-method": "resources/list",
-              ...(cfg.sessionId ? { "mcp-session-id": cfg.sessionId } : {}),
-            },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/list", params: {} }),
-            redirect: "manual",
-          });
-          if (!response.ok) throw new Error(`mcp_http_error:${response.status}`);
-          const parsed = (await response.json()) as {
-            readonly result?: unknown;
-            readonly error?: { readonly message?: string };
-          };
-          if (parsed.error) throw new Error(parsed.error.message ?? "mcp_rpc_error");
-          return parsed.result;
+          return outboundMcpClient.resourcesList(id);
         },
         stageSkillManifest: async (input: Record<string, unknown>) => {
           const extraResourceUris = Array.isArray(input.extraResourceUris)
@@ -3254,7 +3240,9 @@ export function createBotPlatformWiring(opts: {
     return mcpTasksRuntime.store.getTask(row.server_id, row.task_id);
   };
 
-  const listAllStagedFilesForUri = (): ReadonlyArray<{
+  const listPromotedSkillFilesForBot = (
+    scopedBotId: string | null,
+  ): ReadonlyArray<{
     readonly botId: string;
     readonly files: readonly StagedSkillFile[];
   }> => {
@@ -3266,11 +3254,19 @@ export function createBotPlatformWiring(opts: {
         .get(),
     );
     if (!hasStaging) return [];
-    const rows = opts.db
-      .prepare(
-        "SELECT bot_id, files_json FROM bot_skill_staging ORDER BY updated_at DESC LIMIT 100",
-      )
-      .all() as Array<{ readonly bot_id: string; readonly files_json: string }>;
+    const rows = (
+      scopedBotId !== null
+        ? opts.db
+            .prepare(
+              "SELECT bot_id, files_json FROM bot_skill_staging WHERE status = 'promoted' AND bot_id = ? ORDER BY updated_at DESC LIMIT 100",
+            )
+            .all(scopedBotId)
+        : opts.db
+            .prepare(
+              "SELECT bot_id, files_json FROM bot_skill_staging WHERE status = 'promoted' ORDER BY updated_at DESC LIMIT 100",
+            )
+            .all()
+    ) as Array<{ readonly bot_id: string; readonly files_json: string }>;
     const results: Array<{ readonly botId: string; readonly files: readonly StagedSkillFile[] }> =
       [];
     for (const row of rows) {
@@ -3288,20 +3284,81 @@ export function createBotPlatformWiring(opts: {
     return results;
   };
 
+  type CallerBotScope =
+    | { readonly kind: "loopback" }
+    | { readonly kind: "bot"; readonly botId: string }
+    | { readonly kind: "none" };
+
+  const resolveCallerBotScope = (caller: {
+    readonly role: string;
+    readonly sessionId: string;
+  }): CallerBotScope => {
+    if (caller.role !== "agent") {
+      return { kind: "none" };
+    }
+    if (caller.sessionId === "desk_mcp_loopback") {
+      return { kind: "loopback" };
+    }
+    if (caller.sessionId.startsWith("bot:")) {
+      const rest = caller.sessionId.slice("bot:".length);
+      const colonIdx = rest.indexOf(":");
+      const extracted = (colonIdx === -1 ? rest : rest.slice(0, colonIdx)).trim();
+      if (extracted.length > 0) {
+        return { kind: "bot", botId: extracted };
+      }
+    }
+    if (hasSqliteTable(opts.db, "sessions")) {
+      const row = opts.db
+        .prepare("SELECT started_by, work_key FROM sessions WHERE id = ? LIMIT 1")
+        .get(caller.sessionId) as
+        | { readonly started_by?: string | null; readonly work_key?: string | null }
+        | undefined;
+      if (typeof row?.started_by === "string" && row.started_by.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(row.started_by) as {
+            readonly kind?: unknown;
+            readonly id?: unknown;
+          };
+          if (
+            parsed.kind === "bot" &&
+            typeof parsed.id === "string" &&
+            parsed.id.trim().length > 0
+          ) {
+            return { kind: "bot", botId: parsed.id.trim() };
+          }
+        } catch (err) {
+          console.error("Failed to parse session started_by", err);
+        }
+      }
+      if (typeof row?.work_key === "string" && row.work_key.startsWith("bot:")) {
+        const rest = row.work_key.slice("bot:".length);
+        const colonIdx = rest.indexOf(":");
+        const extracted = (colonIdx === -1 ? rest : rest.slice(0, colonIdx)).trim();
+        if (extracted.length > 0) {
+          return { kind: "bot", botId: extracted };
+        }
+      }
+    }
+    return { kind: "none" };
+  };
+
+  const forbiddenError = (): Error => Object.assign(new Error("forbidden"), { code: "forbidden" });
+
   const mcpExtensionDispatcher: McpExtensionMethodHandler = async (method, params, caller) => {
     if (method === "server/discover") {
-      const loadedCaps: Record<string, unknown> = {};
-      for (const ext of extensionHost.listLoaded()) {
-        loadedCaps[ext.manifest.capability] = { supported: true };
-      }
       return {
         protocolVersion: caller.mcpProtocolVersion ?? "2026-07-28",
         resources: {},
         tools: { listChanged: false },
-        tasks: { list: {}, cancel: {} },
-        extensions: loadedCaps,
+        extensions: {},
       };
     }
+
+    const scope = resolveCallerBotScope(caller);
+    if (scope.kind === "none") {
+      throw forbiddenError();
+    }
+    const scopedBotId = scope.kind === "bot" ? scope.botId : null;
 
     if (method === "tasks/get") {
       const taskId = typeof params.taskId === "string" ? params.taskId : "";
@@ -3309,6 +3366,9 @@ export function createBotPlatformWiring(opts: {
       const serverId = typeof params.serverId === "string" ? params.serverId : undefined;
       const task = lookupMcpTaskRecord(serverId, taskId);
       if (!task) return { ok: false, code: "task_not_found" };
+      if (scopedBotId !== null && task.botId !== scopedBotId) {
+        throw forbiddenError();
+      }
       return formatMcpTaskWire(task, caller.mcpProtocolVersion);
     }
 
@@ -3318,6 +3378,9 @@ export function createBotPlatformWiring(opts: {
       const serverId = typeof params.serverId === "string" ? params.serverId : undefined;
       const task = lookupMcpTaskRecord(serverId, taskId);
       if (!task) return { ok: false, code: "task_not_found" };
+      if (scopedBotId !== null && task.botId !== scopedBotId) {
+        throw forbiddenError();
+      }
       let errorPayload: unknown;
       if (task.errorJson) {
         try {
@@ -3336,17 +3399,33 @@ export function createBotPlatformWiring(opts: {
     }
 
     if (method === "tasks/list") {
+      if (
+        scopedBotId !== null &&
+        typeof params.botId === "string" &&
+        params.botId !== scopedBotId
+      ) {
+        throw forbiddenError();
+      }
       const limitRaw = typeof params.limit === "number" ? Math.floor(params.limit) : 50;
       const limit = Math.max(1, Math.min(limitRaw, 200));
       const runId = typeof params.runId === "string" ? params.runId : undefined;
       const rows = runId
-        ? mcpTasksRuntime.store.listTasksForRun(runId).slice(0, limit)
+        ? mcpTasksRuntime.store
+            .listTasksForRun(runId)
+            .filter((item) => scopedBotId === null || item.botId === scopedBotId)
+            .slice(0, limit)
         : (
-            opts.db
-              .prepare(
-                "SELECT server_id, task_id FROM bot_mcp_tasks ORDER BY created_at DESC LIMIT ?",
-              )
-              .all(limit) as Array<{ readonly server_id: string; readonly task_id: string }>
+            (scopedBotId !== null
+              ? opts.db
+                  .prepare(
+                    "SELECT server_id, task_id FROM bot_mcp_tasks WHERE bot_id = ? ORDER BY created_at DESC LIMIT ?",
+                  )
+                  .all(scopedBotId, limit)
+              : opts.db
+                  .prepare(
+                    "SELECT server_id, task_id FROM bot_mcp_tasks ORDER BY created_at DESC LIMIT ?",
+                  )
+                  .all(limit)) as Array<{ readonly server_id: string; readonly task_id: string }>
           )
             .map((r) => mcpTasksRuntime.store.getTask(r.server_id, r.task_id))
             .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -3364,6 +3443,9 @@ export function createBotPlatformWiring(opts: {
       if (!taskId) return { ok: false, code: "invalid_params" };
       const serverIdParam = typeof params.serverId === "string" ? params.serverId : undefined;
       const existing = lookupMcpTaskRecord(serverIdParam, taskId);
+      if (existing && scopedBotId !== null && existing.botId !== scopedBotId) {
+        throw forbiddenError();
+      }
       const serverId = serverIdParam ?? existing?.serverId ?? "desk";
       const meta = caller.requestMeta ?? {};
       const approvalId =
@@ -3378,12 +3460,16 @@ export function createBotPlatformWiring(opts: {
           : typeof meta.policyEpoch === "number"
             ? meta.policyEpoch
             : undefined;
-      const botId =
+      const requestedBotId =
         typeof params.botId === "string"
           ? params.botId
           : typeof meta.botId === "string"
             ? meta.botId
             : existing?.botId;
+      if (scopedBotId !== null && requestedBotId !== undefined && requestedBotId !== scopedBotId) {
+        throw forbiddenError();
+      }
+      const botId = requestedBotId ?? scopedBotId ?? undefined;
       const runId =
         typeof params.runId === "string"
           ? params.runId
@@ -3428,15 +3514,14 @@ export function createBotPlatformWiring(opts: {
       const serverId = typeof params.serverId === "string" ? params.serverId : undefined;
       const task = lookupMcpTaskRecord(serverId, taskId);
       if (!task) return { ok: false, code: "task_not_found" };
-      if (task.terminalAt === null) {
-        mcpTasksRuntime.store.markTerminalConfirmed(
-          task.serverId,
-          task.taskId,
-          "stopped",
-          Date.now(),
-        );
+      if (scopedBotId !== null && task.botId !== scopedBotId) {
+        throw forbiddenError();
       }
-      const latest = mcpTasksRuntime.store.getTask(task.serverId, task.taskId) ?? task;
+      const latest =
+        (await mcpTasksRuntime.cancelTask({
+          serverId: task.serverId,
+          taskId: task.taskId,
+        })) ?? task;
       return formatMcpTaskWire(latest, caller.mcpProtocolVersion);
     }
 
@@ -3449,7 +3534,11 @@ export function createBotPlatformWiring(opts: {
           .get(),
       );
       if (!hasCatalog) return { skills: [] };
-      const botIdFilter = typeof params.botId === "string" ? params.botId : undefined;
+      const requestedBotId = typeof params.botId === "string" ? params.botId : undefined;
+      if (scopedBotId !== null && requestedBotId !== undefined && requestedBotId !== scopedBotId) {
+        throw forbiddenError();
+      }
+      const botIdFilter = scopedBotId ?? requestedBotId;
       const rows = (
         botIdFilter
           ? opts.db
@@ -3499,6 +3588,9 @@ export function createBotPlatformWiring(opts: {
         }
       }
       if (!botId || !skillId) return { ok: false, code: "skill_not_found" };
+      if (scopedBotId !== null && botId !== scopedBotId) {
+        throw forbiddenError();
+      }
       const catalogStore = new SkillCatalogStore(opts.db, { skipSchemaInit: true });
       const catalog = catalogStore.getSkill(botId, skillId);
       if (!catalog) return { ok: false, code: "skill_not_found" };
@@ -3514,7 +3606,7 @@ export function createBotPlatformWiring(opts: {
     if (method === "resources/read") {
       const uri = typeof params.uri === "string" ? params.uri : "";
       if (!uri) return { ok: false, code: "resource_not_found" };
-      for (const entry of listAllStagedFilesForUri()) {
+      for (const entry of listPromotedSkillFilesForBot(scopedBotId)) {
         const hit = entry.files.find((f) => f.uri === uri);
         if (hit) {
           return {
@@ -3540,7 +3632,7 @@ export function createBotPlatformWiring(opts: {
         readonly name: string;
         readonly bytes: number;
       }> = [];
-      for (const item of listAllStagedFilesForUri()) {
+      for (const item of listPromotedSkillFilesForBot(scopedBotId)) {
         for (const f of item.files) {
           if (f.uri === uri || f.uri.startsWith(prefix)) {
             entries.push({ uri: f.uri, name: f.relPath, bytes: f.bytes });
@@ -3584,6 +3676,7 @@ export function createBotPlatformWiring(opts: {
       onTriggerRunQueued = handler;
     },
     registerMcpEndpoint,
+    discoverAndRegisterMcpEndpoint,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
   };

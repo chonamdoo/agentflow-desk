@@ -20,6 +20,11 @@ export class CodexUtilityModel implements UtilityModel {
   constructor(private readonly resolveExecutable: () => ResolvedCommand | undefined) {}
 
   async runOneShot(request: OneShotRequest): Promise<string> {
+    if (request.allowedMcpTools && request.allowedMcpTools.length > 0) {
+      throw new Error(
+        "capability_unavailable: utilityModel does not support allowedMcpTools; use a scoped session",
+      );
+    }
     const exe = this.resolveExecutable();
     if (!exe) throw new Error("Codex is not installed");
     const { signal, dispose } = oneShotSignal(request);

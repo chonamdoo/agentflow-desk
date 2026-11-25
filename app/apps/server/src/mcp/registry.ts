@@ -1,8 +1,10 @@
-import { type McpTokenClaims, redactSecrets } from "@codeden/contracts";
+import { type McpTokenClaims, redactAndCount, redactSecrets } from "@codeden/contracts";
 import { z } from "zod";
 import { isMcpRedactionDisabledForTest, redactMcpError } from "../extensions/redact";
+import { SsrfBlockedError } from "../security/ssrf-policy";
 import type { AppServices } from "../services/container";
 import { errorMessage, ServiceError } from "../services/errors";
+import { APPROVE_WITH_CONCERNS } from "../services/factory/decisions";
 import {
   type AnyServerTool,
   type ToolAvailabilityContext,
@@ -46,10 +48,45 @@ export type McpExtensionMethodHandler = (
 ) => Promise<Record<string, unknown> | undefined>;
 
 const SENSITIVE_OUTPUT_KEYS = new Set(["requestState", "url", "signedUrl", "headers", "form"]);
+const SAFE_SSRF_REASON_RE = /^[a-z][a-z0-9_]{1,48}$/;
+
+const SAFE_SERVICE_ERROR_REASONS: Readonly<Record<string, string>> = Object.freeze({
+  approval_required: "Commit approval required before executing mutating step",
+  invalid_approval_token: "Invalid or already-consumed browser approval token",
+  approval_expired: "Browser approval token expired",
+  approval_capacity_exceeded: "Too many pending browser commit approvals",
+  browser_target_changed:
+    "Approved browser target (origin, url, or target_hash) changed before dispatch",
+});
+
+const SAFE_TOOL_ERROR_MESSAGES = new Set<string>([
+  APPROVE_WITH_CONCERNS,
+  "upstream failed with [vault-redacted]",
+]);
+
+function scrubSecretPatterns(text: string, includeOpaque: boolean): string {
+  if (isMcpRedactionDisabledForTest()) {
+    return text;
+  }
+  const urlStripped = text.replace(
+    /([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s"'`<>?#]+)\?([^\s"'`<>#]+)/gi,
+    "$1$2?[redacted]",
+  );
+  const stateStripped = urlStripped.replace(
+    /\b(requestState|signedUrl|fileBytes|authJson)\s*([=:])\s*([^\s"'`,;}\]]+)/gi,
+    "$1$2[redacted]",
+  );
+  return includeOpaque
+    ? redactSecrets(stateStripped)
+    : redactAndCount(stateStripped, { mask: "***", opaque: false }).text;
+}
 
 function stripSensitiveOutputValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (isMcpRedactionDisabledForTest()) {
     return value;
+  }
+  if (typeof value === "string") {
+    return scrubSecretPatterns(value, false);
   }
   if (Array.isArray(value)) {
     return value.map((item) => stripSensitiveOutputValue(item, seen));
@@ -69,34 +106,6 @@ function stripSensitiveOutputValue(value: unknown, seen = new WeakSet<object>())
 
 function sanitizePlainObjectOutput(obj: Record<string, unknown>): Record<string, unknown> {
   return stripSensitiveOutputValue(obj) as Record<string, unknown>;
-}
-
-function containsSensitiveErrorContent(message: string): boolean {
-  if (/(?:https?:|file:|data:)\S+/i.test(message)) return true;
-  if (
-    /\b(?:requestState|signedUrl|headers|form|authorization|cookie|x-amz-|bearer)\b/i.test(message)
-  ) {
-    return true;
-  }
-  if (/(?:^|[\s"'/])(?:\.env|auth\.json)\s*[=:]/i.test(message)) return true;
-  if (/[?&][a-z0-9_]+=/i.test(message)) return true;
-  if (
-    /\b(?:token|secret|password|apikey|api_key|state|auth|env|url|header|body|payload)\s*[=:]/i.test(
-      message,
-    )
-  ) {
-    return true;
-  }
-  if (/\bCANARY_[A-Z0-9_]+/i.test(message)) return true;
-  if (/\b(?:sk|pk|rk|ghp|gho|glpat|xoxb|xoxp|AKIA)[_-]?[A-Za-z0-9]{16,}/i.test(message)) {
-    return true;
-  }
-  if (
-    /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(message)
-  ) {
-    return true;
-  }
-  return false;
 }
 
 export class ToolRegistry {
@@ -200,7 +209,7 @@ export class ToolRegistry {
             ? (stripSensitiveOutputValue(output.structuredContent) as Record<string, unknown>)
             : undefined;
         return {
-          text: output.text,
+          text: scrubSecretPatterns(output.text, true),
           isError: false,
           images: output.images,
           ...(cleanMeta !== undefined ? { _meta: cleanMeta } : {}),
@@ -223,7 +232,9 @@ export class ToolRegistry {
           ? (stripSensitiveOutputValue(rec.content) as Array<Record<string, unknown>>)
           : undefined;
         const text =
-          typeof rec.text === "string" ? rec.text : JSON.stringify(sanitizePlainObjectOutput(rec));
+          typeof rec.text === "string"
+            ? scrubSecretPatterns(rec.text, true)
+            : JSON.stringify(sanitizePlainObjectOutput(rec));
         return {
           text,
           isError: rec.isError === true,
@@ -232,7 +243,13 @@ export class ToolRegistry {
           ...(meta !== undefined ? { _meta: meta } : {}),
         };
       }
-      return { text: typeof output === "string" ? output : JSON.stringify(output), isError: false };
+      return {
+        text:
+          typeof output === "string"
+            ? scrubSecretPatterns(output, true)
+            : JSON.stringify(stripSensitiveOutputValue(output)),
+        isError: false,
+      };
     } catch (error) {
       if (isMcpRedactionDisabledForTest()) {
         if (error instanceof ToolError || error instanceof ServiceError) {
@@ -251,10 +268,16 @@ export class ToolRegistry {
           fallbackCode: error.code,
         });
         this.log?.(`tool: ${JSON.stringify(redacted)}`);
-        if (containsSensitiveErrorContent(error.message)) {
-          return { text: redacted.code ?? "internal_error", isError: true };
+        if (error instanceof SsrfBlockedError && SAFE_SSRF_REASON_RE.test(error.reason)) {
+          return {
+            text: `Destination blocked by SSRF policy (${error.reason})`,
+            isError: true,
+          };
         }
-        return { text: redactSecrets(error.message), isError: true };
+        const safeReason = Object.hasOwn(SAFE_SERVICE_ERROR_REASONS, error.code)
+          ? SAFE_SERVICE_ERROR_REASONS[error.code]
+          : undefined;
+        return { text: safeReason ?? redacted.code ?? "internal_error", isError: true };
       }
       if (error instanceof ToolError) {
         const redacted = redactMcpError(error, {
@@ -263,10 +286,10 @@ export class ToolRegistry {
           fallbackCode: "tool_error",
         });
         this.log?.(`tool: ${JSON.stringify(redacted)}`);
-        if (containsSensitiveErrorContent(error.message)) {
-          return { text: redacted.code ?? "tool_error", isError: true };
+        if (SAFE_TOOL_ERROR_MESSAGES.has(error.message)) {
+          return { text: error.message, isError: true };
         }
-        return { text: redactSecrets(error.message), isError: true };
+        return { text: redacted.code ?? "tool_error", isError: true };
       }
       const redacted = redactMcpError(error, {
         event: "mcp_tool_call_error",

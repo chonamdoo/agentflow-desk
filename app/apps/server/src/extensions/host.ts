@@ -35,7 +35,18 @@ export interface ExtensionHostOptions {
   ) => Promise<Record<string, unknown>>;
   readonly registry?: ShimRegistry;
   readonly now?: () => number;
+  readonly nativeCallTimeoutMs?: number;
   readonly onLog?: (record: McpLogRedactedRecord) => void;
+}
+
+const DEFAULT_NATIVE_CALL_TIMEOUT_MS = 15_000;
+
+function withNativeCallSignal(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs = DEFAULT_NATIVE_CALL_TIMEOUT_MS,
+): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
 }
 
 const DEFAULT_SHIM_BY_CAPABILITY: Readonly<Record<ExtensionCapability, string>> = Object.freeze({
@@ -150,18 +161,20 @@ async function dispatchNativeViaMcpClient(
   const serverId = typeof request.serverId === "string" ? request.serverId : "";
   const op = typeof request.operation === "string" ? request.operation : "";
   if (!serverId || !op) return null;
+  const callerSignal = request.signal instanceof AbortSignal ? request.signal : undefined;
+  const signal = withNativeCallSignal(callerSignal, opts.nativeCallTimeoutMs);
 
   if (capability === "io.modelcontextprotocol/tasks") {
     if (op === "tasks/get" && typeof request.taskId === "string") {
-      const task = await mcpClient.tasksGet({ serverId, taskId: request.taskId });
+      const task = await mcpClient.tasksGet({ serverId, taskId: request.taskId, signal });
       return { ok: true, mode: "native", capability, task };
     }
     if (op === "tasks/cancel" && typeof request.taskId === "string") {
-      const task = await mcpClient.tasksCancel({ serverId, taskId: request.taskId });
+      const task = await mcpClient.tasksCancel({ serverId, taskId: request.taskId, signal });
       return { ok: true, mode: "native", capability, task };
     }
     if (op === "tasks/result" && typeof request.taskId === "string") {
-      const task = await mcpClient.tasksResult({ serverId, taskId: request.taskId });
+      const task = await mcpClient.tasksResult({ serverId, taskId: request.taskId, signal });
       return { ok: true, mode: "native", capability, task };
     }
     if (
@@ -197,7 +210,7 @@ async function dispatchNativeViaMcpClient(
 
   if (capability === "io.modelcontextprotocol/skills") {
     if (op === "skills/list") {
-      const skills = await mcpClient.skillsList(serverId);
+      const skills = await mcpClient.skillsList(serverId, { signal });
       return { ok: true, mode: "native", capability, skills };
     }
     if (op === "skills/get") {
@@ -205,11 +218,12 @@ async function dispatchNativeViaMcpClient(
         serverId,
         uri: typeof request.skillUri === "string" ? request.skillUri : undefined,
         name: typeof request.name === "string" ? request.name : undefined,
+        signal,
       });
       return { ok: true, mode: "native", capability, skill: res.skill, isDynamic: res.isDynamic };
     }
     if (op === "resources/read" && typeof request.uri === "string") {
-      const res = await mcpClient.resourcesRead({ serverId, uri: request.uri });
+      const res = await mcpClient.resourcesRead({ serverId, uri: request.uri, signal });
       return { ok: true, mode: "native", capability, contents: res.contents };
     }
     return null;
@@ -226,6 +240,7 @@ async function dispatchNativeViaMcpClient(
         serverId,
         toolName: request.toolName,
         arguments: request.arguments as Record<string, unknown>,
+        signal,
       });
       return {
         ok: true,
@@ -322,7 +337,11 @@ export class ExtensionHost {
   async dispatchPortMethod(
     method: string,
     params: Readonly<Record<string, unknown>>,
-    caller: { readonly mcpName?: string },
+    caller: {
+      readonly mcpName?: string;
+      readonly signal?: AbortSignal;
+      readonly sessionId?: string;
+    },
   ): Promise<Record<string, unknown> | undefined> {
     const serverId = typeof params.serverId === "string" ? params.serverId : "";
     const taskId =
@@ -331,6 +350,7 @@ export class ExtensionHost {
         : typeof caller.mcpName === "string"
           ? caller.mcpName
           : "";
+    const nativeSignal = withNativeCallSignal(caller.signal, this.opts.nativeCallTimeoutMs);
 
     if (method === "tasks/get") {
       if (this.opts.mcpTasksRuntime && taskId) {
@@ -349,7 +369,7 @@ export class ExtensionHost {
         return toWireTaskFromRecord(task as Record<string, unknown>);
       }
       if (this.opts.mcpClient && serverId && taskId) {
-        const task = await this.opts.mcpClient.tasksGet({ serverId, taskId });
+        const task = await this.opts.mcpClient.tasksGet({ serverId, taskId, signal: nativeSignal });
         return task as unknown as Record<string, unknown>;
       }
       return undefined;
@@ -397,6 +417,16 @@ export class ExtensionHost {
     }
 
     if (method === "tasks/cancel") {
+      if (this.opts.mcpTasksRuntime && taskId) {
+        const cancelled = await this.opts.mcpTasksRuntime.cancelTask({
+          serverId: serverId || undefined,
+          taskId,
+        });
+        if (!cancelled) {
+          return { ok: false, code: "task_not_found" };
+        }
+        return toWireTaskFromRecord(cancelled as unknown as Record<string, unknown>);
+      }
       if (this.opts.ports?.taskLedger && taskId) {
         const task = await this.opts.ports.taskLedger.cancelTask(serverId, taskId);
         if (!task || typeof task !== "object") {
@@ -404,25 +434,12 @@ export class ExtensionHost {
         }
         return toWireTaskFromRecord(task as Record<string, unknown>);
       }
-      if (this.opts.mcpTasksRuntime && taskId) {
-        const task = serverId
-          ? this.opts.mcpTasksRuntime.store.getTask(serverId, taskId)
-          : this.opts.mcpTasksRuntime.store.findTaskByTaskId(taskId);
-        if (!task) {
-          return { ok: false, code: "task_not_found" };
-        }
-        this.opts.mcpTasksRuntime.store.markTerminalConfirmed(
-          task.serverId,
-          task.taskId,
-          "stopped",
-          this.now(),
-          { confirmRemoteStop: true },
-        );
-        const updated = this.opts.mcpTasksRuntime.store.getTask(task.serverId, task.taskId);
-        return toWireTaskFromRecord((updated ?? task) as unknown as Record<string, unknown>);
-      }
       if (this.opts.mcpClient && serverId && taskId) {
-        const task = await this.opts.mcpClient.tasksCancel({ serverId, taskId });
+        const task = await this.opts.mcpClient.tasksCancel({
+          serverId,
+          taskId,
+          signal: nativeSignal,
+        });
         return task as unknown as Record<string, unknown>;
       }
       return undefined;
@@ -438,7 +455,11 @@ export class ExtensionHost {
           : { ok: false, code: "task_not_found" };
       }
       if (this.opts.mcpClient && serverId && taskId) {
-        const task = await this.opts.mcpClient.tasksResult({ serverId, taskId });
+        const task = await this.opts.mcpClient.tasksResult({
+          serverId,
+          taskId,
+          signal: nativeSignal,
+        });
         return task as unknown as Record<string, unknown>;
       }
       if (this.opts.ports?.taskLedger && taskId) {
@@ -463,7 +484,7 @@ export class ExtensionHost {
         return { skills: Array.isArray(skills) ? skills : [] };
       }
       if (this.opts.mcpClient && serverId) {
-        const skills = await this.opts.mcpClient.skillsList(serverId);
+        const skills = await this.opts.mcpClient.skillsList(serverId, { signal: nativeSignal });
         return { skills };
       }
       return undefined;
@@ -475,6 +496,7 @@ export class ExtensionHost {
           serverId,
           uri: typeof params.uri === "string" ? params.uri : undefined,
           name: typeof params.name === "string" ? params.name : undefined,
+          signal: nativeSignal,
         });
         return res as unknown as Record<string, unknown>;
       }
@@ -494,7 +516,11 @@ export class ExtensionHost {
         return { contents: Array.isArray(res) ? res : [] };
       }
       if (this.opts.mcpClient && serverId && typeof params.uri === "string") {
-        const res = await this.opts.mcpClient.resourcesRead({ serverId, uri: params.uri });
+        const res = await this.opts.mcpClient.resourcesRead({
+          serverId,
+          uri: params.uri,
+          signal: nativeSignal,
+        });
         return res as unknown as Record<string, unknown>;
       }
       return undefined;
@@ -502,7 +528,11 @@ export class ExtensionHost {
 
     if (method === "resources/directory/read") {
       if (this.opts.mcpClient && serverId && typeof params.uri === "string") {
-        const res = await this.opts.mcpClient.resourcesDirectoryRead({ serverId, uri: params.uri });
+        const res = await this.opts.mcpClient.resourcesDirectoryRead({
+          serverId,
+          uri: params.uri,
+          signal: nativeSignal,
+        });
         return res as unknown as Record<string, unknown>;
       }
       if (this.opts.ports?.skillGate?.listResources) {
@@ -524,6 +554,7 @@ export class ExtensionHost {
       discovered,
       extensions: this.extensions,
       classBEnabled: !this.bOff,
+      ...(this.opts.env ? { env: this.opts.env } : {}),
     });
     const shimId =
       result.mode === "extension" ? result.shimId : DEFAULT_SHIM_BY_CAPABILITY[capability];
@@ -617,10 +648,11 @@ export class ExtensionHost {
     if (!ext) {
       return { ok: false, mode: "unavailable", capability, code: "capability_unavailable" };
     }
-    return ext.invoke({
+    const shimRes = await ext.invoke({
       ...request,
       capabilities: request.capabilities ?? discovered.capabilities,
     });
+    return stripSensitiveFields(shimRes) as Record<string, unknown>;
   }
 
   reconcileUnshipped(

@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -93,38 +92,6 @@ export function redactMcpTarget(input: RedactMcpTargetInput): RedactedMcpTargetL
       code: typeof projected.code === "string" ? projected.code : null,
       target_ref: typeof projected.target_ref === "string" ? projected.target_ref : null,
     };
-  }
-  const nativePath = providersPkg.resolveNativeProviderExec();
-  if (nativePath) {
-    try {
-      const stdout = execFileSync(nativePath, ["redact-mcp-target", "--stdin"], {
-        input: JSON.stringify(input),
-        encoding: "utf8",
-        timeout: 2_000,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      const parsed = JSON.parse(stdout) as Partial<RedactedMcpTargetLog>;
-      if (typeof parsed.capability === "string" && typeof parsed.event === "string") {
-        return {
-          capability: parsed.capability,
-          event: parsed.event,
-          bytes: typeof parsed.bytes === "number" ? parsed.bytes : null,
-          status_class: typeof parsed.status_class === "string" ? parsed.status_class : null,
-          code: typeof parsed.code === "string" ? parsed.code : null,
-          target_ref: typeof parsed.target_ref === "string" ? parsed.target_ref : null,
-        };
-      }
-    } catch {
-      return {
-        capability: String(input.capability),
-        event: String(input.event),
-        bytes: typeof input.bytes === "number" && Number.isFinite(input.bytes) ? input.bytes : null,
-        status_class: typeof input.statusClass === "string" ? input.statusClass : null,
-        code: typeof input.code === "string" ? input.code : null,
-        target_ref: computeTargetRef(typeof input.url === "string" ? input.url : undefined),
-      };
-    }
   }
   return {
     capability: String(input.capability),

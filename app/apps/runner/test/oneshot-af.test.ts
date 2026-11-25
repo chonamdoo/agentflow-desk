@@ -283,14 +283,44 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
         return "ok";
       },
     };
-    class TrackingUtilityProvider extends FakeProvider {
+    let scopedSessionOpts: SessionOptions | undefined;
+    class ScopedUtilityProvider extends FakeProvider {
       utilityModel(): UtilityModel {
         return trackingUtility;
       }
+      override async openSession(opts: SessionOptions): Promise<ProviderSession> {
+        scopedSessionOpts = opts;
+        return {
+          resumeToken: () => undefined,
+          events: (async function* () {
+            yield { type: "turn.started", threadId: "t-util", turnId: "turn-util" };
+            yield {
+              type: "item.completed",
+              threadId: "t-util",
+              turnId: "turn-util",
+              item: {
+                id: "m-util",
+                kind: "assistant_message",
+                status: "completed",
+                text: "scoped-ok",
+              },
+            };
+            yield { type: "turn.completed", threadId: "t-util", turnId: "turn-util" };
+          })(),
+          send: async () => {},
+          interrupt: async () => {},
+          respond: async () => {},
+          close: async () => {},
+        };
+      }
     }
-    const utilRegistry = new ProviderRegistry([new TrackingUtilityProvider()]);
+    const utilRegistry = new ProviderRegistry([new ScopedUtilityProvider()]);
     const utilHost = new SessionHost(utilRegistry, () => {});
-    const utilCore = { host: utilHost, registry: utilRegistry } as unknown as RunnerCore;
+    const utilCore = {
+      host: utilHost,
+      registry: utilRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
+    } as unknown as RunnerCore;
 
     await executeCommand(utilCore, {
       name: "provider.oneShot",
@@ -301,20 +331,37 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     await executeCommand(utilCore, {
       name: "provider.oneShot",
       providerId: "fake",
-      prompt: "scoped tools",
-      allowedMcpTools: ["docs.read"],
+      prompt: "unrestricted",
     });
+    expect(receivedAllowed).toEqual([[], undefined]);
+    expect(scopedSessionOpts).toBeUndefined();
+
     await executeCommand(utilCore, {
       name: "provider.oneShot",
       providerId: "fake",
-      prompt: "unrestricted",
+      prompt: "scoped tools",
+      allowedMcpTools: ["docs.read"],
     });
-    expect(receivedAllowed).toEqual([[], ["docs.read"], undefined]);
+    expect(receivedAllowed).toEqual([[], undefined]);
+    expect(scopedSessionOpts?.mcpServers).toEqual([
+      {
+        transport: "http",
+        name: "codeden",
+        url: "http://127.0.0.1:4555/mcp",
+        trusted: false,
+      },
+    ]);
+    expect(scopedSessionOpts?.autonomy).toBe("supervised");
+    expect(scopedSessionOpts?.readOnly).toBe(true);
 
     let capturedOpts: SessionOptions | undefined;
     let interrupted = false;
     let closed = false;
-    const makeToolEmittingAdapter = (toolName: string): ProviderAdapter => ({
+    const recordedResponses: Array<{ requestId: string; response: unknown }> = [];
+    const makeToolEmittingAdapter = (
+      toolName: string,
+      opts: { emitApproval?: boolean } = {},
+    ): ProviderAdapter => ({
       id: "grok",
       displayName: "Grok",
       detect: async () => {
@@ -337,10 +384,29 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
         oneShot: true,
       }),
       models: () => [{ id: "grok-3", label: "Grok 3", efforts: [], isDefault: true }],
-      openSession: async (opts): Promise<ProviderSession> => {
-        capturedOpts = opts;
+      openSession: async (sessionOpts): Promise<ProviderSession> => {
+        capturedOpts = sessionOpts;
         const events: AgentEvent[] = [
           { type: "turn.started", threadId: "t1", turnId: "turn1" },
+          ...(opts.emitApproval
+            ? [
+                {
+                  type: "item.started" as const,
+                  threadId: "t1",
+                  turnId: "turn1",
+                  item: {
+                    id: "approval-req-1",
+                    kind: "approval_request" as const,
+                    requestId: "req-1",
+                    action: "tool" as const,
+                    title: `Run ${toolName}`,
+                    toolName,
+                    status: "in_progress" as const,
+                    options: ["allow_once" as const, "deny" as const],
+                  },
+                },
+              ]
+            : []),
           {
             type: "item.started",
             threadId: "t1",
@@ -350,7 +416,7 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
               kind: "tool_call",
               toolKind: "mcp",
               toolName,
-              server: "srv",
+              server: "codeden",
               tool: toolName,
               status: "in_progress",
             },
@@ -376,7 +442,9 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
           interrupt: async () => {
             interrupted = true;
           },
-          respond: async () => {},
+          respond: async (requestId, response) => {
+            recordedResponses.push({ requestId, response });
+          },
           close: async () => {
             closed = true;
           },
@@ -389,6 +457,7 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
     const emptyCore = {
       host: new SessionHost(emptyRegistry, () => {}),
       registry: emptyRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
     } as unknown as RunnerCore;
     await expect(
       executeCommand(emptyCore, {
@@ -404,10 +473,14 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
 
     interrupted = false;
     closed = false;
-    const allowRegistry = new ProviderRegistry([makeToolEmittingAdapter("docs.read")]);
+    recordedResponses.length = 0;
+    const allowRegistry = new ProviderRegistry([
+      makeToolEmittingAdapter("mcp__codeden__docs.read", { emitApproval: true }),
+    ]);
     const allowCore = {
       host: new SessionHost(allowRegistry, () => {}),
       registry: allowRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
     } as unknown as RunnerCore;
     await expect(
       executeCommand(allowCore, {
@@ -418,11 +491,21 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
       }),
     ).resolves.toEqual({ text: "Done", model: "grok-3" });
     expect(interrupted).toBe(false);
+    expect(recordedResponses).toEqual([
+      {
+        requestId: "req-1",
+        response: { kind: "approval", decision: "allow_once", decidedBy: "policy" },
+      },
+    ]);
 
-    const denyRegistry = new ProviderRegistry([makeToolEmittingAdapter("shell.exec")]);
+    recordedResponses.length = 0;
+    const denyRegistry = new ProviderRegistry([
+      makeToolEmittingAdapter("shell.exec", { emitApproval: true }),
+    ]);
     const denyCore = {
       host: new SessionHost(denyRegistry, () => {}),
       registry: denyRegistry,
+      mcpProxyUrl: () => "http://127.0.0.1:4555/mcp",
     } as unknown as RunnerCore;
     await expect(
       executeCommand(denyCore, {
@@ -433,5 +516,11 @@ describe("provider.oneShot for af sessions, ephemeral ACP/Grok fallback, and abo
       }),
     ).rejects.toThrow(/capability_unavailable/);
     expect(interrupted).toBe(true);
+    expect(recordedResponses[0]?.requestId).toBe("req-1");
+    expect(recordedResponses[0]?.response).toMatchObject({
+      kind: "approval",
+      decision: "deny",
+      decidedBy: "policy",
+    });
   });
 });

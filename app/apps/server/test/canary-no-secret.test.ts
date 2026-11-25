@@ -611,4 +611,141 @@ describe("O4: Canary zero-secret logging across URL, headers, requestState, file
     expect(countCanaryLeaks(result.logsText).length).toBeGreaterThan(0);
     expect(countCanaryLeaks(result.ipcText).length).toBeGreaterThan(0);
   });
+
+  it("redacts arbitrary non-CANARY secrets independently across ToolError, ServiceError, outputs, and Class B shims", async () => {
+    const nonCanarySecrets = {
+      pii: "CustomerPII_9981",
+      opaqueState: "opaque_state_49281",
+      dotEnvVal: "MY_RAW_DOTENV_SECRET_VAL_7712",
+      fileBytes: "raw_file_bytes_payload_xyz",
+      signedUrl: "https://bucket.example.com/object?X-Amz-Signature=sig_abc_998877",
+      reqState: "state_token_994411",
+    };
+
+    const host = new ExtensionHost({
+      extensionsDir: REPO_EXTENSIONS_DIR,
+      ports: {
+        skillGate: {
+          readSkillResource: async () => ({ contents: [] }),
+          listTools: async () => [{ name: "skill_tool" }],
+          callTool: async () => ({
+            ok: true,
+            requestState: nonCanarySecrets.reqState,
+            signedUrl: nonCanarySecrets.signedUrl,
+            headers: { authorization: nonCanarySecrets.dotEnvVal },
+            form: { token: nonCanarySecrets.pii },
+            safeField: "keep-me",
+          }),
+        },
+      },
+    });
+    await host.init();
+
+    const shimRes = await host.invokeExtension(
+      "io.modelcontextprotocol/skills",
+      { capabilities: { tools: {} } },
+      {
+        operation: "tools/call",
+        serverId: "srv-skills",
+        toolName: "skill_tool",
+        arguments: {},
+      },
+    );
+    const shimSerialized = JSON.stringify(shimRes);
+    expect(shimSerialized).not.toContain(nonCanarySecrets.reqState);
+    expect(shimSerialized).not.toContain(nonCanarySecrets.signedUrl);
+    expect(shimSerialized).not.toContain(nonCanarySecrets.dotEnvVal);
+    expect(shimSerialized).not.toContain(nonCanarySecrets.pii);
+    expect(shimSerialized).toContain("keep-me");
+
+    const registry = new ToolRegistry(
+      [
+        defineTool({
+          name: "noncanary_tool_err",
+          description: "Throws ToolError with non-CANARY PII",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ToolError(`failed reading secret: ${nonCanarySecrets.pii}`);
+          },
+        }),
+        defineTool({
+          name: "noncanary_service_err",
+          description: "Throws ServiceError with opaque state",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => {
+            throw new ServiceError(
+              502,
+              "upstream_error",
+              `rejected ${nonCanarySecrets.opaqueState}`,
+            );
+          },
+        }),
+        defineTool({
+          name: "noncanary_tool_output_text",
+          description: "Returns ToolOutput.text with signed URL and env secret",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () =>
+            new ToolOutput(
+              `url=${nonCanarySecrets.signedUrl} API_KEY=${nonCanarySecrets.dotEnvVal}`,
+            ),
+        }),
+        defineTool({
+          name: "noncanary_plain_text",
+          description: "Returns plain object rec.text with signed URL",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () => ({
+            text: `fetched ${nonCanarySecrets.signedUrl} TOKEN=${nonCanarySecrets.fileBytes}`,
+          }),
+        }),
+        defineTool({
+          name: "noncanary_string_output",
+          description: "Returns raw string with signed URL and auth token",
+          roles: ["agent"],
+          scope: "global",
+          input: z.object({}).strict(),
+          handler: async () =>
+            `upload=${nonCanarySecrets.signedUrl} SECRET=${nonCanarySecrets.dotEnvVal}`,
+        }),
+      ],
+      {} as AppServices,
+    );
+
+    const caller = {
+      caller: "mcp" as const,
+      role: "agent" as const,
+      sessionId: "s-noncanary",
+      projectId: "p-noncanary",
+      signal: new AbortController().signal,
+    };
+
+    const toolErrRes = await registry.call("noncanary_tool_err", {}, caller);
+    expect(toolErrRes.isError).toBe(true);
+    expect(toolErrRes.text).toBe("tool_error");
+    expect(toolErrRes.text).not.toContain(nonCanarySecrets.pii);
+
+    const svcErrRes = await registry.call("noncanary_service_err", {}, caller);
+    expect(svcErrRes.isError).toBe(true);
+    expect(svcErrRes.text).toBe("upstream_error");
+    expect(svcErrRes.text).not.toContain(nonCanarySecrets.opaqueState);
+
+    const toolOutRes = await registry.call("noncanary_tool_output_text", {}, caller);
+    expect(toolOutRes.text).not.toContain("sig_abc_998877");
+    expect(toolOutRes.text).not.toContain(nonCanarySecrets.dotEnvVal);
+
+    const plainTextRes = await registry.call("noncanary_plain_text", {}, caller);
+    expect(plainTextRes.text).not.toContain("sig_abc_998877");
+    expect(plainTextRes.text).not.toContain(nonCanarySecrets.fileBytes);
+
+    const strOutRes = await registry.call("noncanary_string_output", {}, caller);
+    expect(strOutRes.text).not.toContain("sig_abc_998877");
+    expect(strOutRes.text).not.toContain(nonCanarySecrets.dotEnvVal);
+  });
 });

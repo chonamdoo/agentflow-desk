@@ -62,7 +62,12 @@ export interface HttpMcpTransportOptions {
     readonly headers?: Readonly<Record<string, string>>;
   };
   readonly fetchFn?: typeof fetch;
+  readonly maxSseBytes?: number;
+  readonly defaultTimeoutMs?: number;
 }
+
+const DEFAULT_MAX_SSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MCP_REQUEST_TIMEOUT_MS = 30_000;
 
 interface JsonRpcPayload {
   id?: number | string | null;
@@ -123,14 +128,20 @@ function parseSseJsonRpcResponse(rawText: string, expectedId: number): JsonRpcPa
 async function readSseJsonRpcResponse(
   response: Response,
   expectedId: number,
+  maxBytes = DEFAULT_MAX_SSE_BYTES,
 ): Promise<JsonRpcPayload | null> {
   if (!response.body) {
-    return parseSseJsonRpcResponse(await response.text(), expectedId);
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new McpClientError("size_limit_exceeded", "sse_response_too_large");
+    }
+    return parseSseJsonRpcResponse(raw, expectedId);
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let pendingDataLines: string[] = [];
+  let totalBytes = 0;
 
   const flushPendingEvent = (): JsonRpcPayload | null => {
     if (pendingDataLines.length === 0) return null;
@@ -143,6 +154,11 @@ async function readSseJsonRpcResponse(
     while (true) {
       const { done, value } = await reader.read();
       if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new McpClientError("size_limit_exceeded", "sse_response_too_large");
+        }
         buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
         let newlineIdx = buffer.indexOf("\n");
         while (newlineIdx !== -1) {
@@ -164,8 +180,10 @@ async function readSseJsonRpcResponse(
                   await reader.cancel().catch(() => undefined);
                   return immediate;
                 }
-              } catch {
-                pendingDataLines = pendingDataLines.slice();
+              } catch (err) {
+                if (!(err instanceof SyntaxError)) {
+                  throw err;
+                }
               }
             }
           }
@@ -199,11 +217,15 @@ export class HttpMcpTransport implements McpTransport {
     { readonly url: string; readonly headers?: Readonly<Record<string, string>> }
   >();
   private readonly fetchFn: typeof fetch;
+  private readonly maxSseBytes: number;
+  private readonly defaultTimeoutMs: number;
   private nextId = 1;
 
   constructor(opts: HttpMcpTransportOptions = {}) {
     this.resolveEndpoint = opts.resolveEndpoint;
     this.fetchFn = opts.fetchFn ?? fetch;
+    this.maxSseBytes = opts.maxSseBytes ?? DEFAULT_MAX_SSE_BYTES;
+    this.defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_MCP_REQUEST_TIMEOUT_MS;
   }
 
   registerEndpoint(
@@ -254,6 +276,9 @@ export class HttpMcpTransport implements McpTransport {
     }
 
     const sseAbortController = new AbortController();
+    const timeoutId = setTimeout(() => {
+      sseAbortController.abort();
+    }, this.defaultTimeoutMs);
     const onCallerAbort = (): void => {
       sseAbortController.abort();
     };
@@ -280,6 +305,7 @@ export class HttpMcpTransport implements McpTransport {
         signal: sseAbortController.signal,
       });
     } catch (err) {
+      clearTimeout(timeoutId);
       req.signal?.removeEventListener("abort", onCallerAbort);
       if (err instanceof McpClientError) throw err;
       throw new McpClientError(
@@ -289,11 +315,13 @@ export class HttpMcpTransport implements McpTransport {
     }
 
     if (response.status >= 300 && response.status < 400) {
+      clearTimeout(timeoutId);
       req.signal?.removeEventListener("abort", onCallerAbort);
       sseAbortController.abort();
       throw new McpClientError("redirect_blocked", "redirect_blocked");
     }
     if (!response.ok) {
+      clearTimeout(timeoutId);
       req.signal?.removeEventListener("abort", onCallerAbort);
       sseAbortController.abort();
       const statusCode =
@@ -309,7 +337,7 @@ export class HttpMcpTransport implements McpTransport {
     let payload: JsonRpcPayload;
     try {
       if (contentType.includes("text/event-stream")) {
-        const parsed = await readSseJsonRpcResponse(response, id);
+        const parsed = await readSseJsonRpcResponse(response, id, this.maxSseBytes);
         sseAbortController.abort();
         if (!parsed) {
           throw new McpClientError("upstream_error", "mismatched_or_empty_sse_response");
@@ -336,6 +364,7 @@ export class HttpMcpTransport implements McpTransport {
         err instanceof Error ? err.message : "invalid_response_payload",
       );
     } finally {
+      clearTimeout(timeoutId);
       req.signal?.removeEventListener("abort", onCallerAbort);
     }
 
