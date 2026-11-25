@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AfScope, AgentEvent, ItemOf, SessionOptions } from "@codeden/contracts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AcpFlavorAdapter } from "../src/acp/flavor-adapter";
 import { GenericAcpAdapter } from "../src/acp/generic-adapter";
-import type { ProviderSession } from "../src/adapter";
+import { type ProviderSession, ProviderSessionError } from "../src/adapter";
 import type { ResolvedCommand } from "../src/util/exec";
 
 const SAMPLE_AF_SCOPE: AfScope = {
@@ -23,7 +23,7 @@ const args = process.argv.slice(2);
 const env = process.env;
 
 if (args[0] === "--version") {
-  console.log(env.GENERIC_CLI_VERSION || "1.2.0");
+  console.log(env.FAKE_ACP_CLI_VERSION || "1.2.0");
   process.exit(0);
 }
 if (env.GENERIC_SPAWN_MARKER) {
@@ -115,7 +115,7 @@ beforeEach(() => {
 afterEach(async () => {
   await Promise.all(sessions.splice(0).map((s) => s.close()));
   for (const key of [
-    "GENERIC_CLI_VERSION",
+    "FAKE_ACP_CLI_VERSION",
     "FAKE_ACP_PROTOCOL_VERSION",
     "FAKE_ACP_CAP_LOAD",
     "FAKE_ACP_CAP_IMAGE",
@@ -234,7 +234,7 @@ describe("GenericAcpAdapter", () => {
       kind: "setup",
     });
 
-    process.env.GENERIC_CLI_VERSION = "0.9.0";
+    process.env.FAKE_ACP_CLI_VERSION = "0.9.0";
     const tooOld = new GenericAcpAdapter(
       {
         id: "generic-acp",
@@ -303,5 +303,107 @@ describe("GenericAcpAdapter", () => {
         : [],
     );
     expect(messages.map((m) => m.text)).toEqual(["Hello from generic ACP"]);
+  });
+
+  it("rejects reserved ids and agy commands/symlinks and only reports resume from sessionCapabilities when resumeMethod=resume", async () => {
+    for (const id of [
+      "claude",
+      "codex",
+      "gemini",
+      "grok",
+      "cursor",
+      "opencode",
+      "agy",
+      "fake",
+      "AGY",
+    ]) {
+      expect(
+        () =>
+          new GenericAcpAdapter({
+            id,
+            displayName: "Reserved",
+            command: "local-acp",
+            args: ["serve-acp"],
+          }),
+      ).toThrow(ProviderSessionError);
+    }
+
+    for (const command of ["agy", "/usr/local/bin/agy", "C:\\bin\\agy.exe"]) {
+      expect(
+        () =>
+          new GenericAcpAdapter({
+            id: "custom-acp",
+            displayName: "Agy",
+            command,
+            args: ["acp"],
+          }),
+      ).toThrow(ProviderSessionError);
+    }
+
+    if (process.platform !== "win32") {
+      const realAgy = join(dir, "agy");
+      const linkAgy = join(dir, "alias-agent");
+      writeFileSync(realAgy, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      symlinkSync(realAgy, linkAgy);
+      expect(
+        () =>
+          new GenericAcpAdapter({
+            id: "custom-acp",
+            displayName: "Symlink Agy",
+            command: linkAgy,
+            args: ["acp"],
+          }),
+      ).toThrow(ProviderSessionError);
+    }
+
+    process.env.FAKE_ACP_CAP_LOAD = "0";
+    process.env.FAKE_ACP_CAP_SUBAGENTS = "0";
+    const resumeCapAdapter = new GenericAcpAdapter(
+      {
+        id: "resume-unset",
+        displayName: "Resume Unset",
+        command: "local-acp",
+        args: ["serve-acp"],
+      },
+      { executable: fakeCli },
+    );
+    const fakeResumeCapCli = join(dir, "resume-cap.mjs");
+    writeFileSync(
+      fakeResumeCapCli,
+      GENERIC_CLI_SCRIPT.replace(
+        'sessionCapabilities: env.FAKE_ACP_CAP_SUBAGENTS === "1" ? { subagents: {} } : {},',
+        "sessionCapabilities: { resume: {} },",
+      ),
+    );
+    const exeResumeCap: ResolvedCommand = {
+      kind: "node-script",
+      path: process.execPath,
+      script: fakeResumeCapCli,
+    };
+    const withoutMethod = new GenericAcpAdapter(
+      {
+        id: "resume-unset",
+        displayName: "Resume Unset",
+        command: "local-acp",
+        args: ["serve-acp"],
+      },
+      { executable: exeResumeCap },
+    );
+    await withoutMethod.detect();
+    expect(withoutMethod.capabilities().resume).toBe(false);
+
+    const withMethod = new GenericAcpAdapter(
+      {
+        id: "resume-set",
+        displayName: "Resume Set",
+        command: "local-acp",
+        args: ["serve-acp"],
+        resumeMethod: "resume",
+      },
+      { executable: exeResumeCap },
+    );
+    await withMethod.detect();
+    expect(withMethod.capabilities().resume).toBe(true);
+    void resumeCapAdapter;
   });
 });

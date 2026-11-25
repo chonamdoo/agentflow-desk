@@ -65,7 +65,6 @@ export class CursorAdapter extends AcpFlavorAdapter {
       displayName: "Cursor",
       baseCapabilities: BASE_CAPABILITIES,
       fallbackModels: fallbackCursorModels(),
-      allowAfScope: false,
       planModeId: CURSOR_AGENT.modes.plan ?? "plan",
       ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
       ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),

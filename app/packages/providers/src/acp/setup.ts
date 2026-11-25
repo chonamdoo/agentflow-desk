@@ -117,26 +117,40 @@ function reportedModelFromResponse(result: SetModelResponse | undefined): string
 function mergeSetModelSetup(
   setup: AcpSessionSetup,
   result: SetModelResponse | undefined,
-  effectiveModel: string,
+  reportedModel: string | undefined,
 ): AcpSessionSetup {
   if (!result || typeof result !== "object") {
-    return setup.models
-      ? { ...setup, models: { ...setup.models, currentModelId: effectiveModel } }
-      : setup;
+    if (!setup.models) return setup;
+    if (reportedModel !== undefined) {
+      return { ...setup, models: { ...setup.models, currentModelId: reportedModel } };
+    }
+    const { currentModelId: _stale, ...restModels } = setup.models;
+    return { ...setup, models: restModels };
   }
   const configOptions = Array.isArray(result.configOptions)
     ? result.configOptions
     : setup.configOptions;
-  const models = result.models
-    ? { ...setup.models, ...result.models }
-    : setup.models
-      ? { ...setup.models, currentModelId: effectiveModel }
-      : undefined;
+  let models: AcpSessionSetup["models"];
+  if (result.models) {
+    models = { ...setup.models, ...result.models };
+  } else if (setup.models) {
+    if (reportedModel !== undefined) {
+      models = { ...setup.models, currentModelId: reportedModel };
+    } else {
+      const { currentModelId: _stale, ...restModels } = setup.models;
+      models = restModels;
+    }
+  }
   return {
     ...setup,
     ...(configOptions !== undefined ? { configOptions } : {}),
     ...(models !== undefined ? { models } : {}),
   };
+}
+
+export interface SetModelOutcome {
+  setup: AcpSessionSetup;
+  reportedModel: string | undefined;
 }
 
 export async function setModel(
@@ -145,7 +159,8 @@ export async function setModel(
   setup: AcpSessionSetup,
   model: string,
   label = "Agent",
-): Promise<AcpSessionSetup> {
+): Promise<SetModelOutcome> {
+  const advertised = modelsOf(setup)?.models ?? [];
   let nextSetup: AcpSessionSetup;
   let reportedModel: string | undefined;
   try {
@@ -159,7 +174,7 @@ export async function setModel(
         modelId: model,
       });
       reportedModel = reportedModelFromResponse(result);
-      nextSetup = mergeSetModelSetup(setup, result, reportedModel ?? model);
+      nextSetup = mergeSetModelSetup(setup, result, reportedModel);
     }
   } catch (error) {
     if (error instanceof ProviderSessionError) throw error;
@@ -175,7 +190,17 @@ export async function setModel(
       `${label} did not switch to requested model "${model}" (reported "${reportedModel}")`,
     );
   }
-  return nextSetup;
+  if (
+    reportedModel === undefined &&
+    advertised.length > 0 &&
+    !advertised.some((entry) => entry.id === model)
+  ) {
+    throw new ProviderSessionError(
+      "model_unavailable",
+      `${label} did not confirm model "${model}" and it is not in the advertised model list`,
+    );
+  }
+  return { setup: nextSetup, reportedModel };
 }
 
 async function setOption(

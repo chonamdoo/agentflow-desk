@@ -2,8 +2,10 @@ import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { agentEnv } from "./agent-env";
 import { type AfScope, wrapCommand } from "./scope";
 import { currentSession } from "./session-context";
+import { appendBoundedTail } from "./text";
 import type { ScopedWorkerLaunch } from "./worker-launch";
 
 /**
@@ -210,6 +212,7 @@ export function logSpawn(pid: number | undefined, argv0: string, session?: strin
 }
 
 export const DEFAULT_KILL_GRACE_MS = 1_500;
+export const MAX_RUN_OUTPUT_BYTES = 1024 * 1024;
 
 export interface SpawnResolvedExtra {
   session?: string;
@@ -308,8 +311,13 @@ export function runCommand(
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     ownedProcessGroup?: boolean;
+    maxOutputBytes?: number;
   } = {},
 ): Promise<RunResult> {
+  const maxOutputBytes =
+    opts.maxOutputBytes !== undefined && Number.isFinite(opts.maxOutputBytes)
+      ? Math.min(MAX_RUN_OUTPUT_BYTES, Math.max(1, Math.trunc(opts.maxOutputBytes)))
+      : MAX_RUN_OUTPUT_BYTES;
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -328,7 +336,7 @@ export function runCommand(
         args,
         {
           cwd: opts.cwd,
-          env: opts.env,
+          env: opts.env ?? agentEnv({}, process.env),
           stdio: ["ignore", "pipe", "pipe"],
         },
         { ownedProcessGroup: opts.ownedProcessGroup ?? true },
@@ -344,14 +352,23 @@ export function runCommand(
     }, opts.timeoutMs ?? 15_000);
     timer.unref?.();
     child.stdout?.setEncoding("utf8").on("data", (d: string) => {
-      stdout += d;
+      stdout = appendBoundedTail(stdout, d, maxOutputBytes);
     });
     child.stderr?.setEncoding("utf8").on("data", (d: string) => {
-      stderr += d;
+      stderr = appendBoundedTail(stderr, d, maxOutputBytes);
     });
     child.on("error", (error) => done({ code: null, stdout, stderr, timedOut, error }));
     child.on("close", (code) => done({ code, stdout, stderr, timedOut }));
   });
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void {
@@ -390,21 +407,23 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
   if (!Number.isFinite(graceMs) || graceMs < 0) return;
   const cleanup = () => {
     clearTimeout(escalationTimer);
-    child.off?.("exit", cleanup);
-    child.off?.("close", cleanup);
+    child.off?.("exit", maybeCleanup);
+    child.off?.("close", maybeCleanup);
     if (pendingKillCleanups.get(child) === cleanup) {
       pendingKillCleanups.delete(child);
     }
   };
+  const maybeCleanup = () => {
+    if (!isProcessGroupAlive(pid)) cleanup();
+  };
   const escalationTimer = setTimeout(() => {
     cleanup();
-    if (child.exitCode !== null || child.signalCode !== null) return;
     try {
       process.kill(-pid, "SIGKILL");
     } catch {}
   }, graceMs);
   escalationTimer.unref?.();
   pendingKillCleanups.set(child, cleanup);
-  child.once?.("exit", cleanup);
-  child.once?.("close", cleanup);
+  child.once?.("exit", maybeCleanup);
+  child.once?.("close", maybeCleanup);
 }

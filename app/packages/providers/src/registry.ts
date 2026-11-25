@@ -1,16 +1,23 @@
 import type { ProviderInfo } from "@codeden/contracts";
 import {
+  assertGenericAcpAllowed,
   GenericAcpAdapter,
   type GenericAcpAdapterOptions,
   type GenericAcpConfig,
 } from "./acp/generic-adapter";
-import { type ProviderAdapter, providerInfo, type RefreshModelsOptions } from "./adapter";
+import {
+  type ProviderAdapter,
+  ProviderSessionError,
+  providerInfo,
+  type RefreshModelsOptions,
+} from "./adapter";
 import { ClaudeAdapter } from "./claude/adapter";
 import { CodexAdapter } from "./codex/adapter";
 import { CursorAdapter } from "./cursor/adapter";
 import { GeminiAdapter } from "./gemini/adapter";
 import { GrokAdapter } from "./grok/adapter";
 import { OpenCodeAdapter } from "./opencode/adapter";
+import { scopeTierForProvider } from "./util/execution-envelope";
 
 /** The set of adapters a runner has loaded, keyed by id. */
 export class ProviderRegistry {
@@ -22,6 +29,13 @@ export class ProviderRegistry {
   }
 
   register(adapter: ProviderAdapter): void {
+    if (scopeTierForProvider(adapter.id) === "external") {
+      throw new ProviderSessionError(
+        "unsupported",
+        `Provider "${adapter.id}" is external-only and cannot be registered.`,
+        "setup",
+      );
+    }
     if (this.adapters.has(adapter.id)) {
       throw new Error(`Provider "${adapter.id}" is already registered`);
     }
@@ -33,6 +47,7 @@ export class ProviderRegistry {
     config: GenericAcpConfig,
     options?: GenericAcpAdapterOptions,
   ): GenericAcpAdapter {
+    assertGenericAcpAllowed(config, options?.executable);
     const adapter = new GenericAcpAdapter(config, options);
     this.register(adapter);
     return adapter;
@@ -76,7 +91,6 @@ export class ProviderRegistry {
   }
 }
 
-/** Fresh instances of the built-in real providers (Claude Code, Codex, OpenCode, Cursor, Gemini CLI, Grok). */
 export function builtinProviders(): ProviderAdapter[] {
   return [
     new ClaudeAdapter(),
@@ -96,7 +110,6 @@ export function defaultProviderRegistry(): ProviderRegistry {
   return defaultRegistry;
 }
 
-/** A built-in provider by id (`claude`, `codex`, `opencode`, `cursor`, `gemini`, `grok`). */
 export function getProvider(id: string): ProviderAdapter | undefined {
   return defaultProviderRegistry().get(id);
 }

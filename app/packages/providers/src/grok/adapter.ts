@@ -69,7 +69,6 @@ export class GrokAdapter extends AcpFlavorAdapter {
       displayName: "Grok",
       baseCapabilities: BASE_CAPABILITIES,
       fallbackModels: fallbackGrokModels(),
-      allowAfScope: false,
       planModeId: GROK_AGENT.modes.plan ?? "plan",
       ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
       ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),

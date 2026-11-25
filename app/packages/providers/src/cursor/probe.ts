@@ -1,5 +1,5 @@
 import type { AcpModel } from "../acp/config";
-import { startAgent } from "../acp/process";
+import { sanitizeAcpEnv, startAgent } from "../acp/process";
 import type { AcpInitializeResult } from "../acp/protocol";
 import { AcpRpcError, METHOD_NOT_FOUND } from "../acp/rpc";
 import { type ResolvedCommand, runCommand } from "../util/exec";
@@ -87,7 +87,10 @@ export async function probeCursor(
   }
   await started?.rpc.close();
   if (signedIn) {
-    const run = await runCommand(exe, ["--list-models"], { timeoutMs });
+    const run = await runCommand(exe, ["--list-models"], {
+      timeoutMs,
+      env: sanitizeAcpEnv({}, envPolicy),
+    });
     if (run.code === 0) Object.assign(result, parseModelList(run.stdout));
     else if (cursorLoginRequired(run.code, `${run.stdout}\n${run.stderr}`)) {
       result.loginRequired = true;

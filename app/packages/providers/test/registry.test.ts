@@ -2,10 +2,12 @@ import { ProviderInfo } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
   AcpFlavorAdapter,
+  AgyAdapter,
   GenericAcpAdapter,
   getProvider,
   listProviders,
   ProviderRegistry,
+  ProviderSessionError,
   providerInfo,
 } from "../src";
 
@@ -81,5 +83,35 @@ describe("provider registry", () => {
         args: ["serve"],
       }),
     ).toThrow(/already registered/);
+
+    expect(() => registry.register(new AgyAdapter())).toThrow(ProviderSessionError);
+    for (const reservedId of [
+      "claude",
+      "codex",
+      "gemini",
+      "grok",
+      "cursor",
+      "opencode",
+      "agy",
+      "fake",
+      "AGY",
+    ]) {
+      expect(() =>
+        registry.registerGenericAcp({
+          id: reservedId,
+          displayName: "Reserved",
+          command: "custom-acp",
+          args: ["serve"],
+        }),
+      ).toThrow(ProviderSessionError);
+    }
+    expect(() =>
+      registry.registerGenericAcp({
+        id: "custom-acp",
+        displayName: "Agy Shadow",
+        command: "/usr/local/bin/agy",
+        args: ["acp"],
+      }),
+    ).toThrow(ProviderSessionError);
   });
 });

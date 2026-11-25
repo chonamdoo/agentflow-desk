@@ -43,6 +43,12 @@ const POSIX_LOGINS = [
   "~/.config/cursor/auth.json",
   "~/.config/gh/hosts.yml",
   "$XDG_CONFIG_HOME/gh/hosts.yml",
+  "~/.grok/auth.json",
+  "~/.grok/session.json",
+  "~/.grok/credentials.json",
+  "~/.grok/token",
+  "$GROK_HOME/auth.json",
+  "$XAI_HOME/token",
 ];
 
 /** The same on Windows: `%USERPROFILE%`, `$env:USERPROFILE`, absolute and `/`-separated. */
@@ -148,6 +154,7 @@ describe("provider login files: reads, copies and archives ask at every level", 
       "rsync -a ~/.gemini/ ./gemini",
       "cp -r ~/.local/share/opencode ./oc",
       "tar czf gh.tgz ~/.config/gh",
+      "tar czf grok.tgz ~/.grok",
       "grep -r refresh_token ~/.codex",
     ]) {
       expectAsksAtEveryLevel(command, posix);
@@ -170,6 +177,8 @@ describe("provider login files: reads, copies and archives ask at every level", 
         XDG_DATA_HOME: "/data",
         GH_CONFIG_DIR: "/srv/gh-conf",
         CURSOR_CONFIG_DIR: "/srv/cursor-conf",
+        GROK_HOME: "/srv/grok-conf",
+        XAI_HOME: "/srv/xai-conf",
       },
     };
     for (const command of [
@@ -180,8 +189,11 @@ describe("provider login files: reads, copies and archives ask at every level", 
       "cat /data/opencode/auth.json",
       "cat /srv/gh-conf/hosts.yml",
       "cat /srv/cursor-conf/credentials.enc",
+      "cat /srv/grok-conf/auth.json",
+      "cat /srv/xai-conf/session.json",
       // The default locations still count.
       "cat ~/.codex/auth.json",
+      "cat ~/.grok/auth.json",
     ]) {
       expectAsksAtEveryLevel(command, moved);
     }

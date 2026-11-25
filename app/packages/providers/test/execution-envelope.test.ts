@@ -24,6 +24,7 @@ import {
   isPinnedAfPath,
   SCOPE_TIER_BY_PROVIDER,
   scopeTierForProvider,
+  spawnPreparedProcess,
   spawnWithEnvelope,
   stripPathIfPinned,
 } from "../src/util/execution-envelope";
@@ -108,7 +109,11 @@ describe("execution envelope scope governance", () => {
     expect(() => assertScopeSupported("claude", "scoped", scope)).not.toThrow();
     expect(() => assertScopeSupported("codex", "scoped", scope)).not.toThrow();
     expect(() => assertScopeSupported("opencode", "unscoped", undefined)).not.toThrow();
-    expect(() => assertScopeSupported("agy", "external", undefined)).not.toThrow();
+    expect(() => assertScopeSupported("agy", "external", undefined)).toThrow(ProviderSessionError);
+    expect(() => assertScopeSupported("AGY", "unscoped", undefined)).toThrow(ProviderSessionError);
+    expect(() => assertScopeSupported("unknown-provider", "scoped", scope)).toThrow(
+      ProviderSessionError,
+    );
 
     for (const [providerId, tier] of [
       ["gemini", "unscoped"],
@@ -183,6 +188,18 @@ describe("execution envelope scope governance", () => {
         kind: "setup",
         message: "native policy blocked",
       });
+
+      const counterFile = join(dir, "native-count.txt");
+      const countingHelper = join(dir, "af-provider-exec-count");
+      writeFileSync(
+        countingHelper,
+        `#!/bin/sh\necho x >> ${JSON.stringify(counterFile)}\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      chmodSync(countingHelper, 0o755);
+      assertScopeSupported("claude", "scoped", scope, { nativeExecPath: countingHelper });
+      assertScopeSupported("claude", "scoped", scope, { nativeExecPath: countingHelper });
+      expect(readFileSync(counterFile, "utf8").trim().split(/\r?\n/)).toHaveLength(1);
     }
   });
 });
@@ -292,6 +309,45 @@ describe("execution envelope executable resolution and spawning", () => {
         afScope: makeScope(dir, "/opt/af/bin/af"),
       }),
     ).toThrow(ProviderSessionError);
+
+    expect(() =>
+      asExecutablePath({
+        providerId: "unknown-provider",
+        tier: "scoped",
+        executable: { kind: "native", path: "/usr/bin/unknown" },
+        afScope: makeScope(dir, "/opt/af/bin/af"),
+      }),
+    ).toThrow(ProviderSessionError);
+
+    for (const agyId of ["agy", "AGY"]) {
+      expect(() =>
+        asExecutablePath({
+          providerId: agyId,
+          tier: "unscoped",
+          executable: { kind: "native", path: "/usr/bin/agy" },
+        }),
+      ).toThrow(ProviderSessionError);
+      expect(() =>
+        spawnWithEnvelope(
+          {
+            providerId: agyId,
+            tier: "unscoped",
+            executable: { kind: "native", path: process.execPath },
+          },
+          ["-e", "process.exit(0)"],
+        ),
+      ).toThrow(ProviderSessionError);
+      expect(() =>
+        spawnPreparedProcess(
+          {
+            providerId: agyId,
+            tier: "unscoped",
+            executable: { kind: "native", path: process.execPath },
+          },
+          { command: process.execPath, args: ["-e", "process.exit(0)"], env: {} },
+        ),
+      ).toThrow(ProviderSessionError);
+    }
   });
 
   it("spawns via spawnWithEnvelope with sanitized env and refuses unscoped providers under afScope", async () => {
@@ -371,8 +427,15 @@ describe("owned process-group kill safety and timer cleanup", () => {
     expect(nonOwned.kill).toHaveBeenCalledWith("SIGTERM");
   });
 
-  it("unrefs and clears the SIGKILL escalation timer when an owned child exits before graceMs", () => {
-    const processKillSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+  it("clears escalation timer when pgroup is empty, and preserves SIGKILL escalation when leader exits before grandchildren", async () => {
+    const processKillSpy = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      if (signal === 0) {
+        const err = new Error("ESRCH") as NodeJS.ErrnoException;
+        err.code = "ESRCH";
+        throw err;
+      }
+      return true;
+    });
     const clearSpy = vi.spyOn(globalThis, "clearTimeout");
     const owned = Object.assign(new EventEmitter(), {
       pid: 55_555,
@@ -392,7 +455,22 @@ describe("owned process-group kill safety and timer cleanup", () => {
     expect(clearSpy).toHaveBeenCalled();
     expect(owned.listenerCount("exit")).toBe(0);
     expect(owned.listenerCount("close")).toBe(0);
-    expect(processKillSpy).toHaveBeenCalledTimes(1);
+    expect(processKillSpy).toHaveBeenCalledWith(-55_555, 0);
+
+    processKillSpy.mockReset().mockImplementation(() => true);
+    const aliveLeader = Object.assign(new EventEmitter(), {
+      pid: 66_666,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(),
+    }) as unknown as ChildProcess;
+    killTree(aliveLeader, { ownedProcessGroup: true, graceMs: 40 });
+    (aliveLeader as { exitCode: number | null }).exitCode = 0;
+    aliveLeader.emit("exit", 0, null);
+    aliveLeader.emit("close", 0, null);
+    await vi.waitFor(() => expect(processKillSpy).toHaveBeenCalledWith(-66_666, "SIGKILL"), {
+      timeout: 1_000,
+    });
   });
 
   it("terminates owned process group grandchildren and escalates stubborn processes to SIGKILL", async () => {

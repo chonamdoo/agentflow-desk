@@ -43,11 +43,14 @@ describe("harness-map", () => {
     expect(resolveHarnessForProviderId("lmstudio")).toBeUndefined();
   });
 
-  it("separates ollama and lmstudio as non-spawnable local endpoints", () => {
+  it("separates ollama, lmstudio, and external agy as non-spawnable harnesses", () => {
     expect(isSpawnableHarness("ollama")).toBe(false);
     expect(isSpawnableHarness("lmstudio")).toBe(false);
+    expect(isSpawnableHarness("agy")).toBe(false);
     expect(isLocalEndpointHarness("ollama")).toBe(true);
     expect(isLocalEndpointHarness("lmstudio")).toBe(true);
+    expect(isLocalEndpointHarness("agy")).toBe(false);
+    expect(getHarnessEntry("agy")).toMatchObject({ kind: "external", spawnable: false });
 
     for (const harness of [
       "claude-code",
@@ -59,7 +62,6 @@ describe("harness-map", () => {
       "gemini_cli",
       "grok",
       "cursor",
-      "agy",
       "opencode",
       "acp",
       "generic-acp",

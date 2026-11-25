@@ -69,7 +69,6 @@ export class GeminiAdapter extends AcpFlavorAdapter {
       displayName: "Gemini CLI",
       baseCapabilities: BASE_CAPABILITIES,
       fallbackModels: fallbackGeminiModels(),
-      allowAfScope: false,
       planModeId: GEMINI_AGENT.modes.plan ?? "plan",
       ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
       ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),

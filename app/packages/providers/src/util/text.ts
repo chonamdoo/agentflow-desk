@@ -56,3 +56,18 @@ export function unixToIso(value: number | null | undefined): string | undefined 
   const ms = value < 1e12 ? value * 1000 : value;
   return new Date(ms).toISOString();
 }
+
+export function trimTailBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const buf = Buffer.from(text, "utf8").subarray(-maxBytes);
+  let start = 0;
+  while (start < buf.length && ((buf.at(start) ?? 0) & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString("utf8");
+}
+
+export function appendBoundedTail(current: string, chunk: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(chunk, "utf8") >= maxBytes) return trimTailBytes(chunk, maxBytes);
+  return trimTailBytes(current + chunk, maxBytes);
+}

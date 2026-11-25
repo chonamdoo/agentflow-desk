@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { Transform } from "node:stream";
 import { killTree } from "../util/exec";
+import { appendBoundedTail } from "../util/text";
 import type { AcpIncoming, AcpRequestId } from "./protocol";
 
 export const METHOD_NOT_FOUND = -32601;
@@ -29,11 +30,6 @@ export interface AcpRpcOptions {
   maxLineBytes?: number;
 }
 
-function trimTailBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-  return Buffer.from(text, "utf8").subarray(-maxBytes).toString("utf8");
-}
-
 export class AcpRpc {
   private nextId = 1;
   private readonly pending = new Map<
@@ -45,10 +41,11 @@ export class AcpRpc {
   private readonly lineGuard: Transform;
   private readonly onStderrData: (chunk: string) => void;
   private readonly onStdinError: () => void;
-  private readonly onChildExit: (code: number | null) => void;
+  private readonly onChildClose: (code: number | null) => void;
   private readonly onChildError: (error: Error) => void;
   private stderrTail = "";
   private exited = false;
+  private childClosed = false;
   private closing: Promise<void> | undefined;
   private closeResolveTimer: NodeJS.Timeout | undefined;
   private closeKillTimer: NodeJS.Timeout | undefined;
@@ -108,8 +105,12 @@ export class AcpRpc {
       this.appendStderr(chunk);
     };
     this.onStdinError = () => {};
-    this.onChildExit = (code: number | null) => this.finish(code);
+    this.onChildClose = (code: number | null) => {
+      this.childClosed = true;
+      this.finish(code);
+    };
     this.onChildError = (error: Error) => {
+      this.childClosed = true;
       this.appendStderr(`\n${error.message}`);
       this.finish(null);
     };
@@ -117,7 +118,7 @@ export class AcpRpc {
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", this.onStderrData);
     child.stdin.on("error", this.onStdinError);
-    child.on("exit", this.onChildExit);
+    child.on("close", this.onChildClose);
     child.on("error", this.onChildError);
   }
 
@@ -141,15 +142,15 @@ export class AcpRpc {
   }
 
   close(): Promise<void> {
-    if (this.exited) return Promise.resolve();
+    if (this.childClosed) return Promise.resolve();
     if (this.closing) return this.closing;
     this.closing = new Promise<void>((resolve) => {
       const done = () => {
-        this.child.off("exit", done);
+        this.child.off("close", done);
         this.clearCloseTimers();
         resolve();
       };
-      this.child.once("exit", done);
+      this.child.once("close", done);
       this.closeResolveTimer = setTimeout(done, 5000);
       this.closeResolveTimer.unref?.();
     });
@@ -160,14 +161,14 @@ export class AcpRpc {
     }
     this.closeKillTimer = setTimeout(() => {
       this.closeKillTimer = undefined;
-      if (!this.exited) killTree(this.child);
+      killTree(this.child);
     }, 1500);
     this.closeKillTimer.unref?.();
     return this.closing;
   }
 
   private appendStderr(chunk: string): void {
-    this.stderrTail = trimTailBytes(this.stderrTail + chunk, MAX_ACP_STDERR_BYTES);
+    this.stderrTail = appendBoundedTail(this.stderrTail, chunk, MAX_ACP_STDERR_BYTES);
   }
 
   private clearCloseTimers(): void {
@@ -238,14 +239,16 @@ export class AcpRpc {
   }
 
   private cleanup(): void {
-    this.clearCloseTimers();
+    if (this.childClosed) {
+      this.clearCloseTimers();
+    }
     this.rl.removeAllListeners();
     this.rl.close();
     this.child.stdout?.unpipe(this.lineGuard);
     this.lineGuard.destroy();
     this.child.stderr?.off("data", this.onStderrData);
     this.child.stdin?.off("error", this.onStdinError);
-    this.child.off("exit", this.onChildExit);
+    this.child.off("close", this.onChildClose);
     this.child.off("error", this.onChildError);
   }
 

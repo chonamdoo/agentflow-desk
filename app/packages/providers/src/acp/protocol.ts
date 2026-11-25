@@ -6,10 +6,8 @@
  * optional; everything read from the agent is checked before use.
  */
 
-/** The default protocol version CodeDen negotiates. */
 export const ACP_PROTOCOL_VERSION = 1;
 
-/** Default accepted ACP protocol versions. */
 export const DEFAULT_ACP_PROTOCOL_VERSIONS: readonly number[] = [ACP_PROTOCOL_VERSION];
 
 export type AcpRequestId = number | string;

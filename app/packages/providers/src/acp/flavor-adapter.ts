@@ -7,19 +7,20 @@ import type {
 import type { ProviderAdapter, ProviderSession } from "../adapter";
 import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
-import { assertScopeSupported } from "../util/execution-envelope";
+import { assertScopeSupported, scopeTierForProvider } from "../util/execution-envelope";
 import { DEFAULT_MODEL_ID } from "../util/model";
 import { type AcpModel, agentCan, modeIds, modelsOf } from "./config";
 import type { AcpAgentSpec } from "./extensions";
 import type { AcpInitializeResult, AcpSessionSetup } from "./protocol";
 import { AcpSession } from "./session";
+import type { AcpResumeMethod } from "./setup";
 
 export interface AcpFlavorAdapterOptions {
   readonly id: string;
   readonly displayName: string;
   readonly baseCapabilities: ProviderCapabilities;
   readonly fallbackModels: ModelInfo[];
-  readonly allowAfScope?: boolean;
+  readonly resumeMethod?: AcpResumeMethod;
   readonly planModeId?: string;
   readonly startTimeoutMs?: number;
   readonly interruptTimeoutMs?: number;
@@ -37,7 +38,7 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
   readonly displayName: string;
   protected readonly catalog: ModelCatalog;
   protected readonly baseCapabilities: ProviderCapabilities;
-  protected readonly allowAfScope: boolean;
+  protected readonly resumeMethod: AcpResumeMethod | undefined;
   protected readonly planModeId: string | undefined;
   protected readonly startTimeoutMs: number | undefined;
   protected readonly interruptTimeoutMs: number | undefined;
@@ -49,7 +50,7 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
     this.displayName = config.displayName;
     this.baseCapabilities = config.baseCapabilities;
     this.catalog = new ModelCatalog(config.fallbackModels);
-    this.allowAfScope = config.allowAfScope === true;
+    this.resumeMethod = config.resumeMethod;
     this.planModeId = config.planModeId;
     this.startTimeoutMs = config.startTimeoutMs;
     this.interruptTimeoutMs = config.interruptTimeoutMs;
@@ -66,7 +67,9 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
       ...this.baseCapabilities,
       ...(info && caps
         ? {
-            resume: caps.loadSession === true || Boolean(caps.sessionCapabilities?.resume),
+            resume:
+              caps.loadSession === true ||
+              (this.resumeMethod === "resume" && Boolean(caps.sessionCapabilities?.resume)),
             images: caps.promptCapabilities?.image === true,
             mcp: caps.mcpCapabilities?.http === true,
             subagents: agentCan(info, "subagents"),
@@ -85,7 +88,7 @@ export abstract class AcpFlavorAdapter implements ProviderAdapter {
   }
 
   async openSession(opts: SessionOptions): Promise<ProviderSession> {
-    assertScopeSupported(this.id, this.allowAfScope ? "scoped" : "unscoped", opts.afScope);
+    assertScopeSupported(this.id, scopeTierForProvider(this.id), opts.afScope);
     const launch = await this.resolveSessionLaunch(opts);
     const session = new AcpSession(launch.sessionOptions ?? opts, {
       providerId: this.id,

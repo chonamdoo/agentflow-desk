@@ -1,10 +1,12 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ItemOf, RuntimeResponse, UserQuestion } from "@codeden/contracts";
 import { select } from "../acp/approvals";
 import type { AcpExtensionHost, AcpExtensions } from "../acp/extensions";
 import type { AcpToolFacts, AcpToolState } from "../acp/items";
 import type { AcpPermissionRequest, AcpPermissionResult, AcpToolCall } from "../acp/protocol";
+import { isSecretPath } from "../policy/paths";
+import { isProviderLoginFile } from "../policy/provider-logins";
 import { shorten, str } from "../util/text";
 
 export const GROK_KEEP_PLANNING =
@@ -350,9 +352,16 @@ function readSafePlanFile(file: string, cwd: string): string {
   const fallback = `Grok's plan is in \`${resolved}\`.`;
   if (!/\.md$/i.test(resolved)) return fallback;
   if (!isWithinDir(resolved, cwd)) return fallback;
+  if (isSecretPath(resolved) || isProviderLoginFile(resolved)) return fallback;
   try {
-    if (statSync(resolved).size > MAX_PLAN_BYTES) return fallback;
-    return readFileSync(resolved, "utf8").trim() || fallback;
+    const realCwd = realpathSync(cwd);
+    const realFile = realpathSync(resolved);
+    if (!/\.md$/i.test(realFile)) return fallback;
+    if (!isWithinDir(realFile, realCwd)) return fallback;
+    if (isSecretPath(realFile) || isProviderLoginFile(realFile)) return fallback;
+    const stat = statSync(realFile);
+    if (!stat.isFile() || stat.size > MAX_PLAN_BYTES) return fallback;
+    return readFileSync(realFile, "utf8").trim() || fallback;
   } catch {
     return fallback;
   }

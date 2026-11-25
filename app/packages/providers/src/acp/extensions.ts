@@ -103,7 +103,6 @@ export interface AcpAgentSpec {
   protocolVersions?: readonly number[];
   resumeMethod?: "load" | "resume";
   strictResume?: boolean;
-  allowAfScope?: boolean;
   envAllowKeys?: readonly string[];
   envStripKeys?: readonly string[];
 }

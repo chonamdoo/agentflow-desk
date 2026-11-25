@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   isElectronRuntime,
+  MAX_RUN_OUTPUT_BYTES,
   ownNodeEnv,
   quoteCmdArg,
   resolveExecutable,
@@ -99,6 +100,48 @@ describe("resolveExecutable", () => {
     expect(slow.timedOut).toBe(true);
     const missing = await runCommand({ kind: "native", path: "/no/such/binary" }, []);
     expect(missing.error).toBeDefined();
+  });
+
+  it("bounds stdout and stderr to MAX_RUN_OUTPUT_BYTES and strips raw process.env secrets by default", async () => {
+    const node = { kind: "native" as const, path: process.execPath };
+    const large = await runCommand(node, [
+      "-e",
+      `process.stdout.write("A".repeat(${MAX_RUN_OUTPUT_BYTES + 4096}) + "TAIL_OUT");
+       process.stderr.write("B".repeat(${MAX_RUN_OUTPUT_BYTES + 4096}) + "TAIL_ERR");`,
+    ]);
+    expect(large.code).toBe(0);
+    expect(Buffer.byteLength(large.stdout, "utf8")).toBeLessThanOrEqual(MAX_RUN_OUTPUT_BYTES);
+    expect(Buffer.byteLength(large.stderr, "utf8")).toBeLessThanOrEqual(MAX_RUN_OUTPUT_BYTES);
+    expect(large.stdout.endsWith("TAIL_OUT")).toBe(true);
+    expect(large.stderr.endsWith("TAIL_ERR")).toBe(true);
+
+    const dir = mkdtempSync(path.join(tmpdir(), "cd-exec-env-"));
+    const outFile = path.join(dir, "env.json");
+    const savedGithub = process.env.GITHUB_TOKEN;
+    const savedCodeden = process.env.CODEDEN_HOME;
+    const savedElectron = process.env.ELECTRON_RUN_AS_NODE;
+    process.env.GITHUB_TOKEN = "ghp-leak-test";
+    process.env.CODEDEN_HOME = "/tmp/codeden-secret";
+    process.env.ELECTRON_RUN_AS_NODE = "1";
+    try {
+      const envRes = await runCommand(node, [
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(process.env))`,
+      ]);
+      expect(envRes.code).toBe(0);
+      const childEnv = JSON.parse(readFileSync(outFile, "utf8")) as Record<string, string>;
+      expect(childEnv).not.toHaveProperty("GITHUB_TOKEN");
+      expect(childEnv).not.toHaveProperty("CODEDEN_HOME");
+      expect(childEnv).not.toHaveProperty("ELECTRON_RUN_AS_NODE");
+    } finally {
+      if (savedGithub === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = savedGithub;
+      if (savedCodeden === undefined) delete process.env.CODEDEN_HOME;
+      else process.env.CODEDEN_HOME = savedCodeden;
+      if (savedElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+      else process.env.ELECTRON_RUN_AS_NODE = savedElectron;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

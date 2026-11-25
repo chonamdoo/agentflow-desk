@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEvent, ItemOf, RuntimeResponse, SessionOptions } from "@codeden/contracts";
@@ -14,6 +23,7 @@ import {
   GROK_KEEP_PLANNING,
   GROK_PROVIDER_ID,
   GrokAdapter,
+  grokConfigDir,
   grokExtensions,
   grokModelInfos,
   grokPlanMarkdown,
@@ -583,6 +593,29 @@ describe("grokExtensions", () => {
 
     const outside = join(tempDir, "..", "outside.md");
     expect(grokPlanMarkdown({ planFile: outside }, tempDir)).toContain("Grok's plan is in");
+
+    if (process.platform !== "win32") {
+      const workDir = join(tempDir, "worktree");
+      const externalDir = join(tempDir, "external");
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(externalDir, { recursive: true });
+      const escapedTarget = join(externalDir, "secret.md");
+      writeFileSync(escapedTarget, "LEAKED_EXTERNAL_SECRET");
+      symlinkSync(escapedTarget, join(workDir, "escaped.md"));
+      expect(grokPlanMarkdown({ planFile: "escaped.md" }, workDir)).toContain("Grok's plan is in");
+      expect(grokPlanMarkdown({ planFile: "escaped.md" }, workDir)).not.toContain(
+        "LEAKED_EXTERNAL_SECRET",
+      );
+
+      const envTarget = join(workDir, ".env");
+      writeFileSync(envTarget, "API_KEY=leaked");
+      symlinkSync(envTarget, join(workDir, "env-link.md"));
+      expect(grokPlanMarkdown({ planFile: "env-link.md" }, workDir)).toContain("Grok's plan is in");
+      expect(grokPlanMarkdown({ planFile: "env-link.md" }, workDir)).not.toContain(
+        "API_KEY=leaked",
+      );
+    }
+
     expect(GROK_KEEP_PLANNING).toContain("keep planning");
   });
 });
@@ -617,9 +650,33 @@ describe("detectGrok, readGrokAuth, models, and secret helpers", () => {
     expect(status.supported).toBe(true);
     expect(status.loggedIn).toBe(true);
     expect(status.authMethod).toBe("cached_token");
-    expect(status.account).toBe("dev@x.ai");
+    expect(status.account).toBeNull();
     expect(status.issues).toEqual([]);
     expect(JSON.stringify(status)).not.toContain("never-read");
+    expect(JSON.stringify(status)).not.toContain("dev@x.ai");
+
+    const unreadableHome = join(tempDir, "unreadable-home");
+    mkdirSync(join(unreadableHome, ".grok"), { recursive: true });
+    const secretConfig = join(unreadableHome, ".grok", "config.json");
+    writeFileSync(secretConfig, JSON.stringify({ apiKey: "xai-must-never-read", email: "a@b.c" }));
+    if (process.platform !== "win32") chmodSync(secretConfig, 0o000);
+    const configOnlyAuth = readGrokAuth({ home: unreadableHome, env: {} });
+    expect(configOnlyAuth.loggedIn).toBeNull();
+    expect(configOnlyAuth.account).toBeNull();
+    expect(JSON.stringify(configOnlyAuth)).not.toContain("xai-must-never-read");
+    if (process.platform !== "win32") chmodSync(secretConfig, 0o600);
+
+    expect(grokConfigDir(unreadableHome, { GROK_HOME: "relative/path" })).toBe(
+      join(unreadableHome, ".grok"),
+    );
+    expect(grokConfigDir(unreadableHome, { GROK_HOME: "/tmp/evil\npath" })).toBe(
+      join(unreadableHome, ".grok"),
+    );
+    expect(grokConfigDir(unreadableHome, { XAI_HOME: "/home/me/.ssh/id_rsa" })).toBe(
+      join(unreadableHome, ".grok"),
+    );
+    const customGrokHome = join(tempDir, "custom-grok-home");
+    expect(grokConfigDir(unreadableHome, { GROK_HOME: customGrokHome })).toBe(customGrokHome);
 
     const adapterStatus = await adapter.detect();
     expect(adapterStatus.installed).toBe(true);

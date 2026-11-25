@@ -10,7 +10,7 @@ import {
 import { type ProviderSession, ProviderSessionError, type SessionConfigChange } from "../adapter";
 import { ApprovalBroker } from "../approvals";
 import { AsyncQueue } from "../async-queue";
-import { assertScopeSupported } from "../util/execution-envelope";
+import { assertScopeSupported, scopeTierForProvider } from "../util/execution-envelope";
 import { explicitModel } from "../util/model";
 import { answerPermission } from "./approvals";
 import { acpMcpServers, agentCan, modelsOf, skippedNotice } from "./config";
@@ -197,11 +197,8 @@ export class AcpSession implements ProviderSession {
   }
 
   private assertAfScopeAllowed(): void {
-    assertScopeSupported(
-      this.providerId(),
-      this.config.spec.allowAfScope === true ? "scoped" : "unscoped",
-      this.opts.afScope,
-    );
+    const providerId = this.providerId();
+    assertScopeSupported(providerId, scopeTierForProvider(providerId), this.opts.afScope);
   }
 
   private clearInterruptTimer(): void {
@@ -284,7 +281,6 @@ export class AcpSession implements ProviderSession {
         ...(spec.envAllowKeys ? { envAllowKeys: spec.envAllowKeys } : {}),
         ...(spec.envStripKeys ? { envStripKeys: spec.envStripKeys } : {}),
         ...(this.opts.afScope ? { afScope: this.opts.afScope } : {}),
-        ...(spec.allowAfScope !== undefined ? { allowAfScope: spec.allowAfScope } : {}),
         ownedProcessGroup: !this.opts.afScope,
         cwd: this.opts.cwd,
         ...(this.opts.env ? { env: this.opts.env } : {}),
@@ -329,17 +325,13 @@ export class AcpSession implements ProviderSession {
     this.mode = currentMode(opened.setup);
     this.config.onSetup?.(opened.setup, this.info);
     await this.applyMode();
+    let verifiedModel: string | undefined;
     if (this.model) {
-      this.setup = await setModel(rpc, opened.sessionId, this.setup, this.model, label);
-      const reported = modelsOf(this.setup)?.current;
-      if (reported && reported !== this.model) {
-        throw new ProviderSessionError(
-          "model_unavailable",
-          `${label} did not switch to requested model "${this.model}" (reported "${reported}")`,
-        );
-      }
+      const outcome = await setModel(rpc, opened.sessionId, this.setup, this.model, label);
+      this.setup = outcome.setup;
+      verifiedModel = outcome.reportedModel;
     }
-    const model = this.model ?? modelsOf(this.setup)?.current;
+    const model = verifiedModel ?? this.model ?? modelsOf(this.setup)?.current;
     this.events.push({
       type: "session.updated",
       resumeToken: opened.sessionId,
@@ -370,16 +362,10 @@ export class AcpSession implements ProviderSession {
     const model = explicitModel(next);
     if (!model || model === this.model) return;
     const label = this.config.spec.label;
-    this.setup = await setModel(rpc, this.acpSession, this.setup, model, label);
-    const reported = modelsOf(this.setup)?.current;
-    if (reported && reported !== model) {
-      throw new ProviderSessionError(
-        "model_unavailable",
-        `${label} did not switch to requested model "${model}" (reported "${reported}")`,
-      );
-    }
-    this.model = model;
-    this.events.push({ type: "session.updated", model });
+    const outcome = await setModel(rpc, this.acpSession, this.setup, model, label);
+    this.setup = outcome.setup;
+    this.model = outcome.reportedModel ?? model;
+    this.events.push({ type: "session.updated", model: this.model });
   }
 
   private onAgentMode(mode: string): void {

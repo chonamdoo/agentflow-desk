@@ -1,10 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ProviderIssue, ProviderStatus } from "@codeden/contracts";
+import { isSecretPath } from "../policy/paths";
 import { brokenInstallMessage, type DetectExeOptions, lookupForDetect } from "../util/detect-exe";
 import type { ResolvedCommand } from "../util/exec";
-import { parseJsonc } from "../util/jsonc";
 import {
   GROK_AUTH_METHOD_API_KEY,
   GROK_AUTH_METHOD_CACHED,
@@ -49,32 +49,33 @@ export function resolveGrokAuthMethod(opts: {
   return explicitKey ? GROK_AUTH_METHOD_API_KEY : GROK_AUTH_METHOD_CACHED;
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function sanitizeGrokHome(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || hasControlChars(trimmed) || !path.isAbsolute(trimmed)) return undefined;
+  const resolved = path.resolve(trimmed);
+  if (isSecretPath(resolved)) return undefined;
+  return resolved;
+}
+
 export function grokConfigDir(
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return env.GROK_HOME?.trim() || env.XAI_HOME?.trim() || path.join(home, ".grok");
+  return (
+    sanitizeGrokHome(env.GROK_HOME) ?? sanitizeGrokHome(env.XAI_HOME) ?? path.join(home, ".grok")
+  );
 }
 
-function readSafeAccountMeta(dir: string): {
-  hasConfig: boolean;
-  account: string | null;
-} {
-  for (const name of SAFE_CONFIG_FILES) {
-    const file = path.join(dir, name);
-    if (!existsSync(file)) continue;
-    try {
-      const parsed = parseJsonc(readFileSync(file, "utf8")) as Record<string, unknown> | undefined;
-      if (!parsed || typeof parsed !== "object") return { hasConfig: true, account: null };
-      const rawAccount = parsed.account ?? parsed.email ?? parsed.user ?? null;
-      const account =
-        typeof rawAccount === "string" && rawAccount.trim() ? rawAccount.trim() : null;
-      return { hasConfig: true, account };
-    } catch {
-      return { hasConfig: true, account: null };
-    }
-  }
-  return { hasConfig: false, account: null };
+function hasGrokConfig(dir: string): boolean {
+  return SAFE_CONFIG_FILES.some((name) => existsSync(path.join(dir, name)));
 }
 
 export function readGrokAuth(opts: GrokAuthOptions = {}): GrokAuth {
@@ -86,20 +87,19 @@ export function readGrokAuth(opts: GrokAuthOptions = {}): GrokAuth {
     };
   }
   const dir = grokConfigDir(opts.home ?? homedir(), opts.env ?? process.env);
-  const meta = readSafeAccountMeta(dir);
   const hasCachedMarker = CACHED_SESSION_MARKERS.some((file) => existsSync(path.join(dir, file)));
   if (hasCachedMarker) {
     return {
       loggedIn: true,
       authMethod: GROK_AUTH_METHOD_CACHED,
-      account: meta.account,
+      account: null,
     };
   }
-  if (meta.hasConfig) {
+  if (hasGrokConfig(dir)) {
     return {
       loggedIn: null,
       authMethod: GROK_AUTH_METHOD_CACHED,
-      account: meta.account,
+      account: null,
       note: "Grok CLI configuration found; run `grok login` if sign-in is required",
     };
   }

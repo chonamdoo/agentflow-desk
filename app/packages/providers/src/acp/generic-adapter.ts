@@ -1,3 +1,5 @@
+import { existsSync, realpathSync } from "node:fs";
+import path from "node:path";
 import type {
   ModelInfo,
   ProviderCapabilities,
@@ -68,17 +70,67 @@ function fallbackGenericModels(displayName: string): ModelInfo[] {
   ];
 }
 
+const RESERVED_PROVIDER_IDS = new Set([
+  "claude",
+  "codex",
+  "gemini",
+  "grok",
+  "cursor",
+  "opencode",
+  "agy",
+  "fake",
+]);
+
+function isAgyCommandPath(target: string): boolean {
+  const trimmed = target.trim();
+  if (!trimmed) return false;
+  const candidates = [trimmed];
+  try {
+    if (existsSync(trimmed)) candidates.push(realpathSync(trimmed));
+  } catch {}
+  return candidates.some((candidate) => {
+    const base = path.win32.basename(candidate).replace(/\.(exe|cmd|bat|ps1|sh|js|mjs|cjs)$/i, "");
+    return base.toLowerCase() === "agy";
+  });
+}
+
+function isAgyExecutable(exe: ResolvedCommand): boolean {
+  return isAgyCommandPath(exe.path) || (exe.kind === "node-script" && isAgyCommandPath(exe.script));
+}
+
+export function assertGenericAcpAllowed(
+  config: Pick<GenericAcpConfig, "id" | "command">,
+  executable?: ResolvedCommand,
+): void {
+  const normalizedId = config.id.trim().toLowerCase();
+  if (!normalizedId || RESERVED_PROVIDER_IDS.has(normalizedId)) {
+    throw new ProviderSessionError(
+      "unsupported",
+      `GenericAcpAdapter cannot use reserved provider id "${config.id}".`,
+      "setup",
+    );
+  }
+  if (isAgyCommandPath(config.command) || (executable && isAgyExecutable(executable))) {
+    throw new ProviderSessionError(
+      "unsupported",
+      "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
+      "setup",
+    );
+  }
+}
+
 export class GenericAcpAdapter extends AcpFlavorAdapter {
   constructor(
     readonly config: GenericAcpConfig,
     private readonly options: GenericAcpAdapterOptions = {},
   ) {
+    assertGenericAcpAllowed(config, options.executable);
     super({
       id: config.id,
       displayName: config.displayName,
       baseCapabilities: CONSERVATIVE_CAPABILITIES,
       fallbackModels: fallbackGenericModels(config.displayName),
-      allowAfScope: false,
+      ...(config.resumeMethod ? { resumeMethod: config.resumeMethod } : {}),
       ...(config.modes?.plan ? { planModeId: config.modes.plan } : {}),
       ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
       ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),
@@ -128,6 +180,18 @@ export class GenericAcpAdapter extends AcpFlavorAdapter {
       version: lookup.version,
       executablePath: exe.kind === "node-script" ? exe.script : exe.path,
     };
+    if (isAgyExecutable(exe)) {
+      return {
+        ...found,
+        issues: [
+          {
+            code: "version_unsupported",
+            message:
+              "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
+          },
+        ],
+      };
+    }
     if (
       this.config.minVersion &&
       (!lookup.version || compareVersions(lookup.version, this.config.minVersion) < 0)
@@ -193,6 +257,13 @@ export class GenericAcpAdapter extends AcpFlavorAdapter {
 
   protected async resolveSessionLaunch(): Promise<AcpSessionLaunch> {
     const { command, version } = await this.locateExecutable();
+    if (isAgyExecutable(command)) {
+      throw new ProviderSessionError(
+        "unsupported",
+        "Antigravity (agy) is external-only and cannot be launched via GenericAcpAdapter.",
+        "setup",
+      );
+    }
     if (
       this.config.minVersion &&
       (!version || compareVersions(version, this.config.minVersion) < 0)
@@ -207,7 +278,6 @@ export class GenericAcpAdapter extends AcpFlavorAdapter {
       label: this.displayName,
       args: this.config.args,
       modes: this.config.modes ?? { agent: "default" },
-      allowAfScope: false,
       ...(this.config.protocolVersions ? { protocolVersions: this.config.protocolVersions } : {}),
       ...(this.config.envAllowKeys ? { envAllowKeys: this.config.envAllowKeys } : {}),
       ...(this.config.envStripKeys ? { envStripKeys: this.config.envStripKeys } : {}),

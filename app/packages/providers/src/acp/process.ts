@@ -1,6 +1,10 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import type { ResolvedCommand } from "../util/exec";
-import { buildProviderEnv, spawnWithEnvelope } from "../util/execution-envelope";
+import {
+  buildProviderEnv,
+  scopeTierForProvider,
+  spawnWithEnvelope,
+} from "../util/execution-envelope";
 import type { AfScope } from "../util/scope";
 import { type AcpInitializeResult, DEFAULT_ACP_PROTOCOL_VERSIONS } from "./protocol";
 import { AcpRpc, AcpRpcError, type AcpRpcHandlers } from "./rpc";
@@ -21,7 +25,6 @@ export interface StartAgentOptions extends AcpEnvPolicy {
   cwd?: string;
   env?: Record<string, string>;
   afScope?: AfScope;
-  allowAfScope?: boolean;
   ownedProcessGroup?: boolean;
   timeoutMs?: number;
   protocolVersions?: readonly number[];
@@ -53,10 +56,11 @@ export async function startAgent(
     ? opts.protocolVersions
     : DEFAULT_ACP_PROTOCOL_VERSIONS;
   const requestedVersion = Math.max(...acceptedVersions);
+  const providerId = opts.providerId ?? opts.label.toLowerCase();
   const child = spawnWithEnvelope(
     {
-      providerId: opts.providerId ?? opts.label.toLowerCase(),
-      tier: opts.allowAfScope === true ? "scoped" : "unscoped",
+      providerId,
+      tier: scopeTierForProvider(providerId),
       executable: exe,
       ...(opts.afScope ? { afScope: opts.afScope } : {}),
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),

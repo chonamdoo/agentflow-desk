@@ -127,8 +127,12 @@ export function cursorLoginMessage(name = "agent"): string {
 export async function cursorAuthGuard(
   exe: ResolvedCommand,
   timeoutMs = 15_000,
+  envPolicy?: AcpEnvPolicy,
 ): Promise<string | undefined> {
-  const run = await runCommand(exe, ["--list-models"], { timeoutMs });
+  const run = await runCommand(exe, ["--list-models"], {
+    timeoutMs,
+    env: sanitizeAcpEnv({}, envPolicy),
+  });
   return cursorLoginRequired(run.code, `${run.stdout}\n${run.stderr}`)
     ? cursorLoginMessage(commandName(exe))
     : undefined;
@@ -140,7 +144,10 @@ export async function readCursorLogin(
   env: NodeJS.ProcessEnv = process.env,
   envPolicy?: AcpEnvPolicy,
 ): Promise<ReturnType<typeof parseCursorStatus>> {
-  const run = await runCommand(exe, ["status"], { timeoutMs });
+  const run = await runCommand(exe, ["status"], {
+    timeoutMs,
+    env: sanitizeAcpEnv({}, envPolicy, env),
+  });
   return parseCursorStatus(`${run.stdout}\n${run.stderr}`, run.code, env, envPolicy);
 }
 

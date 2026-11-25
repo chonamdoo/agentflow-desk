@@ -6,14 +6,16 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AcpAgentSpec } from "../src/acp/extensions";
 import { AcpFlavorAdapter } from "../src/acp/flavor-adapter";
 import { sanitizeAcpEnv, startAgent } from "../src/acp/process";
-import { AcpRpcError, MAX_ACP_STDERR_BYTES, METHOD_NOT_FOUND } from "../src/acp/rpc";
+import { AcpRpc, AcpRpcError, MAX_ACP_STDERR_BYTES, METHOD_NOT_FOUND } from "../src/acp/rpc";
 import { AcpSession } from "../src/acp/session";
+import { setModel } from "../src/acp/setup";
 import type { ProviderSession } from "../src/adapter";
 import { CursorAdapter } from "../src/cursor/adapter";
-import { parseCursorStatus } from "../src/cursor/detect";
+import { parseCursorStatus, readCursorLogin } from "../src/cursor/detect";
 import { GeminiAdapter } from "../src/gemini/adapter";
 import { parseGeminiAuth, readGeminiAuth } from "../src/gemini/auth";
-import type { ResolvedCommand } from "../src/util/exec";
+import { type ResolvedCommand, spawnResolved } from "../src/util/exec";
+import { assertScopeSupported } from "../src/util/execution-envelope";
 
 const SAMPLE_AF_SCOPE: AfScope = {
   run: "run-1",
@@ -210,7 +212,10 @@ afterEach(async () => {
 });
 
 describe("P0 afScope fail-closed governance", () => {
-  it("rejects afScope in AcpSession.start() before spawning any process when allowAfScope is not true", async () => {
+  it("rejects afScope in AcpSession.start() and assertScopeSupported() before spawning any process for non-scoped providers", async () => {
+    expect(() => assertScopeSupported("unregistered-provider", "scoped", SAMPLE_AF_SCOPE)).toThrow(
+      /does not support afScope/,
+    );
     const marker = join(dir, "spawned.marker");
     const session = new AcpSession(
       baseSessionOptions({
@@ -353,7 +358,7 @@ describe("ACP resumeMethod and fail-closed resume", () => {
         resumeToken: "tok-scoped-lost",
         env: { HARNESS_LOAD_BEHAVIOR: "fail" },
       }),
-      { executable: harness, spec: baseSpec({ allowAfScope: true }) },
+      { providerId: "claude", executable: harness, spec: baseSpec() },
     );
     sessions.push(scoped);
     await expect(scoped.start()).rejects.toMatchObject({ code: "resume_failed" });
@@ -397,7 +402,7 @@ describe("ACP strict model echo verification", () => {
     await expect(viaConfig.start()).rejects.toMatchObject({ code: "model_unavailable" });
   });
 
-  it("allows empty set_model response and rejects mismatched mid-session configure()", async () => {
+  it("does not fake currentModelId when echo is absent and rejects unadvertised silent switches", async () => {
     const okEmpty = new AcpSession(
       baseSessionOptions({
         model: "good-model",
@@ -407,6 +412,35 @@ describe("ACP strict model echo verification", () => {
     );
     sessions.push(okEmpty);
     await expect(okEmpty.start()).resolves.toBeUndefined();
+
+    const started = await startAgent(
+      harness,
+      {
+        onNotification: () => {},
+        onRequest: async () => {
+          throw new AcpRpcError(METHOD_NOT_FOUND, "unsupported");
+        },
+        onExit: () => {},
+      },
+      { args: [], label: "EmptyEchoACP", env: { HARNESS_SET_MODEL: "empty" } },
+    );
+    try {
+      const initialSetup = {
+        models: {
+          currentModelId: "auto",
+          availableModels: [{ modelId: "auto" }, { modelId: "good-model" }],
+        },
+      };
+      const outcome = await setModel(started.rpc, "s1", initialSetup, "good-model", "EmptyEchoACP");
+      expect(outcome.reportedModel).toBeUndefined();
+      expect(outcome.setup.models?.currentModelId).toBeUndefined();
+
+      await expect(
+        setModel(started.rpc, "s1", initialSetup, "unadvertised-model", "EmptyEchoACP"),
+      ).rejects.toMatchObject({ code: "model_unavailable" });
+    } finally {
+      await started.rpc.close();
+    }
 
     const midMismatch = new AcpSession(
       baseSessionOptions({
@@ -534,11 +568,98 @@ describe("ACP memory safety and env consistency", () => {
       expect(childEnv.GEMINI_API_KEY).toBe("host-gemini-key");
       expect(childEnv).not.toHaveProperty("CURSOR_API_KEY");
       expect(childEnv).not.toHaveProperty("BLOCK_ME");
+
+      const cursorScript = join(dir, "fake-cursor-status.mjs");
+      const cursorEnvOut = join(dir, "cursor-status-env.json");
+      writeFileSync(
+        cursorScript,
+        `import { writeFileSync } from "node:fs";
+         writeFileSync(${JSON.stringify(cursorEnvOut)}, JSON.stringify(process.env));
+         console.log("Logged in as dev@example.com");`,
+      );
+      const cursorAuth = await readCursorLogin(
+        { kind: "node-script", path: process.execPath, script: cursorScript },
+        5_000,
+        { PATH: process.env.PATH, CURSOR_API_KEY: "cur-secret", GITHUB_TOKEN: "gh-secret" },
+        { envAllowKeys: ["CURSOR_API_KEY"] },
+      );
+      expect(cursorAuth.loggedIn).toBe(true);
+      const cursorEnv = JSON.parse(readFileSync(cursorEnvOut, "utf8")) as Record<string, string>;
+      expect(cursorEnv.CURSOR_API_KEY).toBe("cur-secret");
+      expect(cursorEnv).not.toHaveProperty("GITHUB_TOKEN");
     } finally {
       if (savedGemini === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = savedGemini;
       if (savedCursor === undefined) delete process.env.CURSOR_API_KEY;
       else process.env.CURSOR_API_KEY = savedCursor;
     }
+  });
+
+  it("delivers final stdout JSON-RPC lines before onExit and bounds close() when child ignores SIGTERM", async () => {
+    const notifications: string[] = [];
+    let exited = false;
+    const flushChild = spawnResolved(
+      { kind: "native", path: process.execPath },
+      [
+        "-e",
+        `process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { finalLine: true } }) + "\\n");
+         process.exit(0);`,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+      { ownedProcessGroup: true },
+    );
+    await new Promise<void>((resolve) => {
+      const rpc = new AcpRpc(
+        flushChild,
+        {
+          onNotification: (msg) => notifications.push(msg.method),
+          onRequest: async () => null,
+          onExit: () => {
+            exited = true;
+            resolve();
+          },
+        },
+        "FlushACP",
+      );
+      void rpc;
+    });
+    expect(exited).toBe(true);
+    expect(notifications).toEqual(["session/update"]);
+
+    if (process.platform === "win32") return;
+    const readyFile = join(dir, "ignore-term.ready");
+    const stubborn = spawnResolved(
+      { kind: "native", path: process.execPath },
+      [
+        "-e",
+        `const { writeFileSync } = require("node:fs");
+         process.on("SIGTERM", () => {});
+         writeFileSync(${JSON.stringify(readyFile)}, "ok");
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+      { ownedProcessGroup: true },
+    );
+    await new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        if (existsSync(readyFile)) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 20);
+    });
+    const rpc = new AcpRpc(
+      stubborn,
+      {
+        onNotification: () => {},
+        onRequest: async () => null,
+        onExit: () => {},
+      },
+      "StubbornACP",
+      { maxLineBytes: 64 },
+    );
+    const closePromise = rpc.close();
+    stubborn.stdout?.push(`${"x".repeat(128)}\n`);
+    await closePromise;
   });
 });

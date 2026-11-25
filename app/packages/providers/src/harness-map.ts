@@ -1,4 +1,4 @@
-export type HarnessKind = "provider" | "local_endpoint";
+export type HarnessKind = "provider" | "local_endpoint" | "external";
 
 export type BotHarnessId =
   | "claude-code"
@@ -71,8 +71,8 @@ export const HARNESS_MAPPINGS: readonly HarnessMappingEntry[] = Object.freeze([
     harness: "agy",
     providerId: "agy",
     aliases: Object.freeze([]),
-    kind: "provider",
-    spawnable: true,
+    kind: "external",
+    spawnable: false,
   }),
   Object.freeze({
     harness: "opencode",

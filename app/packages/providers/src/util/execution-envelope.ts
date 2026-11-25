@@ -74,29 +74,44 @@ export interface PreparedSpawnInput {
 }
 
 const NATIVE_HELPER_TIMEOUT_MS = 2_000;
+const MAX_NATIVE_SCOPE_CACHE = 64;
 
-function isExecutableFile(filePath: string): boolean {
+interface NativeBinaryInfo {
+  path: string;
+  identity: string;
+}
+
+const nativeScopeCheckCache = new Map<string, ProviderSessionError | null>();
+
+function executableFileInfo(filePath: string): NativeBinaryInfo | undefined {
   try {
     const stat = statSync(filePath);
-    if (!stat.isFile()) return false;
+    if (!stat.isFile()) return undefined;
     if (process.platform !== "win32") accessSync(filePath, fsConstants.X_OK);
-    return true;
+    return {
+      path: filePath,
+      identity: `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`,
+    };
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-export function resolveNativeProviderExec(overridePath?: string): string | undefined {
+function resolveNativeProviderExecInfo(overridePath?: string): NativeBinaryInfo | undefined {
   const explicit = overridePath?.trim() || process.env.AF_PROVIDER_EXEC_PATH?.trim();
   if (explicit) {
-    return isExecutableFile(explicit) ? explicit : undefined;
+    return executableFileInfo(explicit);
   }
   if (process.env.VITEST === "true") return undefined;
   const candidate = resolve(import.meta.dirname, "../../../../../target/release/af-provider-exec");
-  return isExecutableFile(candidate) ? candidate : undefined;
+  return executableFileInfo(candidate);
 }
 
-function tryNativeScopeCheck(
+export function resolveNativeProviderExec(overridePath?: string): string | undefined {
+  return resolveNativeProviderExecInfo(overridePath)?.path;
+}
+
+function runNativeScopeCheck(
   binary: string,
   providerId: string,
   scoped: boolean,
@@ -137,8 +152,27 @@ function tryNativeScopeCheck(
   }
 }
 
+function tryNativeScopeCheck(
+  binary: NativeBinaryInfo,
+  providerId: string,
+  scoped: boolean,
+): ProviderSessionError | undefined {
+  const key = `${binary.path}\0${binary.identity}\0${providerId}\0${scoped ? "1" : "0"}`;
+  if (nativeScopeCheckCache.has(key)) {
+    return nativeScopeCheckCache.get(key) ?? undefined;
+  }
+  const result = runNativeScopeCheck(binary.path, providerId, scoped);
+  if (nativeScopeCheckCache.size >= MAX_NATIVE_SCOPE_CACHE) {
+    const oldest = nativeScopeCheckCache.keys().next().value;
+    if (oldest !== undefined) nativeScopeCheckCache.delete(oldest);
+  }
+  nativeScopeCheckCache.set(key, result ?? null);
+  return result;
+}
+
 export function scopeTierForProvider(providerId: string): ProviderScopeTier {
-  return SCOPE_TIER_BY_PROVIDER[providerId] ?? "unscoped";
+  const normalized = providerId.trim().toLowerCase();
+  return SCOPE_TIER_BY_PROVIDER[normalized] ?? "unscoped";
 }
 
 export function isPinnedAfPath(afScope?: AfScope): boolean {
@@ -158,13 +192,20 @@ export function assertScopeSupported(
   afScope?: AfScope,
   options?: { nativeExecPath?: string },
 ): void {
+  const registeredTier = scopeTierForProvider(providerId);
+  if (registeredTier === "external" || tier === "external") {
+    throw new ProviderSessionError(
+      "unsupported",
+      `Provider "${providerId}" is external-only and cannot be spawned.`,
+      "setup",
+    );
+  }
   if (!afScope) return;
-  const nativeBinary = resolveNativeProviderExec(options?.nativeExecPath);
+  const nativeBinary = resolveNativeProviderExecInfo(options?.nativeExecPath);
   if (nativeBinary) {
     const nativeError = tryNativeScopeCheck(nativeBinary, providerId, true);
     if (nativeError) throw nativeError;
   }
-  const registeredTier = SCOPE_TIER_BY_PROVIDER[providerId] ?? tier;
   if (tier !== "scoped" || registeredTier !== "scoped") {
     throw new ProviderSessionError(
       "unsupported",
