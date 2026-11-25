@@ -550,6 +550,12 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await estopBtn.click();
     await expect(statusBar).toContainText("E-STOP: OFF");
     await expect(page.getByTestId("open-create-bot-btn")).toBeEnabled();
+    await expect(page.getByTestId("bot-thread-view")).toContainText("paused");
+    await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
+    const resumeBtn = page.getByTestId("inspector-toggle-bot-state");
+    await expect(resumeBtn).toHaveText("Resume Bot");
+    await resumeBtn.click();
+    await expect(page.getByTestId("bot-thread-view")).toContainText("idle");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });
 

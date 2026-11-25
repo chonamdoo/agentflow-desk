@@ -94,14 +94,14 @@ This document defines the UI element/action inventory and executable QA scenario
   5. Open Inspector `Permissions` tab and adjust `Autonomy level` slider from `0` (`L0 Ask`) to `2` (`L2 Bounded`).
   6. Submit direct prompt `"Summarize active workspace checks"` via `bot-run-prompt-input` and `bot-run-submit-btn`.
   7. Verify run entry appears in `bot-runs-list`, reload the page (`page.reload()`), re-select the bot, and confirm run entry and `L2` autonomy persist.
-  8. Click `estop-toggle-btn` to engage E-Stop, verify disabled controls, then click `estop-toggle-btn` again to release E-Stop.
+  8. Click `estop-toggle-btn` to engage E-Stop, verify disabled controls, click `estop-toggle-btn` again to release E-Stop (fail-closed `paused` state), and resume the bot via `inspector-toggle-bot-state` (`Resume Bot`).
 - **expected**:
   - `bot-workspace` is visible with height > 0.
   - Scenario Pack installs at L0 and auto-focuses `bot-thread-view`.
   - Routine toggle persists via `PATCH /api/bots/:botId/routines/:routineId`.
   - Autonomy updates from `L0` to `L2` via `PATCH /api/bots/:botId`.
   - Direct run created via `POST /api/bots/:botId/runs` renders in `bot-runs-list` and survives full page reload via `GET /api/bots/:botId/runs`.
-  - Engaging E-Stop marks `E-STOP: ACTIVE` and disables `open-create-bot-btn` & `bot-run-prompt-input`; releasing restores `E-STOP: OFF` and re-enables controls.
+  - Engaging E-Stop marks `E-STOP: ACTIVE` and disables `open-create-bot-btn` & `bot-run-prompt-input`; releasing restores `E-STOP: OFF`, re-enables `open-create-bot-btn`, keeps previously estopped bots fail-closed `paused` (`bot-run-prompt-input` disabled) until `inspector-toggle-bot-state` (`Resume Bot`) restores `idle` and re-enables `bot-run-prompt-input`.
 - **oracle_source**: `APPROVED_CONTRACT` (`bot-workspace.tsx`, `bots.tsx`, `bots.ts`, `builtin-packs.ts`) + `SPEC` (S-03 wave assignment).
 - **required_targets**: `chromium-desktop-1440x900`
 - **cleanup**: E-Stop released at end of scenario; installed test bots isolated to E2E `CODEDEN_HOME`.
