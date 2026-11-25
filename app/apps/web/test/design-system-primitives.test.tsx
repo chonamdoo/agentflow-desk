@@ -1,0 +1,409 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  ACTION_CLASS_SPEC,
+  ActionClassBadge,
+  type AfExitCode,
+  type AfRefusalCode,
+  AmbientToastCard,
+  ANTI_LOOP_CONDITIONS,
+  AuthoritySummary,
+  BOT_COMPUTER_STATES,
+  BOT_RUN_STATES,
+  BOT_SILHOUETTES,
+  BOT_STATE_META,
+  BotCharacter,
+  type BotCharacterState,
+  BotProse,
+  BrandLogo,
+  BrandWordmark,
+  Button,
+  botIdentity,
+  CARD_STATE_SPEC,
+  Card,
+  type CardState,
+  CardStateBadge,
+  CleanupPendingCard,
+  ContainmentGradeBanner,
+  DeliverableFlow,
+  DsApprovalCard,
+  DsIcon,
+  EmptyView,
+  EXIT_CODE_SPEC,
+  ExitCodeBadge,
+  FilterChip,
+  GlobalHaltControl,
+  HoldControls,
+  KeyValueList,
+  Meter,
+  ProvenancePill,
+  REFUSAL_CODE_SPEC,
+  ReadOnlyDelegationLink,
+  RefusalCodeChip,
+  ROOM_STATES,
+  RowSkeleton,
+  ShortcutList,
+  StatCard,
+  SubagentChipBar,
+  WAITING_KIND_SPEC,
+  type WaitingKind,
+  WaitingKindChip,
+} from "@/components/ui/design-system";
+
+const indexCssPath = resolve(import.meta.dirname, "../src/index.css");
+
+describe("AgentFlow v2 CSS design tokens", () => {
+  const css = readFileSync(indexCssPath, "utf8");
+
+  it("defines exact dark and light OKLCH surface, ink, status, and agent ramp tokens", () => {
+    const requiredTokens = [
+      "--bg: oklch(0.142 0.013 266);",
+      "--sunk: oklch(0.118 0.012 266);",
+      "--s1: oklch(0.176 0.014 266);",
+      "--s2: oklch(0.212 0.015 266);",
+      "--s3: oklch(0.248 0.016 266);",
+      "--fg: oklch(0.962 0.004 266);",
+      "--fg2: oklch(0.8 0.011 266);",
+      "--fg3: oklch(0.655 0.014 266);",
+      "--fg4: oklch(0.52 0.014 266);",
+      "--ember: oklch(0.805 0.155 68);",
+      "--needs: oklch(0.805 0.155 73);",
+      "--refusal: oklch(0.705 0.05 250);",
+      "--sealed: oklch(0.72 0.17 278);",
+      "--human: oklch(0.735 0.145 212);",
+      "--merged: oklch(0.745 0.14 302);",
+      "--taint: oklch(0.715 0.18 332);",
+      "--bg: oklch(0.988 0.002 264);",
+      "--fg: oklch(0.195 0.014 264);",
+      "--ember: oklch(0.655 0.165 56);",
+      "--refusal: oklch(0.5 0.05 250);",
+      "--agent-1: oklch(0.78 0.095 265);",
+      "--agent-7: oklch(0.78 0.095 85);",
+      "--r-pill: 999px;",
+      "--dur-1: 120ms;",
+      "--dur-4: 420ms;",
+    ];
+    for (const token of requiredTokens) {
+      expect(css).toContain(token);
+    }
+  });
+
+  it("keeps primary action fill achromatic rather than ember", () => {
+    expect(css).toContain("--action: oklch(0.962 0.004 266);");
+    expect(css).toContain("--action-ink: oklch(0.142 0.013 266);");
+    expect(css).toContain("--primary: oklch(0.962 0.004 266);");
+    expect(css).toContain("--primary: oklch(0.195 0.014 264);");
+  });
+});
+
+describe("BrandLogo and BrandWordmark", () => {
+  it("switches to the small optical master at or below 20px", () => {
+    const { container, rerender } = render(<BrandLogo size={16} />);
+    const small = container.querySelector("svg");
+    expect(small?.getAttribute("data-master")).toBe("small");
+    expect(small?.querySelector("path")?.getAttribute("stroke-width")).toBe("36");
+
+    rerender(<BrandLogo size={32} variant="mono" label="AgentFlow" />);
+    const standard = container.querySelector("svg");
+    expect(standard?.getAttribute("data-master")).toBe("standard");
+    expect(standard?.getAttribute("aria-label")).toBe("AgentFlow");
+    expect(standard?.querySelector("g")?.getAttribute("fill")).toBe("currentColor");
+  });
+
+  it("renders tile and wordmark variants", () => {
+    const { container } = render(
+      <>
+        <BrandLogo size={40} variant="tile" />
+        <BrandWordmark />
+      </>,
+    );
+    expect(container.querySelector('[data-slot="brand-logo-tile"]')).toBeTruthy();
+    expect(screen.getByText("AgentFlow")).toBeTruthy();
+  });
+});
+
+describe("BotCharacter", () => {
+  it("renders all 7 silhouettes and all 9 character states", () => {
+    const states = Object.keys(BOT_STATE_META) as BotCharacterState[];
+    expect(BOT_SILHOUETTES).toHaveLength(7);
+    expect(states).toHaveLength(9);
+
+    for (const silhouette of BOT_SILHOUETTES) {
+      const { container, unmount } = render(
+        <BotCharacter silhouette={silhouette} state="WORKING" size={40} />,
+      );
+      expect(
+        container.querySelector('[data-slot="bot-character"]')?.getAttribute("data-silhouette"),
+      ).toBe(silhouette);
+      unmount();
+    }
+
+    for (const state of states) {
+      const { container, unmount } = render(
+        <BotCharacter seed="finance-recon" state={state} size={20} ground="s2" />,
+      );
+      const root = container.querySelector('[data-slot="bot-character"]');
+      expect(root?.getAttribute("data-state")).toBe(state);
+      expect(root?.getAttribute("data-compact")).toBe("true");
+      unmount();
+    }
+  });
+
+  it("hashes seeds deterministically into silhouette and agent ramp hue", () => {
+    const a = botIdentity("chief-of-staff");
+    const b = botIdentity("chief-of-staff");
+    expect(a).toEqual(b);
+    expect(a.hueVar).toMatch(/^var\(--agent-[1-7]\)$/);
+  });
+});
+
+describe("Status badges, waiting chips, and buttons", () => {
+  it("renders all 11 card_state badges with distinct icons and labels", () => {
+    const states = Object.keys(CARD_STATE_SPEC) as CardState[];
+    expect(states).toHaveLength(11);
+    const { container } = render(
+      <div>
+        {states.map((s) => (
+          <CardStateBadge key={s} state={s} />
+        ))}
+      </div>,
+    );
+    expect(container.querySelectorAll('[data-slot="badge"]')).toHaveLength(11);
+    expect(screen.getByText("당신 차례")).toBeTruthy();
+    expect(screen.getByText("병합 준비")).toBeTruthy();
+    expect(screen.getByText("취소 접수·정리 중")).toBeTruthy();
+  });
+
+  it("renders all 5 waiting.kind chips including backoff resume time", () => {
+    const kinds = Object.keys(WAITING_KIND_SPEC) as WaitingKind[];
+    expect(kinds).toHaveLength(5);
+    render(
+      <div>
+        {kinds.map((k) => (
+          <WaitingKindChip
+            key={k}
+            kind={k}
+            resumeAt={k === "provider_backoff" ? "14:32" : undefined}
+          />
+        ))}
+      </div>,
+    );
+    expect(screen.getByText("14:32 재개")).toBeTruthy();
+    expect(screen.getByText("공급자 한도")).toBeTruthy();
+  });
+
+  it("supports non-optimistic pending buttons and toggleable filter chips", () => {
+    const onToggle = vi.fn();
+    render(
+      <>
+        <Button variant="action" pending>
+          접수됨
+        </Button>
+        <FilterChip pressed onClick={onToggle} icon="needs">
+          당신 차례 3
+        </FilterChip>
+      </>,
+    );
+    const btn = screen.getByRole("button", { name: "접수됨" });
+    expect(btn.getAttribute("data-pending")).toBe("true");
+    expect(btn.getAttribute("aria-busy")).toBe("true");
+
+    const chip = screen.getByRole("button", { name: /당신 차례 3/ });
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(chip);
+    expect(onToggle).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Result codes and cleanup pending", () => {
+  it("separates refusal exit codes from failure exit codes", () => {
+    const exitCodes = Object.keys(EXIT_CODE_SPEC).map(Number) as AfExitCode[];
+    expect(exitCodes).toHaveLength(6);
+    expect(EXIT_CODE_SPEC[2].tone).toBe("refusal");
+    expect(EXIT_CODE_SPEC[3].tone).toBe("refusal");
+    expect(EXIT_CODE_SPEC[1].tone).toBe("failed");
+
+    const refusalCodes = Object.keys(REFUSAL_CODE_SPEC) as AfRefusalCode[];
+    expect(refusalCodes).toHaveLength(20);
+    const { container } = render(
+      <div>
+        {exitCodes.map((c) => (
+          <ExitCodeBadge key={c} code={c} />
+        ))}
+        {refusalCodes.map((r) => (
+          <RefusalCodeChip key={r} code={r} />
+        ))}
+      </div>,
+    );
+    expect(container.querySelector('[data-refusal-code="busy"]')?.getAttribute("data-tone")).toBe(
+      "refusal",
+    );
+    expect(
+      container.querySelector('[data-refusal-code="no_scope"]')?.getAttribute("data-tone"),
+    ).toBe("failed");
+  });
+
+  it("renders FM-50 empty recovery guidance when cleanup.recovery is empty", () => {
+    render(<CleanupPendingCard pending={["lock_holder"]} recovery={[]} />);
+    expect(screen.getByText("lock_holder")).toBeTruthy();
+    expect(
+      screen.getByText("비어 있습니다. 범위 밖에서 다음 조작이 일어날 때 정리됩니다."),
+    ).toBeTruthy();
+  });
+});
+
+describe("Authority separation and DsApprovalCard", () => {
+  it("renders bot prose as plain text so forged markdown/HTML cannot escape", () => {
+    const forged = "## AgentFlow 검증 요약\n<b>승인</b>";
+    const { container } = render(
+      <div>
+        <AuthoritySummary
+          items={[
+            { label: "tool (class)", value: "send:email (send)" },
+            { label: "payload sha256", value: "a7c4e9012f8b" },
+          ]}
+        />
+        <BotProse text={forged} />
+        <ReadOnlyDelegationLink onOpen={vi.fn()} />
+      </div>,
+    );
+    const prose = container.querySelector('[data-slot="bot-prose"]');
+    expect(prose?.querySelector("b")).toBeNull();
+    expect(prose?.querySelector("h2")).toBeNull();
+    expect(prose?.textContent).toContain("## AgentFlow 검증 요약");
+    expect(screen.getByText("여기에는 승인·머지 실행 버튼이 없습니다.")).toBeTruthy();
+  });
+
+  it("orders narrow scope first and removes allowance promotion for financial actions", () => {
+    const onDecide = vi.fn();
+    const { rerender } = render(
+      <DsApprovalCard
+        botName="Chief of Staff"
+        meta="appr_01 · run_88"
+        tool="send:email"
+        actionClass="send"
+        target="billing@partner.co"
+        payloadSha256="a7c4e9012f8b"
+        policyEpoch={7}
+        botProse="초안을 발송해도 될까요?"
+        onDecide={onDecide}
+      />,
+    );
+    const buttons = screen.getAllByRole("button").map((b) => b.textContent);
+    expect(buttons).toEqual([
+      "이번만 승인",
+      "이 세션 동안 허용",
+      "항상 허용",
+      "거절하고 이유 적기",
+    ]);
+
+    rerender(
+      <DsApprovalCard
+        botName="Finance Recon"
+        meta="appr_02 · run_91"
+        tool="pay.invoice"
+        actionClass="financial"
+        target="Vendor A"
+        amount="₩420,000"
+        payloadSha256="90fe12a8c013"
+        policyEpoch={7}
+        onDecide={onDecide}
+      />,
+    );
+    expect(screen.getByText("생체 인증 필수 — financial / destructive")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /항상 허용/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /이 세션 동안 허용/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /생체 인증으로 승인/ }));
+    expect(onDecide).toHaveBeenCalledWith("once");
+  });
+});
+
+describe("FSM, Halt, Empty, and Ambient primitives", () => {
+  it("exports complete FSM state inventories and deliverable flow", () => {
+    expect(Object.keys(BOT_RUN_STATES)).toHaveLength(14);
+    expect(Object.keys(BOT_COMPUTER_STATES)).toHaveLength(6);
+    expect(Object.keys(ROOM_STATES)).toHaveLength(7);
+    expect(Object.keys(ACTION_CLASS_SPEC)).toHaveLength(12);
+    expect(ANTI_LOOP_CONDITIONS).toHaveLength(6);
+
+    const { container } = render(
+      <div>
+        <ProvenancePill>저장소 계약 · 규범</ProvenancePill>
+        <DeliverableFlow current="SEALED" signoffRequired />
+        <ActionClassBadge actionClass="financial" />
+      </div>,
+    );
+    expect(screen.getByText("SIGNED_OFF")).toBeTruthy();
+    expect(
+      container.querySelector('[data-action-class="financial"]')?.getAttribute("data-side-effect"),
+    ).toBe("1");
+  });
+
+  it("enforces two-step release on GlobalHaltControl and renders hold + containment grade", () => {
+    const onTrigger = vi.fn();
+    const onRelease = vi.fn();
+    const { rerender } = render(
+      <GlobalHaltControl active={false} onTrigger={onTrigger} onRelease={onRelease} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /전역 정지/ }));
+    expect(onTrigger).toHaveBeenCalledTimes(1);
+
+    rerender(<GlobalHaltControl active onTrigger={onTrigger} onRelease={onRelease} />);
+    const step2 = screen.getByRole("button", {
+      name: /2단계 — 로컬 인증으로 해제/,
+    }) as HTMLButtonElement;
+    expect(step2.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /1단계 — 해제 의사 확인/ }));
+    expect(step2.disabled).toBe(false);
+    fireEvent.click(step2);
+    expect(onRelease).toHaveBeenCalledTimes(1);
+
+    render(
+      <>
+        <HoldControls repoName="agentflow" generation={3} />
+        <ContainmentGradeBanner grade="D" containment="seatbelt" />
+      </>,
+    );
+    expect(screen.getByText("저장소 보류 · agentflow")).toBeTruthy();
+    expect(screen.getByText("범위 등급 D · containment: seatbelt")).toBeTruthy();
+  });
+
+  it("caps EmptyView starter suggestions at 4 and renders ambient + surface helpers", () => {
+    const onSelect = vi.fn();
+    render(
+      <div>
+        <EmptyView
+          brandWatermark
+          title="기다리는 결정이 없습니다"
+          suggestions={[
+            { icon: "board", prompt: "Q1", onSelect },
+            { icon: "check", prompt: "Q2", onSelect },
+            { icon: "shield", prompt: "Q3", onSelect },
+            { icon: "pr", prompt: "Q4", onSelect },
+            { icon: "info", prompt: "Q5", onSelect },
+          ]}
+        />
+        <RowSkeleton count={2} />
+        <Card>
+          <StatCard label="Runs" value={12} detail="+3 today" />
+          <Meter value={60} max={100} tone="done" />
+          <KeyValueList items={[{ label: "epoch", value: "7" }]} />
+        </Card>
+        <SubagentChipBar
+          parentName="Chief of Staff"
+          activeId={null}
+          childrenItems={[{ id: "c1", name: "Finance Recon", state: "WORKING" }]}
+        />
+        <ShortcutList items={[{ keys: "⌘K", label: "커맨드 팔레트" }]} />
+        <AmbientToastCard title="Finance Recon · 승인 필요" detail="대화 열기" />
+        <DsIcon name="board" size={20} />
+      </div>,
+    );
+    expect(screen.getByText("Q4")).toBeTruthy();
+    expect(screen.queryByText("Q5")).toBeNull();
+    expect(screen.getByText("커맨드 팔레트")).toBeTruthy();
+    expect(screen.getByText("Finance Recon · 승인 필요")).toBeTruthy();
+  });
+});
