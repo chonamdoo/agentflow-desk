@@ -7,6 +7,7 @@ const repoRoot = resolve(root, "../../..");
 const assets = [
   ["../server/drizzle", "dist/drizzle"],
   ["../server/templates", "dist/templates"],
+  ["../server/src/bots/scenarios/builtin-skills", "dist/builtin-skills"],
   ["../web/dist", "dist/web"],
   ["docker", "dist/docker"],
 ];

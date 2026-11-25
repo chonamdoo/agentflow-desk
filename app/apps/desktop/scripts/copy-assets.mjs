@@ -8,6 +8,7 @@ const outDir = process.env.AFDESK_TSDOWN_OUT_DIR || "dist";
 const assets = [
   ["../server/drizzle", `${outDir}/drizzle`],
   ["../server/templates", `${outDir}/templates`],
+  ["../server/src/bots/scenarios/builtin-skills", `${outDir}/builtin-skills`],
   ["../web/dist", `${outDir}/web`],
   ["assets", `${outDir}/assets`],
   ["../../THIRD_PARTY_NOTICES.txt", `${outDir}/THIRD_PARTY_NOTICES.txt`],

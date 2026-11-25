@@ -39,7 +39,8 @@ export type BuiltinSkillId = keyof typeof BUILTIN_SKILL_EXPECTED_TREES;
 
 function resolveBuiltinSkillsRoot(): string {
   const here = fileURLToPath(new URL(".", import.meta.url));
-  return resolve(here, "builtin-skills");
+  const candidates = [resolve(here, "builtin-skills"), resolve(here, "../builtin-skills")];
+  return candidates.find((candidate) => existsSync(candidate)) ?? resolve(here, "builtin-skills");
 }
 
 function loadPinnedBuiltinSkill(skillId: BuiltinSkillId): ScenarioSkillPin {
