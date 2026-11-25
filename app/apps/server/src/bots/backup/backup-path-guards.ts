@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, constants as fsConstants, lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, rmdir, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   ALLOWED_BACKUP_ROOT_DIRS,
   ALLOWED_BACKUP_ROOT_FILES,
   FORBIDDEN_BACKUP_SEGMENTS,
+  type LiveSafetyStateSnapshot,
+  type LiveServerLockProof,
   SERVER_LOCK_FILENAME,
   SQLITE_SIDECAR_RE,
 } from "./backup-constants-and-schemas";
@@ -334,44 +336,117 @@ export function releaseOwnedServerLockSync(lockPath: string, expectedPid = proce
   }
 }
 
-export async function acquireExclusiveServerLock(lockPath: string): Promise<() => Promise<void>> {
+export interface AcquiredExclusiveServerLock {
+  readonly lockPath: string;
+  readonly proof: LiveServerLockProof;
+  readonly release: () => Promise<void>;
+}
+
+export interface LiveServerDbContext {
+  readonly proof: LiveServerLockProof;
+  readonly readSafetyState: () => LiveSafetyStateSnapshot;
+}
+
+const activeOwnedLocks = new WeakMap<
+  LiveServerLockProof,
+  {
+    readonly lockPath: string;
+    readonly dev: number | bigint;
+    readonly ino: number | bigint;
+    released: boolean;
+  }
+>();
+
+const liveServerDbContexts = new WeakMap<object, LiveServerDbContext>();
+
+export function registerLiveServerContextForDb(db: object, ctx: LiveServerDbContext): void {
+  liveServerDbContexts.set(db, ctx);
+}
+
+export function unregisterLiveServerContextForDb(db: object): void {
+  liveServerDbContexts.delete(db);
+}
+
+export function lookupLiveServerContextForDb(db: object): LiveServerDbContext | undefined {
+  return liveServerDbContexts.get(db);
+}
+
+export function verifyOwnedServerLockProof(
+  proof: LiveServerLockProof | undefined,
+  expectedLockPath: string,
+): boolean {
+  if (!proof) return false;
+  const record = activeOwnedLocks.get(proof);
+  if (!record || record.released) return false;
+  if (resolve(record.lockPath) !== resolve(expectedLockPath)) return false;
+  const st = lstatSync(record.lockPath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+  if (st.dev !== record.dev || st.ino !== record.ino) return false;
+  const raw = readFileSync(record.lockPath, "utf8");
+  return parseExclusiveLockPid(raw) === process.pid;
+}
+
+export async function acquireExclusiveServerLockHandle(
+  lockPath: string,
+): Promise<AcquiredExclusiveServerLock> {
+  const resolvedLockPath = resolve(lockPath);
   let ownedStat: { readonly dev: number | bigint; readonly ino: number | bigint } | null = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      ownedStat = await createPidLockFileViaLink(lockPath);
+      ownedStat = await createPidLockFileViaLink(resolvedLockPath);
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "EEXIST") {
-        const lockStat = await lstat(lockPath).catch(() => null);
+        const lockStat = await lstat(resolvedLockPath).catch(() => null);
         if (lockStat?.isSymbolicLink()) {
           throw new Error(
-            `Failed to acquire exclusive server lock (symlink rejected): ${lockPath}`,
+            `Failed to acquire exclusive server lock (symlink rejected): ${resolvedLockPath}`,
           );
         }
         if (attempt === 0) {
-          const reclaimed = await tryReclaimStaleExclusiveServerLock(lockPath);
+          const reclaimed = await tryReclaimStaleExclusiveServerLock(resolvedLockPath);
           if (reclaimed) continue;
         }
-        throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
+        throw new Error(
+          `Failed to acquire exclusive server lock (already held): ${resolvedLockPath}`,
+        );
       }
       throw err;
     }
   }
   if (!ownedStat) {
-    throw new Error(`Failed to acquire exclusive server lock (already held): ${lockPath}`);
+    throw new Error(`Failed to acquire exclusive server lock (already held): ${resolvedLockPath}`);
   }
   const lockedStat = ownedStat;
-  return async () => {
-    const current = await lstat(lockPath).catch(() => null);
-    if (
-      current &&
-      !current.isSymbolicLink() &&
-      current.isFile() &&
-      current.dev === lockedStat.dev &&
-      current.ino === lockedStat.ino
-    ) {
-      await unlink(lockPath).catch(() => undefined);
-    }
+  const proof: LiveServerLockProof = Object.freeze({ lockPath: resolvedLockPath });
+  const record = {
+    lockPath: resolvedLockPath,
+    dev: lockedStat.dev,
+    ino: lockedStat.ino,
+    released: false,
   };
+  activeOwnedLocks.set(proof, record);
+  return {
+    lockPath: resolvedLockPath,
+    proof,
+    release: async () => {
+      record.released = true;
+      const current = await lstat(resolvedLockPath).catch(() => null);
+      if (
+        current &&
+        !current.isSymbolicLink() &&
+        current.isFile() &&
+        current.dev === lockedStat.dev &&
+        current.ino === lockedStat.ino
+      ) {
+        await unlink(resolvedLockPath).catch(() => undefined);
+      }
+    },
+  };
+}
+
+export async function acquireExclusiveServerLock(lockPath: string): Promise<() => Promise<void>> {
+  const handle = await acquireExclusiveServerLockHandle(lockPath);
+  return handle.release;
 }

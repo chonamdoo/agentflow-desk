@@ -1044,9 +1044,13 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
         | { readonly git_sha: string; readonly verified_scope_json: string }
         | undefined;
       expect(verificationRow?.git_sha).toBe(parsedReceipt.headCommitSha);
-      expect(JSON.parse(verificationRow?.verified_scope_json ?? "{}")).toMatchObject({
-        afRunId: parsedReceipt.afRunId,
-      });
+      expect(JSON.parse(verificationRow?.verified_scope_json ?? "[]")).toEqual([
+        expect.objectContaining({
+          check: `af_run:${parsedReceipt.afRunId}`,
+          result: "done_verified",
+          gitSha: parsedReceipt.headCommitSha.slice(0, 12),
+        }),
+      ]);
     } finally {
       opened.close();
     }
@@ -1143,6 +1147,10 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
         throw new Error("Expected botPlatform and botRunDriver to be initialized on startServer");
       }
       expect(botPlatform.outboundMcpClient.getServerConfig("desk").url).toBe(`${server.url}/mcp`);
+      expect(
+        botPlatform.outboundMcpClient.getServerConfig("desk").capabilities?.extensions,
+      ).toBeUndefined();
+      expect(botPlatform.nativeSkillServerIds.has("desk")).toBe(false);
 
       const deskDiscover = await botPlatform.outboundMcpClient.discover("desk");
       expect(deskDiscover.protocolVersion).toBe("2026-07-28");
@@ -1172,9 +1180,9 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
       const nowMs = Date.now();
       server.database.client
         .prepare(
-          "INSERT INTO trigger_routine_state (routine_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, NULL, 0, 'enabled')",
+          "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, NULL, 0, 'enabled')",
         )
-        .run("rt_o10_watch");
+        .run("rt_o10_watch", "bot_o10_prod");
 
       const harness = new FakeHarness();
       const capturedPrompts: string[] = [];
@@ -1278,7 +1286,7 @@ describe("Working Bots E2E (O7, O10, L11)", () => {
         .get(changedRes.runId) as
         | { readonly git_sha: string; readonly verified_scope_json: string }
         | undefined;
-      expect(receiptRow?.git_sha).toMatch(/^[0-9a-f]{7,40}$/);
+      expect(receiptRow).toBeUndefined();
 
       await botPlatform.mcpTasksRuntime.startTaskFromToolResult({
         serverId: "desk",

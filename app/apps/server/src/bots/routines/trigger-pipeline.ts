@@ -229,7 +229,7 @@ export class SqliteTriggerDedupStore implements TriggerDedupStorePort {
       },
       { skipSchemaInit: opts.skipSchemaInit },
     );
-    if (hasTable(this.db, "trigger_routine_state")) {
+    if (!opts.skipSchemaInit && hasTable(this.db, "trigger_routine_state")) {
       if (!hasColumn(this.db, "trigger_routine_state", "bot_id")) {
         this.db.exec("ALTER TABLE trigger_routine_state ADD COLUMN bot_id TEXT");
       }

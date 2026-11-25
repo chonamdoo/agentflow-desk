@@ -313,7 +313,9 @@ function recordInstallIntentRaw(
     readonly rawFiles: readonly StoredRawBundleFile[];
   },
 ): void {
-  if (!hasInstallIntentRawTable(db)) return;
+  if (!hasInstallIntentRawTable(db)) {
+    throw new Error("p45_install_intent_raw table missing; schema migration required");
+  }
   db.prepare(
     `INSERT OR REPLACE INTO p45_install_intent_raw (
       intent_id, policy_epoch, pack_version, raw_files_json
@@ -874,29 +876,33 @@ export class ScenarioImporter {
       return validatedPreview;
     }
 
-    const stored = this.store.recordInstallIntent({
-      intentId: validatedPreview.intentId,
-      ownerId: validatedPreview.ownerId,
-      format: validatedPreview.format,
-      importerVersion: validatedPreview.importerVersion,
-      bundleSha256: validatedPreview.bundleSha256,
-      previewSha256: validatedPreview.previewSha256,
-      packSha256: validatedPreview.packSha256,
-      pack: validatedPreview.pack,
-      lossReport: validatedPreview.lossReport,
-      findings: validatedPreview.findings,
-      hasBlockers: validatedPreview.hasBlockers,
-      expiresAt: validatedPreview.expiresAt,
-      nowMs,
-    });
-    if (decoded) {
+    const stored = runInP45SavepointTx(this.db, () => {
+      const rec = this.store.recordInstallIntent({
+        intentId: validatedPreview.intentId,
+        ownerId: validatedPreview.ownerId,
+        format: validatedPreview.format,
+        importerVersion: validatedPreview.importerVersion,
+        bundleSha256: validatedPreview.bundleSha256,
+        previewSha256: validatedPreview.previewSha256,
+        packSha256: validatedPreview.packSha256,
+        pack: validatedPreview.pack,
+        lossReport: validatedPreview.lossReport,
+        findings: validatedPreview.findings,
+        hasBlockers: validatedPreview.hasBlockers,
+        expiresAt: validatedPreview.expiresAt,
+        nowMs,
+      });
+      if (!decoded) {
+        throw new Error("Decoded bundle files required to persist install intent");
+      }
       recordInstallIntentRaw(this.db, {
-        intentId: stored.intentId,
+        intentId: rec.intentId,
         policyEpoch,
         packVersion,
         rawFiles: encodeRawBundleFiles(decoded, this.secretScanner, input.externalEnvelope),
       });
-    }
+      return rec;
+    });
 
     return InstallIntentPreviewSchema.parse({
       intentId: stored.intentId,
@@ -941,7 +947,7 @@ export class ScenarioImporter {
         return { status: "rejected", code: "E_APPROVAL_REJECTED" };
       }
       const intentRaw = readInstallIntentRaw(this.db, intent.intentId);
-      if (intentRaw && intentRaw.policyEpoch !== input.policyEpoch) {
+      if (!intentRaw || intentRaw.policyEpoch !== input.policyEpoch) {
         return { status: "rejected", code: "E_APPROVAL_REJECTED" };
       }
 
@@ -954,7 +960,7 @@ export class ScenarioImporter {
       if (recomputedBundleSha !== intent.bundleSha256) {
         return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
       }
-      if (intentRaw && !rawBundleFilesMatch(intentRaw.rawFiles, decoded)) {
+      if (!rawBundleFilesMatch(intentRaw.rawFiles, decoded)) {
         return { status: "rejected", code: "E_BUNDLE_SHA_MISMATCH" };
       }
 
@@ -966,7 +972,7 @@ export class ScenarioImporter {
         return { status: "rejected", code: "E_PREVIEW_SHA_MISMATCH" };
       }
       if (
-        intentRaw?.packVersion !== undefined &&
+        intentRaw.packVersion !== undefined &&
         intentRaw.packVersion !== null &&
         intent.pack.packVersion !== intentRaw.packVersion
       ) {

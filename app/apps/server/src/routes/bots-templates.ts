@@ -45,7 +45,7 @@ export interface BotsTemplatesRoutesDeps {
   readonly homeDir?: string;
   readonly projectionDb?: ProjectionDb | (() => ProjectionDb | null | undefined);
   readonly resolveActor: (c: Context) => BotsTemplatesActor | undefined;
-  readonly buildImporter: (db: DatabaseSync) => ScenarioImporter;
+  readonly buildImporter: (db: DatabaseSync, targetBotId?: string | null) => ScenarioImporter;
   readonly linkFetchFn?: LinkFetchFn;
   readonly linkSsrfOptions?: SsrfPolicyOptions;
   readonly bringItOverFsPort?: BringItOverFsPort;
@@ -349,11 +349,12 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         );
       }
 
+      const targetBotId = parsed.data.botId ?? null;
       const pack = entry.pack;
       const files = [
         { relPath: `${pack.packId}.scenario-pack.json`, contentUtf8: JSON.stringify(pack) },
       ];
-      const importer = deps.buildImporter(deps.db);
+      const importer = deps.buildImporter(deps.db, targetBotId);
       const policyEpoch = readPolicyEpoch(deps.db);
       const preview = importer.previewInstall({
         ownerId: actor.id,
@@ -361,7 +362,6 @@ export function createBotsTemplatesRoutes(deps: BotsTemplatesRoutesDeps) {
         files,
         policyEpoch,
       });
-      const targetBotId = parsed.data.botId ?? null;
       const connectedSlots = readConnectedSlots(deps.db, targetBotId);
       const grantedCapabilities = readGrantedCapabilities(deps.db, targetBotId);
       return c.json({

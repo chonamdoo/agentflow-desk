@@ -8,11 +8,17 @@ import { presentAfDomainEvents } from "./af/realtime";
 import { createAfInboxBridge } from "./af/server-inbox";
 import { wireAfServer } from "./af/server-wiring";
 import { isAfdeskFeatureEnabled, resolveAfdeskFlags } from "./afdesk-flags";
-import { DESK_SERVER_LOCK_FILENAME } from "./bots/backup/backup-constants-and-schemas";
 import {
-  acquireExclusiveServerLock,
+  DESK_SERVER_LOCK_FILENAME,
+  type LiveServerLockProof,
+} from "./bots/backup/backup-constants-and-schemas";
+import {
+  acquireExclusiveServerLockHandle,
+  registerLiveServerContextForDb,
   releaseOwnedServerLockSync,
+  unregisterLiveServerContextForDb,
 } from "./bots/backup/backup-path-guards";
+import { readSafetyStateFromDb } from "./bots/backup/backup-sqlite-helpers";
 import { createBotPlatformWiring, recoverBotPlatformOnBoot } from "./bots/p45-wiring/adapters";
 import { P45RunDriver } from "./bots/p45-wiring/run-driver";
 import { createRunnerBotModelExecutorForBot } from "./bots/runtime/bot-live-run";
@@ -51,26 +57,28 @@ export type { RunningServer, StartServerOptions } from "./server-types";
 
 export interface DeskServerLockHandle {
   readonly lockPath: string;
+  readonly proof: LiveServerLockProof;
   release: () => Promise<void>;
 }
 
 export async function acquireDeskServerLock(homeDir: string): Promise<DeskServerLockHandle> {
   const lockPath = join(homeDir, DESK_SERVER_LOCK_FILENAME);
-  const releaseExclusive = await acquireExclusiveServerLock(lockPath);
+  const acquired = await acquireExclusiveServerLockHandle(lockPath);
   let released = false;
   const onProcessExit = () => {
     if (released) return;
     released = true;
-    releaseOwnedServerLockSync(lockPath);
+    releaseOwnedServerLockSync(acquired.lockPath);
   };
   process.once("exit", onProcessExit);
   return {
-    lockPath,
+    lockPath: acquired.lockPath,
+    proof: acquired.proof,
     release: async () => {
       if (released) return;
       released = true;
       process.off("exit", onProcessExit);
-      await releaseExclusive();
+      await acquired.release();
     },
   };
 }
@@ -122,6 +130,10 @@ async function startServerWithLock(
   const log = opts.log ?? (() => {});
   const database = openDatabase(paths.db, opts.migrationsDir);
   onDatabaseOpened(database);
+  registerLiveServerContextForDb(database.client, {
+    proof: deskLock.proof,
+    readSafetyState: () => readSafetyStateFromDb(database.client),
+  });
   const store = new EventStore(database.db);
   const settings = new SettingsStore(paths.settings);
   if (settings.reset) reportFileReset(settings.reset, FILE_RESET_NOTICES.settings, { store, log });
@@ -327,6 +339,7 @@ async function startServerWithLock(
     mcpTasksRuntime: botPlatform.mcpTasksRuntime,
     isShimAvailable: (shimId) => botPlatform.extensionHost.isShimLoaded(shimId),
     subscriptions: botPlatform.subscriptions,
+    triggerPipeline: botPlatform.triggerPipeline,
     modelExecutor: (botId) =>
       createRunnerBotModelExecutorForBot({
         db: database.client,
@@ -514,11 +527,6 @@ async function startServerWithLock(
       resources: {},
       tools: { listChanged: false },
       tasks: { list: {}, cancel: {} },
-      extensions: Object.fromEntries(
-        botPlatform.extensionHost
-          .listLoaded()
-          .map((ext) => [ext.manifest.capability, { supported: true }]),
-      ),
     },
   });
   const lock: ServerLock = {
@@ -601,6 +609,7 @@ async function startServerWithLock(
         services.projectionDb.close();
       }
       af.close();
+      unregisterLiveServerContextForDb(database.client);
       database.close();
       rmSync(paths.serverLock, { force: true });
       await deskLock.release();

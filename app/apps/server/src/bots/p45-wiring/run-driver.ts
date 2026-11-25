@@ -10,6 +10,7 @@ import {
   type WorkflowRunRecord,
 } from "@codeden/contracts/bots";
 import type { BotRealtimeBroadcaster } from "../../realtime/bot-events";
+import { cronError, nextOccurrence } from "../../services/automations/cron";
 import type { AfDelegationManager } from "../af-delegation/af-delegation";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
@@ -20,12 +21,13 @@ import {
   type ReconcileRestoreMcpTasksResult,
 } from "../mcp-tasks";
 import type { ArtifactVault } from "../receipts/receipt-validators";
+import { frameExternalData, type TriggerPipeline } from "../routines/trigger-pipeline";
 import {
   type BotModelExecutor,
   executeBotRunLive,
   finalizeCodingDelegationOutcome,
 } from "../runtime/bot-live-run";
-import { BotRunRuntime } from "../runtime/run-fsm";
+import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
 import { ProgressiveSkillLoader } from "../scenarios/progressive-skill-loader";
 import type {
   ApprovalsPort,
@@ -131,6 +133,7 @@ export interface P45RunDriverOptions {
   readonly mcpTasksRuntime?: McpTasksRuntime;
   readonly isShimAvailable?: (shimId: string) => boolean;
   readonly subscriptions?: SubscriptionManager;
+  readonly triggerPipeline?: TriggerPipeline;
   readonly modelExecutor?: BotModelExecutor | ((botId?: string) => BotModelExecutor | undefined);
   readonly broadcaster?: BotRealtimeBroadcaster;
   readonly delegationManager?: AfDelegationManager;
@@ -141,6 +144,133 @@ export interface P45RunDriverOptions {
     item: ClaimedOutboxItem,
   ) => OccurrenceDispatchOutcome | Promise<OccurrenceDispatchOutcome>;
   readonly onRunQueued?: (runId: string) => void | Promise<void>;
+}
+
+function hasDriverTable(db: DatabaseSync, tableName: string): boolean {
+  return Boolean(
+    db
+      .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName),
+  );
+}
+
+export async function pollDueScheduledBotRoutines(opts: {
+  readonly db: DatabaseSync;
+  readonly subscriptions: SubscriptionManager;
+  readonly triggerPipeline: TriggerPipeline;
+  readonly nowMs: number;
+  readonly isEstopped?: () => boolean;
+}): Promise<number> {
+  if (opts.isEstopped?.()) return 0;
+  if (!hasDriverTable(opts.db, "bot_watch_cursors") || !hasDriverTable(opts.db, "bots")) {
+    return 0;
+  }
+  const rows = opts.db
+    .prepare(
+      `SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, b.autonomy_level
+         FROM bot_watch_cursors c
+         JOIN bots b ON b.bot_id = c.bot_id
+        WHERE b.state = 'active'
+          AND c.watch_disabled = 0
+        ORDER BY c.updated_at ASC
+        LIMIT 100`,
+    )
+    .all() as unknown as Array<{
+    readonly watch_id: string;
+    readonly bot_id: string;
+    readonly routine_id: string;
+    readonly watermark_json: string;
+    readonly autonomy_level: number;
+  }>;
+  let dispatched = 0;
+  for (const row of rows) {
+    if (opts.isEstopped?.()) break;
+    let parsedWatermark: Record<string, unknown> = {};
+    try {
+      const raw = JSON.parse(row.watermark_json) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsedWatermark = raw as Record<string, unknown>;
+      }
+    } catch {
+      continue;
+    }
+    const meta =
+      parsedWatermark.routineMeta &&
+      typeof parsedWatermark.routineMeta === "object" &&
+      !Array.isArray(parsedWatermark.routineMeta)
+        ? (parsedWatermark.routineMeta as Record<string, unknown>)
+        : null;
+    if (!meta) continue;
+    const cronRaw =
+      typeof meta.cron === "string" && meta.cron.trim()
+        ? meta.cron.trim()
+        : typeof meta.cronExpr === "string" && meta.cronExpr.trim()
+          ? meta.cronExpr.trim()
+          : null;
+    if (!cronRaw) continue;
+    const tz =
+      typeof meta.timezone === "string" && meta.timezone.trim()
+        ? meta.timezone.trim()
+        : "Asia/Seoul";
+    if (cronError(cronRaw, tz)) continue;
+    if (!isRoutineActiveForOutboxDispatch(opts.db, row.bot_id, row.routine_id)) {
+      continue;
+    }
+    const dueAtMs =
+      typeof meta.nextRunAtMs === "number" && Number.isFinite(meta.nextRunAtMs)
+        ? meta.nextRunAtMs
+        : (nextOccurrence(cronRaw, tz, new Date(opts.nowMs - 60_000))?.getTime() ?? null);
+    if (dueAtMs === null || dueAtMs > opts.nowMs) {
+      continue;
+    }
+    const instruction =
+      typeof meta.promptMd === "string" && meta.promptMd.trim()
+        ? meta.promptMd.trim()
+        : typeof meta.title === "string" && meta.title.trim()
+          ? meta.title.trim()
+          : `Execute scheduled routine '${row.routine_id}'`;
+    if (!opts.triggerPipeline.getRoutine(row.routine_id)) {
+      opts.triggerPipeline.registerRoutine({
+        botId: row.bot_id,
+        routineId: row.routine_id,
+        instruction,
+        authorityCeiling: Math.min(3, Math.max(0, Number(row.autonomy_level) || 0)),
+        state: "enabled",
+      });
+    } else if (opts.triggerPipeline.getRoutine(row.routine_id)?.state !== "enabled") {
+      opts.triggerPipeline.setRoutineState(row.routine_id, "enabled");
+    }
+    const sub = opts.subscriptions.open({
+      subscriptionId: `schedule:${row.bot_id}:${row.routine_id}`,
+      botId: row.bot_id,
+      routineId: row.routine_id,
+      source: "schedule",
+    });
+    const pushRes = await sub.push({
+      triggerId: `sched_${row.routine_id}_${dueAtMs}`,
+      dedupKey: `sched:${row.bot_id}:${row.routine_id}:${dueAtMs}`,
+      payloadText: JSON.stringify({
+        routineId: row.routine_id,
+        scheduledForMs: dueAtMs,
+        instruction,
+      }),
+    });
+    const nextDueMs =
+      nextOccurrence(cronRaw, tz, new Date(Math.max(opts.nowMs, dueAtMs)))?.getTime() ?? null;
+    runInSavepointTx(opts.db, () => {
+      const nextMeta = { ...meta, nextRunAtMs: nextDueMs };
+      const nextWatermarkJson = JSON.stringify({ ...parsedWatermark, routineMeta: nextMeta });
+      opts.db
+        .prepare(
+          "UPDATE bot_watch_cursors SET watermark_json = ?, updated_at = ? WHERE watch_id = ?",
+        )
+        .run(nextWatermarkJson, opts.nowMs, row.watch_id);
+    });
+    if (pushRes.delivered && pushRes.outcome.accepted) {
+      dispatched += 1;
+    }
+  }
+  return dispatched;
 }
 
 export class P45RunDriver {
@@ -164,6 +294,7 @@ export class P45RunDriver {
   private readonly mcpTasksRuntime?: McpTasksRuntime;
   private readonly isShimAvailable?: (shimId: string) => boolean;
   private readonly subscriptions?: SubscriptionManager;
+  private readonly triggerPipeline?: TriggerPipeline;
   private modelExecutorOption?:
     | BotModelExecutor
     | ((botId?: string) => BotModelExecutor | undefined);
@@ -333,6 +464,7 @@ export class P45RunDriver {
     this.consumerOwnerId = opts.consumerOwnerId ?? "desk-run-driver";
     this.isShimAvailable = opts.isShimAvailable;
     this.subscriptions = opts.subscriptions;
+    this.triggerPipeline = opts.triggerPipeline;
     this.mcpTasksRuntime =
       opts.mcpTasksRuntime ??
       (opts.mcpClient
@@ -460,7 +592,17 @@ export class P45RunDriver {
       }
       if (parsed.delta !== undefined) {
         const label = typeof parsed.watchId === "string" ? parsed.watchId : occ.routineId;
-        return `Evaluate watch '${label}' changes:\n${JSON.stringify(parsed.delta)}`;
+        const framed = frameExternalData({
+          instruction: `Evaluate watch '${label}' changes`,
+          source: "watch",
+          trust: "untrusted",
+          routineAuthorityCeiling: occ.authorityCeiling,
+          payloadText: JSON.stringify(parsed.delta),
+          payloadSha256: null,
+        });
+        return framed.externalDataBlock
+          ? `${framed.instructionBlock}\n\n${framed.externalDataBlock}`
+          : framed.instructionBlock;
       }
     } catch (err) {
       console.error("Failed to parse occurrence payloadJson", err);
@@ -577,23 +719,29 @@ export class P45RunDriver {
     let resolved = 0;
     for (const row of rows) {
       if (this.estop.isEstopped()) break;
-      const verified = await this.delegationManager.verifyCompletion(row.delegation_id);
-      if (verified.status === "RUNNING") continue;
-      const bot = this.botStore.getBot(row.bot_id);
-      if (!bot) continue;
-      const prompt = `Coding delegation ${row.delegation_id}`;
-      finalizeCodingDelegationOutcome({
-        db: this.db,
-        bot,
-        runId: row.run_id,
-        stepId: row.step_id,
-        prompt,
-        verified,
-        vault: this.vault,
-        broadcaster: this.broadcaster,
-        now: () => this.clock.nowMs(),
-      });
-      resolved += 1;
+      try {
+        const verified = await this.delegationManager.verifyCompletion(row.delegation_id);
+        if (verified.status === "RUNNING") continue;
+        const bot = this.botStore.getBot(row.bot_id);
+        if (!bot) continue;
+        const prompt = `Coding delegation ${row.delegation_id}`;
+        const outcome = finalizeCodingDelegationOutcome({
+          db: this.db,
+          bot,
+          runId: row.run_id,
+          stepId: row.step_id,
+          prompt,
+          verified,
+          vault: this.vault,
+          broadcaster: this.broadcaster,
+          now: () => this.clock.nowMs(),
+        });
+        if (outcome) {
+          resolved += 1;
+        }
+      } catch (err) {
+        console.error("Failed to poll coding delegation", row.delegation_id, err);
+      }
     }
     return resolved;
   }
@@ -812,6 +960,15 @@ export class P45RunDriver {
       });
       const dispatchedHandoffs = await this.dispatchPendingHandoffs(nowMs);
       const progressedWorkflows = await this.progressPendingWorkflowRuns(nowMs);
+      if (this.subscriptions && this.triggerPipeline) {
+        await pollDueScheduledBotRoutines({
+          db: this.db,
+          subscriptions: this.subscriptions,
+          triggerPipeline: this.triggerPipeline,
+          nowMs,
+          isEstopped: () => this.estop.isEstopped(),
+        });
+      }
 
       const canClaimOutbox =
         this.onOccurrenceClaimed !== undefined ||

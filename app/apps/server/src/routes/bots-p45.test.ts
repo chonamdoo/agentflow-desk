@@ -13,12 +13,22 @@ import {
   WorktreeCockpitSnapshotSchema,
 } from "@codeden/contracts/bots";
 import { Hono } from "hono";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  approveRequestRecord,
+  createApprovalRequestRecord,
+} from "../bots/core/bot-approvals-store";
 import { BotStore } from "../bots/core/bot-store";
+import { createBotPlatformWiring } from "../bots/p45-wiring/adapters";
 import { PageStore } from "../bots/pages/page-store";
+import { BotRunRuntime } from "../bots/runtime/run-fsm";
+import { computeSkillPromotePayloadSha256 } from "../bots/runtime/skill-staging";
+import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
 import { WorktreeStore } from "../bots/worktrees/worktree-store";
 import { createBotComputerStreamHub } from "../bots-computer-stream";
+import { openDatabase } from "../db/client";
 import { type BotRealtimeBroadcaster, createBotRealtimeBroadcaster } from "../realtime/bot-events";
+import { runnerPort, singleRunner } from "../services/runner-port";
 import { type BotsP45Actor, registerBotsP45Routes } from "./bots-p45";
 
 function sha256(text: string): string {
@@ -862,5 +872,307 @@ describe("routes/bots-p45", () => {
     expect(pageEvents.map((e) => e.payload.action)).toEqual(["created", "updated", "revoked"]);
     expect(pageEvents[0]?.payload.pageId).toBe("page_live_1");
     expect(pageEvents[2]?.payload.visibility).toBe("private");
+  });
+
+  it("BLK-3: wires POST /api/bots/watches to botPlatform.subscriptions and triggerPipeline so abortRoutine and estop abort watches and queue wakes", async () => {
+    const homeDir = makeTempHome();
+    const opened = openDatabase(":memory:");
+    try {
+      new BotStore(opened.client, { skipSchemaInit: true }).createBot({
+        botId: "bot_watch_p45",
+        slug: "watch-p45",
+        displayName: "Watch P45 Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256("watch-p45"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      opened.client
+        .prepare(
+          "INSERT INTO trigger_routine_state (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) VALUES (?, ?, NULL, 0, 'enabled')",
+        )
+        .run("rt_p45_watch", "bot_watch_p45");
+
+      let feedItems: Array<{ id: string; price: number }> = [{ id: "i1", price: 10 }];
+      const queuedRunIds: string[] = [];
+      const botPlatform = createBotPlatformWiring({
+        db: opened.client,
+        homeDir,
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+        onTriggerRunQueued: (runId) => {
+          queuedRunIds.push(runId);
+        },
+      });
+      const app = new Hono();
+      const api = new Hono();
+      registerBotsP45Routes(api, {
+        db: opened.client,
+        homeDir,
+        botPlatform,
+        nowMs: () => 1_700_000_000_000,
+        watchFetcher: {
+          fetchText: () => JSON.stringify({ items: feedItems }),
+        },
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+        heartbeatIntervalMs: 0,
+      });
+      app.route("/api", api);
+
+      const baseRes = await app.request("/api/bots/watches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spec: {
+            watchId: "watch_p45_1",
+            botId: "bot_watch_p45",
+            routineId: "rt_p45_watch",
+            routineRev: 1,
+            sourceUrl: "https://feeds.example.com/p45.json",
+            jsonPointer: "/items",
+            itemKeyPointer: "/id",
+          },
+        }),
+      });
+      expect(baseRes.status).toBe(201);
+
+      feedItems = [
+        { id: "i1", price: 10 },
+        { id: "i2", price: 42 },
+      ];
+      const changedRes = await app.request("/api/bots/watches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spec: {
+            watchId: "watch_p45_1",
+            botId: "bot_watch_p45",
+            routineId: "rt_p45_watch",
+            routineRev: 1,
+            sourceUrl: "https://feeds.example.com/p45.json",
+            jsonPointer: "/items",
+            itemKeyPointer: "/id",
+          },
+        }),
+      });
+      expect(changedRes.status).toBe(200);
+      expect(queuedRunIds).toHaveLength(1);
+      const queuedRunId = queuedRunIds[0] ?? "";
+      const queuedOccRow = opened.client
+        .prepare("SELECT bot_id, routine_id FROM bot_occurrences WHERE run_id = ?")
+        .get(queuedRunId) as { bot_id: string; routine_id: string } | undefined;
+      expect(queuedOccRow).toEqual({
+        bot_id: "bot_watch_p45",
+        routine_id: "rt_p45_watch",
+      });
+
+      const abortedCount = botPlatform.subscriptions.abortRoutine("rt_p45_watch", "routine_paused");
+      expect(abortedCount).toBeGreaterThanOrEqual(1);
+      expect(botPlatform.triggerPipeline.setRoutineState("rt_p45_watch", "paused")).toBe(true);
+      expect(botPlatform.triggerPipeline.getRoutine("rt_p45_watch")?.state).toBe("paused");
+      feedItems = [
+        { id: "i1", price: 10 },
+        { id: "i2", price: 42 },
+        { id: "i3", price: 99 },
+      ];
+      const abortedRes = await app.request("/api/bots/watches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spec: {
+            watchId: "watch_p45_1",
+            botId: "bot_watch_p45",
+            routineId: "rt_p45_watch",
+            routineRev: 1,
+            sourceUrl: "https://feeds.example.com/p45.json",
+            jsonPointer: "/items",
+            itemKeyPointer: "/id",
+          },
+        }),
+      });
+      expect(abortedRes.status).toBe(200);
+      const abortedJson = (await abortedRes.json()) as {
+        result: { outcome: string; llmRunsTriggered: number };
+      };
+      expect(abortedJson.result.outcome).toBe("quiet_skip");
+      expect(abortedJson.result.llmRunsTriggered).toBe(0);
+      expect(queuedRunIds).toHaveLength(1);
+
+      opened.client
+        .prepare(
+          "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES ('estop', '1', ?)",
+        )
+        .run(Date.now());
+      const estopRes = await app.request("/api/bots/watches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spec: {
+            watchId: "watch_p45_1",
+            botId: "bot_watch_p45",
+            routineId: "rt_p45_watch",
+            routineRev: 1,
+            sourceUrl: "https://feeds.example.com/p45.json",
+            jsonPointer: "/items",
+            itemKeyPointer: "/id",
+          },
+        }),
+      });
+      expect(estopRes.status).toBe(409);
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("MAJ-1+MJ6: promotes and activates owner-approved staged skill into bot_skill_catalog and bot_run_skill_activations", async () => {
+    const homeDir = makeTempHome();
+    const opened = openDatabase(":memory:");
+    try {
+      new BotStore(opened.client, { skipSchemaInit: true }).createBot({
+        botId: "bot_promote_1",
+        slug: "promote-1",
+        displayName: "Promote Bot",
+        kind: "specialist",
+        role: "ops",
+        soulSha256: sha256("promote-soul"),
+        autonomyLevel: 1,
+        execTier: 1,
+      });
+      const botPlatform = createBotPlatformWiring({
+        db: opened.client,
+        homeDir,
+        resolveRepoPath: () => homeDir,
+        runners: singleRunner(runnerPort(() => undefined)),
+      });
+      const skillUri = "skill://ops-audit";
+      const skillMd = `---\nname: ops-audit\ndescription: Audit production telemetry safely\n---\nReview metrics and post concise report.\n`;
+      vi.spyOn(botPlatform.outboundMcpClient, "skillsGet").mockResolvedValue({
+        isDynamic: false,
+        skill: {
+          uri: skillUri,
+          name: "ops-audit",
+          description: "Audit production telemetry safely",
+          resources: [
+            {
+              uri: `${skillUri}/SKILL.md`,
+              digest: `sha256:${sha256(skillMd)}`,
+              size: Buffer.byteLength(skillMd, "utf8"),
+            },
+          ],
+        },
+      } as never);
+      vi.spyOn(botPlatform.outboundMcpClient, "resourcesRead").mockResolvedValue({
+        contents: [
+          {
+            uri: `${skillUri}/SKILL.md`,
+            text: skillMd,
+          },
+        ],
+      } as never);
+
+      const stagedRes = await botPlatform.skillStaging.stageAndVerifyFromMcp({
+        botId: "bot_promote_1",
+        serverId: "srv-skills",
+        skillUri,
+      });
+      if (!stagedRes.ok) {
+        throw new Error(`Expected stageAndVerifyFromMcp to succeed, got ${stagedRes.code}`);
+      }
+
+      const gitCommit = "f".repeat(40);
+      const skillId = "ops-audit";
+      const policyEpoch = 1;
+      const runId = "run_promote_1";
+      new BotRunRuntime(opened.client, {
+        vault: botPlatform.ports.vault,
+        skipSchemaInit: true,
+        approvalConsumer: { consume: () => ({ consumed: false, reason: "test" }) },
+      }).createRun({
+        runId,
+        botId: "bot_promote_1",
+        domain: "custom",
+        chainId: "chain_promote_1",
+        rootPrincipal: "owner",
+        taint: false,
+        authorityCeiling: 1,
+        policyEpoch,
+      });
+      const payloadSha256 = computeSkillPromotePayloadSha256({
+        botId: "bot_promote_1",
+        serverId: "srv-skills",
+        skillUri,
+        manifestSha256: stagedRes.staged.manifestSha256,
+        treeSha256: stagedRes.staged.treeSha256,
+        skillId,
+        gitCommit,
+        policyEpoch,
+      });
+      const nowMs = Date.now();
+      const createdApproval = createApprovalRequestRecord(
+        opened.client,
+        {
+          approvalId: "appr_promote_1",
+          botId: "bot_promote_1",
+          runId,
+          actionId: "act_promote_1",
+          actionClass: "write_scoped",
+          reversible: true,
+          tainted: false,
+          payloadSha256,
+          ttlSec: 300,
+        },
+        nowMs,
+      );
+      approveRequestRecord(opened.client, createdApproval.approvalId, {
+        channel: "desktop",
+        approvedBy: "local-human",
+        nowMs,
+      });
+
+      const app = new Hono();
+      const api = new Hono();
+      registerBotsP45Routes(api, {
+        db: opened.client,
+        homeDir,
+        botPlatform,
+        resolveActor: () => ({ kind: "desktop_owner", id: "local-human" }),
+        heartbeatIntervalMs: 0,
+      });
+      app.route("/api", api);
+
+      const promoteRes = await app.request(
+        `/api/bots/bot_promote_1/skills/staged/${stagedRes.staged.stagingId}/promote`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            approvalId: createdApproval.approvalId,
+            runId,
+            skillId,
+            gitCommit,
+            policyEpoch,
+          }),
+        },
+      );
+      expect(promoteRes.status).toBe(200);
+      const promoteJson = (await promoteRes.json()) as {
+        promoted: boolean;
+        skillId: string;
+        activated: boolean;
+      };
+      expect(promoteJson.promoted).toBe(true);
+      expect(promoteJson.skillId).toBe(skillId);
+      expect(promoteJson.activated).toBe(true);
+
+      const catalogStore = new SkillCatalogStore(opened.client, { skipSchemaInit: true });
+      const catalogEntry = catalogStore.getSkill("bot_promote_1", skillId);
+      expect(catalogEntry?.treeSha256).toBe(stagedRes.staged.treeSha256);
+      const activations = catalogStore.listActivations(runId, "bot_promote_1");
+      expect(activations).toHaveLength(1);
+      expect(activations[0]?.skillId).toBe(skillId);
+    } finally {
+      opened.close();
+    }
   });
 });

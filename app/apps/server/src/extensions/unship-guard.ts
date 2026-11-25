@@ -220,46 +220,6 @@ export function reconcileUnshippedExtensions(opts: UnshipReconcileOptions): Unsh
       }
     }
 
-    const partialFailedTaskRows = opts.db
-      .prepare(
-        `SELECT server_id, task_id, run_id, shim_id, needs_you_card_id
-           FROM bot_mcp_tasks
-          WHERE status = 'failed'
-            AND route_mode = 'shim'
-            AND shim_id IS NOT NULL
-            AND error_json LIKE '%"capability_unavailable"%'`,
-      )
-      .all() as unknown as Array<{
-      readonly server_id: string;
-      readonly task_id: string;
-      readonly run_id: string;
-      readonly shim_id: string;
-      readonly needs_you_card_id: string | null;
-    }>;
-    for (const partialTask of partialFailedTaskRows) {
-      if (isExtensionLoadedForShim(partialTask.shim_id, opts.registry, opts.loadedExtensions)) {
-        continue;
-      }
-      voidTaskApprovals(
-        partialTask.run_id,
-        partialTask.server_id,
-        partialTask.task_id,
-        partialTask.needs_you_card_id,
-      );
-      transitionRunToNeedsYou(
-        opts.db,
-        runtime,
-        partialTask.run_id,
-        {
-          code: "capability_unavailable",
-          shimId: partialTask.shim_id,
-          taskId: partialTask.task_id,
-          serverId: partialTask.server_id,
-        },
-        transitionedRunIds,
-      );
-    }
-
     const stagingRows = opts.db
       .prepare(
         `SELECT staging_id, bot_id, server_id, route_mode, shim_id, run_id, approval_id, files_json
@@ -318,45 +278,6 @@ export function reconcileUnshippedExtensions(opts: UnshipReconcileOptions): Unsh
             event: "unship_staging_needs_you",
             code: "capability_unavailable",
           }),
-        );
-      }
-    }
-
-    const rejectedShimStagings = opts.db
-      .prepare(
-        `SELECT staging_id, bot_id, server_id, route_mode, shim_id, run_id, approval_id, files_json
-           FROM bot_skill_staging
-          WHERE status = 'rejected'`,
-      )
-      .all() as unknown as NonTerminalStagingRow[];
-    for (const rej of rejectedShimStagings) {
-      const envProv = extractStagingProvenance(rej.files_json);
-      const routeMode = rej.route_mode ?? envProv.routeMode;
-      const shimId = rej.shim_id ?? envProv.shimId;
-      const runId = rej.run_id ?? envProv.runId;
-      const approvalId = rej.approval_id ?? envProv.approvalId;
-      if (routeMode === "native" || opts.nativeSkillServerIds?.has(rej.server_id)) {
-        continue;
-      }
-      if (routeMode !== "shim" && !shimId) continue;
-      const targetShimId = shimId ?? "mcp_skills_polyfill";
-      if (isExtensionLoadedForShim(targetShimId, opts.registry, opts.loadedExtensions)) {
-        continue;
-      }
-      if (approvalId) {
-        voidApprovalById(approvalId);
-      }
-      if (runId) {
-        transitionRunToNeedsYou(
-          opts.db,
-          runtime,
-          runId,
-          {
-            code: "capability_unavailable",
-            shimId: targetShimId,
-            stagingId: rej.staging_id,
-          },
-          transitionedRunIds,
         );
       }
     }

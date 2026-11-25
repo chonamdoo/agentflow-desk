@@ -39,17 +39,28 @@ import {
   assertServerNotRunning,
   ensureNoSymlinkAncestors,
   validateManifestPathsStrict,
+  verifyOwnedServerLockProof,
 } from "./backup-path-guards";
 import { mergeSqliteSanitizationReports, readLiveHomeSafetyState } from "./backup-sqlite-helpers";
 import { sanitizeAndVerifyRestoredDeskDb } from "./backup-sqlite-sanitize-p45";
 
 function normalizeLivePolicyEpochs(
-  raw: Readonly<Record<string, number>> | undefined,
+  raw: Readonly<Record<string, number>> | ReadonlyMap<string, number> | undefined,
 ): Map<string, number> {
   const map = new Map<string, number>();
   if (!raw) return map;
-  for (const [botId, value] of Object.entries(raw)) {
-    if (!Object.hasOwn(raw, botId)) continue;
+  if (raw instanceof Map) {
+    for (const [botId, value] of raw.entries()) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+        throw new RangeError(`Invalid livePolicyEpochs value for ${botId}`);
+      }
+      map.set(botId, value);
+    }
+    return map;
+  }
+  const record = raw as Readonly<Record<string, number>>;
+  for (const [botId, value] of Object.entries(record)) {
+    if (!Object.hasOwn(record, botId)) continue;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
       throw new RangeError(`Invalid livePolicyEpochs value for ${botId}`);
     }
@@ -60,7 +71,7 @@ function normalizeLivePolicyEpochs(
 
 export function applyPostRestoreSafetyState(
   snapshot: RestoreSafetySnapshot,
-  livePolicyEpochs: Readonly<Record<string, number>> = {},
+  livePolicyEpochs: Readonly<Record<string, number>> | ReadonlyMap<string, number> = {},
 ): RestoreSafetySnapshot {
   const parsed = RestoreSafetySnapshotSchema.parse(snapshot);
   const liveMap = normalizeLivePolicyEpochs(livePolicyEpochs);
@@ -209,7 +220,7 @@ export async function restoreEncryptedBackup(
       header.vaultIncluded,
     );
 
-    let verifiedRuntimeState: RestoreSafetySnapshot | undefined;
+    let rawRuntimeState: RestoreSafetySnapshot | undefined;
     for (const entry of manifest.files) {
       const hasher = createHash("sha256");
       const stateParts: Buffer[] = [];
@@ -231,10 +242,7 @@ export async function restoreEncryptedBackup(
         } catch {
           throw new Error("Restored bot-runtime-state.json is not valid JSON");
         }
-        verifiedRuntimeState = applyPostRestoreSafetyState(
-          RestoreSafetySnapshotSchema.parse(stateJson),
-          options.livePolicyEpochs,
-        );
+        rawRuntimeState = RestoreSafetySnapshotSchema.parse(stateJson);
       }
     }
     await verifyReader.verifyEof();
@@ -253,16 +261,26 @@ export async function restoreEncryptedBackup(
     await chmod(stageDir, 0o700).catch(() => undefined);
     const realStageDir = await realpath(stageDir);
     const liveHomeResolved = options.liveHomeDir ? resolve(options.liveHomeDir) : null;
-    if (liveHomeResolved) {
-      assertServerNotRunning(liveHomeResolved);
-    } else {
-      assertServerNotRunning(realTarget);
-    }
     const lockBaseDir = liveHomeResolved ?? realTarget;
     const lockPath = join(lockBaseDir, DESK_SERVER_LOCK_FILENAME);
-    const releaseLock = await acquireExclusiveServerLock(lockPath);
+    let usingOwnedLiveLock = false;
+    let releaseLock: () => Promise<void>;
+    if (options.liveServerLock) {
+      if (!liveHomeResolved || !verifyOwnedServerLockProof(options.liveServerLock, lockPath)) {
+        throw new Error(
+          `Failed to acquire exclusive server lock (invalid liveServerLock proof): ${lockPath}`,
+        );
+      }
+      usingOwnedLiveLock = true;
+      releaseLock = async () => undefined;
+    } else {
+      assertServerNotRunning(lockBaseDir);
+      releaseLock = await acquireExclusiveServerLock(lockPath);
+    }
 
     let sqliteSanitization: SqliteRestoreSanitizationReport | undefined;
+    let verifiedRuntimeState: RestoreSafetySnapshot | undefined;
+    const resolvedEpochMap = new Map<string, number>(livePolicyEpochMap);
     try {
       let mergedEstopActive = options.liveEstopActive === true;
       let mergedEstopEpoch =
@@ -271,14 +289,26 @@ export async function restoreEncryptedBackup(
         options.liveEstopEpoch >= 0
           ? options.liveEstopEpoch
           : 0;
-      const mergedEpochMap = new Map<string, number>(livePolicyEpochMap);
+      if (options.liveSafetyStateReader) {
+        const readerState = options.liveSafetyStateReader();
+        if (readerState.estopActive) mergedEstopActive = true;
+        mergedEstopEpoch = Math.max(mergedEstopEpoch, readerState.estopEpoch);
+        for (const [botId, ep] of readerState.epochs.entries()) {
+          resolvedEpochMap.set(botId, Math.max(resolvedEpochMap.get(botId) ?? 0, ep));
+        }
+      }
       if (liveHomeResolved) {
-        const liveState = readLiveHomeSafetyState(liveHomeResolved);
+        const liveState = readLiveHomeSafetyState(liveHomeResolved, {
+          skipServerRunningCheck: usingOwnedLiveLock,
+        });
         if (liveState.estopActive) mergedEstopActive = true;
         mergedEstopEpoch = Math.max(mergedEstopEpoch, liveState.estopEpoch);
         for (const [botId, ep] of liveState.epochs.entries()) {
-          mergedEpochMap.set(botId, Math.max(mergedEpochMap.get(botId) ?? 0, ep));
+          resolvedEpochMap.set(botId, Math.max(resolvedEpochMap.get(botId) ?? 0, ep));
         }
+      }
+      if (rawRuntimeState) {
+        verifiedRuntimeState = applyPostRestoreSafetyState(rawRuntimeState, resolvedEpochMap);
       }
 
       const stageCreatedDirs: string[] = [];
@@ -320,7 +350,7 @@ export async function restoreEncryptedBackup(
       for (const stagedDbPath of stagedRootDbPaths) {
         const dbReport = await sanitizeAndVerifyRestoredDeskDb(
           stagedDbPath,
-          mergedEpochMap,
+          resolvedEpochMap,
           mergedEstopActive,
           mergedEstopEpoch,
         );
@@ -336,7 +366,13 @@ export async function restoreEncryptedBackup(
       if (nonLockRecheckEntries.length > 0) {
         throw new Error("Refusing to restore into non-empty target directory");
       }
-      if (liveHomeResolved) {
+      if (usingOwnedLiveLock) {
+        if (!verifyOwnedServerLockProof(options.liveServerLock, lockPath)) {
+          throw new Error(
+            `Failed to acquire exclusive server lock (invalid liveServerLock proof): ${lockPath}`,
+          );
+        }
+      } else if (liveHomeResolved) {
         assertServerNotRunning(liveHomeResolved);
       } else {
         assertServerNotRunning(realTarget);
@@ -365,7 +401,7 @@ export async function restoreEncryptedBackup(
     const finalSafetyState =
       verifiedRuntimeState ??
       (options.postRestoreState
-        ? applyPostRestoreSafetyState(options.postRestoreState, options.livePolicyEpochs)
+        ? applyPostRestoreSafetyState(options.postRestoreState, resolvedEpochMap)
         : undefined);
 
     return {

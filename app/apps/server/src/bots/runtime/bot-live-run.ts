@@ -565,25 +565,38 @@ export function createRunnerBotModelExecutorForBot(input: {
 
 const VERIFICATION_GIT_SHA_RE = /^[0-9a-f]{7,40}$/;
 
+export interface VerificationScopeItem {
+  readonly check: string;
+  readonly gitSha: string;
+  readonly environment: string;
+  readonly result: string;
+}
+
+export interface UnverifiedScopeItem {
+  readonly check: string;
+  readonly reason: string;
+}
+
 function insertVerificationReceiptInTx(
   db: DatabaseSync,
   input: {
     readonly botId: string;
     readonly runId: string;
     readonly deliverableId: string | null;
-    readonly gitSha: string;
-    readonly verifiedScope: Readonly<Record<string, unknown>>;
-    readonly unverifiedScope: Readonly<Record<string, unknown>>;
+    readonly gitSha: string | null | undefined;
+    readonly verifiedScope: readonly VerificationScopeItem[];
+    readonly unverifiedScope: readonly UnverifiedScopeItem[];
     readonly nowMs: number;
   },
 ): string | null {
   if (!hasSqliteTable(db, "bot_verification_receipts")) {
     return null;
   }
-  const normalizedGitSha = input.gitSha.trim().toLowerCase();
-  const gitSha = VERIFICATION_GIT_SHA_RE.test(normalizedGitSha)
-    ? normalizedGitSha
-    : sha256Hex(normalizedGitSha || input.runId).slice(0, 40);
+  const normalizedGitSha =
+    typeof input.gitSha === "string" ? input.gitSha.trim().toLowerCase() : "";
+  if (!VERIFICATION_GIT_SHA_RE.test(normalizedGitSha)) {
+    return null;
+  }
   const receiptId = `vrcpt_${randomUUID().replaceAll("-", "")}`;
   db.prepare(
     `INSERT INTO bot_verification_receipts (
@@ -595,7 +608,7 @@ function insertVerificationReceiptInTx(
     input.botId,
     input.runId,
     input.deliverableId,
-    gitSha,
+    normalizedGitSha,
     JSON.stringify(input.verifiedScope),
     JSON.stringify(input.unverifiedScope),
     input.nowMs,
@@ -1272,6 +1285,10 @@ export function finalizeCodingDelegationOutcome(opts: {
   if (verified.status === "RUNNING") {
     return null;
   }
+  const initialRun = runtime.getRun(runId);
+  if (!initialRun || TERMINAL_BOT_RUN_STATES.has(initialRun.state)) {
+    return null;
+  }
   if (verified.status !== "DONE_VERIFIED") {
     const targetState =
       verified.status === "CANCELLED"
@@ -1280,7 +1297,18 @@ export function finalizeCodingDelegationOutcome(opts: {
           ? "NEEDS_YOU"
           : "FAILED";
     const endRun = runInSavepointTx(opts.db, () => {
-      if (targetState !== "NEEDS_YOU") {
+      const current = runtime.getRun(runId);
+      if (!current || TERMINAL_BOT_RUN_STATES.has(current.state)) {
+        return null;
+      }
+      const step = runtime.getStep(stepId);
+      if (
+        targetState !== "NEEDS_YOU" &&
+        step &&
+        step.state !== "succeeded" &&
+        step.state !== "failed" &&
+        step.state !== "skipped"
+      ) {
         runtime.failStep(stepId, "af_delegate", verified.reason);
       }
       const r = runtime.transitionRun(runId, targetState, { reasonCode: verified.reason });
@@ -1288,20 +1316,23 @@ export function finalizeCodingDelegationOutcome(opts: {
         state: r.state,
         errorCode: verified.reason,
       });
-      return r;
+      return { run: r, previousState: current.state };
     });
+    if (!endRun) {
+      return null;
+    }
     opts.broadcaster?.emitBotStatusChanged({
       botId: bot.botId,
-      runId: endRun.runId,
-      previousState: "WAITING_DELEGATION",
-      state: endRun.state,
+      runId: endRun.run.runId,
+      previousState: endRun.previousState,
+      state: endRun.run.state,
       reason: verified.reason,
     });
     return {
       ok: false,
       status: targetState === "ESTOPPED" ? 409 : 502,
       code: verified.reason,
-      message: `Coding delegation ${endRun.state}: ${verified.reason}`,
+      message: `Coding delegation ${endRun.run.state}: ${verified.reason}`,
     };
   }
 
@@ -1314,10 +1345,47 @@ export function finalizeCodingDelegationOutcome(opts: {
   );
   const doneSummary = `af run ${verified.receipt.afRunId} verified via run.done`;
   const doneOutcome = runInSavepointTx(opts.db, () => {
-    runtime.completeStep(stepId, {
-      outputSha256: stored.sha256,
-      outputRef: stored.vaultRef,
-    });
+    const current = runtime.getRun(runId);
+    if (!current || TERMINAL_BOT_RUN_STATES.has(current.state)) {
+      return null;
+    }
+    if (hasSqliteTable(opts.db, "bot_deliverables")) {
+      const existingSealed = opts.db
+        .prepare(
+          `SELECT deliverable_id
+             FROM bot_deliverables
+            WHERE run_id = ? AND receipt_state = 'SEALED'
+            LIMIT 1`,
+        )
+        .get(runId) as { readonly deliverable_id: string } | undefined;
+      if (existingSealed) {
+        return null;
+      }
+    }
+    const previousState = current.state;
+    if (current.state !== "RUNNING" && current.state !== "VERIFYING") {
+      runtime.transitionRun(runId, "RUNNING", { reasonCode: "af_delegation_returned" });
+    }
+    let step = runtime.getStep(stepId);
+    if (!step) {
+      step = runtime.planStep({
+        stepId,
+        runId,
+        kind: "af_delegate",
+        actionClass: "af_delegate",
+        sideEffect: true,
+        inputSha256: sha256Hex(prompt),
+      });
+    }
+    if (step.state === "planned" || step.state === "gated") {
+      step = runtime.startStep(stepId);
+    }
+    if (step.state === "executing") {
+      runtime.completeStep(stepId, {
+        outputSha256: stored.sha256,
+        outputRef: stored.vaultRef,
+      });
+    }
     const delivId = `deliv_${randomUUID().replaceAll("-", "")}`;
     runtime.registerDeliverableDraft({
       deliverableId: delivId,
@@ -1352,28 +1420,37 @@ export function finalizeCodingDelegationOutcome(opts: {
       );
     }
     const sealed = runtime.sealDeliverable(delivId);
+    const normalizedHeadSha = verified.receipt.headCommitSha.trim().toLowerCase();
     insertVerificationReceiptInTx(opts.db, {
       botId: bot.botId,
       runId,
       deliverableId: sealed.deliverableId,
-      gitSha: verified.receipt.headCommitSha.toLowerCase(),
-      verifiedScope: {
-        kind: "af_run",
-        afRunId: verified.receipt.afRunId,
-        repoId: verified.receipt.repoId,
-        runDoneEventSha256: verified.receipt.runDoneEventSha256,
-        tamperVerdictSha256: verified.receipt.tamperVerdictSha256,
-        scopeExecOutputSha256: verified.receipt.scopeExecOutputSha256,
-        artifactSha256: canonicalReceiptSha,
-      },
-      unverifiedScope: {
-        visualVerification:
-          verified.receipt.evidence.visualEvidenceSha256 !== undefined ? "attested" : "not_run",
-      },
+      gitSha: normalizedHeadSha,
+      verifiedScope: VERIFICATION_GIT_SHA_RE.test(normalizedHeadSha)
+        ? [
+            {
+              check: `af_run:${verified.receipt.afRunId}`,
+              gitSha: normalizedHeadSha.slice(0, 12),
+              environment: verified.receipt.repoId,
+              result: "done_verified",
+            },
+          ]
+        : [],
+      unverifiedScope:
+        verified.receipt.evidence.visualEvidenceSha256 !== undefined
+          ? []
+          : [
+              {
+                check: `visual_verification:${verified.receipt.afRunId}`,
+                reason: "not_run",
+              },
+            ],
       nowMs: nowFn(),
     });
-    runtime.transitionRun(runId, "RUNNING", { reasonCode: "af_delegation_returned" });
-    runtime.transitionRun(runId, "VERIFYING", { reasonCode: "af_run_done_verified" });
+    const runBeforeVerify = runtime.requireRun(runId);
+    if (runBeforeVerify.state !== "VERIFYING") {
+      runtime.transitionRun(runId, "VERIFYING", { reasonCode: "af_run_done_verified" });
+    }
     const r = runtime.transitionRun(runId, "DONE", {
       reasonCode: "af_run_done",
       metadata: {
@@ -1395,8 +1472,12 @@ export function finalizeCodingDelegationOutcome(opts: {
       vaultArtifactSha256: stored.sha256,
       artifactSha256: canonicalReceiptSha,
     });
-    return { run: r, sealed };
+    return { run: r, sealed, previousState };
   });
+
+  if (!doneOutcome) {
+    return null;
+  }
 
   if (doneOutcome.sealed.sealedSha256 && doneOutcome.sealed.sealedAt !== null) {
     opts.broadcaster?.emitDeliverableSealed({
@@ -1414,7 +1495,7 @@ export function finalizeCodingDelegationOutcome(opts: {
   opts.broadcaster?.emitBotStatusChanged({
     botId: bot.botId,
     runId: doneOutcome.run.runId,
-    previousState: "WAITING_DELEGATION",
+    previousState: doneOutcome.previousState,
     state: doneOutcome.run.state,
     reason: "af_run_done",
   });
@@ -2180,23 +2261,31 @@ export async function executeBotRunLive(
       }
 
       const sealed = runtime.sealDeliverable(deliverableId);
-      insertVerificationReceiptInTx(db, {
-        botId: bot.botId,
-        runId,
-        deliverableId: sealed.deliverableId,
-        gitSha: opts.gitSha ?? stored.sha256.slice(0, 40),
-        verifiedScope: {
-          kind: "research_report",
+      const normalizedRunGitSha =
+        typeof opts.gitSha === "string" ? opts.gitSha.trim().toLowerCase() : "";
+      if (VERIFICATION_GIT_SHA_RE.test(normalizedRunGitSha)) {
+        insertVerificationReceiptInTx(db, {
+          botId: bot.botId,
+          runId,
           deliverableId: sealed.deliverableId,
-          artifactSha256: sealed.artifactSha256,
-          sealedSha256: sealed.sealedSha256,
-          checksRun: ["output_safety", "input_digest_integrity", "deliverable_validation"],
-        },
-        unverifiedScope: {
-          codingDiffVerification: "not_applicable",
-        },
-        nowMs: nowFn(),
-      });
+          gitSha: normalizedRunGitSha,
+          verifiedScope: [
+            {
+              check: `deliverable:${sealed.deliverableId}`,
+              gitSha: normalizedRunGitSha.slice(0, 12),
+              environment: "research_report",
+              result: "sealed",
+            },
+          ],
+          unverifiedScope: [
+            {
+              check: "coding_diff_verification",
+              reason: "not_applicable",
+            },
+          ],
+          nowMs: nowFn(),
+        });
+      }
       runtime.transitionRun(runId, "VERIFYING", { reasonCode: "live_run_verifying" });
       const doneRun = runtime.transitionRun(runId, "DONE", {
         reasonCode: "live_run_completed",

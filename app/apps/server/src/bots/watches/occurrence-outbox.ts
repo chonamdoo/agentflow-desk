@@ -766,23 +766,43 @@ export function isRoutineActiveForOutboxDispatch(
           )
           .get(routineId) as { state?: string } | undefined;
         if (legacyRow) {
-          const ownedByOtherInRoutines =
-            hasTable("bot_routines") &&
-            Boolean(
-              db
-                .prepare("SELECT 1 FROM bot_routines WHERE routine_id = ? AND bot_id != ? LIMIT 1")
-                .get(routineId, botId),
-            );
-          const ownedByOtherInWatches =
-            hasTable("bot_watch_cursors") &&
-            Boolean(
-              db
-                .prepare(
-                  "SELECT 1 FROM bot_watch_cursors WHERE routine_id = ? AND bot_id != ? LIMIT 1",
-                )
-                .get(routineId, botId),
-            );
-          if (!ownedByOtherInRoutines && !ownedByOtherInWatches) {
+          const ownedByOther =
+            (hasTable("bot_routines") &&
+              Boolean(
+                db
+                  .prepare(
+                    "SELECT 1 FROM bot_routines WHERE routine_id = ? AND bot_id != ? LIMIT 1",
+                  )
+                  .get(routineId, botId),
+              )) ||
+            (hasTable("bot_watch_cursors") &&
+              Boolean(
+                db
+                  .prepare(
+                    "SELECT 1 FROM bot_watch_cursors WHERE routine_id = ? AND bot_id != ? LIMIT 1",
+                  )
+                  .get(routineId, botId),
+              ));
+          const ownedByBot =
+            !ownedByOther &&
+            (routineId.startsWith(`${botId}:`) ||
+              (hasTable("bot_routines") &&
+                Boolean(
+                  db
+                    .prepare(
+                      "SELECT 1 FROM bot_routines WHERE routine_id = ? AND bot_id = ? LIMIT 1",
+                    )
+                    .get(routineId, botId),
+                )) ||
+              (hasTable("bot_watch_cursors") &&
+                Boolean(
+                  db
+                    .prepare(
+                      "SELECT 1 FROM bot_watch_cursors WHERE routine_id = ? AND bot_id = ? LIMIT 1",
+                    )
+                    .get(routineId, botId),
+                )));
+          if (ownedByBot) {
             triggerRow = legacyRow;
           }
         }

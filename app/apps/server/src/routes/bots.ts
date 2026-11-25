@@ -14,6 +14,7 @@ import {
   GuardModeSchema,
   ImportBundleFileSchema,
   ImportFormatSchema,
+  P45_SKILL_LIMITS,
   P45DeliverableTypeSchema,
   Sha256HexSchema,
   VaultRefSchema,
@@ -42,7 +43,7 @@ import {
   ActionTicketActionSchema,
 } from "../bots/omnichannel/omnichannel-tickets";
 import { type BotPlatformWiring, engageBotPlatformEstop } from "../bots/p45-wiring/adapters";
-import type { P45RunDriver } from "../bots/p45-wiring/run-driver";
+import { type P45RunDriver, pollDueScheduledBotRoutines } from "../bots/p45-wiring/run-driver";
 import { MemoryArtifactVault } from "../bots/receipts/receipt-validators";
 import {
   BotModelExecutionError,
@@ -52,7 +53,10 @@ import {
   loadBotRoutinesSummary,
   toggleBotRoutine,
 } from "../bots/runtime/bot-dispatch";
-import { resolveBotInstructionsMd } from "../bots/runtime/bot-live-run";
+import {
+  finalizeCodingDelegationOutcome,
+  resolveBotInstructionsMd,
+} from "../bots/runtime/bot-live-run";
 import {
   appendPromptChunks,
   buildPromptPreview,
@@ -78,8 +82,14 @@ import {
   createOwnerInstallApproval,
   ScenarioImporter,
 } from "../bots/scenarios/scenario-importer";
+import { defaultP45SecretScanner, sha256Hex } from "../bots/scenarios/scenario-ports";
 import { ScenarioStore } from "../bots/scenarios/scenario-store";
-import { SkillCatalogStore } from "../bots/scenarios/skill-catalog-store";
+import {
+  type BotSkillCatalogRecord,
+  SkillCatalogStore,
+} from "../bots/scenarios/skill-catalog-store";
+import { parseSkillMarkdown } from "../bots/scenarios/skill-frontmatter";
+import { createFsSkillTreeReader } from "../bots/scenarios/skill-tree-verify";
 import {
   type BotWorktreeManager,
   BotWorktreeManagerError,
@@ -711,22 +721,17 @@ function listVerifiedConnectorSlots(
   db: DatabaseSync,
   targetBotId?: string | null,
 ): Array<{ readonly slot: string; readonly credentialed: boolean }> {
-  if (!hasTable(db, "bot_connections")) return [];
+  const cleanBotId = targetBotId?.trim();
+  if (!cleanBotId || !hasTable(db, "bot_connections")) return [];
   const capByBot = new Map<string, Set<string>>();
   if (hasTable(db, "bot_capabilities")) {
-    const capRows = targetBotId
-      ? (db
-          .prepare("SELECT bot_id, capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
-          .all(targetBotId) as Array<{
-          readonly bot_id: string;
-          readonly capability: string;
-          readonly scope_json: string;
-        }>)
-      : (db.prepare("SELECT bot_id, capability, scope_json FROM bot_capabilities").all() as Array<{
-          readonly bot_id: string;
-          readonly capability: string;
-          readonly scope_json: string;
-        }>);
+    const capRows = db
+      .prepare("SELECT bot_id, capability, scope_json FROM bot_capabilities WHERE bot_id = ?")
+      .all(cleanBotId) as Array<{
+      readonly bot_id: string;
+      readonly capability: string;
+      readonly scope_json: string;
+    }>;
     for (const r of capRows) {
       if (!isCapabilityScopeGranted(r.scope_json)) continue;
       let set = capByBot.get(r.bot_id);
@@ -737,19 +742,13 @@ function listVerifiedConnectorSlots(
       set.add(r.capability);
     }
   }
-  const connRows = targetBotId
-    ? (db
-        .prepare("SELECT bot_id, connector_id, vault_ref FROM bot_connections WHERE bot_id = ?")
-        .all(targetBotId) as Array<{
-        readonly bot_id: string;
-        readonly connector_id: string;
-        readonly vault_ref: string | null;
-      }>)
-    : (db.prepare("SELECT bot_id, connector_id, vault_ref FROM bot_connections").all() as Array<{
-        readonly bot_id: string;
-        readonly connector_id: string;
-        readonly vault_ref: string | null;
-      }>);
+  const connRows = db
+    .prepare("SELECT bot_id, connector_id, vault_ref FROM bot_connections WHERE bot_id = ?")
+    .all(cleanBotId) as Array<{
+    readonly bot_id: string;
+    readonly connector_id: string;
+    readonly vault_ref: string | null;
+  }>;
   const slotStatus = new Map<string, boolean>();
   for (const row of connRows) {
     const caps = capByBot.get(row.bot_id);
@@ -952,6 +951,7 @@ function resolveBotReviewReceipt(
   botId: string,
   deliverables: ReadonlyArray<{
     readonly deliverableId: string;
+    readonly runId: string;
     readonly type: string;
     readonly artifactSha256: string;
     readonly receiptState: string;
@@ -968,24 +968,32 @@ function resolveBotReviewReceipt(
   }> = [];
   const unverifiedScope: Array<{ readonly check: string; readonly reason: string }> = [];
 
-  let latestReceiptSha: string | null = null;
+  const receiptGitShaByDeliverableId = new Map<string, string>();
+  const receiptGitShaByRunId = new Map<string, string>();
   if (hasTable(db, "bot_verification_receipts")) {
     const receiptRows = db
       .prepare(
-        `SELECT git_sha, verified_scope_json, unverified_scope_json
+        `SELECT run_id, deliverable_id, git_sha, verified_scope_json, unverified_scope_json
            FROM bot_verification_receipts
           WHERE bot_id = ?
           ORDER BY created_at DESC
           LIMIT 10`,
       )
       .all(botId) as Array<{
+      readonly run_id: string;
+      readonly deliverable_id: string | null;
       readonly git_sha: string;
       readonly verified_scope_json: string;
       readonly unverified_scope_json: string;
     }>;
     for (const r of receiptRows) {
-      if (!latestReceiptSha && /^[0-9a-f]{7,40}$/.test(r.git_sha)) {
-        latestReceiptSha = r.git_sha;
+      if (/^[0-9a-f]{7,40}$/.test(r.git_sha)) {
+        if (r.deliverable_id && !receiptGitShaByDeliverableId.has(r.deliverable_id)) {
+          receiptGitShaByDeliverableId.set(r.deliverable_id, r.git_sha);
+        }
+        if (!receiptGitShaByRunId.has(r.run_id)) {
+          receiptGitShaByRunId.set(r.run_id, r.git_sha);
+        }
       }
       try {
         const parsedVerified = JSON.parse(r.verified_scope_json) as Array<Record<string, unknown>>;
@@ -1026,29 +1034,45 @@ function resolveBotReviewReceipt(
     }
   }
 
-  const worktreeRow = hasTable(db, "bot_worktrees")
-    ? (db
-        .prepare(
-          "SELECT commit_sha FROM bot_worktrees WHERE bot_id = ? ORDER BY updated_at DESC LIMIT 1",
-        )
-        .get(botId) as { readonly commit_sha?: string | null } | undefined)
-    : undefined;
-  const worktreeSha = /^[0-9a-f]{7,40}$/.test(worktreeRow?.commit_sha ?? "")
-    ? (worktreeRow?.commit_sha as string)
-    : latestReceiptSha;
+  const worktreeShaByRunId = new Map<string, string>();
+  if (hasTable(db, "bot_worktrees")) {
+    const wtRows = db
+      .prepare(
+        "SELECT run_id, commit_sha FROM bot_worktrees WHERE bot_id = ? ORDER BY updated_at DESC LIMIT 20",
+      )
+      .all(botId) as Array<{ readonly run_id: string; readonly commit_sha?: string | null }>;
+    for (const wt of wtRows) {
+      if (
+        !worktreeShaByRunId.has(wt.run_id) &&
+        typeof wt.commit_sha === "string" &&
+        /^[0-9a-f]{7,40}$/.test(wt.commit_sha)
+      ) {
+        worktreeShaByRunId.set(wt.run_id, wt.commit_sha);
+      }
+    }
+  }
 
   for (const d of deliverables) {
     if (d.receiptState === "SEALED") {
-      const resolvedSha =
-        worktreeSha ??
-        (/^[0-9a-f]{7,40}$/.test(d.artifactSha256) ? d.artifactSha256.slice(0, 12) : null);
+      const ownGitSha =
+        receiptGitShaByDeliverableId.get(d.deliverableId) ??
+        receiptGitShaByRunId.get(d.runId) ??
+        worktreeShaByRunId.get(d.runId) ??
+        null;
+      const ownArtifactHash = /^[0-9a-f]{64}$/i.test(d.artifactSha256)
+        ? d.artifactSha256.slice(0, 12)
+        : null;
+      const resolvedSha = ownGitSha ? ownGitSha.slice(0, 12) : ownArtifactHash;
       if (resolvedSha) {
-        verifiedScope.push({
-          check: `deliverable:${d.deliverableId}`,
-          gitSha: resolvedSha,
-          environment: d.type,
-          result: d.signoffRequired && !d.signoffApprovalId ? "sealed_pending_signoff" : "sealed",
-        });
+        const deliverableCheck = `deliverable:${d.deliverableId}`;
+        if (!verifiedScope.some((entry) => entry.check === deliverableCheck)) {
+          verifiedScope.push({
+            check: deliverableCheck,
+            gitSha: resolvedSha,
+            environment: d.type,
+            result: d.signoffRequired && !d.signoffApprovalId ? "sealed_pending_signoff" : "sealed",
+          });
+        }
       } else {
         unverifiedScope.push({
           check: `deliverable:${d.deliverableId}`,
@@ -1153,6 +1177,8 @@ const WorkspaceScanBodySchema = z.object({
 const RunBotBodySchema = z.object({
   prompt: z.string().trim().min(1).max(10_000),
   projectId: z.string().trim().min(1).max(128).optional(),
+  skillName: z.string().trim().min(1).max(128).optional(),
+  dryRun: z.boolean().optional(),
 });
 
 const PatchRoutineBodySchema = z
@@ -1181,8 +1207,260 @@ const PatchRoutineBodySchema = z
     { message: "At least one routine field is required" },
   );
 
+interface ResolvedPinnedSkillRun {
+  readonly catalog: BotSkillCatalogRecord;
+  readonly instructionsMd: string;
+  readonly instructionsBytes: number;
+}
+
+function resolvePinnedBotSkillForRun(opts: {
+  readonly db: DatabaseSync;
+  readonly botId: string;
+  readonly skillQuery: string;
+  readonly homeDir?: string;
+  readonly skillTreeFs?: ReturnType<typeof createFsSkillTreeReader>;
+}):
+  | { readonly ok: true; readonly skill: ResolvedPinnedSkillRun }
+  | {
+      readonly ok: false;
+      readonly status: 404 | 409;
+      readonly code: string;
+      readonly message: string;
+    } {
+  const query = opts.skillQuery.trim();
+  if (!query || !hasTable(opts.db, "bot_skill_catalog")) {
+    return {
+      ok: false,
+      status: 404,
+      code: "skill_not_pinned",
+      message: `Skill '${opts.skillQuery}' is not pinned for bot '${opts.botId}'`,
+    };
+  }
+  const catalogStore = new SkillCatalogStore(opts.db, { skipSchemaInit: true });
+  const allSkills = catalogStore.listSkillsForBot(opts.botId);
+  const exactIdMatch = allSkills.find((s) => s.skillId === query);
+  let catalog: BotSkillCatalogRecord | undefined = exactIdMatch;
+  if (!catalog) {
+    const nameMatches = allSkills.filter((s) => s.name.toLowerCase() === query.toLowerCase());
+    if (nameMatches.length > 1) {
+      return {
+        ok: false,
+        status: 409,
+        code: "skill_ambiguous",
+        message: `Multiple pinned skills match '${query}' for bot '${opts.botId}'`,
+      };
+    }
+    catalog = nameMatches[0];
+  }
+  if (!catalog) {
+    return {
+      ok: false,
+      status: 404,
+      code: "skill_not_pinned",
+      message: `Skill '${opts.skillQuery}' is not pinned for bot '${opts.botId}'`,
+    };
+  }
+  const skillMdEntry = catalog.manifest.find(
+    (e) => e.relPath === "SKILL.md" && e.role === "skill_md",
+  );
+  if (!skillMdEntry) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_pin_mismatch",
+      message: `Pinned skill '${catalog.skillId}' is missing SKILL.md manifest entry`,
+    };
+  }
+
+  let skillMdBytes: Buffer | null = null;
+  const fsReader =
+    opts.skillTreeFs ??
+    (opts.homeDir ? createFsSkillTreeReader(join(opts.homeDir, "bots")) : undefined);
+  const skillRoot = fsReader?.resolveSkillRoot(opts.botId, catalog.skillId) ?? null;
+  if (fsReader && skillRoot) {
+    const treeCheck = fsReader.verifyTree(skillRoot, catalog.treeSha256, catalog.manifest);
+    if (treeCheck.ok) {
+      const readRes = fsReader.readFileNoFollow(
+        skillRoot,
+        "SKILL.md",
+        P45_SKILL_LIMITS.maxFrontmatterBytes + P45_SKILL_LIMITS.maxInstructionsBytes + 1024,
+      );
+      if (!readRes.ok || readRes.sha256 !== skillMdEntry.sha256) {
+        return {
+          ok: false,
+          status: 409,
+          code: "skill_pin_mismatch",
+          message: `Pinned skill '${catalog.skillId}' digest mismatch`,
+        };
+      }
+      skillMdBytes = readRes.bytes;
+    } else if (treeCheck.reason !== "skill_root_missing") {
+      return {
+        ok: false,
+        status: 409,
+        code: "skill_pin_mismatch",
+        message: `Pinned skill '${catalog.skillId}' failed tree verification (${treeCheck.reason})`,
+      };
+    }
+  }
+
+  if (!skillMdBytes && hasTable(opts.db, "bot_skill_staging")) {
+    const stagedRow = opts.db
+      .prepare(
+        `SELECT files_json
+           FROM bot_skill_staging
+          WHERE bot_id = ? AND tree_sha256 = ? AND status = 'promoted'
+          ORDER BY updated_at DESC
+          LIMIT 1`,
+      )
+      .get(opts.botId, catalog.treeSha256) as { readonly files_json?: string } | undefined;
+    if (stagedRow?.files_json) {
+      try {
+        const parsedEnv = JSON.parse(stagedRow.files_json) as {
+          readonly files?: ReadonlyArray<{
+            readonly relPath?: unknown;
+            readonly sha256?: unknown;
+            readonly contentBase64?: unknown;
+          }>;
+        };
+        const fileEntry = parsedEnv.files?.find((f) => f.relPath === "SKILL.md");
+        if (typeof fileEntry?.contentBase64 === "string") {
+          const buf = Buffer.from(fileEntry.contentBase64, "base64");
+          if (sha256Hex(buf) !== skillMdEntry.sha256) {
+            return {
+              ok: false,
+              status: 409,
+              code: "skill_pin_mismatch",
+              message: `Promoted skill '${catalog.skillId}' SKILL.md digest mismatch`,
+            };
+          }
+          skillMdBytes = buf;
+        }
+      } catch {
+        skillMdBytes = null;
+      }
+    }
+  }
+
+  if (!skillMdBytes) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_instructions_unavailable",
+      message: `Verified instructions for pinned skill '${catalog.skillId}' are unavailable`,
+    };
+  }
+
+  let parsedMd: ReturnType<typeof parseSkillMarkdown>;
+  try {
+    parsedMd = parseSkillMarkdown(skillMdBytes);
+  } catch {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_pin_mismatch",
+      message: `Pinned skill '${catalog.skillId}' has invalid SKILL.md`,
+    };
+  }
+  if (!defaultP45SecretScanner.scan(parsedMd.instructionsMd).clean) {
+    return {
+      ok: false,
+      status: 409,
+      code: "skill_secret_detected",
+      message: `Pinned skill '${catalog.skillId}' contains blocked secret content`,
+    };
+  }
+  return {
+    ok: true,
+    skill: {
+      catalog,
+      instructionsMd: parsedMd.instructionsMd,
+      instructionsBytes: parsedMd.instructionsBytes,
+    },
+  };
+}
+
 export function createBotsRoutes(deps: BotsRoutesDeps) {
-  const activeScheduleQueue = new Map<string, RoutineScheduleEntry>();
+  const isEstopActive = (db: DatabaseSync): boolean => {
+    try {
+      const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
+        | { value?: string }
+        | undefined;
+      return row?.value === "1";
+    } catch {
+      return true;
+    }
+  };
+  let schedulePollTimer: ReturnType<typeof setInterval> | null = null;
+  let schedulePolling = false;
+  const stopSchedulePoller = (): void => {
+    if (schedulePollTimer) {
+      clearInterval(schedulePollTimer);
+      schedulePollTimer = null;
+    }
+  };
+  const hasEnabledCronSchedules = (db: DatabaseSync): boolean => {
+    if (!hasTable(db, "bot_watch_cursors") || !hasTable(db, "bots")) return false;
+    const rows = db
+      .prepare(
+        `SELECT c.watermark_json
+           FROM bot_watch_cursors c
+           JOIN bots b ON b.bot_id = c.bot_id
+          WHERE b.state = 'active' AND c.watch_disabled = 0
+          LIMIT 50`,
+      )
+      .all() as Array<{ readonly watermark_json: string }>;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.watermark_json) as {
+          readonly routineMeta?: { readonly cron?: unknown; readonly cronExpr?: unknown };
+        };
+        const cron = parsed?.routineMeta?.cron ?? parsed?.routineMeta?.cronExpr;
+        if (typeof cron === "string" && cron.trim().length > 0) {
+          return true;
+        }
+      } catch (err) {
+        console.error("Failed to parse bot_watch_cursors watermark_json", err);
+      }
+    }
+    return false;
+  };
+  const runSchedulePollTick = async (): Promise<void> => {
+    if (schedulePolling || !deps.db || !deps.botPlatform) return;
+    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+      stopSchedulePoller();
+      return;
+    }
+    schedulePolling = true;
+    try {
+      await pollDueScheduledBotRoutines({
+        db: deps.db,
+        subscriptions: deps.botPlatform.subscriptions,
+        triggerPipeline: deps.botPlatform.triggerPipeline,
+        nowMs: Date.now(),
+        isEstopped: () => (deps.db ? isEstopActive(deps.db) : true),
+      });
+    } finally {
+      schedulePolling = false;
+    }
+  };
+  const ensureSchedulePoller = (): void => {
+    if (deps.runDriver || !deps.db || !deps.botPlatform) return;
+    if (isEstopActive(deps.db) || !hasEnabledCronSchedules(deps.db)) {
+      stopSchedulePoller();
+      return;
+    }
+    if (schedulePollTimer) return;
+    schedulePollTimer = setInterval(() => {
+      void runSchedulePollTick().catch((err) => {
+        console.error("Bot routine schedule poll failed", err);
+      });
+    }, 5_000);
+    schedulePollTimer.unref?.();
+  };
+  if (deps.db && deps.botPlatform && !deps.runDriver) {
+    ensureSchedulePoller();
+  }
   const requireReadActor = (c: Context): BotRouteActor | Response => {
     const actor = deps.resolveActor(c);
     if (!actor) {
@@ -1225,17 +1503,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       );
     }
     return actor;
-  };
-
-  const isEstopActive = (db: DatabaseSync): boolean => {
-    try {
-      const row = db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
-        | { value?: string }
-        | undefined;
-      return row?.value === "1";
-    } catch {
-      return true;
-    }
   };
 
   const buildImporter = (
@@ -1418,7 +1685,8 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         homeDir: deps.homeDir,
         projectionDb: deps.projectionDb ?? undefined,
         resolveActor: deps.resolveActor,
-        buildImporter,
+        buildImporter: (database, targetBotId) =>
+          buildImporter(database, null, targetBotId ?? null),
       }),
     )
     .get("/", (c) => {
@@ -2097,6 +2365,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
 
       if (deps.botPlatform) {
+        stopSchedulePoller();
         const botPlatform = deps.botPlatform;
         const engaged = runInSavepointTx(db, () => {
           const result = engageBotPlatformEstop({ db, botPlatform, nowMs });
@@ -2125,6 +2394,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         });
       }
 
+      stopSchedulePoller();
       const engaged = runInSavepointTx(db, () => {
         const estopStore = new SqliteEstopStore(db, { now: () => nowMs });
         let beforeEpoch = 0;
@@ -2316,6 +2586,72 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         );
       }
       const botId = c.req.param("botId");
+      let workingPrompt = parsed.data.prompt.trim();
+      let isDryRun = parsed.data.dryRun === true;
+      const dryRunMatch = /^\/dry-run(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (dryRunMatch) {
+        isDryRun = true;
+        workingPrompt = (dryRunMatch[1] ?? "").trim();
+        if (!workingPrompt) {
+          return c.json(
+            {
+              error: {
+                code: "invalid_bot_run",
+                message: "Dry-run task prompt is required after /dry-run",
+              },
+            },
+            400,
+          );
+        }
+      }
+      if (/^\/(?:pause|resume|status|skills)(?:\s|$)/i.test(workingPrompt)) {
+        return c.json(
+          {
+            error: {
+              code: "slash_command_not_runnable",
+              message: "Slash control commands must invoke their dedicated bot endpoints",
+            },
+          },
+          400,
+        );
+      }
+      let requestedSkillName = parsed.data.skillName?.trim() || undefined;
+      const skillSlashMatch = /^\/skill:([^\s]+)(?:\s+([\s\S]*))?$/i.exec(workingPrompt);
+      if (skillSlashMatch) {
+        const slashSkill = skillSlashMatch[1]?.trim() ?? "";
+        if (requestedSkillName && requestedSkillName !== slashSkill) {
+          return c.json(
+            {
+              error: {
+                code: "skill_mismatch",
+                message: `Requested skillName '${requestedSkillName}' does not match '/skill:${slashSkill}'`,
+              },
+            },
+            400,
+          );
+        }
+        requestedSkillName = slashSkill;
+        workingPrompt = (skillSlashMatch[2] ?? "").trim() || `Execute pinned skill '${slashSkill}'`;
+      }
+
+      let resolvedSkill: ResolvedPinnedSkillRun | undefined;
+      if (requestedSkillName) {
+        const skillRes = resolvePinnedBotSkillForRun({
+          db: deps.db,
+          botId,
+          skillQuery: requestedSkillName,
+          homeDir: deps.homeDir,
+          skillTreeFs: deps.botPlatform?.ports.skillTreeFs,
+        });
+        if (!skillRes.ok) {
+          return c.json(
+            { error: { code: skillRes.code, message: skillRes.message } },
+            skillRes.status,
+          );
+        }
+        resolvedSkill = skillRes.skill;
+      }
+
       const hostResolution = resolveBotExecRunner(deps.db, botId, deps);
       if (!hostResolution.ok) {
         return c.json(
@@ -2323,23 +2659,63 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           hostResolution.status,
         );
       }
-      const instructionsMd = resolveSavedBotInstructionsMd(deps.db, botId);
+      if (isDryRun && !hostResolution.runner) {
+        return c.json(
+          {
+            error: {
+              code: "runner_unavailable",
+              message: "No connected runner is available for safe dry-run",
+            },
+          },
+          503,
+        );
+      }
+      const baseInstructionsMd = resolveSavedBotInstructionsMd(deps.db, botId);
+      const skillInstructionsBlock = resolvedSkill
+        ? `## Pinned Skill: ${resolvedSkill.catalog.name} (${resolvedSkill.catalog.skillId})\n${resolvedSkill.instructionsMd}`
+        : undefined;
+      const instructionsMd =
+        baseInstructionsMd && skillInstructionsBlock
+          ? `${baseInstructionsMd}\n\n${skillInstructionsBlock}`
+          : (skillInstructionsBlock ?? baseInstructionsMd);
       const modelExecutor = createRunnerBotModelExecutor(hostResolution.runner, {
         ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
       });
+      const effectivePrompt = isDryRun
+        ? `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${workingPrompt}`
+        : workingPrompt;
+      const allowedMcpTools = isDryRun
+        ? []
+        : resolvedSkill
+          ? resolvedSkill.catalog.allowedTools.includes("*")
+            ? undefined
+            : resolvedSkill.catalog.allowedTools
+          : undefined;
       const result = await executeBotRunLive({
         db: deps.db,
         botId,
-        prompt: parsed.data.prompt,
+        prompt: effectivePrompt,
         projectId: parsed.data.projectId,
         actorId: actor.id,
         vault: deps.botPlatform?.ports.vault,
         broadcaster: deps.broadcaster,
         modelExecutor,
         ...(instructionsMd !== undefined ? { instructionsMd } : {}),
+        ...(allowedMcpTools !== undefined ? { allowedMcpTools } : {}),
       });
       if (!result.ok) {
         return c.json({ error: { code: result.code, message: result.message } }, result.status);
+      }
+      if (resolvedSkill && hasTable(deps.db, "bot_run_skill_activations")) {
+        const catalogStore = new SkillCatalogStore(deps.db, { skipSchemaInit: true });
+        catalogStore.appendActivation({
+          runId: result.run.runId,
+          botId,
+          skillId: resolvedSkill.catalog.skillId,
+          treeSha256: resolvedSkill.catalog.treeSha256,
+          instructionsBytes: resolvedSkill.instructionsBytes,
+          activatedAt: Date.now(),
+        });
       }
       return c.json({ run: result.run }, 201);
     })
@@ -2483,7 +2859,6 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           nextRunAtMs,
           paused: effectivePaused,
         };
-        activeScheduleQueue.set(resolvedRoutineId, scheduleEntry);
         deps.onRoutineScheduleUpdated?.(scheduleEntry);
 
         if (deps.botPlatform?.triggerPipeline) {
@@ -2499,7 +2874,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 ? updatedMeta.promptMd
                 : (existingPipeline?.instruction ?? resolvedRoutineId),
             authorityCeiling: existingPipeline?.authorityCeiling ?? 0,
-            state: existingPipeline ? existingPipeline.state : pipelineState,
+            state: pipelineState,
             ...(existingPipeline?.hasPrecheck ? { hasPrecheck: existingPipeline.hasPrecheck } : {}),
             ...(typeof updatedMeta.title === "string"
               ? { precheckRef: updatedMeta.title }
@@ -2507,7 +2882,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
                 ? { precheckRef: existingPipeline.precheckRef }
                 : {}),
           });
+          deps.botPlatform.triggerPipeline.setRoutineState(resolvedRoutineId, pipelineState);
         }
+        ensureSchedulePoller();
       }
 
       if (parsed.data.paused !== undefined) {
@@ -2521,15 +2898,46 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         if (!result.ok) {
           return c.json({ error: { code: result.code, message: result.message } }, result.status);
         }
-        if (parsed.data.paused) {
+        deps.botPlatform?.triggerPipeline.setRoutineState(
+          resolvedRoutineId,
+          result.paused ? "paused" : "enabled",
+        );
+        if (result.paused) {
           deps.botPlatform?.subscriptions.abortRoutine(resolvedRoutineId, "routine_paused");
         }
-        const prevEntry = activeScheduleQueue.get(resolvedRoutineId);
-        if (prevEntry) {
-          const updatedEntry: RoutineScheduleEntry = { ...prevEntry, paused: result.paused };
-          activeScheduleQueue.set(resolvedRoutineId, updatedEntry);
-          deps.onRoutineScheduleUpdated?.(updatedEntry);
+        if (!hasMetaUpdate && hasTable(db, "bot_watch_cursors")) {
+          const cursorAfter = db
+            .prepare(
+              "SELECT watermark_json FROM bot_watch_cursors WHERE bot_id = ? AND routine_id = ?",
+            )
+            .get(botId, resolvedRoutineId) as { readonly watermark_json?: string } | undefined;
+          const metaAfter = parseWatermarkRoutineMeta(cursorAfter?.watermark_json);
+          const cronAfter =
+            typeof metaAfter.cron === "string" && metaAfter.cron.trim()
+              ? metaAfter.cron.trim()
+              : typeof metaAfter.cronExpr === "string" && metaAfter.cronExpr.trim()
+                ? metaAfter.cronExpr.trim()
+                : null;
+          const tzAfter =
+            typeof metaAfter.timezone === "string" && metaAfter.timezone.trim()
+              ? metaAfter.timezone.trim()
+              : "Asia/Seoul";
+          const nextAfter =
+            typeof metaAfter.nextRunAtMs === "number"
+              ? metaAfter.nextRunAtMs
+              : cronAfter
+                ? (nextOccurrence(cronAfter, tzAfter, new Date())?.getTime() ?? null)
+                : null;
+          deps.onRoutineScheduleUpdated?.({
+            botId,
+            routineId: resolvedRoutineId,
+            cron: cronAfter,
+            timezone: tzAfter,
+            nextRunAtMs: nextAfter,
+            paused: result.paused,
+          });
         }
+        ensureSchedulePoller();
         return c.json({
           routineId: result.routineId,
           state: result.state,
@@ -2792,68 +3200,80 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
             hostResolution.status,
           );
         }
-        if (hostResolution.runner) {
-          const executor = createRunnerBotModelExecutor(hostResolution.runner, {
-            ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+        if (!hostResolution.runner) {
+          return c.json(
+            {
+              error: {
+                code: "runner_unavailable",
+                message: "No connected runner is available for safe dry-run",
+              },
+            },
+            503,
+          );
+        }
+        const executor = createRunnerBotModelExecutor(hostResolution.runner, {
+          ...(deps.settings ? { settings: () => deps.settings?.get() ?? {} } : {}),
+        });
+        if (!executor) {
+          return c.json(
+            {
+              error: {
+                code: "runner_unavailable",
+                message: "No connected runner executor is available for safe dry-run",
+              },
+            },
+            503,
+          );
+        }
+        const binding = bot.bindingId ? botStore.getProviderBinding(bot.bindingId) : null;
+        const instructionsMd = resolveSavedBotInstructionsMd(db, bot.botId);
+        try {
+          const liveOut = await executor.execute({
+            bot,
+            binding: binding
+              ? {
+                  harness: binding.harness,
+                  model: binding.model,
+                  authMode: binding.authMode,
+                  endpoint: binding.endpoint ?? null,
+                }
+              : null,
+            prompt: `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${promptText}`,
+            allowedMcpTools: [],
+            ...(instructionsMd !== undefined ? { instructionsMd } : {}),
           });
-          const binding = bot.bindingId ? botStore.getProviderBinding(bot.bindingId) : null;
-          const instructionsMd = resolveSavedBotInstructionsMd(db, bot.botId);
-          try {
-            const liveOut = executor
-              ? await executor.execute({
-                  bot,
-                  binding: binding
-                    ? {
-                        harness: binding.harness,
-                        model: binding.model,
-                        authMode: binding.authMode,
-                        endpoint: binding.endpoint ?? null,
-                      }
-                    : null,
-                  prompt: `[READ-ONLY DRY-RUN] Never perform external writes; propose writes if required.\n\n${promptText}`,
-                  allowedMcpTools: [],
-                  ...(instructionsMd !== undefined ? { instructionsMd } : {}),
-                })
-              : "";
-            const outputText = liveOut.trim() || buildPromptPreview(promptText, 120);
-            harnessOutcome = {
-              summary: `읽기 전용 테스트 실행 완료 (${routineTitle}): "${buildPromptPreview(outputText, 120)}". 외부 쓰기·발송 0건.`,
-              interceptedWriteCount: 0,
-              requestedWriteAction: null,
-            };
-          } catch (err) {
-            const errCode =
-              err instanceof BotModelExecutionError
-                ? err.code
-                : typeof (err as { code?: unknown })?.code === "string"
-                  ? (err as { code: string }).code
-                  : "";
-            if (
-              errCode === "capability_unavailable" ||
-              errCode === "tool_blocked" ||
-              errCode === "external_write_blocked"
-            ) {
-              const errMsg = err instanceof Error ? err.message : String(err);
-              harnessOutcome = {
-                summary: `안전 테스트 실행 중 외부 작업 도구가 차단되어 확인 요청을 생성했습니다 (${routineTitle}): ${errMsg}`,
-                interceptedWriteCount: 1,
-                requestedWriteAction: {
-                  actionId: `dry_run:${resolvedRoutineId}`,
-                  actionClass: "write_external",
-                  reversible: true,
-                  reason: errMsg,
-                },
-              };
-            } else {
-              throw err;
-            }
-          }
-        } else {
+          const outputText = liveOut.trim() || buildPromptPreview(promptText, 120);
           harnessOutcome = {
-            summary: `읽기 전용 테스트 실행 완료 (${routineTitle}): "${buildPromptPreview(promptText, 120)}". 외부 쓰기·발송 0건.`,
+            summary: `읽기 전용 테스트 실행 완료 (${routineTitle}): "${buildPromptPreview(outputText, 120)}". 외부 쓰기·발송 0건.`,
             interceptedWriteCount: 0,
             requestedWriteAction: null,
           };
+        } catch (err) {
+          const errCode =
+            err instanceof BotModelExecutionError
+              ? err.code
+              : typeof (err as { code?: unknown })?.code === "string"
+                ? (err as { code: string }).code
+                : "";
+          if (
+            errCode === "capability_unavailable" ||
+            errCode === "tool_blocked" ||
+            errCode === "external_write_blocked"
+          ) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            harnessOutcome = {
+              summary: `안전 테스트 실행 중 외부 작업 도구가 차단되어 확인 요청을 생성했습니다 (${routineTitle}): ${errMsg}`,
+              interceptedWriteCount: 1,
+              requestedWriteAction: {
+                actionId: `dry_run:${resolvedRoutineId}`,
+                actionClass: "write_external",
+                reversible: true,
+                reason: errMsg,
+              },
+            };
+          } else {
+            throw err;
+          }
         }
       }
 
@@ -4735,131 +5155,22 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       const delegationId = c.req.param("delegationId");
       try {
         const result = await deps.botPlatform.delegationManager.verifyCompletion(delegationId);
-        if (result.status === "DONE_VERIFIED" && result.receipt) {
-          const sealedAtMs = result.delegation.observedAt ?? Date.now();
-          let sealedDeliverableId = result.delegation.delegationId;
-          let sealedArtifactSha256 = result.receipt.artifactSha256;
-          let sealedCompositeSha256 = result.receipt.compositeArtifactSha256;
-          if (deps.db && hasTable(deps.db, "bot_deliverables")) {
-            const db = deps.db;
-            const receipt = result.receipt;
-            const delegation = result.delegation;
-            runInSavepointTx(db, () => {
-              const existingSealed = db
-                .prepare(
-                  `SELECT deliverable_id, artifact_sha256, sealed_sha256
-                     FROM bot_deliverables
-                    WHERE run_id = ? AND receipt_state = 'SEALED'
-                    ORDER BY sealed_at DESC
-                    LIMIT 1`,
-                )
-                .get(delegation.runId) as
-                | {
-                    readonly deliverable_id: string;
-                    readonly artifact_sha256: string;
-                    readonly sealed_sha256: string | null;
-                  }
-                | undefined;
-              if (existingSealed) {
-                sealedDeliverableId = existingSealed.deliverable_id;
-                sealedArtifactSha256 = existingSealed.artifact_sha256;
-                if (existingSealed.sealed_sha256) {
-                  sealedCompositeSha256 = existingSealed.sealed_sha256;
-                }
-              } else {
-                const payloadText = JSON.stringify({
-                  type: "af_run",
-                  delegationId: delegation.delegationId,
-                  stepId: delegation.stepId,
-                  afRunId: receipt.afRunId,
-                  repoId: receipt.repoId,
-                  headCommitSha: receipt.headCommitSha,
-                  runDoneEventSha256: receipt.runDoneEventSha256,
-                  tamperVerdictSha256: receipt.tamperVerdictSha256,
-                  scopeExecOutputSha256: receipt.scopeExecOutputSha256,
-                  compositeArtifactSha256: receipt.compositeArtifactSha256,
-                });
-                const payloadBytes = Buffer.byteLength(payloadText, "utf8");
-                const matchingStep = db
-                  .prepare("SELECT step_id FROM bot_run_steps WHERE step_id = ? LIMIT 1")
-                  .get(delegation.stepId) as { readonly step_id: string } | undefined;
-                const matchingRun = db
-                  .prepare("SELECT run_id FROM bot_runs WHERE run_id = ? LIMIT 1")
-                  .get(delegation.runId) as { readonly run_id: string } | undefined;
-                if (matchingRun) {
-                  db.prepare(
-                    `INSERT INTO bot_deliverables (
-                       deliverable_id, run_id, bot_id, step_id, issuer, type,
-                       artifact_sha256, bytes, vault_ref, receipt_state, required,
-                       validators_json, validators_sha256, signoff_required,
-                       signoff_approval_id, external_effect_ref, superseded_by,
-                       sealed_sha256, sealed_at
-                     ) VALUES (?, ?, ?, ?, 'bot', 'af_run', ?, ?, ?, 'SEALED', 1, NULL, NULL, 0, NULL, NULL, NULL, ?, ?)
-                     ON CONFLICT(deliverable_id) DO UPDATE SET
-                       receipt_state = 'SEALED',
-                       artifact_sha256 = excluded.artifact_sha256,
-                       sealed_sha256 = excluded.sealed_sha256,
-                       sealed_at = excluded.sealed_at`,
-                  ).run(
-                    sealedDeliverableId,
-                    delegation.runId,
-                    delegation.botId,
-                    matchingStep ? delegation.stepId : null,
-                    sealedArtifactSha256,
-                    payloadBytes,
-                    `vault:${sealedArtifactSha256}`,
-                    sealedCompositeSha256,
-                    sealedAtMs,
-                  );
-                }
-              }
-
-              if (
-                hasTable(db, "bot_verification_receipts") &&
-                /^[0-9a-f]{7,40}$/.test(receipt.headCommitSha)
-              ) {
-                const verifiedScopeJson = JSON.stringify([
-                  {
-                    check: `af_run:${receipt.afRunId}`,
-                    gitSha: receipt.headCommitSha.slice(0, 12),
-                    environment: receipt.repoId,
-                    result: "done_verified",
-                  },
-                ]);
-                db.prepare(
-                  `INSERT INTO bot_verification_receipts (
-                     receipt_id, bot_id, run_id, deliverable_id, git_sha,
-                     verified_scope_json, unverified_scope_json, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`,
-                ).run(
-                  `rcpt_${randomUUID().replaceAll("-", "").slice(0, 16)}`,
-                  delegation.botId,
-                  delegation.runId,
-                  sealedDeliverableId,
-                  receipt.headCommitSha,
-                  verifiedScopeJson,
-                  sealedAtMs,
-                );
-              }
+        if (deps.db && result.status !== "RUNNING") {
+          const botStore = new BotStore(deps.db, { skipSchemaInit: true });
+          const bot = botStore.getBot(result.delegation.botId);
+          if (bot) {
+            finalizeCodingDelegationOutcome({
+              db: deps.db,
+              bot,
+              runId: result.delegation.runId,
+              stepId: result.delegation.stepId,
+              prompt: `Coding delegation ${result.delegation.delegationId}`,
+              verified: result,
+              vault: deps.botPlatform.ports.vault,
+              broadcaster: deps.broadcaster,
+              now: () => result.delegation.observedAt ?? Date.now(),
             });
           }
-          deps.broadcaster?.emitDeliverableSealed({
-            deliverableId: sealedDeliverableId,
-            botId: result.delegation.botId,
-            runId: result.delegation.runId,
-            stepId: result.delegation.stepId,
-            type: "af_run",
-            artifactSha256: sealedArtifactSha256,
-            sealedSha256: sealedCompositeSha256,
-            sealedAt: new Date(sealedAtMs).toISOString(),
-          });
-        } else if (result.status === "FAILED" || result.status === "CANCELLED") {
-          deps.broadcaster?.emitBotStatusChanged({
-            botId: result.delegation.botId,
-            runId: result.delegation.runId,
-            state: result.status,
-            reason: result.reason,
-          });
         }
         return c.json(result);
       } catch (err) {
