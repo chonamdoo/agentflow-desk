@@ -17,7 +17,7 @@ export interface KnownLocationOptions {
  * Tools that package managers install globally (npm, pnpm, Bun, Volta, Homebrew): after their
  * own installer's folders, their global bin folders are tried too (`globalBinDirs`).
  */
-const GLOBAL_TOOLS = new Set(["claude", "codex", "opencode", "gemini", "gh"]);
+const GLOBAL_TOOLS = new Set(["claude", "codex", "agy", "opencode", "gemini", "gh"]);
 
 /**
  * Where a tool's own installer puts it, checked after PATH (§14), then, for the agent CLIs and
@@ -96,6 +96,18 @@ function installerLocations(name: string, opts: KnownLocationOptions): string[] 
       const local = env.LOCALAPPDATA || p.join(home, "AppData", "Local");
       return [p.join(local, "cursor-agent", `${name}.cmd`)];
     }
+    case "agy":
+      return win
+        ? [
+            p.join(home, ".local", "bin", "agy.exe"),
+            p.join(home, ".gemini", "antigravity-cli", "bin", "agy.exe"),
+          ]
+        : [
+            p.join(home, ".local", "bin", "agy"),
+            p.join(home, ".gemini", "antigravity-cli", "bin", "agy"),
+            ...(platform === "darwin" ? ["/opt/homebrew/bin/agy"] : []),
+            "/usr/local/bin/agy",
+          ];
     case "opencode":
       // The install script: `~/.opencode/bin`; Homebrew, for apps started from the Finder.
       return [

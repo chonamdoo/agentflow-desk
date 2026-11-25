@@ -1,6 +1,7 @@
 import type { SetupToolId } from "@codeden/contracts";
 import { CLAUDE_MIN_VERSION, CODEX_MIN_VERSION, isElectronRuntime } from "@codeden/providers";
 import { detectBrowser } from "./browsers";
+import { checkAgy } from "./check-agy";
 import { base, type CheckEnv, type CheckResult, installFix, MIN_NODE_MAJOR } from "./check-base";
 import { checkCursor } from "./check-cursor";
 import { checkGemini } from "./check-gemini";
@@ -362,6 +363,7 @@ export async function checkNode({ nodeVersion, platform }: CheckEnv): Promise<Ch
 export const CHECKS: Record<SetupToolId, (env: CheckEnv) => Promise<CheckResult>> = {
   claude: checkClaude,
   codex: checkCodex,
+  agy: checkAgy,
   opencode: checkOpenCode,
   cursor: checkCursor,
   gemini: checkGemini,

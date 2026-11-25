@@ -18,6 +18,7 @@ import { closeInbox } from "./items";
 const NAMES: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
   gemini: "Gemini CLI",

@@ -250,7 +250,27 @@ describe("api schemas", () => {
 
   it("round-trips OpenCode's setup check, sign-in command and provider info", () => {
     expect(SetupToolId.options).toContain("opencode");
-    expect(LoginToolId.options).toEqual(["claude", "codex", "opencode", "cursor", "gemini", "gh"]);
+    expect(SetupToolId.options).toContain("agy");
+    expect(LoginToolId.options).toEqual([
+      "claude",
+      "codex",
+      "agy",
+      "opencode",
+      "cursor",
+      "gemini",
+      "gh",
+    ]);
+    expect(
+      roundTrip(LoginCommandResponse, {
+        tool: "agy",
+        command: "agy",
+        args: ["acp", "--login"],
+      }),
+    ).toEqual({
+      tool: "agy",
+      command: "agy",
+      args: ["acp", "--login"],
+    });
     const check = roundTrip(SetupCheck, {
       id: "opencode",
       label: "OpenCode",

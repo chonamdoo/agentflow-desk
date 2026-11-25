@@ -7,10 +7,21 @@ describe("provider registry", () => {
     expect(listProviders().map((p) => p.id)).toEqual([
       "claude",
       "codex",
+      "agy",
       "opencode",
       "cursor",
       "gemini",
     ]);
+    const agy = getProvider("agy");
+    expect(agy?.displayName).toBe("Antigravity (agy)");
+    expect(agy?.capabilities()).toMatchObject({
+      approvals: false,
+      userQuestions: false,
+      planMode: true,
+      steer: false,
+      readOnly: false,
+      liveAutonomy: false,
+    });
     const claude = getProvider("claude");
     const codex = getProvider("codex");
     expect(claude?.capabilities()).toMatchObject({ subagents: true, planMode: true, steer: true });

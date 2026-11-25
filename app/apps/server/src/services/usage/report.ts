@@ -39,6 +39,7 @@ const SOURCE_LABELS: Record<string, string> = {
 const PROVIDER_LABELS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
+  agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
   gemini: "Gemini CLI",

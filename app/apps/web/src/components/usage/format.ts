@@ -129,6 +129,7 @@ export function shiftDay(day: string, n: number): string {
 export const PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
+  agy: "Antigravity (agy)",
   opencode: "OpenCode",
   cursor: "Cursor",
   gemini: "Gemini CLI",
