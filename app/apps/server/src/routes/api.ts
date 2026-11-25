@@ -43,6 +43,7 @@ import { isRemoteRequest } from "../security";
 import type { AppServices } from "../services/container";
 import { badRequest, ServiceError } from "../services/errors";
 import { afProjectView, type PrepareProjectGit } from "../services/projects/af-projects";
+import type { RunnerPort } from "../services/runner-port";
 import { archivedSessionCounts, snapshotSessions } from "../services/sessions/archived";
 import { sessionSnapshot } from "../services/sessions/snapshot";
 import { createStudioRoutes } from "../studios/studio-routes";
@@ -116,6 +117,7 @@ export interface ApiContext {
   botPlatform?: BotPlatformWiring;
   botRealtimeHub?: BotRealtimeSink;
   botBroadcaster?: BotRealtimeBroadcaster;
+  runner?: RunnerPort;
   hostId?: string | (() => string | Promise<string>);
   getMachineStateRoot?: () => string | null | Promise<string | null>;
   diagnostics?: AfDiagnosticsTracker;
@@ -387,6 +389,7 @@ export function createApi(ctx: ApiContext) {
           runDriver: ctx.botRunDriver,
           botPlatform: ctx.botPlatform,
           broadcaster: botBroadcaster,
+          runner: ctx.runner ?? s.runner,
           resolveActor: resolveBotRouteActor,
         }),
       )
