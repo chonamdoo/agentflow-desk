@@ -559,6 +559,19 @@ describe("owned process-group kill safety and timer cleanup", () => {
     killTree(leader, { graceMs: 120 });
     await vi.waitFor(() => expect(isPidAlive(grandchildPid)).toBe(false), { timeout: 3_000 });
     await leaderClosed;
+    await vi.waitFor(() => expect(isOwnedProcessGroup(leader)).toBe(false), { timeout: 3_000 });
+
+    const quick = spawnResolved(
+      { kind: "native", path: process.execPath },
+      ["-e", "process.exit(0)"],
+      { stdio: ["ignore", "ignore", "ignore"] },
+      { ownedProcessGroup: true },
+    );
+    children.push(quick);
+    expect(isOwnedProcessGroup(quick)).toBe(true);
+    await new Promise<void>((resolve) => quick.once("exit", () => resolve()));
+    killTree(quick, { graceMs: 50 });
+    expect(isOwnedProcessGroup(quick)).toBe(false);
   });
 
   it("clears runCommand timeout timer on completion", async () => {

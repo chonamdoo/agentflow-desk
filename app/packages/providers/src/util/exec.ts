@@ -376,7 +376,10 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
   if (pid === undefined || !Number.isInteger(pid) || pid <= 1) return;
   const owned = opts.ownedProcessGroup ?? ownedProcessGroups.has(child);
   const leaderGone = child.exitCode !== null || child.signalCode !== null;
-  if (leaderGone && !(process.platform !== "win32" && owned && isProcessGroupAlive(pid))) return;
+  if (leaderGone && !(process.platform !== "win32" && owned && isProcessGroupAlive(pid))) {
+    ownedProcessGroups.delete(child);
+    return;
+  }
   if (process.platform === "win32") {
     try {
       spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
@@ -415,13 +418,17 @@ export function killTree(child: ChildProcess, opts: KillTreeOptions = {}): void 
     }
   };
   const maybeCleanup = () => {
-    if (!isProcessGroupAlive(pid)) cleanup();
+    if (!isProcessGroupAlive(pid)) {
+      ownedProcessGroups.delete(child);
+      cleanup();
+    }
   };
   const escalationTimer = setTimeout(() => {
     cleanup();
     try {
       process.kill(-pid, "SIGKILL");
     } catch {}
+    if (!isProcessGroupAlive(pid)) ownedProcessGroups.delete(child);
   }, graceMs);
   escalationTimer.unref?.();
   pendingKillCleanups.set(child, cleanup);

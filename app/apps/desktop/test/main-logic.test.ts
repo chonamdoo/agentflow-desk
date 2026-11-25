@@ -75,6 +75,14 @@ describe("launch arguments", () => {
     ).toBe(true);
     expect(
       shouldUseMockKeychain({
+        platform: "darwin",
+        isPackaged: false,
+        env: { AFDESK_USE_MOCK_KEYCHAIN: "0" },
+        testBuild: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseMockKeychain({
         platform: "linux",
         isPackaged: false,
         env: { AFDESK_USE_MOCK_KEYCHAIN: "1" },
