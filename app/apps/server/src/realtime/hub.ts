@@ -1,4 +1,5 @@
 import {
+  BotRealtimeEvent,
   CODEDEN_VERSION,
   type RawEventEnvelope,
   UI_PROTOCOL_VERSION,
@@ -160,6 +161,15 @@ export class WsHub {
   /** Push an update check or self-update change to every client (§16). */
   broadcastUpdate(update: UpdateStatus): void {
     for (const client of this.clients) send(client.ws, { type: "update", update });
+  }
+
+  broadcastBotEvent(event: BotRealtimeEvent): void {
+    const validated = BotRealtimeEvent.parse(event);
+    const msg: UiServerMessage = { type: "bot_event", event: validated };
+    for (const client of this.clients) {
+      if (buffered(client.ws) > MAX_BUFFERED_BYTES) continue;
+      send(client.ws, msg);
+    }
   }
 
   broadcastInbox(snapshot: () => InboxSnapshot, pendingOnly = false): void {

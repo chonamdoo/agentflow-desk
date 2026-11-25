@@ -45,3 +45,38 @@ it("treats a signal during API shutdown as a forced exit", async () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("forwards tailscaleMobile flag and AFDESK_TAILSCALE_MOBILE env to startServer", async () => {
+  const { startServer: realStart } =
+    await vi.importActual<typeof import("@codeden/server")>("@codeden/server");
+  const home = mkdtempSync(join(tmpdir(), "codeden-desktop-serve-ts-"));
+  const on = vi.spyOn(process, "on");
+  const servers: RunningServer[] = [];
+  const capturedFlags: Array<Parameters<typeof startServer>[0]["afdeskFlags"]> = [];
+  vi.mocked(startServer).mockImplementation(async (options) => {
+    capturedFlags.push(options.afdeskFlags);
+    const created = await realStart({
+      ...options,
+      runner: false,
+    });
+    servers.push(created);
+    return created;
+  });
+
+  try {
+    await serve({ home, port: 0, fake: true, tailscaleMobile: true });
+    expect(capturedFlags[0]).toEqual({ tailscaleMobile: true });
+    expect(servers[0]?.services.flags.tailscaleMobile).toBe(true);
+
+    vi.stubEnv("AFDESK_TAILSCALE_MOBILE", "1");
+    await serve({ home, port: 0, fake: true });
+    expect(capturedFlags[1]).toEqual({ tailscaleMobile: true });
+    expect(servers[1]?.services.flags.tailscaleMobile).toBe(true);
+  } finally {
+    for (const [event, listener] of on.mock.calls) process.off(event, listener);
+    while (servers.length > 0) await servers.pop()?.close();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

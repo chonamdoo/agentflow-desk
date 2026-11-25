@@ -1,16 +1,42 @@
-import type { NetworkAddress, NetworkStatus, RemoteDevice } from "@codeden/contracts";
+import type {
+  MobileScope,
+  NetworkAddress,
+  NetworkStatus,
+  RemoteDevice,
+  TailscalePairResponse,
+  TailscaleServeState,
+  TailscaleStatus,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, LogOut, Monitor, Smartphone, Wifi } from "lucide-react";
+import { Copy, LogOut, Monitor, QrCode as QrCodeIcon, Smartphone, Wifi, X } from "lucide-react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { QrCode } from "@/components/common/qr-code";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { ago } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
 import { SettingRow, SettingsSection } from "./settings-ui";
+
+export const TAILSCALE_KEY = ["network", "tailscale"] as const;
+
+const TAILSCALE_STATE_LABEL: Record<TailscaleServeState, string> = {
+  disabled: "Off",
+  checking: "Checking…",
+  serve_ready: "Ready",
+  pairing_open: "Pairing open",
+  paired_active: "Paired",
+  degraded: "Degraded",
+};
+
+const TAILSCALE_SCOPE_LABEL: Record<MobileScope, string> = {
+  "mobile:standard": "Standard access",
+  "mobile:readonly": "Read-only",
+};
 
 const KIND_LABEL: Record<NetworkAddress["kind"], string> = {
   local: "This computer",
@@ -119,6 +145,259 @@ function DeviceRow({
   );
 }
 
+function TailscaleMobileSection({
+  remote,
+  devices,
+  onRevokeDevice,
+  revoking,
+}: {
+  remote: boolean;
+  devices: RemoteDevice[];
+  onRevokeDevice: (id: string) => void;
+  revoking: boolean;
+}) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const [scope, setScope] = useState<MobileScope>("mobile:standard");
+  const [pairing, setPairing] = useState<TailscalePairResponse | null>(null);
+
+  const { data: tsStatus, error: tsError } = useQuery({
+    queryKey: TAILSCALE_KEY,
+    queryFn: () => client.network.tailscale.status(),
+    enabled: !remote,
+    refetchInterval: 15_000,
+    retry: false,
+  });
+
+  const applyTailscale = (next: TailscaleStatus) => queryClient.setQueryData(TAILSCALE_KEY, next);
+
+  const toggleTailscale = useMutation({
+    mutationFn: (enabled: boolean) =>
+      enabled ? client.network.tailscale.enable() : client.network.tailscale.disable(),
+    onSuccess: (next) => {
+      applyTailscale(next);
+      if (!next.enabled) setPairing(null);
+      toast.success(
+        next.enabled ? "Tailscale mobile pairing is on" : "Tailscale mobile pairing is off",
+      );
+    },
+    onError: (e) => toast.error("Tailscale mobile not changed", { description: e.message }),
+  });
+
+  const createPairing = useMutation({
+    mutationFn: (selectedScope: MobileScope) =>
+      client.network.tailscale.pair({ scope: selectedScope }),
+    onSuccess: (res) => {
+      setPairing(res);
+      void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+      toast.success("Pairing QR generated (valid for 2 minutes)");
+    },
+    onError: (e) => toast.error("Could not generate pairing QR", { description: e.message }),
+  });
+
+  if (remote) {
+    return (
+      <SettingsSection
+        title="Tailscale mobile pairing"
+        description="Pair AgentFlow Mobile over your private Tailscale HTTPS ingress."
+      >
+        <p
+          className="px-4 py-3.5 text-[13px] text-muted-foreground"
+          data-testid="tailscale-remote-readonly"
+        >
+          Manage Tailscale pairing locally on the host machine.
+        </p>
+      </SettingsSection>
+    );
+  }
+
+  if (tsError) {
+    const disabled = tsError instanceof ApiRequestError && tsError.code === "feature_disabled";
+    return (
+      <SettingsSection
+        title="Tailscale mobile pairing"
+        description="Pair AgentFlow Mobile over your private Tailscale HTTPS ingress."
+      >
+        <p
+          className="px-4 py-3.5 text-[13px] text-muted-foreground"
+          data-testid="tailscale-disabled-notice"
+        >
+          {disabled
+            ? "Tailscale mobile pairing is disabled on this server. Start AgentFlow with AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable it."
+            : tsError.message}
+        </p>
+      </SettingsSection>
+    );
+  }
+
+  if (!tsStatus) return null;
+
+  return (
+    <div data-testid="tailscale-mobile-section">
+      <SettingsSection
+        title="Tailscale mobile pairing"
+        description="Pair the AgentFlow Mobile app over Tailscale Serve HTTPS using a one-time QR code."
+      >
+        <SettingRow
+          label="Tailscale mobile ingress"
+          help={
+            tsStatus.enabled && tsStatus.baseUrl
+              ? `Serving securely at ${tsStatus.baseUrl}`
+              : "Off by default. Uses Tailscale Serve on your tailnet only."
+          }
+        >
+          <div className="flex items-center gap-2.5">
+            <span
+              className="rounded border border-border px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+              data-testid="tailscale-state"
+            >
+              {TAILSCALE_STATE_LABEL[tsStatus.state]}
+            </span>
+            <Switch
+              aria-label="Enable Tailscale mobile pairing"
+              data-testid="tailscale-toggle"
+              checked={tsStatus.enabled}
+              disabled={toggleTailscale.isPending || tsStatus.state === "checking"}
+              onCheckedChange={(enabled) => toggleTailscale.mutate(enabled)}
+            />
+          </div>
+        </SettingRow>
+
+        {tsStatus.lastError && (
+          <div
+            className="mx-4 my-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-2xs text-destructive"
+            role="alert"
+            data-testid="tailscale-error"
+          >
+            {tsStatus.lastError.message} ({tsStatus.lastError.code})
+          </div>
+        )}
+
+        {tsStatus.enabled && (
+          <SettingRow
+            label="Pair a mobile device"
+            stacked
+            help="Scan the QR code in AgentFlow Mobile within 2 minutes. Each code can only be used once."
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Pairing access scope"
+                  data-testid="tailscale-pair-scope"
+                  value={scope}
+                  onChange={(e) => setScope(e.target.value as MobileScope)}
+                  className="h-9 rounded-md border border-border bg-background px-2.5 text-[13px]"
+                >
+                  <option value="mobile:standard">
+                    {TAILSCALE_SCOPE_LABEL["mobile:standard"]}
+                  </option>
+                  <option value="mobile:readonly">
+                    {TAILSCALE_SCOPE_LABEL["mobile:readonly"]}
+                  </option>
+                </select>
+                <Button
+                  size="sm"
+                  data-testid="tailscale-pair-button"
+                  disabled={createPairing.isPending}
+                  onClick={() => createPairing.mutate(scope)}
+                >
+                  <QrCodeIcon /> Generate pairing QR
+                </Button>
+              </div>
+
+              {pairing && (
+                <div
+                  className="flex flex-col gap-4 rounded-lg border border-primary/30 bg-primary/[0.04] p-4 sm:flex-row sm:items-center"
+                  data-testid="tailscale-pairing-card"
+                >
+                  <QrCode
+                    value={pairing.qrUri}
+                    label="Tailscale mobile pairing QR code"
+                    className="size-36 shrink-0 p-1.5"
+                  />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-medium">Scan with AgentFlow Mobile</span>
+                      <span className="rounded border border-border px-1.5 py-px text-3xs text-muted-foreground">
+                        {TAILSCALE_SCOPE_LABEL[pairing.scope]}
+                      </span>
+                    </div>
+                    <p className="text-2xs text-muted-foreground">
+                      Host: <span className="font-mono">{pairing.host}</span>
+                    </p>
+                    <code
+                      className="block truncate rounded bg-muted/60 px-2 py-1 font-mono text-2xs select-all"
+                      data-testid="tailscale-pair-uri"
+                    >
+                      {pairing.qrUri}
+                    </code>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid="tailscale-copy-uri"
+                        onClick={() => void copyWithFeedback(pairing.qrUri, "Pairing URI copied")}
+                      >
+                        <Copy /> Copy URI
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid="tailscale-dismiss-pairing"
+                        onClick={() => setPairing(null)}
+                      >
+                        <X /> Hide
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </SettingRow>
+        )}
+
+        <div className="border-t border-border" data-testid="tailscale-devices">
+          <div className="flex items-center justify-between px-4 py-2.5 text-2xs font-medium text-muted-foreground">
+            <span>Paired mobile devices ({devices.length})</span>
+          </div>
+          {devices.length === 0 ? (
+            <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
+              No mobile devices paired.
+            </p>
+          ) : (
+            devices.map((device) => (
+              <div
+                key={device.id}
+                className="flex items-center gap-3 border-t border-border/60 px-4 py-3"
+                data-testid="tailscale-mobile-device"
+              >
+                <Smartphone className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13.5px] font-medium" title={device.label}>
+                    {device.label || deviceName(device.label)}
+                  </div>
+                  <div className="truncate text-2xs text-muted-foreground">
+                    Tailscale · seen {ago(device.lastSeenAt)} · paired {ago(device.createdAt)}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="tailscale-revoke-device"
+                  disabled={revoking}
+                  onClick={() => onRevokeDevice(device.id)}
+                >
+                  <LogOut /> Revoke
+                </Button>
+              </div>
+            ))
+          )}
+        </div>
+      </SettingsSection>
+    </div>
+  );
+}
+
 /**
  * Settings › Network access (§15.1): open CodeDen from a phone or tablet on the same network
  * or over your own VPN. Changing it is for this computer only; remote devices see it read-only.
@@ -131,7 +410,10 @@ export function NetworkSettings() {
     queryFn: () => client.network.status(),
     refetchInterval: 15_000,
   });
-  const apply = (next: NetworkStatus) => queryClient.setQueryData(NETWORK_KEY, next);
+  const apply = (next: NetworkStatus) => {
+    queryClient.setQueryData(NETWORK_KEY, next);
+    void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+  };
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => client.network.setEnabled(enabled),
     onSuccess: (next) => {
@@ -151,7 +433,8 @@ export function NetworkSettings() {
     return (
       <SettingsSection title="Network access">
         <p className="p-4 text-[13px] text-muted-foreground">
-          This AgentFlow server doesn't offer network access yet. Update AgentFlow to use it.
+          This AgentFlow server doesn't offer network access yet. Start AgentFlow with
+          AFDESK_TAILSCALE_MOBILE=1 or --tailscale-mobile to enable Tailscale mobile pairing.
         </p>
       </SettingsSection>
     );
@@ -159,9 +442,18 @@ export function NetworkSettings() {
   if (!status) return null;
   const remote = status.remote;
   const addresses = status.enabled ? status.addresses : status.candidates;
+  const mobileDevices = status.devices.filter((d) => d.address === "tailscale-serve");
+  const lanDevices = status.devices.filter((d) => d.address !== "tailscale-serve");
 
   return (
     <div data-testid="network-settings">
+      <TailscaleMobileSection
+        remote={remote}
+        devices={mobileDevices}
+        revoking={signOut.isPending}
+        onRevokeDevice={(id) => signOut.mutate(id)}
+      />
+
       <SettingsSection
         title="Network access"
         description="Open AgentFlow from your phone or tablet on the same Wi-Fi, or from anywhere over your own VPN such as Tailscale. Off by default."
@@ -228,11 +520,11 @@ export function NetworkSettings() {
         title="Signed-in devices"
         description="Each device stays signed in for 90 days, or until you sign it out."
       >
-        {status.devices.length === 0 ? (
+        {lanDevices.length === 0 ? (
           <p className="px-4 py-3.5 text-[13px] text-muted-foreground">No devices signed in.</p>
         ) : (
           <>
-            {status.devices.map((d) => (
+            {lanDevices.map((d) => (
               <DeviceRow
                 key={d.id}
                 device={d}

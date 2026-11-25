@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Project } from "@codeden/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_AFDESK_FLAGS } from "../src/afdesk-flags";
+import {
+  AFDESK_TAILSCALE_MOBILE_ENV,
+  DEFAULT_AFDESK_FLAGS,
+  readAfdeskEnvFlags,
+  resolveAfdeskFlags,
+  resolveCliTailscaleMobile,
+} from "../src/afdesk-flags";
 import { openDatabase } from "../src/db/client";
 import { EventStore } from "../src/events/store";
 import { type RunningServer, startServer } from "../src/server";
@@ -371,6 +377,62 @@ describe("afdesk feature flags SSOT", () => {
       expect(installRes.body).toEqual({ error: "feature_disabled", feature: "selfUpdate" });
     } finally {
       await running.close();
+    }
+  });
+
+  it("wires AFDESK_TAILSCALE_MOBILE=1 and --tailscale-mobile without changing frozen defaults", async () => {
+    expect(readAfdeskEnvFlags({})).toEqual({});
+    expect(readAfdeskEnvFlags({ [AFDESK_TAILSCALE_MOBILE_ENV]: "1" })).toEqual({
+      tailscaleMobile: true,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_TAILSCALE_MOBILE_ENV]: "true" })).toEqual({
+      tailscaleMobile: true,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_TAILSCALE_MOBILE_ENV]: "0" })).toEqual({
+      tailscaleMobile: false,
+    });
+    expect(readAfdeskEnvFlags({ [AFDESK_TAILSCALE_MOBILE_ENV]: "invalid" })).toEqual({});
+
+    expect(resolveCliTailscaleMobile(["--tailscale-mobile"], {})).toBe(true);
+    expect(
+      resolveCliTailscaleMobile(["--no-tailscale-mobile"], {
+        [AFDESK_TAILSCALE_MOBILE_ENV]: "1",
+      }),
+    ).toBe(false);
+    expect(resolveCliTailscaleMobile([], { [AFDESK_TAILSCALE_MOBILE_ENV]: "1" })).toBe(true);
+    expect(resolveCliTailscaleMobile([], {})).toBeUndefined();
+
+    expect(resolveAfdeskFlags(undefined, {})).toBe(DEFAULT_AFDESK_FLAGS);
+    expect(resolveAfdeskFlags(undefined, { [AFDESK_TAILSCALE_MOBILE_ENV]: "1" })).toEqual({
+      ...DEFAULT_AFDESK_FLAGS,
+      tailscaleMobile: true,
+    });
+    expect(
+      resolveAfdeskFlags({ tailscaleMobile: false }, { [AFDESK_TAILSCALE_MOBILE_ENV]: "1" }),
+    ).toEqual(DEFAULT_AFDESK_FLAGS);
+
+    const dir = createTempDir();
+    const token = "afdesk-test-token";
+    vi.stubEnv(AFDESK_TAILSCALE_MOBILE_ENV, "1");
+    let running: RunningServer | undefined;
+    try {
+      running = await startFlagTestServer(dir, token);
+      expect(running.services.flags.tailscaleMobile).toBe(true);
+      expect(running.services.flags.remoteAccess).toBe(false);
+
+      const tsRes = await apiJson(running.url, token, "/api/network/tailscale");
+      expect(tsRes.status).toBe(200);
+      expect(tsRes.body).toMatchObject({
+        featureEnabled: true,
+        state: "disabled",
+        enabled: false,
+      });
+
+      const netRes = await apiJson(running.url, token, "/api/network");
+      expect(netRes.status).toBe(200);
+    } finally {
+      await running?.close();
+      vi.unstubAllEnvs();
     }
   });
 });

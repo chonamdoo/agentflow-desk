@@ -13,6 +13,14 @@ import {
   TurnStartedEvent,
   UsageUpdatedEvent,
 } from "./agent-events";
+import {
+  ActionClassSchema,
+  ApprovalChannelSchema,
+  ApprovalStatusSchema,
+  BotStateSchema,
+  P45DeliverableTypeSchema,
+  Sha256HexSchema,
+} from "./bots/schemas";
 import { Id, Timestamp } from "./common";
 import { Artifact } from "./entities/artifact";
 import { Automation, AutomationRun } from "./entities/automation";
@@ -22,10 +30,200 @@ import { Session } from "./entities/session";
 import { FACTORY_EVENT_PAYLOADS } from "./factory-api";
 import { GITHUB_EVENT_PAYLOADS } from "./github";
 import { ConflictRecord, Notice } from "./orchestration";
+import { PageVisibilitySchema } from "./p45-pages";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
 import { Settings } from "./settings";
 import { Checkpoint, QueuedMessage, SetupStep } from "./workbench";
+
+export const BotUpdatedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    slug: z.string().min(1).max(64).optional(),
+    displayName: z.string().min(1).max(120).optional(),
+    state: BotStateSchema.optional(),
+    policyEpoch: z.int().min(1).optional(),
+    action: z.enum(["created", "updated", "archived", "deleted"]).default("updated"),
+  })
+  .strict();
+export type BotUpdatedPayload = z.infer<typeof BotUpdatedPayload>;
+
+export const BotStatusChangedPayload = z
+  .object({
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128).nullable().optional(),
+    previousState: z.string().min(1).max(64).nullable().optional(),
+    state: z.string().min(1).max(64),
+    computerState: z.enum(["idle", "bot_control", "wall_wait", "human_control"]).optional(),
+    reason: z.string().max(256).optional(),
+  })
+  .strict();
+export type BotStatusChangedPayload = z.infer<typeof BotStatusChangedPayload>;
+
+export const BotApprovalCreatedPayload = z
+  .object({
+    approvalId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128),
+    actionId: z.string().min(1).max(128).optional(),
+    actionClass: ActionClassSchema,
+    reversible: z.boolean().optional(),
+    tainted: z.boolean().optional(),
+    policyEpoch: z.int().min(1),
+    expiresAt: Timestamp,
+  })
+  .strict();
+export type BotApprovalCreatedPayload = z.infer<typeof BotApprovalCreatedPayload>;
+
+export const BotApprovalResolvedPayload = z
+  .object({
+    approvalId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128),
+    status: ApprovalStatusSchema,
+    channel: ApprovalChannelSchema.nullable().optional(),
+    resolvedBy: z.string().min(1).max(128).nullable().optional(),
+    policyEpoch: z.int().min(1).optional(),
+  })
+  .strict();
+export type BotApprovalResolvedPayload = z.infer<typeof BotApprovalResolvedPayload>;
+
+export const BotEstopChangedPayload = z
+  .object({
+    active: z.boolean(),
+    estopEpoch: z.int().nonnegative(),
+    channel: z
+      .enum(["desktop", "mobile", "mobile_biometric", "telegram", "slack", "discord", "system"])
+      .optional(),
+    reason: z.string().max(256).nullable().optional(),
+  })
+  .strict();
+export type BotEstopChangedPayload = z.infer<typeof BotEstopChangedPayload>;
+
+export const BotDeliverableSealedPayload = z
+  .object({
+    deliverableId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128),
+    stepId: z.string().min(1).max(128).nullable().optional(),
+    type: P45DeliverableTypeSchema,
+    artifactSha256: Sha256HexSchema,
+    sealedSha256: Sha256HexSchema,
+    sealedAt: Timestamp,
+  })
+  .strict();
+export type BotDeliverableSealedPayload = z.infer<typeof BotDeliverableSealedPayload>;
+
+export const BotWorkflowUpdatedPayload = z
+  .object({
+    workflowId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    runId: z.string().min(1).max(128).nullable().optional(),
+    state: z.string().min(1).max(64),
+    stepId: z.string().min(1).max(128).nullable().optional(),
+    updatedAt: Timestamp,
+  })
+  .strict();
+export type BotWorkflowUpdatedPayload = z.infer<typeof BotWorkflowUpdatedPayload>;
+
+export const BotPageUpdatedPayload = z
+  .object({
+    pageId: z.string().min(1).max(128),
+    botId: z.string().min(1).max(128),
+    title: z.string().min(1).max(200).optional(),
+    visibility: PageVisibilitySchema.optional(),
+    action: z.enum(["created", "updated", "published", "revoked", "deleted"]).default("updated"),
+    bundleSha256: Sha256HexSchema.nullable().optional(),
+    updatedAt: Timestamp,
+  })
+  .strict();
+export type BotPageUpdatedPayload = z.infer<typeof BotPageUpdatedPayload>;
+
+export const BOT_EVENT_PAYLOADS = {
+  "bot.updated": BotUpdatedPayload,
+  "bot.status_changed": BotStatusChangedPayload,
+  "bot.approval_created": BotApprovalCreatedPayload,
+  "bot.approval_resolved": BotApprovalResolvedPayload,
+  "bot.estop_changed": BotEstopChangedPayload,
+  "bot.deliverable_sealed": BotDeliverableSealedPayload,
+  "bot.workflow_updated": BotWorkflowUpdatedPayload,
+  "bot.page_updated": BotPageUpdatedPayload,
+} as const;
+
+export const BOT_EVENT_TYPES = [
+  "bot.updated",
+  "bot.status_changed",
+  "bot.approval_created",
+  "bot.approval_resolved",
+  "bot.estop_changed",
+  "bot.deliverable_sealed",
+  "bot.workflow_updated",
+  "bot.page_updated",
+] as const;
+
+export type BotEventType = (typeof BOT_EVENT_TYPES)[number];
+
+export type BotEventPayloadMap = {
+  [K in BotEventType]: z.infer<(typeof BOT_EVENT_PAYLOADS)[K]>;
+};
+
+export type BotEventPayloadInputMap = {
+  [K in BotEventType]: z.input<(typeof BOT_EVENT_PAYLOADS)[K]>;
+};
+
+export const BotRealtimeEvent = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("bot.updated"), payload: BotUpdatedPayload, ts: Timestamp }).strict(),
+  z
+    .object({
+      type: z.literal("bot.status_changed"),
+      payload: BotStatusChangedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.approval_created"),
+      payload: BotApprovalCreatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.approval_resolved"),
+      payload: BotApprovalResolvedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.estop_changed"),
+      payload: BotEstopChangedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.deliverable_sealed"),
+      payload: BotDeliverableSealedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.workflow_updated"),
+      payload: BotWorkflowUpdatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("bot.page_updated"),
+      payload: BotPageUpdatedPayload,
+      ts: Timestamp,
+    })
+    .strict(),
+]);
+export type BotRealtimeEvent = z.infer<typeof BotRealtimeEvent>;
 
 /**
  * Untyped row of the append-only `events` table (§6): `seq, session_id, type, payload, ts`.
@@ -188,6 +386,14 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("factory.item.updated", FACTORY_EVENT_PAYLOADS["factory.item.updated"]),
   globalEvent("factory.digest.created", FACTORY_EVENT_PAYLOADS["factory.digest.created"]),
   globalEvent("factory.lesson.updated", FACTORY_EVENT_PAYLOADS["factory.lesson.updated"]),
+  globalEvent("bot.updated", BOT_EVENT_PAYLOADS["bot.updated"]),
+  globalEvent("bot.status_changed", BOT_EVENT_PAYLOADS["bot.status_changed"]),
+  globalEvent("bot.approval_created", BOT_EVENT_PAYLOADS["bot.approval_created"]),
+  globalEvent("bot.approval_resolved", BOT_EVENT_PAYLOADS["bot.approval_resolved"]),
+  globalEvent("bot.estop_changed", BOT_EVENT_PAYLOADS["bot.estop_changed"]),
+  globalEvent("bot.deliverable_sealed", BOT_EVENT_PAYLOADS["bot.deliverable_sealed"]),
+  globalEvent("bot.workflow_updated", BOT_EVENT_PAYLOADS["bot.workflow_updated"]),
+  globalEvent("bot.page_updated", BOT_EVENT_PAYLOADS["bot.page_updated"]),
 ]);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];
@@ -212,4 +418,12 @@ export function isAgentEnvelope(
   e: EventEnvelope,
 ): e is Extract<EventEnvelope, { type: `agent.${string}` }> {
   return e.type.startsWith(AGENT_EVENT_PREFIX);
+}
+
+const BOT_EVENT_TYPE_SET: ReadonlySet<string> = new Set(BOT_EVENT_TYPES);
+
+export function isBotEnvelope(
+  e: EventEnvelope,
+): e is Extract<EventEnvelope, { type: BotEventType }> {
+  return BOT_EVENT_TYPE_SET.has(e.type);
 }
