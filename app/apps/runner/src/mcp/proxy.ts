@@ -68,11 +68,11 @@ export async function handleMcpRequest(
   if (!upstream) return jsonRpcError(503, "AgentFlow MCP endpoint is not configured");
   try {
     return await upstream.forward(request);
-  } catch (error) {
+  } catch {
     if (request.signal.aborted) return new Response(null, { status: 499 });
     return jsonRpcError(
       502,
-      `AgentFlow server unreachable (it may be restarting; call the same tool again in a few seconds): ${(error as Error).message}`,
+      "AgentFlow server unreachable (it may be restarting; call the same tool again in a few seconds)",
     );
   }
 }

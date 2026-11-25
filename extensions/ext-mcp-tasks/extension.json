@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "ext-mcp-tasks",
+  "capability": "io.modelcontextprotocol/tasks",
+  "entry": "./index.mjs",
+  "shims": ["mcp_tasks_polyfill"],
+  "metadata": {
+    "polyfillVersion": 1,
+    "protocolVersions": ["2025-11-25", "2026-07-28"]
+  }
+}
