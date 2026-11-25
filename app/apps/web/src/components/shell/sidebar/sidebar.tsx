@@ -92,16 +92,18 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
   return (
     <aside
       style={{ width }}
-      className="flex h-full shrink-0 flex-col bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
+      className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
     >
       <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--sidebar-border))] pr-2 pl-4">
-        <Logo className="size-6" />
-        <span className="text-[14px] font-bold tracking-tight text-foreground">AgentFlow</span>
+        <Logo className="size-6 shrink-0" />
+        <span className="min-w-0 truncate text-[14px] font-bold tracking-tight text-foreground">
+          AgentFlow
+        </span>
         {onClose ? (
           <Button
             variant="ghost"
             size="icon-sm"
-            className="ml-auto text-muted-foreground"
+            className="ml-auto shrink-0 text-muted-foreground"
             onClick={onClose}
             aria-label="Close menu"
           >
@@ -113,7 +115,7 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
               <Button
                 variant="ghost"
                 size="icon-sm"
-                className="ml-auto text-muted-foreground"
+                className="ml-auto shrink-0 text-muted-foreground"
                 onClick={toggleSidebar}
                 aria-label="Collapse sidebar"
               >
@@ -129,11 +131,11 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <button
           type="button"
           onClick={() => openPalette(true)}
-          className="flex h-8 w-full items-center gap-2 rounded-[var(--r-md,9px)] bg-[var(--s1,var(--background))] px-2.5 text-[12.5px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line-2,var(--sidebar-border))] transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground pointer-coarse:h-10"
+          className="flex h-8 w-full min-w-0 items-center gap-2 rounded-[var(--r-md,9px)] bg-[var(--s1,var(--background))] px-2.5 text-[12.5px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line-2,var(--sidebar-border))] transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground pointer-coarse:h-10"
         >
-          <Search className="size-3.5" />
-          <span>Search or run…</span>
-          <Hotkey keys="Ctrl K" className="ml-auto" />
+          <Search className="size-3.5 shrink-0" />
+          <span className="min-w-0 truncate">Search or run…</span>
+          <Hotkey keys="Ctrl K" className="ml-auto shrink-0" />
         </button>
       </div>
 
@@ -141,21 +143,21 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
         <NavRow href="/" link={{ to: "/" }}>
           <span
             data-testid="sidebar-orchestrator"
-            className="flex size-4 items-center justify-center rounded-[5px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_16%,transparent)] text-[var(--ember,var(--primary))]"
+            className="flex size-4 shrink-0 items-center justify-center rounded-[5px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_16%,transparent)] text-[var(--ember,var(--primary))]"
           >
-            <Bot className="size-3" />
+            <Bot className="size-3 shrink-0" />
           </span>
-          <span className="flex-1 font-medium">Orchestrator</span>
+          <span className="min-w-0 flex-1 truncate font-medium">Orchestrator</span>
           {orchestrator && <StatusDot status={orchestrator.status} />}
         </NavRow>
         <NavRow href="/inbox" link={{ to: "/inbox" }}>
-          <Inbox className="size-4 text-muted-foreground" />
-          <span className="flex-1">Inbox</span>
+          <Inbox className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">Inbox</span>
           {inbox.length > 0 && (
             <span
               data-testid="sidebar-inbox-total-badge"
               className={cn(
-                "flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 font-mono text-3xs font-semibold tabular-nums",
+                "flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full px-1.5 font-mono text-3xs font-semibold tabular-nums",
                 urgent
                   ? "bg-[var(--needs,var(--status-waiting))] text-[var(--ember-ink,#181410)]"
                   : "bg-[var(--s2,var(--sidebar-accent))] text-sidebar-foreground shadow-[inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
@@ -166,24 +168,27 @@ export function Sidebar({ width, onClose }: { width: number | string; onClose?: 
           )}
         </NavRow>
         <NavRow href="/bots" link={{ to: "/bots" }}>
-          <Cpu className="size-4 text-muted-foreground" data-testid="sidebar-bots" />
-          <span className="flex-1">Bots</span>
+          <Cpu className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-bots" />
+          <span className="min-w-0 flex-1 truncate">Bots</span>
         </NavRow>
         <NavRow href="/channels" link={{ to: "/channels" }}>
-          <MessageSquare className="size-4 text-muted-foreground" data-testid="sidebar-channels" />
-          <span className="flex-1">Channels</span>
+          <MessageSquare
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-channels"
+          />
+          <span className="min-w-0 flex-1 truncate">Channels</span>
         </NavRow>
         <NavRow href="/reports" link={{ to: "/reports" }}>
-          <ChartColumnBig className="size-4 text-muted-foreground" />
-          <span className="flex-1">Usage</span>
+          <ChartColumnBig className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">Usage</span>
         </NavRow>
         <NavRow href="/incidents" link={{ to: "/incidents" }}>
-          <ShieldAlert className="size-4 text-muted-foreground" />
-          <span className="flex-1">장애 접수</span>
+          <ShieldAlert className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">장애 접수</span>
         </NavRow>
         <NavRow href="/think" link={{ to: "/think" }}>
-          <Lightbulb className="size-4 text-muted-foreground" />
-          <span className="flex-1">Think / Ideas</span>
+          <Lightbulb className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate">Think / Ideas</span>
         </NavRow>
       </nav>
 

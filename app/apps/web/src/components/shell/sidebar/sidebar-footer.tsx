@@ -25,7 +25,7 @@ function IconButton({
         <Button
           variant="ghost"
           size="icon-sm"
-          className="text-muted-foreground"
+          className="shrink-0 text-muted-foreground"
           onClick={onClick}
           aria-label={label}
         >
@@ -89,7 +89,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
           <Button
             variant="ghost"
             size="icon-sm"
-            className="text-muted-foreground"
+            className="shrink-0 text-muted-foreground"
             aria-label="Agent configuration"
             asChild
           >
@@ -105,7 +105,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
           <Button
             variant="ghost"
             size="icon-sm"
-            className="text-muted-foreground"
+            className="shrink-0 text-muted-foreground"
             aria-label="Settings"
             asChild
           >
