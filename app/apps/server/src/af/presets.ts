@@ -1,17 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AfPresetSummary, AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
+import {
+  type AfPresetSummary,
+  AfPresetSummarySchema,
+  AutonomyLevel,
+  ReasoningEffort,
+} from "@codeden/contracts";
 import { z } from "zod";
 import { badRequest } from "../services/errors";
 
-export type ResolvedProviderId = "claude" | "codex";
+export type ResolvedProviderId = "claude" | "codex" | "agy";
 
 export interface ResolvedProviderPreset {
   readonly provider: ResolvedProviderId;
   readonly execArgs: readonly string[];
 }
 
-const RESERVED_PROVIDERS = new Set<string>(["claude", "codex"]);
+const RESERVED_PROVIDERS = new Set<string>(["claude", "codex", "agy"]);
 
 const SafeModelSchema = z
   .string()
@@ -28,7 +33,7 @@ const PresetNameSchema = z
 
 const PresetEntrySchema = z
   .object({
-    provider: z.enum(["claude", "codex"]),
+    provider: z.enum(["claude", "codex", "agy"]),
     model: SafeModelSchema.optional(),
     effort: ReasoningEffort.optional(),
     autonomy: AutonomyLevel.optional(),
@@ -50,20 +55,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const AGY_MODEL_PREFIXES = new Set([
+  "agy",
+  "antigravity",
+  "google",
+  "gemini",
+  "anthropic",
+  "claude",
+]);
+
 function validateModelForProvider(provider: ResolvedProviderId, model: string): void {
   const slashIdx = model.indexOf("/");
   if (slashIdx > 0) {
     const prefix = model.slice(0, slashIdx).toLowerCase();
     if (
       (provider === "claude" && prefix !== "claude" && prefix !== "anthropic") ||
-      (provider === "codex" && prefix !== "codex" && prefix !== "openai")
+      (provider === "codex" && prefix !== "codex" && prefix !== "openai") ||
+      (provider === "agy" && !AGY_MODEL_PREFIXES.has(prefix))
     ) {
       throw badRequest(`Model "${model}" does not belong to provider "${provider}"`);
     }
   }
   const lower = model.toLowerCase();
-  if (provider === "claude" && /^(gpt-|o[134]($|-)|codex$)/.test(lower)) {
-    throw badRequest(`Model "${model}" does not belong to provider "claude"`);
+  if ((provider === "claude" || provider === "agy") && /^(gpt-|o[134]($|-)|codex$)/.test(lower)) {
+    throw badRequest(`Model "${model}" does not belong to provider "${provider}"`);
   }
   if (provider === "codex" && /^claude(-|\[|$)/.test(lower)) {
     throw badRequest(`Model "${model}" does not belong to provider "codex"`);
@@ -110,7 +125,7 @@ function expandPresetToExecArgs(entry: PresetEntry): string[] {
         args.push("--dangerously-skip-permissions");
       }
     }
-  } else {
+  } else if (entry.provider === "codex") {
     if (entry.effort !== undefined && !hasConfigKey("model_reasoning_effort")) {
       args.push("-c", `model_reasoning_effort="${entry.effort}"`);
     }
@@ -164,7 +179,7 @@ export function resolveStartProvider(
   providerInput: string,
   homeDir?: string,
 ): ResolvedProviderPreset {
-  if (providerInput === "claude" || providerInput === "codex") {
+  if (providerInput === "claude" || providerInput === "codex" || providerInput === "agy") {
     return { provider: providerInput, execArgs: [] };
   }
   if (!homeDir) {
@@ -188,15 +203,18 @@ export function listPresetSummaries(homeDir?: string): AfPresetSummary[] {
   if (!homeDir) return [];
   try {
     const entries = loadPresetsFile(homeDir);
-    return Object.entries(entries)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, entry]) => ({
+    const summaries: AfPresetSummary[] = [];
+    for (const [name, entry] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+      const parsed = AfPresetSummarySchema.safeParse({
         name,
         provider: entry.provider,
         ...(entry.model !== undefined ? { model: entry.model } : {}),
         ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
         ...(entry.autonomy !== undefined ? { autonomy: entry.autonomy } : {}),
-      }));
+      });
+      if (parsed.success) summaries.push(parsed.data);
+    }
+    return summaries;
   } catch {
     return [];
   }
