@@ -95,7 +95,8 @@
 | `subscription-step --stdin` | `{ state, event }` (`state`: `open \| closing \| closed`, `event`: `push \| abort \| handler_settled`) | `{ next_state, action: "deliver" \| "drop_closed" \| "drop_aborted" \| "close_now" \| "noop", reason }` | `invalid_transition`, `invalid_envelope` | **순수 Rust Subscription 수명 FSM.** `open → push → abort/settle → closed`의 모든 허용 전이와 abort/settle 경합·늦은 push 드롭을 결정적으로 판정한다. TS는 `AbortSignal`과 I/O만 바인딩한다. |
 
 - 모든 신규 서브커맨드는 `app/packages/providers/src/util/`의 TS 쌍둥이와 `provider-exec-parity.json` (`version: 2`) 차등 동치성 테스트를 가진다. `execution-envelope.ts`는 등록 8개 프로바이더 + `fake` 예외 + `scopeUnknownCases`까지 오류 코드 수준으로 정렬한다.
-- **크기·성능 기준 (vs Bun / TSRS / Node):** `crates/af-provider-exec`는 `[profile.release]`(`opt-level="z"`, `lto="fat"`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`) 하에 릴리스 바이너리 `< 1 MiB` (`< 1,048,576` B, 현재 `471,056` B)를 유지하며, 모든 결정적 핫패스(`sha256`, `sanitize-env`, `frame-rpc`, `verify-lock`, `verify-skill-manifest`, `redact-mcp-target`, `Subscription` FSM)를 `./target/release/af-provider-exec bench --iterations 1000`으로 Bun/Node 대비 벤치마크한다.
+- **목표 ① 실행 파일 절반으로 (Size Budget):** `crates/af-provider-exec`는 `#![forbid(unsafe_code)]`, 외부 크레이트 0개(`std` 전용), `[profile.release]`(`opt-level="z"`, `lto="fat"`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`)를 유지하며, 절대 상한 **`< 1 MiB` (`< 1,048,576` B)** · 목표 **`<= 512 KiB`**(현재 `471,056` B / `460.0 KiB`, 일반 바이너리 대비 >50% 경량, Bun/Node 단일 실행 런타임 대비 초경량)를 릴리스 게이트로 잠근다.
+- **목표 ② `bun` · `tsrs`보다 빠르게 (Latency Gate):** 모든 결정적 핫패스(`sha256`, `sanitize-env`, `frame-rpc`, `verify-lock`, `verify-skill-manifest`, `redact-mcp-target`, `Subscription` FSM)를 `./target/release/af-provider-exec bench --iterations 1000` 릴리스 게이트로 측정해 Bun 및 Node/TSRS wall-time 대비 엄격히 빠른 실행 시간과 핫패스 할당·회귀 0건을 유지한다.
 
 ### 3.1.1 Electron 메인·백그라운드 스레드 분리 및 메모리 규율 (`E1`, `E2`, `E3`, `E5`)
 
