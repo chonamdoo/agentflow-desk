@@ -10,7 +10,7 @@ export function SnippetText({ parts, className }: { parts: SnippetPart[]; classN
           <mark
             // biome-ignore lint/suspicious/noArrayIndexKey: parts are static text in order.
             key={i}
-            className="rounded-[3px] bg-primary/15 px-px text-foreground"
+            className="rounded-[3px] bg-[color-mix(in_oklch,var(--ember,var(--primary))_24%,transparent)] px-0.5 font-medium text-foreground"
           >
             {part.text}
           </mark>

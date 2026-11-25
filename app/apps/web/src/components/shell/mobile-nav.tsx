@@ -45,7 +45,7 @@ export function MobileNavDrawer() {
       <SheetContent
         side="left"
         showCloseButton={false}
-        className="gap-0 border-sidebar-border bg-sidebar p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
+        className="gap-0 border-sidebar-border bg-[var(--sunk,var(--sidebar))] p-0 data-[side=left]:w-[min(20rem,88vw)] data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">Navigation</SheetTitle>

@@ -59,11 +59,11 @@ export function SignInScreen({ onSignedIn }: { onSignedIn?: () => void }) {
       />
       <form
         onSubmit={submit}
-        className="relative w-full max-w-sm"
+        className="relative w-full max-w-sm rounded-[var(--r-xl,16px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-6 shadow-[var(--lift-2,0_8px_24px_-8px_oklch(0_0_0/42%)),inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
         data-testid="sign-in"
         aria-describedby="sign-in-help"
       >
-        <Logo className="mx-auto mb-5 size-14" />
+        <Logo className="mx-auto mb-5 size-14" tile />
         <h1 className="text-center text-xl font-semibold tracking-tight">Sign in to AgentFlow</h1>
         <p id="sign-in-help" className="mt-2 text-center text-sm text-muted-foreground">
           Enter the network access password you set on the computer running AgentFlow.
@@ -107,7 +107,7 @@ export function SignInScreen({ onSignedIn }: { onSignedIn?: () => void }) {
 
         <Button
           type="submit"
-          className="mt-5 h-12 w-full text-base"
+          className="mt-5 h-12 w-full bg-foreground text-base text-background hover:bg-foreground/90"
           disabled={!password || busy || wait > 0}
         >
           {busy && <Loader2 className="animate-spin" />}

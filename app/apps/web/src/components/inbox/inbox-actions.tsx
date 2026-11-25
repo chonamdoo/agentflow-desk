@@ -26,14 +26,34 @@ export function PrReviewStatus({ item }: { item: InboxItem }) {
   });
   if (!data) return null;
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
+    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
       <ChecksBadge checks={data.checks} />
       <ReviewDecisionBadge decision={data.reviewDecision} />
-      <span className="text-diff-add">+{data.additions}</span>
-      <span className="text-diff-del">−{data.deletions}</span>
-      <span>{data.files.length} files</span>
+      <span
+        className="rounded-full px-2 py-px font-mono text-3xs font-semibold tabular-nums"
+        style={{
+          color: "var(--diff-add)",
+          background: "color-mix(in oklch, var(--diff-add) 14%, transparent)",
+          boxShadow: "inset 0 0 0 1px color-mix(in oklch, var(--diff-add) 28%, transparent)",
+        }}
+      >
+        +{data.additions}
+      </span>
+      <span
+        className="rounded-full px-2 py-px font-mono text-3xs font-semibold tabular-nums"
+        style={{
+          color: "var(--diff-del)",
+          background: "color-mix(in oklch, var(--diff-del) 14%, transparent)",
+          boxShadow: "inset 0 0 0 1px color-mix(in oklch, var(--diff-del) 28%, transparent)",
+        }}
+      >
+        −{data.deletions}
+      </span>
+      <span className="font-mono text-3xs tabular-nums">{data.files.length} files</span>
       {data.mergeable === "conflicting" && (
-        <span className="text-status-failed">Merge conflicts</span>
+        <span className="font-medium text-[var(--failed,var(--status-failed))]">
+          Merge conflicts
+        </span>
       )}
     </div>
   );
@@ -123,7 +143,12 @@ export function InboxActions({ item }: { item: InboxItem }) {
       return (
         <>
           {prId && (
-            <Button size="sm" onClick={() => merge.mutate()} disabled={busy}>
+            <Button
+              size="sm"
+              className="bg-foreground text-background hover:bg-foreground/90"
+              onClick={() => merge.mutate()}
+              disabled={busy}
+            >
               <GitMerge /> {merge.isPending ? "Merging…" : "Merge"}
             </Button>
           )}
@@ -150,20 +175,24 @@ export function InboxActions({ item }: { item: InboxItem }) {
     case "cleanup_failed":
       return (
         <>
-          <Button size="sm" onClick={() => removeAgain.mutate(false)} disabled={busy}>
+          <Button
+            size="sm"
+            className="bg-foreground text-background hover:bg-foreground/90"
+            onClick={() => removeAgain.mutate(false)}
+            disabled={busy}
+          >
             <RotateCcw /> {removeAgain.isPending ? "Removing…" : "Try again"}
           </Button>
           {dismissButton}
         </>
       );
     case "spot_check":
-      // The factory's merges set aside for a person's look: the factory panel lists them, and
-      // the page opens scrolled to that list.
       return (
         <>
           {item.projectId && (
             <Button
               size="sm"
+              className="bg-foreground text-background hover:bg-foreground/90"
               onClick={() =>
                 void navigate({
                   to: "/projects/$projectId",
@@ -181,7 +210,12 @@ export function InboxActions({ item }: { item: InboxItem }) {
     case "setup_change":
       return (
         <>
-          <Button size="sm" onClick={() => allowSetup.mutate()} disabled={busy}>
+          <Button
+            size="sm"
+            className="bg-foreground text-background hover:bg-foreground/90"
+            onClick={() => allowSetup.mutate()}
+            disabled={busy}
+          >
             <Play /> {allowSetup.isPending ? "Allowing…" : "Run them"}
           </Button>
           <Button size="sm" variant="ghost" onClick={() => dismiss.mutate()} disabled={busy}>

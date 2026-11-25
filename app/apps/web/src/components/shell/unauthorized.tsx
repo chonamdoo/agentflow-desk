@@ -13,7 +13,7 @@ export function UnauthorizedScreen() {
         className="pointer-events-none absolute inset-x-0 top-0 h-96 bg-[radial-gradient(50%_100%_at_50%_0%,var(--glow),transparent)]"
       />
       <div className="relative w-full max-w-md text-center" data-testid="unauthorized">
-        <Logo className="mx-auto mb-5 size-12" />
+        <Logo className="mx-auto mb-5 size-12" tile />
         <h1 className="text-xl font-semibold tracking-tight">
           Open AgentFlow from the terminal link
         </h1>
