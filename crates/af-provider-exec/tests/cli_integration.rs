@@ -20,7 +20,7 @@ use af_provider_exec::scope;
 use af_provider_exec::sha256;
 
 const PARITY_FIXTURE_JSON: &str =
-    include_str!("../../../app/packages/providers/test/fixtures/provider-exec-parity.json");
+    include_str!("../../../app/packages/providers/test/parity/provider-exec-parity.json");
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_af-provider-exec")

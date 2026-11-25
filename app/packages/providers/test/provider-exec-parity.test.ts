@@ -64,7 +64,7 @@ interface ParityFixture {
 }
 
 const FIXTURE = JSON.parse(
-  readFileSync(join(import.meta.dirname, "fixtures/provider-exec-parity.json"), "utf8"),
+  readFileSync(join(import.meta.dirname, "parity/provider-exec-parity.json"), "utf8"),
 ) as ParityFixture;
 
 const SAMPLE_SCOPE: AfScope = {

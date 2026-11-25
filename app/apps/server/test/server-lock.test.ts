@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  CODEDEN_SQLITE_FILENAME,
+  AGENTFLOW_SQLITE_FILENAME,
   DESK_SERVER_LOCK_FILENAME,
 } from "../src/bots/backup/backup-constants-and-schemas";
 import { createEncryptedBackup, restoreEncryptedBackup } from "../src/bots/backup/encrypted-backup";
@@ -98,7 +98,7 @@ describe("M-05 desk.server.lock lifecycle and restore exclusivity", () => {
       outputFilePath: bundlePath,
       passphrase: PASSPHRASE,
     });
-    expect(created.manifest.files.map((f) => f.relativePath)).toContain(CODEDEN_SQLITE_FILENAME);
+    expect(created.manifest.files.map((f) => f.relativePath)).toContain(AGENTFLOW_SQLITE_FILENAME);
 
     rmSync(server.paths.serverLock, { force: true });
     await expect(

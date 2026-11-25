@@ -5,6 +5,7 @@ import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { streamRegularFileNoFollow } from "./backup-archive-io";
 import {
+  AGENTFLOW_SQLITE_FILENAME,
   CODEDEN_SQLITE_FILENAME,
   DESK_SQLITE_FILENAME,
   MAX_ENCRYPTED_BACKUP_FILES,
@@ -209,7 +210,11 @@ export function readLiveHomeSafetyState(liveHomeDir: string): {
   assertServerNotRunning(liveHomeDir);
   const epochs = new Map<string, number>();
   let estopActive = false;
-  for (const filename of [CODEDEN_SQLITE_FILENAME, DESK_SQLITE_FILENAME] as const) {
+  for (const filename of [
+    AGENTFLOW_SQLITE_FILENAME,
+    CODEDEN_SQLITE_FILENAME,
+    DESK_SQLITE_FILENAME,
+  ] as const) {
     const dbPath = join(liveHomeDir, filename);
     if (!existsSync(dbPath)) {
       continue;

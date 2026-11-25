@@ -4,6 +4,7 @@ export const ENCRYPTED_BACKUP_SCHEMA_ID = "agentflow.encrypted-backup/1" as cons
 export const BOT_RUNTIME_STATE_FILENAME = "bot-runtime-state.json" as const;
 export const DESK_SQLITE_FILENAME = "desk.db" as const;
 export const CODEDEN_SQLITE_FILENAME = "codeden.db" as const;
+export const AGENTFLOW_SQLITE_FILENAME = "agentflow.db" as const;
 export const SERVER_LOCK_FILENAME = "server.json" as const;
 export const DESK_SERVER_LOCK_FILENAME = "desk.server.lock" as const;
 export const MIN_BACKUP_PASSPHRASE_LENGTH = 12;
@@ -26,11 +27,13 @@ export const GCM_TAG_BYTES = 16;
 export const ROOT_SQLITE_FILENAMES = new Set<string>([
   DESK_SQLITE_FILENAME,
   CODEDEN_SQLITE_FILENAME,
+  AGENTFLOW_SQLITE_FILENAME,
 ]);
 
 export const ALLOWED_BACKUP_ROOT_FILES = new Set([
   DESK_SQLITE_FILENAME,
   CODEDEN_SQLITE_FILENAME,
+  AGENTFLOW_SQLITE_FILENAME,
   BOT_RUNTIME_STATE_FILENAME,
   "settings.json",
   "config.json",

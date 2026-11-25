@@ -348,15 +348,75 @@
     { "provider": "agy", "scoped": true, "allowed": false, "tier": "external" }
   ],
   "harnessCases": [
-    { "input": "claude-code", "harness": "claude-code", "providerId": "claude", "kind": "provider", "spawnable": true },
-    { "input": "codex", "harness": "codex", "providerId": "codex", "kind": "provider", "spawnable": true },
-    { "input": "gemini", "harness": "gemini", "providerId": "gemini", "kind": "provider", "spawnable": true },
-    { "input": "grok", "harness": "grok", "providerId": "grok", "kind": "provider", "spawnable": true },
-    { "input": "cursor", "harness": "cursor", "providerId": "cursor", "kind": "provider", "spawnable": true },
-    { "input": "opencode", "harness": "opencode", "providerId": "opencode", "kind": "provider", "spawnable": true },
-    { "input": "agy", "harness": "agy", "providerId": "agy", "kind": "external", "spawnable": false },
-    { "input": "acp", "harness": "acp", "providerId": "generic-acp", "kind": "provider", "spawnable": true },
-    { "input": "ollama", "harness": "ollama", "providerId": null, "kind": "local_endpoint", "spawnable": false },
-    { "input": "lmstudio", "harness": "lmstudio", "providerId": null, "kind": "local_endpoint", "spawnable": false }
+    {
+      "input": "claude-code",
+      "harness": "claude-code",
+      "providerId": "claude",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "codex",
+      "harness": "codex",
+      "providerId": "codex",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "gemini",
+      "harness": "gemini",
+      "providerId": "gemini",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "grok",
+      "harness": "grok",
+      "providerId": "grok",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "cursor",
+      "harness": "cursor",
+      "providerId": "cursor",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "opencode",
+      "harness": "opencode",
+      "providerId": "opencode",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "agy",
+      "harness": "agy",
+      "providerId": "agy",
+      "kind": "external",
+      "spawnable": false
+    },
+    {
+      "input": "acp",
+      "harness": "acp",
+      "providerId": "generic-acp",
+      "kind": "provider",
+      "spawnable": true
+    },
+    {
+      "input": "ollama",
+      "harness": "ollama",
+      "providerId": null,
+      "kind": "local_endpoint",
+      "spawnable": false
+    },
+    {
+      "input": "lmstudio",
+      "harness": "lmstudio",
+      "providerId": null,
+      "kind": "local_endpoint",
+      "spawnable": false
+    }
   ]
 }
