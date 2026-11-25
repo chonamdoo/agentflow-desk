@@ -88,17 +88,17 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   return (
     <div
       data-testid={`af-inbox-entry-${item.id}`}
-      className="rounded-xl border border-border bg-card p-4 space-y-3"
+      className="rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_28%,var(--line,var(--border)))] bg-[var(--s1,var(--card))] p-4 space-y-3 shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
     >
       <div className="flex items-center gap-2">
-        <span className="inline-flex items-center rounded border border-border px-1.5 py-0.5 text-3xs font-medium uppercase text-muted-foreground">
+        <span className="inline-flex items-center rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-0.5 font-mono text-3xs font-medium uppercase text-[var(--needs,var(--status-waiting))]">
           {kindLabel()}
         </span>
-        <h3 className="text-sm font-semibold">{item.title}</h3>
+        <h3 className="text-sm font-semibold text-[var(--fg,var(--foreground))]">{item.title}</h3>
       </div>
 
       {item.body && (
-        <p className="text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed">
+        <p className="text-xs text-[var(--fg3,var(--muted-foreground))] whitespace-pre-wrap leading-relaxed">
           {item.body}
         </p>
       )}
@@ -108,14 +108,14 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         afPayload.files.length > 0 && (
           <div
             data-testid="af-inbox-conflict-files"
-            className="flex flex-wrap gap-1.5 font-mono text-3xs text-amber-500"
+            className="flex flex-wrap gap-1.5 font-mono text-3xs text-[var(--needs,var(--status-waiting))]"
           >
             {afPayload.files
               .filter((f): f is string => typeof f === "string")
               .map((file) => (
                 <span
                   key={file}
-                  className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5"
+                  className="rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-0.5"
                 >
                   {file}
                 </span>
@@ -127,7 +127,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         <div
           role="alert"
           data-testid="af-inbox-best-effort-notice"
-          className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
+          className="flex items-start gap-2 rounded-lg border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
         >
           <ShieldAlert className="mt-0.5 size-4 shrink-0" />
           <span>{BEST_EFFORT_NOTICE}</span>
@@ -135,12 +135,13 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
       )}
 
       {op && body && (
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/40">
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
           {op === "act" && action?.op === "approve" && (
             <Button
               size="sm"
               disabled={busy}
               data-testid="af-inbox-approve"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => void handleAction()}
             >
               <Check className="mr-1.5 size-3.5" />
@@ -153,6 +154,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
               size="sm"
               disabled={busy}
               data-testid="af-inbox-spec-approve"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
               onClick={() => void handleAction()}
             >
               <CheckCircle2 className="mr-1.5 size-3.5" />

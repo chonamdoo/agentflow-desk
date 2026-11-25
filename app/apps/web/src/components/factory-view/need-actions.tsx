@@ -48,16 +48,22 @@ export function NeedActions({
       data-testid="factory-view-need"
       data-need={need.kind}
     >
-      <span className="mr-auto min-w-0 text-2xs font-medium text-status-waiting">{need.label}</span>
+      <span className="mr-auto min-w-0 text-2xs font-medium text-[var(--needs,var(--status-waiting))]">
+        {need.label}
+      </span>
       {need.kind === "merge" && prUrl && (
-        <Button size="xs" variant="outline" onClick={() => platform.openExternal(prUrl)}>
+        <Button
+          size="xs"
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+          onClick={() => platform.openExternal(prUrl)}
+        >
           <ExternalLink /> Open PR
         </Button>
       )}
       {(need.kind === "retry" || need.kind === "retry_or_dismiss") && (
         <Button
           size="xs"
-          variant="outline"
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => retry.mutate()}
           disabled={busy}
           aria-label={`Retry ${name}`}
@@ -77,14 +83,22 @@ export function NeedActions({
         </Button>
       )}
       {need.kind === "answer" && card.sessionId && (
-        <Button size="xs" variant="outline" asChild>
+        <Button
+          size="xs"
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+          asChild
+        >
           <Link to="/sessions/$sessionId" params={{ sessionId: card.sessionId }}>
             <MessageCircleQuestion /> Answer
           </Link>
         </Button>
       )}
       {need.kind === "approve_spec" && (
-        <Button size="xs" variant="outline" asChild>
+        <Button
+          size="xs"
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+          asChild
+        >
           <Link
             to="/projects/$projectId/factory/$itemId"
             params={{ projectId, itemId: card.item.id }}
@@ -122,10 +136,10 @@ export function NeedsYouCard({
         card={card}
         projectId={projectId}
         className={cn(
-          "rounded-b-lg border px-2.5 py-1.5",
+          "rounded-b-xl border px-2.5 py-1.5",
           card.state === "failed"
-            ? "border-status-failed/50 bg-status-failed/[0.05]"
-            : "border-status-waiting/50 bg-status-waiting/[0.05]",
+            ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_45%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_8%,var(--s1,var(--card)))]"
+            : "border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_45%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_8%,var(--s1,var(--card)))]",
         )}
       />
     </div>

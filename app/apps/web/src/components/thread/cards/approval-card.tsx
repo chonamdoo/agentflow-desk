@@ -67,9 +67,14 @@ function ActionApprovalCard({
     const denied = item.decision === "deny" || item.status === "declined";
     const Icon = denied ? ShieldX : ShieldCheck;
     return (
-      <div className="flex items-center gap-2 rounded-lg border border-border bg-card/50 px-3 py-2 text-[13px] text-muted-foreground">
+      <div className="flex items-center gap-2 rounded-lg border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/60 px-3 py-2 text-[13px] text-[var(--fg3,var(--muted-foreground))]">
         <Icon
-          className={cn("size-4 shrink-0", denied ? "text-status-failed" : "text-status-done")}
+          className={cn(
+            "size-4 shrink-0",
+            denied
+              ? "text-[var(--failed,var(--status-failed))]"
+              : "text-[var(--done,var(--status-done))]",
+          )}
         />
         <span className="min-w-0 truncate">{item.title}</span>
         <span className="ml-auto shrink-0 text-2xs">
@@ -83,49 +88,57 @@ function ActionApprovalCard({
   const busy = decide.isPending || decide.isSuccess;
   const args = toolArguments(item);
   return (
-    <div className="overflow-hidden rounded-xl border border-status-waiting/30 bg-card shadow-[0_0_0_4px] shadow-status-waiting/[0.06] animate-rise">
-      <div className="flex items-center gap-2 border-b border-status-waiting/15 bg-status-waiting/[0.07] px-3.5 py-2">
-        <ShieldAlert className="size-4 text-status-waiting" />
-        <span className="text-2xs font-semibold tracking-wider text-status-waiting uppercase">
+    <div className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
+      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_22%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-3.5 py-2">
+        <ShieldAlert className="size-4 text-[var(--needs,var(--status-waiting))]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--needs,var(--status-waiting))] uppercase">
           Approval needed
         </span>
-        <span className="ml-auto rounded-full border border-status-waiting/25 px-2 py-px text-3xs text-status-waiting/90">
+        <span className="ml-auto rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_32%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2 py-px text-3xs font-medium text-[var(--needs,var(--status-waiting))]">
           {actionLabel[item.action]}
         </span>
       </div>
       <div className="space-y-2.5 px-3.5 py-3 wrap-break-word">
-        <p className="text-[14px] font-medium">{item.title}</p>
+        <p className="text-[14px] font-medium text-[var(--fg,var(--foreground))]">{item.title}</p>
         {item.reason && !compact && (
-          <p className="text-[13px] leading-relaxed text-muted-foreground">{item.reason}</p>
+          <p className="text-[13px] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
+            {item.reason}
+          </p>
         )}
         {item.command && (
-          <pre className="overflow-x-auto rounded-lg border border-border bg-surface px-3 py-2 font-mono text-[12px] text-foreground/90 scroll-thin">
-            <span className="text-primary/80 select-none">$ </span>
+          <pre className="overflow-x-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 font-mono text-[12px] text-[var(--fg,var(--foreground))]/90 scroll-thin">
+            <span className="text-[var(--fg4,var(--muted-foreground))] select-none">$ </span>
             {item.command}
           </pre>
         )}
         {item.paths && item.paths.length > 0 && (
-          <div className="font-mono text-2xs text-muted-foreground">{item.paths.join(" · ")}</div>
+          <div className="font-mono text-2xs text-[var(--fg3,var(--muted-foreground))]">
+            {item.paths.join(" · ")}
+          </div>
         )}
         {item.url && (
-          // Only web links reach a card (the contract checks); the user opens it themselves.
           <a
             href={item.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="block truncate font-mono text-[12px] text-primary underline-offset-2 hover:underline"
+            className="block truncate font-mono text-[12px] text-[var(--human,oklch(0.735_0.145_212))] underline-offset-2 hover:underline"
           >
             {item.url}
           </a>
         )}
         {!compact && args && (
-          <pre className="max-h-40 overflow-auto rounded-lg border border-border bg-surface px-3 py-2 font-mono text-[12px] text-foreground/90 scroll-thin">
+          <pre className="max-h-40 overflow-auto rounded-lg border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 font-mono text-[12px] text-[var(--fg,var(--foreground))]/90 scroll-thin">
             {args}
           </pre>
         )}
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {item.options.includes("allow_once") && (
-            <Button size="sm" disabled={busy} onClick={() => decide.mutate("allow_once")}>
+            <Button
+              size="sm"
+              disabled={busy}
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              onClick={() => decide.mutate("allow_once")}
+            >
               <Check /> Approve
             </Button>
           )}

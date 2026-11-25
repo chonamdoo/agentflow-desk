@@ -127,11 +127,11 @@ export function ViewHeader({
   });
   return (
     <header
-      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-2.5"
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4 py-2.5"
       data-testid="factory-view-header"
     >
       <div className="flex min-w-0 items-center gap-2.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--ember,var(--primary))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
           <Factory className="size-4" aria-hidden />
         </span>
         <div className="min-w-0">

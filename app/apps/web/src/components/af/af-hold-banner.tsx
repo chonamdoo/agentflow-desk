@@ -70,7 +70,7 @@ export function AfHoldBanner({
   return (
     <div
       data-testid={globalOnly ? "af-global-hold-banner" : "af-hold-banner"}
-      className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-500"
+      className="flex items-center justify-between gap-3 rounded-xl border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-3 text-sm text-[var(--needs,var(--status-waiting))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]"
     >
       <div className="flex items-center gap-2 font-medium">
         <ShieldAlert className="size-4 shrink-0" />
@@ -83,7 +83,7 @@ export function AfHoldBanner({
           disabled={busy}
           onClick={onClear}
           data-testid={isGlobal ? "af-global-hold-clear" : "af-hold-clear"}
-          className="border-amber-500/30 text-amber-500 hover:bg-amber-500/20"
+          className="border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] text-[var(--needs,var(--status-waiting))] hover:bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_16%,transparent)]"
         >
           <CheckCircle2 className="mr-1.5 size-3.5" />
           {isGlobal ? "전체 보류 해제" : "보류 해제"}
@@ -134,7 +134,7 @@ export function AfHoldButton({ projectId }: { projectId?: string }) {
     return (
       <div
         data-testid="af-global-hold-badge"
-        className="flex items-center gap-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-500"
+        className="flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-2.5 py-1 text-xs font-medium text-[var(--needs,var(--status-waiting))]"
       >
         <ShieldAlert className="size-3.5" />
         <span>전체 보류 중</span>
@@ -373,7 +373,7 @@ export function AfUnregisteredScopesBanner() {
   return (
     <div
       data-testid="af-unregistered-scopes-banner"
-      className="flex flex-col gap-1.5 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-500"
+      className="flex flex-col gap-1.5 border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_10%,var(--s1,var(--card)))] px-4 py-2 text-xs text-[var(--needs,var(--status-waiting))]"
     >
       <div className="flex items-center gap-2 font-medium">
         <ShieldAlert className="size-3.5 shrink-0" />
@@ -386,7 +386,7 @@ export function AfUnregisteredScopesBanner() {
             <span
               key={scope.leaf}
               data-testid="af-unregistered-scope-item"
-              className="inline-flex items-center gap-1.5 rounded border border-amber-500/30 bg-background/40 px-2 py-0.5 font-mono text-[11px]"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_35%,transparent)] bg-[var(--sunk,var(--background))]/60 px-2.5 py-0.5 font-mono text-[11px]"
             >
               <span>{label}</span>
               {scope.run && <span className="opacity-75">({scope.run})</span>}

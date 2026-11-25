@@ -91,11 +91,13 @@ function IssueRow({ issue }: { issue: GithubIssue }) {
 
 function ListBox({ children, empty }: { children: React.ReactNode[]; empty: string }) {
   return (
-    <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+    <div className="divide-y divide-[var(--line,var(--border))] overflow-hidden rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-1,inset_0_1px_0_oklch(1_0_0/7%),0_1px_2px_oklch(0_0_0/24%))]">
       {children.length > 0 ? (
         children
       ) : (
-        <p className="px-3 py-6 text-center text-xs text-muted-foreground">{empty}</p>
+        <p className="px-3 py-6 text-center text-xs text-[var(--fg3,var(--muted-foreground))]">
+          {empty}
+        </p>
       )}
     </div>
   );
@@ -135,15 +137,16 @@ export function ProjectGithub({ project }: { project: Project }) {
     <div className="space-y-6" data-testid="project-github">
       <RemoteWarningBanner project={project} />
       <div className="flex items-center gap-2">
-        <div className="flex items-center gap-0.5 rounded-lg border border-border bg-card/50 p-0.5 text-xs">
+        <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))] p-[3px] text-xs">
           {STATES.map((s) => (
             <button
               key={s}
               type="button"
               onClick={() => setState(s)}
               className={cn(
-                "h-7 rounded-md px-2.5 capitalize text-muted-foreground hover:text-foreground",
-                state === s && "bg-accent text-foreground",
+                "h-6 rounded-full px-2.5 capitalize font-medium text-[var(--fg3,var(--muted-foreground))] transition-all hover:text-[var(--fg,var(--foreground))]",
+                state === s &&
+                  "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/22%)]",
               )}
             >
               {s}

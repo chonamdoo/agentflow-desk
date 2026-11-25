@@ -96,10 +96,10 @@ export function QuestionCard({
   const invalid = item.questions.some((q) => problem(q) !== undefined);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-chart-2/30 bg-card animate-rise">
-      <div className="flex items-center gap-2 border-b border-chart-2/15 bg-chart-2/[0.07] px-3.5 py-2">
-        <MessageCircleQuestion className="size-4 text-chart-2" />
-        <span className="text-2xs font-semibold tracking-wider text-chart-2 uppercase">
+    <div className="overflow-hidden rounded-xl border border-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_38%,transparent)] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] animate-rise">
+      <div className="flex items-center gap-2 border-b border-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_22%,transparent)] bg-[color-mix(in_oklch,var(--human,oklch(0.735_0.145_212))_10%,var(--s1,var(--card)))] px-3.5 py-2">
+        <MessageCircleQuestion className="size-4 text-[var(--human,oklch(0.735_0.145_212))]" />
+        <span className="text-2xs font-semibold tracking-wider text-[var(--human,oklch(0.735_0.145_212))] uppercase">
           {item.questions.length > 1 ? `${item.questions.length} questions` : "Question"}
         </span>
       </div>
@@ -195,6 +195,7 @@ export function QuestionCard({
         <Button
           size="sm"
           disabled={!complete || invalid || submit.isPending || submit.isSuccess}
+          className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
           onClick={() => submit.mutate({ kind: "answer", answers: final() })}
         >
           Send answer
