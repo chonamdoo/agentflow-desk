@@ -32,14 +32,6 @@ import { type AcpRpc, AcpRpcError, METHOD_NOT_FOUND } from "./rpc";
 import { currentMode, openOrLoad, setMode, setModel } from "./setup";
 import { AcpSubagents } from "./subagents";
 
-/**
- * A session on an ACP agent (§7.2): one agent process per CodeDen session, since every session
- * has its own MCP servers and role-scoped token. A new session runs `session/new` in the
- * worktree; a resumed one `session/load`s the agent's own session (the resume token) and drops
- * its replayed history. When the agent exits, the next `send()` starts it again and resumes.
- * Subagents the agent runs as child sessions are child threads (`AcpSubagents`): updates and
- * requests are routed by the ACP session id they carry.
- */
 export class AcpSession implements ProviderSession {
   readonly events = new AsyncQueue<AgentEvent>();
   private readonly mapper: AcpEventMapper;
@@ -55,15 +47,14 @@ export class AcpSession implements ProviderSession {
   private setup: AcpSessionSetup = {};
   private closed = false;
   private turnPending = false;
-  /** A `send()` still starting the agent (or switching its model): no turn or prompt yet. */
   private startingSend: StartingSend | undefined;
   private interrupted = false;
+  private interruptTimer: NodeJS.Timeout | undefined;
   private model: string | undefined;
   private nextModel: string | null | undefined;
   private instructions: string | undefined;
   private mode: string | undefined;
   private planning: boolean;
-  /** Warnings for the next turn's transcript (a notice needs a turn to sit in). */
   private notices: Array<{ message: string; code: string }> = [];
 
   constructor(
@@ -78,6 +69,7 @@ export class AcpSession implements ProviderSession {
         event.threadId === this.mapper.threadId
       ) {
         this.turnPending = false;
+        this.clearInterruptTimer();
       }
       this.events.push(event);
     };
@@ -104,8 +96,8 @@ export class AcpSession implements ProviderSession {
     this.acpSession = opts.resumeToken;
   }
 
-  /** Start the agent and open (or resume) its session. */
   async start(): Promise<void> {
+    this.assertAfScopeAllowed();
     this.events.push({ type: "thread.started", thread: { id: this.mapper.threadId } });
     this.addNotice(this.config.spec.allowListNotice?.(this.opts.cwd), AGENT_ALLOW_LIST_NOTICE);
     await this.ensureAgent();
@@ -119,7 +111,6 @@ export class AcpSession implements ProviderSession {
     if (change.model !== undefined) this.nextModel = change.model;
   }
 
-  /** Applies from the next permission request; read-only also switches to the read-only mode. */
   async setAutonomy(level: AutonomyLevel): Promise<void> {
     this.policy.setAutonomy(level);
     if (!this.planning) await this.applyMode().catch(() => undefined);
@@ -154,7 +145,6 @@ export class AcpSession implements ProviderSession {
         );
       }
     } catch (error) {
-      // Stopped while starting: the turn already ended as interrupted, so the failure is moot.
       if (pending.stopped) return;
       if (this.startingSend === pending) this.startingSend = undefined;
       this.turnPending = false;
@@ -170,10 +160,6 @@ export class AcpSession implements ProviderSession {
     void this.runPrompt(rpc, pending.turnId, prompt);
   }
 
-  /**
-   * `session/cancel`; the prompt then ends as cancelled. Waiting requests are cancelled. A turn
-   * still starting the agent ends at once, and its prompt is never sent.
-   */
   async interrupt(): Promise<void> {
     const turnId = this.mapper.currentTurnId;
     if (!turnId) {
@@ -183,9 +169,12 @@ export class AcpSession implements ProviderSession {
     this.interrupted = true;
     this.broker.cancelAll();
     if (this.acpSession) this.rpc?.notify("session/cancel", { sessionId: this.acpSession });
-    setTimeout(() => {
+    this.clearInterruptTimer();
+    this.interruptTimer = setTimeout(() => {
+      this.interruptTimer = undefined;
       if (this.mapper.currentTurnId === turnId) this.mapper.endTurn({ type: "interrupted" });
-    }, this.config.interruptTimeoutMs ?? 10_000).unref();
+    }, this.config.interruptTimeoutMs ?? 10_000);
+    this.interruptTimer.unref?.();
   }
 
   async respond(requestId: string, response: RuntimeResponse): Promise<void> {
@@ -195,19 +184,30 @@ export class AcpSession implements ProviderSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearInterruptTimer();
     this.broker.cancelAll();
     this.mapper.endTurn({ type: "interrupted" });
     this.events.close();
     await this.rpc?.close();
   }
 
-  // ---------------------------------------------------------------- internals
+  private assertAfScopeAllowed(): void {
+    if (this.opts.afScope && this.config.spec.allowAfScope !== true) {
+      throw new ProviderSessionError(
+        "unsupported",
+        `${this.config.spec.label} does not support afScope execution`,
+        "setup",
+      );
+    }
+  }
 
-  /**
-   * Stop pressed while `send()` still starts the agent: the turn ends now as interrupted (with
-   * the user's message, so the transcript shows what was stopped) and its prompt is never sent.
-   * The agent keeps starting, for the next message.
-   */
+  private clearInterruptTimer(): void {
+    if (this.interruptTimer) {
+      clearTimeout(this.interruptTimer);
+      this.interruptTimer = undefined;
+    }
+  }
+
   private stopStartingSend(): void {
     const pending = this.startingSend;
     if (!pending || this.closed) return;
@@ -250,8 +250,8 @@ export class AcpSession implements ProviderSession {
   }
 
   private async boot(): Promise<AcpRpc> {
+    this.assertAfScopeAllowed();
     const { spec } = this.config;
-    // Set once the handshake is done: an exit during it rejects `startAgent` instead.
     let started: AcpRpc | undefined;
     const { rpc, info } = await startAgent(
       this.config.executable,
@@ -275,6 +275,9 @@ export class AcpSession implements ProviderSession {
         ...(spec.extensions?.clientCapabilities
           ? { clientCapabilities: spec.extensions.clientCapabilities }
           : {}),
+        ...(spec.protocolVersions ? { protocolVersions: spec.protocolVersions } : {}),
+        ...(spec.envAllowKeys ? { envAllowKeys: spec.envAllowKeys } : {}),
+        ...(spec.envStripKeys ? { envStripKeys: spec.envStripKeys } : {}),
         cwd: this.opts.cwd,
         ...(this.opts.env ? { env: this.opts.env } : {}),
         ...(this.config.startTimeoutMs ? { timeoutMs: this.config.startTimeoutMs } : {}),
@@ -294,19 +297,19 @@ export class AcpSession implements ProviderSession {
     }
   }
 
-  /** `session/load` the resume token when the agent can; else (or when that fails) a new one. */
   private async openSession(rpc: AcpRpc): Promise<void> {
-    const { label } = this.config.spec;
+    const { label, resumeMethod, strictResume } = this.config.spec;
     const { servers, skipped } = acpMcpServers(this.opts.mcpServers, agentCan(this.info, "http"));
     this.addNotice(skippedNotice(label, skipped));
-    // `session/load` replays the history first, mode and config updates included: none of it
-    // is news, and a replayed mode change must not end plan mode.
     this.mapper.replaying = true;
     const opened = await openOrLoad(rpc, {
       cwd: this.opts.cwd,
       mcpServers: servers,
       ...(this.acpSession ? { resumeId: this.acpSession } : {}),
       canLoad: agentCan(this.info, "load"),
+      ...(resumeMethod ? { resumeMethod } : {}),
+      ...(strictResume !== undefined ? { strictResume } : {}),
+      failClosedResume: Boolean(this.opts.afScope),
       label,
     }).finally(() => {
       this.mapper.replaying = false;
@@ -319,10 +322,16 @@ export class AcpSession implements ProviderSession {
     this.config.onSetup?.(opened.setup, this.info);
     await this.applyMode();
     if (this.model) {
-      const setup = this.setup;
-      this.setup = await setModel(rpc, opened.sessionId, setup, this.model).catch(() => setup);
+      this.setup = await setModel(rpc, opened.sessionId, this.setup, this.model, label);
+      const reported = modelsOf(this.setup)?.current;
+      if (reported && reported !== this.model) {
+        throw new ProviderSessionError(
+          "model_unavailable",
+          `${label} did not switch to requested model "${this.model}" (reported "${reported}")`,
+        );
+      }
     }
-    const model = this.model ?? modelsOf(opened.setup)?.current;
+    const model = this.model ?? modelsOf(this.setup)?.current;
     this.events.push({
       type: "session.updated",
       resumeToken: opened.sessionId,
@@ -330,7 +339,6 @@ export class AcpSession implements ProviderSession {
     });
   }
 
-  /** Put the agent in the mode the session needs: planning, read-only, or full tools. */
   private async applyMode(): Promise<void> {
     const { modes } = this.config.spec;
     const want =
@@ -353,7 +361,15 @@ export class AcpSession implements ProviderSession {
     this.nextModel = undefined;
     const model = explicitModel(next);
     if (!model || model === this.model) return;
-    this.setup = await setModel(rpc, this.acpSession, this.setup, model);
+    const label = this.config.spec.label;
+    this.setup = await setModel(rpc, this.acpSession, this.setup, model, label);
+    const reported = modelsOf(this.setup)?.current;
+    if (reported && reported !== model) {
+      throw new ProviderSessionError(
+        "model_unavailable",
+        `${label} did not switch to requested model "${model}" (reported "${reported}")`,
+      );
+    }
     this.model = model;
     this.events.push({ type: "session.updated", model });
   }
@@ -375,7 +391,6 @@ export class AcpSession implements ProviderSession {
     this.config.onSetup?.(this.setup, this.info);
   }
 
-  /** The host for an extension call from the ACP session `acpSessionId` (the root or a child). */
   private host(acpSessionId: string | undefined): AcpExtensionHost {
     return extensionHost({
       cwd: this.opts.cwd,
@@ -388,13 +403,11 @@ export class AcpSession implements ProviderSession {
     });
   }
 
-  /** The mapper for an ACP session id: the root session's, a child's, or none (unknown). */
   private mapperOf(acpSessionId: string | undefined): AcpEventMapper | undefined {
     if (!acpSessionId || acpSessionId === this.acpSession) return this.mapper;
     return this.subagents.mapperFor(acpSessionId);
   }
 
-  /** The user approved the plan: leave plan mode for the session's level, and say so. */
   private async exitPlanMode(): Promise<void> {
     if (!this.planning) return;
     this.planning = false;
@@ -403,10 +416,6 @@ export class AcpSession implements ProviderSession {
     await this.applyMode().catch(() => undefined);
   }
 
-  /**
-   * Updates go to the mapper of the session they name: the root session's, or a subagent's
-   * child session's. Updates of sessions CodeDen doesn't know are dropped.
-   */
   private onNotification(message: AcpIncoming): void {
     if (message.method === "session/update") {
       const params = message.params as AcpSessionNotification | undefined;
@@ -419,7 +428,6 @@ export class AcpSession implements ProviderSession {
     this.config.spec.extensions?.notification?.(message.method, message.params, host);
   }
 
-  /** Requests from a child session (permissions, vendor requests) go to its child thread. */
   private async onRequest(message: AcpIncoming): Promise<unknown> {
     const mapper = this.mapperOf(sessionIdOf(message.params)) ?? this.mapper;
     if (message.method === "session/request_permission") {
@@ -446,7 +454,6 @@ export class AcpSession implements ProviderSession {
     throw new AcpRpcError(METHOD_NOT_FOUND, `CodeDen does not support ${message.method}`);
   }
 
-  /** Show a warning in the next turn (once, however often the agent restarts before it). */
   private addNotice(message: string | undefined, code = "provider_notice"): void {
     if (message && !this.notices.some((n) => n.message === message)) {
       this.notices.push({ message, code });
@@ -462,16 +469,15 @@ export class AcpSession implements ProviderSession {
   private onExit(rpc: AcpRpc, code: number | null, stderr: string): void {
     if (this.closed || rpc !== this.rpc) return;
     this.rpc = undefined;
+    this.clearInterruptTimer();
     this.broker.cancelAll();
     this.mapper.endTurn(exitedOutcome(this.config.spec.label, code, stderr));
     this.turnPending = false;
   }
 }
 
-/** A message `send()` took while the agent was starting; `stopped` once Stop ended its turn. */
 type StartingSend = { turnId: string; input: UserInput; stopped: boolean };
 
-/** The ACP session id a request or notification names, if any. */
 function sessionIdOf(params: unknown): string | undefined {
   const id = (params as { sessionId?: unknown } | null | undefined)?.sessionId;
   return typeof id === "string" && id ? id : undefined;

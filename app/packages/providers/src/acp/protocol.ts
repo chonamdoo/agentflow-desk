@@ -6,8 +6,11 @@
  * optional; everything read from the agent is checked before use.
  */
 
-/** The protocol version CodeDen negotiates. */
+/** The default protocol version CodeDen negotiates. */
 export const ACP_PROTOCOL_VERSION = 1;
+
+/** Default accepted ACP protocol versions. */
+export const DEFAULT_ACP_PROTOCOL_VERSIONS: readonly number[] = [ACP_PROTOCOL_VERSION];
 
 export type AcpRequestId = number | string;
 
@@ -18,11 +21,7 @@ export interface AcpInitializeResult {
     loadSession?: boolean;
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
     mcpCapabilities?: { http?: boolean; sse?: boolean };
-    /**
-     * Session features beyond version 1's core. `subagents` (an object) means the agent runs
-     * its subagents as child sessions, because the client opted in (`clientCapabilities`).
-     */
-    sessionCapabilities?: { subagents?: unknown; list?: unknown } | null;
+    sessionCapabilities?: { subagents?: unknown; list?: unknown; resume?: unknown } | null;
   };
   authMethods?: { id: string; name?: string; description?: string }[];
   agentInfo?: { name?: string; version?: string };

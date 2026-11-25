@@ -1,16 +1,9 @@
-import type {
-  ModelInfo,
-  ProviderCapabilities,
-  ProviderStatus,
-  SessionOptions,
-} from "@codeden/contracts";
-import { agentCan, modelsOf } from "../acp/config";
+import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "@codeden/contracts";
+import type { AcpModel } from "../acp/config";
 import type { AcpAgentSpec } from "../acp/extensions";
-import type { AcpInitializeResult, AcpSessionSetup } from "../acp/protocol";
-import { AcpSession } from "../acp/session";
-import type { ProviderAdapter, ProviderSession, RefreshModelsOptions } from "../adapter";
+import { AcpFlavorAdapter, type AcpSessionLaunch } from "../acp/flavor-adapter";
+import type { RefreshModelsOptions } from "../adapter";
 import { executableFingerprint, ModelFreshness } from "../freshness";
-import { ModelCatalog } from "../models";
 import type { ResolvedCommand } from "../util/exec";
 import type { LocateOptions } from "../util/locate";
 import { cursorAllowListNotice } from "./allow-list";
@@ -21,29 +14,16 @@ import { type CursorProbe, probeCursor } from "./probe";
 
 export const CURSOR_PROVIDER_ID = "cursor";
 
-/** How CodeDen drives `agent acp`: Cursor's login method, its modes and its extensions. */
 export const CURSOR_AGENT: AcpAgentSpec = {
   label: "Cursor",
   args: ["acp"],
   authMethod: "cursor_login",
-  // `cursor_login` opens the browser when the CLI's stored login can't be used: check first.
   authGuard: (exe) => cursorAuthGuard(exe),
   modes: { agent: "agent", plan: "plan", readOnly: "ask" },
   extensions: cursorExtensions,
   allowListNotice: cursorAllowListNotice,
 };
 
-/**
- * Honest flags (Principle 5). Approvals and the read-only level go through Cursor's permission
- * requests, decided by CodeDen's policy for every call (so autonomy changes apply live), and
- * read-only sessions also run in Cursor's read-only `ask` mode. Plan mode is Cursor's `plan`
- * mode with its plan approval; questions are Cursor's question requests; resume is
- * `session/load`. Not wired up: steering (ACP has no way to add input to a running prompt),
- * rollback, fork and reasoning effort (Cursor lists each effort as its own model). Images, MCP
- * servers (CodeDen's tools are an HTTP MCP server) and subagents (child threads, from CLIs
- * that run them as child sessions) follow what the CLI reports in `initialize`, once
- * detection or a session has started it.
- */
 const BASE_CAPABILITIES: ProviderCapabilities = {
   resume: true,
   steer: false,
@@ -64,34 +44,34 @@ const BASE_CAPABILITIES: ProviderCapabilities = {
 
 export interface CursorAdapterOptions {
   executable?: ResolvedCommand;
-  /** Where to look for the CLI (tests); default PATH, then its installer's folders. */
   locate?: LocateOptions;
-  /** Max time for a probe (detection, model discovery). */
   probeTimeoutMs?: number;
   startTimeoutMs?: number;
   interruptTimeoutMs?: number;
+  envAllowKeys?: readonly string[];
+  envStripKeys?: readonly string[];
 }
 
-/** Cursor through its CLI's ACP server (`agent acp`), one process per session (§7.2). */
-export class CursorAdapter implements ProviderAdapter {
-  readonly id = CURSOR_PROVIDER_ID;
-  readonly displayName = "Cursor";
-  private readonly catalog = new ModelCatalog(fallbackCursorModels());
+export class CursorAdapter extends AcpFlavorAdapter {
   private readonly freshness = new ModelFreshness();
   private listed = false;
-  /** From the last detection; unknown until then (the probe reads `agent status` itself). */
   private signedIn: boolean | undefined;
-  private info: AcpInitializeResult | undefined;
   private found: ResolvedCommand | undefined;
   private probing: Promise<CursorProbe> | undefined;
 
-  constructor(private readonly options: CursorAdapterOptions = {}) {}
+  constructor(private readonly options: CursorAdapterOptions = {}) {
+    super({
+      id: CURSOR_PROVIDER_ID,
+      displayName: "Cursor",
+      baseCapabilities: BASE_CAPABILITIES,
+      fallbackModels: fallbackCursorModels(),
+      allowAfScope: false,
+      planModeId: CURSOR_AGENT.modes.plan ?? "plan",
+      ...(options.startTimeoutMs ? { startTimeoutMs: options.startTimeoutMs } : {}),
+      ...(options.interruptTimeoutMs ? { interruptTimeoutMs: options.interruptTimeoutMs } : {}),
+    });
+  }
 
-  /**
-   * The CLI to run: the copy detection validated, else one looked up now whose `--version` is
-   * Cursor's (`findCursor`; results are cached per file). Another program called `agent` is
-   * never run with anything but `--version`. Undefined when no Cursor CLI is installed.
-   */
   private async executable(): Promise<ResolvedCommand | undefined> {
     if (this.options.executable) return this.options.executable;
     if (this.found) return this.found;
@@ -104,47 +84,21 @@ export class CursorAdapter implements ProviderAdapter {
   }
 
   async detect(): Promise<ProviderStatus> {
-    // A reinstall or an uninstall since the last detection: look again.
     this.found = undefined;
-    const status = await detectCursor({
+    return detectCursor({
       ...(this.options.executable ? { executable: this.options.executable } : {}),
       ...(this.options.locate ? { locate: this.options.locate } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      ...(this.options.envAllowKeys ? { envAllowKeys: this.options.envAllowKeys } : {}),
+      ...(this.options.envStripKeys ? { envStripKeys: this.options.envStripKeys } : {}),
       probe: (exe, signedIn) => {
         this.found = exe;
         this.signedIn = signedIn;
         return this.probe(exe);
       },
     });
-    return status;
   }
 
-  /** What the CLI reported in `initialize` refines images, MCP and subagents; the rest is fixed. */
-  capabilities(): ProviderCapabilities {
-    const info = this.info;
-    const caps = info?.agentCapabilities;
-    return {
-      ...BASE_CAPABILITIES,
-      ...(info && caps
-        ? {
-            resume: caps.loadSession === true,
-            images: caps.promptCapabilities?.image === true,
-            mcp: caps.mcpCapabilities?.http === true,
-            subagents: agentCan(info, "subagents"),
-          }
-        : {}),
-    };
-  }
-
-  models(): ModelInfo[] {
-    return this.catalog.list();
-  }
-
-  onModelsChanged(listener: () => void): () => void {
-    return this.catalog.subscribe(listener);
-  }
-
-  /** Ask the CLI for its models without a session or a model call. Never throws. */
   async refreshModels(opts: RefreshModelsOptions = {}): Promise<void> {
     const exe = await this.executable();
     if (!exe) return;
@@ -158,46 +112,41 @@ export class CursorAdapter implements ProviderAdapter {
     await this.probe(exe).catch(() => undefined);
   }
 
-  async openSession(opts: SessionOptions): Promise<ProviderSession> {
+  protected async resolveSessionLaunch(): Promise<AcpSessionLaunch> {
     const executable = await this.executable();
     if (!executable) {
       throw new Error(
         "The Cursor CLI is not installed (no `cursor-agent`, or `agent` from Cursor)",
       );
     }
-    const session = new AcpSession(opts, {
+    return {
       executable,
-      spec: CURSOR_AGENT,
-      onSetup: (setup, info) => this.onSetup(setup, info, executable),
-      ...(this.options.startTimeoutMs ? { startTimeoutMs: this.options.startTimeoutMs } : {}),
-      ...(this.options.interruptTimeoutMs
-        ? { interruptTimeoutMs: this.options.interruptTimeoutMs }
-        : {}),
-    });
-    try {
-      await session.start();
-    } catch (error) {
-      await session.close();
-      throw error;
-    }
-    return session;
+      spec: {
+        ...CURSOR_AGENT,
+        ...(this.options.envAllowKeys ? { envAllowKeys: this.options.envAllowKeys } : {}),
+        ...(this.options.envStripKeys ? { envStripKeys: this.options.envStripKeys } : {}),
+      },
+    };
   }
 
-  /** A session reported its models: they are the account's current list. */
-  private onSetup(setup: AcpSessionSetup, info: AcpInitializeResult, exe: ResolvedCommand): void {
-    this.info = info;
-    const reported = modelsOf(setup);
-    if (reported?.models.length) this.setModels(cursorModelInfos(reported.models), exe);
+  protected override toModelInfos(models: readonly AcpModel[]): ModelInfo[] {
+    return cursorModelInfos(models);
   }
 
-  /** One probe at a time; its models replace the catalog. */
+  protected override onModelsUpdated(_models: ModelInfo[], executable: ResolvedCommand): void {
+    this.listed = true;
+    this.freshness.confirm(executableFingerprint(executable));
+  }
+
   private probe(exe: ResolvedCommand): Promise<CursorProbe> {
     this.probing ??= probeCursor(exe, {
       ...(this.signedIn !== undefined ? { signedIn: this.signedIn } : {}),
       ...(this.options.probeTimeoutMs ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      ...(this.options.envAllowKeys ? { envAllowKeys: this.options.envAllowKeys } : {}),
+      ...(this.options.envStripKeys ? { envStripKeys: this.options.envStripKeys } : {}),
     })
       .then((result) => {
-        if (result.info) this.info = result.info;
+        this.recordInitializeInfo(result.info);
         if (result.models.length) this.setModels(cursorModelInfos(result.models), exe);
         else if (!this.listed) {
           this.catalog.set(

@@ -38,10 +38,21 @@ export interface CursorProbe {
  */
 export async function probeCursor(
   exe: ResolvedCommand,
-  opts: { signedIn?: boolean; timeoutMs?: number },
+  opts: {
+    signedIn?: boolean;
+    timeoutMs?: number;
+    envAllowKeys?: readonly string[];
+    envStripKeys?: readonly string[];
+  },
 ): Promise<CursorProbe> {
   const timeoutMs = opts.timeoutMs ?? 20_000;
-  const signedIn = opts.signedIn ?? (await readCursorLogin(exe, timeoutMs)).loggedIn === true;
+  const envPolicy = {
+    ...(opts.envAllowKeys ? { envAllowKeys: opts.envAllowKeys } : {}),
+    ...(opts.envStripKeys ? { envStripKeys: opts.envStripKeys } : {}),
+  };
+  const signedIn =
+    opts.signedIn ??
+    (await readCursorLogin(exe, timeoutMs, process.env, envPolicy)).loggedIn === true;
   let stderr = "";
   let started: Awaited<ReturnType<typeof startAgent>> | undefined;
   const result: CursorProbe = { acp: false, models: [] };
@@ -60,10 +71,9 @@ export async function probeCursor(
       {
         args: ["acp"],
         label: "Cursor",
-        // No `authMethod`: see above.
-        // As sessions do, so `initialize` reports whether subagents run as child sessions.
         clientCapabilities: CURSOR_CLIENT_CAPABILITIES,
         timeoutMs,
+        ...envPolicy,
       },
     );
     result.acp = true;

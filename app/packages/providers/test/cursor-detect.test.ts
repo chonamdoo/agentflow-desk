@@ -54,8 +54,20 @@ describe("parseCursorStatus", () => {
     });
   });
 
-  it("counts an API key in the environment as signed in, without reading it", () => {
+  it("counts an API key in the environment only when explicitly allowlisted, without reading it", () => {
     expect(parseCursorStatus("Not logged in", 1, { CURSOR_API_KEY: "secret" })).toEqual({
+      loggedIn: false,
+      authMethod: null,
+      account: null,
+    });
+    expect(
+      parseCursorStatus(
+        "Not logged in",
+        1,
+        { CURSOR_API_KEY: "secret" },
+        { envAllowKeys: ["CURSOR_API_KEY"] },
+      ),
+    ).toEqual({
       loggedIn: true,
       authMethod: "cursor_key",
       account: null,
