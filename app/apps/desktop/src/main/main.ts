@@ -16,7 +16,18 @@ import { DesktopApp } from "./desktop-app";
 import { redactToken } from "./security";
 import { homeFiles } from "./server-plan";
 
+declare const __AFDESK_TEST_BUILD__: boolean | undefined;
+
 const args = parseLaunchArgs(process.argv.slice(1));
+if (
+  process.platform === "darwin" &&
+  (!app.isPackaged ||
+    process.env.AFDESK_BUILD_VARIANT === "test" ||
+    process.env.AFDESK_USE_MOCK_KEYCHAIN === "1" ||
+    (typeof __AFDESK_TEST_BUILD__ !== "undefined" && __AFDESK_TEST_BUILD__))
+) {
+  app.commandLine.appendSwitch("use-mock-keychain");
+}
 app.setName(DESKTOP_PRODUCT_NAME);
 app.setPath("userData", homeFiles(args.home).desktop);
 if (process.platform === "win32") app.setAppUserModelId(DESKTOP_APP_ID);

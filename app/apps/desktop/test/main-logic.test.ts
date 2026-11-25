@@ -20,10 +20,10 @@ const idle: DesktopUpdateState = {
 };
 
 describe("launch arguments", () => {
-  it("defaults to the shared ~/.codeden home and no deep link", () => {
+  it("defaults to the shared ~/.agentflow-desk home and no deep link", () => {
     const args = parseLaunchArgs(["."], {}, "/Users/me");
     expect(args).toEqual({
-      home: join("/Users/me", ".codeden"),
+      home: join("/Users/me", ".agentflow-desk"),
       port: null,
       hidden: false,
       fake: false,
@@ -53,10 +53,17 @@ describe("launch arguments", () => {
     });
   });
 
-  it("honours CODEDEN_HOME and ignores a bad port", () => {
-    const args = parseLaunchArgs(["--port", "99999"], { CODEDEN_HOME: "/data/cd" });
-    expect(args.home).toBe(resolve("/data/cd"));
-    expect(args.port).toBeNull();
+  it("honours AFDESK_HOME over CODEDEN_HOME, keeps CODEDEN_HOME fallback, and ignores a bad port", () => {
+    const preferred = parseLaunchArgs(["--port", "99999"], {
+      AFDESK_HOME: "/data/af",
+      CODEDEN_HOME: "/data/cd",
+    });
+    expect(preferred.home).toBe(resolve("/data/af"));
+    expect(preferred.port).toBeNull();
+
+    const fallback = parseLaunchArgs(["--port", "99999"], { CODEDEN_HOME: "/data/cd" });
+    expect(fallback.home).toBe(resolve("/data/cd"));
+    expect(fallback.port).toBeNull();
     expect(DEFAULT_PORT).toBe(4317);
   });
 });
