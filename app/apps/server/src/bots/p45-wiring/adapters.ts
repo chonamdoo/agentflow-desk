@@ -15,7 +15,13 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import type { RunnerCommandResult } from "@codeden/contracts";
+import type {
+  McpFileDownloadRefWire,
+  McpFileUploadRequiredWire,
+  McpProtocolVersion,
+  McpTaskStatus,
+  RunnerCommandResult,
+} from "@codeden/contracts";
 import {
   type ConflictPreviewFile,
   type ConflictPreviewResult,
@@ -33,6 +39,12 @@ import {
   WorkflowDefinitionSchema,
   WorktreeSlugSchema,
 } from "@codeden/contracts/bots";
+import {
+  ExtensionHost,
+  type McpLogRedactedRecord,
+  ShimRegistry,
+  type UnshipReconcileResult,
+} from "../../extensions";
 import { evaluateTestTamperGate } from "../../security/test-tamper-gate";
 import {
   type SealedVaultEnvelope,
@@ -59,6 +71,8 @@ import type {
 import { TakeoverController } from "../computer/takeover-fsm";
 import { consumeApprovalRecord } from "../core/bot-approvals-store";
 import { BotStore } from "../core/bot-store";
+import { HttpMcpTransport, OutboundMcpClient } from "../mcp-client";
+import { McpTasksRuntime, type ReconcileRestoreMcpTasksResult } from "../mcp-tasks";
 import { ActionTicketStore } from "../omnichannel/omnichannel-tickets";
 import { decide as evaluateBotPolicy } from "../policy/policy-engine";
 import {
@@ -66,8 +80,11 @@ import {
   type ArtifactVaultBlob,
   detectSecretLeaks,
 } from "../receipts/receipt-validators";
+import { TriggerPipeline } from "../routines/trigger-pipeline";
 import { abortActiveBotRuns } from "../runtime/bot-live-run";
+import { McpFileBridge } from "../runtime/file-bridge";
 import { BotRunRuntime, runInSavepointTx } from "../runtime/run-fsm";
+import { SkillStagingService } from "../runtime/skill-staging";
 import { BUILTIN_SCENARIO_PACKS } from "../scenarios/builtin-packs";
 import {
   type ApprovalsPort,
@@ -81,6 +98,7 @@ import {
 } from "../scenarios/scenario-ports";
 import { ScenarioStore } from "../scenarios/scenario-store";
 import { createFsSkillTreeReader } from "../scenarios/skill-tree-verify";
+import { SubscriptionManager } from "../subscriptions";
 import { HandoffDispatch } from "../workflows/handoff-dispatch";
 import {
   computeWorkflowDefinitionSha256,
@@ -133,7 +151,9 @@ export function createDiskArtifactVault(homeDir: string): ArtifactVault &
       } catch (err) {
         try {
           rmSync(tmpPath, { force: true });
-        } catch {}
+        } catch {
+          void 0;
+        }
         throw err;
       }
     }
@@ -780,13 +800,17 @@ function collectSensitiveDarwinReadPaths(homeDir?: string): string[] {
     denied.add(resolved);
     try {
       denied.add(realpathSync(resolved));
-    } catch {}
+    } catch {
+      void 0;
+    }
   };
   const osHome = homedir();
   const osHomes = new Set<string>([resolve(osHome)]);
   try {
     osHomes.add(realpathSync(osHome));
-  } catch {}
+  } catch {
+    void 0;
+  }
   const sensitiveRelPaths = [
     ".ssh",
     ".aws",
@@ -1003,18 +1027,26 @@ export function createProcessJailSpawnPort(opts: {
             if (typeof child.pid === "number" && child.pid > 0) {
               try {
                 process.kill(-child.pid, "SIGKILL");
-              } catch {}
+              } catch {
+                void 0;
+              }
             }
             try {
               child.kill("SIGKILL");
-            } catch {}
+            } catch {
+              void 0;
+            }
             if (destroyStreams) {
               try {
                 child.stdout?.destroy();
-              } catch {}
+              } catch {
+                void 0;
+              }
               try {
                 child.stderr?.destroy();
-              } catch {}
+              } catch {
+                void 0;
+              }
             }
           };
 
@@ -1202,7 +1234,9 @@ export function createWorkflowDefinitionResolver(opts: {
         for (const stored of storedPacks) {
           candidatePacks.push(stored.pack);
         }
-      } catch {}
+      } catch {
+        void 0;
+      }
       for (const pack of candidatePacks) {
         for (const routine of pack.routines) {
           const directId = `${pack.packId}:${routine.routineId}`;
@@ -1527,7 +1561,8 @@ export function engageBotPlatformEstop(opts: {
   readonly botPlatform: Pick<
     BotPlatformWiring,
     "delegationManager" | "takeover" | "ticketStore" | "handoffConsumer"
-  >;
+  > &
+    Partial<Pick<BotPlatformWiring, "subscriptions">>;
   readonly nowMs?: number;
 }): EngageBotPlatformEstopResult {
   const nowMs = opts.nowMs ?? Date.now();
@@ -1626,6 +1661,7 @@ export function engageBotPlatformEstop(opts: {
       updatedSteps,
     };
   });
+  opts.botPlatform.subscriptions?.abortAll("estop");
   abortActiveBotRuns(db, "estop");
   return result;
 }
@@ -2442,6 +2478,21 @@ export interface BotPlatformWiring {
   readonly worktreeRunner: InspectionWorktreeRunnerPort;
   readonly worktreeManager: BotWorktreeManager;
   readonly followUpRouter: FollowUpRouter;
+  readonly extensionHost: ExtensionHost;
+  readonly shimRegistry: ShimRegistry;
+  readonly outboundMcpClient: OutboundMcpClient;
+  readonly mcpTasksRuntime: McpTasksRuntime;
+  readonly skillStaging: SkillStagingService;
+  readonly fileBridge: McpFileBridge;
+  readonly triggerPipeline: TriggerPipeline;
+  readonly subscriptions: SubscriptionManager;
+  readonly registerMcpEndpoint: (
+    serverId: string,
+    endpoint: {
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    },
+  ) => void;
   readonly createOpaqueFillAdapter: typeof createRealVaultOpaqueFillAdapter;
   readonly scanWorkspaceNestedRepos: (params: {
     readonly workspaceRoot: string;
@@ -2459,6 +2510,12 @@ export function createBotPlatformWiring(opts: {
   readonly worktreeRunner?: InspectionWorktreeRunnerPort;
   readonly forbiddenCodingRepoRoots?: readonly string[];
   readonly ptyRegistry?: PtySessionRegistryPort;
+  readonly extensionsDir?: string;
+  readonly classBEnabled?: boolean;
+  readonly extensionEnv?: Readonly<Record<string, string | undefined>>;
+  readonly extensionHost?: ExtensionHost;
+  readonly mcpClient?: OutboundMcpClient;
+  readonly onExtensionLog?: (record: McpLogRedactedRecord) => void;
 }): BotPlatformWiring {
   const ports = createP45PortAdapters({ db: opts.db, homeDir: opts.homeDir });
   const jail = createProcessJailSpawnPort({ vault: ports.vault, homeDir: opts.homeDir });
@@ -2599,6 +2656,195 @@ export function createBotPlatformWiring(opts: {
     ptyRegistry: opts.ptyRegistry,
   });
 
+  const mcpServerEndpoints = new Map<
+    string,
+    { readonly url: string; readonly headers?: Readonly<Record<string, string>> }
+  >();
+  const registerMcpEndpoint = (
+    serverId: string,
+    endpoint: {
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    },
+  ): void => {
+    mcpServerEndpoints.set(serverId, endpoint);
+  };
+  const outboundMcpClient =
+    opts.mcpClient ??
+    new OutboundMcpClient(
+      new HttpMcpTransport({
+        resolveEndpoint: (serverId) => {
+          const target = mcpServerEndpoints.get(serverId);
+          if (!target) {
+            throw new Error(`Unknown MCP server endpoint: ${serverId}`);
+          }
+          return target;
+        },
+      }),
+    );
+  const shimRegistry = opts.extensionHost?.registry ?? new ShimRegistry();
+  const skillStaging = new SkillStagingService({
+    db: opts.db,
+    mcpClient: outboundMcpClient,
+    secretScanner: ports.secrets,
+    skipSchemaInit: true,
+  });
+  const fileBridge = new McpFileBridge({
+    db: opts.db,
+    persistedEstop,
+    skipSchemaInit: true,
+    onTrace: opts.onExtensionLog
+      ? (entry) => {
+          opts.onExtensionLog?.({
+            capability: entry.capability,
+            event: entry.event,
+            ...(entry.bytes !== null ? { bytes: entry.bytes } : {}),
+            ...(entry.status_class !== null ? { status_class: entry.status_class } : {}),
+            ...(entry.code !== null ? { code: entry.code } : {}),
+            ...(entry.target_ref !== null ? { target_ref: entry.target_ref } : {}),
+          });
+        }
+      : undefined,
+  });
+  const triggerPipeline = new TriggerPipeline();
+  const subscriptions = new SubscriptionManager(triggerPipeline);
+  let extensionHostRef: ExtensionHost | null = opts.extensionHost ?? null;
+  const mcpTasksRuntime = new McpTasksRuntime({
+    db: opts.db,
+    mcpClient: outboundMcpClient,
+    skipSchemaInit: true,
+    isShimAvailable: (shimId) => extensionHostRef?.isShimLoaded(shimId) ?? false,
+  });
+  const extensionHost =
+    opts.extensionHost ??
+    new ExtensionHost({
+      extensionsDir: opts.extensionsDir,
+      classBEnabled: opts.classBEnabled,
+      env: opts.extensionEnv,
+      registry: shimRegistry,
+      onLog: opts.onExtensionLog,
+      ports: {
+        taskLedger: {
+          createTask: async (input) =>
+            mcpTasksRuntime.startTaskFromToolResult({
+              serverId: String(input.serverId ?? ""),
+              botId: String(input.botId ?? ""),
+              runId: String(input.runId ?? ""),
+              stepId: String(input.stepId ?? ""),
+              toolName: String(input.toolName ?? ""),
+              routeMode: "shim",
+              shimId: typeof input.shimId === "string" ? input.shimId : "mcp_tasks_polyfill",
+              task: {
+                protocolVersion: (input.protocolVersion === "2026-07-28"
+                  ? "2026-07-28"
+                  : "2025-11-25") as McpProtocolVersion,
+                resultType: "task",
+                taskId: String(input.taskId ?? ""),
+                status: (typeof input.status === "string"
+                  ? input.status
+                  : "working") as McpTaskStatus,
+                statusMessage: typeof input.statusMessage === "string" ? input.statusMessage : null,
+                createdAt: typeof input.createdAt === "string" ? input.createdAt : null,
+                lastUpdatedAt: typeof input.lastUpdatedAt === "string" ? input.lastUpdatedAt : null,
+                ttlMs: typeof input.ttlMs === "number" ? input.ttlMs : null,
+                pollIntervalMs:
+                  typeof input.pollIntervalMs === "number" ? input.pollIntervalMs : undefined,
+                inputRequests: Array.isArray(input.inputRequests) ? input.inputRequests : undefined,
+                isError: input.isError === true,
+              },
+            }),
+          getTask: async (serverId, taskId) =>
+            mcpTasksRuntime.store.getTask(String(serverId ?? ""), String(taskId ?? "")),
+          updateTask: async (serverId, taskId, inputResponses) =>
+            outboundMcpClient.tasksUpdate({
+              serverId: String(serverId ?? ""),
+              taskId: String(taskId ?? ""),
+              inputResponses:
+                inputResponses && typeof inputResponses === "object"
+                  ? (inputResponses as Record<string, unknown>)
+                  : {},
+            }),
+          cancelTask: async (serverId, taskId) =>
+            outboundMcpClient.tasksCancel({
+              serverId: String(serverId ?? ""),
+              taskId: String(taskId ?? ""),
+            }),
+        },
+        skillGate: {
+          listSkills: async (serverId) => outboundMcpClient.skillsList(String(serverId ?? "")),
+          stageSkillManifest: async (input) =>
+            skillStaging.stageAndVerifyFromMcp({
+              botId: String(input.botId ?? ""),
+              serverId: String(input.serverId ?? ""),
+              skillUri: String(input.skillUri ?? ""),
+            }),
+          readSkillResource: async (input) =>
+            outboundMcpClient.resourcesRead({
+              serverId: String(input.serverId ?? ""),
+              uri: String(input.uri ?? ""),
+            }),
+        },
+        fileBridge: {
+          handleUpload: async (input) => {
+            const payloadsRaw =
+              input.payload && typeof input.payload === "object"
+                ? (input.payload as Record<string, unknown>)
+                : {};
+            const payloadsByField: Record<string, Buffer> = {};
+            for (const [key, value] of Object.entries(payloadsRaw)) {
+              if (Buffer.isBuffer(value)) {
+                payloadsByField[key] = value;
+              } else if (typeof value === "string") {
+                payloadsByField[key] = Buffer.from(value, "utf8");
+              }
+            }
+            const res = await fileBridge.uploadRequiredFiles({
+              botId: String(input.botId ?? ""),
+              wire: input.uploadRequired as McpFileUploadRequiredWire,
+              payloadsByField,
+            });
+            const totalBytes = res.uploaded.reduce((acc, item) => acc + item.bytes, 0);
+            return {
+              ok: true,
+              code: "ok",
+              statusClass: "2xx",
+              bytes: totalBytes,
+              requestState: res.requestState,
+              uploaded: res.uploaded,
+            };
+          },
+          handleDownload: async (input) => {
+            const refs = Array.isArray(input.downloads)
+              ? (input.downloads as McpFileDownloadRefWire[])
+              : [];
+            const downloaded = [];
+            let totalBytes = 0;
+            for (const ref of refs) {
+              const item = await fileBridge.downloadFile({
+                botId: String(input.botId ?? ""),
+                ref,
+              });
+              totalBytes += item.size;
+              downloaded.push({
+                uri: item.uri,
+                sha256: item.sha256,
+                size: item.size,
+                mimeType: item.mimeType,
+              });
+            }
+            return {
+              ok: true,
+              code: "ok",
+              statusClass: "2xx",
+              bytes: totalBytes,
+              downloaded,
+            };
+          },
+        },
+      },
+    });
+  extensionHostRef = extensionHost;
+
   return {
     ports,
     jail,
@@ -2615,6 +2861,15 @@ export function createBotPlatformWiring(opts: {
     worktreeRunner,
     worktreeManager,
     followUpRouter,
+    extensionHost,
+    shimRegistry,
+    outboundMcpClient,
+    mcpTasksRuntime,
+    skillStaging,
+    fileBridge,
+    triggerPipeline,
+    subscriptions,
+    registerMcpEndpoint,
     createOpaqueFillAdapter: createRealVaultOpaqueFillAdapter,
     scanWorkspaceNestedRepos: (params) => scanBotWorkspaceNestedRepos(opts.runners, params),
   };
@@ -2655,6 +2910,8 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly worktreeRunner?: InspectionWorktreeRunnerPort;
   readonly forbiddenCodingRepoRoots?: readonly string[];
   readonly pathExists?: (p: string) => boolean;
+  readonly extensionHost?: ExtensionHost;
+  readonly mcpTasksRuntime?: McpTasksRuntime;
   readonly nowMs?: number;
 }): {
   readonly estopActive: boolean;
@@ -2664,6 +2921,8 @@ export function recoverBotPlatformOnBoot(opts: {
   readonly arbiterOwner: string | null;
   readonly takeoverState: string | null;
   readonly worktreeReconcile: Promise<BootReconcileReport> | null;
+  readonly unshipReconcile: UnshipReconcileResult | null;
+  readonly mcpTaskRestoreReconcile: ReconcileRestoreMcpTasksResult | null;
 } {
   const now = opts.nowMs ?? Date.now();
   const estopRow = opts.db.prepare("SELECT value FROM desk_flags WHERE key = 'estop'").get() as
@@ -2680,6 +2939,12 @@ export function recoverBotPlatformOnBoot(opts: {
   let recoveredRuns = 0;
   let markedUncertainSteps = 0;
   let requeuedSteps = 0;
+  let unshipReconcile: UnshipReconcileResult | null = null;
+  const canReconcileUnshipped = Boolean(
+    opts.extensionHost &&
+      hasSqliteTable(opts.db, "bot_mcp_tasks") &&
+      hasSqliteTable(opts.db, "bot_skill_staging"),
+  );
 
   if (hasBotRunsTable) {
     const vault: ArtifactVault = opts.homeDir
@@ -2722,7 +2987,16 @@ export function recoverBotPlatformOnBoot(opts: {
         runtime.transitionRun(row.run_id, "ESTOPPED", { reasonCode: "boot_estop_active" });
         transitionedIds.add(row.run_id);
       }
+      if (canReconcileUnshipped && opts.extensionHost) {
+        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, { runtime });
+      }
     } else {
+      if (canReconcileUnshipped && opts.extensionHost) {
+        unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db, { runtime });
+        for (const runId of unshipReconcile.transitionedRunIds) {
+          transitionedIds.add(runId);
+        }
+      }
       const interruptedRows = opts.db
         .prepare(
           `SELECT run_id FROM bot_runs
@@ -2736,6 +3010,8 @@ export function recoverBotPlatformOnBoot(opts: {
       }
     }
     recoveredRuns = transitionedIds.size;
+  } else if (canReconcileUnshipped && opts.extensionHost) {
+    unshipReconcile = opts.extensionHost.reconcileUnshipped(opts.db);
   }
 
   let arbiterOwner: string | null = null;
@@ -2780,6 +3056,16 @@ export function recoverBotPlatformOnBoot(opts: {
     );
   }
 
+  let mcpTaskRestoreReconcile: ReconcileRestoreMcpTasksResult | null = null;
+  if (opts.mcpTasksRuntime && hasSqliteTable(opts.db, "bot_mcp_tasks")) {
+    const restoreRow = opts.db
+      .prepare("SELECT value FROM desk_flags WHERE key = 'post_restore_sanitized'")
+      .get() as { readonly value?: string } | undefined;
+    if (restoreRow?.value === "1") {
+      mcpTaskRestoreReconcile = opts.mcpTasksRuntime.reconcileOnRestore();
+    }
+  }
+
   return {
     estopActive,
     recoveredRuns,
@@ -2788,5 +3074,7 @@ export function recoverBotPlatformOnBoot(opts: {
     arbiterOwner,
     takeoverState,
     worktreeReconcile,
+    unshipReconcile,
+    mcpTaskRestoreReconcile,
   };
 }

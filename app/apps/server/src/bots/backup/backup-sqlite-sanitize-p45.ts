@@ -85,6 +85,11 @@ function sanitizeP45TablesInTx(
       .run();
     ctx.voidedApprovals += Number(res.changes);
   }
+  if (tables.has("bot_mcp_tasks")) {
+    db.prepare(
+      "UPDATE bot_mcp_tasks SET send_intent_state = 'reconcile_required', updated_at = ? WHERE terminal_at IS NULL",
+    ).run(ctx.nowMs);
+  }
 
   if (tables.has("desk_flags")) {
     const flagCols = requireSqliteColumns(db, "desk_flags", ["key", "value"]);
@@ -211,6 +216,13 @@ function verifyP45TablesReadOnly(
     "bot_watch_cursors",
     "SELECT COUNT(*) AS cnt FROM bot_watch_cursors WHERE watch_disabled != 1",
     "Post-restore verification failed: enabled bot_watch_cursors remain",
+  );
+  assertZeroRows(
+    verifyDb,
+    tables,
+    "bot_mcp_tasks",
+    "SELECT COUNT(*) AS cnt FROM bot_mcp_tasks WHERE terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required')",
+    "Post-restore verification failed: unreconciled bot_mcp_tasks remain",
   );
 
   if (tables.has("desk_flags")) {

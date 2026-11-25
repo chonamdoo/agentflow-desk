@@ -82,6 +82,26 @@ export class ExtensionHost {
     return this.extensions.get(capability);
   }
 
+  isShimLoaded(shimId: string): boolean {
+    const entry = this.registry.get(shimId);
+    if (!entry) return false;
+    const loaded = this.extensions.get(entry.capability as ExtensionCapability);
+    return Boolean(loaded?.manifest.shims.includes(shimId));
+  }
+
+  flushShimTelemetry(db: DatabaseSync): number {
+    const hasTable = Boolean(
+      db
+        .prepare(
+          "SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'shim_firings'",
+        )
+        .get(),
+    );
+    if (!hasTable) return 0;
+    this.registry.markCompletedBucketsBefore(db, formatUtcBucketDay(this.now()));
+    return this.registry.flushToDb(db);
+  }
+
   evaluateCapability(
     capability: ExtensionCapability,
     discovered: DiscoveredServerCapabilities,

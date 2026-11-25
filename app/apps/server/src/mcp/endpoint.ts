@@ -2,6 +2,7 @@ import { CODEDEN_VERSION, type McpTokenClaims } from "@codeden/contracts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import type { ExtensionHost } from "../extensions/host";
 import { redactMcpError } from "../extensions/redact";
 import type { ToolCaller, ToolCallResult, ToolRegistry } from "./registry";
 import type { McpTokenStore } from "./tokens";
@@ -9,6 +10,7 @@ import type { McpTokenStore } from "./tokens";
 export interface McpEndpointDeps {
   tokens: McpTokenStore;
   registry: ToolRegistry;
+  extensionHost?: ExtensionHost;
   log?: (message: string) => void;
 }
 
@@ -27,6 +29,7 @@ type ExtendedToolCaller = ToolCaller & {
   mcpSessionId?: string;
   mcpProtocolVersion?: string;
   requestMeta?: Record<string, unknown>;
+  extensionHost?: ExtensionHost;
 };
 
 function jsonRpcError(status: number, message: string, headers: Record<string, string> = {}) {
@@ -210,6 +213,7 @@ export function createMcpHandler(deps: McpEndpointDeps): McpHandler {
         ...(mcpSessionId ? { mcpSessionId } : {}),
         ...(negotiatedProtocol ? { mcpProtocolVersion: negotiatedProtocol } : {}),
         ...(req.params._meta ? { requestMeta: req.params._meta as Record<string, unknown> } : {}),
+        ...(deps.extensionHost ? { extensionHost: deps.extensionHost } : {}),
       };
       let result: ExtendedToolCallResult;
       try {

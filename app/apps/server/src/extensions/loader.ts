@@ -64,6 +64,10 @@ export class ExtensionLoadError extends Error {
   }
 }
 
+function hasAnyBuiltinExtension(dir: string): boolean {
+  return ALLOWED_BUILTIN_EXTENSION_IDS.some((id) => existsSync(join(dir, id, "extension.json")));
+}
+
 export function resolveBuiltinExtensionsDir(explicit?: string): string | null {
   if (explicit !== undefined) {
     return existsSync(explicit) ? explicit : null;
@@ -72,9 +76,12 @@ export function resolveBuiltinExtensionsDir(explicit?: string): string | null {
   const candidates = [
     resolve(here, "extensions"),
     resolve(here, "../extensions"),
+    resolve(here, "../../extensions"),
     resolve(here, "../../../../../extensions"),
   ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+  return (
+    candidates.find((candidate) => candidate !== here && hasAnyBuiltinExtension(candidate)) ?? null
+  );
 }
 
 export function isClassBExtensionsDisabled(

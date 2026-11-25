@@ -656,6 +656,10 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         estopEpoch,
         runDriverRunning: deps.runDriver?.isRunning() ?? false,
         classBEnabled: deps.runDriver?.isClassBEnabled() ?? false,
+        classBDisabled:
+          deps.botPlatform?.extensionHost.isClassBDisabled ?? process.env.AFDESK_B_OFF === "1",
+        loadedExtensions:
+          deps.botPlatform?.extensionHost.listLoaded().map((ext) => ext.manifest.id) ?? [],
         arbiterOwner: deps.botPlatform?.arbiter.getOwner() ?? null,
         takeoverState: deps.botPlatform?.takeover.getState() ?? null,
         activeBrokerGrants: deps.botPlatform?.credentialBroker.activeGrantCount() ?? 0,
@@ -1338,6 +1342,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
           }
           return result;
         });
+        const mcpTaskEstop = deps.runDriver
+          ? await deps.runDriver.handleEstop()
+          : await botPlatform.mcpTasksRuntime.handleEstop();
         void botPlatform.credentialBroker.isEstopped;
         deps.broadcaster?.emitEstopChanged({
           active: true,
@@ -1348,6 +1355,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         return c.json({
           estop: true as const,
           ...engaged,
+          ...(mcpTaskEstop ? { mcpTaskEstop } : {}),
           actorKind: actor.kind,
         });
       }
@@ -3334,6 +3342,9 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
       const { consumed, domainEffect, resolvedRunId, resolvedPolicyEpoch } = dispatchOutcome;
       if (domainEffect === "estop_engaged") {
+        await (deps.runDriver
+          ? deps.runDriver.handleEstop()
+          : botPlatform.mcpTasksRuntime.handleEstop());
         void botPlatform.credentialBroker.isEstopped;
       }
 

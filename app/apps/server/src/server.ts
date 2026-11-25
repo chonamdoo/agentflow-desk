@@ -273,6 +273,9 @@ async function startServerWithLock(
     homeDir: paths.home,
     runners,
     afInvoker,
+    extensionsDir: opts.extensionsDir,
+    classBEnabled: opts.classBEnabled,
+    onExtensionLog: (record) => log(`ext: ${JSON.stringify(record)}`),
     resolveRepoPath: (repoId) => {
       const matched = services.projects
         .list({ includeArchived: true })
@@ -283,11 +286,15 @@ async function startServerWithLock(
       return matched.path;
     },
   });
+  await botPlatform.extensionHost.init();
+  services.extensionHost = botPlatform.extensionHost;
   recoverBotPlatformOnBoot({
     db: database.client,
     homeDir: paths.home,
     arbiter: botPlatform.arbiter,
     takeover: botPlatform.takeover,
+    extensionHost: botPlatform.extensionHost,
+    mcpTasksRuntime: botPlatform.mcpTasksRuntime,
   });
   const botRunDriver = new P45RunDriver({
     db: database.client,
@@ -305,6 +312,9 @@ async function startServerWithLock(
     secrets: botPlatform.ports.secrets,
     estop: botPlatform.ports.estop,
     vault: botPlatform.ports.vault,
+    mcpTasksRuntime: botPlatform.mcpTasksRuntime,
+    isShimAvailable: (shimId) => botPlatform.extensionHost.isShimLoaded(shimId),
+    subscriptions: botPlatform.subscriptions,
     onRunQueued: (runId) => {
       botRunDriver.advanceQueuedRunToPrecheck(runId);
     },
@@ -429,7 +439,12 @@ async function startServerWithLock(
     c.json(await tailscale.environmentInfo()),
   );
   app.route("/api", api);
-  const mcp = createMcpHandler({ tokens: services.mcpTokens, registry: services.tools, log });
+  const mcp = createMcpHandler({
+    tokens: services.mcpTokens,
+    registry: services.tools,
+    extensionHost: botPlatform.extensionHost,
+    log,
+  });
   app.all("/mcp", (c) => mcp(c.req.raw));
   app.get(
     "/ws",
@@ -515,6 +530,12 @@ async function startServerWithLock(
       services.checksLoop.stop();
       services.inboxSettler.stop();
       botRunDriver.stop();
+      botPlatform.subscriptions.abortAll("server_shutdown");
+      try {
+        botPlatform.extensionHost.flushShimTelemetry(database.client);
+      } catch {
+        void 0;
+      }
       afInbox.stop();
       const prObserverStopped = services.prObserver.stop();
       services.updates.stop();
@@ -559,6 +580,7 @@ async function startServerWithLock(
     afGuard,
     botPlatform,
     botRunDriver,
+    extensionHost: botPlatform.extensionHost,
     projector,
     broadcastResync: (
       reason?: "gap" | "too_far_behind" | "server_restarted" | "projection_updated",

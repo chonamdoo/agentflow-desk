@@ -21,6 +21,7 @@ import {
 import type { Db } from "../db/client";
 import type { EventStore } from "../events/store";
 import { noSandboxes, type SandboxService } from "../execution/sandboxes";
+import type { ExtensionHost } from "../extensions/host";
 import { ToolRegistry } from "../mcp/registry";
 import { McpTokenStore } from "../mcp/tokens";
 import { allTools } from "../mcp/tools";
@@ -180,6 +181,7 @@ export interface ServicesOptions {
   computerCommitGate?: ComputerCommitGate;
   studioStore?: StudioStore;
   powerStateProvider?: PowerStateProvider;
+  extensionHost?: ExtensionHost;
   log?: (message: string) => void;
 }
 
@@ -230,6 +232,7 @@ export interface AppServices {
   computerCommitGate: ComputerCommitGate;
   studios: StudioStore;
   backgroundPower: BackgroundRunPower;
+  extensionHost?: ExtensionHost;
   /** `generate_image` engines, caps and the settings test (§12.5). */
   images: ImageService;
   /** Optional cloud text to speech and transcription (§11.3). */
@@ -648,6 +651,7 @@ export function createServices(opts: ServicesOptions): AppServices {
     backgroundPower: new BackgroundRunPower(
       opts.powerStateProvider ?? createFailClosedPowerStateProvider(),
     ),
+    extensionHost: opts.extensionHost,
     updates: createUpdates(opts, flags),
     images: new ImageService({
       registry: opts.imageEngines ?? defaultImageEngines(opts.secrets),

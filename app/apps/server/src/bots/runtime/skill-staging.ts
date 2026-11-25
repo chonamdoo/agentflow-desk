@@ -84,15 +84,16 @@ export type PromoteStagedSkillResult =
       readonly code: string;
     };
 
-type ProvidersVerifySkillManifestFn = (input: {
-  readonly rootDir: string;
-  readonly resources: ReadonlyArray<{
-    readonly uri: string;
-    readonly relPath?: string;
-    readonly digest: string;
-    readonly size: number;
-  }>;
-}) => VerifySkillManifestOutput;
+type ProvidersVerifySkillManifestFn = (
+  rootDir: string,
+  manifestInput: {
+    readonly resources: ReadonlyArray<{
+      readonly uri: string;
+      readonly digest: string;
+      readonly size: number;
+    }>;
+  },
+) => VerifySkillManifestOutput;
 
 function resolveProvidersVerifySkillManifest(): ProvidersVerifySkillManifestFn | null {
   const rec = providersPkg as unknown as Record<string, unknown>;
@@ -139,21 +140,50 @@ function verifyManifestWithNativeOrTs(input: {
     const tempRoot = mkdtempSync(join(tmpdir(), "afdesk-skill-stage-"));
     try {
       chmodSync(tempRoot, 0o700);
+      const relPathByUri = new Map<string, string>();
+      const uriByRelPath = new Map<string, string>();
       for (const file of input.files) {
         const cleanRel = normalizeSkillRelPath(file.relPath);
+        relPathByUri.set(file.uri, cleanRel);
+        uriByRelPath.set(cleanRel, file.uri);
         const absFile = join(tempRoot, cleanRel);
         mkdirSync(dirname(absFile), { recursive: true });
         writeFileSync(absFile, Buffer.from(file.contentBase64, "base64"));
       }
+      const manifestResources: Array<{
+        readonly uri: string;
+        readonly digest: string;
+        readonly size: number;
+      }> = [];
+      for (const entry of input.expectedEntries) {
+        const cleanRel = relPathByUri.get(entry.uri);
+        if (!cleanRel) {
+          return { ok: false, code: "invalid_manifest" };
+        }
+        manifestResources.push({
+          uri: cleanRel,
+          digest: entry.digest,
+          size: entry.size,
+        });
+      }
       if (providerFn) {
         try {
-          const verified = VerifySkillManifestOutputSchema.parse(
-            providerFn({
-              rootDir: tempRoot,
-              resources: input.expectedEntries,
+          const rawVerified = VerifySkillManifestOutputSchema.parse(
+            providerFn(tempRoot, {
+              resources: manifestResources,
             }),
           );
-          return { ok: true, output: verified };
+          return {
+            ok: true,
+            output: {
+              ok: true,
+              verified: rawVerified.verified.map((v) => ({
+                uri: uriByRelPath.get(v.uri) ?? v.uri,
+                sha256: v.sha256,
+                size: v.size,
+              })),
+            },
+          };
         } catch (err) {
           const code =
             err !== null && typeof err === "object" && "code" in err
@@ -169,11 +199,7 @@ function verifyManifestWithNativeOrTs(input: {
             ["verify-skill-manifest", "--root", tempRoot, "--stdin"],
             {
               input: JSON.stringify({
-                resources: input.expectedEntries.map((e) => ({
-                  uri: e.uri,
-                  digest: e.digest,
-                  size: e.size,
-                })),
+                resources: manifestResources,
               }),
               encoding: "utf8",
               timeout: 2_000,
@@ -182,7 +208,17 @@ function verifyManifestWithNativeOrTs(input: {
             },
           );
           const parsed = VerifySkillManifestOutputSchema.parse(JSON.parse(stdout));
-          return { ok: true, output: parsed };
+          return {
+            ok: true,
+            output: {
+              ok: true,
+              verified: parsed.verified.map((v) => ({
+                uri: uriByRelPath.get(v.uri) ?? v.uri,
+                sha256: v.sha256,
+                size: v.size,
+              })),
+            },
+          };
         } catch (err) {
           const execErr = err as {
             code?: string;

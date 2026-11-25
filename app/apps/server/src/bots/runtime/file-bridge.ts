@@ -61,9 +61,22 @@ export function computeTargetRef(url: string | undefined): string | null {
 }
 
 export function redactMcpTarget(input: RedactMcpTargetInput): RedactedMcpTargetLog {
+  const normalizedInput: Record<string, unknown> = {
+    ...input,
+    ...(input.statusClass !== undefined ? { status_class: input.statusClass } : {}),
+  };
   const providerFn = resolveProvidersRedactMcpTarget();
   if (providerFn) {
-    return providerFn(input);
+    const projected = providerFn(normalizedInput) as Partial<RedactedMcpTargetLog>;
+    return {
+      capability:
+        typeof projected.capability === "string" ? projected.capability : String(input.capability),
+      event: typeof projected.event === "string" ? projected.event : String(input.event),
+      bytes: typeof projected.bytes === "number" ? projected.bytes : null,
+      status_class: typeof projected.status_class === "string" ? projected.status_class : null,
+      code: typeof projected.code === "string" ? projected.code : null,
+      target_ref: typeof projected.target_ref === "string" ? projected.target_ref : null,
+    };
   }
   const nativePath = providersPkg.resolveNativeProviderExec();
   if (nativePath) {
@@ -287,7 +300,17 @@ export class McpFileBridge {
     this.db = opts.db;
     this.broker = new CredentialBroker({ persistedEstop: opts.persistedEstop });
     this.ssrfOptions = opts.ssrfOptions ?? {};
-    this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init));
+    this.fetchFn =
+      opts.fetchFn ??
+      ((url, init) =>
+        fetch(url, {
+          method: init.method,
+          headers: init.headers,
+          body: init.body ? new Uint8Array(init.body) : undefined,
+          redirect: init.redirect,
+          credentials: init.credentials,
+          signal: init.signal,
+        }));
     this.onTrace = opts.onTrace;
     ensureBotMcpFileHostsSchema(opts.db, opts.skipSchemaInit === true);
   }
