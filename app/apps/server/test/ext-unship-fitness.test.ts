@@ -570,12 +570,10 @@ describe("O3: Deletable extension host, capability gate, ShimRegistry, Dual MCP 
       encoding: "utf8",
     });
     expect(cliCopyOut).toContain("extensions");
-    const desktopStageRel = "dist-unship-test";
-    const desktopStageDir = join(APP_ROOT, "apps/desktop", desktopStageRel);
-    tempDirs.push(desktopStageDir);
+    const desktopStageDir = makeTempDir("afdesk-desktop-unship-stage-");
     const desktopCopyOut = execFileSync("node", ["apps/desktop/scripts/copy-assets.mjs"], {
       cwd: APP_ROOT,
-      env: { ...process.env, AFDESK_TSDOWN_OUT_DIR: desktopStageRel },
+      env: { ...process.env, AFDESK_TSDOWN_OUT_DIR: desktopStageDir },
       encoding: "utf8",
     });
     expect(desktopCopyOut).toContain("extensions");
