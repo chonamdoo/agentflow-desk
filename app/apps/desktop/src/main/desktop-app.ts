@@ -7,13 +7,28 @@ import {
   parseDeepLink,
 } from "@codeden/contracts";
 import { DEFAULT_AFDESK_FLAGS } from "@codeden/server/afdesk-flags";
-import { app, dialog, Menu, Notification, shell } from "electron";
+import { app, dialog, globalShortcut, Menu, Notification, shell } from "electron";
 import { DESKTOP_HOMEPAGE } from "../shared/app-identity.mjs";
 import { CHANNELS } from "../shared/channels";
 import { ActivityMonitor, type ServerStatus } from "./activity";
+import {
+  AMBIENT_IPC_CHANNELS,
+  type AmbientControllerStats,
+  AmbientStatusController,
+  createAmbientEstopDispatcher,
+  createElectronShortcutRegistrar,
+  type EstopTriggerEvent,
+  type ShortcutRegistrar,
+} from "./ambient/ambient-controller";
 import type { LaunchArgs } from "./args";
 import { AppBadge } from "./badge";
 import { NativeBrowserFeature } from "./browser/feature";
+import {
+  type BotSessionPartitionResult,
+  type BotWebContentsLike,
+  botSessionPartition,
+  enforceBotWebContentsJail,
+} from "./browser/partition";
 import { type Connection, connect, launchUrl } from "./connection";
 import { Diagnostics } from "./diagnostics";
 import { exportDiagnostics } from "./diagnostics-menu";
@@ -66,6 +81,10 @@ export class DesktopApp {
   private readonly dist = import.meta.dirname;
   private window!: MainWindow;
   private rendererLifecycle: RendererLifecycleController | undefined;
+  private ambientController: AmbientStatusController | undefined;
+  private lastAmbientPayload: string | null = null;
+  private webContentsCreatedBound = false;
+  private readonly dispatchAmbientEstop: (event: EstopTriggerEvent) => Promise<boolean>;
   private readonly recycledWindows = new WeakSet<MainWindow>();
   private tray!: AppTray;
   private badge!: AppBadge;
@@ -98,6 +117,10 @@ export class DesktopApp {
     const { logs } = homeFiles(args.home);
     this.log = fileLogger(join(logs, "desktop.log"));
     this.diagnostics = new Diagnostics(join(logs, "desktop-diagnostics.json"));
+    this.dispatchAmbientEstop = createAmbientEstopDispatcher({
+      getServer: () => (this.conn ? { url: this.conn.url, token: this.conn.token } : null),
+      log: this.log,
+    });
     if (args.deepLink) this.pendingPath = this.pathFor(args.deepLink);
   }
 
@@ -148,6 +171,8 @@ export class DesktopApp {
         quit: () => this.quit("tray"),
       },
     );
+    this.bindWebContentsJail();
+    this.ambientController = this.createAmbientController();
     this.rendererLifecycle = this.createRendererLifecycle();
     this.window = this.createMainWindow(!this.args.hidden && !openedAtLogin());
     this.rendererLifecycle.attachWindow(this.toLifecycleWindowHandle(this.window));
@@ -169,6 +194,13 @@ export class DesktopApp {
       icon: this.asset("icon.png"),
       log: this.log,
       browser: this.browser.browsers,
+      ambient: {
+        pushStatus: (status) => this.ambientController?.pushStatus(status),
+        getStatus: () => this.ambientController?.getLatestStatus() ?? null,
+        getStats: () => this.ambientStats(),
+        triggerEstop: (source = "api") => this.ambientController?.triggerEstop(source),
+        jumpToCard: (cardId) => this.ambientController?.jumpToCard(cardId),
+      },
     });
     this.exposeForTests();
     await this.installBundledAf();
@@ -441,25 +473,102 @@ export class DesktopApp {
     }
   }
 
+  private createAmbientController(shortcuts?: ShortcutRegistrar): AmbientStatusController {
+    return new AmbientStatusController({
+      shortcuts: shortcuts ?? createElectronShortcutRegistrar(globalShortcut),
+      onTrayUpdate: (status, payloadUtf8) => {
+        this.lastAmbientPayload = payloadUtf8;
+        if (this.window && !this.window.isDestroyed() && this.loaded) {
+          this.window.window.webContents.send(AMBIENT_IPC_CHANNELS.statusUpdated, status);
+        }
+      },
+      onJumpToCard: (cardId) => {
+        this.navigate(`/bots?card=${encodeURIComponent(cardId)}`);
+      },
+      onEstopTriggered: (event) => {
+        this.log(`ambient: estop triggered via ${event.source}`);
+        void this.dispatchAmbientEstop(event);
+      },
+      onShortcutRegistrationFailed: (accelerator) => {
+        this.log(`ambient: failed to register estop shortcut ${accelerator}`);
+      },
+    });
+  }
+
+  private ambientStats(): AmbientControllerStats {
+    return (
+      this.ambientController?.stats() ?? {
+        pushCount: 0,
+        flushedCount: 0,
+        coalescedCount: 0,
+        jumpCount: 0,
+        estopCount: 0,
+        focused: false,
+        focusedShortcutActive: false,
+        globalShortcutActive: false,
+        shortcutRegistrationWarning: null,
+        disposed: true,
+      }
+    );
+  }
+
+  private bindWebContentsJail(): void {
+    if (this.webContentsCreatedBound || !app || typeof app.on !== "function") return;
+    this.webContentsCreatedBound = true;
+    app.on("web-contents-created", (_event, contents) => {
+      enforceBotWebContentsJail(contents as unknown as BotWebContentsLike, {
+        reservedPorts: () => this.currentServerReservedPorts(),
+        log: this.log,
+      });
+    });
+  }
+
+  async ensureBotPartition(opts: {
+    botId: string;
+    workspaceDir: string;
+    proxyPort: number;
+    proxyHost?: string;
+    workspacesRoot?: string;
+  }): Promise<BotSessionPartitionResult> {
+    return botSessionPartition({
+      ...opts,
+      reservedPorts: () => this.currentServerReservedPorts(),
+      log: this.log,
+    });
+  }
+
   private bindWindowLifecycleEvents(mainWindow: MainWindow): void {
     const lifecycle = this.rendererLifecycle;
-    if (!lifecycle) return;
     const bw = mainWindow.window;
     bw.on("hide", () => {
-      if (this.window === mainWindow) lifecycle.onWindowHidden();
+      if (this.window === mainWindow) {
+        lifecycle?.onWindowHidden();
+        this.ambientController?.setDeskOrNotchFocused(false);
+      }
     });
     bw.on("show", () => {
-      if (this.window === mainWindow) lifecycle.onWindowShown();
+      if (this.window === mainWindow) lifecycle?.onWindowShown();
     });
     bw.on("focus", () => {
-      if (this.window === mainWindow) lifecycle.onWindowFocused();
+      if (this.window === mainWindow) {
+        lifecycle?.onWindowFocused();
+        this.ambientController?.setDeskOrNotchFocused(true);
+      }
+    });
+    bw.on("blur", () => {
+      if (this.window === mainWindow) {
+        this.ambientController?.setDeskOrNotchFocused(false);
+      }
     });
     bw.on("closed", () => {
       if (this.recycledWindows.has(mainWindow)) {
         this.recycledWindows.delete(mainWindow);
         return;
       }
-      if (this.window === mainWindow) lifecycle.onWindowClosedExternally();
+      if (this.window === mainWindow) {
+        lifecycle?.onWindowClosedExternally();
+        this.ambientController?.setDeskOrNotchFocused(false);
+      }
     });
   }
 
@@ -504,6 +613,7 @@ export class DesktopApp {
     event.preventDefault();
     if (this.quitting) return;
     this.quitting = true;
+    this.ambientController?.dispose();
     this.rendererLifecycle?.onAppQuit();
     this.log(`app: quit initiated by ${this.quitInitiator}`);
     this.diagnostics.record({ kind: "quit", reason: this.quitInitiator });
@@ -563,6 +673,7 @@ export class DesktopApp {
         hardStop.cancel();
         this.log(`app: while quitting: ${String(error)}`);
       } finally {
+        this.ambientController?.dispose();
         this.rendererLifecycle?.dispose();
       }
       this.quitReady = true;
@@ -728,6 +839,9 @@ export class DesktopApp {
       zoomFactor: () => this.window.zoomFactor,
       nativeViews: () => this.browser.browsers.views(),
       windowShot: () => windowShot(this.window.window),
+      ambientStatus: () => this.ambientController?.getLatestStatus() ?? null,
+      ambientStats: () => this.ambientController?.stats() ?? null,
+      lastAmbientPayload: () => this.lastAmbientPayload,
     };
   }
 }
