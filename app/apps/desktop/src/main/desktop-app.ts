@@ -62,7 +62,7 @@ import { appMenuTemplate } from "./menu";
 import { QUIT_SERVER_WAIT_MS, runningWorkersQuitNotice, stopServersWithLimit } from "./quit-policy";
 import { loadAfterReady, waitForServer } from "./recovery";
 import { RendererLifecycleController, type RendererWindowHandle } from "./renderer-lifecycle";
-import { homeFiles, serverHealthy } from "./server-plan";
+import { homeFiles, mayReconnect, serverHealthy } from "./server-plan";
 import type { ServerProcess } from "./server-process";
 import {
   applyLaunchAtLogin,
@@ -372,9 +372,9 @@ export class DesktopApp {
     if (this.quitting) return;
     const conn = this.conn;
     if (conn && !conn.server) {
-      const healthy = await serverHealthy(conn.url);
+      const reconnect = !(await serverHealthy(conn.url)) && (await mayReconnect(this.args.home));
       if (this.conn !== conn || this.quitting) return;
-      if (!healthy) {
+      if (reconnect) {
         this.conn = undefined;
         this.loaded = false;
         this.monitor?.stop();

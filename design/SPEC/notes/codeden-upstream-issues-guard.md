@@ -1,10 +1,10 @@
-# CodeDen Upstream 이슈·PR(`#552`–`#648`) 전수 확인 및 예방 가드 명세
+# CodeDen Upstream 이슈·PR(`#552`–`#671`) 전수 확인 및 예방 가드 명세
 
-- **최종 갱신일**: 2026-11-24
-- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`), **`#654`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#655`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#644`, `#645`, `#646`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
-- **포크 동기화 브랜치**: `m1/upstream-codeden-followup` (`app/UPSTREAM`: `upstream-commit: 774f02fafa9a13e6701e6350b3742d34e8995201`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`, `#646 @37df80f6`)
+- **최종 갱신일**: 2026-11-26
+- **확인 워터마크 (Cutoff)**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`), **`#671`까지 이슈·PR 감사 완료**. 다음 감사 시작점은 **`#672`**. upstream `main` HEAD와 기존 열린 PR(`#596`, `#604`, `#645`, `#667`, `#668`, `#669`, `#670`, `#671`)의 `headRefOid`도 다시 확인한다. `[이슈 확인]`
+- **포크 동기화 브랜치**: `feat/p5-deletable-harness-bots` (`app/UPSTREAM`: `upstream-commit: b0b2a5a8a5e938efe1675dad2889507155fc2b3a`, `upstream-unmerged`: `#576 @ef08d7b8` [closed upstream; superseded by `#592`], `#604 @9390a101`; `#646`은 `#664` 병합 완료로 `upstream-unmerged`에서 제거)
 - **대상 저장소**: `agentflow-desk` (설계 7판 최종본 기준), `agentFlow` (`feat/afdesk-m0-integrated`), CodeDen 포크(`app/`, M1–M5)
-- **upstream 기준선**: `leonvanzyl/codeden` `main` @ `774f02fafa9a13e6701e6350b3742d34e8995201` (`0.7.9`, `2026-11-23T11:00:37Z`) `[이슈 확인]`
+- **upstream 기준선**: `leonvanzyl/codeden` `main` @ `b0b2a5a8a5e938efe1675dad2889507155fc2b3a` (`0.7.10`, `2026-11-25T13:51:25Z`) `[이슈 확인]`
 - **표기 원칙 (추론 금지)**:
   - `[이슈 확인]`: `gh issue view` / `gh api repos/leonvanzyl/codeden/...` 출력에서 직접 확인한 사실
   - `[PR diff 확인]`: `gh pr view` / `gh pr diff` 출력에서 직접 확인한 사실
@@ -525,6 +525,26 @@
   - **반영 완료 (`feat/codeden-652-653-provider-disable-timestamps`)**:
     - **`#652` (OPEN)**: `Settings.providers.disabled` (`settings.json`, SQLite 마이그레이션 없음), `PATCH /api/providers/:id` 및 `PATCH /api/settings` 토글, `Settings → Providers` 프로바이더별 스위치, 자동 선택·기본 라우팅·역할 세션 폴백·유틸리티 모델·새 세션/프로젝트/핸드오프/리뷰 선택기 제외 및 기존 세션 유지.
     - **`#653` (OPEN)**: PM / Orchestrator 채팅 스레드 행(`UserMessage`, `SenderMessage`, `WakeLine`, `AssistantMessage`)에 기존 `ItemRecord.createdAt` / `TurnState` 타임스탬프와 `messageTimestamp()` 포맷터 표시.
+
+- **CodeDen `0.7.10` (`b0b2a5a8a5e938efe1675dad2889507155fc2b3a`) 및 신규 PR·이슈(`#655`–`#671`) 전수 감사 및 동기화 (2026-11-26, Cutoff `#671`)** `[이슈 확인]` `[PR diff 확인]`:
+  - **Wave A 반영 / 적용 (`APPLY / ADAPT`)**:
+    - **`#665` (`3a049647`, MERGED -> `0.7.10`, fixes `#663`, refs `#655`)**: `APPLY` — 워크트리 내 일상 명령(`go test ./...`, `cd "$(pwd)"`, PowerShell `Set-Location (Get-Location)`) Full 오탐 해소 및 5종 경로·변수·장치경로 보안 우회 차단(`packages/providers/src/policy/*`). `#655`(Windows Claude Full 접근)은 부분 해소 후 감시 유지.
+    - **`#664` (`138f787d`, MERGED -> `0.7.10`, 최종 리뷰 델타 `dafef235`)**: `APPLY` — 기반 `#646 @ 37df80f6`은 기반영 완료되어 최종 커밋 `dafef235`만 이식. `apps/desktop/src/main/server-plan.ts`의 `mayReconnect(home, deps)` 및 `desktop-app.ts` `retryLoading()` 연동으로 응답 지연 중인 attached 서버 옆에 두 번째 서버를 띄우지 않도록 차단(`ADR-0002` C-1 단일 서버 불변식 보강), `apps/cli/src/commands.ts`의 `stopping` 중복 시그널 가드 및 종료 시그널 로그 추가, `Retry Loading AgentFlow` 브랜딩·`recoverOrphanedBackend`·`RendererLifecycleController` 유지.
+    - **`#660` (`39da685b`, MERGED -> `0.7.10`, fixes `#651`, 델타 `4b5a0945`)**: `ADAPT` — OpenCode 프로바이더/모델 settle 폴링(`readProviderCatalog`)은 이미 반영됨; `OpenCodeAdapterOptions`/`OpenCodeUtilityModel`의 `catalog` 테스트 속도 옵션만 보강하며 `assertScopeSupported("unscoped")` 및 `allowedMcpTools` fail-closed 가드 유지.
+    - **`#670` (`669d0a6b`, OPEN)**: `APPLY` — `app/vitest.config.ts`에서 `capWorkersWhenBusy()` 프라미스를 `globalThis`에 캐시해 Vitest 5 병렬 실행 시 `maxWorkers` 불일치 방지.
+    - **`#668` (`6f41f45c`, OPEN, refs `#599`)**: `ADAPT (부분 적용)` — 기존 `RunnerCommitBatcher`·`store.appendSteps`·`runner/client.ts`는 유지하고, `apps/server/src/events/ingest.ts`에 `mergeStreamedDeltas`(16 KiB 상한으로 O(n²) JSON 재기록 방지)와 배치 내 `pty.exited` 중복 추적만 선별 반영.
+    - **`#671` (`57fe1174`, OPEN)**: `ADAPT` — 기존 `.git` 디렉터리/심볼릭 링크/후행 공백(`gitLine` + `--null`) 보안 검증과 `project_exists`·`afProjectView` 불변식을 유지하면서 `ProjectService.create()` 클론 경로의 기존 체크아웃 재사용 및 점유 저장소 안내 메시지(`holds a clone of ...`) 보강.
+    - **Release `0.7.10` (`b0b2a5a8a5e938efe1675dad2889507155fc2b3a`) 메타데이터 동기화**: `app/UPSTREAM` 워터마크 갱신(`#646` 제거), `packages/contracts/src/version.ts`·`apps/cli/package.json`·`apps/desktop/package.json` 버전 `0.7.10` 상향(AgentFlow Desk 브랜딩 유지), 본 가드 문서 워터마크 `#671` 갱신.
+  - **Wave B / 후속 연계 (`ADAPT / TRACK`)**:
+    - **`#669` (`f54f89d4`, OPEN)**: `ADAPT (Wave B)` — 대형 diff 페이지네이션(50파일/페이지, 2,000줄/200KB 초과 파일 접기, 코멘트 파일 펼침 유지)으로 렌더러 OOM/프리즈 방지. UI 디자인 웨이브(`apps/web/src/components/workbench/*`)와 조율해 AgentFlow v2 토큰 및 한국어 카피로 적용.
+    - **`#644` (`53628439`, MERGED -> `0.7.10`, fixes `#643`)**: `ADAPT (Phase 2 / UI 완료 후 선택 보류)` — 비-`af` unscoped OpenCode 세션에서 프로젝트 `opencode.json(c)` 사용 시 UI 웨이브 이후 검토(`agentflow`·`codeden` MCP 및 `AF_*`/`AGENT_FLOW_*` 환경변수 차단 필수).
+    - **`#657` (OPEN)**: `ADAPT / TRACK (백로그)` — PM 작업 중 메시지 큐 정체 시 지연 표시·독립 중단(`af scope end --role pm`)·재시작 시 큐 보존·동일 프로브 병합 요구사항을 M2/M3 PM 안정화 백로그로 추적.
+  - **기반영 / 제외 (`SKIP`)**:
+    - **`#659` (OPEN)**: `SKIP (기반영)` — `packages/providers/src/codex/session.ts`의 `isThreadNotFound` 복구 + `codex-steer-recovery.test.ts`로 이미 해결 완료.
+    - **`#604` (`9390a101`, OPEN)**: `SKIP (기반영)` — `headRefOid` 변동 없음.
+    - **`#666` (`7c5ae340`, MERGED -> `0.7.10`)**, **`#656` (OPEN)**, **`#658` (OPEN)**: `SKIP` — `DEFAULT_AFDESK_FLAGS.factory = false`(`T9`)로 Factory 비활성.
+    - **`#667` (`1c35c2ea`, OPEN, refs `#661`)**, **`#661` (OPEN)**: `SKIP` — AgentFlow 디자인 시스템 교체 작업과 충돌/대체됨(향후 WCAG 대비 테스트 하네스만 선택 참고 가능).
+    - **`#645` (`09c15d63`, OPEN)**, **`#596` (`70fc3b02`, OPEN)**: `SKIP` — `headRefOid` 변동 없음; 각각 두 번째 코어 금지 및 프로젝트 상태 격리(`S-1`–`S-4`) 위반으로 제외 유지.
 
 - **CodeDen upstream (`gh api` / `gh pr view` / `gh pr diff` / `gh issue view` on `leonvanzyl/codeden`, 2026-11-22 23:18 KST 조회 watermark `#607`, 2026-11-23 `0.7.8` @ `1341dd14d9` 동기화, 2026-11-24 `0.7.9` @ `774f02fafa` + `#648` 후속 감사)**:
   - `main` HEAD: `911551159b30ae44367c1cea5f2ba3fa9f755346` (`2026-11-17T13:15:41Z`)

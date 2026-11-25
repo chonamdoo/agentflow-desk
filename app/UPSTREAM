@@ -1,7 +1,6 @@
 upstream-repo: https://github.com/leonvanzyl/codeden
-upstream-commit: 774f02fafa9a13e6701e6350b3742d34e8995201
+upstream-commit: b0b2a5a8a5e938efe1675dad2889507155fc2b3a
 upstream-license: app/LICENSE (MIT)
 note-584: cold-start executable discovery runs outside session scope. Provider launches retain their M1 C6 scope hooks and C7 route boundaries.
 upstream-unmerged: #576 @ef08d7b842560baf509bb434e02de958079f8307 (closed upstream; superseded by #592, retained for fork shell-command compatibility)
 upstream-unmerged: #604 @9390a1017e0a691edf8b6134983ca48a24cc2a5d
-upstream-unmerged: #646 @37df80f6c7c0dcfc97b1eed74ebdaf85d1fa3ba1
