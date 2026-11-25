@@ -261,6 +261,7 @@ const IssueDesktopTicketBodySchema = z
     action: ActionTicketActionSchema,
     payloadSha256: Sha256HexSchema,
     policyEpoch: z.number().int().min(1),
+    biometricVerified: z.boolean().optional(),
   })
   .strict();
 
@@ -4364,7 +4365,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
       }
     })
     .post("/tickets/issue", async (c) => {
-      const actor = requireDesktopOwner(c);
+      const actor = requireMutatingActor(c);
       if (actor instanceof Response) return actor;
       if (!deps.botPlatform) {
         return c.json(
@@ -4399,6 +4400,18 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
 
       const botPlatform = deps.botPlatform;
       const reqData = parsed.data;
+      if (actor.kind === "mobile_owner" && reqData.biometricVerified !== true) {
+        return c.json(
+          {
+            error: {
+              code: "biometric_verification_required",
+              message: "Biometric verification is required for remote mobile approval",
+            },
+          },
+          403,
+        );
+      }
+      const ticketChannel = actor.kind === "desktop_owner" ? "desktop" : "mobile";
       const nowMs = Date.now();
 
       const issue = () => {
@@ -4519,7 +4532,7 @@ export function createBotsRoutes(deps: BotsRoutesDeps) {
         return botPlatform.ticketStore.issueTicket({
           approvalId: approval.approvalId,
           action: reqData.action,
-          channel: "desktop",
+          channel: ticketChannel,
           deviceBinding: actor.id,
         });
       };

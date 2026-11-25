@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -6,6 +7,8 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveAfdeskFlags } from "../src/afdesk-flags";
+import { createApprovalRequestRecord } from "../src/bots/core/bot-approvals-store";
+import { createBotPlatformWiring } from "../src/bots/p45-wiring/adapters";
 import { openDatabase } from "../src/db/client";
 import { NetworkAccess } from "../src/network/access";
 import { setSocketIngress } from "../src/network/ingress";
@@ -14,6 +17,8 @@ import { RemoteAccessStore } from "../src/network/store";
 import { TailscaleMobileManager } from "../src/network/tailscale-mobile";
 import { createBotRealtimeBroadcaster } from "../src/realtime/bot-events";
 import { agUiRoutes } from "../src/routes/ag-ui";
+import { resolveBotRouteActor } from "../src/routes/api";
+import { createBotsRoutes } from "../src/routes/bots";
 import { authRoutes, networkRoutes } from "../src/routes/network";
 import { errorResponse } from "../src/routes/validate";
 import { loopbackOrigins, securityMiddleware } from "../src/security";
@@ -32,6 +37,7 @@ import {
   type TailscaleExecFileFn,
   type TailscaleProbeResult,
 } from "../src/services/network/tailscale";
+import { runnerPort, singleRunner } from "../src/services/runner-port";
 
 const INSTALL_TOKEN = "a".repeat(64);
 const PORT = 4317;
@@ -966,6 +972,411 @@ describe("Network mobile pairing & Tailscale probe routes (integration)", () => 
         headers: { cookie: cookieHeader },
       });
       expect(cookieBots.status).toBe(200);
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("enforces biometric-gated remote mobile ticket issuance and dispatch through remoteGate", async () => {
+    const dir = createTempDir();
+    const store = new RemoteAccessStore(join(dir, "remote-access.json"));
+    const listener = new FakeListener();
+    const network = new NetworkAccess({
+      store,
+      listener: listener as unknown as HttpListener,
+      interfaces: () => ({
+        en0: [
+          {
+            address: LAN_IP,
+            family: "IPv4",
+            internal: false,
+            netmask: "255.255.255.0",
+            mac: "00:00:00:00:00:00",
+            cidr: `${LAN_IP}/24`,
+          },
+        ],
+        utun3: [
+          {
+            address: TS_IP,
+            family: "IPv4",
+            internal: false,
+            netmask: "255.192.0.0",
+            mac: "00:00:00:00:00:00",
+            cidr: `${TS_IP}/10`,
+          },
+        ],
+      }),
+      enabled: true,
+    });
+    await network.setPassword({ password: "maple-river-quiet-orbit-candle" });
+    await network.setEnabled(true);
+
+    const opened = openDatabase(":memory:");
+    const nowMs = Date.now();
+    opened.client
+      .prepare(
+        `INSERT INTO bots (
+           bot_id, slug, display_name, kind, role, soul_sha256,
+           autonomy_level, exec_tier, policy_epoch, state, created_at, updated_at
+         ) VALUES ('bot_ticket_1', 'ticket-bot', 'Ticket Bot', 'primary', 'ops', ?, 1, 1, 1, 'active', ?, ?)`,
+      )
+      .run("b".repeat(64), nowMs, nowMs);
+
+    const botPlatform = createBotPlatformWiring({
+      db: opened.client,
+      homeDir: dir,
+      afInvoker: async () => ({ code: 0, stdout: "{}", stderr: "" }),
+      resolveRepoPath: () => dir,
+      runners: singleRunner(runnerPort(() => undefined)),
+    });
+    const broadcaster = createBotRealtimeBroadcaster({
+      hub: { broadcastBotEvent: () => {} },
+    });
+
+    const sendSha = createHash("sha256").update("mobile-send-approval-1").digest("hex");
+    createApprovalRequestRecord(
+      opened.client,
+      {
+        approvalId: "apr-mob-send-1",
+        botId: "bot_ticket_1",
+        runId: "run-mob-1",
+        actionId: "mail.send",
+        actionClass: "send",
+        reversible: false,
+        tainted: false,
+        payloadSha256: sendSha,
+        ttlSec: 300,
+      },
+      nowMs,
+    );
+
+    const secondSha = createHash("sha256").update("mobile-send-approval-2").digest("hex");
+    createApprovalRequestRecord(
+      opened.client,
+      {
+        approvalId: "apr-mob-send-2",
+        botId: "bot_ticket_1",
+        runId: "run-mob-2",
+        actionId: "mail.send",
+        actionClass: "send",
+        reversible: false,
+        tainted: false,
+        payloadSha256: secondSha,
+        ttlSec: 300,
+      },
+      nowMs,
+    );
+
+    const routeCtx = {
+      network,
+      probeTailscale: async () =>
+        makeConnectedProbe({
+          magicDnsName: null,
+          httpsServeEnabled: false,
+          tailscaleIpv4: TS_IP,
+          tailscaleIps: [TS_IP],
+        }),
+      sessionCookie: () => `codeden_session_${PORT}`,
+      tokenCookie: () => `codeden_token_${PORT}`,
+      token: INSTALL_TOKEN,
+      flags: resolveAfdeskFlags({ remoteAccess: true }),
+    };
+
+    const app = new Hono();
+    const base = new Set(loopbackOrigins(PORT));
+    app.use(
+      "*",
+      securityMiddleware({
+        token: INSTALL_TOKEN,
+        cookieName: routeCtx.tokenCookie,
+        allowedOrigins: () =>
+          new Set([...base, ...[...network.ownHosts()].map((h) => `http://${h}:${PORT}`)]),
+        publicPaths: new Set(["/api/health"]),
+        loopbackOnlyPaths: new Set(["/mcp"]),
+        remote: {
+          enabled: () => network.enabled,
+          ownHosts: () => network.ownHosts(),
+          port: () => PORT,
+          sessionCookieName: routeCtx.sessionCookie,
+          verifySession: (t) => {
+            const session = network.store.verifySession(t);
+            return session && session.scope === undefined ? session : undefined;
+          },
+          verifyBearerSession: (t, host) => {
+            if (!t) return undefined;
+            const session = network.store.verifySession(t);
+            if (!session?.scope || !session.boundHost) return undefined;
+            if (session.boundHost.trim().toLowerCase() !== host.trim().toLowerCase()) {
+              return undefined;
+            }
+            return {
+              id: session.id,
+              scope: session.scope,
+              boundHost: session.boundHost,
+            };
+          },
+        },
+      }),
+    );
+
+    const api = new Hono()
+      .onError((err, c) => errorResponse(err, c))
+      .route("/network", networkRoutes(routeCtx))
+      .route("/auth", authRoutes(routeCtx))
+      .route(
+        "/bots",
+        createBotsRoutes({
+          db: opened.client,
+          botPlatform,
+          broadcaster,
+          resolveActor: resolveBotRouteActor,
+        }),
+      );
+    app.route("/api", api);
+
+    const sendReq = (
+      path: string,
+      reqOpts: {
+        method?: string;
+        peer?: string;
+        host?: string;
+        headers?: Record<string, string>;
+        body?: unknown;
+      } = {},
+    ) => {
+      const headers = new Headers(reqOpts.headers);
+      const host = reqOpts.host ?? `127.0.0.1:${PORT}`;
+      if (!headers.has("host")) headers.set("host", host);
+      let body: string | undefined;
+      if (reqOpts.body !== undefined) {
+        body = JSON.stringify(reqOpts.body);
+        if (!headers.has("content-type")) headers.set("content-type", "application/json");
+      }
+      return Promise.resolve(
+        app.request(
+          `http://${host}${path}`,
+          { method: reqOpts.method ?? "GET", headers, body },
+          { incoming: { socket: { remoteAddress: reqOpts.peer ?? "127.0.0.1" } } },
+        ),
+      );
+    };
+
+    try {
+      const roPair = (await (
+        await sendReq("/api/network/mobile-pair", {
+          method: "POST",
+          headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+          body: { scope: "mobile:readonly", deviceLabel: "ReadOnly Phone" },
+        })
+      ).json()) as MobilePairResponse;
+      const roToken = new URL(roPair.pairUri).searchParams.get("token");
+
+      const stdPair = (await (
+        await sendReq("/api/network/mobile-pair", {
+          method: "POST",
+          headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+          body: { scope: "mobile:standard", deviceLabel: "Owner Phone" },
+        })
+      ).json()) as MobilePairResponse;
+      const stdToken = new URL(stdPair.pairUri).searchParams.get("token");
+      const stdSessionId = stdPair.pairing?.sessionId ?? "";
+
+      const otherStdPair = (await (
+        await sendReq("/api/network/mobile-pair", {
+          method: "POST",
+          headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+          body: { scope: "mobile:standard", deviceLabel: "Second Phone" },
+        })
+      ).json()) as MobilePairResponse;
+      const otherStdToken = new URL(otherStdPair.pairUri).searchParams.get("token");
+
+      const roIssueRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${roToken}` },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+          biometricVerified: true,
+        },
+      });
+      expect(roIssueRes.status).toBe(403);
+      expect(((await roIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "mobile_scope_denied",
+      );
+
+      const noBioRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+        },
+      });
+      expect(noBioRes.status).toBe(403);
+      expect(((await noBioRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "biometric_verification_required",
+      );
+
+      const falseBioRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+          biometricVerified: false,
+        },
+      });
+      expect(falseBioRes.status).toBe(403);
+      expect(((await falseBioRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "biometric_verification_required",
+      );
+
+      const spoofedRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: {
+          "x-forwarded-for": "127.0.0.1",
+          "x-test-actor-kind": "desktop_owner",
+        },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+          biometricVerified: true,
+        },
+      });
+      expect(spoofedRes.status).toBe(401);
+
+      const signInRes = await sendReq("/api/auth/sign-in", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${LAN_IP}:${PORT}`,
+        body: { password: "maple-river-quiet-orbit-candle" },
+      });
+      const webCookie = (signInRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const webCookieIssueRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${LAN_IP}:${PORT}`,
+        headers: { cookie: webCookie },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+          biometricVerified: true,
+        },
+      });
+      expect(webCookieIssueRes.status).toBe(401);
+
+      const issuedRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: {
+          approvalId: "apr-mob-send-1",
+          action: "approve",
+          payloadSha256: sendSha,
+          policyEpoch: 1,
+          biometricVerified: true,
+        },
+      });
+      expect(issuedRes.status).toBe(201);
+      const issuedJson = (await issuedRes.json()) as {
+        ticket: {
+          ticketId: string;
+          channel: string;
+          deviceBinding: string;
+          mac: string;
+        };
+      };
+      expect(issuedJson.ticket.channel).toBe("mobile");
+      expect(issuedJson.ticket.deviceBinding).toBe(stdSessionId);
+
+      const stolenDispatchRes = await sendReq("/api/bots/tickets/dispatch", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${otherStdToken}` },
+        body: { kind: "ticket", ticket: issuedJson.ticket },
+      });
+      expect(stolenDispatchRes.status).toBe(403);
+      expect(((await stolenDispatchRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "device_binding_mismatch",
+      );
+
+      const dispatchRes = await sendReq("/api/bots/tickets/dispatch", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: { kind: "ticket", ticket: issuedJson.ticket },
+      });
+      expect(dispatchRes.status).toBe(200);
+      const dispatchJson = (await dispatchRes.json()) as {
+        dispatched: boolean;
+        domainEffect: string;
+      };
+      expect(dispatchJson.dispatched).toBe(true);
+      expect(dispatchJson.domainEffect).toBe("approval_approved");
+
+      const approvalRow = opened.client
+        .prepare("SELECT status, approved_by, channel FROM bot_approvals WHERE approval_id = ?")
+        .get("apr-mob-send-1") as { status: string; approved_by: string; channel: string };
+      expect(approvalRow).toEqual({
+        status: "approved",
+        approved_by: stdSessionId,
+        channel: "mobile",
+      });
+
+      const replayRes = await sendReq("/api/bots/tickets/dispatch", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: { kind: "ticket", ticket: issuedJson.ticket },
+      });
+      expect(replayRes.status).toBe(409);
+
+      const estopRes = await sendReq("/api/bots/estop", {
+        method: "POST",
+        headers: { authorization: `Bearer ${INSTALL_TOKEN}` },
+        body: { active: true, reason: "test-estop" },
+      });
+      expect(estopRes.status).toBe(200);
+
+      const estopIssueRes = await sendReq("/api/bots/tickets/issue", {
+        method: "POST",
+        peer: REMOTE_PEER,
+        host: `${TS_IP}:${PORT}`,
+        headers: { authorization: `Bearer ${stdToken}` },
+        body: {
+          approvalId: "apr-mob-send-2",
+          action: "approve",
+          payloadSha256: secondSha,
+          policyEpoch: 1,
+          biometricVerified: true,
+        },
+      });
+      expect(estopIssueRes.status).toBe(409);
+      expect(((await estopIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
+        "E_ESTOP",
+      );
     } finally {
       opened.close();
     }

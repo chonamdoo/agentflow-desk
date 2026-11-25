@@ -663,7 +663,7 @@ describe("bots HTTP routes & actor boundaries", () => {
       const mobileIssueRes = await h.routes.request(mobileIssueReq, undefined, REMOTE_ENV);
       expect(mobileIssueRes.status).toBe(403);
       expect(((await mobileIssueRes.json()) as { error?: { code?: string } }).error?.code).toBe(
-        "desktop_owner_required",
+        "biometric_verification_required",
       );
 
       const issueSendRes = await h.routes.request(
