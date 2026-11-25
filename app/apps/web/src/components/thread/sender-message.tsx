@@ -18,7 +18,7 @@ const others: Record<
 > = {
   factory: { label: "Factory", icon: Factory },
   automation: { label: "Automation", icon: Workflow },
-  codeden: { label: "AgentFlow Desk", icon: Hexagon },
+  codeden: { label: "AgentFlow", icon: Hexagon },
 };
 
 const senderName: Record<Sender, string> = {
@@ -26,7 +26,7 @@ const senderName: Record<Sender, string> = {
   orchestrator: "the orchestrator",
   factory: "the factory",
   automation: "an automation",
-  codeden: "AgentFlow Desk",
+  codeden: "AgentFlow",
 };
 
 /** Messages longer than this many lines (or characters) are collapsed with "Show more". */

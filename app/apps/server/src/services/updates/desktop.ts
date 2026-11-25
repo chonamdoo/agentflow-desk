@@ -140,7 +140,7 @@ export class DesktopUpdateService {
       progress,
       installError: state === "failed" ? (d.error ?? "The update could not be downloaded") : null,
       canRestart: selfUpdate && d.unsupported === null,
-      restartCommand: "Quit AgentFlow Desk from the tray and open it again",
+      restartCommand: "Quit AgentFlow from the tray and open it again",
       installed: [],
       rollbackTo: null,
       canRollback: false,

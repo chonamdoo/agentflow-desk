@@ -71,7 +71,7 @@ describe("isLockOwner (#588)", () => {
   it("is never a process that reused the pid later, one for another home or an unknown one", () => {
     const spacedEntry = fixture.scriptPath("Code Den", "runner.js");
     const bundle = fixture
-      .scriptPath("AgentFlow Desk.app/Contents/MacOS", "AgentFlow Desk")
+      .scriptPath("AgentFlow.app/Contents/MacOS", "AgentFlow")
       .replaceAll("\\", "/");
     const later = row({ startedAt: Date.parse("2026-11-21T11:00:00.000Z") });
     expect(isLockOwner(later, lock, "/home/me/.codeden")).toBe(false);

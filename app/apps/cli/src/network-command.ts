@@ -170,26 +170,22 @@ export async function networkCommand(
     }
     const status = NetworkStatus.parse(viaServer.body);
     if (status.enabled) {
-      console.log("Network access is on. Open AgentFlow Desk on your phone at:");
+      console.log("Network access is on. Open AgentFlow on your phone at:");
       printAddresses(status.addresses);
     } else {
-      console.log(
-        "Network access is off: AgentFlow Desk only answers on this computer (127.0.0.1).",
-      );
+      console.log("Network access is off: AgentFlow only answers on this computer (127.0.0.1).");
     }
     return 0;
   }
 
   if (action === undefined && !featureEnabled) {
-    console.log(
-      "Network access is off (remote access is disabled; AgentFlow Desk is not running).",
-    );
+    console.log("Network access is off (remote access is disabled; AgentFlow is not running).");
     return 0;
   }
   const store = openStore(home);
   if (action === undefined) {
     console.log(
-      `Network access is ${store.enabled && store.passwordSet ? "on" : "off"} (AgentFlow Desk is not running).`,
+      `Network access is ${store.enabled && store.passwordSet ? "on" : "off"} (AgentFlow is not running).`,
     );
     return 0;
   }
@@ -201,7 +197,7 @@ export async function networkCommand(
     return 1;
   }
   if (action === "on") {
-    console.log("Network access is on. When AgentFlow Desk starts it will answer on:");
+    console.log("Network access is on. When AgentFlow starts it will answer on:");
     printAddresses(listAddresses(DEFAULT_PORT));
   } else {
     console.log("Network access is off.");

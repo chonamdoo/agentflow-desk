@@ -63,7 +63,7 @@ function createSignedDummyApp(
     unsignedAf = false,
   } = options;
 
-  const appDir = join(root, "AgentFlow Desk.app");
+  const appDir = join(root, "AgentFlow.app");
   const macosDir = join(appDir, "Contents", "MacOS");
   const resourcesDir = join(appDir, "Contents", "Resources");
   const spawnHelperDir = join(
@@ -84,16 +84,16 @@ function createSignedDummyApp(
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0"><dict>',
-    "<key>CFBundleExecutable</key><string>AgentFlow Desk</string>",
+    "<key>CFBundleExecutable</key><string>AgentFlow</string>",
     "<key>CFBundleIdentifier</key><string>io.github.chonamdoo.agentflow-desk</string>",
-    "<key>CFBundleName</key><string>AgentFlow Desk</string>",
+    "<key>CFBundleName</key><string>AgentFlow</string>",
     "<key>CFBundlePackageType</key><string>APPL</string>",
     "<key>CFBundleShortVersionString</key><string>0.7.9</string>",
     "</dict></plist>",
   ].join("\n");
   writeFileSync(join(appDir, "Contents", "Info.plist"), infoPlist);
 
-  const mainBin = join(macosDir, "AgentFlow Desk");
+  const mainBin = join(macosDir, "AgentFlow");
   const helperBin = join(spawnHelperDir, "spawn-helper");
   copyFileSync("/usr/bin/true", mainBin);
   copyFileSync("/usr/bin/true", helperBin);
@@ -253,7 +253,7 @@ describe("M5 C26 macOS signing, entitlements, and notarization scripts", () => {
     const dir = makeTempDir("afdesk-c26-reject-");
     const dmg = join(dir, "AgentFlow-Desk-0.7.9-arm64.dmg");
     const txt = join(dir, "notes.txt");
-    const appDir = join(dir, "AgentFlow Desk.app");
+    const appDir = join(dir, "AgentFlow.app");
     writeFileSync(dmg, "fake-dmg");
     writeFileSync(txt, "not-an-artifact");
     mkdirSync(appDir, { recursive: true });
@@ -283,9 +283,9 @@ describe("M5 C26 macOS signing, entitlements, and notarization scripts", () => {
 
   it("release-mac.sh scrubs credential env vars and invokes notarytool submit + stapler staple/validate", () => {
     const dir = makeTempDir("afdesk-c26-xcrun-");
-    const spacedDir = join(dir, "AgentFlow Desk Release");
+    const spacedDir = join(dir, "AgentFlow Release");
     mkdirSync(spacedDir, { recursive: true });
-    const dmg = join(spacedDir, "AgentFlow Desk-0.7.9-arm64.dmg");
+    const dmg = join(spacedDir, "AgentFlow-0.7.9-arm64.dmg");
     const logFile = join(dir, "xcrun-calls.log");
     const envLeakFile = join(dir, "xcrun-env.log");
     const fakeXcrun = join(dir, "fake-xcrun");

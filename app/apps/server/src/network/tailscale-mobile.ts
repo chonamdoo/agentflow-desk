@@ -845,7 +845,7 @@ export class TailscaleMobileManager {
       this.state = "degraded";
       this.lastError = {
         code: "tailscale_route_lost",
-        message: "Tailscale Serve route is no longer pointing to this AgentFlow Desk instance.",
+        message: "Tailscale Serve route is no longer pointing to this AgentFlow instance.",
       };
       this.log(`tailscale mobile health check detected route drift: ${holder}`);
       return;

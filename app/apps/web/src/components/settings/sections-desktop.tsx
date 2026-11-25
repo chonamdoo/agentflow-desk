@@ -16,15 +16,12 @@ export function DesktopSettings() {
   });
   const desktop = settings.desktop;
   return (
-    <SettingsSection
-      title="App"
-      description="How AgentFlow Desk behaves as an app on this computer."
-    >
+    <SettingsSection title="App" description="How AgentFlow behaves as an app on this computer.">
       <SettingRow
         label="Open at login"
         help={
           loginSupported
-            ? "Start AgentFlow Desk in the tray when you log in, so agents and automations are ready."
+            ? "Start AgentFlow in the tray when you log in, so agents and automations are ready."
             : "Not available for this kind of install."
         }
       >
@@ -37,7 +34,7 @@ export function DesktopSettings() {
       </SettingRow>
       <SettingRow
         label="Keep running in the tray"
-        help="Closing the window leaves AgentFlow Desk in the tray (menu bar on macOS). Quit from its menu."
+        help="Closing the window leaves AgentFlow in the tray (menu bar on macOS). Quit from its menu."
       >
         <Switch
           checked={desktop.closeToTray}

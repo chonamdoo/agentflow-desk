@@ -1,4 +1,4 @@
-// Renders the AgentFlow Desk mark (apps/web/public/favicon.svg) into the desktop app's icons:
+// Renders the AgentFlow mark (apps/web/public/favicon.svg) into the desktop app's icons:
 //   build/icon.png              1024px app icon (electron-builder derives .ico/.icns from it)
 //   assets/tray.png, @2x        Windows and Linux tray icon (the full-colour mark)
 //   assets/trayTemplate.png, @2x  macOS menu bar template (black on transparent)

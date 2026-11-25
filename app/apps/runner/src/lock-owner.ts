@@ -96,7 +96,7 @@ function flatExecutable(line: string, exe: string | null): [string, string] {
   const path = first?.[1] ?? first?.[2] ?? first?.[3] ?? "";
   if (first?.[3] && /^(?:\/|\w:\/)/.test(path) && !existsSync(path)) {
     const bundle =
-      /^((?:\/|\w:\/).*?\.app\/Contents\/(?:MacOS|Frameworks\/[^/]+\.app\/Contents\/MacOS)\/(?:AgentFlow Desk|(?:CodeDen|AgentFlow) Helper(?: \([^)]*\))?|\S+))(?:\s|$)/i.exec(
+      /^((?:\/|\w:\/).*?\.app\/Contents\/(?:MacOS|Frameworks\/[^/]+\.app\/Contents\/MacOS)\/(?:AgentFlow|(?:CodeDen|AgentFlow) Helper(?: \([^)]*\))?|\S+))(?:\s|$)/i.exec(
         line,
       );
     if (bundle?.[1] && existsSync(bundle[1])) {

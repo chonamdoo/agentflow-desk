@@ -1158,9 +1158,9 @@ describe("M5 C28 two-layer machine update, pruning, kit compatibility, and rollb
       alive: false,
       exePath: null,
     });
-    expect(parseMacPsStateAndComm("S+   /tmp/AgentFlow Desk/install/1.0.0-abcdef01/af\n")).toEqual({
+    expect(parseMacPsStateAndComm("S+   /tmp/AgentFlow/install/1.0.0-abcdef01/af\n")).toEqual({
       alive: true,
-      exePath: "/tmp/AgentFlow Desk/install/1.0.0-abcdef01/af",
+      exePath: "/tmp/AgentFlow/install/1.0.0-abcdef01/af",
     });
 
     const root = createTempDir("c28-edge-");

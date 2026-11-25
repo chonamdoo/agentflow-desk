@@ -88,7 +88,7 @@ export function buildThirdPartyNotices({
   const rustRows = collectCargoRows(cargoMetadataJson);
 
   const sections = [
-    "AgentFlow Desk Third-Party Notices",
+    "AgentFlow Third-Party Notices",
     "==================================",
     "",
     "This distribution incorporates CodeDen (MIT), agentFlow (MIT), and open-source",

@@ -64,7 +64,7 @@ export function GeneralSettings() {
       </SettingsSection>
       <SettingsSection
         title="Agent sessions"
-        description="What AgentFlow Desk does by itself to keep agent sessions going."
+        description="What AgentFlow does by itself to keep agent sessions going."
       >
         <SettingRow
           label="Pass on pull request feedback"

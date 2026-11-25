@@ -71,7 +71,7 @@ export function createFetcher(origin: string, onUnauthorized: (code: string) => 
     try {
       res = await fetch(`${base}${path}`, { method, credentials: "include", headers, body });
     } catch {
-      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow Desk server");
+      throw new ApiRequestError(0, "network", "Can't reach the AgentFlow server");
     }
     if (!res.ok) {
       const payload = (await res.json().catch(() => null)) as {

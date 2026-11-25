@@ -1,7 +1,7 @@
 /**
- * AgentFlow Desk desktop app, main process entry (§17).
+ * AgentFlow desktop app, main process entry (§17).
  *
- *   AgentFlow Desk [--home <dir>] [--port <n>] [--hidden] [--fake] [agentflow-desk://...]
+ *   AgentFlow [--home <dir>] [--port <n>] [--hidden] [--fake] [agentflow-desk://...]
  *
  * One instance per home directory: a second launch focuses the first (and hands it an
  * `agentflow-desk://` link). The Chromium profile lives in `<home>/desktop`, so an isolated

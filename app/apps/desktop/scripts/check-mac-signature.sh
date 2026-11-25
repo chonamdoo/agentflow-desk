@@ -156,7 +156,7 @@ check_signature() {
 
 find_app_in_dir() {
   local dir="$1"
-  local preferred="$dir/${AFDESK_APP_NAME:-AgentFlow Desk}.app"
+  local preferred="$dir/${AFDESK_APP_NAME:-AgentFlow}.app"
   if [ -d "$preferred" ]; then
     printf '%s\n' "$preferred"
     return 0
@@ -179,7 +179,7 @@ check_launch() {
     exec_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2> /dev/null || true)"
   fi
   if [ -z "$exec_name" ]; then
-    exec_name="${AFDESK_APP_NAME:-AgentFlow Desk}"
+    exec_name="${AFDESK_APP_NAME:-AgentFlow}"
   fi
   local bin="$app/Contents/MacOS/$exec_name"
   local modules="$app/Contents/Resources/app/node_modules"

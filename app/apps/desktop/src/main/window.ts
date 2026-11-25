@@ -52,7 +52,7 @@ export class MainWindow {
       minWidth: 900,
       minHeight: 600,
       show: false,
-      title: "AgentFlow Desk",
+      title: "AgentFlow",
       icon: opts.icon,
       backgroundColor: nativeTheme.shouldUseDarkColors ? "#0b0d10" : "#ffffff",
       autoHideMenuBar: process.platform !== "darwin",
@@ -108,9 +108,9 @@ export class MainWindow {
   async showRecovery(): Promise<void> {
     if (this.quitting || this.window.isDestroyed()) return;
     const menuHint = process.platform === "darwin" ? "" : "Press Alt to show the menu bar. ";
-    const page = `<!doctype html><meta charset="utf-8"><title>AgentFlow Desk</title>
-      <h1>AgentFlow Desk could not load</h1>
-      <p>${menuHint}In the Help menu, choose Retry Loading AgentFlow Desk or Export Diagnostics.</p>`;
+    const page = `<!doctype html><meta charset="utf-8"><title>AgentFlow</title>
+      <h1>AgentFlow could not load</h1>
+      <p>${menuHint}In the Help menu, choose Retry Loading AgentFlow or Export Diagnostics.</p>`;
     try {
       await this.window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(page)}`);
     } catch {

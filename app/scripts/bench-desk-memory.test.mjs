@@ -125,7 +125,7 @@ describe("bench-desk-memory harness (E5)", () => {
     expect(report.electronLifecycle.status).toBe("skipped");
 
     const human = formatHumanReport(report);
-    expect(human).toContain("AgentFlow Desk Memory Benchmark");
+    expect(human).toContain("AgentFlow Memory Benchmark");
     expect(human).toContain("Synthetic Stream Model");
 
     const failRun = spawnSync(

@@ -51,9 +51,9 @@ export function fileResetInboxItem(
     title: `${notice.what} were reset: ${name} could not be read`,
     // Plain text: the inbox shows bodies as one paragraph, without markdown.
     body: [
-      `AgentFlow Desk could not read ${reset.file} (${reset.reason}), so it started from the defaults.`,
+      `AgentFlow could not read ${reset.file} (${reset.reason}), so it started from the defaults.`,
       `Your old file is kept at ${reset.copy}.`,
-      `To get it back, stop AgentFlow Desk, fix the copy and put it back as ${name}.`,
+      `To get it back, stop AgentFlow, fix the copy and put it back as ${name}.`,
       notice.after,
     ].join(" "),
     projectId: null,

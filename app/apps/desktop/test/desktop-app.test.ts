@@ -70,7 +70,7 @@ it.each([true, false])("retries an attached server with health %s", async (healt
 
   const help = appInternals.menu().find((item) => item.role === "help")?.submenu;
   const retry = Array.isArray(help)
-    ? help.find((item) => item.label === "Retry Loading AgentFlow Desk")
+    ? help.find((item) => item.label === "Retry Loading AgentFlow")
     : undefined;
   if (!retry?.click) throw new Error("Retry menu item missing");
   Reflect.apply(retry.click, undefined, []);

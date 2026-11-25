@@ -265,8 +265,8 @@ export function SetupChecklist() {
       ) : null}
       <div className="mt-2 flex items-start gap-3">
         <p className="flex-1 text-2xs text-muted-foreground">
-          AgentFlow Desk reuses your existing logins and never stores provider or GitHub
-          credentials. At least one agent provider is required; GitHub is recommended.
+          AgentFlow reuses your existing logins and never stores provider or GitHub credentials. At
+          least one agent provider is required; GitHub is recommended.
         </p>
         <Button
           size="xs"

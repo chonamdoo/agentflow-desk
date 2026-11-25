@@ -11,9 +11,6 @@ export async function exportDiagnostics(diagnostics: Diagnostics): Promise<void>
     });
     if (filePath) await writeFile(filePath, diagnostics.json(), { mode: 0o600 });
   } catch {
-    dialog.showErrorBox(
-      "Export Diagnostics",
-      "AgentFlow Desk could not save the diagnostics file.",
-    );
+    dialog.showErrorBox("Export Diagnostics", "AgentFlow could not save the diagnostics file.");
   }
 }

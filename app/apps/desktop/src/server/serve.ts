@@ -55,7 +55,7 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
     },
     selfUpdate: {
       source: "desktop",
-      restartCommand: "Quit AgentFlow Desk from the tray and open it again",
+      restartCommand: "Quit AgentFlow from the tray and open it again",
       launcherVersion: CODEDEN_VERSION,
       desktop,
     },
@@ -90,7 +90,7 @@ export async function serve(opts: { home?: string; port: number; fake: boolean }
   watchdog.checkInitialConnection();
   if (watchdog.isClosing) return;
 
-  console.log(`AgentFlow Desk ${CODEDEN_VERSION} is running at ${server.url}`);
+  console.log(`AgentFlow ${CODEDEN_VERSION} is running at ${server.url}`);
   // Network access (§15.1) works the same as with \`codeden\`: the server moves only its HTTP
   // listener when it is switched, so the app and the runner carry on.
   if (server.network.enabled) {

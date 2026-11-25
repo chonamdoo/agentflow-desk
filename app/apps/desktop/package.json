@@ -2,7 +2,7 @@
   "name": "@codeden/desktop",
   "version": "0.7.9",
   "private": true,
-  "description": "AgentFlow Desk desktop app: an Electron shell that starts (or attaches to) the AgentFlow Desk server and loads the same UI.",
+  "description": "AgentFlow desktop app: an Electron shell that starts (or attaches to) the AgentFlow server and loads the same UI.",
   "license": "MIT",
   "author": "chonamdoo (based on CodeDen by Leon van Zyl)",
   "homepage": "https://github.com/chonamdoo/agentflow-desk",

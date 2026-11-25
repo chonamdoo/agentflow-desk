@@ -58,7 +58,7 @@ export function NativeFolderField({
         </Button>
       </div>
       <Button variant="link" size="xs" className="px-0" onClick={() => setBrowse(true)}>
-        Browse folders in AgentFlow Desk instead
+        Browse folders in AgentFlow instead
       </Button>
     </div>
   );

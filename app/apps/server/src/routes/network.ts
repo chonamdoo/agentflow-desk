@@ -45,7 +45,7 @@ function remoteSessionId(c: Context, ctx: NetworkRouteContext): string | null {
 /** Changing network access is for this machine only (and the CLI). */
 function requireLocal(c: Context): void {
   if (isRemoteRequest(c)) {
-    throw forbidden("Network access can only be changed on the computer running AgentFlow Desk.");
+    throw forbidden("Network access can only be changed on the computer running AgentFlow.");
   }
 }
 
@@ -321,7 +321,7 @@ export function authRoutes(ctx: NetworkRouteContext) {
       const session = getRequestMobileSession(c.req.raw);
       if (!session) {
         return c.json(
-          { error: { code: "sign_in_required", message: "Sign in to AgentFlow Desk" } },
+          { error: { code: "sign_in_required", message: "Sign in to AgentFlow" } },
           401,
         );
       }

@@ -1245,7 +1245,7 @@ export function formatHumanReport(report) {
   const psOrNa = (v) => (v === null || v === undefined ? "n/a" : `${v} MB`);
   const signedDelta = (delta) => `${delta > 0 ? "+" : ""}${delta} MB`;
   const lines = [
-    `AgentFlow Desk Memory Benchmark (${report.schemaVersion})`,
+    `AgentFlow Memory Benchmark (${report.schemaVersion})`,
     `Host: ${report.environment.cpuModel} (${report.environment.cpuCount} cores, ${report.environment.totalMemoryGb} GB) | Node ${report.environment.nodeVersion} | ${report.environment.platform}/${report.environment.arch}`,
     "",
     "1) Real Server Cold-Idle vs Active Soak (SQLite WAL + /api/snapshot + /api/sessions/:id + EventStore.listAfter):",

@@ -97,9 +97,9 @@ export function VoiceSettings() {
                 </span>
               )
             ) : v.dictation.engine === "local" ? (
-              "Runs Whisper on this machine through the AgentFlow Desk server; audio never leaves it."
+              "Runs Whisper on this machine through the AgentFlow server; audio never leaves it."
             ) : has(dictationKey) ? (
-              "Transcribes each phrase through the AgentFlow Desk server as you pause, so text appears while you speak."
+              "Transcribes each phrase through the AgentFlow server as you pause, so text appears while you speak."
             ) : (
               `Add the ${v.dictation.engine === "openai" ? "OpenAI" : "ElevenLabs"} key below to use this engine.`
             )

@@ -152,7 +152,7 @@ describe("tray", () => {
       autoUpdate: false,
     });
     expect(view.lines).toEqual(["2 agents running", "1 waiting on you", "3 items in the inbox"]);
-    expect(view.tooltip).toBe("AgentFlow Desk (2 running, 1 waiting)");
+    expect(view.tooltip).toBe("AgentFlow (2 running, 1 waiting)");
     expect(view.badge).toBe(3);
     expect(view.update).toBeNull();
   });
@@ -165,9 +165,9 @@ describe("tray", () => {
       autoUpdate: false,
     });
     expect(quiet.lines).toEqual(["No agents running"]);
-    expect(quiet.tooltip).toBe("AgentFlow Desk (idle)");
+    expect(quiet.tooltip).toBe("AgentFlow (idle)");
     const down = trayView({ activity: null, connected: false, update: idle, autoUpdate: false });
-    expect(down.lines).toEqual(["Not connected to the AgentFlow Desk server"]);
+    expect(down.lines).toEqual(["Not connected to the AgentFlow server"]);
     expect(down.badge).toBe(0);
   });
 
@@ -180,12 +180,12 @@ describe("tray", () => {
         autoUpdate: auto,
       }).update;
     expect(at("available")).toEqual({
-      label: "Download AgentFlow Desk 0.2.0",
+      label: "Download AgentFlow 0.2.0",
       command: "download",
     });
     expect(at("available", true)).toBeNull();
     expect(at("downloading", false, 41.7)).toEqual({
-      label: "Downloading AgentFlow Desk 0.2.0 (41%)",
+      label: "Downloading AgentFlow 0.2.0 (41%)",
       command: null,
     });
     expect(at("downloaded")).toEqual({ label: "Restart to update to 0.2.0", command: "install" });
@@ -216,7 +216,7 @@ describe("app menu", () => {
   });
 
   it("puts About, Settings and Quit in the app menu on macOS only", () => {
-    expect(appMenuTemplate("darwin", actions)[0]?.label).toBe("AgentFlow Desk");
+    expect(appMenuTemplate("darwin", actions)[0]?.label).toBe("AgentFlow");
     expect(appMenuTemplate("win32", actions)[0]?.label).toBe("File");
   });
 });

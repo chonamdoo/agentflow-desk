@@ -1223,7 +1223,7 @@ export function buildSecretFreePushNotification(
   const label = PUSH_KIND_LABELS[kind];
   const suffix = count !== undefined && count > 1 ? ` (${count}건)` : "";
   const body = `${botName}: ${label} 승인 필요${suffix}`;
-  const title = "AgentFlow Desk";
+  const title = "AgentFlow";
   const leak =
     detectOutboundSecretLeak(botName, extraForbiddenValues) ??
     detectOutboundSecretLeak(body, extraForbiddenValues);

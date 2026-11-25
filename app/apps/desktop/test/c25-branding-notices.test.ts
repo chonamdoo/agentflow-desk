@@ -29,7 +29,7 @@ function listFilesRecursive(dir: string): string[] {
 describe("M5 C25 branding, identifiers, and third-party notices", () => {
   it("uses agentflow-desk scheme and provisional appId across contracts and builder config", async () => {
     expect(DESKTOP_APP_ID).toBe("io.github.chonamdoo.agentflow-desk");
-    expect(DESKTOP_PRODUCT_NAME).toBe("AgentFlow Desk");
+    expect(DESKTOP_PRODUCT_NAME).toBe("AgentFlow");
     expect(DEEP_LINK_SCHEME).toBe("agentflow-desk");
     expect(DESKTOP_DEEP_LINK_SCHEME).toBe(DEEP_LINK_SCHEME);
 
@@ -104,7 +104,7 @@ describe("M5 C25 branding, identifiers, and third-party notices", () => {
     }
 
     const indexHtml = readFileSync(join(distDir, "web", "index.html"), "utf8");
-    expect(indexHtml).toContain("<title>AgentFlow Desk</title>");
+    expect(indexHtml).toContain("<title>AgentFlow</title>");
     expect(indexHtml).not.toContain("CodeDen");
     expect(DESKTOP_HOMEPAGE).toBe("https://github.com/chonamdoo/agentflow-desk");
   });
@@ -123,7 +123,7 @@ describe("M5 C25 branding, identifiers, and third-party notices", () => {
 
     const notices = readFileSync(distNoticesPath, "utf8");
     expect(notices).toBe(readFileSync(rootNoticesPath, "utf8"));
-    expect(notices).toContain("AgentFlow Desk Third-Party Notices");
+    expect(notices).toContain("AgentFlow Third-Party Notices");
     expect(notices).toContain("Copyright (c) 2026 Leon van Zyl");
     expect(notices).toContain("Copyright (c) 2026 조남두");
     expect(notices).toContain("JavaScript / Node Packages");

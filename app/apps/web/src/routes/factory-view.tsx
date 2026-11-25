@@ -167,7 +167,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
       <Frame>
         <EmptyState icon={<Factory />} title="Project not found" className="flex-1">
           <Link to="/" className="text-primary hover:underline">
-            Back to AgentFlow Desk
+            Back to AgentFlow
           </Link>
         </EmptyState>
       </Frame>

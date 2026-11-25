@@ -77,7 +77,7 @@ describe("Settings › Network access", () => {
       network: { ...client.network, status: async () => ({ ...status, remote: true }) },
     };
     renderWithClient(<NetworkSettings />, remote);
-    expect(await screen.findByText(/computer running AgentFlow Desk/)).toBeTruthy();
+    expect(await screen.findByText(/computer running AgentFlow/)).toBeTruthy();
     expect(isDisabled(screen.getByTestId("network-toggle"))).toBe(true);
     expect(screen.queryByTestId("network-password-input")).toBeNull();
   });
@@ -116,7 +116,7 @@ describe("sign-in page", () => {
     const signIn = vi.fn(async () => {});
     const onSignedIn = vi.fn();
     renderWithClient(<SignInScreen onSignedIn={onSignedIn} />, clientWith(signIn));
-    expect(screen.getByRole("heading", { name: "Sign in to AgentFlow Desk" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Sign in to AgentFlow" })).toBeTruthy();
     const field = screen.getByLabelText("Password");
     expect(field.getAttribute("type")).toBe("password");
     expect(field.getAttribute("autocomplete")).toBe("current-password");

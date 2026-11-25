@@ -23,7 +23,7 @@ export class AppTray {
     const image = nativeImage.createFromPath(icon);
     if (process.platform === "darwin") image.setTemplateImage(true);
     this.tray = new Tray(image);
-    this.tray.setToolTip("AgentFlow Desk");
+    this.tray.setToolTip("AgentFlow");
     // A click opens the window on Windows and Linux; macOS shows the menu (the convention).
     if (process.platform !== "darwin") this.tray.on("click", () => actions.open());
     this.render();
@@ -56,7 +56,7 @@ export class AppTray {
     const items: MenuItemConstructorOptions[] = [];
     for (const line of view?.lines ?? ["Starting..."]) items.push({ label: line, enabled: false });
     items.push({ type: "separator" });
-    items.push({ label: "Open AgentFlow Desk", click: () => this.actions.open() });
+    items.push({ label: "Open AgentFlow", click: () => this.actions.open() });
     items.push({ label: "Open the inbox", click: () => this.actions.openInbox() });
     const update = view?.update;
     if (update) {
@@ -68,7 +68,7 @@ export class AppTray {
       });
     }
     items.push({ type: "separator" });
-    items.push({ label: "Quit AgentFlow Desk", click: () => this.actions.quit() });
+    items.push({ label: "Quit AgentFlow", click: () => this.actions.quit() });
     return items;
   }
 }

@@ -51,7 +51,7 @@ function About() {
           <Logo className="size-10 @[30rem]:size-12" />
           <div className="min-w-0">
             <div className="text-[15px] font-semibold">
-              AgentFlow Desk{" "}
+              AgentFlow{" "}
               <span className="font-mono text-xs font-normal text-muted-foreground">
                 v{version}
               </span>

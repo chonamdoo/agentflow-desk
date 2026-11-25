@@ -152,15 +152,15 @@ export default {
   },
   win: {
     target: [{ target: "nsis", arch: ["x64"] }],
-    executableName: "AgentFlow Desk",
+    executableName: "AgentFlow",
   },
   nsis: {
-    // Per-user install: no admin prompt, installs to %LOCALAPPDATA%\Programs\AgentFlow Desk.
+    // Per-user install: no admin prompt, installs to %LOCALAPPDATA%\Programs\AgentFlow.
     oneClick: true,
     perMachine: false,
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
-    shortcutName: "AgentFlow Desk",
+    shortcutName: "AgentFlow",
     deleteAppDataOnUninstall: false,
     artifactName: "AgentFlow-Desk-Setup-${version}.${ext}",
   },
@@ -179,7 +179,7 @@ export default {
     identity: macSigning ? undefined : "-",
     notarize,
     extendInfo: {
-      NSMicrophoneUsageDescription: "AgentFlow Desk uses the microphone for dictation.",
+      NSMicrophoneUsageDescription: "AgentFlow uses the microphone for dictation.",
     },
     artifactName: "AgentFlow-Desk-${version}-${arch}.${ext}",
   },
